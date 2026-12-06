@@ -1,241 +1,219 @@
-import { useEffect, useState } from 'react';
-import type {
-  ExecutionTrack,
-  NavSection,
-  RoutingStrategy,
-  StudioId,
-  ThreadNode,
-  ThreadRecord,
-  VideoSceneNode,
-} from './contracts/os.ts';
+import { useEffect, useMemo, useState } from 'react';
+import type { PoolEndpoint, RoutingStrategy, RoleRoute } from './contracts/os.ts';
 import { detectBridgeMode } from './lib/bridge.ts';
-import { createInitialPreviewState, INITIAL_CONTEXT_BREAKDOWN } from './lib/preview-data.ts';
-import { formatUsd } from './lib/telemetry-math.ts';
-import { forkNodesFrom } from './lib/thread-tree.ts';
-import { CfoPage } from './pages/cfo/CfoPage.tsx';
-import { PoolsPage } from './pages/pools/PoolsPage.tsx';
-import { SopPage } from './pages/sop/SopPage.tsx';
-import { AttentionBar } from './shell/AttentionBar.tsx';
-import { CommandStream } from './shell/CommandStream.tsx';
-import { NavRail } from './shell/NavRail.tsx';
-import { StatusCapsule } from './shell/StatusCapsule.tsx';
-import { ThreadTree } from './shell/ThreadTree.tsx';
+import { createInitialPreviewState } from './lib/preview-data.ts';
+import { summarizeCostAttribution } from './lib/telemetry-math.ts';
+import {
+  createWorkspaceFixtures,
+  type CycleRangeId,
+  type HistoryPeriodId,
+  type HistoryViewId,
+  type LiveScopeId,
+  type LiveSourceId,
+  type RightTabId,
+  type SpaceId,
+  type VideoCanvasNode,
+  type VideoProjectEntry,
+  type WorkspaceFixtures,
+} from './lib/workspace-fixtures.ts';
+import { BrowserTakeoverStage, type BrowserState } from './stages/BrowserTakeoverStage.tsx';
+import { CeoInboxStage } from './stages/CeoInboxStage.tsx';
+import { CleanupStage, EnginesStage, RolesStage } from './stages/SystemStages.tsx';
 import { CodeStudioStage } from './studios/code/CodeStudioStage.tsx';
-import { VideoStudioStage } from './studios/video/VideoStudioStage.tsx';
+import { VideoStudioStage, type VideoModeTab } from './studios/video/VideoStudioStage.tsx';
+import type { ComposerQueueItem } from './shell/Composer.tsx';
+import { LeftRail } from './shell/LeftRail.tsx';
+import { RightTelemetryRail, type AssistantMessage } from './shell/RightTelemetryRail.tsx';
+import { TitleBar } from './shell/TitleBar.tsx';
+
+const CRUMBS: Record<SpaceId, { root: string; current: string }> = {
+  ceo: { root: 'Meridian', current: 'CEO 部门 · 收件箱' },
+  code: { root: '代码开发', current: 'Meridian · wt-os-pool' },
+  video: { root: '视频生产', current: '春季发布会 60s' },
+  browser: { root: 'CEO 部门', current: '实时浏览器接管' },
+  roles: { root: 'Meridian', current: '分工矩阵' },
+  engines: { root: 'Meridian', current: '引擎与算力' },
+  cleanup: { root: 'Meridian', current: '清理与缓存' },
+};
 
 export function App() {
   const bridge = detectBridgeMode();
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [nav, setNav] = useState<NavSection>('video');
+  const [fixture] = useState<WorkspaceFixtures>(() => createWorkspaceFixtures());
   const [state, setState] = useState(() => createInitialPreviewState());
-  const [activeThreadId, setActiveThreadId] = useState<string>('thr_vid_main');
-  const [focusedVideoNodeId, setFocusedVideoNodeId] = useState<string | null>('comp_main_60s');
-  const [focusLabel, setFocusLabel] = useState<string | null>('主合成 · comp_main_60s');
+
+  /* ---------- shell state ---------- */
+  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [space, setSpace] = useState<SpaceId>('ceo');
+  const [rtab, setRtab] = useState<RightTabId>('overview');
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [leftCompact, setLeftCompact] = useState(false);
+  const [lang, setLang] = useState<'en' | 'zh'>('zh');
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  /* ---------- left rail ---------- */
+  const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>('wt-os-pool');
+  const [activeVideoProjectId, setActiveVideoProjectId] = useState<string>(
+    fixture.video.projectId,
+  );
+  const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>(
+    fixture.leftRail.codeProjects.filter((g) => g.defaultExpanded).map((g) => g.id),
+  );
+
+  /* ---------- CEO inbox ---------- */
+  const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, string>>({});
+  const [runningTaskIds, setRunningTaskIds] = useState<string[]>(
+    fixture.ceo.running.filter((t) => t.state === 'running').map((t) => t.id),
+  );
+  const [ceoQueue, setCeoQueue] = useState<ComposerQueueItem[]>([
+    { id: 'q_seed', text: fixture.ceo.queueSeed },
+  ]);
+  const [codeQueue, setCodeQueue] = useState<ComposerQueueItem[]>([]);
+  const [assistantQueue, setAssistantQueue] = useState<ComposerQueueItem[]>([]);
+  const [model, setModel] = useState('gpt-5.4');
+  const [effort, setEffort] = useState('High');
+  const [route, setRoute] = useState('@自动矩阵');
+  const [ceoLog, setCeoLog] = useState<string[]>([]);
+  const [codeLog, setCodeLog] = useState<string[]>([]);
+
+  /* ---------- browser ---------- */
+  const [browserState, setBrowserState] = useState<BrowserState>('paused_handoff');
+  const [captureCount, setCaptureCount] = useState(0);
+
+  /* ---------- code studio ---------- */
+  const [revertedPaths, setRevertedPaths] = useState<string[]>([]);
+
+  /* ---------- video studio ---------- */
+  const [videoMode, setVideoMode] = useState<VideoModeTab>('canvas');
+  const [focusedVideoNodeId, setFocusedVideoNodeId] = useState<string>('main_cut');
+  const [zoomPct, setZoomPct] = useState(63);
+  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  const [inspectorParams, setInspectorParams] = useState<Record<string, string>>({
+    resolution: '1920 × 1080',
+    fps: '30 fps',
+    duration: '00:08.0',
+    audio: '48 kHz 双声道',
+  });
+  const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
+
+  /* ---------- right rail: quota / history / live ---------- */
+  const [quotaAccountId, setQuotaAccountId] = useState(fixture.quota.accounts[0].id);
+  const [autoWake, setAutoWake] = useState<Record<string, boolean>>({});
+  const [cycleRange, setCycleRange] = useState<CycleRangeId>('month');
+  const [drillColumnId, setDrillColumnId] = useState<string | null>(null);
+  const [ctxExpanded, setCtxExpanded] = useState(false);
+  const [historyView, setHistoryView] = useState<HistoryViewId>('totals');
+  const [historyPeriod, setHistoryPeriod] = useState<HistoryPeriodId>('30d');
+  const [priceSynced, setPriceSynced] = useState(false);
+  const [liveScope, setLiveScope] = useState<LiveScopeId>('all');
+  const [liveSource, setLiveSource] = useState<LiveSourceId>('all');
+  const [liveSearch, setLiveSearch] = useState('');
+  const [stoppedSessionIds, setStoppedSessionIds] = useState<string[]>([]);
+  const [confirmStopId, setConfirmStopId] = useState<string | null>(null);
+
+  /* ---------- system stages ---------- */
+  const [cleanedIds, setCleanedIds] = useState<string[]>([]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  const activeThread =
-    state.threads.find((t) => t.id === activeThreadId) ?? state.threads[0];
-  const childThreads = state.threads.filter(
-    (t) => t.parent_thread_id === activeThread?.id,
-  );
-  const videoWorkspace = state.workspaces.find((w) => w.studio_id === 'video');
-  const codeWorkspace = state.workspaces.find((w) => w.studio_id === 'code');
+  const isVideo = space === 'video';
 
-  const latestCallForThread = state.llmCalls.find(
-    (c) => c.thread_id === activeThread?.id,
+  /* ---------- derived telemetry ---------- */
+  const attribution = useMemo(
+    () => summarizeCostAttribution(state.llmCalls, state.mediaJobs, 'all'),
+    [state.llmCalls, state.mediaJobs, refreshTick],
   );
-  const contextPercent =
-    (INITIAL_CONTEXT_BREAKDOWN.total_tokens / INITIAL_CONTEXT_BREAKDOWN.context_window) * 100;
-  const activeDeliverableCost = state.llmCalls
-    .filter((c) => c.studio_id === activeThread?.studio_id)
-    .reduce((sum, c) => sum + (c.cost_usd ?? 0), 0) +
-    state.mediaJobs
-      .filter((m) => m.studio_id === activeThread?.studio_id)
-      .reduce((sum, m) => sum + (m.cost_usd ?? 0), 0);
+  const liveCostUsd = attribution.company.total_cost_usd + 0.76;
+  const pendingCount = fixture.ceo.approvals.length - Object.keys(resolvedApprovals).length;
+  const parallelCount = runningTaskIds.length;
 
-  const handleSelectNav = (section: NavSection) => {
-    setNav(section);
-    if (section === 'video' || section === 'code') {
-      const matching = state.threads.find((t) => t.studio_id === section && !t.parent_thread_id);
-      if (matching) setActiveThreadId(matching.id);
+  const focusedVideoNode: VideoCanvasNode =
+    fixture.video.nodes.find((n) => n.id === focusedVideoNodeId) ?? fixture.video.nodes[0];
+  const activeVideoProject: VideoProjectEntry =
+    fixture.leftRail.videoProjects.find((p) => p.id === activeVideoProjectId) ??
+    fixture.leftRail.videoProjects[0];
+
+  const cacheBytes =
+    fixture.leftRail.cacheBytes -
+    fixture.cleanup
+      .filter((c) => cleanedIds.includes(c.id))
+      .reduce((sum, c) => sum + c.bytesMb, 0);
+
+  /* ---------- navigation ---------- */
+  const selectSpace = (next: SpaceId) => {
+    setSpace(next);
+    // Video space auto-folds the left rail to the 48px icon strip (manual toggle still wins).
+    setLeftCompact(next === 'video');
+    if (next === 'video') {
+      if (rtab !== 'assistant' && rtab !== 'inspector') setRtab('assistant');
+    } else if (rtab === 'assistant' || rtab === 'inspector') {
+      setRtab('overview');
     }
   };
 
-  const handleSelectThread = (threadId: string) => {
-    setActiveThreadId(threadId);
-    const thr = state.threads.find((t) => t.id === threadId);
-    if (thr && (nav === 'video' || nav === 'code')) {
-      setNav(thr.studio_id);
-    }
+  const handleSelectWorktree = (worktreeId: string, target: SpaceId) => {
+    setActiveWorktreeId(worktreeId);
+    selectSpace(target);
   };
 
-  const handleSwitchLeaf = (threadId: string, leafId: string) => {
-    setState((prev) => ({
-      ...prev,
-      threads: prev.threads.map((t) =>
-        t.id === threadId ? { ...t, active_leaf_id: leafId } : t,
-      ),
-    }));
+  const handleSelectVideoProject = (project: VideoProjectEntry) => {
+    setActiveVideoProjectId(project.id);
+    selectSpace('video');
   };
 
-  const handleCreateThread = (studioId: StudioId, workspaceId: string) => {
-    const id = `thr_${Date.now()}`;
-    const nodeId = `node_${Date.now()}`;
-    const nextThread: ThreadRecord = {
-      id,
-      workspace_id: workspaceId,
-      studio_id: studioId,
-      parent_thread_id: null,
-      role_id: studioId === 'video' ? 'video_director' : 'rust_architect',
-      title: studioId === 'video' ? '新视频并发分支' : '新 Worktree 开发线程',
-      active_leaf_id: nodeId,
-      track:
-        studioId === 'video'
-          ? { track: 'native', pool_id: 'pool_api_sticky', model: 'gpt-5.4', reasoning_effort: 'high' }
-          : {
-              track: 'external_cli',
-              backend: 'codex',
-              pool_id: 'pool_codex_oauth',
-              model: 'gpt-6.2-astra',
-              reasoning_effort: 'max',
-            },
-      ext_session_id: null,
-      isolation_ref: studioId === 'code' ? `wt-${id.slice(-4)}` : workspaceId,
-      status: 'idle',
-      archived: false,
-      created_at_ms: Date.now(),
-      updated_at_ms: Date.now(),
-    };
-    const seedNode: ThreadNode = {
-      id: nodeId,
-      thread_id: id,
-      parent_node_id: null,
-      turn_seq: 1,
-      kind: 'message',
-      payload: {
-        role: 'assistant',
-        text:
-          studioId === 'video'
-            ? '已创建独立视频工作流线程，请下达指令或点击画布节点锁定焦点。'
-            : '已分配独立 Git Worktree 线程，可下达代码重构或审查任务。',
-      },
-      created_at_ms: Date.now(),
-    };
-    setState((prev) => ({
-      ...prev,
-      threads: [nextThread, ...prev.threads],
-      nodes: [...prev.nodes, seedNode],
-    }));
-    setActiveThreadId(id);
-    setNav(studioId);
-  };
-
-  const handleSendTurn = (text: string, imageNames: string[]) => {
-    if (!activeThread) return;
-    const now = Date.now();
-    const userNodeId = `node_u_${now}`;
-    const assistantNodeId = `node_a_${now + 1}`;
-    const userNode: ThreadNode = {
-      id: userNodeId,
-      thread_id: activeThread.id,
-      parent_node_id: activeThread.active_leaf_id,
-      turn_seq: 3,
-      kind: 'message',
-      payload: {
-        role: 'user',
-        text: text || '(仅参考图片)',
-        image_names: imageNames,
-        focus_label: focusLabel ?? undefined,
-      },
-      created_at_ms: now,
-    };
-    const assistantNode: ThreadNode = {
-      id: assistantNodeId,
-      thread_id: activeThread.id,
-      parent_node_id: userNodeId,
-      turn_seq: 3,
-      kind: 'message',
-      payload: {
-        role: 'assistant',
-        text: bridge.kernelConnected
-          ? '已派发至 Rust AgentRuntime 执行。'
-          : '【预览回执】指令已进入本分支前缀链；待 MSVC + Tauri 内核连接后将直接驱动 Track A / Track B 实时流式执行。',
-        track_label:
-          activeThread.track.track === 'native'
-            ? `Track A · ${activeThread.track.model}`
-            : `Track B · ${activeThread.track.backend}`,
-        cost_usd: 0,
-        tokens_summary: '预览模拟回执（未计入 CFO 账本）',
-      },
-      created_at_ms: now + 1,
-    };
-    setState((prev) => ({
-      ...prev,
-      nodes: [...prev.nodes, userNode, assistantNode],
-      threads: prev.threads.map((t) =>
-        t.id === activeThread.id
-          ? { ...t, active_leaf_id: assistantNodeId, updated_at_ms: now }
-          : t,
-      ),
-    }));
-  };
-
-  const handleForkFromNode = (nodeId: string) => {
-    if (!activeThread) return;
-    const newId = `thr_fork_${Date.now()}`;
-    const { forkedThread, clonedNodes } = forkNodesFrom(
-      activeThread,
-      state.nodes,
-      nodeId,
-      newId,
-      `${activeThread.title} (分支)`,
-      Date.now(),
+  const handleToggleProject = (projectId: string) => {
+    setExpandedProjectIds((prev) =>
+      prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
     );
-    setState((prev) => ({
-      ...prev,
-      threads: [forkedThread, ...prev.threads],
-      nodes: [...prev.nodes, ...clonedNodes],
-    }));
-    setActiveThreadId(newId);
   };
 
-  const handleSwitchTrack = (nextTrack: ExecutionTrack) => {
-    if (!activeThread) return;
+  const handleToggleLeftCompact = () => {
+    setLeftCompact((v) => !v);
+  };
+
+  /* ---------- queue / send ---------- */
+  const pushMessage = (target: 'ceo' | 'code', text: string) => {
+    const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    const entry = `${stamp} · ${text}`;
+    if (target === 'ceo') setCeoLog((prev) => [...prev, entry]);
+    else setCodeLog((prev) => [...prev, entry]);
+  };
+
+  const handleCeoSend = (text: string) => {
+    pushMessage('ceo', `已派发 · ${model} · ${effort} · ${route} · ${text}`);
+    setCeoQueue((prev) => prev.slice(1));
+  };
+
+  const handleCodeSend = (text: string) => {
+    pushMessage('code', `已派发至 ${activeWorktreeId ?? 'wt-os-pool'} · ${model} · ${text}`);
+    setCodeQueue((prev) => prev.slice(1));
+  };
+
+  /* ---------- assistant ---------- */
+  const handleAssistantSend = (text: string) => {
     const now = Date.now();
-    const handoffId = `node_ho_${now}`;
-    const handoffNode: ThreadNode = {
-      id: handoffId,
-      thread_id: activeThread.id,
-      parent_node_id: activeThread.active_leaf_id,
-      turn_seq: 3,
-      kind: 'handoff',
-      payload: {
-        role: 'system_handoff',
-        text: `CanonicalTranscript Handoff：已切换执行轨道至 ${
-          nextTrack.track === 'native'
-            ? `Track A NativeLoop (${nextTrack.model})`
-            : `Track B ${nextTrack.backend} (${nextTrack.model ?? 'default'})`
-        }，保留当前焦点与完整前缀记忆。`,
-      },
-      created_at_ms: now,
-    };
-    setState((prev) => ({
+    setAssistantMessages((prev) => [
       ...prev,
-      nodes: [...prev.nodes, handoffNode],
-      threads: prev.threads.map((t) =>
-        t.id === activeThread.id
-          ? { ...t, track: nextTrack, active_leaf_id: handoffId, updated_at_ms: now }
-          : t,
-      ),
-    }));
+      { id: `am_u_${now}`, role: 'user', text },
+      {
+        id: `am_a_${now + 1}`,
+        role: 'assistant',
+        text: `已带入「${focusedVideoNode.label}」上下文：${focusedVideoNode.summary}。指令已排队至视频导演。`,
+      },
+    ]);
   };
 
-  const handleFocusVideoNode = (node: VideoSceneNode) => {
+  const handleAssistantSuggestion = (text: string) => {
+    setAssistantQueue((prev) => [...prev, { id: `aq_${Date.now()}`, text }]);
+  };
+
+  /* ---------- video ---------- */
+  const handleFocusNode = (node: VideoCanvasNode) => {
     setFocusedVideoNodeId(node.id);
-    setFocusLabel(node.label);
+    if (node.id === 'main_cut') {
+      setInspectorParams((prev) => ({ ...prev, duration: '00:08.0' }));
+    }
   };
 
   const handleTriggerExport = () => {
@@ -247,218 +225,339 @@ export function App() {
     });
   };
 
+  /* ---------- systems ---------- */
+  const handleChangeRoute = (roleId: string, poolId: string) => {
+    if (!poolId) return;
+    setState((prev) => {
+      const exists = prev.roleRoutes.some((r: RoleRoute) => r.role_id === roleId);
+      const roleRoutes = exists
+        ? prev.roleRoutes.map((r: RoleRoute) =>
+            r.role_id === roleId ? { ...r, primary_pool_id: poolId } : r,
+          )
+        : [
+            ...prev.roleRoutes,
+            {
+              role_id: roleId,
+              studio_id: 'code' as const,
+              primary_pool_id: poolId,
+              fallback_pool_ids: [],
+            },
+          ];
+      return { ...prev, roleRoutes };
+    });
+  };
+
+  const handleToggleEndpoint = (id: string) => {
+    setState((prev) => ({
+      ...prev,
+      endpoints: prev.endpoints.map((ep: PoolEndpoint) =>
+        ep.id === id ? { ...ep, enabled: !ep.enabled } : ep,
+      ),
+    }));
+  };
+
+  const handleSimulateCooldown = (id: string) => {
+    setState((prev) => ({
+      ...prev,
+      endpoints: prev.endpoints.map((ep: PoolEndpoint) => {
+        if (ep.id !== id) return ep;
+        const active = !!ep.cooldown_until_ms && ep.cooldown_until_ms > Date.now();
+        return {
+          ...ep,
+          cooldown_until_ms: active ? null : Date.now() + 60_000,
+          cooldown_reason: active ? null : '429 rate limit',
+        };
+      }),
+    }));
+  };
+
+  const handleChangeStrategy = (poolId: string, strategy: RoutingStrategy) => {
+    setState((prev) => ({
+      ...prev,
+      poolStrategies: { ...prev.poolStrategies, [poolId]: strategy },
+    }));
+  };
+
+  const handleAddEndpoint = (baseUrl: string, modelName: string) => {
+    setState((prev) => ({
+      ...prev,
+      endpoints: [
+        ...prev.endpoints,
+        {
+          id: `ep_custom_${Date.now().toString().slice(-4)}`,
+          pool_id: 'pool_api_sticky',
+          endpoint_kind: {
+            kind: 'llm_api',
+            protocol: 'openai_completions',
+            base_url: baseUrl,
+          },
+          credential_ref: 'keychain:meridian/custom',
+          models: [modelName],
+          weight: 80,
+          max_concurrency: 4,
+          enabled: true,
+          active_permits: 0,
+          avg_latency_ms: 400,
+        },
+      ],
+    }));
+  };
+
+  const poolOptions = Array.from(new Set(state.endpoints.map((e) => e.pool_id)));
+
+  const crumb = CRUMBS[space];
+
   return (
-    <div className="meridian-app">
-      {/* Top Bar: Global CEO Attention Queue + Status Capsule */}
-      <header className="meridian-topbar">
-        <AttentionBar
-          items={state.attentions}
-          onResolve={(id, decision, note) => {
-            setState((prev) => ({
-              ...prev,
-              attentions: prev.attentions.map((a) =>
-                a.id === id
-                  ? { ...a, status: 'resolved', resolution: { decision, note } }
-                  : a,
-              ),
-            }));
-          }}
-          onJumpThread={(threadId, studioId) => {
-            setActiveThreadId(threadId);
-            setNav(studioId);
-          }}
-        />
-        <StatusCapsule
-          track={activeThread?.track}
-          contextPercent={contextPercent}
-          tokPerSec={latestCallForThread?.stream_tok_per_sec ?? null}
-          deliverableCostUsd={activeDeliverableCost}
-          kernelConnected={bridge.kernelConnected}
-        />
-      </header>
+    <div className="app-frame">
+      <TitleBar
+        crumbRoot={crumb.root}
+        crumbCurrent={crumb.current}
+        parallelCount={parallelCount}
+        pendingCount={pendingCount}
+        costUsd={liveCostUsd}
+        theme={theme}
+        rightCollapsed={rightCollapsed}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onToggleRight={() => setRightCollapsed((v) => !v)}
+        onOpenInbox={() => selectSpace('ceo')}
+      />
 
-      {/* Main 3-Pane Body */}
-      <div className="meridian-body">
-        <NavRail
-          active={nav}
-          onSelect={handleSelectNav}
-          theme={theme}
-          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-          kernelConnected={bridge.kernelConnected}
-        />
-
-        <ThreadTree
-          workspaces={state.workspaces}
-          threads={state.threads}
-          nodes={state.nodes}
-          activeThreadId={activeThread?.id ?? ''}
-          onSelectThread={handleSelectThread}
-          onSwitchLeaf={handleSwitchLeaf}
-          onCreateThread={handleCreateThread}
+      <div
+        className={[
+          'workspace-grid',
+          isVideo ? 'is-video' : '',
+          !leftCompact ? 'left-expanded' : '',
+          rightCollapsed ? 'right-collapsed' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      >
+        <LeftRail
+          fixture={fixture.leftRail}
+          activeSpace={space}
+          activeWorktreeId={activeWorktreeId}
+          activeVideoProjectId={activeVideoProjectId}
+          compact={leftCompact}
+          expandedProjectIds={expandedProjectIds}
+          cacheBytes={cacheBytes}
+          onSelectSpace={selectSpace}
+          onSelectWorktree={handleSelectWorktree}
+          onSelectVideoProject={handleSelectVideoProject}
+          onToggleProject={handleToggleProject}
+          onToggleCompact={handleToggleLeftCompact}
+          onNewVideoProject={() => selectSpace('video')}
+          onNewWorktree={() => selectSpace('code')}
         />
 
-        <main className="main-stage">
-          {nav === 'video' && (
+        <main className="center-stage">
+          {space === 'ceo' && (
+            <CeoInboxStage
+              fixture={fixture.ceo}
+              resolvedApprovals={resolvedApprovals}
+              runningTaskIds={runningTaskIds}
+              queue={ceoQueue}
+              model={model}
+              effort={effort}
+              route={route}
+              modelOptions={fixture.modelOptions}
+              effortOptions={fixture.effortOptions}
+              routeOptions={fixture.routeOptions}
+              parallelCount={parallelCount}
+              pendingCount={pendingCount}
+              liveCostUsd={liveCostUsd}
+              onResolveApproval={(id, decision) =>
+                setResolvedApprovals((prev) => ({ ...prev, [id]: decision }))
+              }
+              onOpenSpace={selectSpace}
+              onToggleRunning={(id) =>
+                setRunningTaskIds((prev) =>
+                  prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+                )
+              }
+              onSend={handleCeoSend}
+              onAddQueue={(text) =>
+                setCeoQueue((prev) => [...prev, { id: `cq_${Date.now()}`, text }])
+              }
+              onRemoveQueue={(id) => setCeoQueue((prev) => prev.filter((q) => q.id !== id))}
+              onChangeModel={setModel}
+              onChangeEffort={setEffort}
+              onChangeRoute={setRoute}
+            />
+          )}
+
+          {space === 'browser' && (
+            <BrowserTakeoverStage
+              fixture={fixture.ceo.browser}
+              state={browserState}
+              captureCount={captureCount}
+              onChangeState={setBrowserState}
+              onContinue={() => setBrowserState('agent')}
+              onCapture={() => setCaptureCount((n) => n + 1)}
+              onOpenSpace={selectSpace}
+            />
+          )}
+
+          {space === 'code' && (
+            <CodeStudioStage
+              fixture={fixture.code}
+              diffs={fixture.codeDiffs}
+              revertedPaths={revertedPaths}
+              queue={codeQueue}
+              model={model}
+              effort={effort}
+              route={route}
+              modelOptions={fixture.modelOptions}
+              effortOptions={fixture.effortOptions}
+              routeOptions={fixture.routeOptions}
+              onRevertFile={(p) => setRevertedPaths((prev) => [...prev, p])}
+              onRestoreFile={(p) => setRevertedPaths((prev) => prev.filter((x) => x !== p))}
+              onMergeFile={(p) => pushMessage('code', `已合入主分支 · ${p}`)}
+              onSend={handleCodeSend}
+              onAddQueue={(text) =>
+                setCodeQueue((prev) => [...prev, { id: `kq_${Date.now()}`, text }])
+              }
+              onRemoveQueue={(id) => setCodeQueue((prev) => prev.filter((q) => q.id !== id))}
+              onChangeModel={setModel}
+              onChangeEffort={setEffort}
+              onChangeRoute={setRoute}
+            />
+          )}
+
+          {space === 'video' && (
             <VideoStudioStage
-              workspace={videoWorkspace}
-              sceneNodes={state.videoNodes}
-              leases={state.leases}
+              fixture={fixture.video}
+              project={activeVideoProject}
+              mode={videoMode}
               focusedNodeId={focusedVideoNodeId}
+              zoomPct={zoomPct}
+              drawerCollapsed={drawerCollapsed}
               renderLimit={state.renderLimit}
               renderActive={state.renderActive}
               renderQueued={state.renderQueued}
-              onFocusNode={handleFocusVideoNode}
+              leases={state.leases}
+              onChangeMode={setVideoMode}
+              onFocusNode={handleFocusNode}
+              onChangeZoom={setZoomPct}
+              onToggleDrawer={() => setDrawerCollapsed((v) => !v)}
               onTriggerExport={handleTriggerExport}
             />
           )}
-          {nav === 'code' && (
-            <CodeStudioStage
-              workspace={codeWorkspace}
-              diffs={state.codeDiffs}
-              onRevertFile={(worktreeId, filePath) => {
-                setState((prev) => ({
-                  ...prev,
-                  codeDiffs: prev.codeDiffs.map((d) =>
-                    d.worktree_id === worktreeId && d.file_path === filePath
-                      ? { ...d, status: 'reverted' }
-                      : d,
-                  ),
-                }));
-              }}
-              onFocusFile={(filePath) => setFocusLabel(filePath)}
+
+          {space === 'roles' && (
+            <RolesStage
+              roles={fixture.roles}
+              routes={state.roleRoutes}
+              onChangeRoute={handleChangeRoute}
+              poolOptions={poolOptions}
             />
-          )}
-          {nav === 'pools' && (
-            <PoolsPage
-              endpoints={state.endpoints}
-              roleRoutes={state.roleRoutes}
-              poolStrategies={state.poolStrategies}
-              quotaCycles={state.quotaCycles}
-              autoWakeEnabled={state.autoWakeEnabled}
-              onToggleEndpoint={(id) => {
-                setState((prev) => ({
-                  ...prev,
-                  endpoints: prev.endpoints.map((ep) =>
-                    ep.id === id ? { ...ep, enabled: !ep.enabled } : ep,
-                  ),
-                }));
-              }}
-              onSimulateCooldown={(id) => {
-                setState((prev) => ({
-                  ...prev,
-                  endpoints: prev.endpoints.map((ep) => {
-                    if (ep.id !== id) return ep;
-                    const active = ep.cooldown_until_ms && ep.cooldown_until_ms > Date.now();
-                    return {
-                      ...ep,
-                      cooldown_until_ms: active ? null : Date.now() + 60_000,
-                      cooldown_reason: active ? null : '429 rate limit',
-                    };
-                  }),
-                }));
-              }}
-              onChangeStrategy={(poolId, strategy: RoutingStrategy) => {
-                setState((prev) => ({
-                  ...prev,
-                  poolStrategies: { ...prev.poolStrategies, [poolId]: strategy },
-                }));
-              }}
-              onToggleAutoWake={() =>
-                setState((prev) => ({ ...prev, autoWakeEnabled: !prev.autoWakeEnabled }))
-              }
-              onAddApiEndpoint={(baseUrl, model) => {
-                setState((prev) => ({
-                  ...prev,
-                  endpoints: [
-                    ...prev.endpoints,
-                    {
-                      id: `ep_custom_${Date.now().toString().slice(-4)}`,
-                      pool_id: 'pool_api_sticky',
-                      endpoint_kind: {
-                        kind: 'llm_api',
-                        protocol: 'openai_completions',
-                        base_url: baseUrl,
-                      },
-                      credential_ref: 'keychain:meridian/custom',
-                      models: [model],
-                      weight: 80,
-                      max_concurrency: 4,
-                      enabled: true,
-                      active_permits: 0,
-                      avg_latency_ms: 400,
-                    },
-                  ],
-                }));
-              }}
-            />
-          )}
-          {nav === 'cfo' && (
-            <CfoPage
-              llmCalls={state.llmCalls}
-              mediaJobs={state.mediaJobs}
-              quotaCycles={state.quotaCycles}
-              contextBreakdown={INITIAL_CONTEXT_BREAKDOWN}
-            />
-          )}
-          {nav === 'sop' && (
-            <SopPage workflows={state.workflows} sopMethods={state.sopMethods} />
           )}
 
-          {/* Footer status note */}
-          <div
-            className="mono"
-            style={{
-              marginTop: 'auto',
-              padding: '6px 16px',
-              borderTop: '1px solid var(--vw-line-1)',
-              fontSize: 10,
-              color: 'var(--vw-text-3)',
-              display: 'flex',
-              justifyContent: 'space-between',
-            }}
-          >
-            <span>Meridian OS v0.1.0 · {bridge.kernelConnected ? 'Tauri IPC' : 'Web Preview'}</span>
-            <span>当前部门累计 {formatUsd(activeDeliverableCost)}</span>
-          </div>
+          {space === 'engines' && (
+            <EnginesStage
+              endpoints={state.endpoints}
+              strategies={state.poolStrategies}
+              onToggleEndpoint={handleToggleEndpoint}
+              onSimulateCooldown={handleSimulateCooldown}
+              onChangeStrategy={handleChangeStrategy}
+              onAddEndpoint={handleAddEndpoint}
+            />
+          )}
+
+          {space === 'cleanup' && (
+            <CleanupStage
+              items={fixture.cleanup}
+              cleanedIds={cleanedIds}
+              onClean={(id) => setCleanedIds((prev) => [...prev, id])}
+            />
+          )}
+
+          {(ceoLog.length > 0 || codeLog.length > 0) && (
+            <div
+              className="mono"
+              style={{
+                flex: 'none',
+                borderTop: '1px solid var(--line)',
+                padding: '5px 20px',
+                fontSize: 11,
+                color: 'var(--dim)',
+                maxHeight: 54,
+                overflowY: 'auto',
+              }}
+            >
+              {(space === 'code' ? codeLog : ceoLog).slice(-3).map((line, i) => (
+                <div key={i}>{line}</div>
+              ))}
+            </div>
+          )}
         </main>
 
-        <CommandStream
-          thread={activeThread}
-          childThreads={childThreads}
-          nodes={state.nodes}
-          followups={state.followups}
-          focusLabel={focusLabel}
-          onClearFocus={() => setFocusLabel(null)}
-          onSendTurn={handleSendTurn}
-          onEnqueueFollowup={(text) => {
-            if (!activeThread) return;
-            setState((prev) => ({
-              ...prev,
-              followups: [
-                ...prev.followups,
-                { id: `fu_${Date.now()}`, thread_id: activeThread.id, text, created_at_ms: Date.now() },
-              ],
-            }));
+        <RightTelemetryRail
+          fixture={fixture}
+          activeTab={rtab}
+          isVideo={isVideo}
+          lang={lang}
+          overview={fixture.overview}
+          quota={fixture.quota}
+          quotaAccountId={quotaAccountId}
+          autoWake={autoWake}
+          cycleRange={cycleRange}
+          drillColumnId={drillColumnId}
+          ctxExpanded={ctxExpanded}
+          historyView={historyView}
+          historyPeriod={historyPeriod}
+          priceSynced={priceSynced}
+          liveScope={liveScope}
+          liveSource={liveSource}
+          liveSearch={liveSearch}
+          stoppedSessionIds={stoppedSessionIds}
+          confirmStopId={confirmStopId}
+          focusedVideoNode={focusedVideoNode}
+          inspectorParams={inspectorParams}
+          assistantMessages={assistantMessages}
+          assistantQueue={assistantQueue}
+          onSelectTab={setRtab}
+          onToggleLang={setLang}
+          onRefresh={() => setRefreshTick((n) => n + 1)}
+          onSelectAccount={setQuotaAccountId}
+          onToggleWake={(poolId) =>
+            setAutoWake((prev) => ({ ...prev, [poolId]: !prev[poolId] }))
+          }
+          onChangeCycleRange={(r) => {
+            setCycleRange(r);
+            setDrillColumnId(null);
           }}
-          onRemoveFollowup={(id) => {
-            setState((prev) => ({
-              ...prev,
-              followups: prev.followups.filter((f) => f.id !== id),
-            }));
+          onDrill={setDrillColumnId}
+          onToggleCtx={() => setCtxExpanded((v) => !v)}
+          onChangeHistoryView={setHistoryView}
+          onChangeHistoryPeriod={setHistoryPeriod}
+          onSyncPrice={() => setPriceSynced(true)}
+          onChangeLiveScope={setLiveScope}
+          onChangeLiveSource={setLiveSource}
+          onChangeLiveSearch={setLiveSearch}
+          onAskStop={setConfirmStopId}
+          onConfirmStop={(id) => {
+            setStoppedSessionIds((prev) => [...prev, id]);
+            setConfirmStopId(null);
           }}
-          onForkFromNode={handleForkFromNode}
-          onSwitchTrack={handleSwitchTrack}
-          onCancelThread={() => {
-            if (!activeThread) return;
-            setState((prev) => ({
-              ...prev,
-              threads: prev.threads.map((t) =>
-                t.id === activeThread.id ? { ...t, status: 'idle' } : t,
-              ),
-            }));
+          onOpenSpace={selectSpace}
+          onDirectRun={() => {
+            setStoppedSessionIds([]);
+            setConfirmStopId(null);
           }}
+          onAssistantSend={handleAssistantSend}
+          onAssistantSuggestion={handleAssistantSuggestion}
+          onRemoveAssistantQueue={(id) =>
+            setAssistantQueue((prev) => prev.filter((q) => q.id !== id))
+          }
+          onChangeInspectorParam={(key, value) =>
+            setInspectorParams((prev) => ({ ...prev, [key]: value }))
+          }
         />
       </div>
+
+      <span className="sr-only" aria-live="polite">
+        {bridge.kernelConnected ? 'Tauri 内核已连接' : '预览模式'}
+      </span>
     </div>
   );
 }

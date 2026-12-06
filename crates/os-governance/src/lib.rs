@@ -25,7 +25,12 @@ pub trait LeaseManager: Send + Sync {
         studio_id: &str,
         ttl_ms: i64,
     ) -> Result<ResourceLease, OsError>;
-    async fn heartbeat(&self, lease_key: &str, holder_thread: &str, ttl_ms: i64) -> Result<(), OsError>;
+    async fn heartbeat(
+        &self,
+        lease_key: &str,
+        holder_thread: &str,
+        ttl_ms: i64,
+    ) -> Result<(), OsError>;
     async fn release(&self, lease_key: &str, holder_thread: &str) -> Result<(), OsError>;
     async fn release_all_for_thread(&self, holder_thread: &str) -> Result<usize, OsError>;
 }
@@ -76,3 +81,31 @@ pub struct RoleRoute {
     pub primary_pool_id: String,
     pub fallback_pool_ids: Vec<String>,
 }
+
+pub mod attention;
+pub mod lease;
+pub mod route;
+pub mod sop;
+pub mod util;
+pub mod workflow;
+
+pub use attention::{ATTENTION_STATUS_PENDING, ATTENTION_STATUS_RESOLVED, SqliteAttentionQueue};
+pub use lease::{
+    DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, LEASE_DEFAULT_TTL_MS,
+    LEASE_HEARTBEAT_INTERVAL_MS, SqliteLeaseManager,
+};
+pub use route::SqliteRoleRouteTable;
+pub use sop::{
+    RedactedText, SopCommitPreview, SopCommitResult, SopDiffSummary, SopDistiller, SopDraft,
+    SopLineChange, SopLineDiff, SopMethod, SopMethodRecord,
+};
+pub use util::{current_time_ms, now_ms};
+pub use workflow::{
+    GateEvaluationRequest, GateEvaluator, GateSpec, LivePlan, MAX_LIVE_PLAN_STEPS,
+    MIN_LIVE_PLAN_STEPS, WORKFLOW_STEP_BLOCKED, WORKFLOW_STEP_DONE, WORKFLOW_STEP_IN_PROGRESS,
+    WORKFLOW_STEP_PENDING, WorkflowEngine, WorkflowRecord, WorkflowState, WorkflowStep,
+    evaluate_gate_decision, validate_live_plan, validate_workflow_record,
+};
+
+#[cfg(test)]
+mod tests;

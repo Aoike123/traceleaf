@@ -1,0 +1,39 @@
+{
+  "parent_generation": 0,
+  "locale": "zh-CN",
+  "project_root": "D:\\Code\\Agent\\Meridian",
+  "change_id": "406f24dc-bcde-4ea2-8ddb-53a34c33220e",
+  "mode": "anchor",
+  "panels": [
+    "P1",
+    "P2",
+    "P5"
+  ],
+  "auto": false,
+  "max_rounds": 3,
+  "round_index": 1,
+  "stop_gate": {
+    "mode": "average",
+    "threshold": 9.5
+  },
+  "profile": {
+    "schema_version": "2.0",
+    "fixture_tier": "tier0",
+    "fixture_lanes": {
+      "parallel": [],
+      "serial": []
+    },
+    "fast_gate_cmds": [],
+    "final_gate_cmds": [],
+    "redlines": [],
+    "shared_globs": [
+      "**/tokens*",
+      "**/theme*",
+      "**/base-style*",
+      "**/global*.css",
+      "**/styles/**",
+      "**/primitives/**"
+    ],
+    "dirty_baseline_snapshot": []
+  }
+}

@@ -1,0 +1,312 @@
+//! Role/studio routing and fallback chains backed by `role_routes`.
+//!
+//! `primary_track_json` stores the primary pool id as a JSON string and
+//! `fallback_chain_json` stores an ordered JSON array of pool ids. Readers also
+//! accept object forms such as `{ "pool_id": "..." }` for forward
+//! compatibility.
+
+use std::collections::HashSet;
+
+use os_core::OsError;
+use os_db::OsDb;
+use serde_json::Value;
+
+use crate::RoleRoute;
+
+const UPSERT_ROUTE_SQL: &str = r#"
+INSERT INTO role_routes
+    (role_id, studio_id, primary_track_json, fallback_chain_json, updated_at_ms)
+VALUES
+    (?1, ?2, ?3, ?4, ?5)
+ON CONFLICT(role_id, studio_id) DO UPDATE SET
+    primary_track_json = excluded.primary_track_json,
+    fallback_chain_json = excluded.fallback_chain_json,
+    updated_at_ms = excluded.updated_at_ms
+"#;
+
+#[derive(Clone)]
+pub struct SqliteRoleRouteTable {
+    db: OsDb,
+}
+
+impl SqliteRoleRouteTable {
+    pub fn new(db: OsDb) -> Self {
+        Self { db }
+    }
+
+    pub fn open(db: OsDb) -> Self {
+        Self::new(db)
+    }
+
+    pub fn db(&self) -> &OsDb {
+        &self.db
+    }
+
+    pub fn upsert(&self, route: &RoleRoute) -> Result<(), OsError> {
+        validate_route(route)?;
+
+        let primary_track_json = serde_json::to_string(&route.primary_pool_id)
+            .map_err(|error| OsError::InvalidArgument(format!("ROLE_ROUTE_PRIMARY: {error}")))?;
+        let fallback_chain_json = serde_json::to_string(&route.fallback_pool_ids)
+            .map_err(|error| OsError::InvalidArgument(format!("ROLE_ROUTE_FALLBACK: {error}")))?;
+        let updated_at_ms = crate::util::now_ms();
+
+        self.db
+            .with_conn(|conn| {
+                conn.execute(
+                    UPSERT_ROUTE_SQL,
+                    (
+                        route.role_id.as_str(),
+                        route.studio_id.as_str(),
+                        primary_track_json.as_str(),
+                        fallback_chain_json.as_str(),
+                        updated_at_ms,
+                    ),
+                )?;
+                Ok(())
+            })
+            .map_err(OsError::from)?;
+
+        Ok(())
+    }
+
+    pub fn set(&self, route: &RoleRoute) -> Result<(), OsError> {
+        self.upsert(route)
+    }
+
+    pub fn save(&self, route: &RoleRoute) -> Result<(), OsError> {
+        self.upsert(route)
+    }
+
+    pub fn get(&self, role_id: &str, studio_id: &str) -> Result<Option<RoleRoute>, OsError> {
+        if role_id.trim().is_empty() || studio_id.trim().is_empty() {
+            return Err(OsError::InvalidArgument(
+                "role_id and studio_id must not be empty".to_string(),
+            ));
+        }
+
+        let stored = self
+            .db
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT primary_track_json, fallback_chain_json \
+                     FROM role_routes WHERE role_id = ?1 AND studio_id = ?2",
+                )?;
+                let mut rows = statement.query((role_id, studio_id))?;
+                if let Some(row) = rows.next()? {
+                    Ok(Some((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                } else {
+                    Ok(None)
+                }
+            })
+            .map_err(OsError::from)?;
+
+        match stored {
+            Some((primary, fallback)) => Ok(Some(RoleRoute {
+                role_id: role_id.to_string(),
+                studio_id: studio_id.to_string(),
+                primary_pool_id: parse_primary_track(&primary)?,
+                fallback_pool_ids: parse_fallback_chain(&fallback)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub fn load(&self, role_id: &str, studio_id: &str) -> Result<Option<RoleRoute>, OsError> {
+        self.get(role_id, studio_id)
+    }
+
+    pub fn routes_for_studio(&self, studio_id: &str) -> Result<Vec<RoleRoute>, OsError> {
+        self.list_for_studio(studio_id)
+    }
+
+    pub fn list_for_studio(&self, studio_id: &str) -> Result<Vec<RoleRoute>, OsError> {
+        if studio_id.trim().is_empty() {
+            return Err(OsError::InvalidArgument(
+                "studio_id must not be empty".to_string(),
+            ));
+        }
+
+        let stored = self
+            .db
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT role_id, primary_track_json, fallback_chain_json \
+                     FROM role_routes WHERE studio_id = ?1 ORDER BY role_id ASC",
+                )?;
+                let mut rows = statement.query((studio_id,))?;
+                let mut routes = Vec::new();
+                while let Some(row) = rows.next()? {
+                    routes.push((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ));
+                }
+                Ok(routes)
+            })
+            .map_err(OsError::from)?;
+
+        stored
+            .into_iter()
+            .map(
+                |(role_id, primary, fallback)| -> Result<RoleRoute, OsError> {
+                    Ok(RoleRoute {
+                        role_id,
+                        studio_id: studio_id.to_string(),
+                        primary_pool_id: parse_primary_track(&primary)?,
+                        fallback_pool_ids: parse_fallback_chain(&fallback)?,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    pub fn list_all(&self) -> Result<Vec<RoleRoute>, OsError> {
+        let stored = self
+            .db
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT role_id, studio_id, primary_track_json, fallback_chain_json \
+                     FROM role_routes ORDER BY studio_id ASC, role_id ASC",
+                )?;
+                let mut rows = statement.query(())?;
+                let mut routes = Vec::new();
+                while let Some(row) = rows.next()? {
+                    routes.push((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ));
+                }
+                Ok(routes)
+            })
+            .map_err(OsError::from)?;
+
+        stored
+            .into_iter()
+            .map(
+                |(role_id, studio_id, primary, fallback)| -> Result<RoleRoute, OsError> {
+                    Ok(RoleRoute {
+                        role_id,
+                        studio_id,
+                        primary_pool_id: parse_primary_track(&primary)?,
+                        fallback_pool_ids: parse_fallback_chain(&fallback)?,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    pub fn delete(&self, role_id: &str, studio_id: &str) -> Result<bool, OsError> {
+        let changed = self
+            .db
+            .with_conn(|conn| {
+                let changed = conn.execute(
+                    "DELETE FROM role_routes WHERE role_id = ?1 AND studio_id = ?2",
+                    (role_id, studio_id),
+                )?;
+                Ok(changed)
+            })
+            .map_err(OsError::from)?;
+        Ok(changed > 0)
+    }
+
+    pub fn remove(&self, role_id: &str, studio_id: &str) -> Result<bool, OsError> {
+        self.delete(role_id, studio_id)
+    }
+}
+
+fn validate_route(route: &RoleRoute) -> Result<(), OsError> {
+    if route.role_id.trim().is_empty()
+        || route.studio_id.trim().is_empty()
+        || route.primary_pool_id.trim().is_empty()
+    {
+        return Err(OsError::InvalidArgument(
+            "role_id, studio_id and primary_pool_id must not be empty".to_string(),
+        ));
+    }
+
+    let mut fallback_ids = HashSet::new();
+    for fallback in &route.fallback_pool_ids {
+        if fallback.trim().is_empty() {
+            return Err(OsError::InvalidArgument(
+                "fallback_pool_ids must not contain empty ids".to_string(),
+            ));
+        }
+        if !fallback_ids.insert(fallback.as_str()) {
+            return Err(OsError::InvalidArgument(format!(
+                "fallback_pool_ids contains duplicate id `{fallback}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_primary_track(raw: &str) -> Result<String, OsError> {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        // Tolerate a legacy plain-text track id.
+        return Ok(raw.to_string());
+    };
+
+    match value {
+        Value::String(pool_id) => Ok(pool_id),
+        Value::Null => Ok(String::new()),
+        Value::Object(map) => map
+            .get("pool_id")
+            .or_else(|| map.get("primary_pool_id"))
+            .or_else(|| map.get("track_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                OsError::Storage(format!(
+                    "ROLE_ROUTE_PRIMARY_CORRUPT: `{raw}` has no pool id"
+                ))
+            }),
+        _ => Err(OsError::Storage(format!(
+            "ROLE_ROUTE_PRIMARY_CORRUPT: `{raw}` is not a pool id"
+        ))),
+    }
+}
+
+fn parse_fallback_chain(raw: &str) -> Result<Vec<String>, OsError> {
+    let value: Value = serde_json::from_str(raw).map_err(|error| {
+        OsError::Storage(format!("ROLE_ROUTE_FALLBACK_CORRUPT: `{raw}`: {error}"))
+    })?;
+
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::String(pool_id) => Ok(vec![pool_id]),
+        Value::Array(items) => {
+            let mut pool_ids = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(pool_id) => pool_ids.push(pool_id),
+                    Value::Object(map) => {
+                        let pool_id = map
+                            .get("pool_id")
+                            .or_else(|| map.get("id"))
+                            .or_else(|| map.get("pool"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                OsError::Storage(format!(
+                                    "ROLE_ROUTE_FALLBACK_CORRUPT: `{raw}` contains an object without a pool id"
+                                ))
+                            })?;
+                        pool_ids.push(pool_id.to_string());
+                    }
+                    other => {
+                        return Err(OsError::Storage(format!(
+                            "ROLE_ROUTE_FALLBACK_CORRUPT: `{raw}` contains {other}"
+                        )));
+                    }
+                }
+            }
+            Ok(pool_ids)
+        }
+        other => Err(OsError::Storage(format!(
+            "ROLE_ROUTE_FALLBACK_CORRUPT: `{raw}` is {other}, expected an array"
+        ))),
+    }
+}

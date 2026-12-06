@@ -1,0 +1,432 @@
+use super::*;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn seed(db: &OsDb) -> Result<(), DbError> {
+    db.insert_workspace(&Workspace {
+        id: "w".into(),
+        studio_id: "s".into(),
+        root_path: "/project".into(),
+        display_name: "Project".into(),
+        fingerprint: Some("fp".into()),
+        created_at_ms: 1,
+        last_opened_ms: 2,
+    })?;
+    for id in ["a", "b"] {
+        db.insert_thread(&Thread {
+            id: id.into(),
+            workspace_id: "w".into(),
+            studio_id: "s".into(),
+            parent_thread_id: None,
+            role_id: "writer".into(),
+            title: id.into(),
+            active_leaf_id: None,
+            track_json: "{}".into(),
+            ext_session_id: Some("session".into()),
+            isolation_ref: None,
+            status: "active".into(),
+            archived: false,
+            created_at_ms: 3,
+            updated_at_ms: 3,
+        })?;
+    }
+    Ok(())
+}
+
+fn database() -> Result<OsDb, DbError> {
+    let db = OsDb::open_in_memory()?;
+    seed(&db)?;
+    Ok(db)
+}
+
+fn node(id: &str, parent: Option<&str>, seq: i64) -> ThreadNode {
+    ThreadNode {
+        id: id.into(),
+        thread_id: "a".into(),
+        parent_node_id: parent.map(str::to_owned),
+        turn_seq: seq,
+        kind: "message".into(),
+        payload_json: format!("\"{id}\""),
+        created_at_ms: 10 + seq,
+    }
+}
+
+fn call() -> LlmCall {
+    LlmCall {
+        id: "call".into(),
+        dedupe_key: "response".into(),
+        workspace_id: "w".into(),
+        studio_id: "s".into(),
+        thread_id: "a".into(),
+        parent_thread_id: None,
+        deliverable_id: None,
+        workflow_phase: None,
+        purpose: "test".into(),
+        track_kind: "native".into(),
+        pool_id: "p".into(),
+        endpoint_id: "e".into(),
+        model: "m".into(),
+        input_tokens: 100,
+        cache_read_tokens: 12,
+        cache_write_tokens: 3,
+        output_tokens: 25,
+        reasoning_tokens: 7,
+        ttft_ms: Some(1),
+        stream_duration_ms: None,
+        stream_tok_per_sec: None,
+        context_json: Some("{}".into()),
+        cost_usd: None,
+        cost_source: "local".into(),
+        created_at_ms: 15,
+    }
+}
+
+fn attention(id: &str, priority: i64, created_at_ms: i64) -> AttentionItem {
+    AttentionItem {
+        id: id.into(),
+        studio_id: "s".into(),
+        workspace_id: "w".into(),
+        thread_id: "a".into(),
+        kind: "approval".into(),
+        priority,
+        summary: "Approve".into(),
+        payload_json: "{}".into(),
+        status: "pending".into(),
+        created_at_ms,
+        resolved_at_ms: None,
+    }
+}
+
+fn lease(holder: &str, now: i64) -> ResourceLease {
+    ResourceLease {
+        lease_key: "renderer".into(),
+        holder_thread: holder.into(),
+        studio_id: "s".into(),
+        acquired_at_ms: now,
+        heartbeat_at_ms: now,
+        expires_at_ms: now + 30,
+    }
+}
+
+#[test]
+fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbError> {
+    let db = database()?;
+    db.migrate_idempotent()?;
+    assert!(db.relink_workspace("w", "/moved", 99)?);
+    db.migrate_idempotent()?;
+    let project = db.workspace_by_fingerprint("fp")?.unwrap();
+    assert_eq!(
+        (
+            project.id.as_str(),
+            project.root_path.as_str(),
+            project.last_opened_ms
+        ),
+        ("w", "/moved", 99)
+    );
+    assert_eq!(db.thread("a")?.unwrap().workspace_id, project.id);
+    let table_count: i64 = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(table_count, 13);
+    Ok(())
+}
+
+#[test]
+fn forks_copy_only_the_selected_prefix_and_survive_parent_deletion() -> Result<(), DbError> {
+    let db = database()?;
+    let root = node("root", None, 1);
+    let left = node("left", Some("root"), 2);
+    let right = node("right", Some("root"), 2);
+    let tip = node("tip", Some("right"), 3);
+    for n in [&root, &left, &right, &tip] {
+        db.insert_thread_node(n)?;
+    }
+    assert_eq!(db.list_branch_leaves("a")?, vec![left, tip.clone()]);
+    assert_eq!(db.trace_ancestry("tip")?, vec![root, right, tip]);
+    let fork = db.fork_thread("a", "right", "fork", Some("alternate"), 100)?;
+    assert_eq!(
+        db.thread("a")?.unwrap().active_leaf_id.as_deref(),
+        Some("tip")
+    );
+    assert_eq!(fork.parent_thread_id.as_deref(), Some("a"));
+    assert!(fork.ext_session_id.is_none());
+    let leaf = fork.active_leaf_id.unwrap();
+    let copied = db.trace_ancestry(&leaf)?;
+    assert_eq!(
+        copied
+            .iter()
+            .map(|n| n.payload_json.as_str())
+            .collect::<Vec<_>>(),
+        [r#""root""#, r#""right""#]
+    );
+    assert!(copied.iter().all(|n| n.thread_id == "fork"));
+    assert_eq!(db.list_branch_leaves("fork")?, vec![copied[1].clone()]);
+    assert!(db.fork_thread("b", "right", "bad", None, 101).is_err());
+    assert!(db.thread("bad")?.is_none());
+    db.with_conn(|c| Ok(c.execute("DELETE FROM threads WHERE id='a'", [])?))?;
+    assert!(db.thread("fork")?.unwrap().parent_thread_id.is_none());
+    assert_eq!(db.trace_ancestry(&leaf)?, copied);
+    Ok(())
+}
+
+#[test]
+fn cycles_and_foreign_parents_fail_without_partial_writes() -> Result<(), DbError> {
+    let db = database()?;
+    db.insert_thread_node(&node("one", None, 1))?;
+    db.insert_thread_node(&node("two", Some("one"), 2))?;
+    let mut foreign = node("cross", Some("one"), 3);
+    foreign.thread_id = "b".into();
+    assert!(db.insert_thread_node(&foreign).is_err());
+    assert!(db.thread_node("cross")?.is_none());
+    db.with_conn(|c| {
+        Ok(c.execute(
+            "UPDATE thread_nodes SET parent_node_id='two' WHERE id='one'",
+            [],
+        )?)
+    })?;
+    assert!(db.trace_ancestry("two").is_err());
+    assert!(db.fork_thread("a", "two", "broken", None, 10).is_err());
+    assert!(db.thread("broken")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn dedupe_is_key_specific_and_preserves_distinct_token_counts() -> Result<(), DbError> {
+    let db = database()?;
+    let original = call();
+    assert!(db.insert_deduped(&original)?);
+    let mut retry = original.clone();
+    retry.id = "retry".into();
+    retry.output_tokens = 300;
+    assert!(!db.insert_deduped(&retry)?);
+    assert_eq!(db.llm_call("call")?, Some(original.clone()));
+    assert!(db.llm_call("retry")?.is_none());
+    let mut collision = original;
+    collision.dedupe_key = "other".into();
+    assert!(db.insert_deduped(&collision).is_err());
+    Ok(())
+}
+
+#[test]
+fn attention_orders_pending_by_priority_then_age_and_resolves_once() -> Result<(), DbError> {
+    let db = database()?;
+    let low = attention("low", 1, 1);
+    let early = attention("early", 3, 2);
+    let late = attention("late", 3, 3);
+    for item in [&low, &late, &early] {
+        db.insert_attention(item)?;
+    }
+    assert_eq!(
+        db.pending_attention("s")?,
+        vec![early, late.clone(), low.clone()]
+    );
+    assert!(db.resolve_attention("early", 5)?);
+    assert!(!db.resolve_attention("early", 9)?);
+    let item = db.attention_item("early")?.unwrap();
+    assert_eq!(item.status, "resolved");
+    assert_eq!(item.resolved_at_ms, Some(5));
+    assert_eq!(db.pending_attention("s")?, vec![late, low]);
+    assert!(db.pending_attention("other")?.is_empty());
+    Ok(())
+}
+
+struct TempDb(std::path::PathBuf);
+impl TempDb {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let dir = std::env::temp_dir().join(format!(
+                "meridian-db-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn expired_lease_has_one_winner_across_independent_connections() -> Result<(), DbError> {
+    let temp = TempDb::new()?;
+    let config = DbConfig::file(temp.0.join("db.sqlite"));
+    let db = OsDb::open(&config)?;
+    seed(&db)?;
+    let first = lease("a", 10);
+    assert!(db.try_acquire_lease(&first)?);
+    assert!(db.renew_lease(&first, 35, 65)?);
+    assert!(!db.try_acquire_lease(&lease("b", 64))?);
+    let other = OsDb::open(&config)?;
+    let barrier = Barrier::new(2);
+    let outcomes = std::thread::scope(|scope| {
+        let competing = scope.spawn(|| {
+            barrier.wait();
+            other.try_acquire_lease(&lease("a", 65))
+        });
+        barrier.wait();
+        (
+            db.try_acquire_lease(&lease("b", 65)),
+            competing.join().unwrap(),
+        )
+    });
+    let won_b = outcomes.0?;
+    assert_ne!(won_b, outcomes.1?);
+    assert!(!db.release_lease(&first)?);
+    assert!(!db.renew_lease(&first, 66, 100)?);
+    let winner = lease(if won_b { "b" } else { "a" }, 65);
+    assert_eq!(db.resource_lease("renderer")?, Some(winner.clone()));
+    assert!(db.release_lease(&winner)?);
+    Ok(())
+}
+
+#[test]
+fn workspace_and_quota_deletion_cascade_through_foreign_keys() -> Result<(), DbError> {
+    let db = database()?;
+    let cycle = QuotaCycle {
+        id: "cycle".into(),
+        pool_id: "p".into(),
+        endpoint_id: "e".into(),
+        window_kind: "month".into(),
+        cycle_start_ms: None,
+        resets_at_ms: 100,
+        ended_at_ms: None,
+        peak_used_fraction: 0.2,
+        external_used_fraction: 0.1,
+        implied_value_usd: None,
+        calibration_json: None,
+        frozen: false,
+    };
+    db.save_quota_cycle(&cycle)?;
+    assert_eq!(db.quota_cycle("cycle")?, Some(cycle));
+    let obs = db.append_quota_observation("cycle", 9, 0.5, false)?;
+    assert_eq!(db.quota_observation(obs)?.unwrap().used_fraction, 0.5);
+    assert!(
+        db.append_quota_observation("missing", 9, 0.5, false)
+            .is_err()
+    );
+    db.with_conn(|c| Ok(c.execute("DELETE FROM quota_cycles WHERE id='cycle'", [])?))?;
+    assert!(db.quota_observation(obs)?.is_none());
+
+    db.insert_thread_node(&node("root", None, 1))?;
+    db.insert_deduped(&call())?;
+    db.try_acquire_lease(&lease("a", 10))?;
+    db.insert_attention(&attention("review", 1, 10))?;
+    db.delete_workspace("w")?;
+    assert!(db.thread("a")?.is_none());
+    assert!(db.thread_node("root")?.is_none());
+    assert!(db.llm_call("call")?.is_none());
+    assert!(db.resource_lease("renderer")?.is_none());
+    assert!(db.attention_item("review")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn catalog_and_media_rows_round_trip_and_update_in_place() -> Result<(), DbError> {
+    let db = database()?;
+    let mut endpoint = PoolEndpoint {
+        id: "e".into(),
+        pool_id: "p".into(),
+        kind: "api".into(),
+        protocol: "https".into(),
+        base_url: None,
+        credential_ref: "ref".into(),
+        config_json: "{}".into(),
+        weight: 20,
+        max_concurrency: 4,
+        enabled: true,
+        cooldown_until_ms: None,
+        cooldown_reason: None,
+        auth_invalid_at_ms: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    db.save_pool_endpoint(&endpoint)?;
+    endpoint.enabled = false;
+    endpoint.updated_at_ms = 2;
+    db.save_pool_endpoint(&endpoint)?;
+    assert_eq!(db.pool_endpoint("e")?, Some(endpoint));
+
+    let mut route = RoleRoute {
+        role_id: "r".into(),
+        studio_id: "s".into(),
+        primary_track_json: "{}".into(),
+        fallback_chain_json: "[]".into(),
+        updated_at_ms: 1,
+    };
+    db.save_role_route(&route)?;
+    route.fallback_chain_json = r#"["native"]"#.into();
+    db.save_role_route(&route)?;
+    assert_eq!(db.role_route("r", "s")?, Some(route));
+    assert!(db.role_route("r", "other")?.is_none());
+
+    let mut method = SopMethod {
+        id: "m".into(),
+        studio_id: "s".into(),
+        title: "draft".into(),
+        version: 1,
+        method_json: "{}".into(),
+        gates_json: "[]".into(),
+        updated_at_ms: 1,
+    };
+    db.save_sop_method(&method)?;
+    method.version = 2;
+    db.save_sop_method(&method)?;
+    assert_eq!(db.sop_method("m")?, Some(method));
+    let mut workflow = Workflow {
+        workspace_id: "w".into(),
+        studio_id: "s".into(),
+        method_id: Some("m".into()),
+        active_phase: None,
+        high_water_phase: None,
+        state_json: "{}".into(),
+        updated_at_ms: 1,
+    };
+    db.save_workflow(&workflow)?;
+    workflow.active_phase = Some("draft".into());
+    db.save_workflow(&workflow)?;
+    assert_eq!(db.workflow("w")?, Some(workflow));
+
+    let mut job = MediaJob {
+        job_id: "job".into(),
+        workspace_id: "w".into(),
+        studio_id: "s".into(),
+        thread_id: Some("b".into()),
+        deliverable_id: None,
+        node_id: None,
+        pack: "video".into(),
+        operation: "export".into(),
+        pool_id: "p".into(),
+        endpoint_id: "e".into(),
+        driver_id: "d".into(),
+        model: None,
+        status: "pending".into(),
+        duration_ms: None,
+        cost_usd: None,
+        output_rel_path: None,
+        created_at_ms: 1,
+        finished_at_ms: None,
+    };
+    db.save_media_job(&job)?;
+    job.status = "done".into();
+    job.finished_at_ms = Some(20);
+    db.save_media_job(&job)?;
+    assert_eq!(db.media_job("job")?, Some(job));
+    db.with_conn(|c| Ok(c.execute("DELETE FROM threads WHERE id='b'", [])?))?;
+    assert!(db.media_job("job")?.unwrap().thread_id.is_none());
+    db.delete_workspace("w")?;
+    assert!(db.workflow("w")?.is_none());
+    assert!(db.media_job("job")?.is_none());
+    Ok(())
+}

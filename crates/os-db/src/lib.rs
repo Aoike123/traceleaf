@@ -1,9 +1,22 @@
 //! SQLite WAL database engine, schema migrations, and typed persistence layer.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+pub use rusqlite;
+
+#[macro_use]
+mod records;
+mod catalog;
+mod governance;
+mod ledger;
+mod threads;
+pub use records::*;
+
+#[cfg(test)]
+mod tests;
+
 use os_core::OsError;
 use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
@@ -63,13 +76,35 @@ impl OsDb {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
-        conn.execute_batch(INIT_SQL)?;
-        Ok(Self {
+        let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate_idempotent()?;
+        Ok(db)
+    }
+
+    pub fn migrate_idempotent(&self) -> Result<(), DbError> {
+        self.write_transaction(|tx| {
+            tx.execute_batch(INIT_SQL)?;
+            Ok(())
         })
     }
 
-    pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T, DbError>) -> Result<T, DbError> {
+    fn write_transaction<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let mut guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
         let guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         f(&guard)
     }

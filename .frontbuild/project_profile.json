@@ -1,0 +1,20 @@
+{
+  "schema_version": "2.0",
+  "fixture_tier": "tier0",
+  "fixture_lanes": {
+    "parallel": [],
+    "serial": []
+  },
+  "fast_gate_cmds": [],
+  "final_gate_cmds": [],
+  "redlines": [],
+  "shared_globs": [
+    "**/tokens*",
+    "**/theme*",
+    "**/base-style*",
+    "**/global*.css",
+    "**/styles/**",
+    "**/primitives/**"
+  ],
+  "dirty_baseline_snapshot": []
+}

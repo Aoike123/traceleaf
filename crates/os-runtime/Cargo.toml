@@ -12,9 +12,11 @@ os-governance = { path = "../os-governance" }
 os-pool = { path = "../os-pool" }
 os-studio-sdk = { path = "../os-studio-sdk" }
 os-telemetry = { path = "../os-telemetry" }
+studio-code = { path = "../studio-code" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+zeroize.workspace = true

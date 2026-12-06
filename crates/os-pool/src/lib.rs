@@ -1,10 +1,10 @@
 //! Unified official direct-connect traffic pool router (sticky API pools, CLI OAuth account pools, and media driver pools).
 //! Strictly NO local reverse proxy: Track A selects endpoints in-process; Track B isolates CLI homes.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use thiserror::Error;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
@@ -109,6 +109,7 @@ pub enum EndpointOutcome {
         reason: String,
     },
     ServerError {
+        #[serde(rename = "http_status")]
         status: u16,
     },
     /// Media generation invariant: fail-closed on ambiguous upstream state to avoid double billing.
@@ -140,3 +141,30 @@ pub trait PoolRouter: Send + Sync {
 
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome);
 }
+
+/// Redacts the leased credential while still making error paths ergonomic.
+impl std::fmt::Debug for PoolLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PoolLease")
+            .field("endpoint", &self.endpoint)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("permit", &"<held>")
+            .finish()
+    }
+}
+
+mod autowake;
+mod pool_db;
+mod quota;
+mod registry;
+mod router;
+mod util;
+
+pub use autowake::{AutoWake, AutoWakePhase, AutoWakeSnapshot};
+pub use pool_db::PoolEndpointStore;
+pub use quota::{DEFAULT_QUOTA_PAUSE_MS, PoolSelection, QuotaGuard, QuotaGuardSnapshot};
+pub use registry::{
+    CodexAccount, CodexAccountRegistry, RateLimitSnapshot, RegistryError, prepare_isolated_home,
+};
+pub use router::{AmbiguousAlert, EndpointHealth, EndpointStatus, ManagedPoolRouter};

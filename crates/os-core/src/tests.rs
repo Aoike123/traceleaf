@@ -1,0 +1,235 @@
+use super::*;
+use crate::path_guard::normalize_and_validate_path;
+use crate::vault::{FileCredentialVault, MemoryCredentialVault};
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
+
+fn redact(chunks: &[&str]) -> String {
+    let mut dfa = RedactionDfa::new(vec![Zeroizing::new("🔑密碼é".into())]);
+    let mut text = String::new();
+    for chunk in chunks {
+        text.push_str(&dfa.push_chunk(chunk));
+    }
+    text.push_str(&dfa.flush());
+    assert!(dfa.flush().is_empty());
+    text
+}
+
+#[test]
+fn redaction_is_identical_at_every_pair_of_character_boundaries() {
+    for (input, expected) in [
+        ("前🔑密碼é後", "前****後"),
+        ("甲 sk-abCD9876_01-234！", "甲 ****！"),
+        ("Bearer  abc_.~+/9=- 乙", "Bearer  **** 乙"),
+        (
+            r#"{"access_token" : "密\"碼\\🐈","id_token":"x"}"#,
+            r#"{"access_token" : "****","id_token":"****"}"#,
+        ),
+        (
+            "\"refresh_token\"\t:\n\"unfinished🔑",
+            "\"refresh_token\"\t:\n\"****",
+        ),
+        (
+            "bare sk-12345678901; Bearer \n",
+            "bare sk-12345678901; Bearer \n",
+        ),
+    ] {
+        let ends: Vec<_> = input
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([input.len()])
+            .collect();
+        for (i, &a) in ends.iter().enumerate() {
+            for &b in &ends[i..] {
+                assert_eq!(redact(&[&input[..a], &input[a..b], &input[b..]]), expected);
+            }
+        }
+        let single_chars: Vec<_> = ends.windows(2).map(|w| &input[w[0]..w[1]]).collect();
+        assert_eq!(redact(&single_chars), expected);
+    }
+}
+
+#[test]
+fn raw_transport_chunks_can_split_inside_utf8_scalars() {
+    let bytes = "前🔑密碼é後 Bearer abc".as_bytes();
+    for a in 0..=bytes.len() {
+        for b in a..=bytes.len() {
+            let mut dfa = RedactionDfa::new(vec![Zeroizing::new("🔑密碼é".into())]);
+            let mut output = dfa.push_bytes(&bytes[..a]);
+            output.push_str(&dfa.push_bytes(&bytes[a..b]));
+            output.push_str(&dfa.push_bytes(&bytes[b..]));
+            output.push_str(&dfa.flush());
+            assert_eq!(output, "前****後 Bearer ****");
+        }
+    }
+    let mut dfa = RedactionDfa::default();
+    assert!(dfa.push_bytes(&[0xf0, 0x9f]).is_empty());
+    assert_eq!(dfa.flush(), "�");
+}
+
+#[test]
+fn overlapping_secrets_and_long_tokens_are_streamed() {
+    let mut dfa = RedactionDfa::new(
+        ["abcdef", "defghi"]
+            .map(|s| Zeroizing::new(s.into()))
+            .to_vec(),
+    );
+    let plain = "a".repeat(64);
+    assert_eq!(dfa.push_chunk(&plain), "a".repeat(50));
+    assert_eq!(dfa.push_chunk("abcdefghi Bearer "), "a".repeat(14) + "****");
+    assert_eq!(dfa.push_chunk(&"z".repeat(1000)), " Bearer ****");
+    assert!(dfa.push_chunk(&"z".repeat(1000)).is_empty());
+    assert_eq!(dfa.flush(), "");
+    assert_eq!(dfa.push_chunk("visible") + &dfa.flush(), "visible");
+}
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let dir = std::env::temp_dir().join(format!(
+                "meridian-core-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create temporary directory: {e}"),
+            }
+        }
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn validates_existing_and_new_paths_and_rejects_traversal() {
+    let dir = TempDir::new();
+    fs::create_dir(dir.0.join("inside")).unwrap();
+    for candidate in [
+        PathBuf::from("./inside/new/file"),
+        dir.0.join("inside/new/file"),
+    ] {
+        assert_eq!(
+            normalize_and_validate_path(&dir.0, &candidate).unwrap(),
+            dir.0.canonicalize().unwrap().join("inside/new/file")
+        );
+    }
+    for bad in [
+        "../escape",
+        "inside/../local",
+        r"..\escape",
+        r"\\server\share",
+        r"\\?\C:\device",
+        "//server/share",
+        "nul\0byte",
+    ] {
+        assert!(normalize_and_validate_path(&dir.0, Path::new(bad)).is_err());
+    }
+    assert!(normalize_and_validate_path(&dir.0, dir.0.parent().unwrap()).is_err());
+}
+
+#[test]
+fn follows_in_root_links_and_rejects_escape_and_dangling_links() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as link;
+    let dir = TempDir::new();
+    let root = dir.0.join("root");
+    fs::create_dir_all(root.join("ok")).unwrap();
+    if let Err(e) = link(root.join("ok"), root.join("alias")) {
+        #[cfg(windows)]
+        if e.raw_os_error() == Some(1314) || e.kind() == std::io::ErrorKind::PermissionDenied {
+            return;
+        }
+        panic!("create symlink: {e}");
+    }
+    link(&dir.0, root.join("out")).unwrap();
+    link(dir.0.join("missing"), root.join("dangling")).unwrap();
+    assert_eq!(
+        normalize_and_validate_path(&root, Path::new("alias/new")).unwrap(),
+        root.canonicalize().unwrap().join("ok/new")
+    );
+    assert!(normalize_and_validate_path(&root, Path::new("out/new")).is_err());
+    assert!(normalize_and_validate_path(&root, Path::new("dangling/new")).is_err());
+}
+
+// These vault implementations complete synchronously and need no async runtime.
+fn ready<F: Future>(f: F) -> F::Output {
+    match std::pin::pin!(f)
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("unexpected pending vault operation"),
+    }
+}
+
+const SECRET: &str = "secret-value-🔑-unabridged";
+const KEY: &str = "provider/primary";
+
+fn round_trip(vault: &dyn CredentialVault) {
+    assert!(!ready(vault.describe(KEY)).unwrap().configured);
+    assert!(ready(vault.resolve(KEY)).unwrap().is_none());
+    ready(vault.set(KEY, Zeroizing::new("superseded".into()))).unwrap();
+    ready(vault.set(KEY, Zeroizing::new(SECRET.into()))).unwrap();
+    let status = ready(vault.describe(KEY)).unwrap();
+    assert!(status.configured);
+    assert_eq!(status.masked_preview.as_deref(), Some("****"));
+    assert_eq!(ready(vault.resolve(KEY)).unwrap().unwrap().as_str(), SECRET);
+}
+
+#[test]
+fn memory_credentials_round_trip_and_clear() {
+    let vault = MemoryCredentialVault::new();
+    round_trip(&vault);
+    assert!(ready(vault.unset(KEY)).unwrap());
+    assert!(!ready(vault.unset(KEY)).unwrap());
+    assert!(ready(vault.resolve(KEY)).unwrap().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn dpapi_reopens_ciphertext_and_rejects_corruption() {
+    let dir = TempDir::new();
+    round_trip(&FileCredentialVault::new(&dir.0));
+    let reopened = FileCredentialVault::new(&dir.0);
+    assert_eq!(
+        ready(reopened.resolve(KEY)).unwrap().unwrap().as_str(),
+        SECRET
+    );
+    let files: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let bytes = fs::read(&files[0]).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    fs::write(&files[0], b"invalid ciphertext").unwrap();
+    assert!(ready(reopened.resolve(KEY)).is_err());
+    assert!(ready(reopened.unset(KEY)).unwrap());
+    assert!(!ready(reopened.unset(KEY)).unwrap());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn restricted_file_vault_never_writes_plaintext() {
+    let dir = TempDir::new();
+    let vault = FileCredentialVault::new(&dir.0);
+    assert!(matches!(
+        ready(vault.set(KEY, Zeroizing::new(SECRET.into()))),
+        Err(OsError::Unauthorized(_))
+    ));
+    assert!(ready(vault.resolve(KEY)).is_err());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+}

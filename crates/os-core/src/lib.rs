@@ -40,45 +40,13 @@ pub trait CredentialVault: Send + Sync {
     async fn unset(&self, key_ref: &str) -> Result<bool, OsError>;
 }
 
-/// Incremental cross-chunk secret redaction DFA (ported from agy-hub delta redactor).
-#[derive(Default)]
-pub struct RedactionDfa {
-    secrets: Vec<Zeroizing<String>>,
-    pending_tail: String,
-}
+pub mod path_guard;
+mod redaction;
+pub mod vault;
+pub use redaction::RedactionDfa;
 
-impl RedactionDfa {
-    pub fn new(mut secrets: Vec<Zeroizing<String>>) -> Self {
-        secrets.retain(|s| s.len() >= 6);
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        Self {
-            secrets,
-            pending_tail: String::new(),
-        }
-    }
-
-    pub fn push_chunk(&mut self, chunk: &str) -> String {
-        if self.secrets.is_empty() {
-            return chunk.to_string();
-        }
-        let mut combined = String::with_capacity(self.pending_tail.len() + chunk.len());
-        combined.push_str(&self.pending_tail);
-        combined.push_str(chunk);
-        self.pending_tail.clear();
-
-        let mut redacted = combined;
-        for secret in &self.secrets {
-            if redacted.contains(secret.as_str()) {
-                redacted = redacted.replace(secret.as_str(), &mask_secret(secret.as_str()));
-            }
-        }
-        redacted
-    }
-
-    pub fn flush(&mut self) -> String {
-        std::mem::take(&mut self.pending_tail)
-    }
-}
+#[cfg(test)]
+mod tests;
 
 pub fn mask_secret(secret: &str) -> String {
     let trimmed = secret.trim();

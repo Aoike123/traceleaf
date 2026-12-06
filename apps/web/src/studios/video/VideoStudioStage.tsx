@@ -1,383 +1,486 @@
-import { Clapperboard, Film, Lock, Pause, Play, Radio, Upload } from 'lucide-react';
 import { useState } from 'react';
-import type { ResourceLease, VideoSceneNode, WorkspaceRecord } from '../../contracts/os.ts';
+import type { CSSProperties } from 'react';
+import type { ResourceLease } from '../../contracts/os.ts';
 import { formatTimecode } from '../../lib/telemetry-math.ts';
-import { DRIVER_IDS } from '../../lib/preview-data.ts';
+import type {
+  VideoCanvasNode,
+  VideoFixture,
+  VideoProjectEntry,
+} from '../../lib/workspace-fixtures.ts';
+import { DrawerIcon, ExportIcon, ZoomInIcon, ZoomOutIcon } from '../../shell/Icons.tsx';
 
-interface VideoStudioStageProps {
-  workspace: WorkspaceRecord | undefined;
-  sceneNodes: VideoSceneNode[];
-  leases: ResourceLease[];
-  focusedNodeId: string | null;
+export type VideoModeTab = 'canvas' | 'director' | 'library' | 'method';
+
+export interface VideoStudioStageProps {
+  fixture: VideoFixture;
+  project: VideoProjectEntry;
+  mode: VideoModeTab;
+  focusedNodeId: string;
+  zoomPct: number;
+  drawerCollapsed: boolean;
   renderLimit: number;
   renderActive: number;
   renderQueued: number;
-  onFocusNode: (node: VideoSceneNode) => void;
+  leases: ResourceLease[];
+  onChangeMode: (mode: VideoModeTab) => void;
+  onFocusNode: (node: VideoCanvasNode) => void;
+  onChangeZoom: (pct: number) => void;
+  onToggleDrawer: () => void;
   onTriggerExport: () => void;
 }
 
-type VideoTab = 'canvas' | 'director' | 'voice' | 'assets';
+const ZOOM_STEPS = [50, 63, 80, 100];
 
 export function VideoStudioStage({
-  workspace,
-  sceneNodes,
-  leases,
+  fixture,
+  project,
+  mode,
   focusedNodeId,
+  zoomPct,
+  drawerCollapsed,
   renderLimit,
   renderActive,
   renderQueued,
+  leases,
+  onChangeMode,
   onFocusNode,
+  onChangeZoom,
+  onToggleDrawer,
   onTriggerExport,
 }: VideoStudioStageProps) {
-  const [tab, setTab] = useState<VideoTab>('director');
-  const [playing, setPlaying] = useState(false);
-  const [playheadSec, setPlayheadSec] = useState(14.6);
+  const [activeAssetId, setActiveAssetId] = useState<string | null>(null);
 
-  const focusedNode = sceneNodes.find((n) => n.id === focusedNodeId) ?? sceneNodes[0];
+  const exportBlocked = renderActive >= renderLimit;
+  const focusedNode = fixture.nodes.find((n) => n.id === focusedNodeId) ?? fixture.nodes[0];
+
+  const zoomIndex = Math.max(0, ZOOM_STEPS.indexOf(zoomPct));
 
   return (
-    <div className="stage-scroll">
-      {/* Header Strip */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Film size={16} strokeWidth={1.6} style={{ color: 'var(--vw-sel-2)' }} />
-          <div>
-            <div style={{ fontSize: 15, fontWeight: 600 }}>
-              Video Studio · {workspace?.display_name ?? '未挂载工作区'}
-            </div>
-            <div className="mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
-              {workspace?.root_path ?? '—'} · 纯净项目目录（零 .meridian / .vw）
-            </div>
+    <section className="space-view">
+      <div className="vw-shell">
+        <header className="vw-topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#eef1f5' }}>{project.label}</span>
+            <span style={{ fontSize: 11, color: '#7e8590' }}>{fixture.autosaveLabel}</span>
           </div>
-        </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span className="chip mono" title="Remotion 独立渲染信号量限流池">
-            Remotion 队列 {renderActive}/{renderLimit} 活跃 · 排队 {renderQueued}
-          </span>
-          <button type="button" className="btn btn-final-cta" onClick={onTriggerExport}>
-            <Upload size={13} />
-            <span>导出成片 MP4</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Mode Switcher */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-        <div style={{ display: 'flex', gap: 6 }}>
-          {(
-            [
-              ['canvas', '画布节点'],
-              ['director', '导演台 · 60fps 监看'],
-              ['voice', '逐句配音'],
-              ['assets', '参考资产与 8 组驱动'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`btn ${tab === id ? 'btn-primary' : 'btn-secondary'}`}
-              onClick={() => setTab(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="chip mono">
-          活跃写租约 {leases.filter((l) => l.studio_id === 'video').length}
-        </div>
-      </div>
-
-      {/* Constant #0A0B0E Picture Monitor + Specimen Cards */}
-      {(tab === 'director' || tab === 'canvas') && (
-        <div className="grid-2" style={{ gridTemplateColumns: '1.35fr 1fr' }}>
-          <div className="card-specimen" style={{ padding: 10 }}>
-            <div
-              style={{
-                background: 'var(--vw-monitor)',
-                borderRadius: 'var(--vw-r)',
-                border: '1px solid var(--vw-line)',
-                aspectRatio: '16 / 9',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                padding: 12,
-                color: '#ECEEEB',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span className="mono" style={{ fontSize: 11, color: '#9EA6B2' }}>
-                  D65 MONITOR · 1920x1080 @ 60fps
-                </span>
-                <span className="mono" style={{ fontSize: 11, color: '#E59A38' }}>
-                  {focusedNode ? focusedNode.id : 'main'}
-                </span>
-              </div>
-
-              <div style={{ textAlign: 'center' }}>
-                <Clapperboard size={28} strokeWidth={1.3} style={{ color: '#9EA6B2', marginBottom: 6 }} />
-                <div style={{ fontSize: 13, fontWeight: 500 }}>
-                  {focusedNode?.label ?? '60fps Remotion 实时预览'}
-                </div>
-                <div className="mono" style={{ fontSize: 11, color: '#828B99', marginTop: 4 }}>
-                  节点状态：{focusedNode?.status ?? 'ready'} · 由 Rust studio-video-bridge 调度
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span className="mono" style={{ fontSize: 12 }}>
-                  {formatTimecode(playheadSec)} / {formatTimecode(60)}
-                </span>
-                <span className="mono" style={{ fontSize: 11, color: '#38A39D' }}>
-                  {playing ? 'PLAYING' : 'PAUSED'}
-                </span>
-              </div>
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-                marginTop: 10,
-              }}
-            >
+          <div className="vw-mode-tabs" role="tablist">
+            {(
+              [
+                ['canvas', '画布'],
+                ['director', '导演台'],
+                ['library', '片库'],
+                ['method', '做法'],
+              ] as const
+            ).map(([id, label]) => (
               <button
+                key={id}
                 type="button"
-                className="btn btn-primary"
-                onClick={() => setPlaying((p) => !p)}
+                role="tab"
+                className={`vw-mode-tab ${mode === id ? 'is-active' : ''}`}
+                aria-selected={mode === id}
+                onClick={() => onChangeMode(id)}
               >
-                {playing ? <Pause size={13} /> : <Play size={13} />}
-                <span>{playing ? '暂停' : '试看'}</span>
+                {label}
               </button>
-              <input
-                type="range"
-                min={0}
-                max={60}
-                step={0.1}
-                value={playheadSec}
-                onChange={(e) => setPlayheadSec(Number(e.target.value))}
-                style={{ flex: 1, accentColor: '#E59A38' }}
-                aria-label="时间线播放头"
-              />
-              <span className="mono" style={{ fontSize: 12, minWidth: 58, textAlign: 'right' }}>
-                {formatTimecode(playheadSec)}
-              </span>
-            </div>
+            ))}
           </div>
 
-          {/* Spatial Specimen / Node Cards with 1.5px tungsten amber reticle */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div className="panel-title">并发节点卡片（点击锁定右侧指挥流焦点）</div>
-            {sceneNodes.map((node) => {
-              const isFocused = focusedNode?.id === node.id;
-              const lease = leases.find((l) => l.lease_key === `video:node:${node.id}`);
-              return (
-                <button
-                  key={node.id}
-                  type="button"
-                  onClick={() => onFocusNode(node)}
-                  className={`card-specimen ${isFocused ? 'focused' : ''}`}
-                  style={{
-                    textAlign: 'left',
-                    cursor: 'pointer',
-                    padding: '9px 11px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 4,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                    <span style={{ fontWeight: 500, fontSize: 12 }}>{node.label}</span>
-                    <span
-                      className={`chip ${
-                        node.status === 'dirty'
-                          ? 'chip-err'
-                          : node.status === 'locked'
-                            ? 'chip-amber'
-                            : 'chip-ok'
-                      }`}
-                      style={{ height: 18, fontSize: 10 }}
-                    >
-                      {node.status === 'locked' && <Lock size={9} />}
-                      {node.status}
-                    </span>
-                  </div>
-                  <div
-                    className="mono"
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      fontSize: 11,
-                      color: 'var(--vw-text-3)',
-                    }}
-                  >
-                    <span>
-                      T{node.track} · {formatTimecode(node.start_sec)} –{' '}
-                      {formatTimecode(node.start_sec + node.duration_sec)}
-                    </span>
-                    {lease && (
-                      <span style={{ color: 'var(--vw-sel-2)' }}>租约: {lease.holder_thread}</span>
-                    )}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* Multi-Track Timeline Strip */}
-      {(tab === 'director' || tab === 'canvas') && (
-        <div className="card-specimen">
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
-            <span className="panel-title">多轨时间线 · 兄弟节点并发安全编辑</span>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
-              总时长 {formatTimecode(60)}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className="num" style={{ fontSize: 11.5, color: '#aeb6c2' }}>
+              成片 {formatTimecode(fixture.playheadSec)} / {formatTimecode(fixture.totalSec)}
             </span>
+            <button
+              type="button"
+              className="vw-export-btn"
+              onClick={onTriggerExport}
+              title={
+                exportBlocked
+                  ? `渲染信号量已满 ${renderActive}/${renderLimit}，点击进入排队`
+                  : '导出成片'
+              }
+            >
+              <ExportIcon />
+              <span>
+                {exportBlocked
+                  ? `排队导出 · ${renderQueued}`
+                  : `导出成片 · ${renderActive}/${renderLimit}`}
+              </span>
+            </button>
           </div>
-          {[1, 2, 3].map((trackNum) => {
-            const trackNodes = sceneNodes.filter((n) => n.track === trackNum);
-            return (
-              <div
-                key={trackNum}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '6px 0',
-                  borderTop: '1px solid var(--vw-line-1)',
-                }}
-              >
-                <span className="mono" style={{ width: 32, fontSize: 11, color: 'var(--vw-text-3)' }}>
-                  T{trackNum}
-                </span>
+        </header>
+
+        <div className="vw-body">
+          {mode === 'canvas' && (
+            <>
+              <aside className={`vw-drawer ${drawerCollapsed ? 'is-collapsed' : ''}`}>
                 <div
                   style={{
-                    position: 'relative',
-                    flex: 1,
-                    height: 28,
-                    background: 'var(--vw-strip)',
-                    borderRadius: 'var(--vw-r-sm)',
-                    overflow: 'hidden',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    width: '100%',
                   }}
                 >
-                  {trackNodes.map((node) => {
-                    const leftPct = (node.start_sec / 60) * 100;
-                    const widthPct = Math.max(8, (node.duration_sec / 60) * 100);
-                    const isFocused = focusedNode?.id === node.id;
+                  {!drawerCollapsed && (
+                    <>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: '#eef1f5' }}>文件</span>
+                      <span style={{ fontSize: 11, color: '#7e8590' }}>按内容 | 文件夹</span>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={onToggleDrawer}
+                    title={drawerCollapsed ? '展开素材抽屉' : '收拢素材抽屉'}
+                    aria-label="折叠或展开素材抽屉"
+                    aria-pressed={!drawerCollapsed}
+                  >
+                    <DrawerIcon />
+                  </button>
+                </div>
+
+                {!drawerCollapsed &&
+                  fixture.assetGroups.map((group) => (
+                    <div key={group.id}>
+                      <div className="vw-drawer-group">{group.label}</div>
+                      {group.assets.map((asset) => (
+                        <button
+                          key={asset.id}
+                          type="button"
+                          className={`vw-asset-row ${activeAssetId === asset.id ? 'is-active' : ''}`}
+                          onClick={() => setActiveAssetId(asset.id)}
+                        >
+                          <span>{asset.name}</span>
+                          {asset.used && <span className="vw-used-tag">已用</span>}
+                        </button>
+                      ))}
+                    </div>
+                  ))}
+              </aside>
+
+              <div className="vw-canvas">
+                <svg
+                  viewBox="0 0 820 760"
+                  width="100%"
+                  height="100%"
+                  preserveAspectRatio="none"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    pointerEvents: 'none',
+                    transform: `scale(${zoomPct / 100})`,
+                    transformOrigin: '0 0',
+                  }}
+                >
+                  {fixture.curves.map((curve) => (
+                    <path
+                      key={curve.id}
+                      d={curve.d}
+                      fill="none"
+                      stroke={curve.muted ? 'rgba(255,255,255,0.28)' : '#38A39D'}
+                      strokeWidth={curve.muted ? 1.3 : 1.4}
+                      strokeDasharray={curve.muted ? '3 4' : '4 4'}
+                    />
+                  ))}
+                </svg>
+
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    transform: `scale(${zoomPct / 100})`,
+                    transformOrigin: '0 0',
+                  }}
+                >
+                  {fixture.nodes.map((node) => {
+                    const isFocused = node.id === focusedNode.id;
                     return (
-                      <button
-                        key={node.id}
-                        type="button"
-                        onClick={() => onFocusNode(node)}
-                        title={node.label}
-                        style={{
-                          position: 'absolute',
-                          left: `${leftPct}%`,
-                          width: `${widthPct}%`,
-                          top: 2,
-                          bottom: 2,
-                          borderRadius: 'var(--vw-r-sm)',
-                          border: isFocused
-                            ? '1.5px solid var(--vw-sel)'
-                            : '1px solid var(--vw-control-bd)',
-                          background:
-                            node.status === 'dirty'
-                              ? 'var(--vw-err-weak)'
-                              : node.status === 'locked'
-                                ? 'var(--vw-sel-weak)'
-                                : 'var(--vw-ink-bg)',
-                          color: 'var(--vw-text)',
-                          fontSize: 11,
-                          padding: '0 6px',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {node.label}
-                      </button>
+                      <div key={node.id}>
+                        <div
+                          className="vw-node-lbl"
+                          style={{
+                            left: node.x,
+                            top: node.y - 22,
+                            color: node.labelColor,
+                          }}
+                        >
+                          {node.label}
+                          {node.badge && <span className="vw-badge-ref">{node.badge}</span>}
+                        </div>
+                        <button
+                          type="button"
+                          className={`vw-node ${isFocused ? 'is-focused' : ''}`}
+                          style={{
+                            left: node.x,
+                            top: node.y,
+                            width: node.w,
+                            height: node.h,
+                            ...nodeVisual(node),
+                          }}
+                          onClick={() => onFocusNode(node)}
+                          aria-pressed={isFocused}
+                          title={node.summary}
+                        >
+                          {nodeBody(node, leases)}
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
 
-      {tab === 'voice' && (
-        <div className="card-specimen">
-          <div className="panel-title" style={{ marginBottom: 8 }}>
-            逐句配音与零样本音色桥接（MiniMax Speech-02）
-          </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>句序</th>
-                <th>文本台词</th>
-                <th>音色</th>
-                <th>句尾停顿</th>
-                <th>状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td className="mono">#01</td>
-                <td>每一条视频背后，都是一支可审计、可并行的专业团队。</td>
-                <td className="mono">timbre_anchor_male_01</td>
-                <td className="mono">0.25s</td>
-                <td>
-                  <span className="chip chip-ok">ready</span>
-                </td>
-              </tr>
-              <tr>
-                <td className="mono">#02</td>
-                <td>Meridian 让算力池、剪辑与代码工作区在同一暗房里协同推进。</td>
-                <td className="mono">timbre_anchor_male_01</td>
-                <td className="mono">0.30s</td>
-                <td>
-                  <span className="chip chip-amber">租约合成中</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {tab === 'assets' && (
-        <div className="card-specimen">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <span className="panel-title">已迁入 `workers/video-node` 的 8 组纯领域协议驱动</span>
-            <span className="chip chip-ok">
-              <Radio size={11} />
-              <span>零 DSH 依赖</span>
-            </span>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {DRIVER_IDS.map((id) => (
-              <div key={id} className="chip mono" style={{ height: 26 }}>
-                {id}
+                <div className="vw-float-bar">
+                  <button type="button" onClick={() => onFocusNode(focusedNode)}>
+                    选择
+                  </button>
+                  <span style={{ opacity: 0.3 }}>|</span>
+                  <button type="button" onClick={() => onFocusNode(fixture.nodes[0])}>
+                    添加素材
+                  </button>
+                  <span style={{ opacity: 0.3 }}>|</span>
+                  <button
+                    type="button"
+                    onClick={() => onChangeZoom(ZOOM_STEPS[(zoomIndex + 1) % ZOOM_STEPS.length])}
+                    title="缩放画布"
+                  >
+                    <span className="num">{zoomPct}%</span>
+                  </button>
+                  <span style={{ opacity: 0.3 }}>|</span>
+                  <button
+                    type="button"
+                    onClick={() => onChangeZoom(ZOOM_STEPS[Math.max(0, zoomIndex - 1)])}
+                    aria-label="缩小"
+                    title="缩小"
+                  >
+                    <ZoomOutIcon />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeZoom(ZOOM_STEPS[Math.min(ZOOM_STEPS.length - 1, zoomIndex + 1)])
+                    }
+                    aria-label="放大"
+                    title="放大"
+                  >
+                    <ZoomInIcon />
+                  </button>
+                </div>
               </div>
-            ))}
-          </div>
-          <div style={{ marginTop: 10, fontSize: 12, color: 'var(--vw-text-2)' }}>
-            可选兼容导入：Rust 启动后可通过 `legacy/scan_home` 只读扫描 `~/.video-workbench` 的
-            161 项动效参考资产与做法库导入 Meridian。
-          </div>
+            </>
+          )}
+
+          {mode === 'director' && (
+            <div className="vw-pane">
+              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>导演台 · 60fps 监看</div>
+              <div
+                style={{
+                  background: 'var(--vw-monitor)',
+                  border: '1px solid rgba(255,255,255,0.1)',
+                  borderRadius: 8,
+                  aspectRatio: '16 / 9',
+                  maxWidth: 640,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  padding: 14,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    fontSize: 11,
+                    color: '#9ea7b5',
+                  }}
+                  className="num"
+                >
+                  <span>D65 MONITOR · 1920×1080 @ 60fps</span>
+                  <span style={{ color: '#E59A38' }}>{focusedNode.label}</span>
+                </div>
+                <div style={{ textAlign: 'center', fontSize: 12, color: '#cfd5de' }}>
+                  {focusedNode.summary}
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    fontSize: 11.5,
+                    color: '#9ea7b5',
+                  }}
+                  className="num"
+                >
+                  <span>
+                    {formatTimecode(fixture.playheadSec)} / {formatTimecode(fixture.totalSec)}
+                  </span>
+                  <span style={{ color: '#38A39D' }}>PAUSED</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {mode === 'library' && (
+            <div className="vw-pane">
+              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>片库</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxWidth: 520 }}>
+                {fixture.assetGroups.flatMap((g) =>
+                  g.assets.map((a) => (
+                    <div
+                      key={a.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        padding: '7px 10px',
+                        borderRadius: 7,
+                        border: '1px solid rgba(255,255,255,0.08)',
+                        fontSize: 12,
+                        color: '#cfd5de',
+                      }}
+                    >
+                      <span>
+                        {g.label} · {a.name}
+                      </span>
+                      {a.used && <span className="vw-used-tag">已用</span>}
+                    </div>
+                  )),
+                )}
+              </div>
+            </div>
+          )}
+
+          {mode === 'method' && (
+            <div className="vw-pane">
+              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>做法</div>
+              <div style={{ maxWidth: 560, fontSize: 12, lineHeight: 19, color: '#cfd5de' }}>
+                60s 发布会节奏混剪 SOP：片头 120BPM 节拍卡点、托管零样本音色对齐、导出前脏标与血缘双检门禁。
+                片库与做法不占用左栏层级，仅在画布顶部切换。
+              </div>
+            </div>
+          )}
         </div>
-      )}
-    </div>
+      </div>
+    </section>
   );
+}
+
+function nodeVisual(node: VideoCanvasNode): CSSProperties {
+  switch (node.id) {
+    case 'cover_ref':
+      return {
+        background: 'linear-gradient(135deg,#664319,#c88b3a 60%,#7a5321)',
+      };
+    case 'city_broll':
+      return {
+        background: 'linear-gradient(135deg,#16383e,#2e7c84 55%,#142a30)',
+      };
+    case 'silhouette':
+      return {
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 8,
+      };
+    case 'script_final':
+      return {
+        padding: 10,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 5,
+      };
+    case 'voice_over':
+      return {
+        padding: 10,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+      };
+    case 'main_cut':
+      return {
+        background: '#07080a',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'flex-end',
+        padding: '8px 10px',
+      };
+    default:
+      return {};
+  }
+}
+
+function nodeBody(node: VideoCanvasNode, leases: ResourceLease[]) {
+  const lease = leases.find((l) => l.lease_key === `video:node:${node.sceneNodeId ?? node.id}`);
+  switch (node.id) {
+    case 'cover_ref':
+    case 'city_broll':
+      return null;
+    case 'silhouette':
+      return (
+        <>
+          <div
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: '50%',
+              border: '2px solid #2a2f39',
+              borderTopColor: '#E59A38',
+            }}
+          />
+          <span style={{ fontSize: 11, color: '#8b93a0' }}>人物剪影</span>
+        </>
+      );
+    case 'script_final':
+      return (
+        <>
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: '#e8ecf2' }}>开场</span>
+          <span style={{ fontSize: 11, color: '#9aa3b0', lineHeight: '16px' }}>
+            今年的 AI 大事，从一场发布会说起。镜头：封面图摇推，字幕落在画面下三分之一。
+          </span>
+          <span className="num" style={{ marginTop: 'auto', fontSize: 10, color: '#6e7683' }}>
+            349 字 · 文稿
+          </span>
+        </>
+      );
+    case 'voice_over':
+      return (
+        <>
+          <svg viewBox="0 0 110 38" width="112" height="38" aria-hidden="true">
+            <path
+              d="M2 19v-4m6 8V11m6 14V9m6 18V7m6 15v-6m6 12V8m6 16V12m6 10V15m6 14V8m6 16V11m6 12V14m6 10V16m6 12V9m6 13v-4"
+              stroke="#38A39D"
+              strokeWidth="2"
+              strokeLinecap="round"
+              fill="none"
+            />
+          </svg>
+          <span className="num" style={{ fontSize: 10.5, color: '#9aa3b0' }}>
+            0:08
+          </span>
+        </>
+      );
+    case 'main_cut':
+      return (
+        <>
+          {lease && (
+            <span style={{ fontSize: 10, color: '#E59A38', marginBottom: 4 }}>
+              租约 · {lease.holder_thread}
+            </span>
+          )}
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              fontSize: 10.5,
+              color: '#8b93a0',
+            }}
+            className="num"
+          >
+            <span>4 层 · 30 fps</span>
+            <span>00:08</span>
+          </div>
+        </>
+      );
+    default:
+      return null;
+  }
 }

@@ -163,7 +163,46 @@ pub trait AgentRuntime: Send + Sync {
     ) -> Result<ThreadHandle, RuntimeError>;
     async fn send_turn(&self, thread_id: &str, input: TurnInput) -> Result<String, RuntimeError>;
     async fn steer(&self, thread_id: &str, message: SteerMessage) -> Result<(), RuntimeError>;
-    async fn enqueue_followup(&self, thread_id: &str, input: TurnInput) -> Result<String, RuntimeError>;
+    async fn enqueue_followup(
+        &self,
+        thread_id: &str,
+        input: TurnInput,
+    ) -> Result<String, RuntimeError>;
     async fn cancel(&self, thread_id: &str) -> Result<(), RuntimeError>;
-    async fn switch_track(&self, thread_id: &str, next: ExecutionTrack) -> Result<(), RuntimeError>;
+    async fn switch_track(&self, thread_id: &str, next: ExecutionTrack)
+    -> Result<(), RuntimeError>;
 }
+
+pub mod cli_orchestrator;
+mod context;
+mod mcp_http;
+pub mod native_loop;
+mod redaction;
+mod runtime;
+pub mod scoped_mcp;
+mod sse;
+pub mod wire;
+pub use runtime::{AgentRuntimeImpl, RuntimeConfig};
+pub use wire::{CanonicalMessage, CanonicalTranscript};
+
+fn error(message: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::Internal(message.to_string())
+}
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+fn id(kind: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "{kind}-{:x}-{:x}-{:x}",
+        now_ms(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+#[cfg(test)]
+mod tests;

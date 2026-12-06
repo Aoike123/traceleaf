@@ -5,6 +5,38 @@ use async_trait::async_trait;
 use os_core::OsError;
 use serde::{Deserialize, Serialize};
 
+pub mod calibration;
+pub mod context;
+pub mod pricing;
+pub mod quota;
+pub mod store;
+
+pub use calibration::{
+    CalibrationMode, CalibrationSegment, ComponentWeights, ExternalFilterResult, ModelCostParts,
+    ModelWeight, PoolCalibration, RidgeFit, RidgeSample, calibrate_pool_weights,
+    calibrate_pool_weights_with_names, external_used_fraction, filter_external_segments,
+    fit_ridge_wls, invert_matrix, solve_linear_system,
+};
+pub use context::{
+    ContextDotAllocation, ContextDotKey, ContextDotKind, ContextDotSegment, ContextWindowMode,
+    allocate_context, allocate_context_dots, dynamic_dots, static_dots, total_dots,
+};
+pub use pricing::{
+    CallCostBreakdown, CostRequest, DEFAULT_CACHE_READ_MULTIPLIER, DEFAULT_CACHE_WRITE_MULTIPLIER,
+    EffectiveRates, LONG_CONTEXT_THRESHOLD, LongContextTier, ModelPricing, PricingCatalog,
+    PricingError, TokenRates, builtin_models,
+};
+pub use quota::{
+    ActivityBucket, ActivityBuckets, ActivityRange, ActivityTotals, CycleDrill, CycleDrillFixture,
+    QuotaCycle, QuotaCycleFreezer, QuotaObservation, QuotaObservationSegment, QuotaSegmentKind,
+    SegmentKind, TimeRange, activity_bucket, activity_buckets, classify,
+    classify_observation_segment, classify_segment, freeze_quota_cycle, segment_observations,
+};
+pub use store::{
+    AttributionBucket, AttributionSummary, CostAttributionBucket, CostAttributionSummary,
+    SqliteTelemetryStore,
+};
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ContextBreakdown {
     pub context_window: u64,
@@ -124,5 +156,9 @@ pub struct CalibrationResult {
 pub trait TelemetryStore: Send + Sync {
     async fn record_llm_call(&self, call: LlmCallTelemetry) -> Result<(), OsError>;
     async fn record_media_job(&self, job: MediaJobTelemetry) -> Result<(), OsError>;
-    async fn record_quota_observation(&self, window: QuotaWindow, observed_at_ms: i64) -> Result<(), OsError>;
+    async fn record_quota_observation(
+        &self,
+        window: QuotaWindow,
+        observed_at_ms: i64,
+    ) -> Result<(), OsError>;
 }
