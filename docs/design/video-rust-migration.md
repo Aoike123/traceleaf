@@ -1,6 +1,6 @@
 # Video Studio Rust 迁移架构与资产审计蓝图（Wave 4 · Phase 1–2B）
 
-> **状态**：W4-D 增量阶段已完成（仅新增按需单次渲染器 `remotion-runner.ts`、单测 `remotion-runner.test.ts` 与本文档）；现有 `workers/video-node` 常驻 RPC 与存量源码保持只读兼容，待 Step 3 原生桥接对等验收通过后，于 Step 4（Phase 2B）统一裁剪。
+> **状态**：**Phase 2B（W4-F）裁剪已完成**（Tier 1–3 控制面与 8 组媒体驱动已全量迁入纯 Rust；`workers/video-node` 已完成瘦身，仅保留 `remotion-runner.ts`、精简健康/渲染 RPC 入口与全部 TS/JSON/CSS 创意资产）。
 > **关联文档**：[系统架构](../architecture.md) · [Phase 1 实施路线图](../roadmap.md)
 
 ---
@@ -38,9 +38,9 @@ flowchart LR
 | 阶段 | 状态 | 核心动作 | 退出门禁 |
 | :--- | :--- | :--- | :--- |
 | **Step 1（W4-D · 增量准备）** | **已完成** | 新增 `workers/video-node/src/remotion-runner.ts`、`tests/remotion-runner.test.ts` 与本设计文档；不改动现有 `src/`、`drivers/`、`nodes/`、`crates/` | `npm run typecheck:worker` 与 `node --test workers/video-node/tests/remotion-runner.test.ts` 全绿 |
-| **Step 2（Rust 桥接实现）** | 待执行 | 在 `crates/studio-video-bridge` 实现 Tier 1–3 原生工具与 `vw_export_render` 按需调用 `remotion-runner.ts` | `cargo test -p studio-video-bridge` 通过 |
-| **Step 3（双轨对等验收）** | 待执行 | Rust 原生工具与既有 `workers/video-node` JSON-RPC 行为、错误码、Exit Gate #4 与 `RenderQueue` 限流对等验证 | 全部集成测试与实机导出冒烟通过 |
-| **Step 4（Phase 2B 裁剪）** | **待 Step 3 通过后执行** | 删除已被 Rust 替代的 `drivers/**`、`src/{workspace-scanner,legacy-importer,qa-probe}.ts`、非渲染 `rpc.ts` 逻辑、仅服务旧 RPC 的 `src/host/**` 与 `nodes/{generation,media,voice}/host/**` 死代码 | `npm run typecheck:worker`、`remotion-runner.test.ts` 与 `cargo test --workspace` 全绿 |
+| **Step 2（Rust 桥接实现）** | **已完成** | 在 `crates/studio-video`、`crates/studio-video-drivers` 与 `crates/studio-video-bridge` 实现 Tier 1–3 原生工具与 `vw_export_render` 按需调用 `remotion-runner.ts` | `cargo test -p studio-video-bridge` 通过 |
+| **Step 3（双轨对等验收）** | **已完成** | Rust 原生工具与既有 `workers/video-node` JSON-RPC 行为、错误码、Exit Gate #4 与 `RenderQueue` 限流对等验证 | 全部集成测试与实机导出冒烟通过 |
+| **Step 4（Phase 2B · W4-F 裁剪）** | **已完成** | 删除已被 Rust 替代的 `drivers/**`、`src/{workspace-scanner,legacy-importer,qa-probe}.ts`、`src/shared/**`、66 个非 Remotion `src/host/**`、14 个 `nodes/{generation,media,voice}/host/**` 与 `tests/legacy-and-qa.test.ts`；精简 `src/{rpc,protocol,index}.ts` 与 `tests/worker.test.ts`；更新 `studio-video-bridge` 金标准/插件测试 | `npm run verify:ts` 与 `cargo test -p studio-video-bridge --offline` 全绿 |
 
 ---
 
@@ -155,6 +155,25 @@ flowchart LR
 | `tests/**` | **3** | **2,381** | `tests/remotion-runner.test.ts` (365，**KEEP**)；`tests/worker.test.ts` (1,070) 与 `tests/legacy-and-qa.test.ts` (946) 在 Step 4 随 `rpc.ts` 退出后归档或精简为纯路径/渲染队列单测 |
 | 包配置与说明 | **3** | **40** | `package.json` (18)、`tsconfig.json` (16)、`README.md` (6) |
 | **全仓总计** | **181** | **68,652** | `KEEP (70 / 20,114) + PRUNE (105 / 46,117) + tests (3 / 2,381) + meta (3 / 40)` |
+
+---
+
+### 3.5 Phase 2B（W4-F）裁剪前后实测对比
+
+> **统计口径**：PowerShell `Get-ChildItem -File` 排除 `node_modules`，按物理文件行计数；基线一为 W4-D 新增前（`158` 源码/资产文件 `65,650` 行 + `2` 测试文件 `2,016` 行），基线二为预裁剪全仓（`181` 文件 / `68,652` 行）。
+
+| 维度 / 分组 | 裁剪前（预裁剪全仓） | 裁剪后（Phase 2B 实测） | 变化说明 |
+| :--- | :---: | :---: | :--- |
+| `src/**`（含 `src/host/export/remotion/runtime.ts`） | 75 文件 / 29,762 行 | **7 文件 / 1,452 行** | 删除 `workspace-scanner/legacy-importer/qa-probe`、`src/shared/**` 与 66 个非 Remotion `src/host/**`；`rpc.ts` 1,331→317 行、`protocol.ts` 235→108 行、`index.ts` 72→71 行 |
+| `drivers/**` | 19 文件 / 11,114 行 | **0 文件 / 0 行** | 已全量迁入 `crates/studio-video-drivers` |
+| `nodes/composition/**`（不含 `pack.json`） | 46 文件 / 18,167 行 | **46 文件 / 18,167 行** | **100% 原样保留** |
+| `nodes/*/pack.json` | 4 文件 / 48 行 | **4 文件 / 48 行** | **100% 原样保留** |
+| `nodes/media/*.{json,css}` + `table.{ts,js}` | 12 文件 / 336 行 | **12 文件 / 336 行** | **100% 原样保留**（`nodes/media/host/**` 2 文件 271 行已删） |
+| `nodes/voice/voice.json` + `shared/voice.ts` | 2 文件 / 300 行 | **2 文件 / 300 行** | **100% 原样保留**（`nodes/voice/host/**` 6 文件 2,846 行已删） |
+| `nodes/{generation,media,voice}/host/**` | 14 文件 / 5,775 行 | **0 文件 / 0 行** | 已确认零入边并全部移除 |
+| `tests/**` | 3 文件 / 2,381 行 | **2 文件 / 1,047 行** | 保留 `remotion-runner.test.ts` (365 行)；删除 `legacy-and-qa.test.ts` (946 行)；精简 `worker.test.ts` (1,070→682 行) |
+| 包元文件（`package.json` / `tsconfig.json` / `README.md`） | 3 文件 / 40 行 | **3 文件 / 46 行** | `tsconfig.json` 移除 `drivers/**/*.ts`；`README.md` 更新裁剪说明 (6→12 行) |
+| **全仓总计** | **181 文件 / 68,652 行** | **76 文件 / 21,396 行** | **文件数 -58.0%（-105），总行数 -68.8%（-47,256 行）** |
 
 ---
 

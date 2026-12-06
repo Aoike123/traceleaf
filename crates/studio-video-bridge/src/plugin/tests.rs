@@ -106,7 +106,7 @@ fn call_tool_forwards_the_worker_envelope_and_result() {
 }
 
 #[tokio::test]
-async fn catalog_scan_and_file_read_match_the_node_dispatcher() {
+async fn slim_render_worker_health_and_render_tools_match_bridge() {
     use crate::transport::{NodeWorkerConfig, NodeWorkerTransport};
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let entry = crate_dir.join("../../workers/video-node/src/index.ts");
@@ -120,7 +120,8 @@ async fn catalog_scan_and_file_read_match_the_node_dispatcher() {
     })
     .with_transport(Arc::new(transport));
     let mut session = ctx();
-    session.root_path = crate_dir;
+    session.root_path = crate_dir.clone();
+
     let catalog = bridge
         .transport
         .call(RpcCall::new(
@@ -130,26 +131,70 @@ async fn catalog_scan_and_file_read_match_the_node_dispatcher() {
         .await
         .unwrap();
     let worker_defs: Vec<ToolDef> = serde_json::from_value(catalog).unwrap();
-    let defs = bridge.list_tools(&session).await.unwrap();
-    assert_eq!(defs.len(), worker_defs.len());
-    for (def, worker) in defs.iter().zip(worker_defs) {
-        assert_eq!(def.name, worker.name);
+    let worker_names: Vec<&str> = worker_defs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(worker_names, vec!["vw_export_status", "vw_export_render"]);
+
+    let native_bridge = VideoStudioBridge::new(VideoWorkerConfig {
+        node_bin: "__nonexistent_node_binary__".into(),
+        ..config(1)
+    });
+    let all_defs = native_bridge.list_tools(&session).await.unwrap();
+    for worker_def in worker_defs {
+        let rust_def = all_defs
+            .iter()
+            .find(|d| d.name == worker_def.name)
+            .expect("render tool must exist in Rust catalog");
         assert_eq!(
-            def.parameters_schema, worker.parameters_schema,
+            rust_def.parameters_schema, worker_def.parameters_schema,
             "{}",
-            def.name
+            rust_def.name
         );
         assert_eq!(
-            (def.is_write, def.is_concurrency_safe),
-            (worker.is_write, worker.is_concurrency_safe)
+            (rust_def.is_write, rust_def.is_concurrency_safe),
+            (worker_def.is_write, worker_def.is_concurrency_safe)
         );
     }
-    assert_eq!(bridge.ping().await.unwrap().render.unwrap().limit, 1);
-    let scan = bridge
+
+    let health = bridge.ping().await.unwrap();
+    assert!(health.ok);
+    assert_eq!(health.worker, "@meridian/video-node");
+    assert_eq!(health.render.unwrap().limit, 1);
+
+    let export_status = bridge
         .call_tool(
             &session,
             ToolCall {
-                call_id: "scan-real-worker".into(),
+                call_id: "status-slim-worker".into(),
+                name: "vw_export_status".into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(export_status.ok, "{:?}", export_status.content);
+    assert_eq!(export_status.content[0]["jobs"], json!([]));
+    assert_eq!(export_status.content[0]["stats"]["limit"], 1);
+
+    let removed_tool = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "scan-removed".into(),
+                name: "vw_workspace_scan".into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!removed_tool.ok);
+    bridge.transport.shutdown().await.unwrap();
+
+    // Non-render tools execute natively in Rust without spawning Node.
+    let scan = native_bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "scan-native".into(),
                 name: "vw_workspace_scan".into(),
                 arguments: json!({}),
             },
@@ -157,26 +202,18 @@ async fn catalog_scan_and_file_read_match_the_node_dispatcher() {
         .await
         .unwrap();
     assert!(scan.ok, "{:?}", scan.content);
-    let summary = &scan.content[0]["scan"];
-    assert!(summary["total_files"].as_u64().unwrap() > 0);
-    assert!(
-        summary["sample_files"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("Cargo.toml"))
-    );
-    let read = bridge
+    assert!(scan.content[0]["scan"]["total_files"].as_u64().unwrap() > 0);
+    let read = native_bridge
         .call_tool(
             &session,
             ToolCall {
-                call_id: "read-first-line".into(),
+                call_id: "read-native".into(),
                 name: "vw_node_read".into(),
                 arguments: json!({"path": "Cargo.toml", "start": 1, "end": 1}),
             },
         )
         .await
         .unwrap();
-    bridge.transport.shutdown().await.unwrap();
     assert!(read.ok, "{:?}", read.content);
     assert_eq!(read.content[0]["path"], "Cargo.toml");
     assert_eq!(read.content[0]["text"], "[package]");

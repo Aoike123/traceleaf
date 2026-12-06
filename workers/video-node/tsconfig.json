@@ -12,5 +12,5 @@
     "isolatedModules": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "drivers/**/*.ts", "nodes/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "nodes/**/*.ts", "tests/**/*.ts"]
 }

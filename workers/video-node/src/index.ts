@@ -12,7 +12,6 @@ function main(): void {
     : undefined;
   const dispatcher = createWorkerDispatcher({
     renderLimit: Number.isFinite(renderLimitEnv) ? renderLimitEnv : 2,
-    legacyHome: process.env.MERIDIAN_LEGACY_VW_HOME,
   });
 
   const rl = readline.createInterface({

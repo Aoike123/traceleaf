@@ -4,12 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { BUILTIN_DRIVERS } from '../drivers/index.ts';
-import { resolveDataDir } from '../src/host/project/storage/data-dir.ts';
-import { acquireFileLock, targetLockPath } from '../src/host/project/storage/store.ts';
-import { assertPathWithinRoot, PathGuardError } from '../src/path-guard.ts';
+import { parseComposition } from '../nodes/composition/shared/document.ts';
+import { editVoice, timing, validateVoice } from '../nodes/voice/shared/voice.ts';
+import {
+  assertPathWithinRoot,
+  PathGuardError,
+  resolveSafeWorkspacePath,
+} from '../src/path-guard.ts';
 import {
   createRemotionExecutor,
   RenderOutputConflictError,
@@ -21,28 +23,28 @@ const WORKER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
+  if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...collectTsFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+    } else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
       out.push(full);
     }
   }
   return out;
 }
 
-test('Exit Gate #1: zero @deepseek-ai/* or cordis references in video-node (src, drivers, nodes)', () => {
+test('Exit Gate #1: zero @deepseek-ai/* or cordis references in slim video-node (src, nodes)', () => {
   const pkgRaw = fs.readFileSync(path.join(WORKER_ROOT, 'package.json'), 'utf8');
   assert.equal(pkgRaw.includes('@deepseek-ai/'), false);
   assert.equal(pkgRaw.includes('cordis'), false);
 
   const tsFiles = [
     ...collectTsFiles(path.join(WORKER_ROOT, 'src')),
-    ...collectTsFiles(path.join(WORKER_ROOT, 'drivers')),
     ...collectTsFiles(path.join(WORKER_ROOT, 'nodes')),
   ];
-  assert.ok(tsFiles.length >= 150, `expected >= 150 ts files across src/drivers/nodes, got ${tsFiles.length}`);
+  assert.ok(tsFiles.length >= 50, `expected >= 50 ts files across src/nodes, got ${tsFiles.length}`);
   for (const file of tsFiles) {
     const content = fs.readFileSync(file, 'utf8');
     assert.equal(
@@ -58,175 +60,142 @@ test('Exit Gate #1: zero @deepseek-ai/* or cordis references in video-node (src,
   }
 });
 
-test('Loads all 8 migrated protocol drivers cleanly', () => {
-  const ids = BUILTIN_DRIVERS.map((d) => d.id);
-  assert.deepEqual(ids, [
-    'custom',
-    'openai-compatible',
-    'openrouter',
-    'fal',
-    'replicate',
-    'dashscope',
-    'ark',
-    'minimax',
-  ]);
+test('Preserved creative nodepacks, schemas, styles, Remotion runtime, and pruned dead backend dirs', () => {
+  for (const packName of ['composition', 'generation', 'media', 'voice']) {
+    const packPath = path.join(WORKER_ROOT, 'nodes', packName, 'pack.json');
+    assert.equal(fs.existsSync(packPath), true, `missing pack.json for ${packName}`);
+    const parsed = JSON.parse(fs.readFileSync(packPath, 'utf8')) as {
+      label?: string;
+      version?: string;
+      apiVersion?: number;
+    };
+    assert.equal(typeof parsed.label, 'string');
+    assert.equal(typeof parsed.version, 'string');
+    assert.equal(parsed.apiVersion, 1);
+  }
+
+  for (const mediaFile of [
+    'audio.json',
+    'csv.json',
+    'file.json',
+    'html.json',
+    'image.json',
+    'md.json',
+    'subtitle.json',
+    'text.json',
+    'video.json',
+    'table.css',
+    'table.ts',
+    'table.js',
+  ]) {
+    assert.equal(
+      fs.existsSync(path.join(WORKER_ROOT, 'nodes', 'media', mediaFile)),
+      true,
+      `missing preserved media asset ${mediaFile}`,
+    );
+  }
+
+  assert.equal(
+    fs.existsSync(path.join(WORKER_ROOT, 'nodes', 'composition', 'composition.json')),
+    true,
+  );
+  assert.equal(
+    fs.existsSync(path.join(WORKER_ROOT, 'nodes', 'voice', 'voice.json')),
+    true,
+  );
+  assert.equal(
+    fs.existsSync(path.join(WORKER_ROOT, 'src', 'host', 'export', 'remotion', 'runtime.ts')),
+    true,
+  );
+
+  const compDoc = parseComposition({
+    version: 1,
+    id: 'main',
+    name: 'Main',
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration: 5,
+    sources: {
+      bg: { kind: 'image', path: 'assets/bg.png' },
+    },
+    layers: [
+      {
+        id: 'bg',
+        name: 'Background',
+        time: { start: 0, duration: 5 },
+        source: 'bg',
+      },
+    ],
+  });
+  assert.equal(compDoc.name, 'Main');
+  assert.equal(compDoc.duration, 5);
+
+  const voiceDoc = validateVoice({
+    version: 1,
+    title: 'Intro',
+    voice: null,
+    updatedAt: '2026-01-01T00:00:00Z',
+    sentences: [{ id: 's1', text: 'Hello', state: 'empty' }],
+  });
+  const edited = editVoice(voiceDoc, { title: 'Intro v2' });
+  assert.equal(edited.title, 'Intro v2');
+  assert.equal(timing(edited).duration, 0);
+
+  // Superseded backend directories must stay pruned
+  for (const pruned of [
+    'drivers',
+    path.join('src', 'shared'),
+    path.join('src', 'workspace-scanner.ts'),
+    path.join('src', 'legacy-importer.ts'),
+    path.join('src', 'qa-probe.ts'),
+    path.join('nodes', 'generation', 'host'),
+    path.join('nodes', 'media', 'host'),
+    path.join('nodes', 'voice', 'host'),
+  ]) {
+    assert.equal(fs.existsSync(path.join(WORKER_ROOT, pruned)), false, `expected pruned: ${pruned}`);
+  }
 });
 
-test('Path guard accepts in-root paths and blocks traversal, NUL, and UNC paths', () => {
+test('Gate 4: path guard accepts in-root paths and blocks traversal, NUL, UNC, and .meridian/.vw', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-pg-'));
   try {
     const okPath = assertPathWithinRoot(tmp, 'shots/scene-01.mp4');
     assert.ok(okPath.startsWith(fs.realpathSync.native(tmp)));
 
+    const safe = resolveSafeWorkspacePath(tmp, 'exports/final.mp4');
+    assert.equal(safe.relPath, 'exports/final.mp4');
+
     assert.throws(() => assertPathWithinRoot(tmp, '../escape.txt'), PathGuardError);
     assert.throws(() => assertPathWithinRoot(tmp, 'bad\0file.txt'), PathGuardError);
     assert.throws(() => assertPathWithinRoot(tmp, '\\\\server\\share\\file.mp4'), PathGuardError);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('Exit Gate #4: workspace scan, node/voice writes, & render_context never write hidden state into user project dir', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-pure-'));
-  try {
-    fs.writeFileSync(path.join(tmp, 'canvas.json'), JSON.stringify({ nodes: [], edges: [] }));
-    fs.mkdirSync(path.join(tmp, 'footage'));
-    fs.writeFileSync(path.join(tmp, 'footage', 'clip.mp4'), 'stub');
-
-    const dispatcher = createWorkerDispatcher();
-    const ctx = {
-      studio_id: 'video',
-      workspace_id: 'ws_test',
-      root_path: tmp,
-      thread_id: 'thr_1',
-      role_id: 'director',
-    };
-
-    const res1 = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'studio/render_context',
-      params: { ctx },
-    });
-    assert.ok('result' in res1);
-    const block1 = res1.result as { state_hash: string };
-
-    const res2 = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: { call_id: 'c1', name: 'vw_workspace_scan', arguments: {} },
-      },
-    });
-    assert.ok('result' in res2);
-    const toolRes = res2.result as {
-      ok: boolean;
-      content: Array<{ scan: { state_hash: string; total_files: number } }>;
-    };
-    assert.equal(toolRes.ok, true);
-    assert.equal(toolRes.content[0].scan.total_files, 2);
-    assert.equal(toolRes.content[0].scan.state_hash, block1.state_hash);
-
-    const nodeWriteRes = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c2',
-          name: 'vw_node_write',
-          arguments: { path: 'scripts/narration.md', text: '# Opening\nHello Meridian\n' },
-        },
-      },
-    });
-    assert.ok('result' in nodeWriteRes);
-    assert.equal((nodeWriteRes.result as { ok: boolean }).ok, true);
-
-    const voiceRes = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c3',
-          name: 'vw_voice_update',
-          arguments: {
-            path: 'audio/intro.voice.json',
-            patch: {
-              title: 'Intro Voice',
-              sentences: [{ id: 's1', text: 'Welcome to Meridian Video Studio.' }],
-            },
-          },
-        },
-      },
-    });
-    assert.ok('result' in voiceRes);
-    assert.equal((voiceRes.result as { ok: boolean }).ok, true);
-
-    // Attempts to write inside .meridian/ or .vw/ inside user project dir must be rejected.
-    const blockedMeridian = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 5,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c4',
-          name: 'vw_node_write',
-          arguments: { path: '.meridian/state.json', text: '{}' },
-        },
-      },
-    });
-    assert.ok('error' in blockedMeridian);
-
-    const blockedVw = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 6,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c5',
-          name: 'vw_node_write',
-          arguments: { path: '.vw/canvas.json', text: '{}' },
-        },
-      },
-    });
-    assert.ok('error' in blockedVw);
+    assert.throws(() => resolveSafeWorkspacePath(tmp, '.meridian/state.mp4'), PathGuardError);
+    assert.throws(() => resolveSafeWorkspacePath(tmp, 'nested/.vw/out.mp4'), PathGuardError);
 
     const entries = fs.readdirSync(tmp);
     assert.equal(entries.includes('.meridian'), false);
     assert.equal(entries.includes('.vw'), false);
-
-    // Default data dir lives under ~/.meridian/video (or MERIDIAN_DATA_DIR), outside workspaces.
-    assert.ok(resolveDataDir().endsWith(path.join('.meridian', 'video')) || Boolean(process.env.MERIDIAN_DATA_DIR || process.env.VW_HOME));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('resolveVideoLeaseKeys resolves file and export lease keys accurately', () => {
-  assert.deepEqual(resolveVideoLeaseKeys('vw_node_write', { path: 'scripts/a.md' }), [
-    'video:file:scripts/a.md',
-  ]);
-  assert.deepEqual(resolveVideoLeaseKeys('vw_voice_update', { path: 'audio/v.voice.json' }), [
-    'video:file:audio/v.voice.json',
-  ]);
+test('resolveVideoLeaseKeys resolves export lease keys accurately', () => {
   assert.deepEqual(resolveVideoLeaseKeys('vw_export_render', { output_rel_path: 'out/film.mp4' }), [
     'video:export:out/film.mp4',
   ]);
   assert.deepEqual(resolveVideoLeaseKeys('vw_render_export', { output_rel_path: 'out/film.mp4' }), [
     'video:export:out/film.mp4',
   ]);
+  assert.deepEqual(resolveVideoLeaseKeys('vw_export_render', { node: 'comp_1', output_rel_path: 'out/film.mp4' }), [
+    'video:node:comp_1',
+  ]);
+  assert.deepEqual(resolveVideoLeaseKeys('vw_export_status', {}), []);
 });
 
 test('RenderQueue clamps concurrency to 1..=2 and caps peak active jobs without deadlock', async () => {
-  const clamped = new RenderQueue(10);
-  assert.equal(clamped.limit, 2);
+  assert.equal(new RenderQueue(0).limit, 1);
+  assert.equal(new RenderQueue(10).limit, 2);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-rq-'));
   try {
@@ -275,7 +244,6 @@ test('RenderQueue clamps concurrency to 1..=2 and caps peak active jobs without 
 test('RenderQueue default executor invokes Remotion runtime and reports descriptive failed state when renderer absent', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-remotion-'));
   try {
-    // Provide a valid prebuilt bundle directory to exercise getBundle() + @remotion/renderer lookup
     const bundleDir = path.join(tmp, 'dist-bundle');
     fs.mkdirSync(bundleDir, { recursive: true });
     fs.writeFileSync(path.join(bundleDir, 'index.html'), '<html></html>');
@@ -335,10 +303,8 @@ test('RenderQueue completes real MP4 artifact export via local bundle executor a
     const finalRecord = await completion;
     assert.equal(finalRecord.status, 'completed');
     assert.ok(finalRecord.output_path);
-    assert.equal(fs.existsSync(finalRecord.output_path), true);
     assert.equal(fs.readFileSync(finalRecord.output_path, 'utf8'), 'ftypmp42-rendered-artifact');
 
-    // Also verify dispatcher accepts both vw_export_render (canonical) and vw_render_export (alias)
     const dispatcher = createWorkerDispatcher({ renderLimit: 2, renderExecutor: executor });
     const ctx = {
       studio_id: 'video',
@@ -402,35 +368,22 @@ test('Gate 4: export path validation blocks symlinks escaping root, symlinks to 
 
   try {
     const queue = new RenderQueue(2);
-    assert.throws(
-      () =>
-        queue.enqueue({
-          workspace_id: 'ws_sym',
-          root_path: ws,
-          output_rel_path: 'exports/escape/out.mp4',
-        }),
-      PathGuardError,
-    );
-    assert.throws(
-      () =>
-        queue.enqueue({
-          workspace_id: 'ws_sym',
-          root_path: ws,
-          output_rel_path: 'exports/hidden-meridian/out.mp4',
-        }),
-      PathGuardError,
-    );
-    assert.throws(
-      () =>
-        queue.enqueue({
-          workspace_id: 'ws_sym',
-          root_path: ws,
-          output_rel_path: 'exports/hidden-vw/out.mp4',
-        }),
-      PathGuardError,
-    );
+    for (const badOut of [
+      'exports/escape/out.mp4',
+      'exports/hidden-meridian/out.mp4',
+      'exports/hidden-vw/out.mp4',
+    ]) {
+      assert.throws(
+        () =>
+          queue.enqueue({
+            workspace_id: 'ws_sym',
+            root_path: ws,
+            output_rel_path: badOut,
+          }),
+        PathGuardError,
+      );
+    }
 
-    // Also test RPC endpoints render/enqueue and vw_export_render
     const dispatcher = createWorkerDispatcher();
     const ctx = {
       studio_id: 'video',
@@ -466,7 +419,6 @@ test('Gate 4: export path validation blocks symlinks escaping root, symlinks to 
     });
     assert.ok('error' in rpcEscape);
 
-    // TOCTOU test: swap parent dir after enqueue / selectComposition right before renderMedia
     let renderMediaCalled = false;
     const toctouExecutor = createRemotionExecutor({
       loadRenderer: async () => ({
@@ -533,7 +485,6 @@ test('RenderQueue rejects concurrent duplicate outputPath and allows sequential 
       },
     );
 
-    // Same resolved output path via normalized/unnormalized form must be rejected concurrently
     assert.throws(
       () =>
         queue.enqueue({
@@ -549,7 +500,6 @@ test('RenderQueue rejects concurrent duplicate outputPath and allows sequential 
     const done1 = await completion;
     assert.equal(done1.status, 'completed');
 
-    // After first job finishes, sequential re-render to the same output path succeeds
     const { completion: completion2 } = queue.enqueue(
       {
         job_id: 'job_third',
@@ -571,238 +521,7 @@ test('RenderQueue rejects concurrent duplicate outputPath and allows sequential 
   }
 });
 
-test('vw_node_write & vw_voice_update fail closed on deleted target when concurrency guard is given, and enforce lock-guarded optimistic concurrency', async () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-lock-occ-'));
-  const ws = path.join(base, 'ws');
-  const dataDir = path.join(base, 'data');
-  fs.mkdirSync(ws, { recursive: true });
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  try {
-    const dispatcher = createWorkerDispatcher({ dataDir });
-    const ctx = {
-      studio_id: 'video',
-      workspace_id: 'ws_occ',
-      root_path: ws,
-      thread_id: 'thr_1',
-      role_id: 'director',
-    };
-
-    // 1) Create node file, read mtime/hash, delete file on disk, then attempt write with base_mtime / expected_hash / revision
-    const createNode = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c1',
-          name: 'vw_node_write',
-          arguments: { path: 'scripts/scene.md', text: 'initial\n' },
-        },
-      },
-    });
-    assert.ok('result' in createNode);
-    const createdMeta = (createNode.result as { content: Array<{ hash: string; mtime: number }> })
-      .content[0];
-
-    const sceneAbs = path.join(ws, 'scripts', 'scene.md');
-    fs.unlinkSync(sceneAbs);
-
-    for (const [idx, guard] of [
-      { base_mtime: createdMeta.mtime },
-      { expected_hash: createdMeta.hash },
-      { revision: createdMeta.hash },
-    ].entries()) {
-      const res = await dispatcher.handleRequest({
-        jsonrpc: '2.0',
-        id: 10 + idx,
-        method: 'studio/call_tool',
-        params: {
-          ctx,
-          call: {
-            call_id: `c_del_${idx}`,
-            name: 'vw_node_write',
-            arguments: { path: 'scripts/scene.md', text: 'recreated\n', ...guard },
-          },
-        },
-      });
-      assert.ok('error' in res, `expected conflict error for deleted file with ${JSON.stringify(guard)}`);
-      assert.match((res.error as { message: string }).message, /409|conflict/i);
-      assert.equal(fs.existsSync(sceneAbs), false, 'deleted file must not be recreated');
-    }
-
-    // 2) Create voice file, delete it, then verify vw_voice_update fails closed when revision/hash/base_mtime is provided
-    const createVoice = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 20,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'cv1',
-          name: 'vw_voice_update',
-          arguments: {
-            path: 'audio/line.voice.json',
-            patch: {
-              title: 'Line',
-              sentences: [{ id: 's1', text: 'Hello' }],
-            },
-          },
-        },
-      },
-    });
-    assert.ok('result' in createVoice);
-    const voiceMeta = (
-      createVoice.result as { content: Array<{ revision: string; hash: string; mtime: number }> }
-    ).content[0];
-
-    // Also verify unified vw_voice_update contract: text + expected_hash + base_mtime + revision
-    const updateVoiceRes = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 21,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'cv2',
-          name: 'vw_voice_update',
-          arguments: {
-            path: 'audio/line.voice.json',
-            revision: voiceMeta.revision,
-            expected_hash: voiceMeta.hash,
-            base_mtime: voiceMeta.mtime,
-            text: JSON.stringify({
-              version: 1,
-              title: 'Updated Line',
-              voice: null,
-              sentences: [{ id: 's1', text: 'Updated Hello', state: 'empty' }],
-              updatedAt: new Date().toISOString(),
-            }),
-          },
-        },
-      },
-    });
-    assert.ok('result' in updateVoiceRes);
-    const updatedVoiceMeta = (
-      updateVoiceRes.result as { content: Array<{ revision: string }> }
-    ).content[0];
-
-    const voiceAbs = path.join(ws, 'audio', 'line.voice.json');
-    fs.unlinkSync(voiceAbs);
-
-    const deletedVoiceRes = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 22,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'cv3',
-          name: 'vw_voice_update',
-          arguments: {
-            path: 'audio/line.voice.json',
-            revision: updatedVoiceMeta.revision,
-            patch: { title: 'Should Fail' },
-          },
-        },
-      },
-    });
-    assert.ok('error' in deletedVoiceRes);
-    assert.equal(fs.existsSync(voiceAbs), false, 'deleted voice file must not be recreated');
-
-    // 3) Lock-guarded optimistic concurrency: another worker thread holds acquireFileLock while updating the file;
-    //    vw_node_write must wait on the lock and then detect the hash conflict inside the lock!
-    await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 30,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c_lock_init',
-          name: 'vw_node_write',
-          arguments: { path: 'scripts/concurrent.md', text: 'v1\n' },
-        },
-      },
-    });
-    const readRes = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 31,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c_lock_read',
-          name: 'vw_node_read',
-          arguments: { path: 'scripts/concurrent.md' },
-        },
-      },
-    });
-    const staleHash = ((readRes as { result: { content: Array<{ hash: string }> } }).result)
-      .content[0].hash;
-
-    const targetAbs = assertPathWithinRoot(ws, 'scripts/concurrent.md');
-    const lockFile = targetLockPath(targetAbs, dataDir);
-    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
-    const release = acquireFileLock(lockFile, () => new Error('busy'));
-
-    // Spawn worker thread to mutate the target file and release the lock after 80ms
-    const workerCode = `
-      const { workerData } = require('node:worker_threads');
-      const fs = require('node:fs');
-      setTimeout(() => {
-        fs.writeFileSync(workerData.targetAbs, 'v2-from-peer\\n');
-        fs.unlinkSync(workerData.lockFile);
-      }, 80);
-    `;
-    const peer = new Worker(workerCode, {
-      eval: true,
-      workerData: { targetAbs, lockFile },
-    });
-    const peerDone = new Promise<void>((resolve, reject) => {
-      peer.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`worker exit ${code}`))));
-      peer.on('error', reject);
-    });
-
-    // Wait briefly to ensure release variable isn't complained about by TS; worker unlinks lockFile
-    void release;
-    const conflictRes = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 32,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c_lock_write',
-          name: 'vw_node_write',
-          arguments: {
-            path: 'scripts/concurrent.md',
-            text: 'v2-stale-overwrite\n',
-            revision: staleHash,
-          },
-        },
-      },
-    });
-    await peerDone;
-    assert.ok('error' in conflictRes);
-    assert.match((conflictRes.error as { message: string }).message, /409|conflict/i);
-    assert.equal(fs.readFileSync(targetAbs, 'utf8'), 'v2-from-peer\n');
-
-    // Workspace must contain zero hidden .meridian/.vw/.lock files
-    const wsEntries = fs.readdirSync(ws);
-    assert.equal(wsEntries.includes('.meridian'), false);
-    assert.equal(wsEntries.includes('.vw'), false);
-    assert.equal(
-      fs.readdirSync(path.join(ws, 'scripts')).some((name) => name.endsWith('.lock')),
-      false,
-    );
-  } finally {
-    fs.rmSync(base, { recursive: true, force: true });
-  }
-});
-
-test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping, and error handling', async () => {
+test('Slim stdio JSON-RPC subprocess handles health, render enqueue/status, vw_export_render/status, and error handling', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-stdio-'));
   const child = spawn(process.execPath, ['src/index.ts'], {
     cwd: WORKER_ROOT,
@@ -810,7 +529,6 @@ test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   try {
-
     const stdoutChunks: string[] = [];
     const stderrChunks: string[] = [];
     child.stdout.on('data', (d) => stdoutChunks.push(String(d)));
@@ -848,158 +566,36 @@ test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping
       });
 
     send({ jsonrpc: '2.0', id: 1, method: 'worker/health' });
-    send({ jsonrpc: '2.0', id: 2, method: 'drivers/list' });
-    send({ jsonrpc: '2.0', id: 3, method: 'studio/list_tools' });
+    send({ jsonrpc: '2.0', id: 2, method: 'studio/list_tools' });
     child.stdin.write('{not valid json\n');
-    send({ jsonrpc: '2.0', id: 4, method: 'unknown/method' });
+    send({ jsonrpc: '2.0', id: 3, method: 'unknown/method' });
+    send({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'studio/call_tool',
+      params: {
+        ctx,
+        call: { call_id: 'call_removed', name: 'vw_workspace_scan', arguments: {} },
+      },
+    });
 
-    // 1) vw_node_write creates scripts/scene.md
+    const initialBatch = await waitResponses(5);
+    const byId = new Map(initialBatch.map((l) => [l.id, l]));
+
+    const health = byId.get(1)?.result as { ok: boolean; worker: string; render: { limit: number } };
+    assert.equal(health.ok, true);
+    assert.equal(health.worker, '@meridian/video-node');
+    assert.equal(health.render.limit, 2);
+
+    const toolNames = ((byId.get(2)?.result as Array<{ name: string }>) || []).map((t) => t.name);
+    assert.deepEqual(toolNames, ['vw_export_status', 'vw_export_render']);
+    assert.equal((byId.get(null)?.error as { code: number }).code, -32700);
+    assert.equal((byId.get(3)?.error as { code: number }).code, -32601);
+    assert.equal((byId.get(4)?.error as { code: number }).code, -32602);
+
     send({
       jsonrpc: '2.0',
       id: 10,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'call_write_1',
-          name: 'vw_node_write',
-          arguments: { path: 'scripts/scene.md', text: 'Line 1\nLine 2\n' },
-        },
-      },
-    });
-    const initialBatch = await waitResponses(6);
-    const byId = new Map(initialBatch.map((l) => [l.id, l]));
-
-    const health = byId.get(1)?.result as { ok: boolean; render: { limit: number } };
-    assert.equal(health.ok, true);
-    assert.equal(health.render.limit, 2); // MERIDIAN_RENDER_LIMIT=8 clamped to 2
-
-    assert.equal((byId.get(2)?.result as unknown[]).length, 8);
-    const toolNames = ((byId.get(3)?.result as Array<{ name: string }>) || []).map((t) => t.name);
-    for (const requiredTool of ['vw_node_read', 'vw_node_write', 'vw_voice_update', 'vw_export_render']) {
-      assert.ok(toolNames.includes(requiredTool), `missing tool ${requiredTool}`);
-    }
-    assert.equal((byId.get(null)?.error as { code: number }).code, -32700);
-    assert.equal((byId.get(4)?.error as { code: number }).code, -32601);
-
-    const write1 = byId.get(10)?.result as {
-      ok: boolean;
-      wrote_targets: string[];
-      content: Array<{ hash: string; node_type: string; created: boolean }>;
-    };
-    assert.equal(write1.ok, true);
-    assert.deepEqual(write1.wrote_targets, ['scripts/scene.md']);
-    assert.equal(write1.content[0].node_type, 'md');
-    assert.equal(write1.content[0].created, true);
-
-    // 2) vw_node_read reads back with matching SHA1 hash
-    send({
-      jsonrpc: '2.0',
-      id: 11,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: { call_id: 'call_read_1', name: 'vw_node_read', arguments: { path: 'scripts/scene.md' } },
-      },
-    });
-    const readBatch = await waitResponses(7);
-    const readRes = readBatch[6].result as {
-      ok: boolean;
-      content: Array<{ text: string; hash: string; editable: boolean; node_type: string }>;
-    };
-    assert.equal(readRes.ok, true);
-    assert.equal(readRes.content[0].text, 'Line 1\nLine 2\n');
-    assert.equal(readRes.content[0].hash, write1.content[0].hash);
-    assert.equal(readRes.content[0].editable, true);
-
-    // 3) vw_node_write patch with expected_hash updates file cleanly
-    send({
-      jsonrpc: '2.0',
-      id: 12,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'call_write_2',
-          name: 'vw_node_write',
-          arguments: {
-            path: 'scripts/scene.md',
-            expected_hash: readRes.content[0].hash,
-            patch: [{ oldText: 'Line 2', newText: 'Line 2 Updated' }],
-          },
-        },
-      },
-    });
-    const patchBatch = await waitResponses(8);
-    const patchRes = patchBatch[7].result as { ok: boolean; content: Array<{ hash: string }> };
-    assert.equal(patchRes.ok, true);
-    assert.notEqual(patchRes.content[0].hash, readRes.content[0].hash);
-
-    // 4) vw_voice_update creates and updates audio/narration.voice.json
-    send({
-      jsonrpc: '2.0',
-      id: 13,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'call_voice_1',
-          name: 'vw_voice_update',
-          arguments: {
-            path: 'audio/narration.voice.json',
-            patch: {
-              title: 'Narration',
-              sentences: [
-                { id: 's1', text: 'First sentence.', gapAfter: 0.5 },
-                { id: 's2', text: 'Second sentence.' },
-              ],
-            },
-          },
-        },
-      },
-    });
-    const voiceBatch1 = await waitResponses(9);
-    const voice1 = voiceBatch1[8].result as {
-      ok: boolean;
-      wrote_targets: string[];
-      content: Array<{ revision: string; sentences: number }>;
-    };
-    assert.equal(voice1.ok, true);
-    assert.deepEqual(voice1.wrote_targets, ['audio/narration.voice.json']);
-    assert.equal(voice1.content[0].sentences, 2);
-
-    send({
-      jsonrpc: '2.0',
-      id: 14,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'call_voice_2',
-          name: 'vw_voice_update',
-          arguments: {
-            path: 'audio/narration.voice.json',
-            revision: voice1.content[0].revision,
-            patch: {
-              sentences: [{ id: 's1', text: 'Updated first sentence.' }],
-            },
-          },
-        },
-      },
-    });
-    const voiceBatch2 = await waitResponses(10);
-    const voice2 = voiceBatch2[9].result as {
-      ok: boolean;
-      content: Array<{ revision: string; sentences: number; document: { sentences: Array<{ text: string }> } }>;
-    };
-    assert.equal(voice2.ok, true);
-    assert.equal(voice2.content[0].sentences, 1);
-    assert.equal(voice2.content[0].document.sentences[0].text, 'Updated first sentence.');
-
-    // 5) vw_export_render + render/enqueue + render/status with concurrency clamped to 2
-    send({
-      jsonrpc: '2.0',
-      id: 15,
       method: 'studio/call_tool',
       params: {
         ctx,
@@ -1010,19 +606,18 @@ test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping
         },
       },
     });
-    const exportWaitBatch = await waitResponses(11);
-    const exportWaitById = new Map(exportWaitBatch.map((l) => [l.id, l]));
-    const export1 = exportWaitById.get(15)?.result as {
+    const exportWaitBatch = await waitResponses(6);
+    const export1 = new Map(exportWaitBatch.map((l) => [l.id, l])).get(10)?.result as {
       ok: boolean;
-      content: Array<{ job: { job_id: string; status: string; error?: string }; stats: { limit: number } }>;
+      content: Array<{ job: { job_id: string; status: string }; stats: { limit: number } }>;
     };
-    assert.equal(export1.ok, false); // Remotion entry/renderer not present in tmp workspace
+    assert.equal(export1.ok, false);
     assert.equal(export1.content[0].job.status, 'failed');
     assert.equal(export1.content[0].stats.limit, 2);
 
     send({
       jsonrpc: '2.0',
-      id: 16,
+      id: 11,
       method: 'render/enqueue',
       params: {
         job_id: 'job_stdio_2',
@@ -1033,23 +628,40 @@ test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping
     });
     send({
       jsonrpc: '2.0',
-      id: 17,
+      id: 12,
       method: 'render/status',
       params: { job_id: 'job_stdio_1' },
     });
+    send({
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'studio/call_tool',
+      params: {
+        ctx,
+        call: { call_id: 'call_status_1', name: 'vw_export_status', arguments: { job_id: 'job_stdio_1' } },
+      },
+    });
 
-    const exportBatch = await waitResponses(13);
+    const exportBatch = await waitResponses(9);
     const exportById = new Map(exportBatch.map((l) => [l.id, l]));
-    const enqueue2 = exportById.get(16)?.result as {
+    const enqueue2 = exportById.get(11)?.result as {
       job: { job_id: string; status: string };
       stats: { limit: number };
     };
     assert.equal(enqueue2.job.job_id, 'job_stdio_2');
     assert.equal(enqueue2.stats.limit, 2);
 
-    const status1 = exportById.get(17)?.result as { job: { job_id: string; status: string } };
+    const status1 = exportById.get(12)?.result as { job: { job_id: string; status: string } };
     assert.equal(status1.job.job_id, 'job_stdio_1');
     assert.equal(status1.job.status, 'failed');
+
+    const toolStatus1 = exportById.get(13)?.result as {
+      ok: boolean;
+      content: Array<{ job: { job_id: string; status: string } }>;
+    };
+    assert.equal(toolStatus1.ok, true);
+    assert.equal(toolStatus1.content[0].job.job_id, 'job_stdio_1');
+    assert.equal(toolStatus1.content[0].job.status, 'failed');
 
     child.stdin.end();
     const exitCode = await new Promise<number | null>((resolve) => {

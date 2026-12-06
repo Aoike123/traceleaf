@@ -1,6 +1,12 @@
-# `@meridian/video-node` — 按需拉起的薄 Node 24 视频 Worker
+# `@meridian/video-node` — 精简 Remotion 渲染 Worker 与创意资产包
 
-由 Rust `crates/studio-video-bridge` 按需拉起，完全剥离 DSH / Cordis 宿主包依赖：
+Wave 4（Phase 2B）裁剪完成后，控制面（工作区扫描、节点读写、文件锁、旧库导入、QA 探测）与 8 组媒体协议驱动已全部迁入纯 Rust（`crates/studio-video`、`crates/studio-video-drivers`、`crates/studio-video-bridge`）。本包仅保留：
 
-- **控制面 Worker**：复用 `video-workbench` 的 `nodes/`（`media` / `composition` / `generation` / `voice`）与 8 组 `drivers/`，通过 stdio JSON-RPC 与 Rust 底座通信；媒体流量池选路与费用记账由 Rust `os-pool` + `os-telemetry` 统一接管。
-- **渲染 Worker 池**：仅在触发 MP4 导出时由 Rust `Semaphore(1..=2)` 申请槽位独立启动 Remotion 渲染进程，彻底隔离重 CPU/GPU 负载，不阻塞并发 Agent 线程。
+- **按需单次渲染 Runner (`src/remotion-runner.ts`)**：仅在 `vw_export_render` 触发 MP4 导出时由 Rust 按需拉起，`RenderQueue(limit = 1)`、输出单行 JSON 后立即退出，配合 `src/host/export/remotion/runtime.ts` 与 `src/path-guard.ts`（Exit Gate #4）。
+- **精简渲染 RPC 入口 (`src/{index,rpc,render-queue,protocol}.ts`)**：仅保留 `worker/health`、`render/enqueue`、`render/status` 与 `vw_export_render` / `vw_export_status` 最小健康与渲染传输面。
+- **完整保留的创意资产**：`nodes/composition/**`、`nodes/*/pack.json`、`nodes/media/*.{json,css}`、`nodes/media/table.{ts,js}`、`nodes/voice/voice.json`、`nodes/voice/shared/voice.ts`。
+
+## 裁剪前后规模对比
+
+- **裁剪前（引入 `remotion-runner.ts` 前）**：`158` 个源码与资产文件 / `65,650` 行 + `2` 个测试文件 / `2,016` 行（引入 `remotion-runner` 后全仓预裁剪基线：`181` 文件 / `68,652` 行）。
+- **裁剪后（Phase 2B 完成）**：`76` 个文件 / `21,396` 行（含源码与创意资产 `71` 文件 / `20,303` 行 + 测试 `2` 文件 / `1,047` 行 + 元文件 `3` 文件 / `46` 行；相较预裁剪基线文件数下降 **58.0%**、总行数下降 **68.8%**）。已移除 `drivers/**`、`src/{workspace-scanner,legacy-importer,qa-probe}.ts`、`src/shared/**`、66 个非 Remotion `src/host/**` 文件、14 个 `nodes/{generation,media,voice}/host/**` 文件及 `tests/legacy-and-qa.test.ts`。
