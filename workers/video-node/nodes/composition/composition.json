@@ -1,0 +1,25 @@
+{
+  "id": "composition",
+  "label": "合成",
+  "category": "创作",
+  "icon": "video",
+  "view": "file",
+  "media": "none",
+  "size": [280, 184],
+  "priority": 100,
+  "match": ["*.composition.json"],
+  "editable": false,
+  "description": "在成片编辑器中打开合成，编辑图层、时间与源码。",
+  "initialDocument": {
+    "version": 1,
+    "id": "{{uuid}}",
+    "name": "{{name}}",
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "duration": 5,
+    "sources": {},
+    "layers": []
+  },
+  "editor": "composition"
+}

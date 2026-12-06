@@ -1,0 +1,27 @@
+{
+  "id": "voice",
+  "label": "声音",
+  "category": "声音",
+  "icon": "audio",
+  "description": "逐句配音、波形与识别对照；整段音频可用于配音轨。",
+  "match": ["*.voice.json"],
+  "priority": 10,
+  "view": "text",
+  "media": "audio",
+  "editor": "voice",
+  "editable": true,
+  "size": [280, 212],
+  "initialDocument": {
+    "version": 1,
+    "title": "{{name}}",
+    "voice": null,
+    "sentences": [],
+    "updatedAt": "1970-01-01T00:00:00.000Z"
+  },
+  "trace": {
+    "derive": 1,
+    "reference": 1,
+    "depend": 1,
+    "stop": false
+  }
+}

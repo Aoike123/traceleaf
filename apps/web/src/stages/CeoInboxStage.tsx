@@ -1,10 +1,12 @@
 import { useState } from 'react';
+import type { CeoApprovalCard } from '../lib/bridge.ts';
 import type { CeoFixture, SpaceId } from '../lib/workspace-fixtures.ts';
 import { Composer, type ComposerQueueItem } from '../shell/Composer.tsx';
 import { ChevronIcon, CursorIcon, NavBackIcon, RefreshIcon, ShieldIcon } from '../shell/Icons.tsx';
 
 export interface CeoInboxStageProps {
   fixture: CeoFixture;
+  approvals?: CeoApprovalCard[];
   resolvedApprovals: Record<string, string>;
   runningTaskIds: string[];
   queue: ComposerQueueItem[];
@@ -17,7 +19,11 @@ export interface CeoInboxStageProps {
   parallelCount: number;
   pendingCount: number;
   liveCostUsd: number;
-  onResolveApproval: (id: string, decision: string) => void;
+  onResolveApproval: (
+    id: string,
+    decision: string,
+    resolutionPayload?: Record<string, unknown>,
+  ) => void;
   onOpenSpace: (space: SpaceId) => void;
   onToggleRunning: (id: string) => void;
   onSend: (text: string) => void;
@@ -30,6 +36,7 @@ export interface CeoInboxStageProps {
 
 export function CeoInboxStage({
   fixture,
+  approvals,
   resolvedApprovals,
   runningTaskIds,
   queue,
@@ -53,6 +60,7 @@ export function CeoInboxStage({
   onChangeRoute,
 }: CeoInboxStageProps) {
   const [openDock, setOpenDock] = useState<Record<string, boolean>>({});
+  const approvalCards: CeoApprovalCard[] = approvals ?? fixture.approvals;
 
   return (
     <section className="space-view">
@@ -73,8 +81,17 @@ export function CeoInboxStage({
 
       <div className="detail-scroll">
         <div className="detail-stream-col">
-          {fixture.approvals.map((card) => {
+          {approvalCards.map((card) => {
             const resolution = resolvedApprovals[card.id];
+            const primaryDecision = card.primaryDecision ?? '已核对供应商状态并放行';
+            const secondaryDecision =
+              card.secondaryDecision ??
+              (card.kind === 'ambiguous_alert'
+                ? '已人工核对未生效并确认作废'
+                : '已标记为待重跑');
+            const spaceLabel =
+              card.spaceLabel ??
+              (card.primarySpace === 'code' ? '前往代码工作台' : '前往视频画布');
             return (
               <div
                 className={`approval-card ${resolution ? 'is-resolved' : ''}`}
@@ -97,23 +114,29 @@ export function CeoInboxStage({
                       <button
                         type="button"
                         className="btn-accent-xs"
-                        onClick={() => onResolveApproval(card.id, '已核对供应商状态并放行')}
+                        onClick={() =>
+                          onResolveApproval(card.id, primaryDecision, card.primaryResolution)
+                        }
                       >
                         {card.primaryLabel}
                       </button>
-                      <button
-                        type="button"
-                        className="quiet-btn"
-                        onClick={() => onResolveApproval(card.id, '已标记为待重跑')}
-                      >
-                        {card.secondaryLabel}
-                      </button>
+                      {card.secondaryLabel && (
+                        <button
+                          type="button"
+                          className="quiet-btn"
+                          onClick={() =>
+                            onResolveApproval(card.id, secondaryDecision, card.secondaryResolution)
+                          }
+                        >
+                          {card.secondaryLabel}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="quiet-btn"
                         onClick={() => onOpenSpace(card.primarySpace)}
                       >
-                        前往视频画布
+                        {spaceLabel}
                       </button>
                     </>
                   )}

@@ -1,6 +1,35 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { PoolEndpoint, RoutingStrategy, RoleRoute } from './contracts/os.ts';
-import { detectBridgeMode } from './lib/bridge.ts';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  AttentionItem,
+  ContextBreakdown,
+  ExecutionTrack,
+  LlmCallTelemetry,
+  PoolEndpoint,
+  RoleRoute,
+  RoutingStrategy,
+  StudioId,
+} from './contracts/os.ts';
+import {
+  buildTauriHistoryFixture,
+  buildTauriOverviewFixture,
+  createThread,
+  deriveTauriCostMetrics,
+  detectBridgeMode,
+  fetchBootstrapState,
+  getTelemetryOverview,
+  listAttentionQueue,
+  mapAttentionToApprovalCards,
+  resolveAttentionItem,
+  sendTurn,
+  setRoleRoute,
+  subscribeKernelEvent,
+  type RuntimeEvent,
+  type TauriHistoryFixture,
+  type TauriOverviewFixture,
+  type TelemetryOverview,
+  type ThreadSummary,
+  type WorkspaceSummary,
+} from './lib/bridge.ts';
 import { createInitialPreviewState } from './lib/preview-data.ts';
 import { summarizeCostAttribution } from './lib/telemetry-math.ts';
 import {
@@ -10,6 +39,7 @@ import {
   type HistoryViewId,
   type LiveScopeId,
   type LiveSourceId,
+  type OverviewFixture,
   type RightTabId,
   type SpaceId,
   type VideoCanvasNode,
@@ -37,9 +67,22 @@ const CRUMBS: Record<SpaceId, { root: string; current: string }> = {
 };
 
 export function App() {
-  const bridge = detectBridgeMode();
+  const bridge = useMemo(() => detectBridgeMode(), []);
   const [fixture] = useState<WorkspaceFixtures>(() => createWorkspaceFixtures());
   const [state, setState] = useState(() => createInitialPreviewState());
+  const [tauriTelemetry, setTauriTelemetry] = useState<TelemetryOverview | null>(null);
+  const [tauriAttentionItems, setTauriAttentionItems] = useState<AttentionItem[]>([]);
+  const [tauriThreads, setTauriThreads] = useState<ThreadSummary[] | null>(null);
+  const [tauriWorkspaces, setTauriWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [tauriRuntimeCalls, setTauriRuntimeCalls] = useState<LlmCallTelemetry[]>([]);
+  const [tauriContextByThread, setTauriContextByThread] = useState<
+    Record<string, ContextBreakdown>
+  >({});
+  const activeThreadIdRef = useRef<string | null>(null);
+  const tauriThreadsRef = useRef<ThreadSummary[] | null>(null);
+  activeThreadIdRef.current = activeThreadId;
+  tauriThreadsRef.current = tauriThreads;
 
   /* ---------- shell state ---------- */
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
@@ -117,6 +160,207 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    if (bridge.mode !== 'tauri') return;
+
+    let cancelled = false;
+
+    void Promise.all([fetchBootstrapState(), listAttentionQueue(false)])
+      .then(([boot, pendingAttention]) => {
+        if (cancelled) return;
+        setTauriTelemetry(boot.telemetry);
+        setTauriAttentionItems(pendingAttention);
+        setTauriThreads(boot.threads);
+        setTauriWorkspaces(boot.workspaces);
+        const initialThreadId =
+          activeThreadIdRef.current ??
+          boot.threads.find((t) => !t.archived)?.id ??
+          boot.threads[0]?.id ??
+          null;
+        if (initialThreadId && !activeThreadIdRef.current) {
+          activeThreadIdRef.current = initialThreadId;
+          setActiveThreadId(initialThreadId);
+        }
+        if (initialThreadId) {
+          void getTelemetryOverview(initialThreadId)
+            .then((scoped) => {
+              if (!cancelled) setTauriTelemetry(scoped);
+            })
+            .catch(() => {});
+        }
+        setState((prev) => ({
+          ...prev,
+          endpoints: boot.pool_endpoints,
+          roleRoutes: boot.role_routes.map((r) => ({
+            role_id: r.role_id,
+            studio_id: r.studio_id === 'code' ? 'code' : 'video',
+            primary_pool_id: r.primary_pool_id,
+            fallback_pool_ids: r.fallback_pool_ids,
+          })),
+          quotaCycles: boot.telemetry.quota_cycles,
+          attentions: pendingAttention,
+        }));
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+          setCeoLog((prev) => [
+            ...prev,
+            `${stamp} · Tauri 初始化拉取失败: ${err instanceof Error ? err.message : String(err)}`,
+          ]);
+        }
+      });
+
+    const unsubAttention = subscribeKernelEvent<AttentionItem | Record<string, unknown> | null>(
+      'os://attention-updated',
+      (payload) => {
+        if (cancelled) return;
+        const maybeItem =
+          payload && typeof payload === 'object' ? (payload as Partial<AttentionItem>) : null;
+        if (maybeItem?.id && maybeItem.status === 'pending') {
+          const pendingId = maybeItem.id;
+          setResolvedApprovals((prev) => {
+            if (!(pendingId in prev)) return prev;
+            const next = { ...prev };
+            delete next[pendingId];
+            return next;
+          });
+        }
+        void listAttentionQueue(false)
+          .then((pendingAttention) => {
+            if (cancelled) return;
+            setTauriAttentionItems(pendingAttention);
+            setState((prev) => ({ ...prev, attentions: pendingAttention }));
+          })
+          .catch(() => {});
+      },
+    );
+
+    const unsubTelemetry = subscribeKernelEvent<Partial<TelemetryOverview> | null>(
+      'os://telemetry-updated',
+      (payload) => {
+        if (cancelled) return;
+        const currentThreadId = activeThreadIdRef.current;
+        const hasSessionMetrics =
+          payload &&
+          typeof payload === 'object' &&
+          (payload.session_cost_usd !== undefined ||
+            payload.session_output_tokens !== undefined ||
+            payload.session_llm_call_count !== undefined);
+        if (
+          payload &&
+          typeof payload === 'object' &&
+          typeof payload.total_cost_usd === 'number' &&
+          typeof payload.total_output_tokens === 'number' &&
+          typeof payload.total_reasoning_tokens === 'number' &&
+          (!currentThreadId || hasSessionMetrics)
+        ) {
+          setTauriTelemetry(payload as TelemetryOverview);
+        } else {
+          void getTelemetryOverview(currentThreadId)
+            .then((next) => {
+              if (!cancelled) setTauriTelemetry(next);
+            })
+            .catch(() => {});
+        }
+      },
+    );
+
+    const unsubRuntime = subscribeKernelEvent<RuntimeEvent>(
+      'os://runtime-event',
+      (evt) => {
+        if (cancelled || !evt || typeof evt !== 'object' || typeof evt.type !== 'string') return;
+        const evtThreadId =
+          evt.type === 'usage_recorded' ? evt.call.thread_id : evt.thread_id;
+        const threadMatch = (tauriThreadsRef.current ?? []).find((t) => t.id === evtThreadId);
+        const logTarget: 'ceo' | 'code' = threadMatch?.studio_id === 'code' ? 'code' : 'ceo';
+        const appendLog = (msg: string) => {
+          const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+          const entry = `${stamp} · ${msg}`;
+          if (logTarget === 'code') setCodeLog((prev) => [...prev, entry]);
+          else setCeoLog((prev) => [...prev, entry]);
+        };
+
+        switch (evt.type) {
+          case 'turn_started':
+            appendLog(`Turn 已启动 · ${evt.thread_id} (${evt.turn_id})`);
+            setTauriThreads((prev) =>
+              prev
+                ? prev.map((t) =>
+                    t.id === evt.thread_id ? { ...t, status: 'running', updated_at_ms: Date.now() } : t,
+                  )
+                : prev,
+            );
+            break;
+          case 'context_snapshot':
+            setTauriContextByThread((prev) => ({ ...prev, [evt.thread_id]: evt.breakdown }));
+            return;
+          case 'stream_delta':
+            return;
+          case 'tool_call_started':
+            appendLog(`工具执行中 · ${evt.tool}`);
+            break;
+          case 'tool_call_finished':
+            appendLog(`工具${evt.ok ? '完成' : '失败'} · ${evt.tool} (${evt.duration_ms}ms)`);
+            break;
+          case 'approval_requested':
+            appendLog(`等待人工审批 · ${evt.tool} (${evt.attention_id})`);
+            break;
+          case 'ask_user_requested':
+            appendLog(`等待人工确认 · ${evt.attention_id}`);
+            break;
+          case 'pool_failover':
+            appendLog(`算力池切换 · ${evt.from_endpoint} → ${evt.to_endpoint} (${evt.reason})`);
+            break;
+          case 'usage_recorded':
+            setTauriRuntimeCalls((prev) =>
+              prev.some((c) => c.dedupe_key === evt.call.dedupe_key) ? prev : [...prev, evt.call],
+            );
+            appendLog(
+              `用量记账 · ${evt.call.model} · 输出 ${evt.call.output_tokens} / 思考 ${evt.call.reasoning_tokens}`,
+            );
+            break;
+          case 'turn_completed':
+            appendLog(`Turn 已结束 · ${evt.turn_id} (${evt.status})`);
+            setTauriThreads((prev) =>
+              prev
+                ? prev.map((t) =>
+                    t.id === evt.thread_id
+                      ? {
+                          ...t,
+                          status:
+                            evt.status === 'completed'
+                              ? 'done'
+                              : evt.status === 'failed'
+                                ? 'error'
+                                : 'idle',
+                          active_leaf_id: evt.node_id || t.active_leaf_id,
+                          updated_at_ms: Date.now(),
+                        }
+                      : t,
+                  )
+                : prev,
+            );
+            break;
+        }
+
+        const refreshThreadId = activeThreadIdRef.current ?? evtThreadId;
+        void getTelemetryOverview(refreshThreadId)
+          .then((next) => {
+            if (!cancelled) setTauriTelemetry(next);
+          })
+          .catch(() => {});
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      unsubAttention();
+      unsubTelemetry();
+      unsubRuntime();
+    };
+  }, [bridge.mode]);
+
   const isVideo = space === 'video';
 
   /* ---------- derived telemetry ---------- */
@@ -124,9 +368,72 @@ export function App() {
     () => summarizeCostAttribution(state.llmCalls, state.mediaJobs, 'all'),
     [state.llmCalls, state.mediaJobs, refreshTick],
   );
-  const liveCostUsd = attribution.company.total_cost_usd + 0.76;
-  const pendingCount = fixture.ceo.approvals.length - Object.keys(resolvedApprovals).length;
-  const parallelCount = runningTaskIds.length;
+  const tauriMetrics = useMemo(
+    () => (tauriTelemetry ? deriveTauriCostMetrics(tauriTelemetry) : null),
+    [tauriTelemetry],
+  );
+  const tauriApprovalCards = useMemo(
+    () => mapAttentionToApprovalCards(tauriAttentionItems),
+    [tauriAttentionItems],
+  );
+
+  const liveCostUsd =
+    bridge.mode === 'tauri'
+      ? (tauriMetrics?.liveCostUsd ?? 0)
+      : attribution.company.total_cost_usd + 0.76;
+  const pendingCount =
+    bridge.mode === 'tauri'
+      ? tauriAttentionItems.filter(
+          (item) => item.status === 'pending' && !resolvedApprovals[item.id],
+        ).length
+      : fixture.ceo.approvals.length - Object.keys(resolvedApprovals).length;
+  const parallelCount =
+    bridge.mode === 'tauri'
+      ? (tauriThreads ?? []).filter((t) => t.status === 'running' && !t.archived).length
+      : runningTaskIds.length;
+
+  const activeTauriThread = useMemo(() => {
+    if (bridge.mode !== 'tauri' || !tauriThreads || tauriThreads.length === 0) return null;
+    if (activeThreadId) {
+      const matched = tauriThreads.find((t) => t.id === activeThreadId && !t.archived);
+      if (matched) return matched;
+    }
+    return tauriThreads.find((t) => !t.archived) ?? tauriThreads[0] ?? null;
+  }, [bridge.mode, tauriThreads, activeThreadId]);
+
+  const overviewMetrics = useMemo<OverviewFixture | TauriOverviewFixture>(() => {
+    if (bridge.mode !== 'tauri') {
+      return fixture.overview;
+    }
+    const scopedThreadId = activeTauriThread?.id ?? activeThreadId;
+    const threadCalls = scopedThreadId
+      ? tauriRuntimeCalls.filter((c) => c.thread_id === scopedThreadId)
+      : [];
+    const contextBreakdown = scopedThreadId ? tauriContextByThread[scopedThreadId] ?? null : null;
+    return buildTauriOverviewFixture(tauriTelemetry, {
+      activeThread: activeTauriThread,
+      threadCalls,
+      contextBreakdown,
+    });
+  }, [
+    bridge.mode,
+    fixture.overview,
+    tauriTelemetry,
+    activeTauriThread,
+    activeThreadId,
+    tauriRuntimeCalls,
+    tauriContextByThread,
+  ]);
+
+  const tauriHistoryMetrics = useMemo<TauriHistoryFixture | undefined>(() => {
+    if (bridge.mode !== 'tauri') {
+      return undefined;
+    }
+    return buildTauriHistoryFixture(tauriTelemetry, {
+      threads: tauriThreads,
+      calls: tauriRuntimeCalls,
+    });
+  }, [bridge.mode, tauriTelemetry, tauriThreads, tauriRuntimeCalls]);
 
   const focusedVideoNode: VideoCanvasNode =
     fixture.video.nodes.find((n) => n.id === focusedVideoNodeId) ?? fixture.video.nodes[0];
@@ -180,14 +487,138 @@ export function App() {
     else setCodeLog((prev) => [...prev, entry]);
   };
 
+  const dispatchTauriTurn = async (
+    target: 'ceo' | 'code',
+    studioId: StudioId,
+    roleId: string,
+    title: string,
+    text: string,
+    focusJson: Record<string, unknown>,
+  ) => {
+    try {
+      const currentList = tauriThreadsRef.current ?? [];
+      const currentActive = currentList.find(
+        (t) => t.id === activeThreadIdRef.current && !t.archived && t.studio_id === studioId,
+      );
+      const existing =
+        currentActive ??
+        currentList.find((t) => !t.archived && t.studio_id === studioId) ??
+        null;
+
+      let threadId = existing?.id ?? null;
+      if (!threadId) {
+        const ws =
+          tauriWorkspaces.find((w) => w.studio_id === studioId) ?? tauriWorkspaces[0];
+        if (!ws) {
+          throw new Error(`未找到 ${studioId} 工作区，请先初始化工作区后再派发任务`);
+        }
+        const routeEntry = state.roleRoutes.find((r) => r.role_id === roleId);
+        const poolId =
+          routeEntry?.primary_pool_id ??
+          state.endpoints.find((e) => e.enabled)?.pool_id ??
+          'pool_api_sticky';
+        const track: ExecutionTrack = {
+          track: 'native',
+          pool_id: poolId,
+          model,
+          reasoning_effort: effort ? effort.toLowerCase() : null,
+        };
+        const handle = await createThread({
+          workspace_id: ws.id,
+          studio_id: studioId,
+          role_id: roleId,
+          title,
+          track,
+        });
+        threadId = handle.thread_id;
+        const now = Date.now();
+        const createdSummary: ThreadSummary = {
+          id: handle.thread_id,
+          workspace_id: ws.id,
+          studio_id: studioId,
+          parent_thread_id: null,
+          role_id: roleId,
+          title,
+          active_leaf_id: handle.active_leaf_id,
+          track: handle.track,
+          ext_session_id: null,
+          isolation_ref: null,
+          status: 'idle',
+          archived: false,
+          created_at_ms: now,
+          updated_at_ms: now,
+        };
+        setTauriThreads((prev) => [createdSummary, ...(prev ?? [])]);
+      }
+
+      activeThreadIdRef.current = threadId;
+      setActiveThreadId(threadId);
+
+      const res = await sendTurn(threadId, {
+        text,
+        image_paths: [],
+        focus_json: focusJson,
+      });
+      setTauriThreads((prev) =>
+        prev
+          ? prev.map((t) =>
+              t.id === res.thread_id
+                ? {
+                    ...t,
+                    status: 'running',
+                    active_leaf_id: res.user_node_id,
+                    updated_at_ms: Date.now(),
+                  }
+                : t,
+            )
+          : prev,
+      );
+      pushMessage(
+        target,
+        `已派发至内核线程 ${res.thread_id} (Turn #${res.turn_seq}) · ${model} · ${text}`,
+      );
+      void getTelemetryOverview(res.thread_id).then(setTauriTelemetry).catch(() => {});
+    } catch (err) {
+      pushMessage(
+        target,
+        `派发失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
   const handleCeoSend = (text: string) => {
-    pushMessage('ceo', `已派发 · ${model} · ${effort} · ${route} · ${text}`);
     setCeoQueue((prev) => prev.slice(1));
+    if (bridge.mode === 'tauri') {
+      const studioId: StudioId = route.includes('代码') ? 'code' : 'video';
+      const roleId = route.includes('代码')
+        ? 'rust_architect'
+        : route.includes('配音')
+          ? 'voice_actor'
+          : 'video_director';
+      void dispatchTauriTurn('ceo', studioId, roleId, `CEO · ${text.slice(0, 24)}`, text, {
+        route,
+        model,
+        effort,
+        source: 'ceo_inbox',
+      });
+      return;
+    }
+    pushMessage('ceo', `已派发 · ${model} · ${effort} · ${route} · ${text}`);
   };
 
   const handleCodeSend = (text: string) => {
-    pushMessage('code', `已派发至 ${activeWorktreeId ?? 'wt-os-pool'} · ${model} · ${text}`);
     setCodeQueue((prev) => prev.slice(1));
+    if (bridge.mode === 'tauri') {
+      const worktreeLabel = activeWorktreeId ?? 'wt-os-pool';
+      void dispatchTauriTurn('code', 'code', 'rust_architect', `Code · ${worktreeLabel}`, text, {
+        worktree: worktreeLabel,
+        model,
+        effort,
+        source: 'code_studio',
+      });
+      return;
+    }
+    pushMessage('code', `已派发至 ${activeWorktreeId ?? 'wt-os-pool'} · ${model} · ${text}`);
   };
 
   /* ---------- assistant ---------- */
@@ -226,8 +657,51 @@ export function App() {
   };
 
   /* ---------- systems ---------- */
+  const handleResolveApproval = (
+    id: string,
+    decision: string,
+    resolutionPayload?: Record<string, unknown>,
+  ) => {
+    setResolvedApprovals((prev) => ({ ...prev, [id]: decision }));
+    if (bridge.mode !== 'tauri') return;
+
+    const targetItem = tauriAttentionItems.find((item) => item.id === id);
+    const resolution = {
+      approved: resolutionPayload?.approved ?? true,
+      verified: resolutionPayload?.verified ?? true,
+      decision,
+      kind: targetItem?.kind ?? 'approval',
+      resolved_by: 'ceo_human',
+      ...resolutionPayload,
+    };
+
+    void resolveAttentionItem(id, resolution)
+      .then((resolvedItem) => {
+        setTauriAttentionItems((prev) => prev.filter((item) => item.id !== resolvedItem.id));
+      })
+      .catch((err) => {
+        setResolvedApprovals((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        pushMessage(
+          'ceo',
+          `处置审批 ${id} 失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+  };
+
   const handleChangeRoute = (roleId: string, poolId: string) => {
     if (!poolId) return;
+    const existingRoute = state.roleRoutes.find((r: RoleRoute) => r.role_id === roleId);
+    const studioId: StudioId =
+      existingRoute?.studio_id ??
+      (roleId === 'video_director' || roleId === 'voice_actor' || roleId.startsWith('video')
+        ? 'video'
+        : 'code');
+    const fallbackPoolIds = existingRoute?.fallback_pool_ids ?? [];
+
     setState((prev) => {
       const exists = prev.roleRoutes.some((r: RoleRoute) => r.role_id === roleId);
       const roleRoutes = exists
@@ -238,13 +712,45 @@ export function App() {
             ...prev.roleRoutes,
             {
               role_id: roleId,
-              studio_id: 'code' as const,
+              studio_id: studioId,
               primary_pool_id: poolId,
-              fallback_pool_ids: [],
+              fallback_pool_ids: fallbackPoolIds,
             },
           ];
       return { ...prev, roleRoutes };
     });
+
+    if (bridge.mode === 'tauri') {
+      void setRoleRoute({
+        role_id: roleId,
+        studio_id: studioId,
+        primary_pool_id: poolId,
+        fallback_pool_ids: fallbackPoolIds,
+      })
+        .then((saved) => {
+          setState((prev) => {
+            const exists = prev.roleRoutes.some((r: RoleRoute) => r.role_id === saved.role_id);
+            const normalized: RoleRoute = {
+              role_id: saved.role_id,
+              studio_id: saved.studio_id === 'code' ? 'code' : 'video',
+              primary_pool_id: saved.primary_pool_id,
+              fallback_pool_ids: saved.fallback_pool_ids,
+            };
+            const roleRoutes = exists
+              ? prev.roleRoutes.map((r: RoleRoute) =>
+                  r.role_id === saved.role_id ? normalized : r,
+                )
+              : [...prev.roleRoutes, normalized];
+            return { ...prev, roleRoutes };
+          });
+        })
+        .catch((err) => {
+          pushMessage(
+            'ceo',
+            `更新角色路由 ${roleId} 失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    }
   };
 
   const handleToggleEndpoint = (id: string) => {
@@ -353,6 +859,7 @@ export function App() {
           {space === 'ceo' && (
             <CeoInboxStage
               fixture={fixture.ceo}
+              approvals={bridge.mode === 'tauri' ? tauriApprovalCards : undefined}
               resolvedApprovals={resolvedApprovals}
               runningTaskIds={runningTaskIds}
               queue={ceoQueue}
@@ -365,9 +872,7 @@ export function App() {
               parallelCount={parallelCount}
               pendingCount={pendingCount}
               liveCostUsd={liveCostUsd}
-              onResolveApproval={(id, decision) =>
-                setResolvedApprovals((prev) => ({ ...prev, [id]: decision }))
-              }
+              onResolveApproval={handleResolveApproval}
               onOpenSpace={selectSpace}
               onToggleRunning={(id) =>
                 setRunningTaskIds((prev) =>
@@ -495,8 +1000,10 @@ export function App() {
           fixture={fixture}
           activeTab={rtab}
           isVideo={isVideo}
+          isTauriMode={bridge.mode === 'tauri'}
           lang={lang}
-          overview={fixture.overview}
+          overview={overviewMetrics}
+          history={tauriHistoryMetrics}
           quota={fixture.quota}
           quotaAccountId={quotaAccountId}
           autoWake={autoWake}
@@ -517,7 +1024,14 @@ export function App() {
           assistantQueue={assistantQueue}
           onSelectTab={setRtab}
           onToggleLang={setLang}
-          onRefresh={() => setRefreshTick((n) => n + 1)}
+          onRefresh={() => {
+            setRefreshTick((n) => n + 1);
+            if (bridge.mode === 'tauri') {
+              void getTelemetryOverview(activeThreadIdRef.current)
+                .then(setTauriTelemetry)
+                .catch(() => {});
+            }
+          }}
           onSelectAccount={setQuotaAccountId}
           onToggleWake={(poolId) =>
             setAutoWake((prev) => ({ ...prev, [poolId]: !prev[poolId] }))

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::protocol::{
     METHOD_LIST_DRIVERS, METHOD_QUEUE_STATUS, METHOD_SCAN_WORKSPACE, METHOD_STUDIO_CALL_TOOL,
-    RenderJobStatus, RenderStatusEnvelope, WorkerContextBlock, WorkerHealth, WorkerToolResult,
-    WorkspaceScanSummary, canonical_method,
+    RenderStatusEnvelope, WorkerContextBlock, WorkerHealth, WorkerToolResult, WorkspaceScanSummary,
+    canonical_method,
 };
 use crate::render_gate::{RenderGate, RenderGateStats};
 use crate::tools;
@@ -57,7 +57,10 @@ impl VideoStudioBridge {
             NodeWorkerConfig::new(
                 config.node_bin.clone(),
                 config.worker_entry.clone(),
-                default_worker_cwd(),
+                std::path::Path::new(&config.worker_entry)
+                    .parent()
+                    .filter(|dir| dir.is_absolute())
+                    .unwrap_or(std::path::Path::new(".")),
             )
             .with_env("MERIDIAN_RENDER_LIMIT", gate.limit().to_string()),
         ));
@@ -175,15 +178,9 @@ impl VideoStudioBridge {
         ctx: &StudioSessionCtx,
         call: &ToolCall,
     ) -> Result<ToolResult, StudioError> {
-        let args = &call.arguments;
-        let method = tools::tool_method(&call.name)
-            .ok_or_else(|| StudioError::Validation(format!("unknown video tool: {}", call.name)))?;
-
-        let params = tools::tool_call_params(&call.name, ctx, &call.call_id, args)
+        let params = tools::tool_call_params(&call.name, ctx, &call.call_id, &call.arguments)
             .map_err(StudioError::Validation)?;
-
-        // Remotion exports take a dedicated slot before touching the transport.
-        let render_permit = if tools::is_render_tool(&call.name) {
+        let permit = if tools::is_render_tool(&call.name) {
             Some(
                 self.render_gate
                     .acquire()
@@ -194,66 +191,34 @@ impl VideoStudioBridge {
             None
         };
 
-        let method = canonical_method(method);
-        let value = match self.transport.call(RpcCall::new(method, params)).await {
-            Ok(value) => value,
-            Err(err) => {
-                if let Some(permit) = render_permit {
-                    permit.fail();
+        let response = self
+            .transport
+            .call(RpcCall::new(METHOD_STUDIO_CALL_TOOL, params))
+            .await
+            .map_err(bridge_error)
+            .and_then(|value| {
+                serde_json::from_value::<ToolResult>(value).map_err(|e| {
+                    StudioError::Message(format!("invalid studio/call_tool payload: {e}"))
+                })
+            });
+        if let Some(permit) = permit {
+            match &response {
+                Ok(result) if result.ok => {
+                    if result
+                        .content
+                        .first()
+                        .and_then(|block| block.pointer("/job/status"))
+                        .and_then(Value::as_str)
+                        == Some("completed")
+                    {
+                        permit.complete();
+                    }
                 }
-                return Err(bridge_error(err));
+                _ => permit.fail(),
             }
-        };
-
-        let mut ok = true;
-        let mut wrote_targets = Vec::new();
-        if let Some(permit) = render_permit {
-            let envelope: RenderStatusEnvelope =
-                serde_json::from_value(value.clone()).map_err(|e| {
-                    StudioError::Message(format!("invalid render/enqueue payload: {e}"))
-                })?;
-            let job = envelope
-                .job
-                .ok_or_else(|| StudioError::Message("render/enqueue returned no job".into()))?;
-            match job.status {
-                RenderJobStatus::Queued | RenderJobStatus::Running => drop(permit),
-                RenderJobStatus::Completed => {
-                    permit.complete();
-                    wrote_targets.push(job.output_rel_path);
-                }
-                RenderJobStatus::Failed => {
-                    permit.fail();
-                    ok = false;
-                }
-            }
-        } else if method == METHOD_STUDIO_CALL_TOOL {
-            let result: WorkerToolResult = serde_json::from_value(value.clone()).map_err(|e| {
-                StudioError::Message(format!("invalid studio/call_tool payload: {e}"))
-            })?;
-            ok = result.ok;
-            wrote_targets = result.wrote_targets;
         }
-
-        let mut content = vec![json!({
-            "tool": call.name,
-            "method": method,
-            "result": value,
-        })];
-        if tools::is_render_tool(&call.name) {
-            let stats = self.render_gate.stats();
-            content.push(json!({ "render_gate": stats }));
-        }
-
-        Ok(ToolResult {
-            ok,
-            content,
-            wrote_targets,
-        })
+        response
     }
-}
-
-fn default_worker_cwd() -> std::path::PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
 #[async_trait]
@@ -458,111 +423,29 @@ mod tests {
     }
 
     #[test]
-    fn list_tools_exposes_the_six_video_tools() {
-        let bridge = VideoStudioBridge::with_mock(config(2), MockTransport::new());
-        let defs = block_on(bridge.list_tools(&ctx())).expect("list_tools");
-        assert_eq!(defs.len(), 6);
-        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "vw_scan_workspace",
-                "vw_list_drivers",
-                "vw_node_read",
-                "vw_node_write",
-                "vw_voice_update",
-                "vw_render_export",
-            ]
-        );
-    }
-
-    #[test]
-    fn resolve_lease_keys_supports_sibling_node_isolation() {
-        let bridge = VideoStudioBridge::with_mock(config(2), MockTransport::new());
-        assert_eq!(
-            bridge.resolve_lease_keys("vw_node_write", &json!({ "node": "n1" })),
-            vec!["video:node:n1"]
-        );
-        assert_eq!(
-            bridge.resolve_lease_keys("vw_voice_update", &json!({ "node": "n1" })),
-            vec!["video:node:n1"]
-        );
-        assert_eq!(
-            bridge.resolve_lease_keys("vw_node_write", &json!({ "path": "canvas.json" })),
-            vec!["video:file:canvas.json"]
-        );
-        assert!(
-            bridge
-                .resolve_lease_keys("vw_scan_workspace", &json!({}))
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn call_tool_routes_to_the_canonical_worker_method() {
-        let mock = MockTransport::new()
-            .with_result(
-                "drivers/list",
-                json!([{ "id": "ark", "label": "Ark" }]),
-            )
-            .with_result("render/status", json!({ "stats": { "limit": 2, "active": 0, "queued": 0, "completed": 0, "failed": 0, "peak_active": 0 } }));
+    fn call_tool_forwards_the_worker_envelope_and_result() {
+        let response =
+            json!({"ok": true, "content": [{"hash": "written"}], "wrote_targets": ["a.txt"]});
+        let mock = MockTransport::new().with_result(METHOD_STUDIO_CALL_TOOL, response.clone());
         let bridge = VideoStudioBridge::with_mock(config(2), mock.clone());
-
-        let result = block_on(bridge.call_tool(
-            &ctx(),
-            ToolCall {
-                call_id: "c1".into(),
-                name: "vw_list_drivers".into(),
-                arguments: json!({}),
-            },
-        ))
-        .expect("call_tool");
-
-        assert!(result.ok);
-        assert_eq!(result.content[0]["method"], "drivers/list");
-        assert_eq!(result.content[0]["result"][0]["id"], "ark");
-        assert!(result.wrote_targets.is_empty());
-
+        let call = ToolCall {
+            call_id: "c2".into(),
+            name: "vw_node_write".into(),
+            arguments: json!({"path":"a.txt","patch":[{"oldText":"a","newText":"b"}],"expected_hash":"abc"}),
+        };
+        let result = block_on(bridge.call_tool(&ctx(), call.clone())).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), response);
         let calls = block_on(mock.recorded_calls());
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].method, "drivers/list");
-    }
-
-    #[test]
-    fn write_tools_report_wrote_targets() {
-        // `vw_node_write` is routed through the worker's `studio/call_tool`.
-        let mock = MockTransport::new().with_result(
-            "studio/call_tool",
-            json!({ "ok": true, "content": [{ "node": { "id": "n1" } }], "wrote_targets": ["assets/a.png"] }),
-        );
-        let bridge = VideoStudioBridge::with_mock(config(2), mock.clone());
-
-        let result = block_on(bridge.call_tool(
-            &ctx(),
-            ToolCall {
-                call_id: "c2".into(),
-                name: "vw_node_write".into(),
-                arguments: json!({ "node": "n1", "payload": { "kind": "media" }, "path": "assets/a.png" }),
-            },
-        ))
-        .expect("call_tool");
-
-        assert!(result.ok);
-        assert_eq!(result.wrote_targets, vec!["assets/a.png".to_string()]);
-        assert_eq!(result.content[0]["method"], "studio/call_tool");
-        let calls = block_on(mock.recorded_calls());
+        assert_eq!(calls[0].method, METHOD_STUDIO_CALL_TOOL);
         assert_eq!(
             calls[0].params,
-            json!({
-                "ctx": tools::worker_ctx(&ctx()),
-                "call": {"call_id": "c2", "name": "vw_node_write",
-                    "arguments": {"node": "n1", "payload": {"kind": "media"}, "path": "assets/a.png"}}
-            })
+            json!({"ctx": tools::worker_ctx(&ctx()), "call": call})
         );
     }
 
     #[tokio::test]
-    async fn workspace_scan_round_trips_through_the_node_dispatcher() {
+    async fn catalog_scan_and_file_read_match_the_node_dispatcher() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let entry = crate_dir.join("../../workers/video-node/src/index.ts");
         let bridge = VideoStudioBridge::new(VideoWorkerConfig {
@@ -571,21 +454,43 @@ mod tests {
         });
         let mut session = ctx();
         session.root_path = crate_dir;
+        let catalog = bridge
+            .transport
+            .call(RpcCall::new(
+                crate::protocol::METHOD_STUDIO_LIST_TOOLS,
+                json!({"ctx": session}),
+            ))
+            .await
+            .unwrap();
+        let worker_defs: Vec<ToolDef> = serde_json::from_value(catalog).unwrap();
+        let defs = bridge.list_tools(&session).await.unwrap();
+        assert_eq!(defs.len(), worker_defs.len());
+        for (def, worker) in defs.iter().zip(worker_defs) {
+            assert_eq!(def.name, worker.name);
+            assert_eq!(
+                def.parameters_schema, worker.parameters_schema,
+                "{}",
+                def.name
+            );
+            assert_eq!(
+                (def.is_write, def.is_concurrency_safe),
+                (worker.is_write, worker.is_concurrency_safe)
+            );
+        }
         assert_eq!(bridge.ping().await.unwrap().render.unwrap().limit, 1);
         let scan = bridge
             .call_tool(
                 &session,
                 ToolCall {
                     call_id: "scan-real-worker".into(),
-                    name: "vw_scan_workspace".into(),
+                    name: "vw_workspace_scan".into(),
                     arguments: json!({}),
                 },
             )
             .await
             .unwrap();
-        bridge.transport.shutdown().await.unwrap();
         assert!(scan.ok, "{:?}", scan.content);
-        let summary = &scan.content[0]["result"]["content"][0]["scan"];
+        let summary = &scan.content[0]["scan"];
         assert!(summary["total_files"].as_u64().unwrap() > 0);
         assert!(
             summary["sample_files"]
@@ -593,47 +498,51 @@ mod tests {
                 .unwrap()
                 .contains(&json!("Cargo.toml"))
         );
+        let read = bridge
+            .call_tool(
+                &session,
+                ToolCall {
+                    call_id: "read-first-line".into(),
+                    name: "vw_node_read".into(),
+                    arguments: json!({"path": "Cargo.toml", "start": 1, "end": 1}),
+                },
+            )
+            .await
+            .unwrap();
+        bridge.transport.shutdown().await.unwrap();
+        assert!(read.ok, "{:?}", read.content);
+        assert_eq!(read.content[0]["path"], "Cargo.toml");
+        assert_eq!(read.content[0]["text"], "[package]");
+        assert!(read.content[0]["hash"].is_string());
     }
 
     #[test]
     fn render_export_takes_a_gate_slot_and_reports_stats() {
         for status in ["queued", "running", "completed", "failed"] {
-            let mock = MockTransport::new().with_result(
-            "render/enqueue",
-            json!({
-                "job": {
-                    "job_id": "ren_1",
-                    "workspace_id": "ws-1",
-                    "root_path": "/proj",
-                    "composition_id": "Main",
-                    "output_rel_path": "out/final.mp4",
-                    "status": status,
-                    "created_at_ms": 1
-                },
-                "stats": { "limit": 2, "active": 1, "queued": 0, "completed": 0, "failed": 0, "peak_active": 1 }
-            }),
-        );
+            let targets = if status == "failed" {
+                vec![]
+            } else {
+                vec!["out/final.mp4"]
+            };
+            let mock = MockTransport::new().with_result(METHOD_STUDIO_CALL_TOOL, json!({
+                "ok": status != "failed", "content": [{"job": {"status": status}, "stats": {"limit": 2}}],
+                "wrote_targets": targets,
+            }));
             let bridge = VideoStudioBridge::with_mock(config(2), mock);
-
             let result = block_on(bridge.call_tool(
                 &ctx(),
                 ToolCall {
                     call_id: "c3".into(),
-                    name: "vw_render_export".into(),
-                    arguments: json!({ "output_rel_path": "out/final.mp4" }),
+                    name: "vw_export_render".into(),
+                    arguments: json!({"output_rel_path":"out/final.mp4","wait":true}),
                 },
             ))
-            .expect("call_tool");
+            .unwrap();
 
             assert_eq!(result.ok, status != "failed");
-            assert_eq!(result.content[0]["result"]["job"]["status"], status);
-            if status == "completed" {
-                assert_eq!(result.wrote_targets, vec!["out/final.mp4"]);
-            } else {
-                assert!(result.wrote_targets.is_empty());
-            }
-            assert_eq!(result.content[0]["method"], "render/enqueue");
-            assert_eq!(result.content[1]["render_gate"]["limit"], 2);
+            assert_eq!(result.content[0]["job"]["status"], status);
+            assert_eq!(result.wrote_targets, targets);
+            assert_eq!(bridge.render_gate.acquired_total(), 1);
             // The slot must be released once the export round-trip finished.
             assert_eq!(bridge.render_stats().active, 0);
             assert_eq!(
@@ -647,7 +556,7 @@ mod tests {
     #[test]
     fn render_failure_releases_the_slot_and_counts_a_failure() {
         let mock = MockTransport::new().with_error(
-            "render/enqueue",
+            METHOD_STUDIO_CALL_TOOL,
             -32603,
             "remotion_renderer_not_attached",
         );
@@ -657,7 +566,7 @@ mod tests {
             &ctx(),
             ToolCall {
                 call_id: "c4".into(),
-                name: "vw_render_export".into(),
+                name: "vw_export_render".into(),
                 arguments: json!({ "output_rel_path": "out/final.mp4" }),
             },
         ))

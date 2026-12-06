@@ -5,7 +5,7 @@
 //! - [`protocol`] — NDJSON JSON-RPC 2.0 codec mirroring `workers/video-node/src/protocol.ts`.
 //! - [`render_gate`] — dedicated `Arc<Semaphore>` clamped to `1..=2` for MP4 exports.
 //! - [`transport`] — on-demand `tokio::process` Node child + mockable transport seam.
-//! - [`tools`] — the six `vw_*` tools and lease-key resolution.
+//! - [`tools`] — worker tool definitions and lease-key resolution.
 //! - [`plugin`] — the `StudioPlugin` implementation.
 
 pub mod plugin;
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(block.state_hash, "h");
 
         let def = ToolDef {
-            name: "vw_scan_workspace".into(),
+            name: "vw_workspace_scan".into(),
             description: "d".into(),
             parameters_schema: Value::Null,
             is_write: false,
@@ -169,7 +169,7 @@ mod tests {
 
         let call = ToolCall {
             call_id: "c".into(),
-            name: "vw_scan_workspace".into(),
+            name: "vw_workspace_scan".into(),
             arguments: Value::Null,
         };
         assert_eq!(call.call_id, "c");

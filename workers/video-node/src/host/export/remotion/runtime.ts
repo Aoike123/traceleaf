@@ -1,0 +1,179 @@
+// Remotion 运行时（公共设施）：打包（按源码 hash 缓存）、Chrome、GPU 选项、版本指纹。
+// 整片导出用核心的 entry.tsx；节点包经 vw.remotion.bundle(自己的入口, 源码清单) 打自己的合成。
+// 渲染缓存键要用到这里的值：源码、Remotion 版本、Chrome、GL 路径都影响像素。
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+declare const __VW_RELEASE__: boolean | undefined;
+
+export interface ChromiumOptions {
+  gl?: 'angle' | 'angle-egl' | 'egl' | 'swiftshader' | 'swangle' | 'vulkan' | 'desktop' | null;
+  ignoreCertificateErrors?: boolean;
+  enableMultiProcessOnLinux?: boolean;
+  [key: string]: unknown;
+}
+
+interface RemotionBundlerModule {
+  bundle: (options: {
+    entryPoint: string;
+    onProgress?: (progress: number) => void;
+  }) => Promise<string>;
+}
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ENTRY = path.join(
+  HERE,
+  typeof __VW_RELEASE__ !== 'undefined' && __VW_RELEASE__ ? 'bundle' : 'entry.tsx',
+);
+const bundles = new Map<string, Promise<string>>(); // 入口 + 源码 hash → Promise<serveUrl>
+
+const read = (f: string): string => fs.readFileSync(f, 'utf8');
+
+// 发布物是可直接传给 renderer 的静态目录；开发入口继续按源码编译。
+function bundleFiles(dir: string): string[] {
+  for (const name of ['index.html', 'bundle.js', 'vw-bundle.json']) {
+    if (!fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Remotion 预构建产物不完整：${path.join(dir, name)}；请重新构建并安装插件。`);
+    }
+  }
+  const meta = JSON.parse(read(path.join(dir, 'vw-bundle.json'))) as { format?: number };
+  if (meta.format !== 1) throw new Error(`不支持的 Remotion 预构建格式：${dir}`);
+  const walk = (root: string): string[] =>
+    fs
+      .readdirSync(root, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .flatMap((e) => {
+        const file = path.join(root, e.name);
+        if (e.isSymbolicLink()) throw new Error(`Remotion 发布产物不能包含符号链接：${file}`);
+        return e.isDirectory() ? walk(file) : [file];
+      });
+  return walk(dir);
+}
+
+/** 源码或预构建目录的内容 hash；发布目录移动不影响缓存，内容变化会使缓存失效。 */
+export function sourceHash(files: string[] = [ENTRY]): string {
+  const hash = crypto.createHash('sha256');
+  for (const f of files) {
+    const directory = fs.statSync(f).isDirectory();
+    for (const file of directory ? bundleFiles(f) : [f]) {
+      hash.update(directory ? path.relative(f, file).split(path.sep).join('/') : path.basename(f));
+      hash.update('\0');
+      hash.update(fs.readFileSync(file));
+      hash.update('\0');
+    }
+  }
+  return hash.digest('hex');
+}
+
+/** 打包一个 Remotion 入口；sources = 进 hash 的源码（缺省只有入口本身）。 */
+export function getBundle(entry: string = ENTRY, sources: string[] = [entry]): Promise<string> {
+  const envBundle = process.env.VW_REMOTION_BUNDLE?.trim();
+  const effectiveEntry =
+    entry === ENTRY && !fs.existsSync(ENTRY) && envBundle ? envBundle : entry;
+  const entryPoint = path.resolve(String(effectiveEntry));
+  const entryStat = fs.lstatSync(entryPoint, { throwIfNoEntry: false });
+  if (entryStat?.isSymbolicLink()) {
+    throw new Error(`Remotion 入口/产物目录不能是符号链接：${entryPoint}`);
+  }
+  if (entryStat?.isDirectory()) {
+    bundleFiles(entryPoint);
+    return Promise.resolve(entryPoint);
+  }
+  if (typeof __VW_RELEASE__ !== 'undefined' && __VW_RELEASE__) {
+    throw new Error(`发布版 Remotion 只接受预构建目录：${entryPoint}；请重新构建并安装插件。`);
+  } else {
+    if (!fs.existsSync(entryPoint))
+      throw new Error(`Remotion 入口缺失：${entryPoint}；请重新构建并安装插件。`);
+    const key = `${entryPoint}\0${sourceHash(sources === undefined || (entry === ENTRY && effectiveEntry !== entry) ? [entryPoint] : sources)}`;
+    let p = bundles.get(key);
+    if (!p) {
+      p = (async () => {
+        const bundlerPkg = '@remotion/bundler';
+        let mod: Partial<RemotionBundlerModule>;
+        try {
+          mod = (await import(bundlerPkg)) as Partial<RemotionBundlerModule>;
+        } catch (cause) {
+          throw new Error(
+            `Remotion bundler package "@remotion/bundler" is not installed: ${
+              cause instanceof Error ? cause.message : String(cause)
+            }`,
+          );
+        }
+        if (typeof mod.bundle !== 'function') {
+          throw new Error(
+            'Remotion bundler package "@remotion/bundler" did not export a valid bundle() function.',
+          );
+        }
+        return mod.bundle({
+          entryPoint,
+          onProgress: () => {},
+        });
+      })();
+      p.catch(() => {
+        bundles.delete(key);
+      });
+      bundles.set(key, p);
+      // 只留最近的几份，避免开发时源码频繁变动把旧 bundle 全留在内存里
+      if (bundles.size > 4) {
+        const oldestKey = bundles.keys().next().value;
+        if (oldestKey !== undefined) bundles.delete(oldestKey);
+      }
+    }
+    return p;
+  }
+}
+
+export function chromeExecutable() {
+  const explicit = process.env.VW_CHROME;
+  if (explicit && fs.existsSync(explicit)) return explicit;
+  return (
+    [
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+    ].find((p) => fs.existsSync(p)) || undefined
+  );
+}
+
+const GL = () => (process.env.VW_GL || 'angle-egl').toLowerCase() as ChromiumOptions['gl'];
+
+export function chromiumOptions(): ChromiumOptions {
+  return { gl: GL(), ignoreCertificateErrors: false, enableMultiProcessOnLinux: true };
+}
+
+/** 允许 angle-egl 失败时回退 swangle：返回 [主选项, 回退选项 | null]。 */
+export function chromiumAttempts(): ChromiumOptions[] {
+  const first = chromiumOptions();
+  if (first.gl === 'swangle') return [first];
+  return [first, { ...first, gl: 'swangle' }];
+}
+
+export function rendererFingerprint() {
+  let remotion = '?',
+    renderer = '?';
+  try {
+    const pkg = JSON.parse(read(path.resolve(HERE, '../../../../package.json')));
+    remotion = pkg.dependencies?.remotion || '?';
+    renderer = pkg.dependencies?.['@remotion/renderer'] || '?';
+  } catch {
+    /* 包信息拿不到也不影响渲染 */
+  }
+  return {
+    remotion,
+    renderer,
+    cacheKeyVersion: 1,
+    chrome: chromeExecutable() || '(auto)',
+    gl: GL(),
+    cpus: Math.max(
+      1,
+      typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length,
+    ),
+  };
+}
+
+export { ENTRY };

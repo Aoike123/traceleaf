@@ -35,10 +35,23 @@ function resolveRealRoot(rootDir: string): string {
   return fs.realpathSync.native(absRoot);
 }
 
-function resolveExistingAncestorRealpath(targetAbs: string): { realAncestor: string; trailing: string[] } {
+function resolveExistingAncestorRealpath(
+  targetAbs: string,
+  rawTarget: string,
+): { realAncestor: string; trailing: string[] } {
   const trailing: string[] = [];
   let cursor = targetAbs;
-  while (!fs.existsSync(cursor)) {
+  while (true) {
+    const lstat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (lstat) {
+      if (lstat.isSymbolicLink() && !fs.existsSync(cursor)) {
+        throw new PathGuardError(`dangling symlink blocked: ${rawTarget}`);
+      }
+      return {
+        realAncestor: fs.realpathSync.native(cursor),
+        trailing,
+      };
+    }
     const parent = path.dirname(cursor);
     if (parent === cursor) {
       throw new PathGuardError(`cannot resolve existing ancestor for ${targetAbs}`);
@@ -46,15 +59,21 @@ function resolveExistingAncestorRealpath(targetAbs: string): { realAncestor: str
     trailing.unshift(path.basename(cursor));
     cursor = parent;
   }
-  return {
-    realAncestor: fs.realpathSync.native(cursor),
-    trailing,
-  };
+}
+
+export function assertNoHiddenMetadataSegments(relPath: string): void {
+  const parts = relPath.replaceAll('\\', '/').split('/');
+  for (const seg of parts) {
+    const lower = seg.toLowerCase();
+    if (lower === '.meridian' || lower === '.vw') {
+      throw new PathGuardError(`hidden metadata directory forbidden inside workspace: ${relPath}`);
+    }
+  }
 }
 
 /**
  * Validates that `targetPath` resolves strictly inside `rootDir`, rejecting NUL bytes,
- * UNC paths, `..` traversal, and symlinks pointing outside the workspace root.
+ * UNC paths, `..` traversal, dangling symlinks, and symlinks pointing outside the workspace root.
  */
 export function assertPathWithinRoot(rootDir: string, targetPath: string): string {
   if (!targetPath || containsUncOrControl(targetPath)) {
@@ -70,7 +89,11 @@ export function assertPathWithinRoot(rootDir: string, targetPath: string): strin
     throw new PathGuardError(`path traversal blocked: ${targetPath}`);
   }
 
-  if (fs.existsSync(absTarget)) {
+  const targetLstat = fs.lstatSync(absTarget, { throwIfNoEntry: false });
+  if (targetLstat) {
+    if (targetLstat.isSymbolicLink() && !fs.existsSync(absTarget)) {
+      throw new PathGuardError(`dangling symlink blocked: ${targetPath}`);
+    }
     const realTarget = fs.realpathSync.native(absTarget);
     if (!isWithinNormalized(realRoot, realTarget)) {
       throw new PathGuardError(`symlink escape blocked: ${targetPath}`);
@@ -78,7 +101,7 @@ export function assertPathWithinRoot(rootDir: string, targetPath: string): strin
     return realTarget;
   }
 
-  const { realAncestor, trailing } = resolveExistingAncestorRealpath(absTarget);
+  const { realAncestor, trailing } = resolveExistingAncestorRealpath(absTarget, targetPath);
   if (!isWithinNormalized(realRoot, realAncestor)) {
     throw new PathGuardError(`symlink ancestor escape blocked: ${targetPath}`);
   }
@@ -87,4 +110,37 @@ export function assertPathWithinRoot(rootDir: string, targetPath: string): strin
     throw new PathGuardError(`resolved path outside root: ${targetPath}`);
   }
   return joined;
+}
+
+/**
+ * Resolves `rawTarget` inside `rootPath` after symlink resolution, rejects `.meridian` / `.vw`
+ * segments on both relative inputs and resolved paths, and rejects symlink leaf targets.
+ */
+export function resolveSafeWorkspacePath(
+  rootPath: string,
+  rawTarget: string,
+  options: { allowRoot?: boolean; allowSymlinkLeaf?: boolean } = {},
+): { realRoot: string; absPath: string; relPath: string } {
+  if (!rawTarget || containsUncOrControl(rawTarget)) {
+    throw new PathGuardError('invalid target path: empty, NUL byte, or UNC path');
+  }
+  if (!path.isAbsolute(rawTarget)) {
+    assertNoHiddenMetadataSegments(rawTarget);
+  }
+  const realRoot = assertPathWithinRoot(rootPath, '.');
+  const absPath = assertPathWithinRoot(rootPath, rawTarget);
+  const relPath = path.relative(realRoot, absPath).replaceAll('\\', '/');
+  if (!options.allowRoot && (!relPath || relPath === '.')) {
+    throw new PathGuardError('target path must point inside workspace');
+  }
+  if (relPath && relPath !== '.') {
+    assertNoHiddenMetadataSegments(relPath);
+  }
+  if (!options.allowSymlinkLeaf) {
+    const leafStat = fs.lstatSync(absPath, { throwIfNoEntry: false });
+    if (leafStat?.isSymbolicLink()) {
+      throw new PathGuardError(`symlink target blocked: ${rawTarget}`);
+    }
+  }
+  return { realRoot, absPath, relPath };
 }

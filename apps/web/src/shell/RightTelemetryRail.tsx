@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ContextBreakdown } from '../contracts/os.ts';
+import type { TauriHistoryFixture, TauriOverviewFixture } from '../lib/bridge.ts';
 import { allocateContextDots, allocateQuotaDots } from '../lib/telemetry-math.ts';
 import type {
   CycleRangeId,
+  HistoryFixture,
   HistoryPeriodId,
   HistoryViewId,
   LiveScopeId,
@@ -77,16 +79,35 @@ export interface AssistantMessage {
 /* ------------------------------------------------------------------ */
 
 interface OverviewPaneProps {
-  fixture: OverviewFixture;
+  fixture: OverviewFixture | TauriOverviewFixture;
+  isTauriMode?: boolean;
 }
 
-function OverviewPane({ fixture }: OverviewPaneProps) {
+function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
   const [copied, setCopied] = useState(false);
   const [copyNote, setCopyNote] = useState<string | null>(null);
   const copyTimer = useRef<number | null>(null);
 
-  const breakdown: ContextBreakdown = useMemo(
-    () => ({
+  const explicitBreakdown =
+    'contextBreakdown' in fixture ? fixture.contextBreakdown : undefined;
+
+  const breakdown: ContextBreakdown = useMemo(() => {
+    if (explicitBreakdown) return explicitBreakdown;
+    if (isTauriMode) {
+      return {
+        context_window: fixture.contextWindow,
+        total_tokens: fixture.usedTokens,
+        system_prompt: 0,
+        studio_guide: 0,
+        studio_state: 0,
+        tools_schema: 0,
+        skills_sop: 0,
+        subagents: 0,
+        chat_history: 0,
+        tool_results: 0,
+      };
+    }
+    return {
       context_window: fixture.contextWindow,
       total_tokens: fixture.usedTokens,
       system_prompt: 2_400,
@@ -97,9 +118,8 @@ function OverviewPane({ fixture }: OverviewPaneProps) {
       subagents: 40_200,
       chat_history: 14_300,
       tool_results: 75_200,
-    }),
-    [fixture.contextWindow, fixture.usedTokens],
-  );
+    };
+  }, [explicitBreakdown, isTauriMode, fixture.contextWindow, fixture.usedTokens]);
 
   // Exit Gate #4: the 100-dot matrix always sums to exactly 100 via allocateContextDots.
   const dotSegments = useMemo(() => allocateContextDots(breakdown, 100), [breakdown]);
@@ -117,7 +137,8 @@ function OverviewPane({ fixture }: OverviewPaneProps) {
     return ordered;
   }, [dotSegments]);
 
-  const usedPct = (fixture.usedTokens / fixture.contextWindow) * 100;
+  const usedPct =
+    fixture.contextWindow > 0 ? (fixture.usedTokens / fixture.contextWindow) * 100 : 0;
 
   const handleCopy = async () => {
     const text = `${fixture.modelLabel} · ${formatCompact(fixture.usedTokens)} / ${formatCompact(
@@ -245,6 +266,11 @@ function OverviewPane({ fixture }: OverviewPaneProps) {
           </div>
         </div>
         <div className="spd-list">
+          {isTauriMode && fixture.modelSpeeds.length === 0 && (
+            <div className="dim" style={{ fontSize: 11, padding: '6px 0' }}>
+              暂无实时流式采样
+            </div>
+          )}
           {fixture.modelSpeeds.map((m) => (
             <details className="spd-item" key={m.id}>
               <summary className="spd-sum">
@@ -310,6 +336,11 @@ function OverviewPane({ fixture }: OverviewPaneProps) {
           <span>Token 用量</span>
           <span className="num">{usedPct.toFixed(1)}%</span>
         </div>
+        {isTauriMode && fixture.tokenRows.length === 0 && (
+          <div className="dim" style={{ fontSize: 11, padding: '4px 0' }}>
+            暂无上下文采样
+          </div>
+        )}
         {groups.map((g) => {
           const rows = fixture.tokenRows.filter((r) => r.group === g);
           if (rows.length === 0) return null;
@@ -665,7 +696,8 @@ function QuotaPane({
 /* ------------------------------------------------------------------ */
 
 interface HistoryPaneProps {
-  fixture: WorkspaceFixtures['history'];
+  fixture: HistoryFixture | TauriHistoryFixture;
+  isTauriMode?: boolean;
   view: HistoryViewId;
   period: HistoryPeriodId;
   priceSynced: boolean;
@@ -676,6 +708,7 @@ interface HistoryPaneProps {
 
 function HistoryPane({
   fixture,
+  isTauriMode,
   view,
   period,
   priceSynced,
@@ -684,6 +717,10 @@ function HistoryPane({
   onSyncPrice,
 }: HistoryPaneProps) {
   const stats = fixture.periods[period];
+  const reasoningTokens =
+    'reasoningTokens' in stats && typeof stats.reasoningTokens === 'number'
+      ? stats.reasoningTokens
+      : undefined;
 
   return (
     <>
@@ -759,10 +796,23 @@ function HistoryPane({
             <div className="lbl">输入</div>
             <div className="v num">{formatCompact(stats.inputTokens)}</div>
           </div>
-          <div>
-            <div className="lbl">输出</div>
-            <div className="v num">{formatCompact(stats.outputTokens)}</div>
-          </div>
+          {reasoningTokens !== undefined ? (
+            <>
+              <div>
+                <div className="lbl">输出正文</div>
+                <div className="v num">{formatCompact(stats.outputTokens)}</div>
+              </div>
+              <div>
+                <div className="lbl">思考</div>
+                <div className="v num">{formatCompact(reasoningTokens)}</div>
+              </div>
+            </>
+          ) : (
+            <div>
+              <div className="lbl">输出</div>
+              <div className="v num">{formatCompact(stats.outputTokens)}</div>
+            </div>
+          )}
           <div>
             <div className="lbl">缓存读取</div>
             <div className="v num">{formatCompact(stats.cacheReadTokens)}</div>
@@ -772,13 +822,15 @@ function HistoryPane({
             <div className="v num">{stats.calls.toLocaleString()}</div>
           </div>
           <div>
-            <div className="lbl">估算费用</div>
+            <div className="lbl">{isTauriMode ? '累计费用' : '估算费用'}</div>
             <div className="v num">${stats.costUsd.toFixed(2)}</div>
           </div>
-          <div>
-            <div className="lbl">周额度</div>
-            <div className="v num">≈ {stats.weeklyQuotaPct}%</div>
-          </div>
+          {reasoningTokens === undefined && (
+            <div>
+              <div className="lbl">周额度</div>
+              <div className="v num">≈ {stats.weeklyQuotaPct}%</div>
+            </div>
+          )}
         </div>
         <div
           className="num"
@@ -794,14 +846,18 @@ function HistoryPane({
         >
           <span>各池周额度</span>
           <span>
-            {stats.poolQuota.map((p, i) => (
-              <span key={p.label}>
-                {i > 0 && ' · '}
-                <strong style={{ color: 'var(--fg)' }}>
-                  {p.label} ≈ {p.pct}%
-                </strong>
-              </span>
-            ))}
+            {stats.poolQuota.length === 0 ? (
+              <span>暂无周期数据</span>
+            ) : (
+              stats.poolQuota.map((p, i) => (
+                <span key={p.label}>
+                  {i > 0 && ' · '}
+                  <strong style={{ color: 'var(--fg)' }}>
+                    {p.label} ≈ {p.pct}%
+                  </strong>
+                </span>
+              ))
+            )}
           </span>
         </div>
       </section>
@@ -813,6 +869,13 @@ function HistoryPane({
             <span className="num">{fixture.sessionList.length} 项</span>
           </div>
           <ul className="session-list">
+            {isTauriMode && fixture.sessionList.length === 0 && (
+              <li className="session-item">
+                <div className="session-row" style={{ cursor: 'default' }}>
+                  <span className="dim">暂无会话记录</span>
+                </div>
+              </li>
+            )}
             {fixture.sessionList.map((s) => (
               <li className="session-item" key={s.id}>
                 <div className="session-row" style={{ cursor: 'default' }}>
@@ -947,6 +1010,11 @@ function HistoryPane({
                 输出
               </span>
             </div>
+            {isTauriMode && fixture.models.length === 0 && (
+              <div className="dim" style={{ fontSize: 11.5, padding: '6px 0' }}>
+                暂无模型用量记录
+              </div>
+            )}
             {fixture.models.map((m) => (
               <div className="model-row" key={m.id}>
                 <div className="model-row-head">
@@ -1323,8 +1391,10 @@ export interface RightTelemetryRailProps {
   fixture: WorkspaceFixtures;
   activeTab: RightTabId;
   isVideo: boolean;
+  isTauriMode?: boolean;
   lang: 'en' | 'zh';
-  overview: OverviewFixture;
+  overview: OverviewFixture | TauriOverviewFixture;
+  history?: HistoryFixture | TauriHistoryFixture;
   quota: QuotaFixture;
   quotaAccountId: string;
   autoWake: Record<string, boolean>;
@@ -1422,7 +1492,7 @@ export function RightTelemetryRail(props: RightTelemetryRailProps) {
       </header>
 
       <div className="pane" hidden={activeTab !== 'overview'}>
-        <OverviewPane fixture={props.overview} />
+        <OverviewPane fixture={props.overview} isTauriMode={props.isTauriMode} />
       </div>
 
       <div className="pane" hidden={activeTab !== 'quota'}>
@@ -1443,7 +1513,8 @@ export function RightTelemetryRail(props: RightTelemetryRailProps) {
 
       <div className="pane" hidden={activeTab !== 'history'}>
         <HistoryPane
-          fixture={fixture.history}
+          fixture={props.history ?? fixture.history}
+          isTauriMode={props.isTauriMode}
           view={props.historyView}
           period={props.historyPeriod}
           priceSynced={props.priceSynced}

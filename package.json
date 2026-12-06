@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "workspaces": [
+    "apps/desktop",
     "apps/web",
     "workers/video-node"
   ],
