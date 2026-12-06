@@ -6,6 +6,7 @@ members = [
   "crates/os-pool",
   "crates/os-telemetry",
   "crates/os-governance",
+  "crates/os-scheduler",
   "crates/os-studio-sdk",
   "crates/os-runtime",
   "crates/studio-code",

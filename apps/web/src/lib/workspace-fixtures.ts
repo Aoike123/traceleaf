@@ -5,7 +5,7 @@
 
 import type { CodeDiffFile, VideoSceneNode } from '../contracts/os.ts';
 
-export type SpaceId = 'ceo' | 'code' | 'video' | 'browser' | 'roles' | 'engines' | 'cleanup';
+export type SpaceId = 'ceo' | 'code' | 'video' | 'browser' | 'roles' | 'engines' | 'settings' | 'cleanup';
 
 export type RightTabId = 'assistant' | 'inspector' | 'live' | 'overview' | 'quota' | 'history';
 
@@ -30,6 +30,7 @@ export interface VideoProjectEntry {
   pulsing: boolean;
   subtitle: string;
   durationSec: number;
+  shots: { node_id: string; start_sec: number; duration_sec: number }[];
 }
 
 export interface WorktreeEntry {
@@ -257,6 +258,7 @@ export interface HistoryModelRow {
   inputPct: number;
   cachePct: number;
   outputPct: number;
+  reasoningPct: number;
 }
 
 export interface HistoryFixture {
@@ -267,6 +269,7 @@ export interface HistoryFixture {
       conversations: number;
       inputTokens: number;
       outputTokens: number;
+      reasoningTokens: number;
       cacheReadTokens: number;
       calls: number;
       costUsd: number;
@@ -398,10 +401,10 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
   return {
     leftRail: {
       topNav: [
-        { space: 'ceo', label: '收件箱', badge: { kind: 'count', count: 2 } },
-        { space: 'browser', label: '浏览器接管', badge: { kind: 'dot', dot: 'warn' } },
-        { space: 'roles', label: '分工矩阵', badge: { kind: 'none' } },
-        { space: 'engines', label: '引擎与算力', badge: { kind: 'none' } },
+        { space: 'ceo', label: '总览', badge: { kind: 'count' } },
+        { space: 'roles', label: '组织与做法', badge: { kind: 'none' } },
+        { space: 'engines', label: '模型池', badge: { kind: 'none' } },
+        { space: 'settings', label: '设置', badge: { kind: 'none' } },
       ],
       videoProjects: [
         {
@@ -410,7 +413,12 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           meta: '2m',
           pulsing: true,
           subtitle: '自动保存',
-          durationSec: 8,
+          durationSec: 60,
+          shots: [
+            { node_id: 'cover_ref', start_sec: 0, duration_sec: 12.5 },
+            { node_id: 'city_broll', start_sec: 12.5, duration_sec: 27.5 },
+            { node_id: 'silhouette', start_sec: 40, duration_sec: 20 },
+          ],
         },
         {
           id: 'ai-brief-main',
@@ -419,6 +427,10 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           pulsing: false,
           subtitle: '已归档草稿',
           durationSec: 8,
+          shots: [
+            { node_id: 'city_broll', start_sec: 0, duration_sec: 3 },
+            { node_id: 'cover_ref', start_sec: 3, duration_sec: 5 },
+          ],
         },
       ],
       codeProjects: [
@@ -479,7 +491,7 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           command: 'driver: veo-3  ·  project: 春季发布会 60s  ·  job: j_039a  ·  state: ambiguous',
           primaryLabel: '核对供应商状态',
           primarySpace: 'video',
-          secondaryLabel: '标记重跑',
+          secondaryLabel: '已人工核对，确认作废',
         },
       ],
       browser: {
@@ -1456,7 +1468,8 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           tokens: 412_000,
           conversations: 6,
           inputTokens: 238_000,
-          outputTokens: 174_000,
+          outputTokens: 110_000,
+          reasoningTokens: 64_000,
           cacheReadTokens: 2_900_000,
           calls: 96,
           costUsd: 4.12,
@@ -1471,7 +1484,8 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           tokens: 1_640_000,
           conversations: 19,
           inputTokens: 950_000,
-          outputTokens: 690_000,
+          outputTokens: 412_000,
+          reasoningTokens: 278_000,
           cacheReadTokens: 11_200_000,
           calls: 318,
           costUsd: 15.84,
@@ -1486,7 +1500,8 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           tokens: 5_200_000,
           conversations: 68,
           inputTokens: 3_000_000,
-          outputTokens: 2_200_000,
+          outputTokens: 1_400_000,
+          reasoningTokens: 800_000,
           cacheReadTokens: 34_500_000,
           calls: 1_182,
           costUsd: 50.67,
@@ -1501,7 +1516,8 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           tokens: 18_900_000,
           conversations: 214,
           inputTokens: 10_900_000,
-          outputTokens: 8_000_000,
+          outputTokens: 5_100_000,
+          reasoningTokens: 2_900_000,
           cacheReadTokens: 126_400_000,
           calls: 4_311,
           costUsd: 187.4,
@@ -1533,7 +1549,8 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           costUsd: 30.65,
           inputPct: 40,
           cachePct: 45,
-          outputPct: 15,
+          outputPct: 9,
+          reasoningPct: 6,
         },
         {
           id: 'hm_gpro',
@@ -1543,7 +1560,8 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           costUsd: 11.89,
           inputPct: 32,
           cachePct: 58,
-          outputPct: 10,
+          outputPct: 7,
+          reasoningPct: 3,
         },
         {
           id: 'hm_gflash',
@@ -1554,6 +1572,7 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
           inputPct: 28,
           cachePct: 60,
           outputPct: 12,
+          reasoningPct: 0,
         },
       ],
       sessionList: [

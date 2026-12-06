@@ -17,7 +17,10 @@ import type {
   VideoSceneNode,
   WorkflowRecord,
   WorkspaceRecord,
+  CeoDigest, DeptTicket, LegacyInventory, McnAccount, PlaybookLaunchRequest, PlaybookRun,
+  ProfileTierId, QaGateReport, RenderJob, RolloutAction, UnifiedMethod,
 } from '../contracts/os.ts';
+import { BUILTIN_METHODS, diffMethodVersions, versionForLaunch } from './playbook-resolver.ts';
 
 export interface PreviewAppState {
   workspaces: WorkspaceRecord[];
@@ -70,6 +73,8 @@ export const DRIVER_IDS = [
 ] as const;
 
 export function createInitialPreviewState(): PreviewAppState {
+  const videoMethod = BUILTIN_METHODS.find((m) => m.scope === 'video')!;
+  const videoVersion = videoMethod.versions.find((v) => v.version === videoMethod.active_version)!;
   const trackVideo: ExecutionTrack = {
     track: 'native',
     pool_id: 'pool_api_sticky',
@@ -749,7 +754,7 @@ export function createInitialPreviewState(): PreviewAppState {
         payload_json: {
           driver_id: 'ark',
           node_id: 'shot_03_broll',
-          action: '请核对 Ark 控制台任务是否已落账，再手动确认恢复或重提',
+          action: '请核对供应商账单与任务状态，再确认完成或作废。',
         },
         status: 'pending',
         created_at_ms: NOW - 8 * 60_000,
@@ -789,44 +794,24 @@ export function createInitialPreviewState(): PreviewAppState {
       {
         workspace_id: 'ws_vid_mv',
         studio_id: 'video',
-        method_id: 'sop_short_film_v2',
-        active_phase: 'rough_cut',
-        high_water_phase: 'rough_cut',
+        method_id: videoMethod.id,
+        active_phase: 'voice',
+        high_water_phase: 'voice',
         ready_turn_seq: 1,
         current_turn_seq: 2,
-        steps: [
-          { id: 'st_1', title: '确认分镜脚本与音频节奏标尺', phase: 'script', status: 'done' },
-          { id: 'st_2', title: '生成片头/B-roll 关键视频片段', phase: 'assets', status: 'done' },
-          { id: 'st_3', title: '逐句配音与时间线转场精修', phase: 'rough_cut', status: 'in_progress' },
-          { id: 'st_4', title: '60fps 沙盒预览确认并触发 MP4 导出', phase: 'final_export', status: 'pending' },
-        ],
-        gates: [
-          { phase: 'assets', required_packs: ['generation'], human_confirm: false },
-          { phase: 'rough_cut', required_packs: ['voice', 'composition'], human_confirm: false },
-          { phase: 'final_export', required_packs: ['composition'], human_confirm: true },
-        ],
+        steps: videoVersion.steps.map((s) => ({
+          id: s.id, title: s.title, phase: s.id, status: s.id === 'voice' ? 'in_progress' : s.id === 'qa' ? 'pending' : 'done',
+        })),
+        gates: videoVersion.gates.map((g) => ({
+          phase: g.after_step, required_packs: ['composition'], human_confirm: g.human_confirm,
+        })),
       },
     ],
-    sopMethods: [
-      {
-        id: 'sop_short_film_v2',
-        studio_id: 'video',
-        title: '60s 发布会节奏混剪 SOP',
-        version: 2,
-        summary: '包含片头 120BPM 节拍卡点、托管零样本音色对齐、以及导出前脏标与血缘双检门禁。',
-        redactions_count: 3,
-        updated_at_ms: NOW - 24 * HOUR,
-      },
-      {
-        id: 'sop_rust_crate_v1',
-        studio_id: 'code',
-        title: 'Rust Core Crate Worktree 并发研发 SOP',
-        version: 1,
-        summary: '自动分配独立 git worktree，Scoped MCP Gate 放行写操作并在 Turn 末执行 cargo test 校验。',
-        redactions_count: 1,
-        updated_at_ms: NOW - 36 * HOUR,
-      },
-    ],
+    sopMethods: BUILTIN_METHODS.map((m) => ({
+      id: m.id, studio_id: m.scope, title: m.title, version: m.active_version,
+      summary: m.versions.find((v) => v.version === m.active_version)!.steps.map((s) => s.title).join(' → '),
+      redactions_count: 0, updated_at_ms: NOW,
+    })),
     followups: [
       {
         id: 'fu_1',
@@ -947,5 +932,192 @@ export function createInitialPreviewState(): PreviewAppState {
     renderLimit: 2,
     renderActive: 0,
     renderQueued: 0,
+  };
+}
+
+// One browser session shares the same inbox, catalog and library across all three stages.
+// Only rollout pointers change. Runs keep the version they were launched with.
+export function createPlaybookPreview() {
+  let sequence = 0;
+  const nextId = (prefix: string) => `${prefix}-${++sequence}`;
+  const methods: UnifiedMethod[] = structuredClone([...BUILTIN_METHODS]);
+  const attentions = createInitialPreviewState().attentions;
+  const accounts: McnAccount[] = [
+    { id: 'account-main', name: '科技主号', tier_id: 'flagship', daily_spend_usd: 8.42,
+      daily_cap_usd: 20, monthly_spend_usd: 91.60, monthly_cap_usd: 360, frozen: false, calendar: [] },
+    { id: 'account-daily', name: 'AI 日更号', tier_id: 'budget', daily_spend_usd: 6,
+      daily_cap_usd: 6, monthly_spend_usd: 42.18, monthly_cap_usd: 120, frozen: true, calendar: [] },
+  ];
+  const video = methods.find((m) => m.scope === 'video')!;
+  const code = methods.find((m) => m.scope === 'code')!;
+  function slot(account: McnAccount, project: string, title: string, step: string, hours: number) {
+    account.calendar.push({
+      project_id: project, title, status: step === 'qa' ? '待审片' : '制作中', scheduled_at_ms: NOW + hours * HOUR,
+      run: { id: project, workspace_id: project, method_id: video.id, version: video.active_version, step_id: step,
+        scope: { kind: 'account', id: account.id, tier_id: account.tier_id } },
+    });
+  }
+  slot(accounts[0], 'spring-launch-60s', '春季发布会 60s', 'voice', 4);
+  slot(accounts[1], 'ai-brief-main', 'AI 大事 · 主成片', 'qa', 24);
+  const tickets: DeptTicket[] = [
+    { id: 'T-104', from_dept: '调研', to_dept: '视频', title: '春季发布会 · 分镜与参考素材', state: 'active' },
+    { id: 'T-105', from_dept: '视频', to_dept: '数据', title: 'AI 大事 · 发布后 72h 复盘', state: 'blocked' },
+    { id: 'T-106', from_dept: '数据', to_dept: '代码', title: '补齐账号日报查询接口', state: 'queued' },
+    { id: 'T-103', from_dept: '数据', to_dept: '调研', title: '回传上期完播与选题去重结果', state: 'done' },
+  ];
+  const inventory: LegacyInventory = { source: '~/.video-workbench', entries: [
+    { id: 'legacy-board', kind: 'asset', relative_path: 'assets/storyboard.json', imported: false },
+    { id: 'legacy-voice', kind: 'asset', relative_path: 'assets/intro-voice.wav', imported: false },
+    { id: 'legacy-cut', kind: 'method', relative_path: 'methods/launch-cut.json', imported: false },
+  ] };
+  function attention(id: string, studio: 'video' | 'code', summary: string, payload: Record<string, unknown>) {
+    const item: AttentionItem = { id, studio_id: studio, workspace_id: studio === 'video' ? 'ws_vid_mv' : 'ws_code_meridian',
+      thread_id: studio === 'video' ? 'thr_vid_main' : 'thr_code_wt1', kind: 'approval', priority: 8,
+      summary, payload_json: payload, status: 'pending', created_at_ms: Date.now() };
+    attentions.push(item);
+    return item;
+  }
+  attention('att_publish', 'video', 'AI 大事 · 发布前终审', {
+    gate: 'publish', project_id: 'ai-brief-main', reason: '成片已送审，等待 CEO 确认发布排期。',
+  });
+  attention('att_budget', 'video', 'AI 日更号 · 日预算触线', {
+    gate: 'budget', account_id: 'account-daily', daily_cap_usd: 8,
+    reason: '今日已用 $6.00 / $6.00。申请将日上限调整到 $8.00 后恢复派单。',
+  });
+  function requestChange(id: string, action: RolloutAction, version: number) {
+    const method = methods.find((m) => m.id === id);
+    if (!method?.versions.some((v) => v.version === version)) throw new Error('找不到做法版本');
+    if (method.pending_change) throw new Error('已有待审批的版本变更');
+    if (action === 'canary' ? method.canary || version <= method.active_version
+      : version > method.active_version || (version === method.active_version && !method.canary)) {
+      throw new Error('当前版本不能执行此操作');
+    }
+    const description = action === 'canary' ? '灰度试行 3 次' : '回滚';
+    const from = method.versions.find((v) => v.version === (method.canary?.version ?? method.active_version));
+    const to = method.versions.find((v) => v.version === version)!;
+    method.pending_change = { action, version };
+    return attention(nextId('sop'), method.scope, `${method.title} · ${description} v${version}`, {
+      gate: 'sop', method_id: id, version, action,
+      diff: diffMethodVersions(from, to).map((d) => `${d.label} · ${d.before ?? '无'} → ${d.after ?? '移除'}`).join('\n'),
+      reason: `当前正式版本 v${method.active_version}，申请${description}至 v${version}。已启动的任务继续使用原版本。`,
+    });
+  }
+  requestChange(code.id, 'canary', 2);
+  function resolveAttention(id: string, resolution: Record<string, unknown>) {
+    const item = attentions.find((a) => a.id === id);
+    if (!item) throw new Error('审批项不存在');
+    if (item.status === 'resolved') return structuredClone(item);
+    const payload = item.payload_json;
+    if (item.kind === 'ambiguous_alert' && resolution.verified !== true) throw new Error('需要人工核对结果');
+    if (payload.gate === 'sop') {
+      const method = methods.find((m) => m.id === payload.method_id)!;
+      const change = method.pending_change;
+      if (change && resolution.approved === true) {
+        method.canary = change.action === 'canary' ? { version: change.version, remaining: 3 } : null;
+        if (change.action === 'rollback') method.active_version = change.version;
+      }
+      method.pending_change = null;
+    }
+    if (resolution.approved === true && payload.gate === 'budget') {
+      const account = accounts.find((a) => a.id === payload.account_id)!;
+      account.daily_cap_usd = Number(payload.daily_cap_usd);
+      account.frozen = account.daily_spend_usd >= account.daily_cap_usd || account.monthly_spend_usd >= account.monthly_cap_usd;
+    }
+    if (payload.gate === 'publish') {
+      const target = accounts.flatMap((a) => a.calendar).find((s) => s.project_id === payload.project_id);
+      if (target) target.status = resolution.approved === true ? '已确认排期' : '待修订';
+    }
+    item.status = 'resolved';
+    item.resolution = resolution;
+    return structuredClone(item);
+  }
+  const runs = new Map<string, PlaybookRun>(accounts.flatMap((a) => a.calendar.map((s) => [s.run.id, s.run] as const)));
+  const renderJobs: (RenderJob & { complete_at: number })[] = [];
+  function advanceRenderQueue() {
+    const now = Date.now();
+    for (const job of renderJobs) {
+      if (job.state === 'running' && job.complete_at <= now) job.state = 'completed';
+    }
+    let available = 2 - renderJobs.filter((j) => j.state === 'running').length;
+    for (const job of renderJobs) {
+      if (available <= 0) break;
+      if (job.state !== 'queued') continue;
+      job.state = 'running';
+      job.complete_at = now + 8000;
+      available--;
+    }
+    return renderJobs.map(({ id, project_id, state }) => ({ id, project_id, state, cancellable: state === 'queued' }));
+  }
+  return {
+    methods: () => structuredClone(methods),
+    accounts: () => structuredClone(accounts),
+    tickets: () => structuredClone(tickets),
+    digest: (): CeoDigest[] => ['调研', '视频', '代码', '数据'].map((department) => {
+      const incoming = tickets.filter((t) => t.to_dept === department);
+      return { department, completed: incoming.filter((t) => t.state === 'done').length,
+        blocked: incoming.filter((t) => t.state === 'blocked').length,
+        pending: incoming.filter((t) => t.state === 'active' || t.state === 'queued').length,
+        output_tokens: 0, reasoning_tokens: 0 };
+    }),
+    attentions: (includeResolved: boolean) => structuredClone(attentions.filter((a) => includeResolved || a.status === 'pending')),
+    resolveAttention, requestChange,
+    setBreaker(id: string, frozen: boolean) {
+      const a = accounts.find((account) => account.id === id);
+      if (!a) throw new Error('账号不存在');
+      if (!frozen && (a.daily_spend_usd >= a.daily_cap_usd || a.monthly_spend_usd >= a.monthly_cap_usd)) {
+        throw new Error('已达硬上限，请先在收件箱审批预算');
+      }
+      a.frozen = frozen;
+      return structuredClone(a);
+    },
+    inventory: () => structuredClone(inventory),
+    importAssets(ids: readonly string[]) {
+      if (ids.some((id) => !inventory.entries.some((e) => e.id === id))) throw new Error('旧资产清单已变化，请重新扫描');
+      for (const entry of inventory.entries) if (ids.includes(entry.id)) entry.imported = true;
+      return structuredClone(inventory);
+    },
+    launch(request: PlaybookLaunchRequest): PlaybookRun {
+      const method = methods.find((m) => m.id === request.method_id && m.scope === 'code');
+      if (!method || versionForLaunch(method) !== request.version) throw new Error('做法版本已变化，请刷新后启动');
+      const snapshot = method.versions.find((v) => v.version === request.version)!;
+      if (method.canary?.version === snapshot.version) method.canary.remaining--;
+      const run = { id: nextId('run'), workspace_id: request.workspace_id, worktree_id: request.worktree_id, method_id: method.id,
+        version: snapshot.version, step_id: snapshot.steps[0].id, scope: request.scope, instruction: request.instruction };
+      runs.set(run.id, run);
+      return structuredClone(run);
+    },
+    setRunTier(id: string, roleId: string, tier: ProfileTierId | null) {
+      const run = runs.get(id);
+      if (!run) throw new Error('找不到当前任务');
+      run.run_override = tier ? { role_id: roleId, tier_id: tier } : undefined;
+      return structuredClone(run);
+    },
+    evaluateQa(projectId: string, methodId: string, version: number): QaGateReport {
+      const run = runs.get(projectId);
+      if (!run || run.method_id !== methodId || run.version !== version) throw new Error('没有对应版本的成片记录');
+      const needsCut = projectId === 'spring-launch-60s';
+      const rubric = [
+        { label: '黑帧', detail: needsCut ? '连续黑帧 0.8s' : '未检出', score: needsCut ? 14 : 30, maximum: 30, passed: !needsCut },
+        { label: '音画同步', detail: '偏差 0.12s / 上限 0.30s', score: 28, maximum: 30, passed: true },
+        { label: '字幕安全区', detail: '全部字幕位于安全区', score: 20, maximum: 20, passed: true },
+        { label: '单条成本', detail: '$1.12 / 上限 $1.50', score: 20, maximum: 20, passed: true },
+      ];
+      const score = rubric.reduce((total, row) => total + row.score, 0);
+      return { rubric, score, threshold: 85,
+        decision: score >= 85 && rubric.every((r) => r.passed) ? 'await_publish_approval' : 'needs_review' };
+    },
+    renderJobs: advanceRenderQueue,
+    enqueueRender(projectId: string) {
+      if (accounts.find((a) => a.calendar.some((s) => s.project_id === projectId))?.frozen) throw new Error('账号已熔断');
+      renderJobs.push({ id: nextId('mp4'), project_id: projectId, state: 'queued', complete_at: 0 });
+      return advanceRenderQueue();
+    },
+    cancelRender(id: string) {
+      advanceRenderQueue();
+      const job = renderJobs.find((j) => j.id === id);
+      if (job?.state !== 'queued') throw new Error('只能撤销排队中的导出');
+      job.state = 'cancelled';
+      return advanceRenderQueue();
+    },
   };
 }

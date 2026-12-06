@@ -8,7 +8,13 @@ import { hashOf } from './host/project/storage/fsops.ts';
 import { atomicWrite, withTargetFileLock } from './host/project/storage/store.ts';
 import { voiceHash } from './host/project/storage/voice-revision.ts';
 import { resolveType, type NodeTypeDef } from './host/shared/nodetypes.ts';
-import { PathGuardError, resolveSafeWorkspacePath } from './path-guard.ts';
+import { importLegacyItem, scanLegacyLibrary } from './legacy-importer.ts';
+import {
+  isSameResolvedPath,
+  PathGuardError,
+  resolveCanonicalPath,
+  resolveSafeWorkspacePath,
+} from './path-guard.ts';
 import {
   JSONRPC_VERSION,
   RPC_ERR_INTERNAL,
@@ -19,6 +25,9 @@ import {
   type JsonRpcId,
   type JsonRpcRequest,
   type JsonRpcResponse,
+  type LegacyImportItemResult,
+  type LegacyLibraryScanResult,
+  type QaProbeMetrics,
   type StudioContextBlock,
   type StudioManifest,
   type StudioSessionCtx,
@@ -26,6 +35,7 @@ import {
   type ToolDef,
   type ToolResult,
 } from './protocol.ts';
+import { probeQaMetrics, type ProbeCommandRunner } from './qa-probe.ts';
 import {
   RenderOutputConflictError,
   RenderQueue,
@@ -54,7 +64,10 @@ export interface WorkerDispatcherOptions {
   renderLimit?: number;
   legacyHome?: string;
   renderExecutor?: RenderJobExecutor;
+  qaProbeRunner?: ProbeCommandRunner;
   dataDir?: string;
+  projectRootDir?: string;
+  rootPath?: string;
 }
 
 const MANIFEST: StudioManifest = {
@@ -235,6 +248,80 @@ const TOOLS: ToolDef[] = [
     is_write: true,
     is_concurrency_safe: false,
   },
+  {
+    name: 'vw_scan_legacy_library',
+    description:
+      'Strictly read-only scan of ~/.video-workbench/assets and methods with SHA-256 deduplication and DSH metadata stripping.',
+    parameters_schema: {
+      type: 'object',
+      properties: {
+        legacy_root_dir: { type: 'string' },
+        legacyRootDir: { type: 'string' },
+        home_dir: { type: 'string' },
+        dedupe_by_hash: { type: 'boolean' },
+        dedupeByHash: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    is_write: false,
+    is_concurrency_safe: true,
+  },
+  {
+    name: 'vw_import_legacy_item',
+    description:
+      'Safely copy a validated, metadata-stripped legacy asset or method into Meridian dedicated import storage (never inside project directories), skipping SHA-256 duplicates.',
+    parameters_schema: {
+      type: 'object',
+      properties: {
+        legacy_root_dir: { type: 'string' },
+        legacyRootDir: { type: 'string' },
+        home_dir: { type: 'string' },
+        item_id: { type: 'string' },
+        itemId: { type: 'string' },
+        rel_path: { type: 'string' },
+        relPath: { type: 'string' },
+        sha256: { type: 'string' },
+        target_dir: { type: 'string' },
+        targetDir: { type: 'string' },
+        project_root_dir: { type: 'string' },
+        projectRootDir: { type: 'string' },
+        dedupe_by_hash: { type: 'boolean' },
+        dedupeByHash: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    is_write: true,
+    is_concurrency_safe: false,
+  },
+  {
+    name: 'vw_probe_qa_metrics',
+    description:
+      'Probe rendered or source media file for Auto-QA metrics (duration, resolution, fps, loudness, black frames, subtitle coverage) with offline fallback.',
+    parameters_schema: {
+      type: 'object',
+      properties: {
+        media_path: { type: 'string' },
+        mediaPath: { type: 'string' },
+        root_path: { type: 'string' },
+        rootPath: { type: 'string' },
+        min_width: { type: 'number' },
+        minWidth: { type: 'number' },
+        min_height: { type: 'number' },
+        minHeight: { type: 'number' },
+        expected_width: { type: 'number' },
+        expectedWidth: { type: 'number' },
+        expected_height: { type: 'number' },
+        expectedHeight: { type: 'number' },
+        sidecar_path: { type: 'string' },
+        sidecarPath: { type: 'string' },
+        use_ffprobe: { type: 'boolean' },
+        useFfprobe: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    is_write: false,
+    is_concurrency_safe: true,
+  },
 ];
 
 function summarizeDriver(driver: ProtocolDriver): DriverSummary {
@@ -360,13 +447,76 @@ export function resolveVideoLeaseKeys(tool: string, args: Record<string, unknown
       return [`video:export:${args.output_rel_path}`];
     }
   }
+  if (tool === 'vw_import_legacy_item') {
+    const key =
+      (typeof args.item_id === 'string' && args.item_id) ||
+      (typeof args.itemId === 'string' && args.itemId) ||
+      (typeof args.rel_path === 'string' && args.rel_path) ||
+      (typeof args.relPath === 'string' && args.relPath) ||
+      (typeof args.sha256 === 'string' && args.sha256);
+    if (key) {
+      return [`video:import:${key}`];
+    }
+  }
   return [];
+}
+
+function pickOptionalString(...values: unknown[]): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function pickOptionalBoolean(...values: unknown[]): boolean | undefined {
+  for (const val of values) {
+    if (typeof val === 'boolean') {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function pickOptionalFiniteNumber(field: string, ...values: unknown[]): number | undefined {
+  for (const val of values) {
+    if (val === undefined) continue;
+    if (typeof val !== 'number' || !Number.isFinite(val)) {
+      throw new RpcError(RPC_ERR_INVALID_PARAMS, `expected finite number for \`${field}\``);
+    }
+    return val;
+  }
+  return undefined;
 }
 
 export function createWorkerDispatcher(options: WorkerDispatcherOptions = {}) {
   const queue = new RenderQueue(options.renderLimit ?? 2, options.renderExecutor);
   const driverMap = new Map<string, ProtocolDriver>(BUILTIN_DRIVERS.map((d) => [d.id, d]));
   let cachedNodeTypes: Map<string, NodeTypeDef> | undefined;
+  let registeredSessionRootPath: string | undefined = pickOptionalString(
+    options.rootPath,
+    options.projectRootDir,
+  );
+  const registeredProjectRoots = new Set<string>();
+  if (registeredSessionRootPath) {
+    registeredProjectRoots.add(resolveCanonicalPath(registeredSessionRootPath));
+  }
+
+  function registerSessionRoot(rawRoot: string): string {
+    const canonical = resolveCanonicalPath(rawRoot);
+    registeredSessionRootPath = rawRoot;
+    registeredProjectRoots.add(canonical);
+    return rawRoot;
+  }
+
+  function parseOptionalNonEmptyString(value: unknown, field: string): string | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw new RpcError(RPC_ERR_INVALID_PARAMS, `expected non-empty string for \`${field}\``);
+    }
+    return value;
+  }
 
   function getNodeTypes(): Map<string, NodeTypeDef> {
     if (!cachedNodeTypes) {
@@ -747,6 +897,144 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions = {}) {
     );
   }
 
+  function handleScanLegacyLibrary(args: Record<string, unknown>): LegacyLibraryScanResult {
+    const legacyRootDir =
+      pickOptionalString(args.legacy_root_dir, args.legacyRootDir, args.home_dir) ??
+      options.legacyHome;
+    const dedupeByHash = pickOptionalBoolean(args.dedupe_by_hash, args.dedupeByHash);
+    return scanLegacyLibrary({
+      legacyRootDir,
+      dedupeByHash,
+    });
+  }
+
+  function handleImportLegacyItem(
+    args: Record<string, unknown>,
+    explicitCtxRoot?: string,
+  ): LegacyImportItemResult {
+    const legacyRootDir =
+      pickOptionalString(args.legacy_root_dir, args.legacyRootDir, args.home_dir) ??
+      options.legacyHome;
+    const itemId = pickOptionalString(args.item_id, args.itemId);
+    const relPath = pickOptionalString(args.rel_path, args.relPath);
+    const sha256 = pickOptionalString(args.sha256);
+    if (!itemId && !relPath && !sha256) {
+      throw new RpcError(
+        RPC_ERR_INVALID_PARAMS,
+        'expected one of `item_id`, `rel_path`, or `sha256` for `vw_import_legacy_item`',
+      );
+    }
+
+    const targetDirSnake = parseOptionalNonEmptyString(args.target_dir, 'target_dir');
+    const targetDirCamel = parseOptionalNonEmptyString(args.targetDir, 'targetDir');
+    if (
+      targetDirSnake &&
+      targetDirCamel &&
+      !isSameResolvedPath(resolveCanonicalPath(targetDirSnake), resolveCanonicalPath(targetDirCamel))
+    ) {
+      throw new RpcError(RPC_ERR_INVALID_PARAMS, 'conflicting `target_dir` and `targetDir`');
+    }
+    const targetDir = targetDirSnake ?? targetDirCamel;
+
+    const boundCtxRoot = explicitCtxRoot ?? registeredSessionRootPath;
+    const canonicalBoundRoot =
+      boundCtxRoot !== undefined ? resolveCanonicalPath(boundCtxRoot) : undefined;
+
+    const callerRootCandidates: Array<{ field: string; raw: string; canonical: string }> = [];
+    for (const [field, rawVal] of [
+      ['project_root_dir', args.project_root_dir],
+      ['projectRootDir', args.projectRootDir],
+      ['root_path', args.root_path],
+      ['rootPath', args.rootPath],
+    ] as const) {
+      const parsed = parseOptionalNonEmptyString(rawVal, field);
+      if (parsed !== undefined) {
+        callerRootCandidates.push({
+          field,
+          raw: parsed,
+          canonical: resolveCanonicalPath(parsed),
+        });
+      }
+    }
+
+    if (canonicalBoundRoot !== undefined) {
+      for (const candidate of callerRootCandidates) {
+        if (!isSameResolvedPath(candidate.canonical, canonicalBoundRoot)) {
+          throw new PathGuardError(
+            `caller \`${candidate.field}\` conflicts with registered session \`ctx.root_path\``,
+          );
+        }
+      }
+    } else if (callerRootCandidates.length > 1) {
+      const first = callerRootCandidates[0];
+      for (const candidate of callerRootCandidates.slice(1)) {
+        if (!isSameResolvedPath(candidate.canonical, first.canonical)) {
+          throw new PathGuardError(
+            `conflicting project root parameters: \`${first.field}\` vs \`${candidate.field}\``,
+          );
+        }
+      }
+    }
+
+    const projectRootDir = boundCtxRoot ?? callerRootCandidates[0]?.raw;
+    const projectRootDirs = Array.from(
+      new Set([...(projectRootDir ? [projectRootDir] : []), ...registeredProjectRoots]),
+    );
+    const dedupeByHash = pickOptionalBoolean(args.dedupe_by_hash, args.dedupeByHash);
+
+    try {
+      return importLegacyItem({
+        legacyRootDir,
+        itemId,
+        relPath,
+        sha256,
+        targetDir,
+        dataDir: options.dataDir,
+        projectRootDir,
+        projectRootDirs,
+        dedupeByHash,
+      });
+    } catch (err) {
+      if (err instanceof PathGuardError || err instanceof RpcError) {
+        throw err;
+      }
+      throw new RpcError(RPC_ERR_INVALID_PARAMS, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleProbeQaMetrics(
+    args: Record<string, unknown>,
+    fallbackRootPath?: string,
+  ): Promise<QaProbeMetrics> {
+    const mediaPath = asString(args.media_path ?? args.mediaPath, 'media_path');
+    const rootPath = pickOptionalString(args.root_path, args.rootPath) ?? fallbackRootPath;
+    const minWidth = pickOptionalFiniteNumber('min_width', args.min_width, args.minWidth);
+    const minHeight = pickOptionalFiniteNumber('min_height', args.min_height, args.minHeight);
+    const expectedWidth = pickOptionalFiniteNumber(
+      'expected_width',
+      args.expected_width,
+      args.expectedWidth,
+    );
+    const expectedHeight = pickOptionalFiniteNumber(
+      'expected_height',
+      args.expected_height,
+      args.expectedHeight,
+    );
+    const sidecarPath = pickOptionalString(args.sidecar_path, args.sidecarPath);
+    const useFfprobe = pickOptionalBoolean(args.use_ffprobe, args.useFfprobe);
+
+    return probeQaMetrics(mediaPath, {
+      rootPath,
+      minWidth,
+      minHeight,
+      expectedWidth,
+      expectedHeight,
+      sidecarPath,
+      useFfprobe,
+      probeRunner: options.qaProbeRunner,
+    });
+  }
+
   async function dispatchMethod(method: string, params: Record<string, unknown>): Promise<unknown> {
     switch (method) {
       case 'worker/health': {
@@ -772,7 +1060,7 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions = {}) {
         const ctx = asRecord(params.ctx, 'ctx') as unknown as StudioSessionCtx;
         const call = asRecord(params.call, 'call') as unknown as ToolCall;
         const toolName = asString(call.name, 'call.name');
-        const rootPath = asString(ctx.root_path, 'ctx.root_path');
+        const rootPath = registerSessionRoot(asString(ctx.root_path, 'ctx.root_path'));
         const args = (call.arguments && typeof call.arguments === 'object' ? call.arguments : {}) as Record<
           string,
           unknown
@@ -845,6 +1133,18 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions = {}) {
             }
             break;
           }
+          case 'vw_scan_legacy_library': {
+            resultPayload = { ...handleScanLegacyLibrary(args) };
+            break;
+          }
+          case 'vw_import_legacy_item': {
+            resultPayload = { ...handleImportLegacyItem(args, rootPath) };
+            break;
+          }
+          case 'vw_probe_qa_metrics': {
+            resultPayload = { ...(await handleProbeQaMetrics(args, rootPath)) };
+            break;
+          }
           default:
             throw new RpcError(RPC_ERR_INVALID_PARAMS, `unknown video tool: ${toolName}`);
         }
@@ -859,7 +1159,7 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions = {}) {
 
       case 'studio/render_context': {
         const ctx = asRecord(params.ctx, 'ctx') as unknown as StudioSessionCtx;
-        const rootPath = asString(ctx.root_path, 'ctx.root_path');
+        const rootPath = registerSessionRoot(asString(ctx.root_path, 'ctx.root_path'));
         const scan = scanVideoWorkspace(rootPath);
         const block: StudioContextBlock = {
           guide: 'Video Studio: pure project files only; coordinate node edits via ResourceLease.',
@@ -877,7 +1177,7 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions = {}) {
 
       case 'studio/verify_edits': {
         const ctx = asRecord(params.ctx, 'ctx') as unknown as StudioSessionCtx;
-        const rootPath = asString(ctx.root_path, 'ctx.root_path');
+        const rootPath = registerSessionRoot(asString(ctx.root_path, 'ctx.root_path'));
         if (!Array.isArray(params.targets)) {
           throw new RpcError(RPC_ERR_INVALID_PARAMS, 'expected array for `targets`');
         }
@@ -920,6 +1220,23 @@ export function createWorkerDispatcher(options: WorkerDispatcherOptions = {}) {
       case 'legacy/scan_home': {
         const homeDir = typeof params.home_dir === 'string' ? params.home_dir : options.legacyHome;
         return scanLegacyVideoWorkbenchHome(homeDir);
+      }
+
+      case 'vw_scan_legacy_library': {
+        return handleScanLegacyLibrary(params);
+      }
+
+      case 'vw_import_legacy_item': {
+        let explicitCtxRoot: string | undefined;
+        if (params.ctx !== undefined) {
+          const ctx = asRecord(params.ctx, 'ctx') as unknown as StudioSessionCtx;
+          explicitCtxRoot = registerSessionRoot(asString(ctx.root_path, 'ctx.root_path'));
+        }
+        return handleImportLegacyItem(params, explicitCtxRoot);
+      }
+
+      case 'vw_probe_qa_metrics': {
+        return handleProbeQaMetrics(params);
       }
 
       case 'render/enqueue': {

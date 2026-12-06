@@ -71,6 +71,16 @@ export function EngineIcon({ size = 14, className }: IconProps) {
   );
 }
 
+export function SettingsIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)}>
+      <path d="M2 5h3m4 0h5M2 11h6m4 0h2" />
+      <circle cx="7" cy="5" r="1.8" />
+      <circle cx="10" cy="11" r="1.8" />
+    </svg>
+  );
+}
+
 export function PlayFrameIcon({ size = 14, className }: IconProps) {
   return (
     <svg {...svgProps(size, className)}>

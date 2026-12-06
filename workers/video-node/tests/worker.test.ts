@@ -804,12 +804,12 @@ test('vw_node_write & vw_voice_update fail closed on deleted target when concurr
 
 test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping, and error handling', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-stdio-'));
+  const child = spawn(process.execPath, ['src/index.ts'], {
+    cwd: WORKER_ROOT,
+    env: { ...process.env, MERIDIAN_RENDER_LIMIT: '8' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   try {
-    const child = spawn(process.execPath, ['src/index.ts'], {
-      cwd: WORKER_ROOT,
-      env: { ...process.env, MERIDIAN_RENDER_LIMIT: '8' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
 
     const stdoutChunks: string[] = [];
     const stderrChunks: string[] = [];
@@ -1010,6 +1010,16 @@ test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping
         },
       },
     });
+    const exportWaitBatch = await waitResponses(11);
+    const exportWaitById = new Map(exportWaitBatch.map((l) => [l.id, l]));
+    const export1 = exportWaitById.get(15)?.result as {
+      ok: boolean;
+      content: Array<{ job: { job_id: string; status: string; error?: string }; stats: { limit: number } }>;
+    };
+    assert.equal(export1.ok, false); // Remotion entry/renderer not present in tmp workspace
+    assert.equal(export1.content[0].job.status, 'failed');
+    assert.equal(export1.content[0].stats.limit, 2);
+
     send({
       jsonrpc: '2.0',
       id: 16,
@@ -1029,22 +1039,15 @@ test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping
     });
 
     const exportBatch = await waitResponses(13);
-    const export1 = exportBatch[10].result as {
-      ok: boolean;
-      content: Array<{ job: { job_id: string; status: string; error?: string }; stats: { limit: number } }>;
-    };
-    assert.equal(export1.ok, false); // Remotion entry/renderer not present in tmp workspace
-    assert.equal(export1.content[0].job.status, 'failed');
-    assert.equal(export1.content[0].stats.limit, 2);
-
-    const enqueue2 = exportBatch[11].result as {
+    const exportById = new Map(exportBatch.map((l) => [l.id, l]));
+    const enqueue2 = exportById.get(16)?.result as {
       job: { job_id: string; status: string };
       stats: { limit: number };
     };
     assert.equal(enqueue2.job.job_id, 'job_stdio_2');
     assert.equal(enqueue2.stats.limit, 2);
 
-    const status1 = exportBatch[12].result as { job: { job_id: string; status: string } };
+    const status1 = exportById.get(17)?.result as { job: { job_id: string; status: string } };
     assert.equal(status1.job.job_id, 'job_stdio_1');
     assert.equal(status1.job.status, 'failed');
 
@@ -1059,6 +1062,9 @@ test('Stdio JSON-RPC subprocess handles node/voice tools, export render clamping
     assert.equal(rootEntries.includes('.meridian'), false);
     assert.equal(rootEntries.includes('.vw'), false);
   } finally {
+    if (child && child.exitCode === null && !child.killed) {
+      child.kill();
+    }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

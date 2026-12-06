@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod playbooks_and_mcn;
+
 unsafe fn clone_raw(_: *const ()) -> RawWaker {
     RawWaker::new(std::ptr::null(), &VTABLE)
 }

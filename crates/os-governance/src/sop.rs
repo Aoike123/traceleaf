@@ -13,20 +13,6 @@ use serde_json::{Value, json};
 
 use crate::util::now_ms;
 
-const UPSERT_SOP_SQL: &str = r#"
-INSERT INTO sop_methods
-    (id, studio_id, title, version, method_json, gates_json, updated_at_ms)
-VALUES
-    (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-ON CONFLICT(id) DO UPDATE SET
-    studio_id = excluded.studio_id,
-    title = excluded.title,
-    version = excluded.version,
-    method_json = excluded.method_json,
-    gates_json = excluded.gates_json,
-    updated_at_ms = excluded.updated_at_ms
-"#;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedText {
     pub text: String,
@@ -99,7 +85,41 @@ pub struct SopMethodRecord {
 /// UI/contract-facing name for a distilled SOP method.
 pub type SopMethod = SopMethodRecord;
 
+impl TryFrom<&os_db::SopMethod> for SopMethodRecord {
+    type Error = OsError;
+
+    fn try_from(row: &os_db::SopMethod) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id.clone(),
+            studio_id: row.studio_id.clone(),
+            title: row.title.clone(),
+            version: row.version,
+            method_json: serde_json::from_str(&row.method_json).map_err(|e| {
+                OsError::Storage(format!("SOP_METHOD_JSON_CORRUPT: {}: {e}", row.id))
+            })?,
+            gates_json: serde_json::from_str(&row.gates_json).map_err(|e| {
+                OsError::Storage(format!("SOP_GATES_JSON_CORRUPT: {}: {e}", row.id))
+            })?,
+            updated_at_ms: row.updated_at_ms,
+        })
+    }
+}
+
 impl SopMethodRecord {
+    pub(crate) fn unified_definition(&self) -> Value {
+        let mut body = if self.method_json.is_object() {
+            self.method_json.clone()
+        } else {
+            json!({ "template": self.method_json })
+        };
+        body["id"] = json!(self.id);
+        body["scope"] = json!(self.studio_id);
+        body["title"] = json!(self.title);
+        body["version"] = json!(self.version);
+        body["gates"] = self.gates_json.clone();
+        body
+    }
+
     pub fn content(&self) -> &str {
         self.method_json
             .get("content")
@@ -450,40 +470,39 @@ impl SopDistiller {
                 ));
             }
         }
-        let method_json = serde_json::to_string(&preview.sanitized.method_json)
-            .map_err(|error| OsError::InvalidArgument(format!("SOP_METHOD_JSON: {error}")))?;
-        let gates_json = serde_json::to_string(&preview.sanitized.gates_json)
-            .map_err(|error| OsError::InvalidArgument(format!("SOP_GATES_JSON: {error}")))?;
-        let version = preview.sanitized.version.max(1);
-        let updated_at_ms = now_ms();
-
-        self.db
-            .with_conn(|conn| {
-                conn.execute(
-                    UPSERT_SOP_SQL,
-                    (
-                        preview.sanitized.id.as_str(),
-                        preview.sanitized.studio_id.as_str(),
-                        preview.sanitized.title.as_str(),
-                        version,
-                        method_json.as_str(),
-                        gates_json.as_str(),
-                        updated_at_ms,
-                    ),
-                )?;
-                Ok(())
-            })
-            .map_err(OsError::from)?;
-
-        Ok(SopMethodRecord {
-            id: preview.sanitized.id.clone(),
-            studio_id: preview.sanitized.studio_id.clone(),
-            title: preview.sanitized.title.clone(),
-            version,
-            method_json: preview.sanitized.method_json.clone(),
-            gates_json: preview.sanitized.gates_json.clone(),
-            updated_at_ms,
-        })
+        let draft = &preview.sanitized;
+        let mut method = SopMethodRecord {
+            id: draft.id.clone(),
+            studio_id: draft.studio_id.clone(),
+            title: draft.title.clone(),
+            version: draft.version.max(1),
+            method_json: draft.method_json.clone(),
+            gates_json: draft.gates_json.clone(),
+            updated_at_ms: now_ms(),
+        };
+        let structured_steps = method.method_json["steps"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| step.get("owner_role").is_some())
+        });
+        if structured_steps || method.method_json.get("role_overrides").is_some() {
+            method.method_json = method.unified_definition();
+            let version = crate::publish_method_version(
+                &self.db, &method.method_json, "Committed reviewed SOP", "sop_distiller",
+            )?;
+            method.updated_at_ms = version.created_at;
+            method.version = version.version_num;
+            method.method_json["version"] = json!(version.version_num);
+        } else {
+            self.db.save_sop_method(&os_db::SopMethod {
+                id: method.id.clone(),
+                studio_id: method.studio_id.clone(),
+                title: method.title.clone(),
+                version: method.version,
+                method_json: method.method_json.to_string(),
+                gates_json: method.gates_json.to_string(),
+                updated_at_ms: method.updated_at_ms,
+            })?;
+        }
+        Ok(method)
     }
 
     pub fn distill_and_commit(
@@ -514,50 +533,7 @@ impl SopDistiller {
             ));
         }
 
-        let stored = self
-            .db
-            .with_conn(|conn| {
-                let mut statement = conn.prepare(
-                    "SELECT studio_id, title, version, method_json, gates_json, updated_at_ms \
-                     FROM sop_methods WHERE id = ?1",
-                )?;
-                let mut rows = statement.query((id,))?;
-                if let Some(row) = rows.next()? {
-                    Ok(Some((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                    )))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(OsError::from)?;
-
-        let Some((studio_id, title, version, method_json, gates_json, updated_at_ms)) = stored
-        else {
-            return Ok(None);
-        };
-
-        let method_json = serde_json::from_str::<Value>(&method_json).map_err(|error| {
-            OsError::Storage(format!("SOP_METHOD_JSON_CORRUPT: `{id}`: {error}"))
-        })?;
-        let gates_json = serde_json::from_str::<Value>(&gates_json).map_err(|error| {
-            OsError::Storage(format!("SOP_GATES_JSON_CORRUPT: `{id}`: {error}"))
-        })?;
-
-        Ok(Some(SopMethodRecord {
-            id: id.to_string(),
-            studio_id,
-            title,
-            version,
-            method_json,
-            gates_json,
-            updated_at_ms,
-        }))
+        self.db.sop_method(id)?.as_ref().map(SopMethodRecord::try_from).transpose()
     }
 }
 

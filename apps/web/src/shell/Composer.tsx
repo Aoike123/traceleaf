@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { CloseIcon, PlusIcon, SendArrowIcon } from './Icons.tsx';
 
 export interface ComposerQueueItem {
@@ -15,7 +15,9 @@ export interface ComposerProps {
   modelOptions: string[];
   effortOptions: string[];
   routeOptions: string[];
-  onSend: (text: string) => void;
+  onSend: (text: string) => void | Promise<boolean>;
+  sendDisabled?: boolean;
+  boundRouteLabel?: string;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onChangeModel: (value: string) => void;
@@ -35,6 +37,7 @@ export function Composer({
   effortOptions,
   routeOptions,
   onSend,
+  sendDisabled, boundRouteLabel,
   onAddQueue,
   onRemoveQueue,
   onChangeModel,
@@ -45,12 +48,21 @@ export function Composer({
   const [queueDraft, setQueueDraft] = useState('');
   const [queueOpen, setQueueOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [sending, setSending] = useState(false);
+  const inFlight = useRef(false);
 
-  const submit = () => {
+  const submit = async () => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    onSend(trimmed);
-    setText('');
+    if (!trimmed || sendDisabled || inFlight.current) return;
+    inFlight.current = true;
+    setSending(true);
+    try {
+      const accepted = await onSend(trimmed);
+      if (accepted !== false) setText((draft) => draft.trim() === trimmed ? '' : draft);
+    } finally {
+      inFlight.current = false;
+      setSending(false);
+    }
   };
 
   const submitQueue = () => {
@@ -126,7 +138,7 @@ export function Composer({
         }}
       />
 
-      {openMenu === 'model' && (
+      {!boundRouteLabel && openMenu === 'model' && (
         <div className="composer-menu">
           {modelOptions.map((opt) => (
             <button
@@ -162,7 +174,7 @@ export function Composer({
           ))}
         </div>
       )}
-      {openMenu === 'route' && (
+      {!boundRouteLabel && openMenu === 'route' && (
         <div className="composer-menu">
           {routeOptions.map((opt) => (
             <button
@@ -193,7 +205,7 @@ export function Composer({
           >
             <PlusIcon />
           </button>
-          <button
+          {boundRouteLabel ? <span className="attribution-pill">{boundRouteLabel}</span> : <button
             type="button"
             className={`quick-trigger ${openMenu === 'model' ? 'is-open' : ''}`}
             onClick={() => toggleMenu('model')}
@@ -201,7 +213,7 @@ export function Composer({
           >
             <span className="dim">模型</span>
             <span>{model}</span>
-          </button>
+          </button>}
           <button
             type="button"
             className={`quick-trigger ${openMenu === 'effort' ? 'is-open' : ''}`}
@@ -211,7 +223,7 @@ export function Composer({
             <span className="dim">思考</span>
             <span>{effort}</span>
           </button>
-          <button
+          {!boundRouteLabel && <button
             type="button"
             className={`quick-trigger ${openMenu === 'route' ? 'is-open' : ''}`}
             onClick={() => toggleMenu('route')}
@@ -219,7 +231,7 @@ export function Composer({
           >
             <span className="dim">路由</span>
             <span>{route}</span>
-          </button>
+          </button>}
         </div>
         <button
           type="button"
@@ -227,7 +239,7 @@ export function Composer({
           onClick={submit}
           title="发送"
           aria-label="发送"
-          disabled={!text.trim()}
+          disabled={!text.trim() || sendDisabled || sending}
         >
           <SendArrowIcon />
         </button>

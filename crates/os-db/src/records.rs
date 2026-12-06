@@ -247,3 +247,126 @@ record! {
     gates_json: String,
     updated_at_ms: i64,
 }
+
+record! {
+    RoleProfile, role_profiles,
+    profile_id: String,
+    role_id: String,
+    tier: String,
+    name: String,
+    pool_endpoint_id: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    daily_token_cap: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+record! {
+    ScopeRoleBinding, scope_role_bindings,
+    binding_id: String,
+    scope_type: String,
+    scope_id: String,
+    role_id: String,
+    profile_id: Option<String>,
+    override_json: String,
+    priority: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+record! {
+    SopMethodVersion, sop_method_versions,
+    version_id: String,
+    method_id: String,
+    version_num: i64,
+    definition_json: String,
+    changelog: String,
+    canary_state: String,
+    created_by: String,
+    created_at: i64,
+}
+
+record! {
+    Account, accounts,
+    account_id: String,
+    name: String,
+    platform: String,
+    workspace_id: Option<String>,
+    profile_tier: Option<String>,
+    daily_budget_usd: f64,
+    monthly_budget_usd: f64,
+    spent_today_usd: f64,
+    spent_month_usd: f64,
+    circuit_broken: bool,
+    circuit_reason: Option<String>,
+    status: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+record! {
+    ContentCalendarSlot, content_calendar,
+    slot_id: String,
+    account_id: String,
+    method_id: Option<String>,
+    title: String,
+    scheduled_for: i64,
+    status: String,
+    thread_id: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+record! {
+    DeptTicket, dept_tickets,
+    ticket_id: String,
+    source_dept: String,
+    target_dept: String,
+    account_id: Option<String>,
+    title: String,
+    payload_json: String,
+    priority: i64,
+    status: String,
+    assigned_thread_id: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+record! {
+    ScheduledJob, scheduled_jobs,
+    job_id: String,
+    name: String,
+    dept: String,
+    cron_expr: String,
+    method_id: Option<String>,
+    account_id: Option<String>,
+    enabled: bool,
+    last_run_at: Option<i64>,
+    next_run_at: Option<i64>,
+    created_at: i64,
+}
+
+record! {
+    QaReport, qa_reports,
+    report_id: String,
+    run_id: String,
+    account_id: Option<String>,
+    method_id: Option<String>,
+    score: f64,
+    verdict: String,
+    rubric_json: String,
+    created_at: i64,
+}
+
+record! {
+    PublishMetric, publish_metrics,
+    metric_id: String,
+    account_id: String,
+    content_id: String,
+    views: i64,
+    completion_rate: Option<f64>,
+    ctr: Option<f64>,
+    engagement_rate: Option<f64>,
+    recorded_at: i64,
+}

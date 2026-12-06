@@ -1,10 +1,19 @@
-import { useState } from 'react';
-import type { CodeDiffFile } from '../../contracts/os.ts';
+import { useRef, useState } from 'react';
+import type { CodeDiffFile, PlaybookLaunchRequest, PlaybookRun, ScopeBinding, UnifiedMethod } from '../../contracts/os.ts';
+import { versionForLaunch } from '../../lib/playbook-resolver.ts';
+import { useStepBindings } from '../../lib/use-playbooks.ts';
+import { PlaybookSteps } from '../../shell/PlaybookSteps.tsx';
 import type { CodeFixture } from '../../lib/workspace-fixtures.ts';
 import { Composer, type ComposerQueueItem } from '../../shell/Composer.tsx';
 import { ChevronIcon, TerminalIcon } from '../../shell/Icons.tsx';
 
 export interface CodeStudioStageProps {
+  worktree: string;
+  methods: UnifiedMethod[];
+  scope: ScopeBinding;
+  run?: PlaybookRun;
+  catalogError?: string;
+  onLaunch: (request: PlaybookLaunchRequest) => Promise<void>;
   fixture: CodeFixture;
   diffs: CodeDiffFile[];
   revertedPaths: string[];
@@ -18,7 +27,7 @@ export interface CodeStudioStageProps {
   onRevertFile: (filePath: string) => void;
   onRestoreFile: (filePath: string) => void;
   onMergeFile: (filePath: string) => void;
-  onSend: (text: string) => void;
+  onSend: (text: string) => Promise<boolean>;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onChangeModel: (v: string) => void;
@@ -36,6 +45,7 @@ function splitHunkLines(hunk: string) {
 }
 
 export function CodeStudioStage({
+  worktree, methods, scope, run, catalogError, onLaunch,
   fixture,
   diffs,
   revertedPaths,
@@ -59,6 +69,31 @@ export function CodeStudioStage({
   const [workedOpen, setWorkedOpen] = useState(true);
   const [ptyOpen, setPtyOpen] = useState(false);
   const [mergedPaths, setMergedPaths] = useState<string[]>([]);
+  const [mode, setMode] = useState<'free' | 'method'>('free');
+  const [methodId, setMethodId] = useState('');
+  const [launchError, setLaunchError] = useState('');
+  const [launching, setLaunching] = useState(false);
+  const launchLock = useRef(false);
+  const method = methods.find((m) => m.id === methodId && m.scope === 'code') ?? methods.find((m) => m.scope === 'code');
+  const version = method?.versions.find((v) => v.version === versionForLaunch(method));
+  const bound = methods.find((m) => m.id === run?.method_id);
+  const boundVersion = bound?.versions.find((v) => v.version === run?.version);
+  const bindings = useStepBindings(mode === 'method' ? method?.id : undefined, version, scope);
+  const firstBinding = version?.steps[0] && bindings.data?.[version.steps[0].id];
+  const launch = async (instruction: string) => {
+    if (!method || !version || !firstBinding || launchLock.current) return false;
+    launchLock.current = true;
+    setLaunching(true);
+    setLaunchError('');
+    try {
+      await onLaunch({ workspace_id: scope.id, worktree_id: worktree, method_id: method.id, version: version.version, instruction, scope });
+      setMode('free');
+      return true;
+    } catch (err) {
+      setLaunchError(String(err));
+      return false;
+    } finally { launchLock.current = false; setLaunching(false); }
+  };
 
   const totals = diffs.reduce(
     (acc, d) => ({ add: acc.add + d.additions, del: acc.del + d.deletions }),
@@ -70,7 +105,7 @@ export function CodeStudioStage({
       <div className="detail-bar">
         <div className="detail-bar-inner">
           <div style={{ display: 'flex', alignItems: 'baseline', minWidth: 0 }}>
-            <span className="detail-bar-title">{fixture.title}</span>
+            <span className="detail-bar-title">Meridian / {worktree}</span>
             <span className="detail-bar-sub mono">{fixture.fileFocus}</span>
           </div>
           <span className="detail-bar-status num">
@@ -87,6 +122,10 @@ export function CodeStudioStage({
       <div className="detail-scroll">
         <div className="detail-stream-col">
           <div className="stream-prompt-bubble">{fixture.prompt}</div>
+          {run && bound && boundVersion && <section className="ops-section" aria-label="已启动的做法">
+            <h3 className="section-title">{bound.title} · v{run.version} <small>已启动</small></h3>
+            <p>{run.instruction}</p><PlaybookSteps version={boundVersion} activeStep={run.step_id} />
+          </section>}
 
           <div className="worked-block">
             <button
@@ -194,8 +233,24 @@ export function CodeStudioStage({
 
       <div className="detail-bottom-wrap">
         <div className="detail-bottom-inner">
+          <div className="launch-mode" role="group" aria-label="代码启动模式">
+            <button className="tab" aria-pressed={mode === 'free'} onClick={() => setMode('free')}>自由对话</button>
+            <button className="tab" aria-pressed={mode === 'method'} onClick={() => setMode('method')}>按做法启动</button>
+          </div>
+          {mode === 'method' && <div className="launch-preview">
+            {method && version && <>
+              <div className="ops-line"><label>代码做法 <select value={method.id} onChange={(e) => setMethodId(e.target.value)}>
+                {methods.filter((m) => m.scope === 'code').map((m) => <option key={m.id} value={m.id}>{m.title} · v{versionForLaunch(m)}</option>)}
+              </select></label><button className="btn-xs" disabled={launching || !firstBinding} onClick={() => launch(method.title)}>启动做法</button></div>
+              <PlaybookSteps version={version} bindings={bindings.data} />
+            </>}
+            {!method && <p>暂无代码做法</p>}
+            {(launchError || bindings.error || catalogError) && <p role="alert">{launchError || bindings.error || catalogError}</p>}
+          </div>}
           <Composer
-            placeholder="继续向 wt-os-pool 追问或要求补充测试…"
+            placeholder={mode === 'method' ? '输入本次功能需求，按所选做法启动…' : `继续向 ${worktree} 追问或要求补充测试…`}
+            sendDisabled={mode === 'method' && (!firstBinding || launching)}
+            boundRouteLabel={mode === 'method' ? firstBinding?.model ?? '按职责分配' : undefined}
             queue={queue}
             model={model}
             effort={effort}
@@ -203,7 +258,7 @@ export function CodeStudioStage({
             modelOptions={modelOptions}
             effortOptions={effortOptions}
             routeOptions={routeOptions}
-            onSend={onSend}
+            onSend={mode === 'method' ? launch : onSend}
             onAddQueue={onAddQueue}
             onRemoveQueue={onRemoveQueue}
             onChangeModel={onChangeModel}

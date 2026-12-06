@@ -1942,6 +1942,7 @@ dependencies = [
  "os-governance",
  "os-pool",
  "os-runtime",
+ "os-scheduler",
  "os-studio-sdk",
  "os-telemetry",
  "rusqlite",
@@ -2363,6 +2364,18 @@ dependencies = [
  "tokio",
  "tokio-util",
  "zeroize",
+]
+
+[[package]]
+name = "os-scheduler"
+version = "0.1.0"
+dependencies = [
+ "os-core",
+ "os-db",
+ "os-governance",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

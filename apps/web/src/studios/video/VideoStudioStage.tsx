@@ -1,6 +1,10 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { CSSProperties } from 'react';
-import type { ResourceLease } from '../../contracts/os.ts';
+import type { MethodVersion, PlaybookRun, ResolvedRoleBinding, ResourceLease, UnifiedMethod } from '../../contracts/os.ts';
+import { cancelQueuedRender, enqueueRender, evaluateQaGate, listRenderJobs } from '../../lib/bridge.ts';
+import { useBridgeAction, useBridgeQuery } from '../../lib/use-playbooks.ts';
+import { LegacyAssetsPanel } from '../../stages/PlaybookPanels.tsx';
+import { PlaybookSteps } from '../../shell/PlaybookSteps.tsx';
 import { formatTimecode } from '../../lib/telemetry-math.ts';
 import type {
   VideoCanvasNode,
@@ -18,15 +22,17 @@ export interface VideoStudioStageProps {
   focusedNodeId: string;
   zoomPct: number;
   drawerCollapsed: boolean;
-  renderLimit: number;
-  renderActive: number;
-  renderQueued: number;
+  frozen: boolean;
+  run?: PlaybookRun;
+  method?: UnifiedMethod;
+  version?: MethodVersion;
+  bindings?: Record<string, ResolvedRoleBinding>;
+  playbookError?: string;
   leases: ResourceLease[];
   onChangeMode: (mode: VideoModeTab) => void;
   onFocusNode: (node: VideoCanvasNode) => void;
   onChangeZoom: (pct: number) => void;
   onToggleDrawer: () => void;
-  onTriggerExport: () => void;
 }
 
 const ZOOM_STEPS = [50, 63, 80, 100];
@@ -38,21 +44,54 @@ export function VideoStudioStage({
   focusedNodeId,
   zoomPct,
   drawerCollapsed,
-  renderLimit,
-  renderActive,
-  renderQueued,
+  frozen, run, method, version, bindings, playbookError,
   leases,
   onChangeMode,
   onFocusNode,
   onChangeZoom,
   onToggleDrawer,
-  onTriggerExport,
 }: VideoStudioStageProps) {
   const [activeAssetId, setActiveAssetId] = useState<string | null>(null);
-
+  const [usedOnly, setUsedOnly] = useState(false);
+  const [playhead, setPlayhead] = useState(Math.min(fixture.playheadSec, project.durationSec));
+  const [playing, setPlaying] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const workspaceId = run?.workspace_id ?? project.id;
+  const readQueue = useCallback(() => listRenderJobs(workspaceId), [workspaceId]);
+  const queue = useBridgeQuery(readQueue, revision);
+  const action = useBridgeAction();
+  const jobs = queue.data?.jobs ?? [];
+  const renderLimit = queue.data?.limit ?? 0;
+  const renderActive = jobs.filter((j) => j.state === 'running').length;
+  const renderQueued = jobs.filter((j) => j.state === 'queued').length;
   const exportBlocked = renderActive >= renderLimit;
+  const exportProject = () => action.run(async () => {
+    await enqueueRender(project.id, workspaceId);
+    setRevision((n) => n + 1);
+    onChangeMode('director');
+  });
+  useEffect(() => {
+    if (!renderActive && !renderQueued) return;
+    const timer = window.setTimeout(() => setRevision((n) => n + 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [queue.data, renderActive, renderQueued]);
+  useEffect(() => {
+    if (!playing || mode !== 'director') return;
+    const timer = window.setInterval(() => setPlayhead((s) => Math.min(s + 0.25, project.durationSec)), 250);
+    return () => window.clearInterval(timer);
+  }, [playing, mode, project.durationSec]);
+  useEffect(() => {
+    if (playhead >= project.durationSec || mode !== 'director') setPlaying(false);
+  }, [mode, playhead, project.durationSec]);
   const focusedNode = fixture.nodes.find((n) => n.id === focusedNodeId) ?? fixture.nodes[0];
-
+  const shot = project.shots.find((s) => playhead < s.start_sec + s.duration_sec) ?? project.shots.at(-1);
+  const monitorShot = fixture.nodes.find((n) => n.id === shot?.node_id);
+  const seek = (value: number) => {
+    setPlayhead(value);
+    const at = project.shots.find((s) => value < s.start_sec + s.duration_sec) ?? project.shots.at(-1);
+    const node = fixture.nodes.find((n) => n.id === at?.node_id);
+    if (node) onFocusNode(node);
+  };
   const zoomIndex = Math.max(0, ZOOM_STEPS.indexOf(zoomPct));
 
   return (
@@ -61,7 +100,7 @@ export function VideoStudioStage({
         <header className="vw-topbar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 600, color: '#eef1f5' }}>{project.label}</span>
-            <span style={{ fontSize: 11, color: '#7e8590' }}>{fixture.autosaveLabel}</span>
+            <span style={{ fontSize: 11, color: '#7e8590' }}>{project.subtitle}</span>
           </div>
 
           <div className="vw-mode-tabs" role="tablist">
@@ -88,12 +127,13 @@ export function VideoStudioStage({
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span className="num" style={{ fontSize: 11.5, color: '#aeb6c2' }}>
-              成片 {formatTimecode(fixture.playheadSec)} / {formatTimecode(fixture.totalSec)}
+              成片 {formatTimecode(playhead)} / {formatTimecode(project.durationSec)}
             </span>
             <button
               type="button"
               className="vw-export-btn"
-              onClick={onTriggerExport}
+              disabled={action.busy || frozen || !queue.data}
+              onClick={exportProject}
               title={
                 exportBlocked
                   ? `渲染信号量已满 ${renderActive}/${renderLimit}，点击进入排队`
@@ -102,7 +142,7 @@ export function VideoStudioStage({
             >
               <ExportIcon />
               <span>
-                {exportBlocked
+                {frozen ? '账号已熔断' : exportBlocked
                   ? `排队导出 · ${renderQueued}`
                   : `导出成片 · ${renderActive}/${renderLimit}`}
               </span>
@@ -110,6 +150,7 @@ export function VideoStudioStage({
           </div>
         </header>
 
+        {(action.error || queue.error) && <p className="vw-notice" role="alert">{action.error || queue.error}</p>}
         <div className="vw-body">
           {mode === 'canvas' && (
             <>
@@ -159,7 +200,7 @@ export function VideoStudioStage({
                   ))}
               </aside>
 
-              <div className="vw-canvas">
+              <div className="vw-edit-area"><div className="vw-canvas">
                 <svg
                   viewBox="0 0 820 760"
                   width="100%"
@@ -222,7 +263,7 @@ export function VideoStudioStage({
                           aria-pressed={isFocused}
                           title={node.summary}
                         >
-                          {nodeBody(node, leases)}
+                          {nodeBody(node, leases, project.durationSec)}
                         </button>
                       </div>
                     );
@@ -230,12 +271,12 @@ export function VideoStudioStage({
                 </div>
 
                 <div className="vw-float-bar">
-                  <button type="button" onClick={() => onFocusNode(focusedNode)}>
-                    选择
+                  <button type="button" onClick={() => onChangeMode('director')}>
+                    监看
                   </button>
                   <span style={{ opacity: 0.3 }}>|</span>
-                  <button type="button" onClick={() => onFocusNode(fixture.nodes[0])}>
-                    添加素材
+                  <button type="button" onClick={() => onChangeMode('library')}>
+                    浏览素材
                   </button>
                   <span style={{ opacity: 0.3 }}>|</span>
                   <button
@@ -266,12 +307,20 @@ export function VideoStudioStage({
                   </button>
                 </div>
               </div>
+              <div className="vw-timeline">
+                <label>镜头时间线 <span className="num">{formatTimecode(playhead)}</span>
+                  <input type="range" min={0} max={project.durationSec} step={0.1} value={playhead} onChange={(e) => seek(Number(e.target.value))} />
+                </label>
+                <div className="vw-shot-track">{project.shots.map((s) => <button key={s.node_id}
+                  aria-pressed={s.node_id === shot?.node_id} style={{ flexGrow: s.duration_sec }}
+                  onClick={() => seek(s.start_sec)}>{fixture.nodes.find((n) => n.id === s.node_id)?.label} · {s.duration_sec}s</button>)}</div>
+              </div></div>
             </>
           )}
 
           {mode === 'director' && (
             <div className="vw-pane">
-              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>导演台 · 60fps 监看</div>
+              <h3 className="section-title">导演台</h3>
               <div
                 style={{
                   background: 'var(--vw-monitor)',
@@ -295,10 +344,10 @@ export function VideoStudioStage({
                   className="num"
                 >
                   <span>D65 MONITOR · 1920×1080 @ 60fps</span>
-                  <span style={{ color: '#E59A38' }}>{focusedNode.label}</span>
+                  <span>{monitorShot?.label}</span>
                 </div>
                 <div style={{ textAlign: 'center', fontSize: 12, color: '#cfd5de' }}>
-                  {focusedNode.summary}
+                  {monitorShot?.summary}
                 </div>
                 <div
                   style={{
@@ -310,56 +359,72 @@ export function VideoStudioStage({
                   className="num"
                 >
                   <span>
-                    {formatTimecode(fixture.playheadSec)} / {formatTimecode(fixture.totalSec)}
+                    {formatTimecode(playhead)} / {formatTimecode(project.durationSec)}
                   </span>
-                  <span style={{ color: '#38A39D' }}>PAUSED</span>
+                  <button className="btn-xs" aria-pressed={playing} onClick={() => {
+                    if (playhead >= project.durationSec) setPlayhead(0);
+                    setPlaying(!playing);
+                  }}>{playing ? '暂停监看' : '播放监看'}</button>
                 </div>
               </div>
+              <div className="ops-line"><h3 className="section-title">渲染队列</h3><span className="num">运行 {renderActive}/{renderLimit} · 排队 {renderQueued}</span></div>
+              <ul className="plain-list">{jobs.filter((j) => j.project_id === project.id).map((j) => <li key={j.id}>
+                <span>成片导出 · <span className="mono">{j.id.slice(0, 8)}</span></span>
+                <span>{{ running: '渲染中', queued: '排队中', completed: '已完成', cancelled: '已撤销', failed: '失败' }[j.state]}</span>
+                {j.cancellable && <button className="btn-xs" disabled={action.busy} onClick={() => action.run(async () => {
+                  await cancelQueuedRender(j.id); setRevision((n) => n + 1);
+                })}>撤销排队</button>}
+              </li>)}</ul>
+              {!jobs.some((j) => j.project_id === project.id) && <small>本项目暂无导出任务</small>}
             </div>
           )}
 
           {mode === 'library' && (
             <div className="vw-pane">
-              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>片库</div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxWidth: 520 }}>
+              <div className="ops-line"><h3 className="section-title">项目片库</h3>
+                <label><input type="checkbox" checked={usedOnly} onChange={(e) => setUsedOnly(e.target.checked)} /> 仅看已用</label></div>
+              <ul className="plain-list">
                 {fixture.assetGroups.flatMap((g) =>
-                  g.assets.map((a) => (
-                    <div
-                      key={a.id}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        padding: '7px 10px',
-                        borderRadius: 7,
-                        border: '1px solid rgba(255,255,255,0.08)',
-                        fontSize: 12,
-                        color: '#cfd5de',
-                      }}
-                    >
-                      <span>
-                        {g.label} · {a.name}
-                      </span>
-                      {a.used && <span className="vw-used-tag">已用</span>}
-                    </div>
-                  )),
+                  g.assets.filter((a) => !usedOnly || a.used).map((a) => {
+                    const node = fixture.nodes.find((n) => n.label === a.name);
+                    return <li key={a.id}><span>{a.name}<small>{g.label} · {a.used ? '已用' : '未用'}</small></span>
+                      {node && <button className="btn-xs" onClick={() => { setActiveAssetId(a.id); onFocusNode(node); onChangeMode('canvas'); }}>在画布查看</button>}</li>;
+                  }),
                 )}
-              </div>
+              </ul><LegacyAssetsPanel readOnly />
             </div>
           )}
 
           {mode === 'method' && (
             <div className="vw-pane">
-              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>做法</div>
-              <div style={{ maxWidth: 560, fontSize: 12, lineHeight: 19, color: '#cfd5de' }}>
-                60s 发布会节奏混剪 SOP：片头 120BPM 节拍卡点、托管零样本音色对齐、导出前脏标与血缘双检门禁。
-                片库与做法不占用左栏层级，仅在画布顶部切换。
-              </div>
+              {method && version && run ? <>
+                <h3 className="section-title">{method.title} · v{version.version}</h3>
+                <PlaybookSteps version={version} bindings={bindings} activeStep={run.step_id} />
+                <QaReport projectId={project.id} methodId={method.id} version={version.version} />
+              </> : <p>项目尚无绑定做法</p>}
+              {playbookError && <p role="alert">{playbookError}</p>}
             </div>
           )}
         </div>
       </div>
     </section>
   );
+}
+
+function QaReport({ projectId, methodId, version }: { projectId: string; methodId: string; version: number }) {
+  const [revision, setRevision] = useState(0);
+  const read = useCallback(() => evaluateQaGate(projectId, methodId, version), [projectId, methodId, version]);
+  const { data, error } = useBridgeQuery(read, revision);
+  return <section className="ops-section">
+    <div className="ops-line"><h3 className="section-title">Auto-QA 成片质检</h3>
+      <button className="btn-xs" onClick={() => setRevision((n) => n + 1)}>重新评估</button></div>
+    {data && <><div className="ops-line"><strong>{data.score} / 100 · 阈值 {data.threshold}</strong>
+      <span>{data.decision === 'needs_review' ? '待人工复核' : '等待发布审批'}</span></div>
+      <ul className="plain-list">{data.rubric.map((r) => <li key={r.label}>
+        <div>{r.label}<small>{r.detail}</small></div><span className="num">{r.score} / {r.maximum} · {r.passed ? '通过' : '未通过'}</span>
+      </li>)}</ul></>}
+    {error && <p role="alert">{error}</p>}
+  </section>;
 }
 
 function nodeVisual(node: VideoCanvasNode): CSSProperties {
@@ -408,7 +473,7 @@ function nodeVisual(node: VideoCanvasNode): CSSProperties {
   }
 }
 
-function nodeBody(node: VideoCanvasNode, leases: ResourceLease[]) {
+function nodeBody(node: VideoCanvasNode, leases: ResourceLease[], duration: number) {
   const lease = leases.find((l) => l.lease_key === `video:node:${node.sceneNodeId ?? node.id}`);
   switch (node.id) {
     case 'cover_ref':
@@ -476,7 +541,7 @@ function nodeBody(node: VideoCanvasNode, leases: ResourceLease[]) {
             className="num"
           >
             <span>4 层 · 30 fps</span>
-            <span>00:08</span>
+            <span>{formatTimecode(duration)}</span>
           </div>
         </>
       );

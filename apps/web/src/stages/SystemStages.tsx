@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import type { PoolEndpoint, RoleRoute, RoutingStrategy } from '../contracts/os.ts';
+import type { McnAccount, PoolEndpoint, RoleProfile, RoleRoute, RoutingStrategy, UnifiedMethod } from '../contracts/os.ts';
 import type { CleanupItemFixture, RoleFixture } from '../lib/workspace-fixtures.ts';
+import { LegacyAssetsPanel, MethodLibrary, RoleProfilesPanel } from './PlaybookPanels.tsx';
 
 const STRATEGY_LABEL: Record<RoutingStrategy, string> = {
   sticky_priority: '粘性优先',
@@ -11,25 +12,41 @@ const STRATEGY_LABEL: Record<RoutingStrategy, string> = {
 };
 
 export interface RolesStageProps {
+  methods: UnifiedMethod[];
+  profiles: RoleProfile[];
+  accounts: McnAccount[];
+  error?: string;
+  onChange: () => void;
   roles: RoleFixture[];
   routes: RoleRoute[];
   onChangeRoute: (roleId: string, poolId: string) => void;
   poolOptions: string[];
 }
 
-export function RolesStage({ roles, routes, onChangeRoute, poolOptions }: RolesStageProps) {
+export function RolesStage({ roles, routes, onChangeRoute, poolOptions, profiles, accounts, methods, error, onChange }: RolesStageProps) {
   const [selected, setSelected] = useState<string | null>(null);
+  const [tab, setTab] = useState('职责与档位');
 
   return (
     <section className="space-view">
       <div className="detail-bar">
         <div className="detail-bar-inner">
-          <span className="detail-bar-title">分工矩阵（AGENTS.md 路由契约）</span>
-          <span className="detail-bar-status num">{roles.length} 个常驻角色</span>
+          <span className="detail-bar-title">组织与做法</span>
+          <span className="detail-bar-status num">{profiles.length} 套方案 · {methods.length} 项做法</span>
         </div>
       </div>
+      <div className="stage-tabs" role="tablist" aria-label="组织与做法">
+        {['职责与档位', '做法库与版本', '旧资产导入'].map((t) => <button key={t} role="tab" className="tab"
+          aria-selected={t === tab} onClick={() => setTab(t)}>{t}</button>)}
+      </div>
       <div className="detail-scroll">
-        <div className="detail-stream-col">
+        <div className="detail-stream-col" role="tabpanel" aria-label={tab}>
+          {tab !== '旧资产导入' && error && <p role="alert">{error}</p>}
+          {tab === '做法库与版本' && <MethodLibrary methods={methods} onChange={onChange} />}
+          {tab === '旧资产导入' && <LegacyAssetsPanel />}
+          {tab === '职责与档位' && <>
+          <RoleProfilesPanel methods={methods} profiles={profiles} accounts={accounts} />
+          <details><summary className="section-title">常驻角色路由 · {roles.length}</summary>
           <ul className="session-list">
             {roles.map((role) => {
               const route = routes.find((r) => r.role_id === role.roleId);
@@ -100,6 +117,7 @@ export function RolesStage({ roles, routes, onChangeRoute, poolOptions }: RolesS
               );
             })}
           </ul>
+          </details></>}
         </div>
       </div>
     </section>
@@ -146,7 +164,7 @@ export function EnginesStage({
     <section className="space-view">
       <div className="detail-bar">
         <div className="detail-bar-inner">
-          <span className="detail-bar-title">引擎与算力池</span>
+          <span className="detail-bar-title">模型池</span>
           <span className="detail-bar-status num">
             {endpoints.filter((e) => e.enabled).length}/{endpoints.length} 端点启用
           </span>

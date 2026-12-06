@@ -22,6 +22,7 @@ os-db = { path = "../../../crates/os-db" }
 os-governance = { path = "../../../crates/os-governance" }
 os-pool = { path = "../../../crates/os-pool" }
 os-runtime = { path = "../../../crates/os-runtime" }
+os-scheduler = { path = "../../../crates/os-scheduler" }
 os-studio-sdk = { path = "../../../crates/os-studio-sdk" }
 os-telemetry = { path = "../../../crates/os-telemetry" }
 rusqlite = { version = "0.32", features = ["bundled", "hooks"] }

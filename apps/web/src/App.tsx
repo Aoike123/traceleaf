@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AttentionItem,
   ContextBreakdown,
@@ -8,6 +8,7 @@ import type {
   RoleRoute,
   RoutingStrategy,
   StudioId,
+  PlaybookLaunchRequest, PlaybookRun, ProfileTierId, ScopeBinding,
 } from './contracts/os.ts';
 import {
   buildTauriHistoryFixture,
@@ -18,6 +19,7 @@ import {
   fetchBootstrapState,
   getTelemetryOverview,
   listAttentionQueue,
+  launchPlaybookRun, listAccounts, listRoleProfiles, listUnifiedMethods, setRunTier,
   mapAttentionToApprovalCards,
   resolveAttentionItem,
   sendTurn,
@@ -31,7 +33,8 @@ import {
   type WorkspaceSummary,
 } from './lib/bridge.ts';
 import { createInitialPreviewState } from './lib/preview-data.ts';
-import { summarizeCostAttribution } from './lib/telemetry-math.ts';
+import { useBridgeQuery, useStepBindings } from './lib/use-playbooks.ts';
+import { formatTimecode, summarizeCostAttribution } from './lib/telemetry-math.ts';
 import {
   createWorkspaceFixtures,
   type CycleRangeId,
@@ -47,7 +50,7 @@ import {
   type WorkspaceFixtures,
 } from './lib/workspace-fixtures.ts';
 import { BrowserTakeoverStage, type BrowserState } from './stages/BrowserTakeoverStage.tsx';
-import { CeoInboxStage } from './stages/CeoInboxStage.tsx';
+import { CeoInboxStage, type CeoTab } from './stages/CeoInboxStage.tsx';
 import { CleanupStage, EnginesStage, RolesStage } from './stages/SystemStages.tsx';
 import { CodeStudioStage } from './studios/code/CodeStudioStage.tsx';
 import { VideoStudioStage, type VideoModeTab } from './studios/video/VideoStudioStage.tsx';
@@ -57,12 +60,13 @@ import { RightTelemetryRail, type AssistantMessage } from './shell/RightTelemetr
 import { TitleBar } from './shell/TitleBar.tsx';
 
 const CRUMBS: Record<SpaceId, { root: string; current: string }> = {
-  ceo: { root: 'Meridian', current: 'CEO 部门 · 收件箱' },
+  ceo: { root: 'Meridian', current: '总览' },
   code: { root: '代码开发', current: 'Meridian · wt-os-pool' },
   video: { root: '视频生产', current: '春季发布会 60s' },
   browser: { root: 'CEO 部门', current: '实时浏览器接管' },
-  roles: { root: 'Meridian', current: '分工矩阵' },
-  engines: { root: 'Meridian', current: '引擎与算力' },
+  roles: { root: 'Meridian', current: '组织与做法' },
+  engines: { root: 'Meridian', current: '模型池' },
+  settings: { root: 'Meridian', current: '设置' },
   cleanup: { root: 'Meridian', current: '清理与缓存' },
 };
 
@@ -71,7 +75,13 @@ export function App() {
   const [fixture] = useState<WorkspaceFixtures>(() => createWorkspaceFixtures());
   const [state, setState] = useState(() => createInitialPreviewState());
   const [tauriTelemetry, setTauriTelemetry] = useState<TelemetryOverview | null>(null);
-  const [tauriAttentionItems, setTauriAttentionItems] = useState<AttentionItem[]>([]);
+  const [operationsRevision, setOperationsRevision] = useState(0);
+  const refreshOperations = () => setOperationsRevision((n) => n + 1);
+  const methods = useBridgeQuery(listUnifiedMethods, operationsRevision);
+  const accounts = useBridgeQuery(listAccounts, operationsRevision);
+  const profiles = useBridgeQuery(listRoleProfiles);
+  const readPending = useCallback(() => listAttentionQueue(false), []);
+  const pending = useBridgeQuery(readPending, operationsRevision);
   const [tauriThreads, setTauriThreads] = useState<ThreadSummary[] | null>(null);
   const [tauriWorkspaces, setTauriWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -95,6 +105,8 @@ export function App() {
 
   /* ---------- left rail ---------- */
   const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>('wt-os-pool');
+  const [lastStudio, setLastStudio] = useState<StudioId>('video');
+  const [codeRuns, setCodeRuns] = useState<Record<string, PlaybookRun>>({});
   const [activeVideoProjectId, setActiveVideoProjectId] = useState<string>(
     fixture.video.projectId,
   );
@@ -103,6 +115,7 @@ export function App() {
   );
 
   /* ---------- CEO inbox ---------- */
+  const [ceoTab, setCeoTab] = useState<CeoTab>('收件箱');
   const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, string>>({});
   const [runningTaskIds, setRunningTaskIds] = useState<string[]>(
     fixture.ceo.running.filter((t) => t.state === 'running').map((t) => t.id),
@@ -133,7 +146,7 @@ export function App() {
   const [inspectorParams, setInspectorParams] = useState<Record<string, string>>({
     resolution: '1920 × 1080',
     fps: '30 fps',
-    duration: '00:08.0',
+    duration: formatTimecode(fixture.leftRail.videoProjects[0].durationSec),
     audio: '48 kHz 双声道',
   });
   const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
@@ -165,11 +178,10 @@ export function App() {
 
     let cancelled = false;
 
-    void Promise.all([fetchBootstrapState(), listAttentionQueue(false)])
-      .then(([boot, pendingAttention]) => {
+    void fetchBootstrapState()
+      .then((boot) => {
         if (cancelled) return;
         setTauriTelemetry(boot.telemetry);
-        setTauriAttentionItems(pendingAttention);
         setTauriThreads(boot.threads);
         setTauriWorkspaces(boot.workspaces);
         const initialThreadId =
@@ -198,7 +210,6 @@ export function App() {
             fallback_pool_ids: r.fallback_pool_ids,
           })),
           quotaCycles: boot.telemetry.quota_cycles,
-          attentions: pendingAttention,
         }));
       })
       .catch((err) => {
@@ -226,13 +237,7 @@ export function App() {
             return next;
           });
         }
-        void listAttentionQueue(false)
-          .then((pendingAttention) => {
-            if (cancelled) return;
-            setTauriAttentionItems(pendingAttention);
-            setState((prev) => ({ ...prev, attentions: pendingAttention }));
-          })
-          .catch(() => {});
+        setOperationsRevision((n) => n + 1);
       },
     );
 
@@ -372,21 +377,16 @@ export function App() {
     () => (tauriTelemetry ? deriveTauriCostMetrics(tauriTelemetry) : null),
     [tauriTelemetry],
   );
-  const tauriApprovalCards = useMemo(
-    () => mapAttentionToApprovalCards(tauriAttentionItems),
-    [tauriAttentionItems],
+  const approvalCards = useMemo(
+    () => mapAttentionToApprovalCards(pending.data ?? []),
+    [pending.data],
   );
 
   const liveCostUsd =
     bridge.mode === 'tauri'
       ? (tauriMetrics?.liveCostUsd ?? 0)
       : attribution.company.total_cost_usd + 0.76;
-  const pendingCount =
-    bridge.mode === 'tauri'
-      ? tauriAttentionItems.filter(
-          (item) => item.status === 'pending' && !resolvedApprovals[item.id],
-        ).length
-      : fixture.ceo.approvals.length - Object.keys(resolvedApprovals).length;
+  const pendingCount = approvalCards.filter((card) => !resolvedApprovals[card.id]).length;
   const parallelCount =
     bridge.mode === 'tauri'
       ? (tauriThreads ?? []).filter((t) => t.status === 'running' && !t.archived).length
@@ -440,6 +440,29 @@ export function App() {
   const activeVideoProject: VideoProjectEntry =
     fixture.leftRail.videoProjects.find((p) => p.id === activeVideoProjectId) ??
     fixture.leftRail.videoProjects[0];
+  const worktree = activeWorktreeId ?? 'wt-os-pool';
+  const codeWorkspaceId = tauriWorkspaces.find((ws) => ws.studio_id === 'code')?.id ?? 'ws_code_meridian';
+  const codeScope = useMemo<ScopeBinding>(() => ({ kind: 'workspace', id: codeWorkspaceId, tier_id: 'balanced' }), [codeWorkspaceId]);
+  const videoAccount = accounts.data?.find((a) => a.calendar.some((s) => s.project_id === activeVideoProject.id));
+  const videoRun = videoAccount?.calendar.find((s) => s.project_id === activeVideoProject.id)?.run;
+  const currentRun = lastStudio === 'code' ? codeRuns[worktree] : videoRun;
+  const currentMethod = methods.data?.find((m) => m.id === currentRun?.method_id);
+  const currentVersion = currentMethod?.versions.find((v) => v.version === currentRun?.version);
+  const currentStep = currentVersion?.steps.find((s) => s.id === currentRun?.step_id);
+  const bindings = useStepBindings(currentMethod?.id, currentVersion, currentRun?.scope, currentRun?.run_override);
+  const currentBinding = currentStep && bindings.data?.[currentStep.id];
+
+  const launchCodeRun = async (request: PlaybookLaunchRequest) => {
+    const run = await launchPlaybookRun(request);
+    setCodeRuns((prev) => ({ ...prev, [request.worktree_id]: run }));
+    refreshOperations();
+  };
+  const changeRunTier = async (tier: ProfileTierId | null) => {
+    if (!currentRun || !currentStep) return;
+    const updated = await setRunTier(currentRun.id, currentStep.owner_role, tier);
+    if (lastStudio === 'code') setCodeRuns((prev) => ({ ...prev, [worktree]: updated }));
+    refreshOperations();
+  };
 
   const cacheBytes =
     fixture.leftRail.cacheBytes -
@@ -450,6 +473,7 @@ export function App() {
   /* ---------- navigation ---------- */
   const selectSpace = (next: SpaceId) => {
     setSpace(next);
+    if (next === 'video' || next === 'code') setLastStudio(next);
     // Video space auto-folds the left rail to the 48px icon strip (manual toggle still wins).
     setLeftCompact(next === 'video');
     if (next === 'video') {
@@ -466,6 +490,8 @@ export function App() {
 
   const handleSelectVideoProject = (project: VideoProjectEntry) => {
     setActiveVideoProjectId(project.id);
+    setFocusedVideoNodeId('main_cut');
+    setInspectorParams((prev) => ({ ...prev, duration: formatTimecode(project.durationSec) }));
     selectSpace('video');
   };
 
@@ -578,11 +604,13 @@ export function App() {
         `已派发至内核线程 ${res.thread_id} (Turn #${res.turn_seq}) · ${model} · ${text}`,
       );
       void getTelemetryOverview(res.thread_id).then(setTauriTelemetry).catch(() => {});
+      return true;
     } catch (err) {
       pushMessage(
         target,
         `派发失败: ${err instanceof Error ? err.message : String(err)}`,
       );
+      return false;
     }
   };
 
@@ -606,19 +634,28 @@ export function App() {
     pushMessage('ceo', `已派发 · ${model} · ${effort} · ${route} · ${text}`);
   };
 
-  const handleCodeSend = (text: string) => {
-    setCodeQueue((prev) => prev.slice(1));
+  const handleCodeSend = async (text: string) => {
+    const previousRun = codeRuns[worktree];
     if (bridge.mode === 'tauri') {
       const worktreeLabel = activeWorktreeId ?? 'wt-os-pool';
-      void dispatchTauriTurn('code', 'code', 'rust_architect', `Code · ${worktreeLabel}`, text, {
+      const sent = await dispatchTauriTurn('code', 'code', 'rust_architect', `Code · ${worktreeLabel}`, text, {
         worktree: worktreeLabel,
         model,
         effort,
         source: 'code_studio',
       });
-      return;
+      if (!sent) return false;
+    } else {
+      pushMessage('code', `已派发至 ${worktree} · ${model} · ${text}`);
     }
-    pushMessage('code', `已派发至 ${activeWorktreeId ?? 'wt-os-pool'} · ${model} · ${text}`);
+    setCodeQueue((prev) => prev.slice(1));
+    setCodeRuns((prev) => {
+      if (!previousRun || prev[worktree]?.id !== previousRun.id) return prev;
+      const next = { ...prev };
+      delete next[worktree];
+      return next;
+    });
+    return true;
   };
 
   /* ---------- assistant ---------- */
@@ -643,17 +680,8 @@ export function App() {
   const handleFocusNode = (node: VideoCanvasNode) => {
     setFocusedVideoNodeId(node.id);
     if (node.id === 'main_cut') {
-      setInspectorParams((prev) => ({ ...prev, duration: '00:08.0' }));
+      setInspectorParams((prev) => ({ ...prev, duration: formatTimecode(activeVideoProject.durationSec) }));
     }
-  };
-
-  const handleTriggerExport = () => {
-    setState((prev) => {
-      if (prev.renderActive < prev.renderLimit) {
-        return { ...prev, renderActive: prev.renderActive + 1 };
-      }
-      return { ...prev, renderQueued: prev.renderQueued + 1 };
-    });
   };
 
   /* ---------- systems ---------- */
@@ -663,9 +691,7 @@ export function App() {
     resolutionPayload?: Record<string, unknown>,
   ) => {
     setResolvedApprovals((prev) => ({ ...prev, [id]: decision }));
-    if (bridge.mode !== 'tauri') return;
-
-    const targetItem = tauriAttentionItems.find((item) => item.id === id);
+    const targetItem = pending.data?.find((item) => item.id === id);
     const resolution = {
       approved: resolutionPayload?.approved ?? true,
       verified: resolutionPayload?.verified ?? true,
@@ -676,9 +702,7 @@ export function App() {
     };
 
     void resolveAttentionItem(id, resolution)
-      .then((resolvedItem) => {
-        setTauriAttentionItems((prev) => prev.filter((item) => item.id !== resolvedItem.id));
-      })
+      .then(refreshOperations)
       .catch((err) => {
         setResolvedApprovals((prev) => {
           const next = { ...prev };
@@ -817,7 +841,7 @@ export function App() {
     <div className="app-frame">
       <TitleBar
         crumbRoot={crumb.root}
-        crumbCurrent={crumb.current}
+        crumbCurrent={isVideo ? activeVideoProject.label : space === 'code' ? worktree : crumb.current}
         parallelCount={parallelCount}
         pendingCount={pendingCount}
         costUsd={liveCostUsd}
@@ -825,7 +849,7 @@ export function App() {
         rightCollapsed={rightCollapsed}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onToggleRight={() => setRightCollapsed((v) => !v)}
-        onOpenInbox={() => selectSpace('ceo')}
+        onOpenInbox={() => { setCeoTab('收件箱'); selectSpace('ceo'); }}
       />
 
       <div
@@ -846,6 +870,7 @@ export function App() {
           compact={leftCompact}
           expandedProjectIds={expandedProjectIds}
           cacheBytes={cacheBytes}
+          pendingCount={pendingCount}
           onSelectSpace={selectSpace}
           onSelectWorktree={handleSelectWorktree}
           onSelectVideoProject={handleSelectVideoProject}
@@ -858,8 +883,14 @@ export function App() {
         <main className="center-stage">
           {space === 'ceo' && (
             <CeoInboxStage
+              tab={ceoTab}
+              onChangeTab={setCeoTab}
               fixture={fixture.ceo}
-              approvals={bridge.mode === 'tauri' ? tauriApprovalCards : undefined}
+              approvals={approvalCards}
+              accounts={accounts.data ?? []}
+              accountError={accounts.error}
+              inboxError={pending.error}
+              onAccountsChanged={refreshOperations}
               resolvedApprovals={resolvedApprovals}
               runningTaskIds={runningTaskIds}
               queue={ceoQueue}
@@ -904,8 +935,15 @@ export function App() {
 
           {space === 'code' && (
             <CodeStudioStage
+              key={worktree}
+              worktree={worktree}
+              scope={codeScope}
+              methods={methods.data ?? []}
+              catalogError={methods.error}
+              run={codeRuns[worktree]}
+              onLaunch={launchCodeRun}
               fixture={fixture.code}
-              diffs={fixture.codeDiffs}
+              diffs={fixture.codeDiffs.filter((file) => file.worktree_id === worktree)}
               revertedPaths={revertedPaths}
               queue={codeQueue}
               model={model}
@@ -930,26 +968,34 @@ export function App() {
 
           {space === 'video' && (
             <VideoStudioStage
+              key={activeVideoProject.id}
               fixture={fixture.video}
               project={activeVideoProject}
               mode={videoMode}
               focusedNodeId={focusedVideoNodeId}
               zoomPct={zoomPct}
               drawerCollapsed={drawerCollapsed}
-              renderLimit={state.renderLimit}
-              renderActive={state.renderActive}
-              renderQueued={state.renderQueued}
+              frozen={!!videoAccount?.frozen}
+              run={videoRun}
+              method={currentMethod}
+              version={currentVersion}
+              bindings={bindings.data}
+              playbookError={methods.error || accounts.error || bindings.error}
               leases={state.leases}
               onChangeMode={setVideoMode}
               onFocusNode={handleFocusNode}
               onChangeZoom={setZoomPct}
               onToggleDrawer={() => setDrawerCollapsed((v) => !v)}
-              onTriggerExport={handleTriggerExport}
             />
           )}
 
           {space === 'roles' && (
             <RolesStage
+              methods={methods.data ?? []}
+              accounts={accounts.data ?? []}
+              profiles={profiles.data ?? []}
+              error={methods.error || accounts.error || profiles.error}
+              onChange={refreshOperations}
               roles={fixture.roles}
               routes={state.roleRoutes}
               onChangeRoute={handleChangeRoute}
@@ -976,7 +1022,16 @@ export function App() {
             />
           )}
 
-          {(ceoLog.length > 0 || codeLog.length > 0) && (
+          {space === 'settings' && <section className="space-view">
+            <div className="detail-bar"><div className="detail-bar-inner"><span className="detail-bar-title">设置</span></div></div>
+            <div className="detail-scroll"><div className="detail-stream-col">
+              <label className="ops-line">外观<select value={theme} onChange={(e) => setTheme(e.target.value as typeof theme)}>
+                <option value="dark">深色</option><option value="light">浅色</option></select></label>
+              <div className="ops-line"><span>本地缓存 · {cacheBytes} MB</span><button className="btn-xs" onClick={() => selectSpace('cleanup')}>清理与缓存</button></div>
+            </div></div>
+          </section>}
+
+          {((space === 'ceo' && ceoLog.length > 0) || (space === 'code' && codeLog.length > 0)) && (
             <div
               className="mono"
               style={{
@@ -997,6 +1052,14 @@ export function App() {
         </main>
 
         <RightTelemetryRail
+          playbookRun={currentRun}
+          methodTitle={currentMethod?.title}
+          stepTitle={currentStep?.title}
+          binding={currentBinding}
+          contextLabel={lastStudio === 'code' ? worktree : activeVideoProject.label}
+          freeModel={model}
+          bindingError={methods.error || bindings.error || (lastStudio === 'video' ? accounts.error : undefined)}
+          onChangeRunTier={changeRunTier}
           fixture={fixture}
           activeTab={rtab}
           isVideo={isVideo}
@@ -1025,6 +1088,7 @@ export function App() {
           onSelectTab={setRtab}
           onToggleLang={setLang}
           onRefresh={() => {
+            refreshOperations();
             setRefreshTick((n) => n + 1);
             if (bridge.mode === 'tauri') {
               void getTelemetryOverview(activeThreadIdRef.current)

@@ -19,6 +19,7 @@ const WORKER_ENTRY_REL: &str = "workers/video-node/src/index.ts";
 #[derive(Clone)]
 pub struct AppState {
     pub db: OsDb,
+    pub scheduler: os_scheduler::SqliteScheduler,
     pub db_path: PathBuf,
     pub data_dir: PathBuf,
     pub pool_router: Arc<ManagedPoolRouter>,
@@ -172,6 +173,7 @@ impl AppState {
         let runtime = runtime_services.build(runtime_roots.clone());
 
         Ok(Self {
+            scheduler: os_scheduler::SqliteScheduler::new(db.clone()),
             db,
             db_path,
             data_dir,

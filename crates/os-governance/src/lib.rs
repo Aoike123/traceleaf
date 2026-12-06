@@ -83,13 +83,22 @@ pub struct RoleRoute {
 }
 
 pub mod attention;
+pub mod budget;
 pub mod lease;
+pub mod playbooks;
+pub mod roles;
 pub mod route;
 pub mod sop;
 pub mod util;
 pub mod workflow;
 
 pub use attention::{ATTENTION_STATUS_PENDING, ATTENTION_STATUS_RESOLVED, SqliteAttentionQueue};
+pub use budget::{account_budget_at, check_account_budget, check_account_budget_at, record_account_spend, set_account_circuit_breaker};
+pub use playbooks::{
+    MethodStepDiff, StepChange, diff_method_versions, publish_method_version, rollback_method_version,
+    seed_playbook_defaults,
+};
+pub use roles::{ResolvedRoleBinding, RoleBindingLevel, RoleBindingRequest, RoleOverride, resolve_role_binding};
 pub use lease::{
     DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, LEASE_DEFAULT_TTL_MS,
     LEASE_HEARTBEAT_INTERVAL_MS, SqliteLeaseManager,

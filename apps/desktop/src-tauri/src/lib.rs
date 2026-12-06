@@ -111,6 +111,17 @@ pub fn run() {
             commands::send_turn,
             commands::video_call_tool,
             commands::code_call_tool,
+            commands::list_role_profiles,
+            commands::list_unified_methods,
+            commands::resolve_role_binding,
+            commands::playbooks::request_method_change,
+            commands::playbooks::launch_playbook_run,
+            commands::playbooks::set_run_tier,
+            commands::mcn::set_account_circuit_breaker,
+            commands::list_accounts,
+            commands::list_dept_tickets,
+            commands::evaluate_qa_gate,
+            commands::list_ceo_digest,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Meridian desktop shell");

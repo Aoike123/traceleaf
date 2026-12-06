@@ -8,7 +8,12 @@ import type {
   QuotaCycleSnapshot,
   RoleRoute,
   StudioId,
+  CeoDigest, DeptTicket, LegacyInventory, McnAccount, PlaybookLaunchRequest, PlaybookRun,
+  ProfileTierId, QaGateReport, RenderJob, ResolvedRoleBinding, ResolveRoleRequest,
+  RoleProfile, RolloutAction, UnifiedMethod,
 } from '../contracts/os.ts';
+import { BUILTIN_ROLE_PROFILES, resolveRoleBinding as resolvePreviewBinding } from './playbook-resolver.ts';
+import { createPlaybookPreview } from './preview-data.ts';
 import type {
   ApprovalCardFixture,
   HistoryFixture,
@@ -224,23 +229,8 @@ export interface TauriOverviewFixture extends OverviewFixture {
   contextBreakdown: ContextBreakdown;
 }
 
-export interface TauriHistoryPeriodStats {
-  tokens: number;
-  conversations: number;
-  inputTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  cacheReadTokens: number;
-  calls: number;
-  costUsd: number;
-  weeklyQuotaPct: number;
-  poolQuota: Array<{ label: string; pct: number }>;
-  activeDays: number;
-}
-
-export interface TauriHistoryFixture extends Omit<HistoryFixture, 'periods'> {
-  periods: Record<HistoryPeriodId, TauriHistoryPeriodStats>;
-}
+export type TauriHistoryPeriodStats = HistoryFixture['periods'][HistoryPeriodId];
+export type TauriHistoryFixture = HistoryFixture;
 
 export interface BootstrapState {
   app_version: string;
@@ -337,7 +327,7 @@ export function fetchBootstrapState(
 
 export function listAttentionQueue(
   includeResolved = false,
-  previewFallback: () => AttentionItem[] | Promise<AttentionItem[]> = () => [],
+  previewFallback: () => AttentionItem[] | Promise<AttentionItem[]> = () => preview().attentions(includeResolved),
 ): Promise<AttentionItem[]> {
   return invokeKernel<AttentionItem[]>(
     'list_attention_queue',
@@ -351,22 +341,227 @@ export function resolveAttentionItem(
   resolution: Record<string, unknown>,
   previewFallback?: () => AttentionItem | Promise<AttentionItem>,
 ): Promise<AttentionItem> {
-  const fallback =
-    previewFallback ??
-    (() => ({
-      id,
-      studio_id: 'video' as const,
-      workspace_id: 'preview',
-      thread_id: 'preview',
-      kind: 'approval' as const,
-      priority: 0,
-      summary: '',
-      payload_json: { resolution },
-      status: 'resolved' as const,
-      created_at_ms: Date.now(),
-      resolution,
-    }));
+  const fallback = previewFallback ?? (() => preview().resolveAttention(id, resolution));
   return invokeKernel<AttentionItem>('resolve_attention_item', { id, resolution }, fallback);
+}
+
+let browserSession: ReturnType<typeof createPlaybookPreview> | undefined;
+function preview() {
+  return browserSession ??= createPlaybookPreview();
+}
+
+export function listRoleProfiles() {
+  return invokeKernel<RoleProfile[]>('list_role_profiles', {}, () => structuredClone([...BUILTIN_ROLE_PROFILES]));
+}
+export function listUnifiedMethods() {
+  return invokeKernel<UnifiedMethod[]>('list_unified_methods', {}, () => preview().methods());
+}
+export function resolveRoleBinding(request: ResolveRoleRequest) {
+  return invokeKernel<ResolvedRoleBinding>('resolve_role_binding', { request }, () => resolvePreviewBinding(request));
+}
+export function listAccounts() {
+  return invokeKernel<McnAccount[]>('list_accounts', {}, () => preview().accounts());
+}
+export function listDeptTickets() {
+  return invokeKernel<DeptTicket[]>('list_dept_tickets', {}, () => preview().tickets());
+}
+export function listCeoDigest() {
+  return invokeKernel<CeoDigest[]>('list_ceo_digest', {}, () => preview().digest());
+}
+interface QaProbeMetrics {
+  exists: boolean;
+  width: number | null;
+  height: number | null;
+  lufsIntegrated: number | null;
+  blackFrameRatio: number | null;
+  subtitleCoverageRatio: number | null;
+  resolutionOk: boolean;
+}
+
+interface VideoQaMetrics {
+  deliverable_id: string;
+  hook_quality_score: number | null;
+  integrated_lufs: number | null;
+  black_frame_ratio: number | null;
+  subtitle_coverage: number | null;
+  actual_width: number;
+  actual_height: number;
+  probe_resolution_ok: boolean;
+  metadata_unchecked: boolean;
+}
+
+function mapQaProbeMetrics(projectId: string, probe: QaProbeMetrics): VideoQaMetrics {
+  return {
+    deliverable_id: projectId,
+    hook_quality_score: null,
+    integrated_lufs: probe.lufsIntegrated,
+    black_frame_ratio: probe.blackFrameRatio,
+    subtitle_coverage: probe.subtitleCoverageRatio,
+    actual_width: probe.width ?? 0,
+    actual_height: probe.height ?? 0,
+    probe_resolution_ok: probe.resolutionOk,
+    metadata_unchecked: true,
+  };
+}
+
+export async function evaluateQaGate(projectId: string, methodId: string, version: number) {
+  const args = { projectId, methodId, version };
+  const previewReport = () => preview().evaluateQa(projectId, methodId, version);
+  if (!detectBridgeMode().kernelConnected) return previewReport();
+  type Report = QaGateReport & { artifact?: { workspace_id: string; relative_path: string } };
+  const lookup = () => invokeKernel<Report>('evaluate_qa_gate', args, previewReport);
+  const accounts = await listAccounts().catch(() => []);
+  const slots = accounts.flatMap((a) => a.calendar);
+  const slot = slots.find((s) => s.project_id === projectId);
+  const workspaceId = slot?.run?.workspace_id;
+  if (slot?.run && (slot.run.method_id !== methodId || slot.run.version !== version)) return lookup();
+  let ctx = await videoToolContext(false, workspaceId).catch(() => undefined);
+  if (!ctx) return lookup();
+  interface ExportJob {
+    workspace_id: string;
+    deliverable_id?: string;
+    status: string;
+    output_rel_path: string;
+    finished_at_ms?: number;
+  }
+  const queue = await callVideoTool<{ jobs: ExportJob[] }>(ctx, 'vw_export_status', {}).catch(() => undefined);
+  const activeWorkspace = ctx.workspace_id;
+  const render = queue?.jobs?.filter((j) => j.workspace_id === activeWorkspace && j.status === 'completed' &&
+    (j.deliverable_id ?? j.workspace_id) === projectId)
+    .sort((a, b) => (b.finished_at_ms ?? 0) - (a.finished_at_ms ?? 0))[0];
+  let mediaPath = render?.output_rel_path;
+  let report: Report | undefined;
+  if (!mediaPath) {
+    report = await lookup();
+    if (report.artifact && (!workspaceId || workspaceId === report.artifact.workspace_id)) {
+      if (ctx.workspace_id !== report.artifact.workspace_id) {
+        ctx = await videoToolContext(false, report.artifact.workspace_id).catch(() => undefined);
+        if (!ctx) return report;
+      }
+      mediaPath = report.artifact.relative_path;
+    }
+  }
+  if (!mediaPath) {
+    const result = await callVideoTool<{ scan: { sample_files: string[] } }>(ctx, 'vw_workspace_scan', {})
+      .catch(() => undefined);
+    const files = result?.scan?.sample_files.filter((p) => /\.(mp4|mov|webm|mkv)$/i.test(p)) ?? [];
+    const matches = files.filter((p) => {
+      const parts = p.replaceAll('\\', '/').split('/');
+      return parts.slice(0, -1).includes(projectId) || parts.at(-1)?.replace(/\.[^.]+$/, '') === projectId;
+    });
+    const singleProject = workspaceId && slots.filter((s) => s.run?.workspace_id === workspaceId).length === 1;
+    if (matches.length === 1) mediaPath = matches[0];
+    else if (files.length === 1 && (ctx.workspace_id === projectId || singleProject)) mediaPath = files[0];
+  }
+  if (mediaPath) {
+    const probe = await callVideoTool<QaProbeMetrics>(ctx, 'vw_probe_qa_metrics', { media_path: mediaPath })
+      .catch(() => undefined);
+    if (probe?.exists) {
+      return invokeKernel<QaGateReport>('evaluate_qa_gate', { ...args, metrics: mapQaProbeMetrics(projectId, probe) }, previewReport);
+    }
+  }
+  return report ?? lookup();
+}
+export function requestMethodChange(methodId: string, action: RolloutAction, version: number) {
+  return invokeKernel<AttentionItem>('request_method_change', { methodId, action, version },
+    () => preview().requestChange(methodId, action, version));
+}
+export function setAccountCircuitBreaker(accountId: string, frozen: boolean) {
+  return invokeKernel<McnAccount>('set_account_circuit_breaker', { accountId, frozen },
+    () => preview().setBreaker(accountId, frozen));
+}
+interface VideoToolContext {
+  studio_id: 'video';
+  workspace_id: string;
+  root_path: string;
+  thread_id: string;
+  role_id: string;
+}
+
+async function videoToolContext(write: boolean, workspaceId?: string): Promise<VideoToolContext> {
+  const { workspaces, threads } = await fetchBootstrapState();
+  const thread = threads.find((t) => t.studio_id === 'video' && !t.archived && (!workspaceId || t.workspace_id === workspaceId));
+  const targetId = workspaceId ?? thread?.workspace_id;
+  const workspace = workspaces.find((w) => w.studio_id === 'video' && (!targetId || w.id === targetId));
+  if (!workspace || (write && !thread)) throw new Error('请先打开已注册的视频工作区与会话');
+  return {
+    studio_id: 'video', workspace_id: workspace.id, root_path: workspace.root_path,
+    thread_id: thread?.id ?? 'video-inspection', role_id: thread?.role_id ?? 'reader',
+  };
+}
+
+async function callVideoTool<T>(ctx: VideoToolContext, name: string, args: Record<string, unknown>) {
+  const result = await invokeKernel<{ ok: boolean; content: (T & { error?: string })[] }>(
+    'video_call_tool', { ctx, call: { call_id: crypto.randomUUID(), name, arguments: args } },
+    () => { throw new Error('视频内核已断开'); },
+  );
+  if (!result.ok || !result.content[0]) throw new Error(result.content[0]?.error ?? '视频工具没有返回结果');
+  return result.content[0];
+}
+
+interface LegacyScanEntry { id: string; relPath: string; sha256: string; kind: 'asset' | 'method' }
+const importedLegacyHashes = new Set<string>();
+
+async function readLegacyInventory(ctx: VideoToolContext): Promise<LegacyInventory> {
+  const scan = await callVideoTool<{ legacyRootDir: string; assets: LegacyScanEntry[]; methods: LegacyScanEntry[] }>(
+    ctx, 'vw_scan_legacy_library', { dedupe_by_hash: true },
+  );
+  return {
+    source: scan.legacyRootDir,
+    entries: [...scan.assets, ...scan.methods].map((e) => ({
+      id: e.sha256, kind: e.kind, relative_path: e.relPath, imported: importedLegacyHashes.has(e.sha256),
+    })),
+  };
+}
+
+export async function scanLegacyAssets(): Promise<LegacyInventory> {
+  if (!detectBridgeMode().kernelConnected) return preview().inventory();
+  return readLegacyInventory(await videoToolContext(false));
+}
+
+export async function importLegacyAssets(ids: string[]): Promise<LegacyInventory> {
+  if (!detectBridgeMode().kernelConnected) return preview().importAssets(ids);
+  const ctx = await videoToolContext(true);
+  for (const sha256 of new Set(ids)) {
+    const item = await callVideoTool<{ imported: boolean; skippedDuplicate: boolean; sha256: string }>(
+      ctx, 'vw_import_legacy_item', { sha256 },
+    );
+    if (!item.imported && !item.skippedDuplicate) throw new Error('旧资产导入未完成');
+    importedLegacyHashes.add(item.sha256);
+  }
+  return readLegacyInventory(ctx);
+}
+export function launchPlaybookRun(request: PlaybookLaunchRequest) {
+  return invokeKernel<PlaybookRun>('launch_playbook_run', { request }, () => preview().launch(request));
+}
+export function setRunTier(runId: string, roleId: string, tier: ProfileTierId | null) {
+  return invokeKernel<PlaybookRun>('set_run_tier', { runId, roleId, tier }, () => preview().setRunTier(runId, roleId, tier));
+}
+export async function listRenderJobs(workspaceId: string): Promise<{ jobs: RenderJob[]; limit: number }> {
+  if (!detectBridgeMode().kernelConnected) return { jobs: preview().renderJobs(), limit: 2 };
+  const ctx = await videoToolContext(false, workspaceId);
+  const queue = await callVideoTool<{
+    jobs: { job_id: string; deliverable_id?: string; workspace_id: string; status: RenderJob['state'] }[];
+    stats: { limit: number };
+  }>(ctx, 'vw_export_status', {});
+  return {
+    limit: queue.stats.limit,
+    jobs: queue.jobs.map((j) => ({ id: j.job_id, project_id: j.deliverable_id ?? j.workspace_id, state: j.status })),
+  };
+}
+export async function enqueueRender(projectId: string, workspaceId: string) {
+  if (!detectBridgeMode().kernelConnected) {
+    preview().enqueueRender(projectId);
+    return;
+  }
+  const ctx = await videoToolContext(true, workspaceId);
+  const jobId = crypto.randomUUID();
+  await callVideoTool(ctx, 'vw_export_render', {
+    job_id: jobId, deliverable_id: projectId, output_rel_path: `exports/${jobId}.mp4`, wait: false,
+  });
+}
+export function cancelQueuedRender(id: string) {
+  return invokeKernel<RenderJob[]>('cancel_queued_render', { id }, () => preview().cancelRender(id));
 }
 
 export function getTelemetryOverview(
@@ -632,6 +827,20 @@ export function mapAttentionToApprovalCards(
             verified: true,
             outcome: 'human_verified_void',
           },
+        };
+      }
+
+      if (payload.gate === 'sop' || payload.gate === 'publish' || payload.gate === 'budget') {
+        const labels = { sop: payload.action === 'rollback' ? '批准回滚' : '批准灰度', publish: '批准发布排期', budget: '批准预算调整' };
+        const label = labels[payload.gate];
+        return {
+          id: item.id, kind: item.kind, title: item.summary, department, waitedLabel,
+          reason: readPayloadString(payload, ['reason']) ?? item.summary,
+          command: readPayloadString(payload, ['diff', 'method_id', 'account_id', 'project_id']) ?? command,
+          primaryLabel: label, primaryDecision: label, primaryResolution: { approved: true, gate: payload.gate },
+          secondaryLabel: '退回申请', secondaryDecision: '已退回申请', secondaryResolution: { approved: false },
+          primarySpace: payload.gate === 'sop' ? 'roles' : space,
+          spaceLabel: payload.gate === 'sop' ? '查看组织与做法' : spaceLabel,
         };
       }
 
@@ -1053,37 +1262,35 @@ export function buildTauriHistoryFixture(
   };
 
   const uniqueCalls = dedupeCalls(options?.calls ?? []);
-  const modelMap = new Map<
-    string,
-    { input: number; cache: number; outputAndReasoning: number; costUsd: number }
-  >();
+  const modelMap = new Map<string, { input: number; cache: number; output: number; reasoning: number; costUsd: number }>();
   for (const c of uniqueCalls) {
     const agg = modelMap.get(c.model) ?? {
       input: 0,
       cache: 0,
-      outputAndReasoning: 0,
+      output: 0,
+      reasoning: 0,
       costUsd: 0,
     };
     agg.input += Math.max(0, c.input_tokens);
     agg.cache += Math.max(0, c.cache_read_tokens);
-    agg.outputAndReasoning += Math.max(0, c.output_tokens) + Math.max(0, c.reasoning_tokens);
+    agg.output += Math.max(0, c.output_tokens);
+    agg.reasoning += Math.max(0, c.reasoning_tokens);
     agg.costUsd += Math.max(0, c.cost_usd ?? 0);
     modelMap.set(c.model, agg);
   }
   const models: HistoryModelRow[] = Array.from(modelMap.entries()).map(([model, agg]) => {
-    const denom = agg.input + agg.cache + agg.outputAndReasoning;
-    const inputPct = denom > 0 ? Math.round((agg.input / denom) * 100) : 0;
-    const cachePct = denom > 0 ? Math.round((agg.cache / denom) * 100) : 0;
-    const outputPct = denom > 0 ? Math.max(0, 100 - inputPct - cachePct) : 0;
+    const denom = agg.input + agg.cache + agg.output + agg.reasoning;
+    const percent = (n: number) => denom > 0 ? 100 * n / denom : 0;
     return {
       id: `hm_${model}`,
       model,
-      tokens: agg.input + agg.outputAndReasoning,
+      tokens: agg.input + agg.output + agg.reasoning,
       weeklyQuotaPct: 0,
       costUsd: agg.costUsd,
-      inputPct,
-      cachePct,
-      outputPct,
+      inputPct: percent(agg.input),
+      cachePct: percent(agg.cache),
+      outputPct: percent(agg.output),
+      reasoningPct: percent(agg.reasoning),
     };
   });
 

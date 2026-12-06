@@ -15,6 +15,7 @@ import {
   PanelLeftIcon,
   PlayFrameIcon,
   PlusIcon,
+  SettingsIcon,
   TrashIcon,
 } from './Icons.tsx';
 
@@ -26,6 +27,7 @@ export interface LeftRailProps {
   compact: boolean;
   expandedProjectIds: string[];
   cacheBytes: number;
+  pendingCount: number;
   onSelectSpace: (space: SpaceId) => void;
   onSelectWorktree: (worktreeId: string, space: SpaceId) => void;
   onSelectVideoProject: (project: VideoProjectEntry) => void;
@@ -45,6 +47,8 @@ function navIcon(space: SpaceId) {
       return <MatrixIcon />;
     case 'engines':
       return <EngineIcon />;
+    case 'settings':
+      return <SettingsIcon />;
     case 'video':
       return <PlayFrameIcon />;
     case 'code':
@@ -69,6 +73,7 @@ export function LeftRail({
   compact,
   expandedProjectIds,
   cacheBytes,
+  pendingCount,
   onSelectSpace,
   onSelectWorktree,
   onSelectVideoProject,
@@ -89,11 +94,13 @@ export function LeftRail({
               className={`nav-item ${activeSpace === entry.space ? 'is-active' : ''}`}
               onClick={() => onSelectSpace(entry.space)}
               title={entry.label}
+              aria-label={entry.label}
+              aria-current={activeSpace === entry.space ? 'page' : undefined}
             >
               {navIcon(entry.space)}
               <span className="nav-lbl ellipsis">{entry.label}</span>
               {entry.badge.kind === 'count' && (
-                <span className="nav-meta num">{entry.badge.count}</span>
+                <span className="nav-meta num">{pendingCount}</span>
               )}
               {entry.badge.kind === 'dot' && (
                 <span className="nav-meta">
@@ -130,13 +137,7 @@ export function LeftRail({
             >
               {project.id === 'ai-brief-main' ? <ClapperIcon /> : <PlayFrameIcon />}
               <span className="nav-lbl ellipsis">{project.label}</span>
-              <span
-                className="nav-meta num"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-              >
-                {project.pulsing && <span className="ring-pulse" aria-hidden="true" />}
-                {project.meta}
-              </span>
+              {project.pulsing && <span className="ring-pulse project-run-dot" aria-hidden="true" />}
             </button>
           ))}
         </div>

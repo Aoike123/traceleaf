@@ -2,6 +2,8 @@ use super::*;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod playbooks_and_mcn;
+
 fn seed(db: &OsDb) -> Result<(), DbError> {
     db.insert_workspace(&Workspace {
         id: "w".into(),
@@ -131,7 +133,7 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 13);
+    assert_eq!(table_count, 23);
     Ok(())
 }
 

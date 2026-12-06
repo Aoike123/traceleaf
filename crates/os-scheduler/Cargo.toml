@@ -1,0 +1,13 @@
+[package]
+name = "os-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+os-core = { path = "../os-core" }
+os-db = { path = "../os-db" }
+os-governance = { path = "../os-governance" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

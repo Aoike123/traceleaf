@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::protocol::{METHOD_STUDIO_CALL_TOOL, WorkerSessionCtx, WorkerToolCall};
 
 /// Tool names in the worker's disclosure order.
-pub const TOOL_NAMES: [&str; 9] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "vw_drivers_list",
     "vw_workspace_scan",
     "vw_canvas_read",
@@ -16,9 +16,17 @@ pub const TOOL_NAMES: [&str; 9] = [
     "vw_node_write",
     "vw_voice_update",
     "vw_export_render",
+    "vw_scan_legacy_library",
+    "vw_import_legacy_item",
+    "vw_probe_qa_metrics",
 ];
 
-pub const WRITE_TOOLS: [&str; 3] = ["vw_node_write", "vw_voice_update", "vw_export_render"];
+pub const WRITE_TOOLS: [&str; 4] = [
+    "vw_node_write",
+    "vw_voice_update",
+    "vw_export_render",
+    "vw_import_legacy_item",
+];
 pub const RENDER_TOOLS: [&str; 1] = ["vw_export_render"];
 
 pub fn tool_method(tool: &str) -> Option<&'static str> {
@@ -42,6 +50,8 @@ fn definition(name: &str, description: &str, properties: Value, required: &[&str
 
 pub fn tool_defs() -> Vec<ToolDef> {
     let string = json!({"type": "string"});
+    let boolean = json!({"type": "boolean"});
+    let number = json!({"type": "number"});
     let line = json!({"type": "integer", "minimum": 1});
     let text_patch = json!({"type": "array", "items": {
         "type": "object", "properties": {"oldText": string, "newText": string},
@@ -117,8 +127,64 @@ pub fn tool_defs() -> Vec<ToolDef> {
             "vw_export_render",
             "Enqueue a bounded render and optionally wait for completion.",
             json!({"composition_id": string, "output_rel_path": string, "deliverable_id": string,
-                "job_id": string, "wait": {"type": "boolean"}}),
+                "job_id": string, "wait": boolean}),
             &["output_rel_path"],
+        ),
+        definition(
+            "vw_scan_legacy_library",
+            "Strictly read-only scan of ~/.video-workbench/assets and methods with SHA-256 deduplication and DSH metadata stripping.",
+            json!({
+                "legacy_root_dir": string,
+                "legacyRootDir": string,
+                "home_dir": string,
+                "dedupe_by_hash": boolean,
+                "dedupeByHash": boolean,
+            }),
+            &[],
+        ),
+        definition(
+            "vw_import_legacy_item",
+            "Safely copy a validated, metadata-stripped legacy asset or method into Meridian dedicated import storage (never inside project directories), skipping SHA-256 duplicates.",
+            json!({
+                "legacy_root_dir": string,
+                "legacyRootDir": string,
+                "home_dir": string,
+                "item_id": string,
+                "itemId": string,
+                "rel_path": string,
+                "relPath": string,
+                "sha256": string,
+                "target_dir": string,
+                "targetDir": string,
+                "project_root_dir": string,
+                "projectRootDir": string,
+                "dedupe_by_hash": boolean,
+                "dedupeByHash": boolean,
+            }),
+            &[],
+        ),
+        definition(
+            "vw_probe_qa_metrics",
+            "Probe rendered or source media file for Auto-QA metrics (duration, resolution, fps, loudness, black frames, subtitle coverage) with offline fallback.",
+            json!({
+                "media_path": string,
+                "mediaPath": string,
+                "root_path": string,
+                "rootPath": string,
+                "min_width": number,
+                "minWidth": number,
+                "min_height": number,
+                "minHeight": number,
+                "expected_width": number,
+                "expectedWidth": number,
+                "expected_height": number,
+                "expectedHeight": number,
+                "sidecar_path": string,
+                "sidecarPath": string,
+                "use_ffprobe": boolean,
+                "useFfprobe": boolean,
+            }),
+            &[],
         ),
     ]
 }

@@ -1,0 +1,574 @@
+use os_db::{Account, ContentCalendarSlot, ScopeRoleBinding};
+use os_scheduler::{Department, DeptTicket, TicketStore};
+use serde_json::{Value, json};
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{
+    INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets,
+};
+use tauri::webview::InvokeRequest;
+
+use super::AppState;
+
+const VIDEO: &str = "mcn-short-video-v1";
+
+struct Ipc {
+    _app: tauri::App<MockRuntime>,
+    window: tauri::WebviewWindow<MockRuntime>,
+}
+
+impl Ipc {
+    fn new(state: AppState) -> Self {
+        let app = mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                super::list_role_profiles,
+                super::list_unified_methods,
+                super::resolve_role_binding,
+                super::playbooks::request_method_change,
+                super::playbooks::launch_playbook_run,
+                super::playbooks::set_run_tier,
+                super::mcn::set_account_circuit_breaker,
+                super::list_accounts,
+                super::list_dept_tickets,
+                super::evaluate_qa_gate,
+                super::list_ceo_digest,
+            ])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        Self { _app: app, window }
+    }
+
+    fn call(&self, name: &str, body: Value) -> Result<Value, Value> {
+        let url = if cfg!(any(windows, target_os = "android")) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        get_ipc_response(
+            &self.window,
+            InvokeRequest {
+                cmd: name.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: url.parse().unwrap(),
+                body: InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+        .map(|response| response.deserialize().unwrap())
+    }
+}
+
+fn account(state: &AppState) {
+    state
+        .db
+        .insert_account(&Account {
+            account_id: "channel".into(),
+            name: "News".into(),
+            platform: "video".into(),
+            workspace_id: None,
+            profile_tier: Some("Budget".into()),
+            daily_budget_usd: 1.0,
+            monthly_budget_usd: 20.0,
+            spent_today_usd: 0.25,
+            spent_month_usd: 2.5,
+            circuit_broken: false,
+            circuit_reason: None,
+            status: "active".into(),
+            created_at: 1,
+            updated_at: super::now_ms(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn ipc_catalog_uses_seeded_and_legacy_methods_and_preserves_configured_profiles() {
+    let state = AppState::in_memory().unwrap();
+    let mut writer = state
+        .db
+        .role_profile_for_tier("writer", "balanced")
+        .unwrap()
+        .unwrap();
+    writer.model = Some("my-writer".into());
+    state.db.save_role_profile(&writer).unwrap();
+    state.db.migrate_idempotent().unwrap();
+    state
+        .db
+        .save_sop_method(&os_db::SopMethod {
+            id: "legacy".into(),
+            studio_id: "video".into(),
+            title: "Old".into(),
+            version: 7,
+            method_json: r#"{"steps":["draft"],"template":"memo"}"#.into(),
+            gates_json: r#"[{"phase":"draft","required_packs":["review"]}]"#.into(),
+            updated_at_ms: 8,
+        })
+        .unwrap();
+    let ipc = Ipc::new(state);
+    let profiles = ipc.call("list_role_profiles", json!({})).unwrap();
+    assert_eq!(profiles.as_array().unwrap().len(), 3);
+    let tier = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "balanced")
+        .unwrap();
+    let role = tier["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["role_id"] == "writer")
+        .unwrap();
+    assert_eq!(role["model"], "my-writer");
+    assert_eq!(role["fallback_pool_ids"], json!([]));
+    let methods = ipc.call("list_unified_methods", json!({})).unwrap();
+    assert_eq!(methods.as_array().unwrap().len(), 3);
+    let builtin = methods
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == VIDEO)
+        .unwrap();
+    assert_eq!(builtin["active_version"], 1);
+    assert_eq!(builtin["versions"][0]["steps"][1]["owner_role"], "writer");
+    let old = methods
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "legacy")
+        .unwrap();
+    assert_eq!(old["versions"][0]["version"], 7);
+    assert_eq!(
+        old["versions"][0]["steps"][0]["expected_outputs"],
+        json!([])
+    );
+    assert_eq!(
+        old["versions"][0]["gates"][0]["programmatic_checks"],
+        json!(["review"])
+    );
+}
+
+#[test]
+fn ipc_binding_uses_governance_scopes_and_the_requested_snapshot() {
+    let state = AppState::in_memory().unwrap();
+    account(&state);
+    state
+        .db
+        .save_scope_role_binding(&ScopeRoleBinding {
+            binding_id: "account-scope".into(),
+            scope_type: "account".into(),
+            scope_id: "channel".into(),
+            role_id: "writer".into(),
+            profile_id: None,
+            override_json: r#"{"daily_token_cap":12}"#.into(),
+            priority: 1,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+    let mut body: Value =
+        serde_json::from_str(&state.db.sop_method(VIDEO).unwrap().unwrap().method_json).unwrap();
+    body["version"] = json!(2);
+    body["role_overrides"] = json!({"writer":{"tier":"flagship"}});
+    os_governance::publish_method_version(&state.db, &body, "new writer", "owner").unwrap();
+    body["version"] = json!(3);
+    body["role_overrides"] = json!([]);
+    os_governance::publish_method_version(&state.db, &body, "use account", "owner").unwrap();
+    let ipc = Ipc::new(state);
+    let resolve = |r| ipc.call("resolve_role_binding", json!({"request":r}));
+    let scoped =
+        resolve(json!({"roleId":"writer","accountId":"channel","methodId":VIDEO})).unwrap();
+    assert_eq!(scoped["source"], "account");
+    assert_eq!(scoped["daily_token_cap"], 12);
+    let request = json!({"role_id":"writer", "scopes":[{"kind":"account","id":"channel"}],
+        "method":{"id":VIDEO, "version":2,"role_overrides":[]}});
+    let pinned = resolve(request.clone()).unwrap();
+    assert_eq!(pinned["tier_id"], "flagship");
+    assert_eq!(pinned["source"], "method");
+    let mut run = request;
+    run["runOverride"] = json!({"roleId":"writer", "dailyTokenCap":9, "reasoningEffort":"low"});
+    let patched = resolve(run).unwrap();
+    assert_eq!(patched["source"], "run");
+    assert_eq!(patched["tier_id"], "flagship");
+    assert_eq!(patched["daily_token_cap"], 9);
+    assert_eq!(
+        resolve(json!({"role_id":"missing"})).unwrap_err()["code"],
+        "not_found"
+    );
+}
+
+#[test]
+fn ipc_lists_real_accounts_tickets_and_zero_token_department_totals() {
+    let state = AppState::in_memory().unwrap();
+    let ipc = Ipc::new(state.clone());
+    for name in ["list_accounts", "list_dept_tickets", "list_ceo_digest"] {
+        assert_eq!(ipc.call(name, json!({})).unwrap(), json!([]));
+    }
+    account(&state);
+    os_governance::record_account_spend(&state.db, "channel", 1.0).unwrap_err();
+    state
+        .db
+        .save_content_slot(&ContentCalendarSlot {
+            slot_id: "project".into(),
+            account_id: "channel".into(),
+            method_id: Some(VIDEO.into()),
+            title: "Tomorrow".into(),
+            scheduled_for: 1,
+            status: "planned".into(),
+            thread_id: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+    let mut ticket = DeptTicket::new(
+        "review",
+        Department::Video,
+        Department::Qa,
+        "channel",
+        "Check sound",
+        i64::MAX,
+        1,
+    );
+    ticket.block("missing track", 3).unwrap();
+    state.scheduler.tickets().insert(ticket).unwrap();
+    let accounts = ipc.call("list_accounts", json!({})).unwrap();
+    assert_eq!(accounts[0]["daily_spend_usd"], 1.25);
+    assert_eq!(accounts[0]["frozen"], true);
+    assert_eq!(accounts[0]["tier_id"], "budget");
+    assert_eq!(accounts[0]["calendar"][0]["project_id"], "project");
+    let tickets = ipc.call("list_dept_tickets", json!({})).unwrap();
+    assert_eq!(tickets[0]["from_dept"], "video");
+    assert_eq!(tickets[0]["state"], "blocked");
+    let digest = ipc.call("list_ceo_digest", json!({})).unwrap();
+    let qa = digest
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["department"] == "qa")
+        .unwrap();
+    assert_eq!(qa["blocked"], 1);
+    assert_eq!(qa["output_tokens"], 0);
+    assert_eq!(qa["reasoning_tokens"], 0);
+    assert_eq!(qa["attention_items"][0]["source_id"], "review");
+}
+
+#[test]
+fn ipc_qa_accepts_both_casings_persists_evidence_and_reads_it_without_resubmission() {
+    let state = AppState::in_memory().unwrap();
+    let ipc = Ipc::new(state.clone());
+    let ids = json!({"projectId":"project","methodId":VIDEO,"version":1});
+    let eval = |args| ipc.call("evaluate_qa_gate", args);
+    let provisional = eval(ids.clone()).unwrap();
+    assert_eq!(provisional["decision"], "needs_review");
+    assert_eq!(provisional["score"], 0);
+    assert!(state.db.qa_reports_for_run("project").unwrap().is_empty());
+    let metrics = json!({"deliverableId":"cut","hookQualityScore":1.0,"integratedLufs":-15.0,
+        "blackFrameRatio":0.0,"subtitleCoverage":1.0,"actualWidth":720,"actualHeight":1280,
+        "expectedWidth":720,"expectedHeight":1280});
+    let mut submit = json!({"project_id":"project","method_id":VIDEO,"version":1,"report_id":"report","metrics":metrics});
+    let pass = eval(submit.clone()).unwrap();
+    assert_eq!(pass["decision"], "await_publish_approval");
+    assert_eq!(pass["rubric"].as_array().unwrap().len(), 6);
+    assert_eq!(pass["score"], 100);
+    assert_eq!(eval(ids.clone()).unwrap(), pass);
+    assert_eq!(eval(submit.clone()).unwrap(), pass);
+    assert_eq!(state.db.qa_reports_for_run("project").unwrap().len(), 1);
+    submit["metrics"]["integratedLufs"] = json!(-40);
+    assert_eq!(eval(submit.clone()).unwrap_err()["code"], "conflict");
+    submit["report_id"] = json!("rework");
+    let fail = eval(submit).unwrap();
+    assert_eq!(fail["decision"], "needs_review");
+    assert_eq!(fail["rubric"][1]["passed"], false);
+    assert_eq!(fail["verdict"], "escalate_ceo");
+    assert_eq!(
+        ipc.call("list_ceo_digest", json!({})).unwrap()[0]["qa_failures"],
+        1
+    );
+    let mut wrong_version = ids;
+    wrong_version["version"] = json!(2);
+    assert_eq!(eval(wrong_version).unwrap_err()["code"], "not_found");
+}
+
+fn studio_thread(state: &AppState, studio: &str) {
+    state.db.with_conn(|conn| {
+        conn.execute("INSERT INTO workspaces (id,studio_id,root_path,display_name,created_at_ms,last_opened_ms)
+            VALUES (?1,?1,'/workspace','Workspace',1,1)", [studio])?;
+        conn.execute("INSERT INTO threads (id,workspace_id,studio_id,role_id,title,track_json,status,created_at_ms,updated_at_ms)
+            VALUES (?1,?2,?2,'director','Approval','{}','ready',1,1)", rusqlite::params![format!("{studio}-thread"), studio])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn ipc_lists_positional_array_gates_and_keeps_object_extensions() {
+    let state = AppState::in_memory().unwrap();
+    state
+        .db
+        .save_sop_method(&os_db::SopMethod {
+            id: "arrays".into(),
+            studio_id: "video".into(),
+            title: "Mixed gates".into(),
+            version: 1,
+            method_json: r#"{"steps":["cut","publish"]}"#.into(),
+            gates_json: json!({"gates":[["cut",["media"],false],
+            {"after_step":"publish","human_confirm":true,"notes":"CEO"}]})
+            .to_string(),
+            updated_at_ms: 1,
+        })
+        .unwrap();
+    let methods = Ipc::new(state)
+        .call("list_unified_methods", json!({}))
+        .unwrap();
+    let method = methods
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "arrays")
+        .unwrap();
+    assert_eq!(
+        method["versions"][0]["gates"],
+        json!([
+            {"after_step":"cut","programmatic_checks":["media"],"human_confirm":false},
+            {"after_step":"publish","programmatic_checks":[],"human_confirm":true,"notes":"CEO"}
+        ])
+    );
+}
+
+#[test]
+fn ipc_method_change_queues_one_approval_for_the_requested_snapshot() {
+    let state = AppState::in_memory().unwrap();
+    studio_thread(&state, "video");
+    let mut draft = state.db.sop_method_version(VIDEO, 1).unwrap().unwrap();
+    draft.version_num = 2;
+    draft.version_id = "draft".into();
+    draft.canary_state = "draft".into();
+    let mut body: Value = serde_json::from_str(&draft.definition_json).unwrap();
+    body["version"] = json!(2);
+    body["steps"][0]["title"] = json!("Revised brief");
+    draft.definition_json = body.to_string();
+    state.db.insert_sop_method_version(&draft).unwrap();
+    let ipc = Ipc::new(state.clone());
+    let args = json!({"methodId":VIDEO, "action":"canary", "version":2});
+    let item = ipc.call("request_method_change", args.clone()).unwrap();
+    assert_eq!(item["thread_id"], "video-thread");
+    assert_eq!(item["kind"], "approval");
+    assert_eq!(item["status"], "pending");
+    assert_eq!(item["payload_json"]["method_id"], VIDEO);
+    assert_eq!(item["payload_json"]["version"], 2);
+    assert_eq!(item["payload_json"]["action"], "canary");
+    assert!(
+        item["payload_json"]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("brief")
+    );
+    assert_eq!(
+        ipc.call("request_method_change", args).unwrap_err()["code"],
+        "conflict"
+    );
+    assert_eq!(state.db.pending_attention("video").unwrap().len(), 1);
+    let methods = ipc.call("list_unified_methods", json!({})).unwrap();
+    let method = methods
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == VIDEO)
+        .unwrap();
+    assert_eq!(
+        method["pending_change"],
+        json!({"action":"canary","version":2})
+    );
+    assert_eq!(method["active_version"], 1);
+}
+
+#[test]
+fn ipc_manual_account_freeze_survives_rollover_and_respects_caps_on_release() {
+    let state = AppState::in_memory().unwrap();
+    account(&state);
+    let ipc = Ipc::new(state.clone());
+    let freeze = |on| {
+        ipc.call(
+            "set_account_circuit_breaker",
+            json!({"accountId":"channel", "frozen":on}),
+        )
+    };
+    let view = freeze(true).unwrap();
+    assert_eq!(view["id"], "channel");
+    assert_eq!(view["frozen"], true);
+    assert_eq!(view["calendar"], json!([]));
+    state
+        .db
+        .with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE accounts SET updated_at=1 WHERE account_id='channel'",
+                [],
+            )?)
+        })
+        .unwrap();
+    assert!(os_governance::record_account_spend(&state.db, "channel", 0.5).is_err());
+    let view = ipc.call("list_accounts", json!({})).unwrap();
+    assert_eq!(view[0]["daily_spend_usd"], 0.5);
+    assert_eq!(view[0]["monthly_spend_usd"], 0.5);
+    assert!(
+        view[0]["circuit_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("manual:")
+    );
+    assert_eq!(freeze(false).unwrap()["frozen"], false);
+    os_governance::record_account_spend(&state.db, "channel", 0.5).unwrap_err();
+    assert_eq!(freeze(false).unwrap_err()["code"], "conflict");
+}
+
+#[test]
+fn ipc_launch_pins_worktree_runs_and_set_tier_is_durable_and_run_local() {
+    const CODE: &str = "code-crud-feature-v1";
+    let state = AppState::in_memory().unwrap();
+    studio_thread(&state, "code");
+    let ipc = Ipc::new(state.clone());
+    let args = json!({"request":{"workspace_id":"code","worktree_id":"wt-1","method_id":CODE,
+        "version":1,"instruction":"Implement pagination","scope":{"kind":"workspace","id":"code","tier_id":"balanced"}}});
+    let first = ipc.call("launch_playbook_run", args.clone()).unwrap();
+    let second = ipc.call("launch_playbook_run", args.clone()).unwrap();
+    assert_ne!(first["id"], second["id"]);
+    for (key, value) in args["request"].as_object().unwrap() {
+        assert_eq!(&first[key], value);
+    }
+    assert_eq!(first["step_id"], "design");
+    let mut stale = args;
+    stale["request"]["version"] = json!(9);
+    assert_eq!(
+        ipc.call("launch_playbook_run", stale).unwrap_err()["code"],
+        "conflict"
+    );
+    let tier =
+        |run: &Value, tier: Value| json!({"runId":run["id"],"roleId":"director","tier":tier});
+    let updated = ipc
+        .call("set_run_tier", tier(&first, json!("budget")))
+        .unwrap();
+    assert_eq!(
+        updated["run_override"],
+        json!({"role_id":"director","tier_id":"budget"})
+    );
+    let path = std::env::temp_dir().join(format!("meridian-run-{}.db", uuid::Uuid::new_v4()));
+    state
+        .db
+        .with_conn(|conn| Ok(conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?))
+        .unwrap();
+    let reopened = os_db::OsDb::open(&os_db::DbConfig::file(&path)).unwrap();
+    reopened
+        .with_conn(|conn| {
+            let stored: String = conn.query_row(
+                "SELECT run_override_json FROM playbook_runs WHERE id=?1",
+                [first["id"].as_str().unwrap()],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&stored).unwrap(),
+                updated["run_override"]
+            );
+            let other: Option<String> = conn.query_row(
+                "SELECT run_override_json FROM playbook_runs WHERE id=?1",
+                [second["id"].as_str().unwrap()],
+                |r| r.get(0),
+            )?;
+            assert!(other.is_none());
+            Ok(())
+        })
+        .unwrap();
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        ipc.call("set_run_tier", tier(&second, Value::Null))
+            .unwrap(),
+        second
+    );
+    assert_eq!(
+        ipc.call("set_run_tier", tier(&first, Value::Null)).unwrap(),
+        first
+    );
+}
+
+#[test]
+fn ipc_qa_workspace_artifact_is_provisional_and_partial_probe_preserves_missing_evidence() {
+    let state = AppState::in_memory().unwrap();
+    studio_thread(&state, "video");
+    state.db.with_conn(|conn| Ok(conn.execute("INSERT INTO telemetry_media_jobs
+        (job_id,workspace_id,studio_id,deliverable_id,pack,operation,pool_id,endpoint_id,driver_id,status,output_rel_path,created_at_ms)
+        VALUES ('j','video','video','cut','render','export','p','e','d','completed','exports/cut.mp4',1),
+               ('audio','video','video','cut','sound','export','p','e','d','completed','audio/voice.wav',2)", [])?)).unwrap();
+    let ipc = Ipc::new(state.clone());
+    let ids = json!({"projectId":"cut","methodId":VIDEO,"version":1});
+    let provisional = ipc.call("evaluate_qa_gate", ids.clone()).unwrap();
+    assert_eq!(
+        provisional["artifact"],
+        json!({"workspace_id":"video","relative_path":"exports/cut.mp4"})
+    );
+    assert_eq!(provisional["score"], 0);
+    assert_eq!(provisional["decision"], "needs_review");
+    assert!(state.db.qa_reports_for_run("cut").unwrap().is_empty());
+    let mut submit = ids.clone();
+    submit["metrics"] = json!({"deliverable_id":"cut","hook_quality_score":null,"integrated_lufs":-15.0,
+        "black_frame_ratio":null,"subtitle_coverage":0.94,"actual_width":1080,"actual_height":1920,
+        "probe_resolution_ok":true,"metadata_unchecked":true});
+    let report = ipc.call("evaluate_qa_gate", submit).unwrap();
+    assert_eq!(report["decision"], "needs_review");
+    assert_eq!(report["score"], 45);
+    assert_eq!(report["rubric"][1]["passed"], true);
+    assert_eq!(report["rubric"][2]["passed"], false);
+    assert_eq!(report["rubric"][5]["passed"], false);
+    assert_eq!(ipc.call("evaluate_qa_gate", ids).unwrap(), report);
+}
+
+#[test]
+fn ipc_set_run_tier_updates_an_existing_calendar_run_and_its_account_view() {
+    let state = AppState::in_memory().unwrap();
+    studio_thread(&state, "video");
+    account(&state);
+    state
+        .db
+        .save_workflow(&os_db::Workflow {
+            workspace_id: "video".into(),
+            studio_id: "video".into(),
+            method_id: Some(VIDEO.into()),
+            active_phase: Some("script".into()),
+            high_water_phase: Some("script".into()),
+            state_json: r#"{"version":1}"#.into(),
+            updated_at_ms: 1,
+        })
+        .unwrap();
+    state
+        .db
+        .save_content_slot(&ContentCalendarSlot {
+            slot_id: "episode".into(),
+            account_id: "channel".into(),
+            method_id: Some(VIDEO.into()),
+            title: "One".into(),
+            scheduled_for: 1,
+            status: "in_progress".into(),
+            thread_id: Some("video-thread".into()),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+    let ipc = Ipc::new(state);
+    let view = ipc
+        .call(
+            "set_run_tier",
+            json!({"runId":"video-thread","roleId":"writer","tier":"flagship"}),
+        )
+        .unwrap();
+    assert_eq!(view["step_id"], "script");
+    assert_eq!(
+        view["run_override"],
+        json!({"role_id":"writer","tier_id":"flagship"})
+    );
+    assert_eq!(
+        ipc.call("list_accounts", json!({})).unwrap()[0]["calendar"][0]["run"],
+        view
+    );
+}

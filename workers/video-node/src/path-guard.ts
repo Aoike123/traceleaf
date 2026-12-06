@@ -16,12 +16,16 @@ function containsUncOrControl(raw: string): boolean {
   return false;
 }
 
-function isWithinNormalized(rootResolved: string, candidateResolved: string): boolean {
+export function isWithinNormalized(rootResolved: string, candidateResolved: string): boolean {
   const rel = path.relative(rootResolved, candidateResolved);
   if (rel === '') return true;
   if (rel === '..' || rel.startsWith(`..${path.sep}`)) return false;
   if (path.isAbsolute(rel)) return false;
   return true;
+}
+
+export function isSameResolvedPath(a: string, b: string): boolean {
+  return path.relative(a, b) === '';
 }
 
 function resolveRealRoot(rootDir: string): string {
@@ -59,6 +63,26 @@ function resolveExistingAncestorRealpath(
     trailing.unshift(path.basename(cursor));
     cursor = parent;
   }
+}
+
+/**
+ * Resolves the canonical filesystem path of `rawTarget` (realpath of nearest existing ancestor
+ * plus remaining relative segments), rejecting empty, NUL, UNC, and dangling symlink paths.
+ */
+export function resolveCanonicalPath(rawTarget: string): string {
+  if (!rawTarget || containsUncOrControl(rawTarget)) {
+    throw new PathGuardError('invalid path: empty, NUL byte, or UNC path');
+  }
+  const absTarget = path.resolve(rawTarget);
+  const targetLstat = fs.lstatSync(absTarget, { throwIfNoEntry: false });
+  if (targetLstat) {
+    if (targetLstat.isSymbolicLink() && !fs.existsSync(absTarget)) {
+      throw new PathGuardError(`dangling symlink blocked: ${rawTarget}`);
+    }
+    return fs.realpathSync.native(absTarget);
+  }
+  const { realAncestor, trailing } = resolveExistingAncestorRealpath(absTarget, rawTarget);
+  return path.join(realAncestor, ...trailing);
 }
 
 export function assertNoHiddenMetadataSegments(relPath: string): void {

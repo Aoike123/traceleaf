@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ContextBreakdown } from '../contracts/os.ts';
+import type { ContextBreakdown, PlaybookRun, ProfileTierId, ResolvedRoleBinding } from '../contracts/os.ts';
+import { SOURCE_NAMES, TIER_NAMES } from '../lib/playbook-resolver.ts';
+import { useBridgeAction } from '../lib/use-playbooks.ts';
 import type { TauriHistoryFixture, TauriOverviewFixture } from '../lib/bridge.ts';
 import { allocateContextDots, allocateQuotaDots } from '../lib/telemetry-math.ts';
 import type {
@@ -717,10 +719,6 @@ function HistoryPane({
   onSyncPrice,
 }: HistoryPaneProps) {
   const stats = fixture.periods[period];
-  const reasoningTokens =
-    'reasoningTokens' in stats && typeof stats.reasoningTokens === 'number'
-      ? stats.reasoningTokens
-      : undefined;
 
   return (
     <>
@@ -796,23 +794,14 @@ function HistoryPane({
             <div className="lbl">输入</div>
             <div className="v num">{formatCompact(stats.inputTokens)}</div>
           </div>
-          {reasoningTokens !== undefined ? (
-            <>
-              <div>
-                <div className="lbl">输出正文</div>
-                <div className="v num">{formatCompact(stats.outputTokens)}</div>
-              </div>
-              <div>
-                <div className="lbl">思考</div>
-                <div className="v num">{formatCompact(reasoningTokens)}</div>
-              </div>
-            </>
-          ) : (
-            <div>
-              <div className="lbl">输出</div>
-              <div className="v num">{formatCompact(stats.outputTokens)}</div>
-            </div>
-          )}
+          <div>
+            <div className="lbl">输出正文</div>
+            <div className="v num">{formatCompact(stats.outputTokens)}</div>
+          </div>
+          <div>
+            <div className="lbl">思考</div>
+            <div className="v num">{formatCompact(stats.reasoningTokens)}</div>
+          </div>
           <div>
             <div className="lbl">缓存读取</div>
             <div className="v num">{formatCompact(stats.cacheReadTokens)}</div>
@@ -825,12 +814,6 @@ function HistoryPane({
             <div className="lbl">{isTauriMode ? '累计费用' : '估算费用'}</div>
             <div className="v num">${stats.costUsd.toFixed(2)}</div>
           </div>
-          {reasoningTokens === undefined && (
-            <div>
-              <div className="lbl">周额度</div>
-              <div className="v num">≈ {stats.weeklyQuotaPct}%</div>
-            </div>
-          )}
         </div>
         <div
           className="num"
@@ -1007,7 +990,11 @@ function HistoryPane({
               </span>
               <span style={{ color: 'var(--accent)' }}>
                 <i className="legend-swatch" style={{ background: 'var(--accent)' }} />
-                输出
+                输出正文
+              </span>
+              <span>
+                <i className="legend-swatch" style={{ background: 'var(--c-custom)' }} />
+                思考
               </span>
             </div>
             {isTauriMode && fixture.models.length === 0 && (
@@ -1025,7 +1012,7 @@ function HistoryPane({
                   <span>≈ 周额度 {m.weeklyQuotaPct}%</span>
                   <span>${m.costUsd.toFixed(2)}</span>
                 </div>
-                <div className="hbar">
+                <div className="hbar" role="img" aria-label={`输入 ${m.inputPct.toFixed(1)}%，缓存 ${m.cachePct.toFixed(1)}%，输出正文 ${m.outputPct.toFixed(1)}%，思考 ${m.reasoningPct.toFixed(1)}%`}>
                   <span
                     style={{
                       width: `${m.inputPct}%`,
@@ -1039,6 +1026,7 @@ function HistoryPane({
                     }}
                   />
                   <span style={{ width: `${m.outputPct}%`, background: 'var(--accent)' }} />
+                  <span style={{ width: `${m.reasoningPct}%`, background: 'var(--c-custom)' }} />
                 </div>
               </div>
             ))}
@@ -1387,7 +1375,46 @@ function InspectorPane({ node, params, onChangeParam }: InspectorPaneProps) {
 /* Rail                                                                */
 /* ------------------------------------------------------------------ */
 
-export interface RightTelemetryRailProps {
+interface RunAttributionProps {
+  playbookRun?: PlaybookRun;
+  methodTitle?: string;
+  stepTitle?: string;
+  binding?: ResolvedRoleBinding;
+  contextLabel: string;
+  freeModel: string;
+  bindingError?: string;
+  onChangeRunTier: (tier: ProfileTierId | null) => Promise<void>;
+}
+
+function RunAttribution({ playbookRun: run, methodTitle, stepTitle, binding, contextLabel,
+  freeModel, bindingError, onChangeRunTier }: RunAttributionProps) {
+  const action = useBridgeAction();
+  const [open, setOpen] = useState<'method' | 'profile' | null>(null);
+  const source = binding ? SOURCE_NAMES[binding.source] : '';
+  return <div className="run-attribution">
+    <div className="sec-row-head">{contextLabel}</div>
+    <div className="action-row">
+      <button className="attribution-pill" title={methodTitle} aria-expanded={open === 'method'}
+        onClick={() => setOpen(open === 'method' ? null : 'method')}>[做法] {stepTitle ?? (run || bindingError ? '待解析' : '自由对话')}</button>
+      <button className="attribution-pill" title={source} aria-expanded={open === 'profile'}
+        onClick={() => setOpen(open === 'profile' ? null : 'profile')}>[方案] {binding
+          ? `${TIER_NAMES[binding.tier_id]} · ${binding.model ?? binding.primary_pool_id}`
+          : run || bindingError ? '待解析' : `手动 · ${freeModel}`}</button>
+    </div>
+    {open === 'method' && <small>{run ? `${methodTitle ?? run.method_id} · v${run.version} · ${stepTitle ?? run.step_id}` : '当前会话未绑定做法'}</small>}
+    {open === 'profile' && (binding && run ? <div className="ops-section">
+      <small>{source} · {binding.role_id} · {binding.primary_pool_id}</small>
+      <label>本次任务档位 <select disabled={action.busy} value={run.run_override?.tier_id ?? ''}
+        onChange={(e) => { const tier = e.target.value as ProfileTierId | ''; void action.run(() => onChangeRunTier(tier || null)); }}>
+        <option value="">继承上级</option>
+        {Object.entries(TIER_NAMES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+      </select></label>
+    </div> : <small>{run ? '正在读取职责绑定' : '模型由当前会话选择'}</small>)}
+    {(action.error || bindingError) && <small role="alert">{action.error || bindingError}</small>}
+  </div>;
+}
+
+export interface RightTelemetryRailProps extends RunAttributionProps {
   fixture: WorkspaceFixtures;
   activeTab: RightTabId;
   isVideo: boolean;
@@ -1525,6 +1552,7 @@ export function RightTelemetryRail(props: RightTelemetryRailProps) {
       </div>
 
       <div className="pane" hidden={activeTab !== 'live'}>
+        <RunAttribution key={props.playbookRun?.id ?? props.contextLabel} {...props} />
         <LivePane
           sessions={fixture.live}
           scope={props.liveScope}

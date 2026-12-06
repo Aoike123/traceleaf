@@ -16,6 +16,11 @@ use tauri::{AppHandle, Emitter, State};
 use crate::runtime::ThreadSession;
 use crate::state::AppState;
 
+pub(crate) mod mcn;
+pub(crate) mod playbooks;
+pub use mcn::{AccountView, DepartmentDigest, QaReportView, TicketView};
+pub use playbooks::{ProfileTier, ResolveRoleRequest, ResolvedBinding, UnifiedMethod};
+
 pub const EVENT_ATTENTION_UPDATED: &str = "os://attention-updated";
 pub const EVENT_RUNTIME_EVENT: &str = "os://runtime-event";
 pub const EVENT_TELEMETRY_UPDATED: &str = "os://telemetry-updated";
@@ -39,7 +44,10 @@ pub enum CommandError {
 
 impl From<os_db::DbError> for CommandError {
     fn from(value: os_db::DbError) -> Self {
-        Self::Database(value.to_string())
+        match value {
+            os_db::DbError::Conflict(message) => Self::Conflict(message),
+            other => Self::Database(other.to_string()),
+        }
     }
 }
 
@@ -1083,6 +1091,61 @@ pub async fn code_call_tool(
 ) -> Result<ToolResult, CommandError> {
     code_call_tool_impl(&state, ctx, call).await
 }
+
+#[tauri::command]
+pub fn list_role_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileTier>, CommandError> {
+    playbooks::profiles(&state)
+}
+
+#[tauri::command]
+pub fn list_unified_methods(
+    state: State<'_, AppState>,
+) -> Result<Vec<UnifiedMethod>, CommandError> {
+    playbooks::methods(&state)
+}
+
+#[tauri::command]
+pub fn resolve_role_binding(
+    state: State<'_, AppState>,
+    request: ResolveRoleRequest,
+) -> Result<ResolvedBinding, CommandError> {
+    playbooks::resolve(&state, request)
+}
+
+#[tauri::command]
+pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountView>, CommandError> {
+    mcn::accounts(&state)
+}
+
+#[tauri::command]
+pub fn list_dept_tickets(state: State<'_, AppState>) -> Result<Vec<TicketView>, CommandError> {
+    mcn::tickets(&state)
+}
+
+#[tauri::command]
+pub fn evaluate_qa_gate(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<QaReportView, CommandError> {
+    // The bridge sends flat named arguments. Decode the body as one typed request
+    // so both projectId/methodId and project_id/method_id work over Tauri v2.
+    let tauri::ipc::InvokeBody::Json(body) = request.body() else {
+        return Err(CommandError::InvalidArgument(
+            "QA expects JSON arguments".into(),
+        ));
+    };
+    let args = mcn::EvaluateQaRequest::deserialize(body)
+        .map_err(|e| CommandError::InvalidArgument(e.to_string()))?;
+    mcn::evaluate(&state, args)
+}
+
+#[tauri::command]
+pub fn list_ceo_digest(state: State<'_, AppState>) -> Result<Vec<DepartmentDigest>, CommandError> {
+    mcn::digest(&state)
+}
+
+#[cfg(test)]
+mod ipc_tests;
 
 #[cfg(test)]
 mod tests {

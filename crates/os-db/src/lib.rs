@@ -7,7 +7,11 @@ mod records;
 mod catalog;
 mod governance;
 mod ledger;
+mod mcn;
+mod playbooks;
 mod threads;
+pub use mcn::AccountBudgetUpdate;
+pub use playbooks::RoleBindingRows;
 pub use records::*;
 
 #[cfg(test)]
@@ -20,9 +24,13 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
+pub const PLAYBOOKS_AND_MCN_SQL: &str = include_str!("../migrations/0002_playbooks_and_mcn.sql");
+const PLAYBOOK_DEFAULTS_SQL: &str = include_str!("playbook_defaults.sql");
 
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -33,7 +41,10 @@ pub enum DbError {
 
 impl From<DbError> for OsError {
     fn from(value: DbError) -> Self {
-        OsError::Storage(value.to_string())
+        match value {
+            DbError::Conflict(message) => OsError::Conflict(message),
+            other => OsError::Storage(other.to_string()),
+        }
     }
 }
 
@@ -57,7 +68,25 @@ pub struct OsDb {
     conn: Arc<Mutex<Connection>>,
 }
 
+fn select_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    parameters: impl rusqlite::Params,
+    read: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    conn.prepare(sql)?.query_map(parameters, read)?.collect()
+}
+
 impl OsDb {
+    fn select<T>(
+        &self,
+        sql: &str,
+        parameters: impl rusqlite::Params,
+        read: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, DbError> {
+        self.with_conn(|conn| Ok(select_rows(conn, sql, parameters, read)?))
+    }
+
     pub fn open(config: &DbConfig) -> Result<Self, DbError> {
         if let Some(parent) = config.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -86,8 +115,15 @@ impl OsDb {
     pub fn migrate_idempotent(&self) -> Result<(), DbError> {
         self.write_transaction(|tx| {
             tx.execute_batch(INIT_SQL)?;
+            tx.execute_batch(PLAYBOOKS_AND_MCN_SQL)?;
+            tx.execute_batch(include_str!("playbook_schema.sql"))?;
+            tx.execute_batch(PLAYBOOK_DEFAULTS_SQL)?;
             Ok(())
         })
+    }
+
+    pub fn seed_playbook_defaults(&self) -> Result<(), DbError> {
+        self.write_transaction(|tx| Ok(tx.execute_batch(PLAYBOOK_DEFAULTS_SQL)?))
     }
 
     fn write_transaction<T>(

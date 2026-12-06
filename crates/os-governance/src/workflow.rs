@@ -52,8 +52,9 @@ impl WorkflowStep {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateSpec {
+    #[serde(alias = "after_step")]
     pub phase: String,
-    #[serde(default)]
+    #[serde(default, alias = "programmatic_checks")]
     pub required_packs: Vec<String>,
     #[serde(default)]
     pub human_confirm: bool,
@@ -161,13 +162,21 @@ impl GateEvaluator {
     }
 
     pub fn from_value(value: Value) -> Result<Self, OsError> {
-        let gates_value = match value {
-            Value::Array(items) => Value::Array(items),
+        Self::from_value_with_fields(value).map(|(evaluator, _)| evaluator)
+    }
+
+    /// Return the validated gates together with their original extension fields.
+    /// Legacy positional gate arrays carry only the three GateSpec fields.
+    pub fn from_value_with_fields(
+        value: Value,
+    ) -> Result<(Self, Vec<serde_json::Map<String, Value>>), OsError> {
+        let entries = match value {
+            Value::Array(items) => items,
             Value::Object(mut map) => {
                 if let Some(gates) = map.remove("gates") {
-                    return Self::from_value(gates);
-                } else if map.contains_key("phase") {
-                    Value::Array(vec![Value::Object(map)])
+                    return Self::from_value_with_fields(gates);
+                } else if map.contains_key("phase") || map.contains_key("after_step") {
+                    vec![Value::Object(map)]
                 } else {
                     let mut items = Vec::with_capacity(map.len());
                     for (phase, spec) in map {
@@ -176,12 +185,12 @@ impl GateEvaluator {
                                 "GATES_SCHEMA: gate `{phase}` must be an object"
                             )));
                         };
-                        object
-                            .entry("phase".to_string())
-                            .or_insert(Value::String(phase));
+                        if !object.contains_key("after_step") {
+                            object.entry("phase").or_insert(Value::String(phase));
+                        }
                         items.push(Value::Object(object));
                     }
-                    Value::Array(items)
+                    items
                 }
             }
             other => {
@@ -191,9 +200,19 @@ impl GateEvaluator {
             }
         };
 
-        let gates: Vec<GateSpec> = serde_json::from_value(gates_value)
-            .map_err(|error| OsError::InvalidArgument(format!("GATES_SCHEMA: {error}")))?;
-        Self::new(gates)
+        let mut gates = Vec::with_capacity(entries.len());
+        let mut fields = Vec::with_capacity(entries.len());
+        for entry in entries {
+            gates.push(
+                GateSpec::deserialize(&entry)
+                    .map_err(|error| OsError::InvalidArgument(format!("GATES_SCHEMA: {error}")))?,
+            );
+            fields.push(match entry {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            });
+        }
+        Ok((Self::new(gates)?, fields))
     }
 
     pub fn gates(&self) -> &[GateSpec] {

@@ -285,3 +285,153 @@ export interface CodeDiffFile {
   status: 'modified' | 'added' | 'reverted';
   hunk: string;
 }
+
+export type ProfileTierId = 'flagship' | 'balanced' | 'budget';
+export type Sandbox = 'read-only' | 'workspace-write';
+export type BindingSource = 'global' | 'workspace' | 'account' | 'method' | 'run';
+
+export interface ProfileBinding {
+  role_id: string;
+  responsibility: string;
+  sandbox: Sandbox;
+  primary_pool_id: string;
+  fallback_pool_ids: readonly string[];
+  model: string | null;
+}
+
+export interface RoleProfile {
+  id: ProfileTierId;
+  display_name: string;
+  bindings: readonly ProfileBinding[];
+}
+
+export interface RoleOverrideSpec {
+  role_id: string;
+  tier_id?: ProfileTierId;
+  pool_id?: string;
+  model?: string;
+  sandbox?: Sandbox;
+  require_human_confirm?: boolean;
+}
+
+export interface ScopeBinding {
+  kind: 'account' | 'workspace';
+  id: string;
+  tier_id?: ProfileTierId;
+  priority?: number;
+  role_overrides?: readonly RoleOverrideSpec[];
+}
+
+export interface ResolveRoleRequest {
+  role_id: string;
+  global_tier?: ProfileTierId;
+  scopes?: readonly ScopeBinding[];
+  method?: { id: string; version: number; role_overrides: readonly RoleOverrideSpec[] };
+  run_override?: RoleOverrideSpec;
+}
+
+export interface ResolvedRoleBinding extends ProfileBinding {
+  tier_id: ProfileTierId;
+  source: BindingSource;
+  require_human_confirm: boolean;
+}
+
+export interface MethodStep {
+  id: string;
+  title: string;
+  owner_role: string;
+  expected_outputs: readonly string[];
+}
+
+export interface MethodGate {
+  after_step: string;
+  programmatic_checks: readonly string[];
+  human_confirm: boolean;
+}
+
+export interface MethodVersion {
+  readonly version: number;
+  readonly steps: readonly MethodStep[];
+  readonly gates: readonly MethodGate[];
+  readonly role_overrides: readonly RoleOverrideSpec[];
+}
+
+export type RolloutAction = 'canary' | 'rollback';
+export interface UnifiedMethod {
+  id: string;
+  scope: StudioId;
+  title: string;
+  active_version: number;
+  canary: { version: number; remaining: number } | null;
+  pending_change: { action: RolloutAction; version: number } | null;
+  versions: readonly MethodVersion[];
+}
+
+export interface PlaybookRun {
+  id: string;
+  instruction?: string;
+  worktree_id?: string;
+  workspace_id: string;
+  method_id: string;
+  version: number;
+  step_id: string;
+  scope?: ScopeBinding;
+  run_override?: RoleOverrideSpec;
+}
+
+export interface McnAccount {
+  id: string;
+  name: string;
+  tier_id: ProfileTierId;
+  daily_spend_usd: number;
+  daily_cap_usd: number;
+  monthly_spend_usd: number;
+  monthly_cap_usd: number;
+  frozen: boolean;
+  calendar: { project_id: string; title: string; scheduled_at_ms: number; status: string; run: PlaybookRun }[];
+}
+
+export interface DeptTicket {
+  id: string;
+  from_dept: string;
+  to_dept: string;
+  title: string;
+  state: 'queued' | 'active' | 'blocked' | 'done';
+}
+
+export interface CeoDigest {
+  department: string;
+  completed: number;
+  blocked: number;
+  pending: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+}
+
+export interface QaGateReport {
+  score: number;
+  threshold: number;
+  decision: 'await_publish_approval' | 'needs_review';
+  rubric: { label: string; detail: string; score: number; maximum: number; passed: boolean }[];
+}
+
+export interface LegacyInventory {
+  source: string;
+  entries: { id: string; kind: 'asset' | 'method'; relative_path: string; imported: boolean }[];
+}
+
+export interface PlaybookLaunchRequest {
+  workspace_id: string;
+  worktree_id: string;
+  method_id: string;
+  version: number;
+  instruction: string;
+  scope?: ScopeBinding;
+}
+
+export interface RenderJob {
+  id: string;
+  project_id: string;
+  state: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+  cancellable?: boolean;
+}
