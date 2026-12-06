@@ -1,4 +1,8 @@
-# Dependencies and build output
+# Rust & Tauri build artifacts
+target/
+apps/desktop/src-tauri/gen/
+
+# Dependencies and JS build output
 node_modules/
 dist/
 out/
@@ -16,9 +20,12 @@ coverage/
 .agents/
 
 # Local runtime state and generated artifacts
-.traceleaf/
-.traceleaf-data/
+.tmp/
+.meridian/
+.meridian-data/
 *.db
+*.db-wal
+*.db-shm
 *.db-*
 *.sqlite
 *.sqlite-*

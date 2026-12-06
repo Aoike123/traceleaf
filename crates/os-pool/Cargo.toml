@@ -1,0 +1,15 @@
+[package]
+name = "os-pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+os-core = { path = "../os-core" }
+os-db = { path = "../os-db" }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
