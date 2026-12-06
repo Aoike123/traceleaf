@@ -1,15 +1,19 @@
 {
-  "name": "traceleaf",
+  "name": "meridian",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.11.2",
+  "workspaces": [
+    "apps/web",
+    "workers/video-node"
+  ],
   "scripts": {
-    "typecheck": "pnpm -r run typecheck",
-    "build": "pnpm -r run build"
-  },
-  "devDependencies": {
-    "@types/node": "^24.19.2",
-    "typescript": "^7.0.2"
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build:web": "npm --workspace=apps/web run build",
+    "typecheck:web": "npm --workspace=apps/web run typecheck",
+    "test:web": "npm --workspace=apps/web test",
+    "typecheck:worker": "npm --workspace=workers/video-node run typecheck",
+    "test:worker": "npm --workspace=workers/video-node test",
+    "verify:ts": "npm run typecheck:worker && npm run test:worker && npm run typecheck:web && npm run test:web && npm run build:web"
   }
 }

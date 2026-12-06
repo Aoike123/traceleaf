@@ -1,0 +1,402 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--vw-stage);
+  color: var(--vw-text);
+  font-family: var(--vw-font);
+  font-size: var(--vw-fs-2);
+  line-height: var(--vw-lh-2);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--vw-selection);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--vw-sel);
+  outline-offset: 1px;
+}
+
+.mono {
+  font-family: var(--vw-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: light-dark(rgba(20, 23, 31, 0.25), rgba(158, 167, 181, 0.35));
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: light-dark(rgba(20, 23, 31, 0.45), rgba(158, 167, 181, 0.6));
+}
+
+/* App Shell Grid */
+.meridian-app {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--vw-stage);
+}
+
+.meridian-topbar {
+  height: 40px;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  background: var(--vw-panel);
+  border-bottom: 1px solid var(--vw-line);
+  z-index: var(--vw-z-canvas-ui);
+}
+
+.meridian-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* Narrow Company Nav Rail */
+.nav-rail {
+  width: 54px;
+  min-width: 54px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 6px;
+  background: var(--vw-panel);
+  border-right: 1px solid var(--vw-line);
+}
+
+.nav-rail-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.nav-rail-btn {
+  width: 38px;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--vw-r);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--vw-text-3);
+  cursor: pointer;
+  transition: background var(--vw-dur-fast) var(--vw-ease),
+    color var(--vw-dur-fast) var(--vw-ease),
+    border-color var(--vw-dur-fast) var(--vw-ease);
+}
+
+.nav-rail-btn:hover {
+  background: var(--vw-hover);
+  color: var(--vw-text);
+}
+
+.nav-rail-btn.active {
+  background: var(--vw-sel-weak);
+  color: var(--vw-sel-2);
+  border-color: var(--vw-sel);
+}
+
+/* Thread Tree Panel */
+.thread-tree-panel {
+  width: 248px;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  background: var(--vw-panel);
+  border-right: 1px solid var(--vw-line);
+  min-height: 0;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--vw-line);
+  background: var(--vw-strip);
+}
+
+.panel-title {
+  font-size: var(--vw-fs-4);
+  font-weight: var(--vw-fw-bold);
+  color: var(--vw-text-2);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+/* Main Stage */
+.main-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  background: var(--vw-stage);
+}
+
+/* Command Stream (Right agy-hub style pane) */
+.command-stream {
+  width: 400px;
+  min-width: 340px;
+  max-width: 480px;
+  display: flex;
+  flex-direction: column;
+  background: var(--vw-panel);
+  border-left: 1px solid var(--vw-line);
+  min-height: 0;
+}
+
+/* Cards & Controls */
+.card-specimen {
+  background: var(--vw-card-grad);
+  border: 1px solid var(--vw-line);
+  border-radius: var(--vw-r-lg);
+  padding: 12px;
+  box-shadow: var(--vw-shadow-card);
+}
+
+.card-specimen.focused {
+  border: 1.5px solid var(--vw-sel);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--vw-r);
+  font-size: var(--vw-fs-4);
+  font-weight: var(--vw-fw-strong);
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background var(--vw-dur-fast) var(--vw-ease),
+    border-color var(--vw-dur-fast) var(--vw-ease);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-final-cta {
+  background: var(--vw-cta-final-bg);
+  color: var(--vw-cta-final-fg);
+  border-color: var(--vw-cta-final-bd);
+}
+
+.btn-final-cta:hover:not(:disabled) {
+  background: var(--vw-cta-final-bg-h);
+}
+
+.btn-primary {
+  background: var(--vw-ink-bg);
+  color: var(--vw-ink-fg);
+  border-color: var(--vw-ink-bd);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--vw-ink-hover);
+  border-color: var(--vw-ink-bd-h);
+}
+
+.btn-secondary {
+  background: var(--vw-card);
+  color: var(--vw-text);
+  border-color: var(--vw-line);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--vw-hover-2);
+}
+
+.btn-ghost {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--vw-r-sm);
+  background: transparent;
+  color: var(--vw-text-3);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--vw-hover);
+  color: var(--vw-text);
+}
+
+.btn-danger {
+  background: var(--vw-err-weak);
+  color: var(--vw-err-text);
+  border-color: var(--vw-err);
+}
+
+/* Badges & Chips */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--vw-r-sm);
+  font-size: var(--vw-fs-4);
+  font-weight: var(--vw-fw-strong);
+  background: var(--vw-strip);
+  border: 1px solid var(--vw-line);
+  color: var(--vw-text-2);
+}
+
+.chip-amber {
+  background: var(--vw-sel-weak);
+  border-color: var(--vw-sel);
+  color: var(--vw-sel-2);
+}
+
+.chip-ok {
+  background: var(--vw-ok-weak);
+  border-color: var(--vw-ok);
+  color: var(--vw-ok-soft);
+}
+
+.chip-err {
+  background: var(--vw-err-weak);
+  border-color: var(--vw-err);
+  color: var(--vw-err-text);
+}
+
+.input-field,
+.select-field,
+.textarea-field {
+  background: var(--vw-card);
+  color: var(--vw-text);
+  border: 1px solid var(--vw-line);
+  border-radius: var(--vw-r);
+  padding: 5px 8px;
+  font-size: var(--vw-fs-2);
+}
+
+.input-field {
+  height: 28px;
+}
+
+.select-field {
+  height: 28px;
+}
+
+.textarea-field {
+  resize: vertical;
+}
+
+.stage-scroll {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 1280px) {
+  .grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .command-stream {
+    width: 350px;
+    min-width: 300px;
+  }
+}
+
+/* Table */
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--vw-fs-3);
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--vw-line-1);
+}
+
+.data-table th {
+  font-size: var(--vw-fs-4);
+  font-weight: var(--vw-fw-bold);
+  color: var(--vw-text-3);
+  background: var(--vw-strip);
+}
+
+/* Modal / Lightbox */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--vw-z-modal-dialog);
+  background: rgba(10, 11, 14, 0.84);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.modal-card {
+  max-width: 92vw;
+  max-height: 90vh;
+  background: var(--vw-panel);
+  border: 1px solid var(--vw-control-bd);
+  border-radius: var(--vw-r-lg);
+  padding: 14px;
+  box-shadow: var(--vw-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
