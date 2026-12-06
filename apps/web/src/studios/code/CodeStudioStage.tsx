@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { CodeDiffFile, PlaybookLaunchRequest, PlaybookRun, ScopeBinding, UnifiedMethod } from '../../contracts/os.ts';
 import { versionForLaunch } from '../../lib/playbook-resolver.ts';
 import { useStepBindings } from '../../lib/use-playbooks.ts';
@@ -95,10 +95,16 @@ export function CodeStudioStage({
     } finally { launchLock.current = false; setLaunching(false); }
   };
 
-  const totals = diffs.reduce(
-    (acc, d) => ({ add: acc.add + d.additions, del: acc.del + d.deletions }),
-    { add: 0, del: 0 },
+  const totals = useMemo(
+    () =>
+      diffs.reduce(
+        (acc, d) => ({ add: acc.add + d.additions, del: acc.del + d.deletions }),
+        { add: 0, del: 0 },
+      ),
+    [diffs],
   );
+  const revertedSet = useMemo(() => new Set(revertedPaths), [revertedPaths]);
+  const mergedSet = useMemo(() => new Set(mergedPaths), [mergedPaths]);
 
   return (
     <section className="space-view">
@@ -161,8 +167,8 @@ export function CodeStudioStage({
           </div>
 
           {diffs.map((diff) => {
-            const reverted = revertedPaths.includes(diff.file_path);
-            const merged = mergedPaths.includes(diff.file_path);
+            const reverted = revertedSet.has(diff.file_path);
+            const merged = mergedSet.has(diff.file_path);
             return (
               <div className={`diff-box ${reverted ? 'is-reverted' : ''}`} key={diff.file_path}>
                 <div className="diff-head">

@@ -4,10 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         loop {
             let dir = std::env::temp_dir().join(format!(
@@ -22,7 +22,7 @@ impl TempDir {
         }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -524,4 +524,21 @@ fn trace_recorder_scrubs_secrets_and_formats_events() {
     let text = rec.format_text();
     assert!(text.contains("[#0001 tool_call] (s1)"));
     assert!(text.contains("****"));
+}
+
+#[test]
+fn colliding_plan_defaults_follow_the_highest_seen_suffix() {
+    let plan = normalize_plan(
+        &serde_json::json!({"steps": [
+            {"id":"s003", "title":"first", "children":[
+                {"id":"s003.2","title":"claim next default"},
+                {"id":"s003.2","title":"collision"}
+            ]},
+            {"id":"s3","title":"claim third default"},
+            {"id":"s3","title":"collision"}
+        ]}),
+        None,
+    );
+    assert_eq!(plan.steps[0].children[1].id, "s003.3");
+    assert_eq!(plan.steps[2].id, "s4");
 }

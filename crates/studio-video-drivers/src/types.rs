@@ -260,10 +260,9 @@ impl DriverError {
     }
     pub(crate) fn with_job(self, id: &str) -> Self {
         match self {
-            Self::Retryable { message } | Self::Ambiguous { message, .. } => {
-                Self::ambiguous(message, Some(id))
-            }
-            other => other,
+            Self::Retryable { message }
+            | Self::Permanent { message }
+            | Self::Ambiguous { message, .. } => Self::ambiguous(message, Some(id)),
         }
     }
     pub(crate) fn after_prior_write(self) -> Self {

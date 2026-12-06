@@ -6,10 +6,14 @@
 //! `SopCommitPreview` is the reviewable diff; `commit` persists only the
 //! sanitized draft.
 
+mod diff;
+use diff::diff_line_changes;
+
 use os_core::{OsError, RedactionDfa, mask_secret};
 use os_db::OsDb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 use crate::util::now_ms;
 
@@ -239,24 +243,28 @@ fn credential_field(key: &str) -> bool {
 
 // A credential can also be quoted in the review text or repeated in another
 // JSON field. Include its literal in the same redactor used on the diff.
-fn collect_credential_literals(value: &Value, secrets: &mut Vec<String>) {
+fn collect_credential_literals<'a>(
+    value: &'a Value,
+    seen: &mut HashSet<&'a str>,
+    secrets: &mut Vec<String>,
+) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
                 if credential_field(key)
                     && let Some(secret) = value.as_str()
                 {
-                    if !secret.is_empty() && !secrets.iter().any(|s| s == secret) {
+                    if !secret.is_empty() && seen.insert(secret) {
                         secrets.push(secret.to_owned());
                     }
                 } else {
-                    collect_credential_literals(value, secrets);
+                    collect_credential_literals(value, seen, secrets);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_credential_literals(item, secrets);
+                collect_credential_literals(item, seen, secrets);
             }
         }
         _ => {}
@@ -389,8 +397,9 @@ impl SopDistiller {
         } = draft;
 
         let mut secrets = known_secrets.to_vec();
-        collect_credential_literals(&method_json, &mut secrets);
-        collect_credential_literals(&gates_json, &mut secrets);
+        let mut seen: HashSet<_> = known_secrets.iter().map(String::as_str).collect();
+        collect_credential_literals(&method_json, &mut seen, &mut secrets);
+        collect_credential_literals(&gates_json, &mut seen, &mut secrets);
         let title = Self::redact_text(&title, &secrets);
         let content = Self::redact_text(&content, &secrets);
         let base = Self::redact_text(&base_raw, &secrets).text;
@@ -480,13 +489,16 @@ impl SopDistiller {
             gates_json: draft.gates_json.clone(),
             updated_at_ms: now_ms(),
         };
-        let structured_steps = method.method_json["steps"].as_array().is_some_and(|steps| {
-            steps.iter().any(|step| step.get("owner_role").is_some())
-        });
+        let structured_steps = method.method_json["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|step| step.get("owner_role").is_some()));
         if structured_steps || method.method_json.get("role_overrides").is_some() {
             method.method_json = method.unified_definition();
             let version = crate::publish_method_version(
-                &self.db, &method.method_json, "Committed reviewed SOP", "sop_distiller",
+                &self.db,
+                &method.method_json,
+                "Committed reviewed SOP",
+                "sop_distiller",
             )?;
             method.updated_at_ms = version.created_at;
             method.version = version.version_num;
@@ -533,30 +545,11 @@ impl SopDistiller {
             ));
         }
 
-        self.db.sop_method(id)?.as_ref().map(SopMethodRecord::try_from).transpose()
-    }
-}
-
-impl SopDiffSummary {
-    fn from_changes(changes: Vec<SopLineDiff>, unchanged: usize, redactions_count: usize) -> Self {
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        let mut modified = 0usize;
-        for change in &changes {
-            match change.change {
-                SopLineChange::Added => added += 1,
-                SopLineChange::Removed => removed += 1,
-                SopLineChange::Modified => modified += 1,
-            }
-        }
-        Self {
-            changes,
-            added,
-            removed,
-            modified,
-            unchanged,
-            redactions_count,
-        }
+        self.db
+            .sop_method(id)?
+            .as_ref()
+            .map(SopMethodRecord::try_from)
+            .transpose()
     }
 }
 
@@ -577,114 +570,4 @@ fn validate_sop_draft(draft: &SopDraft) -> Result<(), OsError> {
         ));
     }
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug)]
-enum DiffOp {
-    Equal,
-    Delete(usize),
-    Insert(usize),
-}
-
-fn diff_line_changes(before: &str, after: &str) -> (Vec<SopLineDiff>, usize) {
-    let old_lines: Vec<&str> = before.lines().collect();
-    let new_lines: Vec<&str> = after.lines().collect();
-
-    let mut lcs = vec![vec![0usize; new_lines.len() + 1]; old_lines.len() + 1];
-    for old_index in (0..old_lines.len()).rev() {
-        for new_index in (0..new_lines.len()).rev() {
-            lcs[old_index][new_index] = if old_lines[old_index] == new_lines[new_index] {
-                lcs[old_index + 1][new_index + 1] + 1
-            } else {
-                lcs[old_index + 1][new_index].max(lcs[old_index][new_index + 1])
-            };
-        }
-    }
-
-    let mut operations = Vec::new();
-    let (mut old_index, mut new_index) = (0usize, 0usize);
-    while old_index < old_lines.len() && new_index < new_lines.len() {
-        if old_lines[old_index] == new_lines[new_index] {
-            operations.push(DiffOp::Equal);
-            old_index += 1;
-            new_index += 1;
-        } else if lcs[old_index + 1][new_index] >= lcs[old_index][new_index + 1] {
-            operations.push(DiffOp::Delete(old_index));
-            old_index += 1;
-        } else {
-            operations.push(DiffOp::Insert(new_index));
-            new_index += 1;
-        }
-    }
-    while old_index < old_lines.len() {
-        operations.push(DiffOp::Delete(old_index));
-        old_index += 1;
-    }
-    while new_index < new_lines.len() {
-        operations.push(DiffOp::Insert(new_index));
-        new_index += 1;
-    }
-
-    let mut changes = Vec::new();
-    let mut unchanged = 0usize;
-    let mut operation_index = 0usize;
-    while operation_index < operations.len() {
-        if matches!(operations[operation_index], DiffOp::Equal) {
-            unchanged += 1;
-            operation_index += 1;
-            continue;
-        }
-
-        let mut deleted = Vec::new();
-        let mut inserted = Vec::new();
-        while operation_index < operations.len() {
-            match operations[operation_index] {
-                DiffOp::Equal => break,
-                DiffOp::Delete(index) => {
-                    deleted.push(index);
-                    operation_index += 1;
-                }
-                DiffOp::Insert(index) => {
-                    inserted.push(index);
-                    operation_index += 1;
-                }
-            }
-        }
-
-        let paired = deleted.len().min(inserted.len());
-        for pair_index in 0..paired {
-            let old_line = deleted[pair_index];
-            let new_line = inserted[pair_index];
-            changes.push(SopLineDiff {
-                line_no: new_line + 1,
-                old_line_no: Some(old_line + 1),
-                new_line_no: Some(new_line + 1),
-                change: SopLineChange::Modified,
-                before: Some(old_lines[old_line].to_string()),
-                after: Some(new_lines[new_line].to_string()),
-            });
-        }
-        for old_line in deleted.iter().skip(paired) {
-            changes.push(SopLineDiff {
-                line_no: *old_line + 1,
-                old_line_no: Some(*old_line + 1),
-                new_line_no: None,
-                change: SopLineChange::Removed,
-                before: Some(old_lines[*old_line].to_string()),
-                after: None,
-            });
-        }
-        for new_line in inserted.iter().skip(paired) {
-            changes.push(SopLineDiff {
-                line_no: *new_line + 1,
-                old_line_no: None,
-                new_line_no: Some(*new_line + 1),
-                change: SopLineChange::Added,
-                before: None,
-                after: Some(new_lines[*new_line].to_string()),
-            });
-        }
-    }
-
-    (changes, unchanged)
 }

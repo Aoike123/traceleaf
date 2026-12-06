@@ -1,3 +1,5 @@
+//! Evaluate spending caps after UTC rollover while the account is locked for update.
+
 use crate::now_ms;
 use os_core::OsError;
 use os_db::{Account, AccountBudgetUpdate, OsDb};
@@ -57,6 +59,11 @@ fn dispatch_allowed(account: Account) -> Result<(), OsError> {
         return Err(OsError::Conflict(reason));
     }
     Ok(())
+}
+
+/// Roll all budgets at one instant, preserving manual freezes and rechecking spending caps.
+pub fn account_budgets_at(db: &OsDb, at: i64) -> Result<Vec<Account>, OsError> {
+    Ok(db.refresh_account_budgets(at, |account| budget_change(account, 0.0))?)
 }
 
 pub fn account_budget_at(db: &OsDb, account_id: &str, at: i64) -> Result<Account, OsError> {

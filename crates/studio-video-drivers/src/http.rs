@@ -120,6 +120,7 @@ pub(crate) enum Phase<'a> {
 }
 
 impl Phase<'_> {
+    /// Preserve the provider job ID when polling fails so reconciliation can identify the charge.
     fn uncertain(self, message: &str) -> DriverError {
         DriverError::ambiguous(
             message,
@@ -288,8 +289,8 @@ impl HttpClient {
         segments: &[&str],
         job: &RemoteJob,
     ) -> Result<Value, DriverError> {
-        self.poll(self.append("", segments)?, Auth::Bearer, &job.id)
-            .await
+        let url = self.append("", segments).map_err(|e| e.with_job(&job.id))?;
+        self.poll(url, Auth::Bearer, &job.id).await
     }
 
     // path is a protocol constant. Variable IDs are appended as individual URL segments.
@@ -378,8 +379,12 @@ impl HttpClient {
     }
 
     pub(crate) async fn poll(&self, url: Url, auth: Auth, id: &str) -> Result<Value, DriverError> {
-        self.json(self.request(Method::GET, url, auth)?, Phase::Poll(id))
+        let request = self
+            .request(Method::GET, url, auth)
+            .map_err(|e| e.with_job(id))?;
+        self.json(request, Phase::Poll(id))
             .await
+            .map_err(|e| e.with_job(id))
     }
 
     pub(crate) async fn json(
@@ -441,11 +446,13 @@ impl HttpClient {
                         .take(300),
                 );
             }
-            return Err(if status.is_client_error() {
-                DriverError::permanent(message)
-            } else {
-                phase.uncertain(&message)
-            });
+            return Err(
+                if matches!(phase, Phase::Submit) && status.is_client_error() {
+                    DriverError::permanent(message)
+                } else {
+                    phase.uncertain(&message)
+                },
+            );
         }
         let mime = response
             .headers()

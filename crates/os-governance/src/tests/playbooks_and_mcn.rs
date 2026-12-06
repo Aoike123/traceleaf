@@ -532,3 +532,30 @@ fn settings_edits_roll_old_spend_before_advancing_the_ledger_timestamp() {
     assert_eq!((budget.spent_today_usd, budget.spent_month_usd), (0.0, 8.0));
     assert!(!budget.circuit_broken);
 }
+
+#[test]
+fn bulk_budget_rollover_persists_all_batches_and_preserves_manual_freezes() {
+    let db = test_db();
+    for id in 0..165 {
+        let mut row = account(&format!("budget-{id:03}"), 10.0, 100.0);
+        row.updated_at = 1;
+        row.spent_today_usd = 5.0;
+        row.spent_month_usd = 12.0;
+        if id == 164 {
+            row.circuit_broken = true;
+            row.circuit_reason = Some("manual: review".into());
+        }
+        db.insert_account(&row).unwrap();
+    }
+    let rows = account_budgets_at(&db, 86_400_000).unwrap();
+    assert_eq!(rows.len(), 165);
+    assert!(
+        rows.iter()
+            .all(|a| a.spent_today_usd == 0.0 && a.spent_month_usd == 12.0)
+    );
+    assert_eq!(
+        rows.last().unwrap().circuit_reason.as_deref(),
+        Some("manual: review")
+    );
+    assert_eq!(rows, db.list_accounts(None).unwrap());
+}

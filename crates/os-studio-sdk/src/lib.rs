@@ -88,6 +88,8 @@ pub enum StudioError {
     Validation(String),
 }
 
+/// A studio advertises tools for a session and verifies the targets its writes report.
+/// The host resolves lease keys before dispatch and uses the workspace handle for isolation.
 #[async_trait]
 pub trait StudioPlugin: Send + Sync {
     fn manifest(&self) -> StudioManifest;

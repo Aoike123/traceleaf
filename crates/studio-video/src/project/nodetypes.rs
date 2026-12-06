@@ -1,5 +1,8 @@
 //! Node type definitions, glob matching, built-in registry, and asset type resolution.
 
+mod builtins;
+pub use builtins::{builtin_node_types, builtin_registry, fallback_node_type};
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -28,11 +31,8 @@ pub enum TraceKind {
     Depend,
 }
 
-pub const TRACE_KINDS: [TraceKind; 3] = [
-    TraceKind::Derive,
-    TraceKind::Reference,
-    TraceKind::Depend,
-];
+pub const TRACE_KINDS: [TraceKind; 3] =
+    [TraceKind::Derive, TraceKind::Reference, TraceKind::Depend];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceSettings {
@@ -167,10 +167,7 @@ pub fn normalize_trace(raw: Option<&serde_json::Value>) -> TraceSettings {
             .unwrap_or(0.0);
         num.floor().clamp(0.0, TRACE_MAX_DEPTH as f64) as u8
     };
-    let stop = obj
-        .get("stop")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let stop = obj.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
     TraceSettings {
         derive: clamp_depth("derive"),
         reference: clamp_depth("reference"),
@@ -223,11 +220,7 @@ pub fn normalize_type(
             .collect(),
         Some(other) => {
             let s = value_to_string(other);
-            if s.is_empty() {
-                Vec::new()
-            } else {
-                vec![s]
-            }
+            if s.is_empty() { Vec::new() } else { vec![s] }
         }
     };
 
@@ -369,330 +362,17 @@ fn parse_size(raw: Option<&serde_json::Value>) -> Option<[u32; 2]> {
     }
     let w = arr[0].as_f64()?;
     let h = arr[1].as_f64()?;
-    if !w.is_finite() || !h.is_finite() || !(40.0..=4000.0).contains(&w) || !(40.0..=4000.0).contains(&h) {
+    if !w.is_finite()
+        || !h.is_finite()
+        || !(40.0..=4000.0).contains(&w)
+        || !(40.0..=4000.0).contains(&h)
+    {
         return None;
     }
     Some([w.round() as u32, h.round() as u32])
 }
 
-/// Fallback unclaimed node type when no registered type matches an asset.
-pub fn fallback_node_type() -> NodeTypeDef {
-    NodeTypeDef {
-        id: "unclaimed".to_string(),
-        label: "文件".to_string(),
-        category: "其他".to_string(),
-        icon: "file".to_string(),
-        description: String::new(),
-        match_globs: Vec::new(),
-        priority: -1000,
-        view: "file".to_string(),
-        media: None,
-        editor: "unclaimed".to_string(),
-        size: [240, 64],
-        editable: false,
-        interactive: false,
-        script: None,
-        style: None,
-        input: None,
-        initial_document: None,
-        options: serde_json::Map::new(),
-        trace: TraceSettings::default(),
-        owner: NodeOwner::Unclaimed,
-        pack: None,
-        origin: "unclaimed".to_string(),
-        file: None,
-    }
-}
-
-/// Returns the 11 built-in Video Studio node types (`md`, `text`, `voice`,
-/// `composition`, `image`, `video`, `audio`, `subtitle`, `csv`, `html`, `file`).
-pub fn builtin_node_types() -> Vec<NodeTypeDef> {
-    let make = |pack: &str,
-                id: &str,
-                label: &str,
-                category: &str,
-                icon: &str,
-                view: &str,
-                media: Option<&str>,
-                editor: &str,
-                size: [u32; 2],
-                priority: i32,
-                editable: bool,
-                interactive: bool,
-                globs: &[&str],
-                trace: TraceSettings| NodeTypeDef {
-        id: id.to_string(),
-        label: label.to_string(),
-        category: category.to_string(),
-        icon: icon.to_string(),
-        description: String::new(),
-        match_globs: globs.iter().map(|s| (*s).to_string()).collect(),
-        priority,
-        view: view.to_string(),
-        media: media.map(ToString::to_string),
-        editor: editor.to_string(),
-        size,
-        editable,
-        interactive,
-        script: if view == "script" {
-            Some("table.js".to_string())
-        } else {
-            None
-        },
-        style: if view == "script" {
-            Some("table.css".to_string())
-        } else {
-            None
-        },
-        input: if view == "script" {
-            Some("text".to_string())
-        } else {
-            None
-        },
-        initial_document: None,
-        options: serde_json::Map::new(),
-        trace,
-        owner: NodeOwner::Package {
-            name: pack.to_string(),
-        },
-        pack: Some(pack.to_string()),
-        origin: "builtin".to_string(),
-        file: Some(format!("{id}.json")),
-    };
-
-    vec![
-        make(
-            "composition",
-            "composition",
-            "合成",
-            "创作",
-            "video",
-            "file",
-            Some("none"),
-            "composition",
-            [280, 184],
-            100,
-            false,
-            false,
-            &["*.composition.json", "*.comp.json"],
-            TraceSettings::default(),
-        ),
-        make(
-            "voice",
-            "voice",
-            "声音",
-            "声音",
-            "audio",
-            "text",
-            Some("audio"),
-            "voice",
-            [280, 212],
-            10,
-            true,
-            false,
-            &["*.voice.json"],
-            TraceSettings {
-                derive: 1,
-                reference: 1,
-                depend: 1,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "md",
-            "脚本文稿",
-            "文档",
-            "md",
-            "markdown",
-            Some("text"),
-            "markdown",
-            [320, 240],
-            0,
-            true,
-            false,
-            &["*.{md,markdown}"],
-            TraceSettings {
-                derive: 0,
-                reference: 2,
-                depend: 1,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "text",
-            "纯文本 / 代码",
-            "文档",
-            "text",
-            "text",
-            Some("text"),
-            "code",
-            [260, 140],
-            0,
-            true,
-            false,
-            &["*.{txt,json,yaml,yml,ts,tsx,js,jsx,mjs,py,css,sh,toml,ini,log}"],
-            TraceSettings {
-                derive: 0,
-                reference: 1,
-                depend: 1,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "image",
-            "图片",
-            "媒体",
-            "image",
-            "image",
-            Some("image"),
-            "image",
-            [256, 144],
-            0,
-            false,
-            false,
-            &["*.{png,jpg,jpeg,webp,gif,svg,avif}"],
-            TraceSettings {
-                derive: 1,
-                reference: 1,
-                depend: 0,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "video",
-            "视频",
-            "媒体",
-            "video",
-            "video",
-            Some("video"),
-            "video",
-            [256, 144],
-            0,
-            false,
-            false,
-            &["*.{mp4,webm,mov,mkv}"],
-            TraceSettings {
-                derive: 1,
-                reference: 1,
-                depend: 0,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "audio",
-            "音频",
-            "媒体",
-            "audio",
-            "audio",
-            Some("audio"),
-            "audio",
-            [240, 64],
-            0,
-            false,
-            false,
-            &["*.{wav,mp3,flac,m4a,ogg,aac}"],
-            TraceSettings {
-                derive: 1,
-                reference: 1,
-                depend: 0,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "subtitle",
-            "字幕",
-            "文档",
-            "text",
-            "text",
-            Some("subtitle"),
-            "code",
-            [260, 140],
-            0,
-            true,
-            false,
-            &["*.{srt,vtt,ass,ssa}"],
-            TraceSettings {
-                derive: 0,
-                reference: 1,
-                depend: 1,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "csv",
-            "表格（CSV / TSV）",
-            "数据",
-            "table",
-            "script",
-            Some("none"),
-            "code",
-            [420, 260],
-            0,
-            true,
-            true,
-            &["*.{csv,tsv}"],
-            TraceSettings {
-                derive: 0,
-                reference: 1,
-                depend: 1,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "html",
-            "HTML 页面",
-            "文档",
-            "html",
-            "html",
-            Some("none"),
-            "code",
-            [480, 320],
-            0,
-            true,
-            true,
-            &["*.{html,htm,xhtml}"],
-            TraceSettings {
-                derive: 1,
-                reference: 1,
-                depend: 1,
-                stop: false,
-            },
-        ),
-        make(
-            "media",
-            "file",
-            "文件",
-            "其他",
-            "file",
-            "file",
-            Some("none"),
-            "file",
-            [240, 64],
-            -100,
-            false,
-            false,
-            &["*"],
-            TraceSettings::default(),
-        ),
-    ]
-}
-
-/// Built-in node type registry keyed by type ID.
-pub fn builtin_registry() -> BTreeMap<String, NodeTypeDef> {
-    builtin_node_types()
-        .into_iter()
-        .map(|t| (t.id.clone(), t))
-        .collect()
-}
-
+/// Return the media category used by the worker for this node type.
 pub fn media_of(type_def: Option<&NodeTypeDef>) -> &str {
     type_def
         .and_then(|t| t.media.as_deref())
@@ -716,20 +396,25 @@ fn expand_braces(glob: &str) -> Vec<String> {
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '{' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
-                let end = i + 1 + rel_end;
-                let inner: String = chars[i + 1..end].iter().collect();
-                let alts: Vec<&str> = inner.split(',').collect();
-                let mut next = Vec::with_capacity(out.len() * alts.len());
-                for prefix in &out {
-                    for alt in &alts {
-                        next.push(format!("{prefix}{alt}"));
-                    }
+            let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') else {
+                // Without a closing brace the rest is literal, including later opening braces.
+                for pattern in &mut out {
+                    pattern.extend(&chars[i..]);
                 }
-                out = next;
-                i = end + 1;
-                continue;
+                break;
+            };
+            let end = i + 1 + rel_end;
+            let inner: String = chars[i + 1..end].iter().collect();
+            let alts: Vec<&str> = inner.split(',').collect();
+            let mut next = Vec::with_capacity(out.len() * alts.len());
+            for prefix in &out {
+                for alt in &alts {
+                    next.push(format!("{prefix}{alt}"));
+                }
             }
+            out = next;
+            i = end + 1;
+            continue;
         }
         for s in &mut out {
             s.push(chars[i]);
@@ -818,6 +503,10 @@ pub fn resolve_type(types: &[NodeTypeDef], asset: &str, pinned: Option<&str>) ->
             return found.clone();
         }
     }
+    best_match(types.iter(), asset)
+}
+
+fn best_match<'a>(types: impl Iterator<Item = &'a NodeTypeDef>, asset: &str) -> NodeTypeDef {
     let mut best: Option<(&NodeTypeDef, i32)> = None;
     for t in types {
         let Some(score) = match_score(t, asset) else {
@@ -850,14 +539,13 @@ pub fn resolve_type_in_map(
             return found.clone();
         }
     }
-    let list: Vec<NodeTypeDef> = types.values().cloned().collect();
-    resolve_type(&list, asset, None)
+    best_match(types.values(), asset)
 }
 
 /// Resolves using the built-in default registry (`md`, `text`, `voice`, `composition`, ...).
 pub fn resolve_builtin_type(asset: &str, pinned: Option<&str>) -> NodeTypeDef {
-    let list = builtin_node_types();
-    resolve_type(&list, asset, pinned)
+    static BUILTINS: std::sync::OnceLock<Vec<NodeTypeDef>> = std::sync::OnceLock::new();
+    resolve_type(BUILTINS.get_or_init(builtin_node_types), asset, pinned)
 }
 
 /// Returns all node types claiming `asset`, sorted from highest priority/specificity to lowest.

@@ -1,12 +1,12 @@
+//! Validate media submissions and translate provider responses into driver results.
+
+mod multipart;
+pub(super) use multipart::Multipart;
+
 use super::*;
-use crate::{
-    base64_util,
-    http::{Auth, Phase},
-    profiles::model_profile,
-};
-use reqwest::{Method, Url};
+use crate::{base64_util, profiles::model_profile};
+use reqwest::Url;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, DriverError> {
     args[key]
@@ -580,86 +580,4 @@ pub(super) fn image_content(args: &Value) -> Result<Vec<Value>, DriverError> {
         content.push(json!({"type":"image_url","image_url":{"url":input_url(v)?},"role":role}));
     }
     Ok(content)
-}
-
-// The locked reqwest build omits its multipart feature. Names, filenames and MIME
-// are checked before constructing the MIME headers. Delimiters cannot collide with data.
-#[derive(Default)]
-pub(super) struct Multipart {
-    parts: Vec<(String, Vec<u8>)>,
-}
-impl Multipart {
-    pub fn text(&mut self, name: &str, value: &str) -> Result<(), DriverError> {
-        self.part(name, None, value.as_bytes().to_vec())
-    }
-    pub fn file(
-        &mut self,
-        name: &str,
-        filename: &str,
-        mime: &str,
-        bytes: Vec<u8>,
-    ) -> Result<(), DriverError> {
-        self.part(name, Some((filename, mime)), bytes)
-    }
-    fn part(
-        &mut self,
-        name: &str,
-        file: Option<(&str, &str)>,
-        bytes: Vec<u8>,
-    ) -> Result<(), DriverError> {
-        let safe = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.[]".contains(&b))
-        };
-        if !safe(name) {
-            return Err(DriverError::permanent("invalid multipart field"));
-        }
-        let mut header = format!("Content-Disposition: form-data; name=\"{name}\"");
-        if let Some((filename, mime)) = file {
-            if !safe(filename)
-                || !mime
-                    .split_once('/')
-                    .is_some_and(|(a, b)| safe(a) && b.split('+').all(safe))
-            {
-                return Err(DriverError::permanent("invalid multipart file metadata"));
-            }
-            header.push_str(&format!(
-                "; filename=\"{filename}\"\r\nContent-Type: {mime}"
-            ));
-        }
-        self.parts.push((header, bytes));
-        Ok(())
-    }
-    pub async fn post(self, http: &HttpClient, path: &str) -> Result<Value, DriverError> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let boundary = loop {
-            let s = format!(
-                "meridian-form-{:016x}",
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
-            if self
-                .parts
-                .iter()
-                .all(|(_, data)| !data.windows(s.len()).any(|w| w == s.as_bytes()))
-            {
-                break s;
-            }
-        };
-        let mut body = Vec::new();
-        for (header, data) in self.parts {
-            body.extend_from_slice(format!("--{boundary}\r\n{header}\r\n\r\n").as_bytes());
-            body.extend_from_slice(&data);
-            body.extend_from_slice(b"\r\n");
-        }
-        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-        let request = http
-            .request(Method::POST, http.endpoint(path), Auth::Bearer)?
-            .header(
-                "content-type",
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(body);
-        http.json(request, Phase::Submit).await
-    }
 }

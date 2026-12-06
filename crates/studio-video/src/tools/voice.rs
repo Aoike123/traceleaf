@@ -1,10 +1,12 @@
+//! Validate voice documents and preserve recorded sentence state across ordered edits.
+
 use super::hash::sha256_hex;
 use super::json_order::{Order, stringify};
 use super::node_io::{apply_patches, edit_file};
 use super::{Result, ToolError};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -343,6 +345,11 @@ fn validate_sentence(
 }
 
 pub fn validate_voice(v: &Value) -> Result<Value> {
+    check_voice(v)?;
+    Ok(v.clone())
+}
+
+fn check_voice(v: &Value) -> Result<()> {
     object(
         v,
         &[
@@ -379,7 +386,7 @@ pub fn validate_voice(v: &Value) -> Result<Value> {
     if !v["audio"].is_null() {
         validate_audio(&v["audio"], &mut files)?;
     }
-    Ok(v.clone())
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -418,41 +425,38 @@ pub fn timing(doc: &Value) -> Result<VoiceTiming> {
 }
 
 fn edited(old: &Value, patch: &Value, order: &Order) -> Result<(Value, Order)> {
-    validate_voice(old)?;
+    check_voice(old)?;
     object(patch, &["title", "voice", "sentences"])?;
     let voice = patch.get("voice").unwrap_or(&old["voice"]);
     let old_rows = old["sentences"].as_array().unwrap();
     let keys = ["id", "text", "voice", "gapAfter"];
-    let inferred: Vec<_>;
-    let rows = match patch.get("sentences") {
-        Some(v) => v
-            .as_array()
-            .ok_or_else(|| invalid("sentences must be an array"))?,
-        None => {
-            inferred = old_rows
-                .iter()
-                .map(|r| {
-                    Value::Object(
-                        keys.iter()
-                            .filter_map(|&k| r.get(k).map(|v| (k.into(), v.clone())))
-                            .collect(),
-                    )
-                })
-                .collect();
-            &inferred
-        }
-    };
+    let patch_rows = patch
+        .get("sentences")
+        .map(|v| {
+            v.as_array()
+                .ok_or_else(|| invalid("sentences must be an array"))
+        })
+        .transpose()?;
+    let rows = patch_rows.unwrap_or(old_rows);
     if rows.len() > 500 {
         return Err(invalid("voice document exceeds 500 sentences"));
     }
-    let mut sentences = Vec::new();
-    let mut orders = Vec::new();
+    // Validation guarantees unique old IDs. Match reordered sentences in O(old + new).
+    let positions: HashMap<_, _> = old_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| Some((row["id"].as_str()?, i)))
+        .collect();
+    let mut sentences = Vec::with_capacity(rows.len());
+    let mut orders = Vec::with_capacity(rows.len());
     for row in rows {
-        object(row, &keys)?;
-        if !row["id"].is_string() || !row["text"].is_string() {
-            return Err(invalid("sentence requires id and text"));
+        if patch_rows.is_some() {
+            object(row, &keys)?;
         }
-        let prev = old_rows.iter().position(|r| r["id"] == row["id"]);
+        let (Some(id), Some(_)) = (row["id"].as_str(), row["text"].as_str()) else {
+            return Err(invalid("sentence requires id and text"));
+        };
+        let prev = positions.get(id).copied();
         let mut next = prev.map_or_else(|| json!({"state":"empty"}), |i| old_rows[i].clone());
         let mut ord = prev.map_or_else(
             || Order::fields(&["state"]),
@@ -489,7 +493,8 @@ fn edited(old: &Value, patch: &Value, order: &Order) -> Result<(Value, Order)> {
         doc["audio"] = old["audio"].clone();
         doc_order.set("audio", order.field("audio").clone());
     }
-    Ok((validate_voice(&doc)?, doc_order))
+    check_voice(&doc)?;
+    Ok((doc, doc_order))
 }
 
 pub fn edit_voice(old: &Value, patch: &Value) -> Result<Value> {
@@ -498,10 +503,9 @@ pub fn edit_voice(old: &Value, patch: &Value) -> Result<Value> {
 
 fn parse(raw: &str) -> Result<(Value, Order)> {
     let raw = raw.trim_start_matches('\u{feff}');
-    Ok((
-        validate_voice(&serde_json::from_str(raw)?)?,
-        serde_json::from_str(raw)?,
-    ))
+    let doc = serde_json::from_str(raw)?;
+    check_voice(&doc)?;
+    Ok((doc, serde_json::from_str(raw)?))
 }
 
 pub fn voice_hash(text: &str) -> String {

@@ -1,3 +1,5 @@
+//! Stream credentials through a bounded lookahead window that survives UTF-8 and transport chunk boundaries.
+
 use zeroize::{Zeroize, Zeroizing};
 
 const JSON_KEYS: [&str; 3] = [r#""access_token""#, r#""refresh_token""#, r#""id_token""#];
@@ -188,6 +190,7 @@ impl RedactionDfa {
         }
     }
 
+    /// Emit the held suffix and reset both token recognition and overlapping literal matches.
     pub fn flush(&mut self) -> String {
         self.finish_partial_utf8();
         let output = self.drain(true);

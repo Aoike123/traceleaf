@@ -478,7 +478,7 @@ impl MediaDriver for MiniMax {
             _ => return Err(DriverError::permanent("unknown MiniMax polling protocol")),
         };
         let v = http.poll(url, Auth::Bearer, id).await?;
-        check(http, &v, Some(id))?;
+        check(http, &v, Some(id)).map_err(|e| e.with_job(id))?;
         let task = if proto == "v2" { &v["task"] } else { &v };
         let r = status_result(http, &task["status"], &task["error"], id, &job.handle)?;
         if r.state != JobState::Succeeded {
@@ -493,7 +493,7 @@ impl MediaDriver for MiniMax {
             let mut url = http.endpoint("v1/files/retrieve");
             url.query_pairs_mut().append_pair("file_id", &file);
             let detail = http.poll(url, Auth::Bearer, id).await?;
-            check(http, &detail, Some(id))?;
+            check(http, &detail, Some(id)).map_err(|e| e.with_job(id))?;
             let download = detail
                 .pointer("/file/download_url")
                 .or(detail.get("download_url"))

@@ -93,7 +93,7 @@ pub mod util;
 pub mod workflow;
 
 pub use attention::{ATTENTION_STATUS_PENDING, ATTENTION_STATUS_RESOLVED, SqliteAttentionQueue};
-pub use budget::{account_budget_at, check_account_budget, check_account_budget_at, record_account_spend, set_account_circuit_breaker};
+pub use budget::{account_budget_at, account_budgets_at, check_account_budget, check_account_budget_at, record_account_spend, set_account_circuit_breaker};
 pub use playbooks::{
     MethodStepDiff, StepChange, diff_method_versions, publish_method_version, rollback_method_version,
     seed_playbook_defaults,

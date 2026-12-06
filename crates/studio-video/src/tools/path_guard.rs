@@ -1,5 +1,8 @@
 //! Canonical workspace paths and the host's set of protected session roots.
 
+mod verified;
+pub(crate) use verified::{VerifiedDir, file_identity, open_regular, verify_open};
+
 use super::{Result, ToolError};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -232,9 +235,23 @@ pub fn resolve_safe_workspace_path(
     root: impl AsRef<Path>,
     target: impl AsRef<Path>,
 ) -> Result<WorkspacePath> {
-    let root = root.as_ref();
+    resolve_workspace_path(root.as_ref(), target.as_ref(), false)
+}
+
+pub(crate) fn resolve_workspace_parent(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty() {
+        return workspace_root(root);
+    }
+    Ok(resolve_workspace_path(root, relative, true)?.abs_path)
+}
+
+fn resolve_workspace_path(
+    root: &Path,
+    target: &Path,
+    parent_directory: bool,
+) -> Result<WorkspacePath> {
     let real_root = workspace_root(root)?;
-    let target = checked_spelling(target.as_ref())?;
+    let target = checked_spelling(target)?;
     let relative: PathBuf = if target.is_absolute() {
         if !resolve_canonical_path(&target)?.starts_with(&real_root) {
             return Err(unsafe_path(&target));
@@ -267,7 +284,7 @@ pub fn resolve_safe_workspace_path(
             reject_hidden(&inside)?;
         }
     }
-    if lstat(&real_root.join(&relative))?.is_some_and(|s| is_link(&s)) {
+    if !parent_directory && lstat(&real_root.join(&relative))?.is_some_and(|s| is_link(&s)) {
         return Err(unsafe_path(&relative));
     }
     // The shared guard checks containment after resolving each existing component.
@@ -277,7 +294,9 @@ pub fn resolve_safe_workspace_path(
     } else {
         resolve_canonical_path(real_root.join(&relative))?
     };
-    if !is_within_normalized(&real_root, &abs_path) || same(&real_root, &abs_path) {
+    if !is_within_normalized(&real_root, &abs_path)
+        || (!parent_directory && same(&real_root, &abs_path))
+    {
         return Err(unsafe_path(&relative));
     }
     let rel: PathBuf = abs_path

@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import type {
   CodeProjectGroup,
   LeftRailFixture,
@@ -82,6 +83,8 @@ export function LeftRail({
   onNewVideoProject,
   onNewWorktree,
 }: LeftRailProps) {
+  const expandedSet = useMemo(() => new Set(expandedProjectIds), [expandedProjectIds]);
+
   return (
     <aside className={`left-rail ${compact ? 'is-rail-compact' : ''}`} aria-label="公司导航">
       <div className="left-scroll">
@@ -158,7 +161,7 @@ export function LeftRail({
           </div>
 
           {fixture.codeProjects.map((group) => {
-            const expanded = expandedProjectIds.includes(group.id);
+            const expanded = expandedSet.has(group.id);
             return (
               <div className="project-group" key={group.id}>
                 <button

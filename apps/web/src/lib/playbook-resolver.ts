@@ -1,3 +1,7 @@
+/**
+ * Unified Playbook × Role × Pool four-level inheritance resolver and version differ.
+ * Resolution order: global -> workspace/account (priority + account tie-break) -> method -> run.
+ */
 import type {
   BindingSource, MethodVersion, ProfileBinding, ProfileTierId, ResolvedRoleBinding,
   ResolveRoleRequest, RoleOverrideSpec, RoleProfile, Sandbox, UnifiedMethod,
@@ -46,11 +50,42 @@ export const BUILTIN_ROLE_PROFILES: readonly RoleProfile[] = (
   id, display_name: TIER_NAMES[id], bindings: roles.map((role) => profileBinding(role, id)),
 }));
 
+type ProfileBindingIndex = Map<ProfileTierId, Map<string, ProfileBinding>>;
+
+function buildProfileIndex(profiles: readonly RoleProfile[]): ProfileBindingIndex {
+  const index: ProfileBindingIndex = new Map();
+  for (const profile of profiles) {
+    const byRole = new Map<string, ProfileBinding>();
+    for (const binding of profile.bindings) {
+      byRole.set(binding.role_id, binding);
+    }
+    index.set(profile.id, byRole);
+  }
+  return index;
+}
+
+const BUILTIN_PROFILE_INDEX = buildProfileIndex(BUILTIN_ROLE_PROFILES);
+
+function findOverrideForRole(
+  overrides: readonly RoleOverrideSpec[] | undefined,
+  roleId: string,
+): RoleOverrideSpec | undefined {
+  if (!overrides || overrides.length === 0) return undefined;
+  for (const item of overrides) {
+    if (item.role_id === roleId) return item;
+  }
+  return undefined;
+}
+
 export function resolveRoleBinding(
   request: ResolveRoleRequest, profiles: readonly RoleProfile[] = BUILTIN_ROLE_PROFILES,
 ): ResolvedRoleBinding {
+  const profileIndex = profiles === BUILTIN_ROLE_PROFILES
+    ? BUILTIN_PROFILE_INDEX
+    : buildProfileIndex(profiles);
+
   const fromTier = (tier: ProfileTierId) => {
-    const base = profiles.find((p) => p.id === tier)?.bindings.find((b) => b.role_id === request.role_id);
+    const base = profileIndex.get(tier)?.get(request.role_id);
     if (!base) throw new Error(`档位 ${tier} 缺少职责 ${request.role_id}`);
     return { ...base, fallback_pool_ids: [...base.fallback_pool_ids], tier_id: tier };
   };
@@ -76,9 +111,9 @@ export function resolveRoleBinding(
     (a.priority ?? 0) - (b.priority ?? 0) || Number(a.kind === 'account') - Number(b.kind === 'account'));
   for (const { kind, tier_id, role_overrides } of scopes) {
     apply({ role_id: request.role_id, tier_id }, kind);
-    apply(role_overrides?.find((o) => o.role_id === request.role_id), kind);
+    apply(findOverrideForRole(role_overrides, request.role_id), kind);
   }
-  apply(request.method?.role_overrides.find((o) => o.role_id === request.role_id), 'method');
+  apply(findOverrideForRole(request.method?.role_overrides, request.role_id), 'method');
   apply(request.run_override, 'run');
   return binding;
 }

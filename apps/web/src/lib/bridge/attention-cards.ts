@@ -1,0 +1,215 @@
+/**
+ * Pure mapper converting pending kernel AttentionItems into CEO approval cards.
+ * Exit Gate #5: `ambiguous_alert` cards never expose retry or pool-switching labels.
+ */
+import type { AttentionItem } from '../../contracts/os.ts';
+import type { SpaceId } from '../workspace-fixtures.ts';
+import type { CeoApprovalCard } from './types.ts';
+
+function formatWaitedAge(createdAtMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - createdAtMs) / 1000));
+  if (diffSec < 60) return `已等待 ${diffSec}s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `已等待 ${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  return `已等待 ${diffHr}h`;
+}
+
+function studioDisplayMeta(studioId: string): {
+  department: string;
+  space: SpaceId;
+  spaceLabel: string;
+} {
+  if (studioId === 'code') {
+    return { department: '代码开发', space: 'code', spaceLabel: '前往代码工作台' };
+  }
+  return { department: '视频生产', space: 'video', spaceLabel: '前往视频画布' };
+}
+
+function readPayloadString(payload: Record<string, unknown>, keys: string[]): string | null {
+  for (const key of keys) {
+    const val = payload[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+const INTERESTING_PAYLOAD_KEYS = [
+  'driver_id',
+  'pool_id',
+  'endpoint_id',
+  'job_id',
+  'job',
+  'node_id',
+  'worktree',
+  'from_phase',
+  'to_phase',
+] as const;
+
+function formatPayloadCommand(item: AttentionItem): string {
+  const payload =
+    item.payload_json && typeof item.payload_json === 'object' ? item.payload_json : {};
+  const parts: string[] = [`studio: ${item.studio_id}`, `thread: ${item.thread_id}`];
+  for (const key of INTERESTING_PAYLOAD_KEYS) {
+    const val = payload[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      parts.push(`${key}: ${val.trim()}`);
+    }
+  }
+  if (item.kind === 'ambiguous_alert') {
+    parts.push('state: ambiguous (fail-closed)');
+  }
+  return parts.join('  ·  ');
+}
+
+export function mapAttentionToApprovalCards(
+  items: AttentionItem[],
+  nowMs: number = Date.now(),
+): CeoApprovalCard[] {
+  const cards: CeoApprovalCard[] = [];
+  for (const item of items) {
+    if (item.status !== 'pending') continue;
+    const payload =
+      item.payload_json && typeof item.payload_json === 'object' ? item.payload_json : {};
+    const { department, space, spaceLabel } = studioDisplayMeta(item.studio_id);
+    const waitedLabel = `${formatWaitedAge(item.created_at_ms, nowMs)} · ${department}`;
+    const command = formatPayloadCommand(item);
+
+    if (item.kind === 'ambiguous_alert') {
+      const detail =
+        readPayloadString(payload, ['action', 'detail', 'reason']) ??
+        '已触发 fail-closed 熔断：严禁自动执行或切换算力池，请先在供应商控制台人工核对账单与任务状态后再确认处置。';
+      cards.push({
+        id: item.id,
+        kind: item.kind,
+        title: item.summary,
+        waitedLabel,
+        department,
+        reason: detail,
+        command,
+        primaryLabel: '确认已人工核对（已完成）',
+        primaryDecision: '已人工核对供应商状态并确认完成',
+        primaryResolution: {
+          approved: true,
+          verified: true,
+          outcome: 'human_verified_completed',
+        },
+        primarySpace: space,
+        spaceLabel,
+        secondaryLabel: '确认已人工核对（未生效作废）',
+        secondaryDecision: '已人工核对未生效并确认作废',
+        secondaryResolution: {
+          approved: false,
+          verified: true,
+          outcome: 'human_verified_void',
+        },
+      });
+      continue;
+    }
+
+    if (payload.gate === 'sop' || payload.gate === 'publish' || payload.gate === 'budget') {
+      const labels = {
+        sop: payload.action === 'rollback' ? '批准回滚' : '批准灰度',
+        publish: '批准发布排期',
+        budget: '批准预算调整',
+      };
+      const label = labels[payload.gate];
+      cards.push({
+        id: item.id,
+        kind: item.kind,
+        title: item.summary,
+        department,
+        waitedLabel,
+        reason: readPayloadString(payload, ['reason']) ?? item.summary,
+        command:
+          readPayloadString(payload, ['diff', 'method_id', 'account_id', 'project_id']) ?? command,
+        primaryLabel: label,
+        primaryDecision: label,
+        primaryResolution: { approved: true, gate: payload.gate },
+        secondaryLabel: '退回申请',
+        secondaryDecision: '已退回申请',
+        secondaryResolution: { approved: false },
+        primarySpace: payload.gate === 'sop' ? 'roles' : space,
+        spaceLabel: payload.gate === 'sop' ? '查看组织与做法' : spaceLabel,
+      });
+      continue;
+    }
+
+    if (item.kind === 'phase_gate') {
+      const fromPhase = readPayloadString(payload, ['from_phase']);
+      const toPhase = readPayloadString(payload, ['to_phase']);
+      const reason =
+        readPayloadString(payload, ['reason', 'detail']) ??
+        (fromPhase && toPhase
+          ? `阶段门禁待 CEO 确认放行：${fromPhase} → ${toPhase}`
+          : item.summary);
+      cards.push({
+        id: item.id,
+        kind: item.kind,
+        title: item.summary,
+        waitedLabel,
+        department,
+        reason,
+        command,
+        primaryLabel: '批准推进阶段',
+        primaryDecision: '已批准阶段门禁放行',
+        primaryResolution: { approved: true, decision: 'approve_phase_gate' },
+        primarySpace: space,
+        spaceLabel,
+        secondaryLabel: '退回修改',
+        secondaryDecision: '已退回当前阶段继续修订',
+        secondaryResolution: { approved: false, decision: 'reject_phase_gate' },
+      });
+      continue;
+    }
+
+    if (item.kind === 'merge_conflict') {
+      const worktree = readPayloadString(payload, ['worktree']);
+      const reason =
+        readPayloadString(payload, ['reason', 'detail']) ??
+        (worktree
+          ? `Worktree ${worktree} 存在合流冲突或人工审阅请求，需确认后继续。`
+          : item.summary);
+      cards.push({
+        id: item.id,
+        kind: item.kind,
+        title: item.summary,
+        waitedLabel,
+        department,
+        reason,
+        command,
+        primaryLabel: '确认已审阅并放行',
+        primaryDecision: '已审阅代码并批准合流',
+        primaryResolution: { approved: true, decision: 'approve_merge' },
+        primarySpace: space,
+        spaceLabel,
+        secondaryLabel: '暂缓合流',
+        secondaryDecision: '已标记暂缓合流待修改',
+        secondaryResolution: { approved: false, decision: 'defer_merge' },
+      });
+      continue;
+    }
+
+    const reason = readPayloadString(payload, ['reason', 'action', 'detail']) ?? item.summary;
+    cards.push({
+      id: item.id,
+      kind: item.kind,
+      title: item.summary,
+      waitedLabel,
+      department,
+      reason,
+      command,
+      primaryLabel: '批准放行',
+      primaryDecision: '已核对并批准放行',
+      primaryResolution: { approved: true, decision: 'approved' },
+      primarySpace: space,
+      spaceLabel,
+      secondaryLabel: '暂缓处理',
+      secondaryDecision: '已驳回并暂缓执行',
+      secondaryResolution: { approved: false, decision: 'rejected' },
+    });
+  }
+  return cards;
+}

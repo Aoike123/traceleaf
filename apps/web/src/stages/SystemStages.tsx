@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { McnAccount, PoolEndpoint, RoleProfile, RoleRoute, RoutingStrategy, UnifiedMethod } from '../contracts/os.ts';
 import type { CleanupItemFixture, RoleFixture } from '../lib/workspace-fixtures.ts';
 import { LegacyAssetsPanel, MethodLibrary, RoleProfilesPanel } from './PlaybookPanels.tsx';
@@ -26,6 +26,10 @@ export interface RolesStageProps {
 export function RolesStage({ roles, routes, onChangeRoute, poolOptions, profiles, accounts, methods, error, onChange }: RolesStageProps) {
   const [selected, setSelected] = useState<string | null>(null);
   const [tab, setTab] = useState('职责与档位');
+  const routeByRoleId = useMemo(
+    () => new Map(routes.map((r) => [r.role_id, r])),
+    [routes],
+  );
 
   return (
     <section className="space-view">
@@ -49,7 +53,7 @@ export function RolesStage({ roles, routes, onChangeRoute, poolOptions, profiles
           <details><summary className="section-title">常驻角色路由 · {roles.length}</summary>
           <ul className="session-list">
             {roles.map((role) => {
-              const route = routes.find((r) => r.role_id === role.roleId);
+              const route = routeByRoleId.get(role.roleId);
               const open = selected === role.id;
               return (
                 <li className="session-item" key={role.id}>
@@ -151,7 +155,18 @@ export function EnginesStage({
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
 
-  const pools = Array.from(new Set(endpoints.map((e) => e.pool_id)));
+  // Single-pass pool grouping & enabled count to avoid O(pools * endpoints) scans.
+  const { endpointsByPool, enabledCount } = useMemo(() => {
+    const grouped = new Map<string, PoolEndpoint[]>();
+    let enabled = 0;
+    for (const ep of endpoints) {
+      if (ep.enabled) enabled += 1;
+      const list = grouped.get(ep.pool_id);
+      if (list) list.push(ep);
+      else grouped.set(ep.pool_id, [ep]);
+    }
+    return { endpointsByPool: grouped, enabledCount: enabled };
+  }, [endpoints]);
 
   const submit = () => {
     if (!baseUrl.trim() || !model.trim()) return;
@@ -166,7 +181,7 @@ export function EnginesStage({
         <div className="detail-bar-inner">
           <span className="detail-bar-title">模型池</span>
           <span className="detail-bar-status num">
-            {endpoints.filter((e) => e.enabled).length}/{endpoints.length} 端点启用
+            {enabledCount}/{endpoints.length} 端点启用
           </span>
         </div>
       </div>
@@ -190,7 +205,7 @@ export function EnginesStage({
             </button>
           </div>
 
-          {pools.map((poolId) => (
+          {Array.from(endpointsByPool.entries()).map(([poolId, poolEndpoints]) => (
             <div key={poolId}>
               <div className="sec-row-head" style={{ marginBottom: 6 }}>
                 <span>{poolId}</span>
@@ -209,9 +224,7 @@ export function EnginesStage({
                 </span>
               </div>
               <div className="matrix-grid">
-                {endpoints
-                  .filter((e) => e.pool_id === poolId)
-                  .map((ep) => {
+                {poolEndpoints.map((ep) => {
                     const cooling = !!ep.cooldown_until_ms && ep.cooldown_until_ms > Date.now();
                     return (
                       <div className="endpoint-card" key={ep.id}>
@@ -279,10 +292,16 @@ export interface CleanupStageProps {
 }
 
 export function CleanupStage({ items, cleanedIds, onClean }: CleanupStageProps) {
-  const remaining = items.filter((i) => !cleanedIds.includes(i.id));
-  const freedMb = items
-    .filter((i) => cleanedIds.includes(i.id))
-    .reduce((sum, i) => sum + i.bytesMb, 0);
+  const cleanedSet = useMemo(() => new Set(cleanedIds), [cleanedIds]);
+  const { remainingMb, freedMb } = useMemo(() => {
+    let remaining = 0;
+    let freed = 0;
+    for (const item of items) {
+      if (cleanedSet.has(item.id)) freed += item.bytesMb;
+      else remaining += item.bytesMb;
+    }
+    return { remainingMb: remaining, freedMb: freed };
+  }, [items, cleanedSet]);
 
   return (
     <section className="space-view">
@@ -290,7 +309,7 @@ export function CleanupStage({ items, cleanedIds, onClean }: CleanupStageProps) 
         <div className="detail-bar-inner">
           <span className="detail-bar-title">清理与缓存</span>
           <span className="detail-bar-status num">
-            可释放 {remaining.reduce((s, i) => s + i.bytesMb, 0)} MB
+            可释放 {remainingMb} MB
             {freedMb > 0 ? ` · 已释放 ${freedMb} MB` : ''}
           </span>
         </div>
@@ -299,7 +318,7 @@ export function CleanupStage({ items, cleanedIds, onClean }: CleanupStageProps) 
         <div className="detail-stream-col">
           <ul className="session-list">
             {items.map((item) => {
-              const done = cleanedIds.includes(item.id);
+              const done = cleanedSet.has(item.id);
               return (
                 <li className="session-item" key={item.id}>
                   <div className="session-row" style={{ cursor: 'default' }}>

@@ -1,3 +1,5 @@
+//! Role bindings and versioned SOP catalog reads share one database snapshot per request.
+
 use crate::{
     Account, DbError, OsDb, RoleProfile, ScopeRoleBinding, SopMethod, SopMethodVersion, select_rows,
 };
@@ -46,6 +48,16 @@ impl OsDb {
             "SELECT * FROM role_profiles WHERE role_id=?1 ORDER BY tier",
             [role_id],
             RoleProfile::read,
+        )
+    }
+
+    /// List all role tiers in display order with their resolved endpoint pool, in one read.
+    pub fn role_profiles_with_pools(&self) -> Result<Vec<(RoleProfile, Option<String>)>, DbError> {
+        self.select(
+            "SELECT p.*, e.pool_id FROM role_profiles p LEFT JOIN pool_endpoints e
+            ON e.id=p.pool_endpoint_id ORDER BY p.role_id, p.tier",
+            [],
+            |row| Ok((RoleProfile::read(row)?, row.get("pool_id")?)),
         )
     }
 
@@ -154,6 +166,62 @@ impl OsDb {
             [method_id],
             SopMethodVersion::read,
         )
+    }
+
+    /// Load heads and their ordered revisions in the same SQLite read snapshot.
+    pub fn sop_catalog(
+        &self,
+        method_id: Option<&str>,
+    ) -> Result<Vec<(SopMethod, Vec<SopMethodVersion>)>, DbError> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let (heads, versions) = if let Some(id) = method_id {
+                (
+                    select_rows(
+                        &tx,
+                        "SELECT * FROM sop_methods WHERE id=?1",
+                        [id],
+                        SopMethod::read,
+                    )?,
+                    select_rows(
+                        &tx,
+                        "SELECT * FROM sop_method_versions WHERE method_id=?1 ORDER BY version_num",
+                        [id],
+                        SopMethodVersion::read,
+                    )?,
+                )
+            } else {
+                (
+                    select_rows(
+                        &tx,
+                        "SELECT * FROM sop_methods ORDER BY studio_id, title, id",
+                        [],
+                        SopMethod::read,
+                    )?,
+                    select_rows(
+                        &tx,
+                        "SELECT * FROM sop_method_versions ORDER BY method_id, version_num",
+                        [],
+                        SopMethodVersion::read,
+                    )?,
+                )
+            };
+            tx.commit()?;
+            let mut grouped = std::collections::HashMap::<_, Vec<_>>::new();
+            for version in versions {
+                grouped
+                    .entry(version.method_id.clone())
+                    .or_default()
+                    .push(version);
+            }
+            Ok(heads
+                .into_iter()
+                .map(|head| {
+                    let versions = grouped.remove(&head.id).unwrap_or_default();
+                    (head, versions)
+                })
+                .collect())
+        })
     }
 
     pub fn next_sop_method_version(&self, id: &str) -> Result<i64, DbError> {

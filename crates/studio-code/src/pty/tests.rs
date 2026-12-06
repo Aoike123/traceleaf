@@ -1,0 +1,168 @@
+use super::*;
+
+fn temp_cwd(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "meridian-pty-{tag}-{}-{}",
+        std::process::id(),
+        crate::worktree::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn rejects_empty_and_nul_program() {
+    let cwd = temp_cwd("bad");
+    let mut spec = PtySpawnSpec::new("", &cwd);
+    assert!(CommandPtyRunner::new().run(&spec).is_err());
+
+    spec.program = "a\0b".to_string();
+    assert!(CommandPtyRunner::new().run(&spec).is_err());
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn backend_reports_its_identity() {
+    let runner = CommandPtyRunner::new();
+    assert_eq!(runner.id(), "command-pipes");
+    assert!(!runner.allocates_pty());
+    assert_eq!(runner.live_sessions(), 0);
+}
+
+#[test]
+fn missing_binary_is_a_process_error() {
+    let cwd = temp_cwd("missing");
+    let spec = PtySpawnSpec::new("meridian-definitely-not-a-real-binary", &cwd);
+    let err = CommandPtyRunner::new().run(&spec).unwrap_err();
+    assert_eq!(err.kind(), "process_failed");
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn kill_unknown_session_is_not_found() {
+    let err = CommandPtyRunner::new()
+        .kill("pty-does-not-exist")
+        .unwrap_err();
+    assert_eq!(err.kind(), "not_found");
+}
+
+#[test]
+fn ensure_cwd_validates() {
+    let cwd = temp_cwd("cwd");
+    assert!(ensure_cwd(&cwd).is_ok());
+    assert_eq!(
+        ensure_cwd(&cwd.join("nope")).unwrap_err().kind(),
+        "not_found"
+    );
+    let file = cwd.join("f.txt");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(ensure_cwd(&file).unwrap_err().kind(), "invalid_argument");
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn drain_events_times_out_on_empty_channel() {
+    let (_tx, rx) = mpsc::channel::<PtyEvent>();
+    let (_out, _err, code, timed_out) = drain_events(&rx, Duration::from_millis(20));
+    assert!(timed_out);
+    assert_eq!(code, None);
+}
+
+#[test]
+fn drain_events_collects_until_exit() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(PtyEvent::Stdout("hello ".into())).unwrap();
+    tx.send(PtyEvent::Stderr("warn".into())).unwrap();
+    tx.send(PtyEvent::Exit(Some(0))).unwrap();
+    let (out, err, code, timed_out) = drain_events(&rx, Duration::from_secs(2));
+    assert_eq!(out, "hello ");
+    assert_eq!(err, "warn");
+    assert_eq!(code, Some(0));
+    assert!(!timed_out);
+}
+
+#[test]
+fn default_shell_has_command_flag() {
+    let (program, args) = default_shell();
+    assert!(!program.is_empty());
+    assert_eq!(args.len(), 1);
+}
+
+#[test]
+fn output_json_shape() {
+    let out = PtyOutput {
+        ok: true,
+        code: Some(0),
+        stdout: "x".into(),
+        stderr: String::new(),
+        timed_out: false,
+        truncated: false,
+        duration_ms: 3,
+        pty_allocated: false,
+    };
+    let v = out.to_json();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["code"], 0);
+    assert_eq!(v["duration_ms"], 3);
+    assert_eq!(v["pty_allocated"], false);
+}
+
+#[test]
+fn descendant_holding_pipes_is_terminated_at_the_original_deadline() {
+    const NAME: &str =
+        "pty::tests::descendant_holding_pipes_is_terminated_at_the_original_deadline";
+    const STAGE: &str = "MERIDIAN_PIPE_TEST_STAGE";
+    let exe = std::env::current_exe().unwrap();
+    match std::env::var(STAGE).as_deref() {
+        Ok("parent") => {
+            // The leader exits immediately. Its child retains both inherited pipes.
+            Command::new(&exe)
+                .args(["--exact", NAME, "--nocapture"])
+                .env(STAGE, "descendant")
+                .spawn()
+                .unwrap();
+            return;
+        }
+        Ok("descendant") => {
+            std::fs::write("ready", b"ready").unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(6) && !Path::new("continue").exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write("survived", b"alive").unwrap();
+            return;
+        }
+        _ => {}
+    }
+    let cwd = temp_cwd("tree");
+    let mut spec = PtySpawnSpec::new(exe.to_str().unwrap(), &cwd)
+        .with_args(["--exact", NAME, "--nocapture"])
+        .with_timeout(Duration::from_millis(1500));
+    spec.env.push((STAGE.into(), "parent".into()));
+    let out = CommandPtyRunner::new().run(&spec).unwrap();
+    assert!(
+        cwd.join("ready").is_file(),
+        "descendant did not start: {out:?}"
+    );
+    assert!(out.timed_out && !out.ok);
+    assert!(
+        out.duration_ms < 3500,
+        "pipe drain exceeded deadline: {out:?}"
+    );
+    std::fs::write(cwd.join("continue"), b"resume").unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !cwd.join("survived").exists(),
+        "descendant survived timeout"
+    );
+    std::fs::remove_dir_all(cwd).unwrap();
+}
+
+#[test]
+fn truncation_cap_is_enforced() {
+    let mut capture = Capture::default();
+    capture.append(b"abcdef", 3);
+    let (text, truncated) = capture.take();
+    assert_eq!(text, "abc");
+    assert!(truncated);
+}

@@ -5,17 +5,22 @@
 //! external `data_dir`, never inside `project_root` or any `.meridian`/`.vw`
 //! path segment inside `project_root`.
 
-use crate::project::store::{
-    StoreError, TargetLockMap, atomic_write_json, read_json, read_json_or_default,
-};
+mod cursor;
+mod payload;
+#[cfg(test)]
+mod tests;
+
+use payload::{StagingDir, check_destination, compute_size, move_with_fallback, remove_payload};
+
+use crate::project::store::{StoreError, TargetLockMap, atomic_write_json, read_json};
 use crate::tools::path_guard::{
-    RegisteredProjectRoots, is_link, no_symlinks, resolve_canonical_path,
-    resolve_safe_workspace_path,
+    RegisteredProjectRoots, checked_spelling, is_link, no_symlinks, resolve_canonical_path,
+    resolve_safe_workspace_path, resolve_workspace_parent,
 };
 use os_core::OsError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, Metadata};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +62,49 @@ impl From<OsError> for TrashError {
     fn from(value: OsError) -> Self {
         Self::UnsafePath(value.to_string())
     }
+}
+
+impl From<crate::tools::ToolError> for TrashError {
+    fn from(error: crate::tools::ToolError) -> Self {
+        match error {
+            crate::tools::ToolError::Io(e) => Self::Io(e),
+            other => Self::UnsafePath(other.to_string()),
+        }
+    }
+}
+
+/// Under both index locks, keep the old bytes available for a rename-only rollback.
+fn install_index<T>(
+    stage: &StagingDir,
+    target: &Path,
+    install: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+    next: impl FnOnce() -> Result<T, TrashError>,
+) -> Result<T, TrashError> {
+    let staged = stage.path.join(target.file_name().unwrap());
+    let backup = staged.with_extension("previous");
+    let existed = match fs::copy(target, &backup) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    install(&staged, target)?;
+    let result = next();
+    if let Err(cause) = &result {
+        let rollback = if existed {
+            fs::rename(&backup, target)
+        } else {
+            fs::remove_file(target)
+        };
+        if let Err(error) = rollback {
+            stage.keep.set(true);
+            return Err(TrashError::CorruptLedger(format!(
+                "{cause}; could not restore {}: {error}; saved indexes at {}",
+                target.display(),
+                stage.path.display()
+            )));
+        }
+    }
+    result
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,123 +452,19 @@ impl ManagedTrashStore {
         Ok(())
     }
 
-    /// Reads the current monotonic deletion cursor (`deletions.json`).
-    pub fn read_deletion_cursor(&self) -> Result<DeletionCursor, TrashError> {
-        let _guard = self.locks.lock(&self.deletion_cursor_path())?;
-        self.read_deletion_cursor_unlocked()
-    }
-
-    fn read_deletion_cursor_unlocked(&self) -> Result<DeletionCursor, TrashError> {
-        self.check_storage()?;
-        let path = self.deletion_cursor_path();
-        if !path.exists() {
-            return Ok(DeletionCursor::default());
-        }
-        let cursor: DeletionCursor = read_json_or_default(&path)?;
-        if cursor.deletion_epoch == 0 && !cursor.deleted_paths.is_empty() {
-            return Err(TrashError::CorruptLedger(
-                "deletion cursor has paths with epoch 0".to_string(),
-            ));
-        }
-        Ok(cursor)
-    }
-
-    /// Returns paths deleted after `before_epoch`, marking `history_incomplete`
-    /// if the bounded history window (`64` epochs) has been exceeded.
-    pub fn read_deletion_cursor_since(
-        &self,
-        before_epoch: u64,
-    ) -> Result<DeletionCursorSince, TrashError> {
-        let cursor = self.read_deletion_cursor()?;
-        if before_epoch >= cursor.deletion_epoch {
-            return Ok(DeletionCursorSince {
-                deletion_epoch: cursor.deletion_epoch,
-                deleted_paths: Vec::new(),
-                transaction: cursor.transaction,
-                history_incomplete: false,
-            });
-        }
-        let rows: Vec<DeletionRecord> = if cursor.history.is_empty() {
-            vec![DeletionRecord {
-                deletion_epoch: cursor.deletion_epoch,
-                deleted_paths: cursor.deleted_paths.clone(),
-            }]
-        } else {
-            cursor.history.clone()
-        };
-        let mut seen = HashSet::new();
-        let mut deleted_paths = Vec::new();
-        for row in rows.iter().filter(|r| r.deletion_epoch > before_epoch) {
-            for p in &row.deleted_paths {
-                if seen.insert(p.clone()) {
-                    deleted_paths.push(p.clone());
-                }
-            }
-        }
-        let oldest_epoch = rows.first().map(|r| r.deletion_epoch).unwrap_or(0);
-        let history_incomplete = before_epoch + 1 < oldest_epoch;
-        Ok(DeletionCursorSince {
-            deletion_epoch: cursor.deletion_epoch,
-            deleted_paths,
-            transaction: cursor.transaction,
-            history_incomplete,
-        })
-    }
-
-    fn advance_deletion_cursor_unlocked(
-        &self,
-        transaction: &str,
-        deleted_paths: &[String],
-    ) -> Result<DeletionCursor, TrashError> {
-        if deleted_paths.is_empty() {
-            return self.read_deletion_cursor_unlocked();
-        }
-        let prev = self.read_deletion_cursor_unlocked()?;
-        if prev.transaction.as_deref() == Some(transaction) {
-            return Ok(prev);
-        }
-        let mut unique = Vec::new();
-        let mut seen = HashSet::new();
-        for p in deleted_paths {
-            if !p.is_empty() && seen.insert(p.clone()) {
-                unique.push(p.clone());
-            }
-        }
-        let next_epoch = prev.deletion_epoch + 1;
-        let next_record = DeletionRecord {
-            deletion_epoch: next_epoch,
-            deleted_paths: unique.clone(),
-        };
-        let mut history = if !prev.history.is_empty() {
-            prev.history
-        } else if prev.deletion_epoch > 0 {
-            vec![DeletionRecord {
-                deletion_epoch: prev.deletion_epoch,
-                deleted_paths: prev.deleted_paths,
-            }]
-        } else {
-            Vec::new()
-        };
-        history.push(next_record);
-        if history.len() > DELETION_HISTORY_LIMIT {
-            let drain_count = history.len() - DELETION_HISTORY_LIMIT;
-            history.drain(0..drain_count);
-        }
-        let next = DeletionCursor {
-            deletion_epoch: next_epoch,
-            deleted_paths: unique,
-            transaction: Some(transaction.to_string()),
-            history,
-        };
-        fs::create_dir_all(&self.state_dir)?;
-        atomic_write_json(&self.deletion_cursor_path(), &next)?;
-        Ok(next)
-    }
-
     /// Soft-deletes a project file or directory by moving (or copying + unlinking
     /// across volumes) into external `data_dir`, recording it in `trash-meta.json`,
     /// and advancing `deletions.json`.
     pub fn soft_delete(&self, rel_path: &str, actor: &str) -> Result<TrashEntry, TrashError> {
+        self.soft_delete_using(rel_path, actor, |staged, target| fs::rename(staged, target))
+    }
+
+    fn soft_delete_using(
+        &self,
+        rel_path: &str,
+        actor: &str,
+        install: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<TrashEntry, TrashError> {
         let _roots = self.external_storage()?;
         let rel = normalize_rel_posix(rel_path)?;
         let source = resolve_safe_workspace_path(&self.project_root, &rel)
@@ -551,11 +495,10 @@ impl ManagedTrashStore {
         let _cursor_guard = self.locks.lock(&self.deletion_cursor_path())?;
 
         let mut ledger = self.read_ledger_unlocked()?;
-        self.read_deletion_cursor_unlocked()?;
+        let cursor = self.next_deletion_cursor(&id, std::slice::from_ref(&rel))?;
         let payload_root = self.payload_dir();
         fs::create_dir_all(&payload_root)?;
         let payload_dst = payload_root.join(&id);
-        move_with_fallback(&source, &payload_dst, is_dir)?;
 
         let entry = TrashEntry {
             id: id.clone(),
@@ -573,8 +516,15 @@ impl ManagedTrashStore {
         };
 
         ledger.items.push(entry.clone());
-        self.write_ledger_unlocked(&ledger)?;
-        self.advance_deletion_cursor_unlocked(&id, &[rel])?;
+        let stage = StagingDir::new(&self.state_dir)?;
+        atomic_write_json(&stage.path.join(TRASH_META_FILE), &ledger)?;
+        atomic_write_json(&stage.path.join(DELETION_CURSOR_FILE), &cursor)?;
+        self.check_storage()?;
+        install_index(&stage, &self.trash_meta_path(), &install, || {
+            install_index(&stage, &self.deletion_cursor_path(), &install, || {
+                move_with_fallback(&source, &payload_dst, false)
+            })
+        })?;
 
         Ok(entry)
     }
@@ -593,6 +543,15 @@ impl ManagedTrashStore {
 
     /// Restores a soft-deleted entry back into `project_root` if the destination is unoccupied.
     pub fn restore(&self, id: &str) -> Result<TrashEntry, TrashError> {
+        self.restore_with_overwrite(id, false)
+    }
+
+    /// With explicit overwrite, replace the destination directory entry by rename.
+    pub fn restore_with_overwrite(
+        &self,
+        id: &str,
+        overwrite: bool,
+    ) -> Result<TrashEntry, TrashError> {
         let _roots = self.external_storage()?;
         if !is_valid_trash_id(id) {
             return Err(TrashError::InvalidTrashId(id.to_string()));
@@ -607,29 +566,31 @@ impl ManagedTrashStore {
         let entry = ledger.items[pos].clone();
 
         let rel = normalize_rel_posix(&entry.relative_path)?;
-        let dest = resolve_safe_workspace_path(&self.project_root, &rel)
-            .map_err(|e| TrashError::UnsafePath(e.to_string()))?
-            .abs_path;
-        if dest.symlink_metadata().is_ok() {
-            return Err(TrashError::Conflict(format!(
-                "restore target already exists: `{rel}`"
-            )));
-        }
+        let relative = checked_spelling(Path::new(&rel))?;
+        let parent = resolve_workspace_parent(&self.project_root, relative.parent().unwrap())?;
+        let dest = parent.join(relative.file_name().unwrap());
+        check_destination(&dest, overwrite)?;
 
         let payload_src = self.payload_dir().join(&entry.id);
         no_symlinks(&payload_src).map_err(|e| TrashError::UnsafePath(e.to_string()))?;
-        if !payload_src.exists() {
+        if fs::symlink_metadata(&payload_src)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
             return Err(TrashError::NotFound(format!(
                 "missing trash payload for `{id}`"
             )));
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        move_with_fallback(&payload_src, &dest, entry.is_dir)?;
-
+        no_symlinks(&parent)?;
+        fs::create_dir_all(&parent)?;
         ledger.items.remove(pos);
-        self.write_ledger_unlocked(&ledger)?;
+        let stage = StagingDir::new(&self.state_dir)?;
+        atomic_write_json(&stage.path.join(TRASH_META_FILE), &ledger)?;
+        install_index(
+            &stage,
+            &self.trash_meta_path(),
+            &|from, to| fs::rename(from, to),
+            || move_with_fallback(&payload_src, &dest, overwrite),
+        )?;
         Ok(entry)
     }
 
@@ -676,87 +637,4 @@ impl ManagedTrashStore {
         }
         Ok(purged)
     }
-}
-
-fn remove_payload(path: &Path, is_dir_hint: bool) -> Result<(), TrashError> {
-    match path.symlink_metadata() {
-        Ok(meta) => {
-            if meta.is_dir() || is_dir_hint {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(TrashError::Io(err)),
-    }
-    Ok(())
-}
-
-fn compute_size(path: &Path, meta: &Metadata) -> Result<u64, TrashError> {
-    if meta.is_file() {
-        return Ok(meta.len());
-    }
-    if !meta.is_dir() {
-        return Ok(0);
-    }
-    let mut total = 0u64;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let child_meta = entry.metadata()?;
-        total = total.saturating_add(compute_size(&entry.path(), &child_meta)?);
-    }
-    Ok(total)
-}
-
-fn move_with_fallback(src: &Path, dst: &Path, is_dir: bool) -> Result<(), TrashError> {
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_rename_err) => {
-            let tmp_dst = dst.with_extension("staging");
-            if tmp_dst.exists() {
-                if tmp_dst.is_dir() {
-                    fs::remove_dir_all(&tmp_dst)?;
-                } else {
-                    fs::remove_file(&tmp_dst)?;
-                }
-            }
-            if is_dir {
-                copy_dir_recursive(src, &tmp_dst)?;
-                fs::rename(&tmp_dst, dst)?;
-                fs::remove_dir_all(src)?;
-            } else {
-                fs::copy(src, &tmp_dst)?;
-                fs::rename(&tmp_dst, dst)?;
-                fs::remove_file(src)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), TrashError> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            return Err(TrashError::UnsafePath(format!(
-                "refusing to copy symlink `{}`",
-                entry.path().display()
-            )));
-        }
-        let child_src = entry.path();
-        let child_dst = dst.join(entry.file_name());
-        if ft.is_dir() {
-            copy_dir_recursive(&child_src, &child_dst)?;
-        } else {
-            fs::copy(&child_src, &child_dst)?;
-        }
-    }
-    Ok(())
 }

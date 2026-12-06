@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use os_db::{
     DbError, OsDb,
-    rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params},
+    rusqlite::{Connection, Transaction, TransactionBehavior, params},
 };
 
 use crate::router::{AmbiguousAlert, EndpointHealth, EndpointStatus};
@@ -175,30 +175,26 @@ pub(crate) fn initialize_ambiguities(db: &OsDb) -> Result<(), PoolError> {
                    AND NOT EXISTS (SELECT 1 FROM attention_queue a WHERE a.kind='ambiguous_alert'
                        AND a.status <> 'resolved' AND json_extract(a.payload_json, '$.job_id')=telemetry_media_jobs.job_id);
             END;")?;
-        // Older ledger entries can predate the durable inbox.
-        let mut statement = tx.prepare(
-            "SELECT 'ambiguous-' || lower(hex(randomblob(16))), job_id, pool_id, endpoint_id, created_at_ms
-             FROM telemetry_media_jobs m WHERE status='ambiguous' AND NOT EXISTS (
-                 SELECT 1 FROM attention_queue a WHERE a.kind='ambiguous_alert' AND a.status <> 'resolved'
-                   AND json_extract(a.payload_json, '$.job_id')=m.job_id)",
-        )?;
-        let orphans = statement
-            .query_map([], |row| {
-                Ok(AmbiguousAlert {
-                    alert_id: row.get(0)?,
-                    job_id: row.get(1)?,
-                    pool_id: row.get(2)?,
-                    endpoint_id: row.get(3)?,
-                    created_at_ms: row.get(4)?,
-                    detail: "Unresolved upstream media job".into(),
-                    resolved: false,
-                    resolved_at_ms: None,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for alert in orphans {
-            insert_alert(tx, &alert)?;
-        }
+        // Build the set of open job IDs once per statement. Both inserts share
+        // the writer transaction, so an orphan cannot be acknowledged between them.
+        const ORPHANS: &str = "WITH orphans AS (
+            SELECT m.*, m.rowid AS ledger_row FROM telemetry_media_jobs m
+            WHERE status='ambiguous' AND m.job_id NOT IN (
+                SELECT json_extract(payload_json,'$.job_id') FROM attention_queue
+                WHERE kind='ambiguous_alert' AND status <> 'resolved'
+                AND json_extract(payload_json,'$.job_id') IS NOT NULL))";
+        tx.execute(&format!("{ORPHANS}
+            INSERT INTO threads (id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
+            SELECT 'os-pool:media-inbox:' || workspace_id, workspace_id, studio_id, 'ceo', 'Media alerts',
+                '{{}}', 'idle', created_at_ms, created_at_ms FROM orphans WHERE thread_id IS NULL ORDER BY ledger_row
+            ON CONFLICT(id) DO NOTHING"), [])?;
+        tx.execute(&format!("{ORPHANS}
+            INSERT INTO attention_queue (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+            SELECT 'ambiguous-' || lower(hex(randomblob(16))), studio_id, workspace_id,
+                coalesce(thread_id, 'os-pool:media-inbox:' || workspace_id), 'ambiguous_alert', 3,
+                'Media job ' || job_id || ': Unresolved upstream media job',
+                json_object('job_id',job_id,'pool_id',pool_id,'endpoint_id',endpoint_id,'detail','Unresolved upstream media job'),
+                'pending', created_at_ms FROM orphans ORDER BY ledger_row"), [])?;
         Ok(())
     })
 }
@@ -232,29 +228,55 @@ pub(crate) fn open_ambiguities(db: &OsDb) -> Result<Vec<AmbiguousAlert>, PoolErr
     .map_err(storage)
 }
 
-pub(crate) fn resolution_time(db: &OsDb, id: &str) -> Result<Option<Option<i64>>, PoolError> {
+// Leave room for the timestamp even on SQLite builds with a 999-variable limit.
+const ALERT_BATCH: usize = 500;
+
+fn placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(crate) fn resolution_times(
+    db: &OsDb,
+    ids: &[&str],
+) -> Result<std::collections::HashMap<String, Option<i64>>, PoolError> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
     db.with_conn(|conn| {
-        let stamp = conn
-            .query_row(
-                "SELECT resolved_at_ms FROM attention_queue
-              WHERE id = ?1 AND kind = 'ambiguous_alert' AND status = 'resolved'",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(stamp)
+        let mut stamps = std::collections::HashMap::new();
+        for chunk in ids.chunks(ALERT_BATCH) {
+            let sql = format!(
+                "SELECT id, resolved_at_ms FROM attention_queue
+                WHERE kind='ambiguous_alert' AND status='resolved' AND id IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            for row in stmt.query_map(os_db::rusqlite::params_from_iter(chunk), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })? {
+                let (id, at) = row?;
+                stamps.insert(id, at);
+            }
+        }
+        Ok(stamps)
     })
     .map_err(storage)
 }
 
 pub(crate) fn resolve_ambiguities(db: &OsDb, ids: &[String], now: i64) -> Result<(), PoolError> {
+    use os_db::rusqlite::{ToSql, params_from_iter};
     write(db, |tx| {
-        let mut statement = tx.prepare(
-            "UPDATE attention_queue SET status='resolved', resolved_at_ms=?2
-            WHERE id=?1 AND kind='ambiguous_alert' AND status <> 'resolved'",
-        )?;
-        for id in ids {
-            statement.execute((id, now))?;
+        for chunk in ids.chunks(ALERT_BATCH) {
+            let sql = format!(
+                "UPDATE attention_queue SET status='resolved', resolved_at_ms=?
+                WHERE kind='ambiguous_alert' AND status <> 'resolved' AND id IN ({})",
+                placeholders(chunk.len())
+            );
+            let values =
+                std::iter::once(&now as &dyn ToSql).chain(chunk.iter().map(|id| id as &dyn ToSql));
+            tx.prepare_cached(&sql)?.execute(params_from_iter(values))?;
         }
         Ok(())
     })
@@ -554,95 +576,4 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn endpoint(id: &str, pool_id: &str) -> PoolEndpoint {
-        PoolEndpoint {
-            id: id.to_string(),
-            pool_id: pool_id.to_string(),
-            endpoint_kind: EndpointKind::LlmApi {
-                protocol: LlmProtocol::OpenaiResponses,
-                base_url: "https://api.example.invalid".to_string(),
-            },
-            credential_ref: "vault:test".to_string(),
-            models: vec!["gpt-5".to_string()],
-            weight: 120,
-            max_concurrency: 3,
-            enabled: true,
-        }
-    }
-
-    #[tokio::test]
-    async fn endpoint_store_round_trips_pool_state() {
-        let db = OsDb::open_in_memory().unwrap();
-        let original = endpoint("endpoint-a", "pool-a");
-        PoolEndpointStore::upsert_endpoint(&db, &original).unwrap();
-
-        let loaded = PoolEndpointStore::load_pool(&db, "pool-a").unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, "endpoint-a");
-        assert_eq!(loaded[0].weight, 120);
-        assert_eq!(loaded[0].max_concurrency, 3);
-        assert_eq!(
-            loaded[0].endpoint_kind,
-            EndpointKind::LlmApi {
-                protocol: LlmProtocol::OpenaiResponses,
-                base_url: "https://api.example.invalid".to_string(),
-            }
-        );
-
-        let status = EndpointStatus {
-            endpoint: original.clone(),
-            health: EndpointHealth::RateLimited {
-                until_ms: 42_000,
-                attempts: 2,
-            },
-            latency_ms: Some(90),
-            remaining_fraction: Some(0.5),
-            resets_at_ms: Some(99_000),
-            quota_window: Some(crate::QuotaWindowKind::FiveHour),
-            in_flight: 0,
-        };
-        PoolEndpointStore::upsert_status(&db, &status).unwrap();
-        assert!(
-            PoolEndpointStore::load_endpoint(&db, "endpoint-a")
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            PoolEndpointStore::load_endpoint(&db, "missing")
-                .unwrap()
-                .is_none()
-        );
-
-        PoolEndpointStore::save_cooldown(&db, "endpoint-a", 50_000, "rate_limited").unwrap();
-        PoolEndpointStore::clear_cooldown(&db, "endpoint-a").unwrap();
-        PoolEndpointStore::mark_auth_invalid(&db, "endpoint-a", 60_000).unwrap();
-        PoolEndpointStore::clear_auth_invalid(&db, "endpoint-a").unwrap();
-    }
-
-    #[tokio::test]
-    async fn cli_oauth_config_json_is_preserved() {
-        let db = OsDb::open_in_memory().unwrap();
-        let endpoint = PoolEndpoint {
-            id: "codex:acct".to_string(),
-            pool_id: "codex".to_string(),
-            endpoint_kind: EndpointKind::CliOAuth {
-                backend: CliBackend::Codex,
-                isolated_home: PathBuf::from("C:\\Users\\meridian\\codex\\acct"),
-                account_id: "acct".to_string(),
-            },
-            credential_ref: "vault:codex".to_string(),
-            models: vec!["gpt-5".to_string()],
-            weight: 100,
-            max_concurrency: 1,
-            enabled: true,
-        };
-        PoolEndpointStore::upsert_endpoint(&db, &endpoint).unwrap();
-        let loaded = PoolEndpointStore::load_endpoint(&db, "codex:acct")
-            .unwrap()
-            .expect("endpoint must be persisted");
-        assert_eq!(loaded.endpoint_kind, endpoint.endpoint_kind);
-    }
-}
+mod tests;

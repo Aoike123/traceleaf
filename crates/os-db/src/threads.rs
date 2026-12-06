@@ -1,31 +1,45 @@
+//! Trace and fork immutable thread ancestry inside a single SQLite snapshot.
+
 use crate::{DbError, OsDb, Thread, ThreadNode};
 use rusqlite::{Connection, params};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 
 fn invalid_tree(reason: &'static str) -> DbError {
     Error::new(ErrorKind::InvalidData, reason).into()
 }
 
-// Call inside a transaction so the entire chain comes from one snapshot.
+// UNION visits each ID once, including on corrupt cycles. Only ancestors of
+// the requested leaf are fetched, regardless of how many sibling branches exist.
+const ANCESTORS: &str = "WITH RECURSIVE ancestry(id) AS (
+    VALUES (?1) UNION SELECT n.parent_node_id FROM ancestry a
+    JOIN thread_nodes n ON n.id=a.id WHERE n.parent_node_id IS NOT NULL
+)";
+
 fn ancestry(conn: &Connection, leaf: &str) -> Result<Vec<ThreadNode>, DbError> {
-    let mut select = conn.prepare_cached("SELECT * FROM thread_nodes WHERE id=?1")?;
-    let mut seen = HashSet::new();
-    let mut nodes: Vec<ThreadNode> = Vec::new();
-    let mut next = Some(leaf.to_owned());
+    let sql = format!("{ANCESTORS} SELECT n.* FROM ancestry a JOIN thread_nodes n ON n.id=a.id");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut by_id = HashMap::new();
+    for row in stmt.query_map([leaf], ThreadNode::read)? {
+        let node = row?;
+        by_id.insert(node.id.clone(), Some(node));
+    }
+    let mut chain: Vec<ThreadNode> = Vec::with_capacity(by_id.len());
+    let mut next = Some(leaf);
     while let Some(id) = next {
-        if !seen.insert(id.clone()) {
-            return Err(invalid_tree("cycle in thread ancestry"));
-        }
-        let node = select.query_row([id], ThreadNode::read)?;
-        if nodes.first().is_some_and(|n| n.thread_id != node.thread_id) {
+        let node = by_id
+            .get_mut(id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+            .take()
+            .ok_or_else(|| invalid_tree("cycle in thread ancestry"))?;
+        if chain.first().is_some_and(|n| n.thread_id != node.thread_id) {
             return Err(invalid_tree("parent node belongs to another thread"));
         }
-        next = node.parent_node_id.clone();
-        nodes.push(node);
+        chain.push(node);
+        next = chain.last().and_then(|n| n.parent_node_id.as_deref());
     }
-    nodes.reverse();
-    Ok(nodes)
+    chain.reverse();
+    Ok(chain)
 }
 
 impl OsDb {
@@ -109,13 +123,17 @@ impl OsDb {
             child.created_at_ms = now_ms;
             child.updated_at_ms = now_ms;
             child.write(tx, "")?;
-            for mut node in chain {
-                node.id = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-                node.parent_node_id = child.active_leaf_id.take();
-                node.thread_id.clone_from(&child.id);
-                node.write(tx, "")?;
-                child.active_leaf_id = Some(node.id);
-            }
+            let leaf_id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+            // Materialize each new ID once so children point to the same copies.
+            // Foreign keys are checked after the entire INSERT, inside the caller's transaction.
+            let sql = format!("{ANCESTORS}, copies AS MATERIALIZED (
+                SELECT id, CASE WHEN id=?1 THEN ?3 ELSE lower(hex(randomblob(16))) END AS new_id FROM ancestry
+            )
+            INSERT INTO thread_nodes(id, thread_id, parent_node_id, turn_seq, kind, payload_json, created_at_ms)
+            SELECT c.new_id, ?2, p.new_id, n.turn_seq, n.kind, n.payload_json, n.created_at_ms
+            FROM copies c JOIN thread_nodes n ON n.id=c.id LEFT JOIN copies p ON p.id=n.parent_node_id");
+            tx.execute(&sql, params![from_node_id, new_thread_id, leaf_id])?;
+            child.active_leaf_id = Some(leaf_id);
             tx.execute(
                 "UPDATE threads SET active_leaf_id=?2 WHERE id=?1",
                 params![child.id, child.active_leaf_id],

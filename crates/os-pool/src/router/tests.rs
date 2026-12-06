@@ -1,0 +1,505 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
+use super::*;
+use crate::util::now_ms;
+use crate::{
+    EndpointKind, EndpointOutcome, LlmProtocol, PoolAcquireRequest, QuotaWindowKind,
+    RoutingStrategy,
+};
+use tokio_util::sync::CancellationToken;
+
+fn token() -> CancellationToken {
+    CancellationToken::new()
+}
+
+fn endpoint(id: &str, pool_id: &str, max_concurrency: u32) -> PoolEndpoint {
+    PoolEndpoint {
+        id: id.to_string(),
+        pool_id: pool_id.to_string(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: format!("https://{id}.invalid"),
+        },
+        credential_ref: format!("vault:{id}"),
+        models: vec!["gpt-4o".to_string()],
+        weight: 100,
+        max_concurrency,
+        enabled: true,
+    }
+}
+
+fn request(pool_id: &str, strategy: RoutingStrategy) -> PoolAcquireRequest {
+    PoolAcquireRequest {
+        pool_id: pool_id.to_string(),
+        model: None,
+        thread_id: None,
+        require_vision: false,
+        strategy,
+        exclude_endpoint_ids: HashSet::new(),
+    }
+}
+
+#[tokio::test]
+async fn sticky_priority_pins_thread_to_one_endpoint() {
+    let router = ManagedPoolRouter::new(vec![
+        endpoint("a", "pool", 8),
+        endpoint("b", "pool", 8),
+        endpoint("c", "pool", 8),
+    ]);
+
+    let mut pinned = None;
+    for _ in 0..12 {
+        let mut req = request("pool", RoutingStrategy::StickyPriority);
+        req.thread_id = Some("thread-42".to_string());
+        let lease = router.acquire(req, token()).await.unwrap();
+        let id = lease.endpoint.id.clone();
+        drop(lease);
+        match pinned.clone() {
+            Some(previous) => assert_eq!(previous, id, "sticky affinity was broken"),
+            None => pinned = Some(id),
+        }
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_endpoint_cools_down_and_fails_over() {
+    let router = ManagedPoolRouter::new(vec![endpoint("a", "pool", 2), endpoint("b", "pool", 2)]);
+    router.record_outcome(
+        "a",
+        EndpointOutcome::RateLimited {
+            retry_after_ms: Some(600_000),
+        },
+    );
+
+    match router.endpoint_status("a").unwrap().health {
+        EndpointHealth::RateLimited { until_ms, .. } => {
+            assert!(until_ms > now_ms(), "429 cooldown must be in the future");
+        }
+        other => panic!("expected rate-limited health, got {other:?}"),
+    }
+
+    let lease = router
+        .acquire(
+            request("pool", RoutingStrategy::WeightedRoundRobin),
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lease.endpoint.id, "b");
+    drop(lease);
+
+    router.record_outcome(
+        "b",
+        EndpointOutcome::RateLimited {
+            retry_after_ms: Some(600_000),
+        },
+    );
+    let error = router
+        .acquire(
+            request("pool", RoutingStrategy::WeightedRoundRobin),
+            token(),
+        )
+        .await
+        .err()
+        .expect("all endpoints are cooling down");
+    assert!(matches!(error, PoolError::NoHealthyEndpoint(_)));
+}
+
+#[tokio::test]
+async fn semaphore_blocks_over_limit_and_drop_releases_permit() {
+    let router = ManagedPoolRouter::new(vec![endpoint("only", "pool", 1)]);
+    let first = router
+        .acquire(
+            request("pool", RoutingStrategy::WeightedRoundRobin),
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 1);
+
+    // No permit is available, so this acquisition must stay pending.
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(80),
+        router.acquire(
+            request("pool", RoutingStrategy::WeightedRoundRobin),
+            token(),
+        ),
+    )
+    .await;
+    assert!(blocked.is_err(), "semaphore concurrency limit was bypassed");
+
+    drop(first);
+    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 0);
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(2),
+        router.acquire(
+            request("pool", RoutingStrategy::WeightedRoundRobin),
+            token(),
+        ),
+    )
+    .await
+    .expect("dropped lease must release the semaphore permit")
+    .unwrap();
+    assert_eq!(second.endpoint.id, "only");
+}
+
+#[tokio::test]
+async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
+    let path = std::env::temp_dir().join(format!(
+        "meridian-media-{}-{}.db",
+        std::process::id(),
+        now_ms()
+    ));
+    let config = os_db::DbConfig::file(&path);
+    let db = OsDb::open(&config).unwrap();
+    let endpoints = || {
+        [
+            endpoint("a", "media", 2),
+            endpoint("b", "media", 2),
+            endpoint("c", "alternate", 2),
+        ]
+    };
+    let ambiguous = |job: &str| EndpointOutcome::Ambiguous {
+        job_id: job.into(),
+        detail: "lost upstream acknowledgement".into(),
+    };
+    let req = |pool| request(pool, RoutingStrategy::WeightedRoundRobin);
+    db.with_conn(|conn| {
+            conn.execute_batch("INSERT INTO workspaces (id,studio_id,root_path,display_name,created_at_ms,last_opened_ms)
+                VALUES ('project','video','D:/project','Project',1,1);
+                INSERT INTO threads (id,workspace_id,studio_id,role_id,title,track_json,status,created_at_ms,updated_at_ms)
+                VALUES ('film','project','video','director','Film','{}','active',1,1);
+                INSERT INTO telemetry_media_jobs (job_id,workspace_id,studio_id,thread_id,deliverable_id,pack,operation,pool_id,endpoint_id,driver_id,status,created_at_ms)
+                VALUES ('job','project','video','film','cut','render','export','media','a','renderer','running',1);")?;
+            Ok(())
+        }).unwrap();
+    let router = ManagedPoolRouter::with_db(endpoints(), db.clone()).unwrap();
+    router.report("a", ambiguous("job"));
+    let inbox = db.pending_attention("video").unwrap();
+    assert_eq!(inbox.len(), 1);
+    let item = &inbox[0];
+    assert_eq!(
+        (&*item.kind, &*item.workspace_id, &*item.thread_id),
+        ("ambiguous_alert", "project", "film")
+    );
+    assert!(item.payload_json.contains("lost upstream acknowledgement"));
+    assert_eq!(db.media_job("job").unwrap().unwrap().status, "ambiguous");
+    assert_eq!(
+        db.media_job("job")
+            .unwrap()
+            .unwrap()
+            .deliverable_id
+            .as_deref(),
+        Some("cut")
+    );
+    drop((router, db));
+
+    let db = OsDb::open(&config).unwrap();
+    let restarted = ManagedPoolRouter::with_db(endpoints(), db.clone()).unwrap();
+    assert_eq!(restarted.drain_ambiguous_alerts()[0].alert_id, item.id);
+    restarted.report("a", EndpointOutcome::Ok { latency_ms: 1 });
+    assert!(matches!(
+        restarted.endpoint_health("a"),
+        Some(EndpointHealth::Ambiguous { .. })
+    ));
+    let mut failover = req("media");
+    failover.exclude_endpoint_ids.insert("a".into());
+    assert!(restarted.acquire(failover, token()).await.is_err());
+    assert!(
+        restarted
+            .acquire_for_job(req("alternate"), "job", token())
+            .await
+            .is_err()
+    );
+    assert!(db.resolve_attention(&item.id, 1234).unwrap());
+    assert!(
+        restarted
+            .acquire_for_job(req("media"), "job", token())
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        restarted.endpoint_health("a"),
+        Some(EndpointHealth::Healthy)
+    ));
+    assert_eq!(db.media_job("job").unwrap().unwrap().status, "resolved");
+
+    restarted.report("b", ambiguous("untracked-job"));
+    assert_eq!(db.pending_attention("video").unwrap().len(), 1);
+    assert!(restarted.resolve_ambiguous("untracked-job"));
+    assert!(db.pending_attention("video").unwrap().is_empty());
+    assert_eq!(
+        db.media_job("untracked-job").unwrap().unwrap().status,
+        "resolved"
+    );
+    drop(restarted);
+    let clean = ManagedPoolRouter::with_db(endpoints(), db).unwrap();
+    assert!(clean.ambiguous_alerts().is_empty());
+    assert!(clean.acquire(req("media"), token()).await.is_ok());
+    drop(clean);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_inbox_insert_rolls_back_ledger_and_keeps_local_breaker_latched() {
+    let db = OsDb::open_in_memory().unwrap();
+    let router = ManagedPoolRouter::with_db([endpoint("a", "media", 1)], db.clone()).unwrap();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER reject_alert BEFORE INSERT ON attention_queue
+            BEGIN SELECT RAISE(ABORT, 'inbox unavailable'); END;",
+        )?)
+    })
+    .unwrap();
+    assert!(
+        router
+            .try_record_outcome(
+                "a",
+                EndpointOutcome::Ambiguous {
+                    job_id: "j".into(),
+                    detail: "lost ack".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(router.is_job_fail_closed("j"));
+    assert!(db.media_job("j").unwrap().is_none());
+    assert!(db.pending_attention("video").unwrap().is_empty());
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER reject_alert")?))
+        .unwrap();
+    assert!(router.is_job_fail_closed("j"));
+    assert_eq!(db.pending_attention("video").unwrap().len(), 1);
+    assert_eq!(db.media_job("j").unwrap().unwrap().status, "ambiguous");
+}
+
+#[tokio::test]
+async fn ambiguous_is_fail_closed_with_zero_cross_endpoint_retry() {
+    let router = ManagedPoolRouter::new(vec![
+        endpoint("media-a", "media", 4),
+        endpoint("media-b", "media", 4),
+    ]);
+
+    router.record_outcome(
+        "media-a",
+        EndpointOutcome::Ambiguous {
+            job_id: "job-1".to_string(),
+            detail: "upstream accepted the job but the response was lost".to_string(),
+        },
+    );
+
+    let alerts = router.ambiguous_alerts();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].job_id, "job-1");
+    assert_eq!(alerts[0].endpoint_id, "media-a");
+    assert!(!alerts[0].resolved);
+    assert!(router.is_job_fail_closed("job-1"));
+    assert!(router.is_pool_fail_closed("media"));
+    assert!(matches!(
+        router.endpoint_status("media-a").unwrap().health,
+        EndpointHealth::Ambiguous { .. }
+    ));
+    // The other endpoint is nominally healthy, but the ambiguous job must
+    // not silently fail over to it.
+    assert_eq!(
+        router.available_endpoint_ids("media"),
+        vec!["media-b".to_string()]
+    );
+
+    let error = router
+        .acquire_for_job(
+            request("media", RoutingStrategy::WeightedRoundRobin),
+            "job-1",
+            token(),
+        )
+        .await
+        .err()
+        .expect("ambiguous job must be fail-closed");
+    assert!(matches!(error, PoolError::NoHealthyEndpoint(_)));
+
+    // Even an ordinary acquire cannot bypass the pool-level breaker.
+    assert!(
+        router
+            .acquire(
+                request("media", RoutingStrategy::WeightedRoundRobin),
+                token()
+            )
+            .await
+            .is_err()
+    );
+
+    assert!(router.resolve_ambiguous("job-1"));
+    assert!(!router.is_job_fail_closed("job-1"));
+    assert!(!router.is_pool_fail_closed("media"));
+    assert!(router.ambiguous_alerts()[0].resolved);
+
+    let lease = router
+        .acquire_for_job(
+            request("media", RoutingStrategy::WeightedRoundRobin),
+            "job-1",
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(lease.endpoint.id == "media-a" || lease.endpoint.id == "media-b");
+}
+
+#[tokio::test]
+async fn draining_alert_events_does_not_reopen_the_breaker() {
+    let router = ManagedPoolRouter::new(vec![
+        endpoint("media-a", "media", 4),
+        endpoint("media-b", "media", 4),
+    ]);
+    router.record_outcome(
+        "media-a",
+        EndpointOutcome::Ambiguous {
+            job_id: "job-drain".to_string(),
+            detail: "lost ack".to_string(),
+        },
+    );
+    let drained = router.drain_ambiguous_alerts();
+    assert_eq!(drained.len(), 1);
+    assert!(router.ambiguous_alerts().is_empty());
+    assert!(router.is_job_fail_closed("job-drain"));
+    assert!(router.is_pool_fail_closed("media"));
+    assert!(
+        router
+            .acquire_for_job(
+                request("media", RoutingStrategy::WeightedRoundRobin),
+                "job-drain",
+                token(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(router.resolve_ambiguous("job-drain"));
+    assert!(!router.is_job_fail_closed("job-drain"));
+}
+
+#[tokio::test]
+async fn all_five_routing_strategies_choose_the_expected_endpoint() {
+    // StickyPriority is covered by its own test.
+
+    let remaining = ManagedPoolRouter::new(vec![endpoint("a", "p", 4), endpoint("b", "p", 4)]);
+    remaining.record_quota_snapshot(
+        "a",
+        0.10,
+        Some(now_ms() + 60_000),
+        QuotaWindowKind::FiveHour,
+    );
+    remaining.record_quota_snapshot("b", 0.90, Some(now_ms() + 60_000), QuotaWindowKind::Weekly);
+    let lease = remaining
+        .acquire(request("p", RoutingStrategy::MostRemaining), token())
+        .await
+        .unwrap();
+    assert_eq!(lease.endpoint.id, "b");
+    drop(lease);
+
+    let expiring = ManagedPoolRouter::new(vec![endpoint("a", "p", 4), endpoint("b", "p", 4)]);
+    expiring.record_quota_snapshot("a", 0.50, Some(now_ms() + 1_000), QuotaWindowKind::FiveHour);
+    expiring.record_quota_snapshot(
+        "b",
+        0.50,
+        Some(now_ms() + 10_000),
+        QuotaWindowKind::FiveHour,
+    );
+    let lease = expiring
+        .acquire(request("p", RoutingStrategy::ExpiringSoon), token())
+        .await
+        .unwrap();
+    assert_eq!(lease.endpoint.id, "a");
+    drop(lease);
+
+    let latency = ManagedPoolRouter::new(vec![endpoint("a", "p", 4), endpoint("b", "p", 4)]);
+    latency.record_outcome("a", EndpointOutcome::Ok { latency_ms: 30 });
+    latency.record_outcome("b", EndpointOutcome::Ok { latency_ms: 900 });
+    let lease = latency
+        .acquire(request("p", RoutingStrategy::LowestLatency), token())
+        .await
+        .unwrap();
+    assert_eq!(lease.endpoint.id, "a");
+    drop(lease);
+
+    let weighted = ManagedPoolRouter::new(vec![
+        PoolEndpoint {
+            weight: 1,
+            ..endpoint("a", "p", 4)
+        },
+        PoolEndpoint {
+            weight: 3,
+            ..endpoint("b", "p", 4)
+        },
+    ]);
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let lease = weighted
+            .acquire(request("p", RoutingStrategy::WeightedRoundRobin), token())
+            .await
+            .unwrap();
+        ids.push(lease.endpoint.id.clone());
+    }
+    assert_eq!(
+        ids,
+        vec![
+            "a".to_string(),
+            "b".to_string(),
+            "b".to_string(),
+            "b".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn auth_invalid_disables_until_explicit_reauth() {
+    let router = ManagedPoolRouter::new(vec![endpoint("a", "p", 2)]);
+    router.record_outcome(
+        "a",
+        EndpointOutcome::AuthInvalid {
+            reason: "401".to_string(),
+        },
+    );
+    assert!(
+        router
+            .acquire(request("p", RoutingStrategy::WeightedRoundRobin), token())
+            .await
+            .is_err()
+    );
+    assert!(router.mark_reauth("a"));
+    let lease = router
+        .acquire(request("p", RoutingStrategy::WeightedRoundRobin), token())
+        .await
+        .unwrap();
+    assert_eq!(lease.endpoint.id, "a");
+}
+
+#[tokio::test]
+async fn cancellation_while_waiting_returns_cancelled() {
+    let router = ManagedPoolRouter::new(vec![endpoint("only", "pool", 1)]);
+    let first = router
+        .acquire(
+            request("pool", RoutingStrategy::WeightedRoundRobin),
+            token(),
+        )
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+    let router_for_task = router.clone();
+    let waiting = tokio::spawn(async move {
+        router_for_task
+            .acquire(
+                request("pool", RoutingStrategy::WeightedRoundRobin),
+                cancel_for_task,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("cancelled waiter must finish")
+        .expect("waiter task must not panic");
+    assert!(matches!(result, Err(PoolError::Cancelled)));
+    drop(first);
+}

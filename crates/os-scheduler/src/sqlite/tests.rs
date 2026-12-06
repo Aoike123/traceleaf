@@ -498,6 +498,22 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
         (guard().status, guard().trial_run_count),
         (CanaryStatus::Active, 2)
     );
+    let candidates = [(METHOD.to_owned(), 0, 1), (METHOD.to_owned(), 1, 2)];
+    let progress = scheduler.active_canary_trials(&candidates).unwrap();
+    assert_eq!(progress[&(METHOD.to_owned(), 1)], 2);
+    assert_eq!(progress[&(METHOD.to_owned(), 2)], 1);
+    db.with_conn(|conn| {
+        conn.execute("INSERT INTO workspaces(id,studio_id,root_path,display_name,created_at_ms,last_opened_ms)
+                      VALUES ('launches','video_studio','/launches','launches',0,0)", [])?;
+        conn.execute("INSERT INTO playbook_runs(id,workspace_id,method_id,version,step_id)
+                      VALUES ('r1','launches',?1,2,'entry'),('pending','launches',?1,2,'entry')", [METHOD])?;
+        Ok(())
+    }).unwrap();
+    // r1 already has QA. Only the pending launch consumes another slot.
+    assert_eq!(
+        scheduler.active_canary_trials(&candidates).unwrap()[&(METHOD.to_owned(), 2)],
+        0
+    );
     scheduler
         .record_qa(
             "5",
@@ -514,6 +530,12 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
     assert_eq!(
         (guard().status, guard().success_count),
         (CanaryStatus::Promoted, 3)
+    );
+    assert!(
+        !scheduler
+            .active_canary_trials(&candidates)
+            .unwrap()
+            .contains_key(&(METHOD.to_owned(), 2))
     );
     assert_eq!(db.list_sop_method_versions(METHOD).unwrap(), snapshots);
     assert_eq!(

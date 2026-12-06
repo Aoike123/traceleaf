@@ -1,12 +1,11 @@
 use super::hash::{sha1_hex, sha256_hex};
 use super::path_guard::{
-    WorkspacePath, is_link, lstat, resolve_safe_workspace_path, same, workspace_root,
+    WorkspacePath, open_regular, resolve_safe_workspace_path, same, workspace_root,
 };
 use super::storage::{atomic_write, millis, with_target_lock};
 use super::{Result, ToolError, string_arg};
 use serde_json::{Value, json};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
 const READ_LIMIT: u64 = 4 * 1024 * 1024;
@@ -40,16 +39,11 @@ struct Snapshot {
 }
 
 fn snapshot(path: &Path, limit: Option<u64>) -> Result<Option<Snapshot>> {
-    let Some(meta) = lstat(path)? else {
-        return Ok(None);
+    let file = match open_regular(path) {
+        Ok(file) => file,
+        Err(ToolError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
-    if !meta.is_file() || is_link(&meta) {
-        return Err(ToolError::Invalid(format!(
-            "target is not a regular file: {}",
-            path.display()
-        )));
-    }
-    let file = File::open(path)?;
     let meta = file.metadata()?;
     let too_large =
         || ToolError::Invalid(format!("file exceeds 4 MiB read limit: {}", path.display()));
@@ -69,9 +63,18 @@ fn snapshot(path: &Path, limit: Option<u64>) -> Result<Option<Snapshot>> {
 }
 
 pub fn node_read(root: &Path, args: &Value) -> Result<Value> {
-    let path = resolve_safe_workspace_path(root, string_arg(args, "path")?)?;
+    let raw = string_arg(args, "path")?;
+    let path = resolve_safe_workspace_path(root, raw)?;
     let data = snapshot(&path.abs_path, Some(READ_LIMIT))?
         .ok_or_else(|| ToolError::Invalid(format!("file not found: {}", path.rel_path)))?;
+    if !same(
+        &resolve_safe_workspace_path(root, raw)?.abs_path,
+        &path.abs_path,
+    ) {
+        return Err(ToolError::Conflict(
+            "target path changed during read".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&data.bytes);
     let total = text.bytes().filter(|&b| b == b'\n').count() + 1;
     let line = |key: &str, default: usize| -> Result<usize> {
@@ -246,7 +249,7 @@ pub(super) fn edit_file(
         }
         let text = current.as_ref().map(|s| String::from_utf8_lossy(&s.bytes));
         let (next, mut payload) = edit(&initial, text.as_deref())?;
-        atomic_write(
+        let published = atomic_write(
             &initial.abs_path,
             check,
             |f| Ok(f.write_all(next.as_bytes())?),
@@ -263,7 +266,7 @@ pub(super) fn edit_file(
         )?;
         payload["path"] = json!(initial.rel_path);
         payload["hash"] = json!(sha1_hex(&next));
-        payload["mtime"] = json!(millis(fs::metadata(&initial.abs_path)?.modified()?));
+        payload["mtime"] = json!(millis(published.modified()?));
         if current.is_none() {
             payload["created"] = json!(true);
         }

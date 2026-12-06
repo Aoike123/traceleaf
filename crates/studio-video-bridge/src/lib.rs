@@ -10,7 +10,7 @@ mod runner;
 pub mod tools;
 pub mod transport;
 
-use os_studio_sdk::{StudioError, StudioPlugin};
+use os_studio_sdk::StudioError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -67,13 +67,6 @@ pub(crate) fn bridge_error(err: TransportError) -> StudioError {
     }
 }
 
-/// Compile-time guard: `VideoStudioBridge` keeps implementing `StudioPlugin`
-/// exactly as the SDK declares it (no signature drift between crates).
-#[allow(dead_code)]
-fn _assert_plugin_impl(bridge: &VideoStudioBridge) -> &dyn StudioPlugin {
-    bridge
-}
-
 #[cfg(test)]
 mod verification;
 
@@ -81,8 +74,8 @@ mod verification;
 mod tests {
     use super::*;
     use os_studio_sdk::{
-        ConcurrencyMode, PrepareWorkspaceReq, StudioContextBlock, StudioSessionCtx, ToolCall,
-        ToolDef, ToolResult, WorkspaceHandle,
+        ConcurrencyMode, PrepareWorkspaceReq, StudioContextBlock, StudioPlugin, StudioSessionCtx,
+        ToolCall, ToolDef, ToolResult, WorkspaceHandle,
     };
     use serde_json::Value;
 

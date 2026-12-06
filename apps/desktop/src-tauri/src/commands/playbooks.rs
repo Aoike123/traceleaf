@@ -1,16 +1,18 @@
-use std::collections::BTreeMap;
+//! Assemble the SOP catalog and commit version-pinned launch and approval requests.
 
-use os_db::{OsDb, RoleProfile, SopMethod};
-use os_governance::{
-    AttentionItem, GateEvaluator, RoleBindingLevel, RoleBindingRequest, RoleOverride,
-};
+mod bindings;
+pub(super) use bindings::resolve;
+pub use bindings::{ResolveRoleRequest, ResolvedBinding};
+
+use std::collections::{BTreeMap, HashMap};
+
+use os_db::{RoleProfile, SopMethod};
+use os_governance::{AttentionItem, GateEvaluator};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{
-    AppState, CommandError, RoleRouteView, list_role_routes_impl, now_ms, read_attention_item,
-};
+use super::{AppState, CommandError, list_role_routes_impl, now_ms, read_attention_item};
 
 #[derive(Serialize)]
 pub struct ProfileBinding {
@@ -30,67 +32,58 @@ pub struct ProfileTier {
 }
 
 fn profile_binding(
-    db: &OsDb,
     profile: RoleProfile,
-    routes: &[RoleRouteView],
-    studio: Option<&str>,
-) -> Result<ProfileBinding, CommandError> {
-    let mut matching = routes
-        .iter()
-        .map(|r| &r.route)
-        .filter(|r| r.role_id == profile.role_id && studio.is_none_or(|s| r.studio_id == s));
-    // A global profile can use a route only when the studio is unambiguous.
-    let route = matching.next().filter(|_| matching.next().is_none());
-    let primary_pool_id = match &profile.pool_endpoint_id {
-        Some(id) => db
-            .pool_endpoint(id)?
-            .map(|e| e.pool_id)
-            .unwrap_or_else(|| id.clone()),
-        None => route.map(|r| r.primary_pool_id.clone()).unwrap_or_default(),
-    };
+    route: Option<&os_governance::RoleRoute>,
+    endpoint_pool: Option<String>,
+) -> ProfileBinding {
+    let primary_pool_id = endpoint_pool
+        .or_else(|| profile.pool_endpoint_id.clone())
+        .or_else(|| route.map(|r| r.primary_pool_id.clone()))
+        .unwrap_or_default();
     let fallback_pool_ids = route
         .into_iter()
         .flat_map(|r| &r.fallback_pool_ids)
         .filter(|id| *id != &primary_pool_id)
         .cloned()
         .collect();
-    Ok(ProfileBinding {
+    ProfileBinding {
         responsibility: profile.name.clone(),
         sandbox: "read-only".into(),
         profile,
         primary_pool_id,
         fallback_pool_ids,
-    })
+    }
 }
 
 pub(super) fn profiles(state: &AppState) -> Result<Vec<ProfileTier>, CommandError> {
-    let roles: Vec<String> = state.db.with_conn(|conn| {
-        Ok(conn
-            .prepare("SELECT DISTINCT role_id FROM role_profiles ORDER BY role_id")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    })?;
     let routes = list_role_routes_impl(state)?;
+    // A role shared by several studios has no unambiguous global fallback.
+    let mut by_role = HashMap::new();
+    for view in &routes {
+        by_role
+            .entry(view.route.role_id.as_str())
+            .and_modify(|r| *r = None)
+            .or_insert(Some(&view.route));
+    }
     let mut tiers = BTreeMap::new();
-    for role in roles {
-        for profile in state.db.list_role_profiles(&role)? {
-            let id = profile.tier.to_ascii_lowercase();
-            tiers
-                .entry(id.clone())
-                .or_insert_with(|| {
-                    let mut display_name = id.clone();
-                    if let Some(first) = display_name.get_mut(..1) {
-                        first.make_ascii_uppercase();
-                    }
-                    ProfileTier {
-                        id,
-                        display_name,
-                        bindings: Vec::new(),
-                    }
-                })
-                .bindings
-                .push(profile_binding(&state.db, profile, &routes, None)?);
-        }
+    for (profile, endpoint_pool) in state.db.role_profiles_with_pools()? {
+        let route = by_role.get(profile.role_id.as_str()).copied().flatten();
+        let id = profile.tier.to_ascii_lowercase();
+        tiers
+            .entry(id.clone())
+            .or_insert_with(|| {
+                let mut display_name = id.clone();
+                if let Some(first) = display_name.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                ProfileTier {
+                    id,
+                    display_name,
+                    bindings: Vec::new(),
+                }
+            })
+            .bindings
+            .push(profile_binding(profile, route, endpoint_pool));
     }
     Ok(tiers.into_values().collect())
 }
@@ -188,47 +181,65 @@ struct CanaryView {
 }
 
 pub(super) fn methods(state: &AppState) -> Result<Vec<UnifiedMethod>, CommandError> {
-    let pending = super::list_attention_queue_impl(state, None)?;
-    state
-        .db
-        .list_sop_methods(None)?
+    catalog_views(state, None, super::list_attention_queue_impl(state, None)?)
+}
+
+fn catalog_views(
+    state: &AppState,
+    id: Option<&str>,
+    pending: Vec<AttentionItem>,
+) -> Result<Vec<UnifiedMethod>, CommandError> {
+    let catalog = state.db.sop_catalog(id)?;
+    let candidates: Vec<_> = catalog
+        .iter()
+        .flat_map(|(head, versions)| {
+            versions
+                .iter()
+                .filter(|v| v.canary_state == "canary" && v.version_num > head.version)
+                .map(|v| (head.id.clone(), head.version, v.version_num))
+        })
+        .collect();
+    let mut remaining = state.scheduler.active_canary_trials(&candidates)?;
+    // Inbox order is priority order. The first eligible decision wins for each SOP.
+    let mut changes = HashMap::new();
+    for item in pending {
+        let v = item.payload_json;
+        if v["gate"] == "sop"
+            && v["version"].is_i64()
+            && matches!(v["action"].as_str(), Some("canary" | "rollback"))
+            && let Some(id) = v["method_id"].as_str()
+        {
+            changes
+                .entry(id.to_owned())
+                .or_insert_with(|| json!({"action":v["action"],"version":v["version"]}));
+        }
+    }
+    catalog
         .into_iter()
-        .map(|head| method_view(state, head, &pending))
+        .map(|(head, snapshots)| {
+            let pending = changes.remove(&head.id);
+            method_view(head, snapshots, &mut remaining, pending)
+        })
         .collect()
 }
 
 fn method_view(
-    state: &AppState,
     head: SopMethod,
-    pending: &[AttentionItem],
+    snapshots: Vec<os_db::SopMethodVersion>,
+    remaining: &mut HashMap<(String, i64), u32>,
+    pending_change: Option<Value>,
 ) -> Result<UnifiedMethod, CommandError> {
-    let mut versions = Vec::new();
+    let mut versions = Vec::with_capacity(snapshots.len());
     let mut canary = None;
-    for snapshot in state.db.list_sop_method_versions(&head.id)? {
+    for snapshot in snapshots {
         let body = stored_json(&snapshot.definition_json)?;
         let gates = body.get("gates").cloned().unwrap_or_else(|| json!([]));
         versions.push(method_version(snapshot.version_num, body, gates)?);
-        if snapshot.canary_state == "canary" && snapshot.version_num > head.version {
-            let guard = state.scheduler.canary_outcome(
-                &head.id,
-                head.version,
-                snapshot.version_num,
-                os_scheduler::CanaryPolicy::default(),
-                &[],
-            )?;
-            if guard.status == os_scheduler::CanaryStatus::Active {
-                let launched: u32 = state.db.with_conn(|conn| Ok(conn.query_row(
-                        "SELECT count(*) FROM playbook_trial_runs WHERE method_id=?1 AND version=?2",
-                        params![head.id, snapshot.version_num], |row| row.get(0),
-                    )?))?;
-                canary = Some(CanaryView {
-                    version: snapshot.version_num,
-                    remaining: guard
-                        .policy
-                        .min_trial_runs
-                        .saturating_sub(launched.max(guard.trial_run_count)),
-                });
-            }
+        if let Some(remaining) = remaining.remove(&(snapshot.method_id, snapshot.version_num)) {
+            canary = Some(CanaryView {
+                version: snapshot.version_num,
+                remaining,
+            });
         }
     }
     if !versions.iter().any(|v| v["version"] == head.version) {
@@ -239,16 +250,6 @@ fn method_view(
         )?);
         versions.sort_by_key(|v| v["version"].as_i64());
     }
-    let pending_change = pending
-        .iter()
-        .map(|i| &i.payload_json)
-        .find(|v| {
-            v["gate"] == "sop"
-                && v["method_id"] == head.id
-                && v["version"].is_i64()
-                && matches!(v["action"].as_str(), Some("canary" | "rollback"))
-        })
-        .map(|v| json!({"action": v["action"], "version": v["version"]}));
     Ok(UnifiedMethod {
         id: head.id,
         scope: head.studio_id,
@@ -261,11 +262,9 @@ fn method_view(
 }
 
 fn method_by_id(state: &AppState, id: &str) -> Result<UnifiedMethod, CommandError> {
-    let head = state
-        .db
-        .sop_method(id)?
-        .ok_or_else(|| CommandError::NotFound(format!("SOP {id}")))?;
-    method_view(state, head, &[])
+    catalog_views(state, Some(id), Vec::new())?
+        .pop()
+        .ok_or_else(|| CommandError::NotFound(format!("SOP {id}")))
 }
 
 #[derive(Deserialize)]
@@ -494,224 +493,4 @@ pub fn request_method_change(
         tx.commit()?;
         Ok(item.ok_or_else(|| CommandError::Conflict("method changed or already has a pending approval".into())))
     })?
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ScopeKind {
-    Workspace,
-    Account,
-}
-
-#[derive(Deserialize)]
-struct ScopeRef {
-    kind: ScopeKind,
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct MethodRef {
-    id: String,
-    version: i64,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Override {
-    #[serde(alias = "roleId")]
-    role_id: Option<String>,
-    #[serde(alias = "profileId")]
-    profile_id: Option<String>,
-    #[serde(alias = "tier_id", alias = "tierId")]
-    tier: Option<String>,
-    #[serde(alias = "pool_id", alias = "poolId", alias = "poolEndpointId")]
-    pool_endpoint_id: Option<String>,
-    model: Option<String>,
-    #[serde(alias = "reasoningEffort")]
-    reasoning_effort: Option<String>,
-    #[serde(alias = "dailyTokenCap")]
-    daily_token_cap: Option<i64>,
-    sandbox: Option<String>,
-    #[serde(alias = "requireHumanConfirm")]
-    require_human_confirm: Option<bool>,
-}
-
-impl Override {
-    fn policy(&self) -> RoleOverride {
-        RoleOverride {
-            // The caller already selected the override for this step owner.
-            role_id: None,
-            profile_id: self.profile_id.clone(),
-            tier: self.tier.clone(),
-            pool_endpoint_id: self.pool_endpoint_id.clone(),
-            model: self.model.clone(),
-            reasoning_effort: self.reasoning_effort.clone(),
-            daily_token_cap: self.daily_token_cap,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-pub struct ResolveRoleRequest {
-    #[serde(alias = "roleId")]
-    role_id: String,
-    #[serde(alias = "workspaceId")]
-    workspace_id: Option<String>,
-    #[serde(alias = "accountId")]
-    account_id: Option<String>,
-    #[serde(alias = "methodId")]
-    method_id: Option<String>,
-    method: Option<MethodRef>,
-    #[serde(default)]
-    scopes: Vec<ScopeRef>,
-    #[serde(alias = "runOverride")]
-    run_override: Option<Override>,
-}
-
-#[derive(Serialize)]
-pub struct ResolvedBinding {
-    #[serde(flatten)]
-    binding: ProfileBinding,
-    tier_id: String,
-    source: RoleBindingLevel,
-    require_human_confirm: bool,
-}
-
-fn method_patch(
-    db: &OsDb,
-    head: &SopMethod,
-    version: Option<i64>,
-    role: &str,
-) -> Result<Option<Override>, CommandError> {
-    let raw = match version {
-        Some(v) if v != head.version => {
-            db.sop_method_version(&head.id, v)?
-                .ok_or_else(|| CommandError::NotFound(format!("SOP {} v{v}", head.id)))?
-                .definition_json
-        }
-        _ => head.method_json.clone(),
-    };
-    override_list(&stored_json(&raw)?)?
-        .into_iter()
-        .find(|p| p["role_id"] == role)
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| CommandError::Database(e.to_string()))
-}
-
-pub(super) fn resolve(
-    state: &AppState,
-    request: ResolveRoleRequest,
-) -> Result<ResolvedBinding, CommandError> {
-    let db = &state.db;
-    let mut workspace = request.workspace_id.as_deref();
-    let mut account = request.account_id.as_deref();
-    for scope in &request.scopes {
-        let dest = match scope.kind {
-            ScopeKind::Workspace => &mut workspace,
-            ScopeKind::Account => &mut account,
-        };
-        if dest.replace(&scope.id).is_some_and(|id| id != scope.id) {
-            return Err(CommandError::InvalidArgument(
-                "conflicting role binding scopes".into(),
-            ));
-        }
-    }
-    let method = request.method.as_ref();
-    let method_id = method
-        .map(|m| m.id.as_str())
-        .or(request.method_id.as_deref());
-    let head = method_id
-        .map(|id| {
-            db.sop_method(id)?
-                .ok_or_else(|| CommandError::NotFound(format!("SOP {id}")))
-        })
-        .transpose()?;
-    let patch = head
-        .as_ref()
-        .map(|h| method_patch(db, h, method.map(|m| m.version), &request.role_id))
-        .transpose()?
-        .flatten();
-    let run = request
-        .run_override
-        .as_ref()
-        .filter(|p| p.role_id.as_ref().is_none_or(|r| r == &request.role_id));
-    let pinned = method.is_some();
-    let mut settings = run.map(Override::policy).unwrap_or_default();
-    let has_run_policy = settings != RoleOverride::default();
-    // Governance reads an unpinned method from the active head. For a versioned
-    // run, supply the immutable snapshot's settings beneath its per-run fields.
-    let selects_profile = settings.profile_id.is_some() || settings.tier.is_some();
-    if pinned
-        && !selects_profile
-        && let Some(method) = &patch
-    {
-        settings.profile_id.clone_from(&method.profile_id);
-        settings.tier.clone_from(&method.tier);
-        settings.pool_endpoint_id = settings
-            .pool_endpoint_id
-            .or_else(|| method.pool_endpoint_id.clone());
-        settings.model = settings.model.or_else(|| method.model.clone());
-        settings.reasoning_effort = settings
-            .reasoning_effort
-            .or_else(|| method.reasoning_effort.clone());
-        settings.daily_token_cap = settings.daily_token_cap.or(method.daily_token_cap);
-    }
-    let resolved = os_governance::resolve_role_binding(
-        db,
-        &RoleBindingRequest {
-            role_id: &request.role_id,
-            workspace_id: workspace,
-            account_id: account,
-            method_id: if pinned { None } else { method_id },
-            run_override: Some(&settings),
-        },
-    )?;
-    let mut source = if pinned && !has_run_policy && resolved.source_level == RoleBindingLevel::Run
-    {
-        RoleBindingLevel::Method
-    } else {
-        resolved.source_level
-    };
-    let mut profile = db
-        .role_profile(&resolved.profile_id)?
-        .ok_or_else(|| CommandError::NotFound(resolved.profile_id.clone()))?;
-    profile.model = resolved.model;
-    profile.pool_endpoint_id = resolved.pool_endpoint_id;
-    profile.reasoning_effort = resolved.reasoning_effort;
-    profile.daily_token_cap = resolved.daily_token_cap;
-    let mut binding = profile_binding(
-        db,
-        profile,
-        &list_role_routes_impl(state)?,
-        head.as_ref().map(|h| h.studio_id.as_str()),
-    )?;
-    let mut require_human_confirm = false;
-    for (p, level) in [
-        (
-            patch.as_ref().filter(|_| !selects_profile),
-            RoleBindingLevel::Method,
-        ),
-        (run, RoleBindingLevel::Run),
-    ] {
-        if let Some(p) = p {
-            if let Some(sandbox) = &p.sandbox {
-                binding.sandbox.clone_from(sandbox);
-            }
-            if let Some(confirm) = p.require_human_confirm {
-                require_human_confirm = confirm;
-            }
-            if (p.sandbox.is_some() || p.require_human_confirm.is_some())
-                && source != RoleBindingLevel::Run
-            {
-                source = level;
-            }
-        }
-    }
-    Ok(ResolvedBinding {
-        binding,
-        source,
-        tier_id: resolved.tier.to_ascii_lowercase(),
-        require_human_confirm,
-    })
 }

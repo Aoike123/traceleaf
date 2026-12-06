@@ -1,6 +1,6 @@
 //! Shared in-process publication primitives for workspace edits and the import manifest.
 
-use super::path_guard::{is_link, lstat};
+use super::path_guard::{VerifiedDir, file_identity, is_link, lstat, no_symlinks, verify_open};
 use super::{Result, ToolError};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -40,6 +40,7 @@ pub(super) fn millis(time: SystemTime) -> i64 {
 }
 
 pub(super) fn ensure_dir(path: &Path, check: &impl Fn(&Path) -> Result<()>) -> Result<()> {
+    no_symlinks(path)?;
     if lstat(path)?.is_none() {
         let parent = path
             .parent()
@@ -48,6 +49,7 @@ pub(super) fn ensure_dir(path: &Path, check: &impl Fn(&Path) -> Result<()>) -> R
             ensure_dir(parent, check)?;
         }
         check(path)?;
+        let _parent = VerifiedDir::open(parent)?;
         match fs::create_dir(path) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             result => result?,
@@ -69,17 +71,20 @@ pub(super) fn atomic_write(
     check: impl Fn(&Path) -> Result<()>,
     write: impl FnOnce(&mut File) -> Result<()>,
     before_publish: impl Fn() -> Result<()>,
-) -> Result<()> {
+) -> Result<fs::Metadata> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     check(dest)?;
     let parent = dest
         .parent()
         .ok_or_else(|| ToolError::Invalid("missing parent directory".into()))?;
     ensure_dir(parent, &check)?;
+    let dir = VerifiedDir::open(parent)?;
+    let initial = file_identity(dest)?;
     let (tmp, mut file) = loop {
         let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".video-{}-{seq}.tmp", std::process::id()));
         check(&tmp)?;
+        dir.verify()?;
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => break (tmp, file),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -88,18 +93,20 @@ pub(super) fn atomic_write(
     };
     let result = (|| {
         check(&tmp)?;
+        verify_open(&tmp, &file)?;
         write(&mut file)?;
         file.flush()?;
         file.sync_all()?;
-        drop(file);
+        let metadata = file.metadata()?;
         let publish = || {
             before_publish()?;
-            if !lstat(&tmp)?.is_some_and(|m| m.is_file() && !is_link(&m)) {
-                return Err(ToolError::Invalid("unsafe publication temp file".into()));
-            }
             check(&tmp)?;
             check(dest)?;
-            Ok(fs::rename(&tmp, dest)?)
+            if file_identity(dest)? != initial {
+                return Err(ToolError::Conflict("publication target changed".into()));
+            }
+            verify_open(&tmp, &file)?;
+            dir.rename(&tmp, dest)
         };
         #[cfg(windows)]
         for delay in [10, 20, 40] {
@@ -107,12 +114,16 @@ pub(super) fn atomic_write(
                 Err(ToolError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 170)) => {
                     std::thread::sleep(std::time::Duration::from_millis(delay))
                 }
-                result => return result,
+                result => return result.map(|()| metadata),
             }
         }
-        publish()
+        publish().map(|()| metadata)
     })();
-    if result.is_err() && check(&tmp).is_ok() {
+    if result.is_err()
+        && dir.verify().is_ok()
+        && check(&tmp).is_ok()
+        && verify_open(&tmp, &file).is_ok()
+    {
         let _ = fs::remove_file(&tmp);
     }
     result

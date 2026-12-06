@@ -1,3 +1,5 @@
+//! Account budgets, scheduling and publishing records share the OS database writer lock.
+
 use crate::{
     Account, ContentCalendarSlot, DbError, DeptTicket, OsDb, PublishMetric, QaReport, ScheduledJob,
 };
@@ -45,23 +47,14 @@ impl Account {
     }
 }
 
-/// Roll the ledger before any writer advances the account's period timestamp.
-fn account_for_period(
-    tx: &Transaction<'_>,
-    id: &str,
-    now: i64,
-) -> Result<Option<Account>, DbError> {
-    let row = tx.query_row(
-        "SELECT *, date(updated_at/1000.0,'unixepoch') < date(?2/1000.0,'unixepoch') AS new_day,
-                   strftime('%Y-%m',updated_at/1000.0,'unixepoch') < strftime('%Y-%m',?2/1000.0,'unixepoch') AS new_month
-         FROM accounts WHERE account_id=?1",
-        params![id, now], |row| {
-            Ok((Account::read(row)?, row.get::<_, bool>("new_day")?, row.get::<_, bool>("new_month")?))
-        },
-    ).optional()?;
-    let Some((mut account, new_day, new_month)) = row else {
-        return Ok(None);
-    };
+// Use SQLite's UTC calendar for both single-account writes and dashboard refreshes.
+const PERIOD_ACCOUNTS: &str = "SELECT *, date(updated_at/1000.0,'unixepoch') < date(?1/1000.0,'unixepoch') AS new_day,
+    strftime('%Y-%m',updated_at/1000.0,'unixepoch') < strftime('%Y-%m',?1/1000.0,'unixepoch') AS new_month FROM accounts";
+
+fn period_account(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<(Account, bool)> {
+    let mut account = Account::read(row)?;
+    let new_day = row.get("new_day")?;
+    let new_month: bool = row.get("new_month")?;
     if new_day {
         account.spent_today_usd = 0.0;
         if new_month {
@@ -73,20 +66,53 @@ fn account_for_period(
             account.circuit_broken = account.circuit_reason.is_some();
         }
         account.updated_at = now;
-        tx.execute(
-            "UPDATE accounts SET spent_today_usd=?2, spent_month_usd=?3, circuit_broken=?4,
-                    circuit_reason=?5, updated_at=?6 WHERE account_id=?1",
-            params![
-                id,
-                account.spent_today_usd,
-                account.spent_month_usd,
-                account.circuit_broken,
-                account.circuit_reason,
-                now
-            ],
-        )?;
     }
-    Ok(Some(account))
+    Ok((account, new_day))
+}
+
+fn save_budgets(tx: &Transaction<'_>, accounts: &[&Account]) -> rusqlite::Result<()> {
+    use rusqlite::{ToSql, params_from_iter};
+    // Six parameters per account, below SQLite's 999-variable compatibility limit.
+    for batch in accounts.chunks(160) {
+        let rows = std::iter::repeat_n("(?,?,?,?,?,?)", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "WITH changes(id,today,month,broken,reason,stamp) AS (VALUES {rows})
+            UPDATE accounts AS a SET spent_today_usd=c.today, spent_month_usd=c.month,
+                circuit_broken=c.broken, circuit_reason=c.reason, updated_at=c.stamp
+            FROM changes AS c WHERE a.account_id=c.id"
+        );
+        let values = batch.iter().flat_map(|a| {
+            [
+                &a.account_id as &dyn ToSql,
+                &a.spent_today_usd,
+                &a.spent_month_usd,
+                &a.circuit_broken,
+                &a.circuit_reason,
+                &a.updated_at,
+            ]
+        });
+        tx.prepare_cached(&sql)?.execute(params_from_iter(values))?;
+    }
+    Ok(())
+}
+
+/// Roll the ledger before any writer advances the account's period timestamp.
+fn account_for_period(
+    tx: &Transaction<'_>,
+    id: &str,
+    now: i64,
+) -> Result<Option<Account>, DbError> {
+    let sql = format!("{PERIOD_ACCOUNTS} WHERE account_id=?2");
+    let row = tx
+        .prepare_cached(&sql)?
+        .query_row(params![now, id], |r| period_account(r, now))
+        .optional()?;
+    if let Some((account, true)) = &row {
+        save_budgets(tx, &[account])?;
+    }
+    Ok(row.map(|(account, _)| account))
 }
 
 impl OsDb {
@@ -127,6 +153,39 @@ impl OsDb {
                 )?;
             }
             Ok(changed)
+        })
+    }
+
+    /// Refresh a dashboard snapshot in name order under one writer lock.
+    /// Only period rollovers and policy transitions update an account row.
+    pub fn refresh_account_budgets(
+        &self,
+        now: i64,
+        policy: impl Fn(&Account) -> Option<AccountBudgetUpdate>,
+    ) -> Result<Vec<Account>, DbError> {
+        self.write_transaction(|tx| {
+            let sql = format!("{PERIOD_ACCOUNTS} ORDER BY name, account_id");
+            let mut rows = tx
+                .prepare_cached(&sql)?
+                .query_map([now], |r| period_account(r, now))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (account, changed) in &mut rows {
+                if let Some(update) = policy(account) {
+                    account.spent_today_usd = update.spent_today_usd;
+                    account.spent_month_usd = update.spent_month_usd;
+                    account.circuit_broken = update.circuit_reason.is_some();
+                    account.circuit_reason = update.circuit_reason;
+                    account.updated_at = account.updated_at.max(now);
+                    *changed = true;
+                }
+            }
+            let dirty: Vec<_> = rows
+                .iter()
+                .filter(|(_, changed)| *changed)
+                .map(|(a, _)| a)
+                .collect();
+            save_budgets(tx, &dirty)?;
+            Ok(rows.into_iter().map(|(account, _)| account).collect())
         })
     }
 
@@ -173,7 +232,8 @@ impl OsDb {
     }
 
     pub fn list_content_calendar(
-        &self, account_id: &str,
+        &self,
+        account_id: &str,
     ) -> Result<Vec<ContentCalendarSlot>, DbError> {
         self.select(
             "SELECT * FROM content_calendar WHERE account_id=?1 ORDER BY scheduled_for, slot_id",
@@ -233,7 +293,9 @@ impl OsDb {
     }
 
     pub fn list_dept_tickets(
-        &self, target_dept: &str, status: &str,
+        &self,
+        target_dept: &str,
+        status: &str,
     ) -> Result<Vec<DeptTicket>, DbError> {
         self.select(
             "SELECT * FROM dept_tickets WHERE target_dept=?1 AND status=?2
@@ -274,7 +336,9 @@ impl OsDb {
     insert!(insert_publish_metric, PublishMetric);
     lookup!(publish_metric, PublishMetric, metric_id: &str);
     pub fn publish_metrics_for_content(
-        &self, account_id: &str, content_id: &str,
+        &self,
+        account_id: &str,
+        content_id: &str,
     ) -> Result<Vec<PublishMetric>, DbError> {
         self.select(
             "SELECT * FROM publish_metrics WHERE account_id=?1 AND content_id=?2

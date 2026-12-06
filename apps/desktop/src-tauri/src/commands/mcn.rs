@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+//! Read account calendars and departmental digests and persist scoped QA evidence.
 
-use os_db::{Account, ContentCalendarSlot, OsDb};
+use std::collections::{BTreeMap, HashMap};
+
+use os_db::{Account, OsDb};
 use os_scheduler::{
     AttentionSummary, Department, DepartmentStats, QaCheckCode, QaGateReport, QaRubricConfig,
     QaRun, QaVerdict, TicketState, TicketStore, VideoQaMetrics, sort_tickets_by_sla,
@@ -39,79 +41,111 @@ struct CalendarSlot {
     run: Option<PlaybookRun>,
 }
 
-fn calendar_run(
-    db: &OsDb,
-    slot: &ContentCalendarSlot,
-) -> Result<Option<PlaybookRun>, CommandError> {
-    let (Some(thread), Some(method)) = (&slot.thread_id, &slot.method_id) else {
-        return Ok(None);
-    };
-    let Some(thread) = db.thread(thread)? else {
-        return Ok(None);
-    };
-    let Some(workflow) = db.workflow(&thread.workspace_id)? else {
-        return Ok(None);
-    };
-    if workflow.method_id.as_ref() != Some(method) {
-        return Ok(None);
+struct CalendarRow {
+    account_id: String,
+    slot: CalendarSlot,
+    workspace: Option<String>,
+    state: Option<String>,
+    phase: Option<String>,
+    run_version: Option<i64>,
+    run_override: Option<String>,
+}
+
+impl CalendarRow {
+    /// Legacy plans have no pinned version. A stored override belongs only to its exact revision.
+    fn live_run(&self) -> Result<Option<PlaybookRun>, CommandError> {
+        let (Some(raw), Some(method), Some(thread), Some(workspace)) = (
+            &self.state,
+            &self.slot.method_id,
+            &self.slot.thread_id,
+            &self.workspace,
+        ) else {
+            return Ok(None);
+        };
+        let parse = |raw: &str| {
+            serde_json::from_str::<Value>(raw).map_err(|e| CommandError::Database(e.to_string()))
+        };
+        let live = parse(raw)?;
+        let (Some(version), Some(step)) = (live["version"].as_i64(), &self.phase) else {
+            return Ok(None);
+        };
+        Ok(Some(PlaybookRun {
+            id: thread.clone(),
+            workspace_id: workspace.clone(),
+            method_id: method.clone(),
+            version,
+            step_id: step.clone(),
+            worktree_id: None,
+            instruction: None,
+            scope: Some(json!({"kind":"account", "id":self.account_id})),
+            run_override: self
+                .run_override
+                .as_deref()
+                .filter(|_| self.run_version == Some(version))
+                .map(parse)
+                .transpose()?,
+        }))
     }
-    let live: Value = serde_json::from_str(&workflow.state_json)
-        .map_err(|e| CommandError::Database(e.to_string()))?;
-    // Older live plans have no pinned version. Expose their calendar slot without
-    // attributing it to the currently published method revision.
-    let (Some(version), Some(step)) = (live["version"].as_i64(), workflow.active_phase) else {
-        return Ok(None);
-    };
-    let stored = db.with_conn(|conn| {
-        Ok(conn.query_row(
-        "SELECT run_override_json FROM playbook_runs WHERE id=?1 AND method_id=?2 AND version=?3",
-        params![thread.id, method, version], |r| r.get::<_, Option<String>>(0),
-    ).optional()?.flatten())
+}
+
+/// Join each slot to its thread, live plan and optional stored run in one SQLite read.
+fn calendars(
+    db: &OsDb,
+    account: Option<&str>,
+) -> Result<HashMap<String, Vec<CalendarSlot>>, CommandError> {
+    let rows = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT c.*, t.workspace_id, w.state_json, w.active_phase,
+                r.version AS run_version, r.run_override_json
+            FROM content_calendar c LEFT JOIN threads t ON t.id=c.thread_id
+            LEFT JOIN workflows w ON w.workspace_id=t.workspace_id AND w.method_id=c.method_id
+            LEFT JOIN playbook_runs r ON r.id=t.id AND r.method_id=c.method_id
+            WHERE ?1 IS NULL OR c.account_id=?1 ORDER BY c.account_id, c.scheduled_for, c.slot_id",
+        )?;
+        Ok(stmt
+            .query_map([account], |r| {
+                Ok(CalendarRow {
+                    account_id: r.get("account_id")?,
+                    slot: CalendarSlot {
+                        project_id: r.get("slot_id")?,
+                        title: r.get("title")?,
+                        scheduled_at_ms: r.get("scheduled_for")?,
+                        status: r.get("status")?,
+                        method_id: r.get("method_id")?,
+                        thread_id: r.get("thread_id")?,
+                        run: None,
+                    },
+                    workspace: r.get("workspace_id")?,
+                    state: r.get("state_json")?,
+                    phase: r.get("active_phase")?,
+                    run_version: r.get("run_version")?,
+                    run_override: r.get("run_override_json")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
-    Ok(Some(PlaybookRun {
-        id: thread.id,
-        workspace_id: thread.workspace_id,
-        method_id: method.clone(),
-        version,
-        step_id: step,
-        worktree_id: None,
-        instruction: None,
-        scope: Some(json!({"kind":"account", "id":slot.account_id})),
-        run_override: stored
-            .map(|raw| serde_json::from_str(&raw))
-            .transpose()
-            .map_err(|e| CommandError::Database(e.to_string()))?,
-    }))
+    let mut calendars: HashMap<String, Vec<CalendarSlot>> = HashMap::new();
+    for mut row in rows {
+        row.slot.run = row.live_run()?;
+        calendars.entry(row.account_id).or_default().push(row.slot);
+    }
+    Ok(calendars)
 }
 
 pub(super) fn accounts(state: &AppState) -> Result<Vec<AccountView>, CommandError> {
-    let now = now_ms();
-    state
-        .db
-        .list_accounts(None)?
+    let accounts = os_governance::account_budgets_at(&state.db, now_ms())?;
+    let mut calendars = calendars(&state.db, None)?;
+    Ok(accounts
         .into_iter()
         .map(|a| {
-            let current = os_governance::account_budget_at(&state.db, &a.account_id, now)?;
-            account_view(&state.db, current)
+            let calendar = calendars.remove(&a.account_id).unwrap_or_default();
+            account_view(a, calendar)
         })
-        .collect()
+        .collect())
 }
 
-fn account_view(db: &OsDb, a: Account) -> Result<AccountView, CommandError> {
-    let mut calendar = Vec::new();
-    for slot in db.list_content_calendar(&a.account_id)? {
-        let run = calendar_run(db, &slot)?;
-        calendar.push(CalendarSlot {
-            project_id: slot.slot_id,
-            title: slot.title,
-            scheduled_at_ms: slot.scheduled_for,
-            status: slot.status,
-            method_id: slot.method_id,
-            thread_id: slot.thread_id,
-            run,
-        });
-    }
-    Ok(AccountView {
+fn account_view(a: Account, calendar: Vec<CalendarSlot>) -> AccountView {
+    AccountView {
         id: a.account_id,
         name: a.name,
         platform: a.platform,
@@ -128,7 +162,7 @@ fn account_view(db: &OsDb, a: Account) -> Result<AccountView, CommandError> {
         frozen: a.circuit_broken,
         circuit_reason: a.circuit_reason,
         calendar,
-    })
+    }
 }
 
 #[tauri::command]
@@ -138,7 +172,10 @@ pub fn set_account_circuit_breaker(
     frozen: bool,
 ) -> Result<AccountView, CommandError> {
     let account = os_governance::set_account_circuit_breaker(&state.db, &account_id, frozen)?;
-    account_view(&state.db, account)
+    let calendar = calendars(&state.db, Some(&account_id))?
+        .remove(&account_id)
+        .unwrap_or_default();
+    Ok(account_view(account, calendar))
 }
 
 #[derive(Serialize)]

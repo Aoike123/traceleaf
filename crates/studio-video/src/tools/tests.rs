@@ -348,6 +348,18 @@ fn voice_structured_edit_preserves_audio_and_invalidates_stale_transcripts() {
     assert_eq!(timed.sentences[2]["start"], 1.75);
     let title = edit_voice(&doc, &json!({"title":"new"})).unwrap();
     assert_eq!(title["audio"], doc["audio"]);
+    let reordered = edit_voice(
+        &doc,
+        &json!({"sentences": [
+            {"id": "c", "text": "last"}, {"id": "a", "text": "first"}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(
+        reordered["sentences"][0]["audio"],
+        doc["sentences"][2]["audio"]
+    );
+    assert_eq!(reordered["sentences"][1]["recognized"], "one");
     let changed = edit_voice(&doc, &json!({"voice":format!("m_{}","a".repeat(32))})).unwrap();
     assert!(changed.get("audio").is_none());
     let row = &changed["sentences"][0];
@@ -389,6 +401,51 @@ fn voice_rejects_invalid_audio_ids_words_fields_and_dates() {
     let mut doc = voice_doc();
     doc["extra"] = json!(0);
     assert!(validate_voice(&doc).is_err());
+}
+
+#[test]
+fn checked_read_rejects_a_replaced_file_even_with_identical_metadata_length() {
+    let t = Tree::new();
+    let path = t.path("doc.txt");
+    t.write("doc.txt", "first");
+    let opened = path_guard::open_regular(&path).unwrap();
+    fs::rename(&path, t.path("original")).unwrap();
+    t.write("doc.txt", "other");
+    assert!(path_guard::verify_open(&path, &opened).is_err());
+    assert_eq!(
+        node_read(&t.0, &json!({"path":"doc.txt"})).unwrap()["text"],
+        "other"
+    );
+}
+
+#[test]
+fn publication_rejects_replaced_temp_and_leaves_the_replacement_intact() {
+    let t = Tree::new();
+    let dest = t.path("doc.txt");
+    t.write("doc.txt", "previous");
+    let swapped = std::cell::RefCell::new(None);
+    let result = storage::atomic_write(
+        &dest,
+        |_| Ok(()),
+        |f| Ok(f.write_all(b"new")?),
+        || {
+            let temp = fs::read_dir(&t.0)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+                .unwrap();
+            fs::rename(&temp, t.path("original-temp"))?;
+            fs::write(&temp, b"replacement")?;
+            *swapped.borrow_mut() = Some(temp);
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"previous");
+    assert_eq!(
+        fs::read(swapped.into_inner().unwrap()).unwrap(),
+        b"replacement"
+    );
 }
 
 #[test]
@@ -434,217 +491,6 @@ fn legacy_fixture(t: &Tree) -> PathBuf {
         "# Hook\nA dsh_token with http://127.0.0.1:9999/token and unix:///foo.",
     );
     t.path("legacy")
-}
-
-#[test]
-fn legacy_home_and_library_read_only_dedup_and_scrub() {
-    let t = Tree::new();
-    let home = legacy_fixture(&t);
-    let before = fs::metadata(home.join("assets/presets/a.json"))
-        .unwrap()
-        .modified()
-        .unwrap();
-    let scan = scan_legacy_library(Some(&home), true).unwrap();
-    assert_eq!(
-        (
-            scan.total_scanned,
-            scan.unique_count,
-            scan.duplicates_skipped
-        ),
-        (5, 4, 1)
-    );
-    let scan = json!(scan);
-    assert_eq!(scan["duplicateHashes"].as_array().unwrap().len(), 1);
-    let manifest = &scan["assets"][0]["manifestEntry"];
-    assert_eq!(manifest["metadata"]["dependencies"], json!(["ordinary"]));
-    assert_eq!(manifest["metadata"]["note"], "Keep and here");
-    assert_eq!(manifest["metadata"]["nested"], json!({}));
-    for s in [
-        "dsh_",
-        "cordisSession",
-        concat!("@", "deepseek", "-ai/"),
-        "localhost",
-        "Bearer",
-        "api_key",
-        "pipe",
-    ] {
-        assert!(!manifest.to_string().contains(s), "{s}");
-    }
-    let method = &scan["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["id"] == "tech-sop")
-        .unwrap()["sopMethod"];
-    assert_eq!(
-        method["method_json"],
-        r#"{"title":"SOP","id":"tech-sop","version":2,"steps":["Use"],"studio_id":"video"}"#
-    );
-    assert_eq!(method["gates_json"], r#"[{"max":65}]"#);
-    let full = json!(scan_legacy_library(Some(&home), false).unwrap());
-    assert_eq!(full["assets"][1]["duplicateOf"], "title-card");
-    let listing = scan_legacy_home(Some(&home)).unwrap();
-    assert_eq!(listing.asset_files.len(), 5);
-    assert_eq!(listing.method_files.len(), 2);
-    assert_eq!(
-        before,
-        fs::metadata(home.join("assets/presets/a.json"))
-            .unwrap()
-            .modified()
-            .unwrap()
-    );
-    assert!(!scan_legacy_home(Some(&t.path("missing"))).unwrap().exists);
-    assert!(!t.path("missing").exists());
-}
-
-#[test]
-fn import_reads_existing_manifest_and_roundtrips_binary_payload() {
-    let t = Tree::new();
-    let home = legacy_fixture(&t);
-    let data = t.path("data");
-    let ctx = t.ctx();
-    let import = |args: Value| {
-        let mut args = args;
-        args["legacyRootDir"] = json!(home);
-        let out = dispatch_local_tool(&data, &[], &ctx, "vw_import_legacy_item", &args).unwrap();
-        assert!(out.wrote_targets.is_empty());
-        out.content.into_iter().next().unwrap()
-    };
-    let first = import(json!({"itemId":"record_01"}));
-    assert_eq!(first["imported"], true);
-    assert_eq!(first["sha256"], sha256_hex([1, 2, 3, 4]));
-    let dest: Value =
-        serde_json::from_slice(&fs::read(first["targetPath"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(dest["tags"], json!(["foo"]));
-    assert_eq!(
-        fs::read(
-            data.join("imports")
-                .join(dest["payload_rel_path"].as_str().unwrap())
-        )
-        .unwrap(),
-        [1, 2, 3, 4]
-    );
-    let dedup = import(json!({"sha256":first["sha256"]}));
-    assert_eq!(dedup["reason"], "duplicate_sha256");
-    let explicit = import(json!({"rel_path":"assets/presets/b.json","dedupe_by_hash":false}));
-    assert_eq!(explicit["imported"], true);
-    let dup = import(json!({"rel_path":"assets/presets/a.json"}));
-    assert_eq!(dup["targetPath"], explicit["targetPath"]);
-    let method = import(json!({"item_id":"tech-sop"}));
-    let contents = fs::read_to_string(method["targetPath"].as_str().unwrap()).unwrap();
-    assert!(!contents.contains("sk-"));
-    assert!(!contents.contains("dsh_"));
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(data.join("imports/import-manifest.json")).unwrap())
-            .unwrap();
-    assert_eq!(manifest["items"].as_object().unwrap().len(), 3);
-    assert_eq!(fs::read_dir(ctx.root_path).unwrap().count(), 0);
-}
-
-#[test]
-fn import_checks_every_root_alias_and_every_registered_project() {
-    let t = Tree::new();
-    let home = legacy_fixture(&t);
-    let data = t.dir("data");
-    let ctx = t.ctx();
-    let registered = vec![t.dir("data/other-project"), ctx.root_path.clone()];
-    let invoke = |extra: Value| {
-        let mut args = json!({"legacy_root_dir":home,"item_id":"tech-sop"});
-        args.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        import_legacy_item(&data, &registered, &ctx, &args)
-    };
-    for key in [
-        "project_root_dir",
-        "projectRootDir",
-        "root_path",
-        "rootPath",
-    ] {
-        let mut extra = json!({});
-        extra[key] = json!(registered[0]);
-        assert!(
-            invoke(extra)
-                .unwrap_err()
-                .to_string()
-                .contains("ctx.root_path")
-        );
-    }
-    for target in [
-        t.path("outside"),
-        data.join("other-project/import"),
-        data.join(".VW/import"),
-        data.join("a/.meridian/import"),
-        home.join("imports"),
-        ctx.root_path.join("import"),
-    ] {
-        assert!(invoke(json!({"targetDir":target})).is_err());
-        assert!(!target.exists());
-    }
-    assert!(
-        invoke(json!({"targetDir":data.join("safe"),"target_dir":data.join("different")})).is_err()
-    );
-    assert!(invoke(json!({"relPath":"../legacy/methods/sop.json"})).is_err());
-    assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
-    assert!(
-        invoke(json!({"targetDir":data.join("custom/deep"),"projectRootDir":ctx.root_path}))
-            .is_ok()
-    );
-}
-
-#[test]
-fn import_rechecks_manifest_duplicate_destinations_and_preserves_other_records() {
-    let t = Tree::new();
-    let home = legacy_fixture(&t);
-    let ctx = t.ctx();
-    let data = t.path("data");
-    let run = |id| {
-        import_legacy_item(
-            &data,
-            &[],
-            &ctx,
-            &json!({"legacy_root_dir":home,"item_id":id}),
-        )
-    };
-    let (one, two) = std::thread::scope(|s| {
-        let a = s.spawn(|| run("title-card"));
-        let b = s.spawn(|| run("tech-sop"));
-        (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
-    });
-    let path = Path::new(one["manifestPath"].as_str().unwrap());
-    let mut manifest: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(manifest["items"].as_object().unwrap().len(), 2);
-    manifest["items"][two["sha256"].as_str().unwrap()]["targetPath"] =
-        json!(t.path("project/unsafe"));
-    fs::write(path, manifest.to_string()).unwrap();
-    assert!(run("tech-sop").is_err());
-    assert!(!t.path("project/unsafe").exists());
-}
-
-#[test]
-fn paired_json_payload_is_cleaned_and_hashed_before_scrubbing() {
-    let t = Tree::new();
-    let raw = r#"{"keep":"yes","host_endpoint":"secret"}"#;
-    t.write(
-        "legacy/assets/set/record.json",
-        r#"{"label":"Title","dsh_key":"bad"}"#,
-    );
-    t.write("legacy/assets/set/content.json", raw);
-    let scan = json!(scan_legacy_library(Some(&t.path("legacy")), true).unwrap());
-    assert_eq!(scan["totalScanned"], 1);
-    let item = &scan["assets"][0];
-    assert_eq!(item["sha256"], sha256_hex(raw));
-    assert_eq!(item["manifestEntry"]["content"], json!({"keep":"yes"}));
-    assert_eq!(
-        item["manifestEntry"]["payload_rel_path"],
-        "assets/set/content.json"
-    );
-    assert!(
-        item["strippedMetadataKeys"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("content.host_endpoint"))
-    );
 }
 
 fn bx(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
@@ -704,201 +550,6 @@ fn probe_opts(root: &Path) -> qa_probe::QaProbeOptions {
 }
 
 #[test]
-fn qa_iso_bmff_versions_extended_sizes_and_malformed_headers() {
-    let t = Tree::new();
-    let opts = probe_opts(&t.0);
-    for version in 0..=1 {
-        let bytes = movie(version);
-        t.write("good.mp4", &bytes);
-        let qa = probe_qa_metrics(Path::new("good.mp4"), &opts, None).unwrap();
-        assert_eq!(qa.probe_source, "header_fallback");
-        assert!(qa.resolution_ok);
-        assert_eq!(
-            (
-                qa.fields.width,
-                qa.fields.height,
-                qa.fields.duration_sec,
-                qa.fields.fps
-            ),
-            (Some(1920.0), Some(1080.0), Some(12.5), Some(30.0))
-        );
-        let extended = [
-            &bytes[..12],
-            &1_u32.to_be_bytes(),
-            b"moov",
-            &((bytes.len() - 12 + 8) as u64).to_be_bytes(),
-            &bytes[20..],
-        ]
-        .concat();
-        t.write("extended.mov", extended);
-        assert_eq!(
-            probe_qa_metrics(Path::new("extended.mov"), &opts, None)
-                .unwrap()
-                .fields
-                .fps,
-            Some(30.0)
-        );
-    }
-    t.write(
-        "bad.mp4",
-        [&1_u32.to_be_bytes()[..], b"moov", &u64::MAX.to_be_bytes()].concat(),
-    );
-    assert_eq!(
-        probe_qa_metrics(Path::new("bad.mp4"), &opts, None)
-            .unwrap()
-            .fields
-            .warnings,
-        ["mp4_moov_box_not_found_in_header_slice"]
-    );
-}
-
-#[test]
-fn qa_wave_png_missing_and_empty_have_protocol_shape() {
-    let t = Tree::new();
-    let ctx = t.ctx();
-    let probe = |name| {
-        dispatch_local_tool(
-            &t.path("data"),
-            &[],
-            &ctx,
-            "vw_probe_qa_metrics",
-            &json!({"mediaPath":name,"useFfprobe":false}),
-        )
-        .unwrap()
-        .content
-        .remove(0)
-    };
-    assert_eq!(
-        probe("missing.mp4"),
-        json!({"mediaPath":ctx.root_path.join("missing.mp4"),"exists":false,"sizeBytes":0,
-        "durationSec":null,"width":null,"height":null,"fps":null,"lufsIntegrated":null,"peakDb":null,
-        "blackFrameRatio":null,"subtitleCoverageRatio":null,"resolutionOk":false,"probeSource":"missing"})
-    );
-    let mut wav = vec![0; 44];
-    wav[..4].copy_from_slice(b"RIFF");
-    wav[8..16].copy_from_slice(b"WAVEfmt ");
-    wav[16..20].copy_from_slice(&16_u32.to_le_bytes());
-    wav[28..32].copy_from_slice(&16000_u32.to_le_bytes());
-    wav[36..40].copy_from_slice(b"data");
-    wav[40..].copy_from_slice(&32000_u32.to_le_bytes());
-    t.write("project/a.wav", wav);
-    assert_eq!(probe("a.wav")["durationSec"], 2.0);
-    let png = [
-        &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
-        &1000u32.to_be_bytes(),
-        &800u32.to_be_bytes(),
-    ]
-    .concat();
-    t.write("project/a.png", png);
-    assert_eq!(probe("a.png")["resolutionOk"], true);
-    t.write("project/empty", []);
-    assert_eq!(probe("empty")["warnings"], json!(["empty_media_file"]));
-}
-
-#[test]
-fn qa_runner_sidecar_precedence_aliases_and_resolution() {
-    struct Stub;
-    impl ProbeCommandRunner for Stub {
-        fn run(
-            &self,
-            media: &Path,
-            args: &[std::ffi::OsString],
-        ) -> std::io::Result<qa_probe::ProbeCommandOutput> {
-            assert_eq!(args.last().unwrap(), media.as_os_str());
-            assert_eq!(args[4], "-show_format");
-            Ok(qa_probe::ProbeCommandOutput {exit_code:0,stdout:json!({"format":{"duration":"12.5","tags":{"peak_db":-2}},
-                "streams":[{"codec_type":"audio"},{"codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"0/0","r_frame_rate":"60000/1001"}],
-                "qa":{"peakDb":-1}}).to_string(),stderr:String::new()})
-        }
-    }
-    let t = Tree::new();
-    t.write("a.mp4", "stub");
-    t.write("a.mp4.qa.json", "bad");
-    t.write("a.mp4.meta.json",r#"{"duration_sec":7,"width":720,"height":720,"frame_rate":"24/1","lufs_integrated":-14,"subtitle_coverage_ratio":0.8,"blackFrameRatio":0}"#);
-    let mut opts = probe_opts(&t.0);
-    let media = Path::new("a.mp4");
-    let side = probe_qa_metrics(media, &opts, None).unwrap();
-    assert_eq!(side.probe_source, "sidecar");
-    assert!(side.resolution_ok);
-    assert_eq!(side.fields.fps, Some(24.0));
-    opts.expected_width = Some(2560.0);
-    opts.expected_height = Some(1440.0);
-    let merged = probe_qa_metrics(media, &opts, Some(&Stub)).unwrap();
-    assert_eq!(merged.probe_source, "ffprobe");
-    assert!(!merged.resolution_ok);
-    assert_eq!(
-        (
-            merged.fields.duration_sec,
-            merged.fields.fps,
-            merged.fields.peak_db
-        ),
-        (Some(12.5), Some(59.94), Some(-1.0))
-    );
-    assert_eq!(
-        (
-            merged.fields.lufs_integrated,
-            merged.fields.subtitle_coverage_ratio
-        ),
-        (Some(-14.0), Some(0.8))
-    );
-    opts.sidecar_path = Some("../escape.json".into());
-    assert!(probe_qa_metrics(media, &opts, None).is_err());
-}
-
-#[test]
-fn default_probe_command_or_offline_fallback_reads_pcm_wave() {
-    let t = Tree::new();
-    let mut wav = b"RIFF".to_vec();
-    wav.extend(16036_u32.to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16_u32.to_le_bytes());
-    wav.extend(1_u16.to_le_bytes()); // PCM
-    wav.extend(1_u16.to_le_bytes()); // mono
-    wav.extend(8000_u32.to_le_bytes());
-    wav.extend(16000_u32.to_le_bytes());
-    wav.extend(2_u16.to_le_bytes());
-    wav.extend(16_u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend(16000_u32.to_le_bytes());
-    wav.resize(16044, 0);
-    t.write("pcm.wav", &wav);
-    let opts = qa_probe::QaProbeOptions {
-        root_path: Some(t.0.clone()),
-        ..Default::default()
-    };
-    let result = probe_qa_metrics(Path::new("pcm.wav"), &opts, None).unwrap();
-    assert!(matches!(result.probe_source, "ffprobe" | "header_fallback"));
-    assert_eq!(result.fields.duration_sec, Some(1.0));
-    assert_eq!(result.size_bytes, wav.len() as u64);
-}
-
-#[test]
-fn qa_decimal_rounding_matches_number_to_fixed() {
-    let t = Tree::new();
-    t.write("clip", "stub");
-    for (raw, expected) in [("1.0625", 1.063), ("1.0005", 1.0), ("1.0006", 1.001)] {
-        t.write("clip.qa.json", json!({"fps":raw}).to_string());
-        let probe = probe_qa_metrics(Path::new("clip"), &probe_opts(&t.0), None).unwrap();
-        assert_eq!(probe.fields.fps, Some(expected));
-    }
-}
-
-#[test]
-fn import_checks_descendants_before_creating_manifest_or_copying_assets() {
-    let t = Tree::new();
-    let home = legacy_fixture(&t);
-    let data = t.dir("data");
-    let ctx = t.ctx();
-    let args = json!({"legacy_root_dir":home,"item_id":"record_01"});
-    for protected in ["imports/assets", "imports/import-manifest.json"] {
-        // The import base is allowed, but one of its future children is a separate registered project.
-        let roots = [data.join(protected)];
-        assert!(import_legacy_item(&data, &roots, &ctx, &args).is_err());
-        assert!(!data.join("imports").exists());
-    }
-}
-
-#[test]
 fn scanning_and_node_reads_enforce_the_worker_limits() {
     let t = Tree::new();
     for i in 0..2001 {
@@ -926,39 +577,6 @@ fn legacy_voice_timestamps_survive_full_text_updates() {
         doc["updatedAt"] = json!(raw);
         assert_eq!(validate_voice(&doc).unwrap()["updatedAt"], raw);
     }
-}
-
-#[test]
-fn legacy_scrubbing_preserves_property_order_after_array_removals() {
-    let t = Tree::new();
-    t.write("library/methods/order.json",r#"{"id":"ordered","endpoint_token":"old","steps":["dsh_plugin",{"z":1,"a":2}],"api_key":"old"}"#);
-    let result = json!(scan_legacy_library(Some(&t.path("library")), true).unwrap());
-    let item = &result["methods"][0];
-    assert_eq!(
-        item["strippedMetadataKeys"],
-        json!(["method.endpoint_token", "method.steps[0]", "method.api_key"])
-    );
-    assert_eq!(
-        item["sopMethod"]["method_json"],
-        r#"{"id":"ordered","steps":[{"z":1,"a":2}],"studio_id":"video","title":"order","version":1}"#
-    );
-}
-
-#[test]
-fn json_dotfile_is_scrubbed_before_import() {
-    let t = Tree::new();
-    t.write(
-        "legacy/assets/.JSON",
-        r#"{"api_key":"private","label":"safe"}"#,
-    );
-    let args = json!({"legacy_root_dir":t.path("legacy"),"rel_path":"assets/.JSON"});
-    let out = import_legacy_item(&t.path("data"), &[], &t.ctx(), &args).unwrap();
-    let path = Path::new(out["targetPath"].as_str().unwrap());
-    let contents = fs::read_to_string(path).unwrap();
-    assert!(!contents.contains("private"));
-    let doc: Value = serde_json::from_str(&contents).unwrap();
-    assert_eq!(doc["content"], json!({"label":"safe"}));
-    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
 
 #[cfg(windows)]
@@ -992,3 +610,6 @@ fn windows_sharing_retry_rechecks_before_rename() {
     assert_eq!(attempts.get(), 2);
     assert_eq!(fs::read(dest).unwrap(), b"after");
 }
+
+mod imports;
+mod media_probe;

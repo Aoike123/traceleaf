@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { CeoApprovalCard } from '../lib/bridge.ts';
 import { listCeoDigest, listDeptTickets, setAccountCircuitBreaker } from '../lib/bridge.ts';
 import type { McnAccount } from '../contracts/os.ts';
@@ -75,6 +75,7 @@ export function CeoInboxStage({
   onChangeRoute,
 }: CeoInboxStageProps) {
   const [openDock, setOpenDock] = useState<Record<string, boolean>>({});
+  const runningSet = useMemo(() => new Set(runningTaskIds), [runningTaskIds]);
 
   return (
     <section className="space-view">
@@ -231,7 +232,7 @@ export function CeoInboxStage({
             </div>
             <ul className="session-list" style={{ marginTop: 5 }}>
               {fixture.running.map((task) => {
-                const active = runningTaskIds.includes(task.id);
+                const active = runningSet.has(task.id);
                 return (
                   <li className="session-item" key={task.id}>
                     <div className="session-row">

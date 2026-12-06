@@ -576,10 +576,8 @@ dependencies = [
  "async-trait",
  "os-core",
  "os-db",
- "os-pool",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -634,8 +632,6 @@ name = "os-studio-sdk"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "os-core",
- "os-governance",
  "serde",
  "serde_json",
  "thiserror",
@@ -1054,7 +1050,6 @@ dependencies = [
  "os-core",
  "os-governance",
  "os-studio-sdk",
- "serde",
  "serde_json",
  "windows-sys 0.61.2",
 ]

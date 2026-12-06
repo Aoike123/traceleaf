@@ -137,6 +137,8 @@ impl OsDb {
         Ok(value)
     }
 
+    /// Hold the shared connection mutex for the closure. Use the supplied connection
+    /// for nested queries, since another OsDb method would acquire the same mutex.
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,

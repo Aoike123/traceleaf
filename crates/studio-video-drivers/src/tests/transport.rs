@@ -124,6 +124,31 @@ async fn poll_drop_and_malformed_result_preserve_job() {
 }
 
 #[tokio::test]
+async fn rate_limited_poll_keeps_the_accepted_job_for_reconciliation() {
+    for (name, reply) in [
+        ("ark", Reply::Raw(429, "application/json", vec![])),
+        (
+            "minimax",
+            Reply::Json(json!({"base_resp":{"status_code":1002}})),
+        ),
+    ] {
+        let mock = Mock::start(vec![reply]).await;
+        let job = RemoteJob {
+            id: "paid".into(),
+            handle: "paid".into(),
+            operation: Operation::Video,
+        };
+        assert_ambiguous(
+            driver(name).poll(&mock.client(), &job).await.unwrap_err(),
+            Some("paid"),
+        );
+        let seen = mock.received().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "GET");
+    }
+}
+
+#[tokio::test]
 async fn client_errors_are_permanent_and_secrets_do_not_leak() {
     for code in [400, 401, 403, 429] {
         let mock = Mock::start(vec![Reply::Raw(

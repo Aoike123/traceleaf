@@ -3,6 +3,11 @@
 //! The wire shape intentionally mirrors `apps/web/src/contracts/os.ts::CodeDiffFile`
 //! so the D65 UI can render a diff box without any extra translation layer.
 
+mod parse;
+pub use parse::{
+    parse_name_status, parse_numstat, parse_porcelain_status, parse_unified, split_unified,
+};
+
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -186,176 +191,6 @@ impl MergeState {
             Self::Unknown(_) => "unknown",
         }
     }
-}
-
-/// Pure `--numstat` parser.
-///
-/// Handles binary rows (`-\t-`), renames (`old => new`) and CRLF endings.
-/// Returns a map keyed by the *new* path, sorted deterministically by the `BTreeMap`.
-pub fn parse_numstat(raw: &str) -> BTreeMap<String, (u32, u32, bool)> {
-    let mut out = BTreeMap::new();
-    for line in raw.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut parts = line.splitn(3, '\t');
-        let added = parts.next().unwrap_or("");
-        let deleted = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("");
-        if path.is_empty() {
-            continue;
-        }
-        let binary = added.trim() == "-" || deleted.trim() == "-";
-        let additions = added.trim().parse::<u32>().unwrap_or(0);
-        let deletions = deleted.trim().parse::<u32>().unwrap_or(0);
-        let path = normalize_rename_path(path);
-        out.insert(path, (additions, deletions, binary));
-    }
-    out
-}
-
-/// Normalizes git's rename notation (`a => b`, `pre/{a => b}/post`) to the new path.
-fn normalize_rename_path(path: &str) -> String {
-    let trimmed = path.trim();
-    if !trimmed.contains("=>") {
-        return trimmed.replace('\\', "/");
-    }
-    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if open < close {
-            let prefix = &trimmed[..open];
-            let suffix = &trimmed[close + 1..];
-            let inner = &trimmed[open + 1..close];
-            if let Some((_, new_part)) = inner.split_once("=>") {
-                return format!("{prefix}{}{suffix}", new_part.trim()).replace('\\', "/");
-            }
-        }
-    }
-    match trimmed.split_once("=>") {
-        Some((_, new_part)) => new_part.trim().replace('\\', "/"),
-        None => trimmed.replace('\\', "/"),
-    }
-}
-
-/// Splits a multi-file unified diff into `(path, hunk_text)` pairs.
-///
-/// `diff --git a/<p> b/<p>` is authoritative; `+++ b/<p>` is used as a fallback.
-pub fn split_unified(raw: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut current: Option<(String, String)> = None;
-    let mut saw_hunk_header = false;
-
-    for line in raw.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
-        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
-            if let Some(entry) = current.take() {
-                out.push(entry);
-            }
-            saw_hunk_header = false;
-            let path = parse_diff_git_header(rest);
-            current = Some((path, String::new()));
-            continue;
-        }
-        let Some((_, buf)) = current.as_mut() else {
-            continue;
-        };
-        if trimmed.starts_with("index ")
-            || trimmed.starts_with("new file mode")
-            || trimmed.starts_with("deleted file mode")
-            || trimmed.starts_with("similarity index")
-            || trimmed.starts_with("rename from ")
-            || trimmed.starts_with("rename to ")
-            || trimmed.starts_with("old mode")
-            || trimmed.starts_with("new mode")
-            || trimmed.starts_with("--- ")
-            || trimmed.starts_with("+++ ")
-            || trimmed.starts_with("Binary files ")
-            || trimmed.starts_with("GIT binary patch")
-        {
-            continue;
-        }
-        if trimmed.starts_with("@@") {
-            saw_hunk_header = true;
-        }
-        if saw_hunk_header {
-            buf.push_str(line);
-        }
-    }
-    if let Some(entry) = current.take() {
-        out.push(entry);
-    }
-    out
-}
-
-fn parse_diff_git_header(rest: &str) -> String {
-    // Prefer the `b/` side; fall back to `a/` for deletions.
-    if let Some(idx) = rest.find(" b/") {
-        return rest[idx + 3..].trim().replace('\\', "/");
-    }
-    if let Some(stripped) = rest.strip_prefix("a/") {
-        return stripped.trim().replace('\\', "/");
-    }
-    rest.trim().replace('\\', "/")
-}
-
-/// Parses a unified diff and returns an **ordered** map of path → hunk text.
-pub fn parse_unified(raw: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (path, hunk) in split_unified(raw) {
-        out.entry(path).or_insert_with(|| hunk);
-    }
-    out
-}
-
-/// Parses `--name-status` output into a path → status-code map.
-pub fn parse_name_status(raw: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for line in raw.lines() {
-        let line = line.trim_end_matches('\r').trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split('\t');
-        let Some(code) = parts.next() else { continue };
-        let rest: Vec<&str> = parts.collect();
-        if rest.is_empty() {
-            continue;
-        }
-        // Renames carry both old and new path; the new path wins.
-        let path = rest.last().copied().unwrap_or("");
-        if path.is_empty() {
-            continue;
-        }
-        out.insert(path.replace('\\', "/"), code.trim().to_string());
-    }
-    out
-}
-
-/// Parses porcelain v1 `git status --porcelain` output into path → status code.
-///
-/// Renames (`R  old -> new`) resolve to the new path.
-pub fn parse_porcelain_status(raw: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for line in raw.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.len() < 4 {
-            continue;
-        }
-        let code = match line.get(..2) {
-            Some(code) => code,
-            None => continue,
-        };
-        let rest = line.get(3..).unwrap_or("").trim();
-        if rest.is_empty() {
-            continue;
-        }
-        let path = match rest.split_once(" -> ") {
-            Some((_, new_path)) => new_path.trim(),
-            None => rest,
-        };
-        out.insert(path.replace('\\', "/"), code.trim().to_string());
-    }
-    out
 }
 
 /// Which layers to include in a diff.
@@ -547,17 +382,19 @@ impl DiffEngine {
             }
         }
 
-        let mut files: Vec<FileDiff> = Vec::new();
-        for (path, (add, del, binary)) in &additions {
-            crate::path_guard::assert_within_root(repo_path, path)?;
+        let capacity = if opts.max_files == 0 {
+            additions.len()
+        } else {
+            additions.len().min(opts.max_files)
+        };
+        let mut files = Vec::with_capacity(capacity);
+        for (path, (add, del, binary)) in additions {
+            crate::path_guard::assert_within_root(repo_path, &path)?;
             if opts.max_files > 0 && files.len() >= opts.max_files {
                 break;
             }
-            let code = statuses
-                .get(path)
-                .cloned()
-                .unwrap_or_else(|| "M".to_string());
-            let mut hunk = hunks.get(path).cloned().unwrap_or_default();
+            let code = statuses.get(&path).map(String::as_str).unwrap_or("M");
+            let mut hunk = hunks.remove(&path).unwrap_or_default();
             if opts.max_hunk_bytes > 0 && hunk.len() > opts.max_hunk_bytes {
                 hunk = truncate_utf8(&hunk, opts.max_hunk_bytes);
                 hunk.push_str("\n... [hunk truncated by studio-code]\n");
@@ -565,12 +402,12 @@ impl DiffEngine {
             files.push(FileDiff {
                 worktree_id: worktree_id.to_string(),
                 branch: branch.to_string(),
-                file_path: path.clone(),
-                additions: *add,
-                deletions: *del,
-                status: DiffStatus::from_git_code(&code),
+                file_path: path,
+                additions: add,
+                deletions: del,
+                status: DiffStatus::from_git_code(code),
                 hunk,
-                binary: *binary,
+                binary,
             });
         }
 
@@ -737,158 +574,4 @@ fn add_counts(map: &mut BTreeMap<String, (u32, u32, bool)>, path: &str, stats: (
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numstat_parsing_handles_binary_and_renames() {
-        let raw = "3\t1\tsrc/a.rs\n-\t-\tassets/clip.mp4\n2\t0\told/{x => y}/z.rs\n";
-        let parsed = parse_numstat(raw);
-        assert_eq!(parsed.get("src/a.rs"), Some(&(3, 1, false)));
-        assert_eq!(parsed.get("assets/clip.mp4"), Some(&(0, 0, true)));
-        assert_eq!(parsed.get("old/y/z.rs"), Some(&(2, 0, false)));
-    }
-
-    #[test]
-    fn numstat_handles_crlf() {
-        let parsed = parse_numstat("1\t2\tsrc/b.rs\r\n");
-        assert_eq!(parsed.get("src/b.rs"), Some(&(1, 2, false)));
-    }
-
-    #[test]
-    fn unified_split_keeps_only_hunks() {
-        let raw = "\
-diff --git a/src/a.rs b/src/a.rs
-index 1111111..2222222 100644
---- a/src/a.rs
-+++ b/src/a.rs
-@@ -1,2 +1,3 @@
- keep
--old
-+new
-+extra
-diff --git a/src/b.rs b/src/b.rs
-new file mode 100644
---- /dev/null
-+++ b/src/b.rs
-@@ -0,0 +1 @@
-+hello
-";
-        let parts = split_unified(raw);
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].0, "src/a.rs");
-        assert!(parts[0].1.starts_with("@@ -1,2 +1,3 @@"));
-        assert!(!parts[0].1.contains("index "));
-        assert!(!parts[0].1.contains("--- "));
-        assert!(parts[0].1.contains("+extra\n"));
-        assert_eq!(parts[1].0, "src/b.rs");
-        assert!(parts[1].1.contains("+hello\n"));
-    }
-
-    #[test]
-    fn diff_git_header_prefers_b_side() {
-        assert_eq!(parse_diff_git_header("a/src/a.rs b/src/a.rs"), "src/a.rs");
-        assert_eq!(
-            parse_diff_git_header("a/deleted.rs b/deleted.rs"),
-            "deleted.rs"
-        );
-    }
-
-    #[test]
-    fn name_status_and_porcelain_parsing() {
-        let ns = parse_name_status("M\tsrc/a.rs\nR100\told.rs\tnew.rs\n");
-        assert_eq!(ns.get("src/a.rs").map(String::as_str), Some("M"));
-        assert_eq!(ns.get("new.rs").map(String::as_str), Some("R100"));
-
-        let porcelain =
-            parse_porcelain_status(" M src/a.rs\n?? new/file.rs\nR  old.rs -> new.rs\n");
-        assert_eq!(porcelain.get("src/a.rs").map(String::as_str), Some("M"));
-        assert_eq!(porcelain.get("new/file.rs").map(String::as_str), Some("??"));
-        assert_eq!(porcelain.get("new.rs").map(String::as_str), Some("R"));
-    }
-
-    #[test]
-    fn diff_status_mapping() {
-        assert_eq!(DiffStatus::from_git_code("??"), DiffStatus::Added);
-        assert_eq!(DiffStatus::from_git_code("A"), DiffStatus::Added);
-        assert_eq!(DiffStatus::from_git_code("M"), DiffStatus::Modified);
-        assert_eq!(DiffStatus::from_git_code("R100"), DiffStatus::Modified);
-    }
-
-    #[test]
-    fn scope_parsing_defaults_to_all() {
-        assert_eq!(DiffScope::parse(Some("worktree")), DiffScope::Worktree);
-        assert_eq!(DiffScope::parse(Some("BRANCH")), DiffScope::Branch);
-        assert_eq!(DiffScope::parse(None), DiffScope::All);
-        assert_eq!(DiffScope::parse(Some("nonsense")), DiffScope::All);
-    }
-
-    #[test]
-    fn merge_state_helpers() {
-        assert!(MergeState::Clean.is_clean());
-        assert_eq!(MergeState::Clean.kind(), "clean");
-        let conflicted = MergeState::Conflicted(vec!["a.rs".into()]);
-        assert_eq!(conflicted.conflicts(), ["a.rs".to_string()]);
-        assert_eq!(conflicted.kind(), "conflicted");
-        assert_eq!(MergeState::Unknown("x".into()).kind(), "unknown");
-    }
-
-    #[test]
-    fn file_diff_json_matches_ui_contract() {
-        let d = FileDiff {
-            worktree_id: "wt-1".into(),
-            branch: "feat/x".into(),
-            file_path: "src/a.rs".into(),
-            additions: 2,
-            deletions: 1,
-            status: DiffStatus::Modified,
-            hunk: "@@ -1 +1,2 @@\n".into(),
-            binary: false,
-        };
-        let v = d.to_json();
-        assert_eq!(v["worktree_id"], "wt-1");
-        assert_eq!(v["branch"], "feat/x");
-        assert_eq!(v["file_path"], "src/a.rs");
-        assert_eq!(v["additions"], 2);
-        assert_eq!(v["deletions"], 1);
-        assert_eq!(v["status"], "modified");
-        assert_eq!(v["hunk"], "@@ -1 +1,2 @@\n");
-    }
-
-    #[test]
-    fn revert_file_rejects_traversal_and_missing_base() {
-        let cwd = std::env::temp_dir().join(format!(
-            "meridian-diff-guard-{}-{}",
-            std::process::id(),
-            crate::worktree::now_ms()
-        ));
-        std::fs::create_dir_all(&cwd).unwrap();
-        let engine = DiffEngine::default();
-        for bad in ["../escape.txt", "bad\0file.txt", r"\\srv\share\x"] {
-            let err = engine.revert_file(&cwd, "HEAD", bad).unwrap_err();
-            assert_eq!(err.kind(), "path_violation", "input {bad}");
-        }
-        assert_eq!(
-            engine.revert_file(&cwd, "HEAD", ".").unwrap_err().kind(),
-            "invalid_argument"
-        );
-        let _ = std::fs::remove_dir_all(&cwd);
-    }
-
-    #[test]
-    fn truncate_utf8_never_splits_a_code_point() {
-        // 'é' is two bytes; cutting at 1 must back off to 0.
-        assert_eq!(truncate_utf8("aé", 2), "a");
-        assert_eq!(truncate_utf8("aé", 3), "aé");
-        assert_eq!(truncate_utf8("abc", 10), "abc");
-        assert_eq!(truncate_utf8("abc", 0), "");
-    }
-
-    #[test]
-    fn add_counts_accumulates() {
-        let mut map = BTreeMap::new();
-        add_counts(&mut map, "a.rs", (1, 2, false));
-        add_counts(&mut map, "a.rs", (3, 4, true));
-        assert_eq!(map.get("a.rs"), Some(&(4, 6, true)));
-    }
-}
+mod tests;

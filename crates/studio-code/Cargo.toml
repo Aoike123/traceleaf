@@ -9,7 +9,6 @@ async-trait.workspace = true
 os-core = { path = "../os-core" }
 os-governance = { path = "../os-governance" }
 os-studio-sdk = { path = "../os-studio-sdk" }
-serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -1,12 +1,15 @@
+//! Persist QA evidence and replay the latest observation for each pinned canary trial.
+
 use os_core::OsError;
 use os_db::QaReport;
 use os_db::rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 use super::{SqliteScheduler, invalid_column, rows};
 use crate::{
-    CanaryPolicy, CanaryRunSample, QaCheckCode, QaGateReport, QaRubricConfig, QaVerdict,
-    SopCanaryGuard, VideoQaMetrics, evaluate_qa_gate,
+    CanaryPolicy, CanaryRunSample, CanaryStatus, QaCheckCode, QaGateReport, QaRubricConfig,
+    QaVerdict, SopCanaryGuard, VideoQaMetrics, evaluate_qa_gate,
 };
 
 /// Scope of one measured project/run. Its pinned SOP revision lives in rubric_json
@@ -125,48 +128,129 @@ impl SqliteScheduler {
         policy: CanaryPolicy,
         target_accounts: &[String],
     ) -> Result<SopCanaryGuard, OsError> {
-        let samples = self.db.with_conn(|conn| {
-            Ok(rows(
-                conn,
-                "WITH trials AS (
-                SELECT *, rowid AS recorded_order, row_number() OVER (
-                    PARTITION BY run_id, account_id ORDER BY created_at DESC, rowid DESC
-                ) AS revision FROM qa_reports
-                WHERE method_id=?1 AND json_extract(rubric_json,'$.method_version')=?2
-                  AND json_extract(rubric_json,'$.metrics.is_new_method_trial')=1
-            ) SELECT * FROM trials WHERE revision=1 ORDER BY created_at, recorded_order",
-                params![method, canary_version],
-                |row| {
-                    let raw: String = row.get("rubric_json")?;
-                    let report: QaGateReport = serde_json::from_str(&raw)
-                        .map_err(|e| invalid_column(row, "rubric_json", e))?;
-                    // A technically clean trial still requires CEO approval for release.
-                    let passed = report.score >= QaRubricConfig::default().pass_score_threshold
-                        && report
-                            .failure_reasons
-                            .iter()
-                            .all(|r| r.code == QaCheckCode::NewMethodTrialRequiresCeo);
-                    Ok(CanaryRunSample {
-                        deliverable_id: report.deliverable_id,
-                        account_id: row
-                            .get::<_, Option<String>>("account_id")?
-                            .unwrap_or_default(),
-                        qa_score: report.score,
-                        passed,
-                        recorded_at_ms: row.get("created_at")?,
-                    })
-                },
-            )?)
-        })?;
+        let keys = serde_json::json!([[method, canary_version]]).to_string();
+        let samples = self.db.with_conn(|conn| trial_samples(conn, &keys))?;
+        let targets: HashSet<_> = target_accounts.iter().map(String::as_str).collect();
         let mut guard = SopCanaryGuard::new(method, baseline_version, canary_version, policy, 0)
             .with_target_accounts(target_accounts.to_vec());
-        for sample in samples {
-            if guard.applies_to_account(&sample.account_id) {
+        for row in samples {
+            if guard.status != CanaryStatus::Active {
+                break;
+            }
+            let sample = row.sample;
+            if targets.is_empty() || targets.contains(sample.account_id.as_str()) {
                 guard.record_outcome(sample);
             }
         }
         Ok(guard)
     }
+
+    /// Count each run ID once across launch records and QA evidence, within one read snapshot.
+    /// A terminal guard has no remaining trial allowance and is omitted from the catalog.
+    pub fn active_canary_trials(
+        &self,
+        candidates: &[(String, i64, i64)],
+    ) -> Result<HashMap<(String, i64), u32>, OsError> {
+        if candidates.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut guards: HashMap<_, _> = candidates
+            .iter()
+            .map(|(id, baseline, version)| {
+                let guard =
+                    SopCanaryGuard::new(id, *baseline, *version, CanaryPolicy::default(), 0);
+                ((id.clone(), *version), (guard, HashSet::<String>::new()))
+            })
+            .collect();
+        Ok(self.db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let keys = serde_json::json!(guards.keys().collect::<Vec<_>>()).to_string();
+            for row in trial_samples(&tx, &keys)? {
+                if let Some((guard, runs)) = guards.get_mut(&row.revision)
+                    && guard.status == CanaryStatus::Active
+                {
+                    runs.insert(row.run_id);
+                    guard.record_outcome(row.sample);
+                }
+            }
+            guards.retain(|_, (guard, _)| guard.status == CanaryStatus::Active);
+            if !guards.is_empty() {
+                let active = serde_json::json!(guards.keys().collect::<Vec<_>>()).to_string();
+                let sql = format!(
+                    "{WANTED_TRIALS}
+                    SELECT r.method_id, r.version, r.id FROM wanted w
+                    JOIN playbook_runs r ON r.method_id=w.method AND r.version=w.version"
+                );
+                let mut launches = tx.prepare_cached(&sql)?;
+                let mut rows = launches.query([&active])?;
+                while let Some(row) = rows.next()? {
+                    let revision = (row.get(0)?, row.get(1)?);
+                    if let Some((_, runs)) = guards.get_mut(&revision) {
+                        runs.insert(row.get(2)?);
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(guards
+                .into_iter()
+                .map(|(key, (guard, runs))| {
+                    let count = u32::try_from(runs.len())
+                        .unwrap_or(u32::MAX)
+                        .max(guard.trial_run_count);
+                    (key, guard.policy.min_trial_runs.saturating_sub(count))
+                })
+                .collect())
+        })?)
+    }
+}
+
+struct TrialSample {
+    revision: (String, i64),
+    run_id: String,
+    sample: CanaryRunSample,
+}
+
+const WANTED_TRIALS: &str = "WITH wanted(method,version) AS (
+    SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(?1)
+)";
+
+fn trial_samples(
+    conn: &os_db::rusqlite::Connection,
+    keys: &str,
+) -> Result<Vec<TrialSample>, os_db::DbError> {
+    let sql = format!(
+        "{WANTED_TRIALS}, trials AS (
+        SELECT q.*, w.version, q.rowid AS recorded_order, row_number() OVER (
+            PARTITION BY w.method, w.version, q.run_id, q.account_id
+            ORDER BY q.created_at DESC, q.rowid DESC) AS revision
+        FROM wanted w JOIN qa_reports q ON q.method_id=w.method
+        WHERE json_extract(q.rubric_json,'$.method_version')=w.version
+            AND json_extract(q.rubric_json,'$.metrics.is_new_method_trial')=1
+    ) SELECT * FROM trials WHERE revision=1 ORDER BY created_at, recorded_order"
+    );
+    Ok(rows(conn, &sql, [keys], |row| {
+        let raw: String = row.get("rubric_json")?;
+        let report: QaGateReport =
+            serde_json::from_str(&raw).map_err(|e| invalid_column(row, "rubric_json", e))?;
+        let passed = report.score >= QaRubricConfig::default().pass_score_threshold
+            && report
+                .failure_reasons
+                .iter()
+                .all(|r| r.code == QaCheckCode::NewMethodTrialRequiresCeo);
+        Ok(TrialSample {
+            revision: (row.get("method_id")?, row.get("version")?),
+            run_id: row.get("run_id")?,
+            sample: CanaryRunSample {
+                deliverable_id: report.deliverable_id,
+                account_id: row
+                    .get::<_, Option<String>>("account_id")?
+                    .unwrap_or_default(),
+                qa_score: report.score,
+                passed,
+                recorded_at_ms: row.get("created_at")?,
+            },
+        })
+    })?)
 }
 
 impl QaVerdict {

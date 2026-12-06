@@ -1,0 +1,246 @@
+/**
+ * Core Tauri IPC transport, thread lifecycle commands, pool/route queries,
+ * kernel event subscription, and the shared offline preview session singleton.
+ */
+import type { AttentionItem } from '../../contracts/os.ts';
+import { createPlaybookPreview } from '../preview-data.ts';
+import {
+  EMPTY_BOOTSTRAP_STATE,
+  EMPTY_TELEMETRY_OVERVIEW,
+  type BootstrapState,
+  type CreateThreadSpec,
+  type KernelEventName,
+  type PoolEndpointView,
+  type RoleRouteView,
+  type RuntimeBridgeInfo,
+  type SendTurnResult,
+  type SetRoleRouteRequest,
+  type TelemetryOverview,
+  type ThreadHandle,
+  type TurnInput,
+} from './types.ts';
+
+let browserSession: ReturnType<typeof createPlaybookPreview> | undefined;
+
+/**
+ * Lazily creates the browser preview state shared across playbooks, MCN, and video tools.
+ */
+export function getPreviewSession() {
+  return (browserSession ??= createPlaybookPreview());
+}
+
+export function detectBridgeMode(): RuntimeBridgeInfo {
+  const hasTauri =
+    typeof window !== 'undefined' &&
+    typeof window.__TAURI_INTERNALS__?.invoke === 'function';
+  return {
+    kernelConnected: hasTauri,
+    mode: hasTauri ? 'tauri' : 'preview',
+  };
+}
+
+export async function invokeKernel<T>(
+  command: string,
+  args: Record<string, unknown>,
+  previewFallback: () => T | Promise<T>,
+): Promise<T> {
+  const tauriInvoke =
+    typeof window !== 'undefined' ? window.__TAURI_INTERNALS__?.invoke : undefined;
+  if (typeof tauriInvoke === 'function') {
+    return tauriInvoke<T>(command, args);
+  }
+  return previewFallback();
+}
+
+export function fetchBootstrapState(
+  previewFallback: () => BootstrapState | Promise<BootstrapState> = () => EMPTY_BOOTSTRAP_STATE,
+): Promise<BootstrapState> {
+  return invokeKernel<BootstrapState>('get_bootstrap_state', {}, previewFallback);
+}
+
+export function listAttentionQueue(
+  includeResolved = false,
+  previewFallback: () => AttentionItem[] | Promise<AttentionItem[]> = () =>
+    getPreviewSession().attentions(includeResolved),
+): Promise<AttentionItem[]> {
+  return invokeKernel<AttentionItem[]>(
+    'list_attention_queue',
+    { includeResolved },
+    previewFallback,
+  );
+}
+
+export function resolveAttentionItem(
+  id: string,
+  resolution: Record<string, unknown>,
+  previewFallback?: () => AttentionItem | Promise<AttentionItem>,
+): Promise<AttentionItem> {
+  const fallback = previewFallback ?? (() => getPreviewSession().resolveAttention(id, resolution));
+  return invokeKernel<AttentionItem>('resolve_attention_item', { id, resolution }, fallback);
+}
+
+export function getTelemetryOverview(
+  threadIdOrFallback?: string | null | (() => TelemetryOverview | Promise<TelemetryOverview>),
+  previewFallback: () => TelemetryOverview | Promise<TelemetryOverview> = () =>
+    EMPTY_TELEMETRY_OVERVIEW,
+): Promise<TelemetryOverview> {
+  const threadId =
+    typeof threadIdOrFallback === 'string' && threadIdOrFallback.trim().length > 0
+      ? threadIdOrFallback
+      : null;
+  const fallback = typeof threadIdOrFallback === 'function' ? threadIdOrFallback : previewFallback;
+  const args: Record<string, unknown> = threadId ? { threadId } : {};
+  return invokeKernel<TelemetryOverview>('get_telemetry_overview', args, fallback);
+}
+
+export function createThread(
+  spec: CreateThreadSpec,
+  previewFallback?: () => ThreadHandle | Promise<ThreadHandle>,
+): Promise<ThreadHandle> {
+  const normalized: CreateThreadSpec = {
+    workspace_id: spec.workspace_id,
+    studio_id: spec.studio_id,
+    role_id: spec.role_id,
+    title: spec.title,
+    track: spec.track,
+    parent_thread_id: spec.parent_thread_id ?? null,
+  };
+  const fallback =
+    previewFallback ??
+    (() => ({
+      thread_id: `thr_preview_${Date.now()}`,
+      active_leaf_id: null,
+      track: normalized.track,
+    }));
+  return invokeKernel<ThreadHandle>('create_thread', { spec: normalized }, fallback);
+}
+
+export function sendTurn(
+  threadId: string,
+  input: TurnInput,
+  previewFallback?: () => SendTurnResult | Promise<SendTurnResult>,
+): Promise<SendTurnResult> {
+  const normalizedInput = {
+    text: input.text,
+    image_paths: input.image_paths ?? [],
+    focus_json: input.focus_json ?? null,
+  };
+  const fallback =
+    previewFallback ??
+    (() => {
+      const turnId = `turn_preview_${Date.now()}`;
+      return {
+        thread_id: threadId,
+        turn_id: turnId,
+        user_node_id: `node_preview_${Date.now()}`,
+        turn_seq: 1,
+        event: {
+          type: 'turn_started' as const,
+          thread_id: threadId,
+          turn_id: turnId,
+          parent_node_id: null,
+          track: {
+            track: 'native' as const,
+            pool_id: 'pool_api_sticky',
+            model: 'gpt-5.4',
+            reasoning_effort: null,
+          },
+        },
+      };
+    });
+  return invokeKernel<SendTurnResult>(
+    'send_turn',
+    { threadId, input: normalizedInput },
+    fallback,
+  );
+}
+
+export function listPoolEndpoints(
+  previewFallback: () => PoolEndpointView[] | Promise<PoolEndpointView[]> = () => [],
+): Promise<PoolEndpointView[]> {
+  return invokeKernel<PoolEndpointView[]>('list_pool_endpoints', {}, previewFallback);
+}
+
+export function listRoleRoutes(
+  previewFallback: () => RoleRouteView[] | Promise<RoleRouteView[]> = () => [],
+): Promise<RoleRouteView[]> {
+  return invokeKernel<RoleRouteView[]>('list_role_routes', {}, previewFallback);
+}
+
+export function setRoleRoute(
+  route: SetRoleRouteRequest,
+  previewFallback?: () => RoleRouteView | Promise<RoleRouteView>,
+): Promise<RoleRouteView> {
+  const normalized: SetRoleRouteRequest = {
+    role_id: route.role_id,
+    studio_id: route.studio_id,
+    primary_pool_id: route.primary_pool_id,
+    fallback_pool_ids: route.fallback_pool_ids ?? [],
+    ...(route.primary_track !== undefined ? { primary_track: route.primary_track } : {}),
+  };
+  const fallback =
+    previewFallback ??
+    (() => ({
+      role_id: normalized.role_id,
+      studio_id: normalized.studio_id === 'code' ? 'code' : 'video',
+      primary_pool_id: normalized.primary_pool_id,
+      fallback_pool_ids: normalized.fallback_pool_ids ?? [],
+      primary_track: normalized.primary_track ?? null,
+      updated_at_ms: Date.now(),
+    }));
+  return invokeKernel<RoleRouteView>('set_role_route', { route: normalized }, fallback);
+}
+
+export function subscribeKernelEvent<T = unknown>(
+  event: KernelEventName | string,
+  handler: (payload: T) => void,
+): () => void {
+  if (typeof window === 'undefined') {
+    return () => {};
+  }
+  const internals = window.__TAURI_INTERNALS__;
+  if (
+    typeof internals?.invoke !== 'function' ||
+    typeof internals?.transformCallback !== 'function'
+  ) {
+    return () => {};
+  }
+
+  let disposed = false;
+  let eventId: number | null = null;
+  const handlerId = internals.transformCallback((raw: unknown) => {
+    if (disposed) return;
+    const payload =
+      raw && typeof raw === 'object' && 'payload' in raw
+        ? (raw as { payload: T }).payload
+        : (raw as T);
+    handler(payload);
+  }, false);
+
+  void internals
+    .invoke<number>('plugin:event|listen', {
+      event,
+      target: { kind: 'Any' },
+      handler: handlerId,
+    })
+    .then((id) => {
+      if (disposed) {
+        void internals.invoke?.('plugin:event|unlisten', { event, eventId: id }).catch(() => {});
+        internals.unregisterCallback?.(handlerId);
+      } else {
+        eventId = id;
+      }
+    })
+    .catch(() => {
+      internals.unregisterCallback?.(handlerId);
+    });
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (eventId !== null) {
+      void internals.invoke?.('plugin:event|unlisten', { event, eventId }).catch(() => {});
+    }
+    internals.unregisterCallback?.(handlerId);
+  };
+}

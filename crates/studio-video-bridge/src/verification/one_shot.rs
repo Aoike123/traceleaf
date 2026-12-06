@@ -425,9 +425,48 @@ async fn early_launcher_exit_preserves_the_render_and_its_shutdown_guard() {
     .await;
     let runner = pid(&ctx.root_path.join("held.mp4.pid")).await;
     let descendant = pid(&ctx.root_path.join("held.mp4.descendant.pid")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!exited(runner) && !exited(descendant));
     eventually(b.shutdown()).await.unwrap();
     assert!(exited(runner) && exited(descendant));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn early_launcher_exit_then_node_crash_releases_slot_with_open_pipes() {
+    let f = Fixture::new();
+    let (b, ctx) = (renderer_fixture(&f), f.ctx());
+    f.write(
+        "worker/node-shim.cmd",
+        "@start \"\" /b node.exe %*\r\n@exit /b 0\r\n",
+    );
+    let _hold = HoldFile::new(&f, "failed.mp4");
+    success(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("crash", "failed.mp4", false),
+    )
+    .await;
+    let descendant = pid(&ctx.root_path.join("failed.mp4.descendant.pid")).await;
+    let next = tokio::time::timeout(
+        Duration::from_secs(6),
+        success(&b, &ctx, "vw_export_render", args("next", "next.mp4", true)),
+    )
+    .await
+    .expect("crashed render held the only slot");
+    let crash = b.queue_status(Some("crash")).await.unwrap();
+    assert_eq!(crash.job.unwrap().status, crate::RenderJobStatus::Failed);
+    assert!(exited(descendant));
+    assert_eq!(next["content"][0]["job"]["status"], "completed");
+    assert_eq!(
+        (
+            crash.stats.active,
+            crash.stats.failed,
+            crash.stats.completed
+        ),
+        (0, 1, 1)
+    );
 }
 
 #[cfg(windows)]

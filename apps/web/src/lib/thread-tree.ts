@@ -1,3 +1,7 @@
+/**
+ * Thread tree utilities for pi-style branching conversations.
+ * All traversals run in O(n) using Map/Set indexing and cycle guards.
+ */
 import type { ThreadNode, ThreadRecord } from '../contracts/os.ts';
 
 /**
@@ -27,20 +31,58 @@ export interface BranchLeafInfo {
   depth: number;
 }
 
+/**
+ * Lists all leaf nodes sorted newest-first, computing branch depth in O(n)
+ * via a single node index and memoized parent depth lookup.
+ */
 export function listBranchLeaves(nodes: ThreadNode[]): BranchLeafInfo[] {
+  const byId = new Map<string, ThreadNode>();
   const parents = new Set<string>();
   for (const n of nodes) {
+    byId.set(n.id, n);
     if (n.parent_node_id) {
       parents.add(n.parent_node_id);
     }
   }
-  return nodes
-    .filter((n) => !parents.has(n.id))
-    .map((leafNode) => ({
-      leafNode,
-      depth: traceNodeAncestry(nodes, leafNode.id).length,
-    }))
-    .sort((a, b) => b.leafNode.created_at_ms - a.leafNode.created_at_ms);
+
+  const depthMemo = new Map<string, number>();
+  const getDepth = (id: string): number => {
+    const cached = depthMemo.get(id);
+    if (cached !== undefined) return cached;
+
+    const path: string[] = [];
+    const visiting = new Set<string>();
+    let cursor: string | null = id;
+    let baseDepth = 0;
+
+    while (cursor && !visiting.has(cursor)) {
+      const memoized = depthMemo.get(cursor);
+      if (memoized !== undefined) {
+        baseDepth = memoized;
+        break;
+      }
+      const node = byId.get(cursor);
+      if (!node) break;
+      visiting.add(cursor);
+      path.push(cursor);
+      cursor = node.parent_node_id;
+    }
+
+    let depth = baseDepth;
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      depth += 1;
+      depthMemo.set(path[i]!, depth);
+    }
+    return depthMemo.get(id) ?? 0;
+  };
+
+  const leaves: BranchLeafInfo[] = [];
+  for (const n of nodes) {
+    if (!parents.has(n.id)) {
+      leaves.push({ leafNode: n, depth: getDepth(n.id) });
+    }
+  }
+  return leaves.sort((a, b) => b.leafNode.created_at_ms - a.leafNode.created_at_ms);
 }
 
 /**

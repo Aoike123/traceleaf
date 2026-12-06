@@ -1,0 +1,319 @@
+//! Routing strategies, capacity waits and post-wait breaker checks.
+
+use super::{EndpointState, MAX_SELECTION_ATTEMPTS, ManagedPoolRouter, sticky_key};
+use crate::{
+    EndpointOutcome, PoolAcquireRequest, PoolError, PoolLease, PoolRouter, RoutingStrategy,
+    util::{lock, now_ms},
+};
+use async_trait::async_trait;
+use std::{
+    cmp::Ordering,
+    sync::{Arc, atomic::Ordering as AtomicOrdering},
+};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+impl ManagedPoolRouter {
+    fn select_endpoint(&self, req: &PoolAcquireRequest) -> Option<(String, Arc<Semaphore>)> {
+        let now = now_ms();
+        let mut endpoints = lock(&self.inner.endpoints);
+        for state in endpoints.iter_mut() {
+            state.refresh(now);
+        }
+
+        let candidates = endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| state.is_available(req, now))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let with_capacity = candidates
+            .iter()
+            .copied()
+            .filter(|index| endpoints[*index].semaphore.available_permits() > 0)
+            .collect::<Vec<_>>();
+        let capacity_candidates = if with_capacity.is_empty() {
+            &candidates
+        } else {
+            &with_capacity
+        };
+
+        let chosen = match &req.strategy {
+            RoutingStrategy::StickyPriority => {
+                let sticky_id = req.thread_id.as_deref().and_then(|thread_id| {
+                    lock(&self.inner.sticky)
+                        .get(&sticky_key(&req.pool_id, thread_id))
+                        .cloned()
+                });
+                match sticky_id.and_then(|id| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|index| endpoints[*index].endpoint.id.as_str() == id.as_str())
+                }) {
+                    // A healthy sticky endpoint is kept even if it is at
+                    // capacity: waiting for it preserves the provider KV cache.
+                    Some(index) => index,
+                    None => self.choose_weighted(endpoints.as_slice(), capacity_candidates, now),
+                }
+            }
+            RoutingStrategy::MostRemaining => {
+                self.choose_most_remaining(endpoints.as_slice(), capacity_candidates)
+            }
+            RoutingStrategy::ExpiringSoon => {
+                self.choose_expiring_soon(endpoints.as_slice(), capacity_candidates, now)
+            }
+            RoutingStrategy::WeightedRoundRobin => {
+                self.choose_weighted(endpoints.as_slice(), capacity_candidates, now)
+            }
+            RoutingStrategy::LowestLatency => {
+                self.choose_lowest_latency(endpoints.as_slice(), capacity_candidates)
+            }
+        };
+
+        let endpoint_id = endpoints[chosen].endpoint.id.clone();
+        let semaphore = endpoints[chosen].semaphore.clone();
+
+        if matches!(&req.strategy, RoutingStrategy::StickyPriority) {
+            if let Some(thread_id) = req.thread_id.as_deref() {
+                lock(&self.inner.sticky)
+                    .insert(sticky_key(&req.pool_id, thread_id), endpoint_id.clone());
+            }
+        }
+
+        Some((endpoint_id, semaphore))
+    }
+
+    fn choose_weighted(
+        &self,
+        endpoints: &[EndpointState],
+        candidates: &[usize],
+        _now_ms: i64,
+    ) -> usize {
+        let total_weight = candidates.iter().fold(0u64, |total, index| {
+            total.saturating_add(endpoints[*index].endpoint.weight.max(1) as u64)
+        });
+        if total_weight == 0 {
+            return candidates[0];
+        }
+        let slot = self.inner.rr_cursor.fetch_add(1, AtomicOrdering::Relaxed) % total_weight;
+        let mut cursor = 0u64;
+        for index in candidates {
+            cursor = cursor.saturating_add(endpoints[*index].endpoint.weight.max(1) as u64);
+            if slot < cursor {
+                return *index;
+            }
+        }
+        *candidates.last().expect("candidates is non-empty")
+    }
+
+    fn choose_most_remaining(&self, endpoints: &[EndpointState], candidates: &[usize]) -> usize {
+        let mut best = candidates[0];
+        let mut best_score = endpoints[best].remaining_fraction.unwrap_or(1.0);
+        for index in candidates.iter().copied().skip(1) {
+            let score = endpoints[index].remaining_fraction.unwrap_or(1.0);
+            let ordering = score.total_cmp(&best_score);
+            if ordering == Ordering::Greater
+                || (ordering == Ordering::Equal
+                    && endpoints[index].endpoint.id < endpoints[best].endpoint.id)
+            {
+                best = index;
+                best_score = score;
+            }
+        }
+        best
+    }
+
+    fn choose_expiring_soon(
+        &self,
+        endpoints: &[EndpointState],
+        candidates: &[usize],
+        now_ms: i64,
+    ) -> usize {
+        let mut best = candidates[0];
+        let mut best_score = expiry_score(&endpoints[best], now_ms);
+        for index in candidates.iter().copied().skip(1) {
+            let score = expiry_score(&endpoints[index], now_ms);
+            if score < best_score
+                || (score == best_score
+                    && endpoints[index].endpoint.id < endpoints[best].endpoint.id)
+            {
+                best = index;
+                best_score = score;
+            }
+        }
+        best
+    }
+
+    fn choose_lowest_latency(&self, endpoints: &[EndpointState], candidates: &[usize]) -> usize {
+        let known = candidates
+            .iter()
+            .copied()
+            .filter(|index| endpoints[*index].latency_ema_ms.is_some())
+            .collect::<Vec<_>>();
+        if known.is_empty() {
+            return self.choose_weighted(endpoints, candidates, 0);
+        }
+        let mut best = known[0];
+        let mut best_score = endpoints[best].latency_ema_ms.unwrap_or(f64::INFINITY);
+        for index in known.into_iter().skip(1) {
+            let score = endpoints[index].latency_ema_ms.unwrap_or(f64::INFINITY);
+            if score < best_score
+                || (score.total_cmp(&best_score) == Ordering::Equal
+                    && endpoints[index].endpoint.id < endpoints[best].endpoint.id)
+            {
+                best = index;
+                best_score = score;
+            }
+        }
+        best
+    }
+
+    async fn acquire_inner(
+        &self,
+        req: PoolAcquireRequest,
+        job_id: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        if cancel.is_cancelled() {
+            return Err(PoolError::Cancelled);
+        }
+        let check_breaker = || {
+            if self.has_open_ambiguity(|a| {
+                a.pool_id == req.pool_id || Some(a.job_id.as_str()) == job_id
+            })? {
+                Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()))
+            } else {
+                Ok(())
+            }
+        };
+        check_breaker()?;
+
+        let mut attempts = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(PoolError::Cancelled);
+            }
+            attempts = attempts.saturating_add(1);
+            if attempts > MAX_SELECTION_ATTEMPTS {
+                return Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()));
+            }
+
+            let Some((endpoint_id, semaphore)) = self.select_endpoint(&req) else {
+                return Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()));
+            };
+
+            let acquired = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(PoolError::Cancelled),
+                acquired = Arc::clone(&semaphore).acquire_owned() => acquired
+            };
+            let permit = match acquired {
+                Ok(permit) => permit,
+                // Endpoint was removed while this task was queued.
+                Err(_) => continue,
+            };
+
+            // The endpoint may have cooled down / been disabled while we were
+            // waiting for a concurrency slot. Revalidate before handing out a
+            // lease, and release the permit immediately on failure.
+            let endpoint = {
+                let now = now_ms();
+                let mut endpoints = lock(&self.inner.endpoints);
+                for state in endpoints.iter_mut() {
+                    state.refresh(now);
+                }
+                endpoints
+                    .iter()
+                    .find(|state| state.endpoint.id.as_str() == endpoint_id.as_str())
+                    .filter(|state| state.is_available(&req, now))
+                    .map(|state| state.endpoint.clone())
+            };
+
+            let Some(endpoint) = endpoint else {
+                drop(permit);
+                continue;
+            };
+
+            // An ambiguous outcome may have arrived while this task waited.
+            check_breaker()?;
+
+            let secret = match &self.inner.vault {
+                Some(vault) => {
+                    let secret = vault
+                        .resolve(&endpoint.credential_ref)
+                        .await
+                        .map_err(|error| PoolError::Credential(error.to_string()))?;
+                    check_breaker()?;
+                    secret
+                }
+                None => None,
+            };
+
+            return Ok(PoolLease {
+                endpoint,
+                secret,
+                permit,
+            });
+        }
+    }
+
+    /// Inherent mirror of [`PoolRouter::acquire`].
+    pub async fn acquire(
+        &self,
+        req: PoolAcquireRequest,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        self.acquire_inner(req, None, cancel).await
+    }
+
+    /// Acquire with an explicit media job correlation id.
+    ///
+    /// If the job ever reports `EndpointOutcome::Ambiguous`, this method will
+    /// refuse to acquire *any* endpoint for that job until `resolve_ambiguous`
+    /// is called. That is the zero-retry invariant.
+    pub async fn acquire_for_job(
+        &self,
+        req: PoolAcquireRequest,
+        job_id: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        let job_id = job_id.into();
+        self.acquire_inner(req, Some(job_id.as_str()), cancel).await
+    }
+
+    pub async fn acquire_with_job(
+        &self,
+        req: PoolAcquireRequest,
+        job_id: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        self.acquire_for_job(req, job_id, cancel).await
+    }
+}
+
+fn expiry_score(endpoint: &EndpointState, now_ms: i64) -> i64 {
+    endpoint
+        .resets_at_ms
+        .filter(|resets| *resets > now_ms)
+        .unwrap_or(i64::MAX)
+}
+
+#[async_trait]
+impl PoolRouter for ManagedPoolRouter {
+    async fn acquire(
+        &self,
+        req: PoolAcquireRequest,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        self.acquire_inner(req, None, cancel).await
+    }
+
+    fn report(&self, endpoint_id: &str, outcome: EndpointOutcome) {
+        self.record_outcome(endpoint_id, outcome);
+    }
+}

@@ -1,3 +1,5 @@
+//! Direct API turns share one transcript and keep the selected endpoint after a tool writes.
+
 use crate::{runtime::Turn, wire::*, *};
 use os_pool::{
     EndpointKind, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolLease, PoolRouter,
@@ -6,7 +8,7 @@ use os_pool::{
 use os_studio_sdk::{StudioPlugin, ToolDef, ToolResult};
 use os_telemetry::TelemetryStore;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -122,6 +124,11 @@ impl NativeLoopDriver {
         effort: Option<&str>,
     ) -> Result<(), RuntimeError> {
         let mut pinned: Option<PoolLease> = None;
+        // Tool results and text steers cannot introduce new user images during this turn.
+        let vision = history
+            .messages
+            .iter()
+            .any(|m| matches!(m,CanonicalMessage::User{images,..} if !images.is_empty()));
         for step in 0..self.max_steps {
             turn.drain_steers(history);
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
@@ -137,9 +144,6 @@ impl NativeLoopDriver {
                 let lease = if let Some(l) = pinned.take() {
                     l
                 } else {
-                    let vision = history.messages.iter().any(
-                        |m| matches!(m,CanonicalMessage::User{images,..} if !images.is_empty()),
-                    );
                     interruptible(
                         &turn.cancel,
                         self.pool.acquire(
@@ -246,6 +250,16 @@ impl NativeLoopDriver {
             turn.redactor.message(&mut assistant);
             history.messages.push(assistant);
             let had_tools = !calls.is_empty();
+            let mut definitions = HashMap::new();
+            if had_tools {
+                definitions.reserve(tools.len());
+                for definition in &tools {
+                    // Preserve the first advertised definition for duplicate tool names.
+                    definitions
+                        .entry(definition.name.as_str())
+                        .or_insert(definition);
+                }
+            }
             // This request has completed on the required endpoint. Only writes
             // performed by its tool batch can pin the next request.
             let mut wrote = false;
@@ -255,7 +269,7 @@ impl NativeLoopDriver {
                 turn.tool_started(&c);
                 let result = if turn.cancel.is_cancelled() {
                     Err("cancelled".to_string())
-                } else if let Some(def) = tools.iter().find(|t| t.name == c.name) {
+                } else if let Some(def) = definitions.get(c.name.as_str()).copied() {
                     if def.is_write {
                         async {
                             crate::scoped_mcp::validate_arguments(def, &c.arguments)?;

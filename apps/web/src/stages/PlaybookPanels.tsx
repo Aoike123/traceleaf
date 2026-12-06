@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import type { McnAccount, ProfileTierId, RoleProfile, ScopeBinding, UnifiedMethod } from '../contracts/os.ts';
+import { useMemo, useState } from 'react';
+import type { McnAccount, ProfileBinding, ProfileTierId, RoleProfile, ScopeBinding, UnifiedMethod } from '../contracts/os.ts';
 import { detectBridgeMode, importLegacyAssets, requestMethodChange, scanLegacyAssets } from '../lib/bridge.ts';
 import { diffMethodVersions, resolveRoleBinding, SOURCE_NAMES, TIER_NAMES } from '../lib/playbook-resolver.ts';
 import { useBridgeAction, useBridgeQuery } from '../lib/use-playbooks.ts';
@@ -18,6 +18,13 @@ export function RoleProfilesPanel({ profiles, methods, accounts }: CatalogProps)
   const version = method?.versions.find((v) => v.version === method.active_version);
   const step = version?.steps.find((s) => s.id === stepId) ?? version?.steps[0];
   const account = accounts.find((a) => a.id === scopeId);
+  const bindingMatrix = useMemo(() => {
+    const byProfile = new Map<ProfileTierId, Map<string, ProfileBinding>>();
+    for (const p of profiles) {
+      byProfile.set(p.id, new Map(p.bindings.map((b) => [b.role_id, b])));
+    }
+    return byProfile;
+  }, [profiles]);
   function previewBinding() {
     if (!method || !version || !step || !profiles.length) return {};
     let scope: ScopeBinding | undefined;
@@ -46,7 +53,7 @@ export function RoleProfilesPanel({ profiles, methods, accounts }: CatalogProps)
     </tr></thead><tbody>{profiles[0]?.bindings.map((role) => <tr key={role.role_id}>
       <th scope="row">{role.responsibility}<small>{role.role_id} · {role.sandbox}</small></th>
       {profiles.map((p) => {
-        const b = p.bindings.find((r) => r.role_id === role.role_id);
+        const b = bindingMatrix.get(p.id)?.get(role.role_id);
         return <td key={p.id} title={b?.primary_pool_id}>{b?.model ?? '—'}</td>;
       })}
     </tr>)}</tbody></table></div>
@@ -81,9 +88,16 @@ export function MethodLibrary({ methods, onChange }: { methods: UnifiedMethod[];
   const [selectedVersion, setSelectedVersion] = useState<number>();
   const action = useBridgeAction();
   const method = methods.find((m) => m.id === methodId) ?? methods[0];
+  const versions = useMemo(
+    () => (method ? [...method.versions].sort((a, b) => a.version - b.version) : []),
+    [method],
+  );
+  const snapshot = versions.find((v) => v.version === (selectedVersion ?? method?.active_version));
+  const stepById = useMemo(
+    () => new Map(snapshot?.steps.map((s) => [s.id, s]) ?? []),
+    [snapshot],
+  );
   if (!method) return <p className="dim">暂无统一做法</p>;
-  const versions = [...method.versions].sort((a, b) => a.version - b.version);
-  const snapshot = versions.find((v) => v.version === (selectedVersion ?? method.active_version));
   if (!snapshot) return <p role="alert">缺少版本快照</p>;
   const previous = versions[versions.indexOf(snapshot) - 1];
   const diff = diffMethodVersions(previous, snapshot);
@@ -104,7 +118,7 @@ export function MethodLibrary({ methods, onChange }: { methods: UnifiedMethod[];
     <PlaybookSteps version={snapshot} />
     <h3 className="section-title">门禁</h3>
     {snapshot.gates.map((g, index) => <div className="ops-line" key={`${g.after_step}-${index}`}>
-      <strong>{snapshot.steps.find((s) => s.id === g.after_step)?.title}</strong>
+      <strong>{stepById.get(g.after_step)?.title}</strong>
       <span>{g.programmatic_checks.join(' · ')} · {g.human_confirm ? '人工确认' : '程序放行'}</span>
     </div>)}
     <h3 className="section-title">版本差异 <small>{previous ? `v${previous.version}` : '初版'} → v{snapshot.version}</small></h3>
@@ -127,13 +141,18 @@ export function LegacyAssetsPanel({ readOnly = false }: { readOnly?: boolean }) 
   const [selected, setSelected] = useState<string[]>([]);
   const { data, error } = useBridgeQuery(scanLegacyAssets, revision);
   const action = useBridgeAction();
-  const ids = data?.entries.filter((e) => !e.imported && selected.includes(e.id)).map((e) => e.id) ?? [];
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const ids = useMemo(
+    () => data?.entries.filter((e) => !e.imported && selectedSet.has(e.id)).map((e) => e.id) ?? [],
+    [data, selectedSet],
+  );
+  const idSet = useMemo(() => new Set(ids), [ids]);
   return <section className="ops-section">
     <div className="ops-line"><h3 className="section-title">旧资产{readOnly ? '导入状态' : '扫描'}</h3>
       <button className="btn-xs" disabled={action.busy} onClick={() => setRevision((n) => n + 1)}>重新扫描</button></div>
     <small className="dim mono">{data?.source ?? '~/.video-workbench'} · 只读源目录{!detectBridgeMode().kernelConnected && ' · 浏览器预览'}</small>
     {data && <><ul className="plain-list">{data.entries.map((entry) => <li key={entry.id}>
-      <label>{!readOnly && <input type="checkbox" checked={entry.imported || ids.includes(entry.id)} disabled={entry.imported || action.busy}
+      <label>{!readOnly && <input type="checkbox" checked={entry.imported || idSet.has(entry.id)} disabled={entry.imported || action.busy}
         onChange={(e) => setSelected(e.target.checked ? [...selected, entry.id] : selected.filter((id) => id !== entry.id))} />}
         <span className="mono">{entry.relative_path}</span></label>
       <span>{entry.kind === 'method' ? '做法' : '素材'} · {entry.imported ? '已导入' : '可导入'}</span>
