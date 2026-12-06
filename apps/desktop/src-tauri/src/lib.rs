@@ -123,8 +123,16 @@ pub fn run() {
             commands::evaluate_qa_gate,
             commands::list_ceo_digest,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Meridian desktop shell");
+        .build(tauri::generate_context!())
+        .expect("error while building Meridian desktop shell")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(state) = app.try_state::<AppState>()
+                && let Err(e) = tauri::async_runtime::block_on(state.video_studio.shutdown())
+            {
+                eprintln!("Stopping video exports failed: {e}");
+            }
+        });
 }
 
 #[cfg(test)]

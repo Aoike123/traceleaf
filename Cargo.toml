@@ -10,6 +10,8 @@ members = [
   "crates/os-studio-sdk",
   "crates/os-runtime",
   "crates/studio-code",
+  "crates/studio-video-drivers",
+  "crates/studio-video",
   "crates/studio-video-bridge",
 ]
 

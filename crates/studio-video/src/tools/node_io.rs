@@ -1,0 +1,293 @@
+use super::hash::{sha1_hex, sha256_hex};
+use super::path_guard::{
+    WorkspacePath, is_link, lstat, resolve_safe_workspace_path, same, workspace_root,
+};
+use super::storage::{atomic_write, millis, with_target_lock};
+use super::{Result, ToolError, string_arg};
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+
+const READ_LIMIT: u64 = 4 * 1024 * 1024;
+
+// Built-in node packs, in descending match priority. The file pack claims "*".
+fn node_type(path: &str) -> (&'static str, bool) {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if name.ends_with(".composition.json") {
+        return ("composition", false);
+    }
+    if name.ends_with(".voice.json") {
+        return ("voice", true);
+    }
+    match name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("") {
+        "wav" | "mp3" | "flac" | "m4a" | "ogg" | "aac" => ("audio", false),
+        "csv" | "tsv" => ("csv", true),
+        "html" | "htm" | "xhtml" => ("html", true),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "avif" => ("image", false),
+        "md" | "markdown" => ("md", true),
+        "srt" | "vtt" | "ass" | "ssa" => ("subtitle", true),
+        "txt" | "json" | "yaml" | "yml" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "py" | "css"
+        | "sh" | "toml" | "ini" | "log" => ("text", true),
+        "mp4" | "webm" | "mov" | "mkv" => ("video", false),
+        _ => ("file", false),
+    }
+}
+
+struct Snapshot {
+    bytes: Vec<u8>,
+    mtime: i64,
+}
+
+fn snapshot(path: &Path, limit: Option<u64>) -> Result<Option<Snapshot>> {
+    let Some(meta) = lstat(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() || is_link(&meta) {
+        return Err(ToolError::Invalid(format!(
+            "target is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let too_large =
+        || ToolError::Invalid(format!("file exceeds 4 MiB read limit: {}", path.display()));
+    if limit.is_some_and(|limit| meta.len() > limit) {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.map_or(u64::MAX, |n| n + 1))
+        .read_to_end(&mut bytes)?;
+    if limit.is_some_and(|limit| bytes.len() as u64 > limit) {
+        return Err(too_large());
+    }
+    Ok(Some(Snapshot {
+        bytes,
+        mtime: millis(meta.modified()?),
+    }))
+}
+
+pub fn node_read(root: &Path, args: &Value) -> Result<Value> {
+    let path = resolve_safe_workspace_path(root, string_arg(args, "path")?)?;
+    let data = snapshot(&path.abs_path, Some(READ_LIMIT))?
+        .ok_or_else(|| ToolError::Invalid(format!("file not found: {}", path.rel_path)))?;
+    let text = String::from_utf8_lossy(&data.bytes);
+    let total = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line = |key: &str, default: usize| -> Result<usize> {
+        match args.get(key) {
+            None => Ok(default),
+            Some(n) => n
+                .as_f64()
+                .map(|n| n.trunc() as usize)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    ToolError::Invalid(format!("expected positive line number for {key}"))
+                }),
+        }
+    };
+    let start = line("start", 1)?;
+    let end = line("end", total)?;
+    if end < start {
+        return Err(ToolError::Invalid(format!(
+            "invalid line range: {start}..{end}"
+        )));
+    }
+    let end = end.min(total);
+    let text = if args.get("start").is_some() || args.get("end").is_some() {
+        text.replace("\r\n", "\n")
+            .split('\n')
+            .skip(start - 1)
+            .take(end.saturating_sub(start - 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        text.into_owned()
+    };
+    let (kind, editable) = node_type(&path.rel_path);
+    Ok(
+        json!({"path":path.rel_path,"text":text,"total_lines":total,"start":start,"end":end,
+        "hash":sha1_hex(&data.bytes),"mtime":data.mtime,"node_type":kind,"editable":editable}),
+    )
+}
+
+pub(super) fn apply_patches(text: &str, patch: &Value) -> Result<String> {
+    let patches = patch
+        .as_array()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| ToolError::Invalid("expected non-empty text patch array".into()))?;
+    let mut text = text.replace("\r\n", "\n");
+    for item in patches {
+        let old = string_arg(item, "oldText")?.replace("\r\n", "\n");
+        let new = item["newText"]
+            .as_str()
+            .ok_or_else(|| ToolError::Invalid("expected string for newText".into()))?;
+        let at = text
+            .find(&old)
+            .ok_or_else(|| ToolError::Invalid("patch oldText not found".into()))?;
+        text.replace_range(at..at + old.len(), &new.replace("\r\n", "\n"));
+    }
+    Ok(text)
+}
+
+struct Guards<'a> {
+    hash: Option<&'a str>,
+    revision: Option<&'a str>,
+    mtime: Option<f64>,
+}
+
+impl<'a> Guards<'a> {
+    fn parse(args: &'a Value) -> Result<Self> {
+        let token = |k| {
+            args.get(k)
+                .map(|_| string_arg(args, k).map(str::trim))
+                .transpose()
+        };
+        let mtime = args
+            .get("base_mtime")
+            .map(|v| {
+                v.as_f64().map(|n| (n + 0.5).floor()).ok_or_else(|| {
+                    ToolError::Invalid("expected finite number for base_mtime".into())
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            hash: token("expected_hash")?,
+            revision: token("revision")?,
+            mtime,
+        })
+    }
+
+    fn present(&self) -> bool {
+        self.hash.is_some() || self.revision.is_some() || self.mtime.is_some()
+    }
+
+    fn check(&self, snap: Option<&Snapshot>, voice: bool, path: &str) -> Result<()> {
+        if !self.present() {
+            return Ok(());
+        }
+        let snap =
+            snap.ok_or_else(|| ToolError::Conflict(format!("target no longer exists: {path}")))?;
+        if self.mtime.is_some_and(|m| m != snap.mtime as f64) {
+            return Err(ToolError::Conflict(format!("mtime conflict for {path}")));
+        }
+        let hash = sha1_hex(&snap.bytes);
+        if self.hash.is_some_and(|h| !h.eq_ignore_ascii_case(&hash)) {
+            return Err(ToolError::Conflict(format!("hash conflict for {path}")));
+        }
+        if let Some(revision) = self.revision {
+            // Clients can still hold a SHA-1 voice revision issued by the TS worker.
+            // New voice revisions are the SHA-256 of the serialized document.
+            let actual = if voice && revision.len() != 40 {
+                sha256_hex(String::from_utf8_lossy(&snap.bytes).as_bytes())
+            } else {
+                hash
+            };
+            if !revision.eq_ignore_ascii_case(&actual) {
+                return Err(ToolError::Conflict(format!("revision conflict for {path}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn edit_file(
+    root: &Path,
+    args: &Value,
+    voice: bool,
+    edit: impl FnOnce(&WorkspacePath, Option<&str>) -> Result<(String, Value)>,
+) -> Result<Value> {
+    let raw = string_arg(args, "path")?;
+    let initial = resolve_safe_workspace_path(root, raw)?;
+    let (kind, editable) = node_type(&initial.rel_path);
+    if voice && kind != "voice" {
+        return Err(ToolError::Invalid(
+            "voice script path must end with .voice.json".into(),
+        ));
+    }
+    if !editable {
+        return Err(ToolError::Invalid(format!(
+            "node type {kind} is not editable"
+        )));
+    }
+    if args.get("text").is_some() == args.get("patch").is_some() {
+        return Err(ToolError::Invalid(
+            "provide exactly one of text and patch".into(),
+        ));
+    }
+    if args.get("text").is_some_and(|v| !v.is_string()) {
+        return Err(ToolError::Invalid("expected string for text".into()));
+    }
+    let guards = Guards::parse(args)?;
+    let check = |candidate: &Path| {
+        let now = resolve_safe_workspace_path(root, raw)?;
+        if !same(&now.abs_path, &initial.abs_path) {
+            return Err(ToolError::Conflict("target path changed".into()));
+        }
+        let verified = if same(candidate, &initial.real_root) {
+            workspace_root(root)?
+        } else {
+            resolve_safe_workspace_path(&initial.real_root, candidate)?.abs_path
+        };
+        if !same(&verified, candidate) {
+            return Err(ToolError::Conflict("publication path changed".into()));
+        }
+        Ok(())
+    };
+    with_target_lock(&initial.abs_path, || {
+        check(&initial.abs_path)?;
+        let current = snapshot(&initial.abs_path, None)?;
+        guards.check(current.as_ref(), voice, &initial.rel_path)?;
+        if current.is_none() && args["create_if_missing"] == false {
+            return Err(ToolError::Invalid(format!(
+                "file not found: {}",
+                initial.rel_path
+            )));
+        }
+        let text = current.as_ref().map(|s| String::from_utf8_lossy(&s.bytes));
+        let (next, mut payload) = edit(&initial, text.as_deref())?;
+        atomic_write(
+            &initial.abs_path,
+            check,
+            |f| Ok(f.write_all(next.as_bytes())?),
+            || {
+                if guards.present() {
+                    guards.check(
+                        snapshot(&initial.abs_path, None)?.as_ref(),
+                        voice,
+                        &initial.rel_path,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+        payload["path"] = json!(initial.rel_path);
+        payload["hash"] = json!(sha1_hex(&next));
+        payload["mtime"] = json!(millis(fs::metadata(&initial.abs_path)?.modified()?));
+        if current.is_none() {
+            payload["created"] = json!(true);
+        }
+        Ok(payload)
+    })
+}
+
+pub fn node_write(root: &Path, args: &Value) -> Result<Value> {
+    edit_file(root, args, false, |target, current| {
+        let raw = match args["text"].as_str() {
+            Some(text) => text.to_owned(),
+            None => apply_patches(
+                current.ok_or_else(|| ToolError::Invalid("cannot patch missing file".into()))?,
+                &args["patch"],
+            )?,
+        };
+        let text = match current {
+            Some(previous) if previous.contains("\r\n") => {
+                raw.replace("\r\n", "\n").replace('\n', "\r\n")
+            }
+            Some(_) => raw.replace("\r\n", "\n"),
+            None => raw,
+        };
+        let payload = json!({"bytes":text.len(), "node_type":node_type(&target.rel_path).0});
+        Ok((text, payload))
+    })
+}

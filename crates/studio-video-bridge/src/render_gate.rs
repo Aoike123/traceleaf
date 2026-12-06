@@ -24,34 +24,13 @@ pub fn clamp_render_limit(limit: usize) -> usize {
 }
 
 /// Snapshot of the gate counters (mirrors `RenderQueueStats`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RenderGateStats {
-    /// Clamped limit (`1..=2`).
-    pub limit: u32,
-    /// Currently held permits.
-    pub active: u32,
-    /// Waiters currently queued for a permit.
-    pub queued: u32,
-    /// Jobs that completed successfully.
-    pub completed: u32,
-    /// Jobs that failed.
-    pub failed: u32,
-    /// Highest observed `active`.
-    pub peak_active: u32,
-}
+pub type RenderGateStats = crate::protocol::RenderQueueStats;
 
-/// Serializes to the `RenderQueueStats` wire shape.
-impl serde::Serialize for RenderGateStats {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("RenderQueueStats", 6)?;
-        state.serialize_field("limit", &self.limit)?;
-        state.serialize_field("active", &self.active)?;
-        state.serialize_field("queued", &self.queued)?;
-        state.serialize_field("completed", &self.completed)?;
-        state.serialize_field("failed", &self.failed)?;
-        state.serialize_field("peak_active", &self.peak_active)?;
-        state.end()
+struct Waiting(Arc<RenderGate>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.queued.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -85,7 +64,7 @@ impl RenderPermit {
 
     /// Records a failed export and releases its slot.
     pub fn fail(self) {
-        self.gate.failed.fetch_add(1, Ordering::SeqCst);
+        self.gate.record_failure();
     }
 }
 
@@ -158,30 +137,31 @@ impl RenderGate {
         }
     }
 
+    pub(crate) fn record_failure(&self) {
+        self.failed.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Waits for a render slot.
     ///
     /// The returned [`RenderPermit`] releases the slot on drop, and the caller is
     /// expected to call [`RenderPermit::complete`] or [`RenderPermit::fail`].
-    pub async fn acquire(self: &Arc<Self>) -> Result<RenderPermit, RenderGateError> {
+    pub fn acquire(
+        self: &Arc<Self>,
+    ) -> impl Future<Output = Result<RenderPermit, RenderGateError>> + Send + 'static {
         self.queued.fetch_add(1, Ordering::SeqCst);
-        let permit = match Arc::clone(&self.semaphore).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                self.queued.fetch_sub(1, Ordering::SeqCst);
-                return Err(RenderGateError::Closed);
-            }
-        };
-
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak_active.fetch_max(active, Ordering::SeqCst);
-        self.acquired_total.fetch_add(1, Ordering::SeqCst);
-        // The waiter now owns a slot and is no longer queued.
-        self.queued.fetch_sub(1, Ordering::SeqCst);
-
-        Ok(RenderPermit {
-            _permit: permit,
-            gate: Arc::clone(self),
-        })
+        let waiting = Waiting(self.clone());
+        async move {
+            let permit = waiting
+                .0
+                .semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| RenderGateError::Closed)?;
+            let held = waiting.0.hold(permit);
+            drop(waiting);
+            Ok(held)
+        }
     }
 
     /// Non-blocking variant; returns `None` when no slot is free.
@@ -189,13 +169,17 @@ impl RenderGate {
     /// Not counted as `queued` because the caller never waited.
     pub fn try_acquire(self: &Arc<Self>) -> Option<RenderPermit> {
         let permit = Arc::clone(&self.semaphore).try_acquire_owned().ok()?;
+        Some(self.hold(permit))
+    }
+
+    fn hold(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> RenderPermit {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak_active.fetch_max(active, Ordering::SeqCst);
         self.acquired_total.fetch_add(1, Ordering::SeqCst);
-        Some(RenderPermit {
+        RenderPermit {
             _permit: permit,
             gate: Arc::clone(self),
-        })
+        }
     }
 }
 

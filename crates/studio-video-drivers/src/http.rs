@@ -1,0 +1,511 @@
+//! A client belongs to one provider account and one origin. Only the initial POST
+//! can return a pre-write retry. Every GET for an accepted job carries its ID.
+use crate::types::{DriverError, MediaDriverResult, RemoteJob};
+use os_core::RedactionDfa;
+use reqwest::{
+    Client, Method, RequestBuilder, Url,
+    header::{HeaderName, HeaderValue},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{fmt, future::Future, net::IpAddr, time::Duration};
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Default)]
+pub struct Credentials {
+    key: Zeroizing<String>,
+    headers: Vec<(HeaderName, Zeroizing<String>)>,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credentials([REDACTED])")
+    }
+}
+
+impl Credentials {
+    pub fn bearer(key: Zeroizing<String>) -> Self {
+        Self {
+            key,
+            ..Self::default()
+        }
+    }
+
+    /// Values can be passed directly from os_core::CredentialVault::resolve.
+    pub fn with_header(
+        mut self,
+        name: &str,
+        value: Zeroizing<String>,
+    ) -> Result<Self, DriverError> {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| DriverError::permanent("invalid credential header name"))?;
+        if matches!(
+            name.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection" | "proxy-authorization"
+        ) {
+            return Err(DriverError::permanent("reserved transport header"));
+        }
+        sensitive(&value)?;
+        self.headers.retain(|(n, _)| n != name);
+        self.headers.push((name, value));
+        Ok(self)
+    }
+
+    pub fn redact(&self, input: &str) -> String {
+        let mut literals = vec![self.key.clone()];
+        for (name, value) in &self.headers {
+            literals.push(value.clone());
+            if name == "authorization"
+                && let Some((_, token)) = value.split_once(' ')
+            {
+                literals.push(Zeroizing::new(token.trim().to_owned()));
+            }
+        }
+        let mut dfa = RedactionDfa::new(literals);
+        let mut text = dfa.push_chunk(input);
+        text.push_str(&dfa.flush());
+        text
+    }
+}
+
+impl Zeroize for Credentials {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+        for (_, value) in &mut self.headers {
+            value.zeroize();
+        }
+        self.headers.clear();
+    }
+}
+
+// Each owned secret is Zeroizing, including replaced and removed header values.
+impl zeroize::ZeroizeOnDrop for Credentials {}
+
+#[derive(Debug, Clone)]
+pub struct HttpConfig {
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub poll_interval: Duration,
+    pub poll_timeout: Duration,
+    pub max_poll_attempts: usize,
+    pub max_response_bytes: usize,
+    pub allow_private_http: bool,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(120),
+            poll_interval: Duration::from_secs(2),
+            poll_timeout: Duration::from_secs(600),
+            max_poll_attempts: 120,
+            max_response_bytes: 32 * 1024 * 1024,
+            allow_private_http: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Auth {
+    Bearer,
+    FalKey,
+    ApiKey,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Phase<'a> {
+    Submit,
+    Poll(&'a str),
+}
+
+impl Phase<'_> {
+    fn uncertain(self, message: &str) -> DriverError {
+        DriverError::ambiguous(
+            message,
+            match self {
+                Self::Submit => None,
+                Self::Poll(id) => Some(id),
+            },
+        )
+    }
+}
+
+fn sensitive(value: &str) -> Result<HeaderValue, DriverError> {
+    let mut header = HeaderValue::from_str(value)
+        .map_err(|_| DriverError::permanent("invalid credential header value"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+pub struct HttpClient {
+    base: Url,
+    client: Client,
+    credentials: Credentials,
+    config: HttpConfig,
+    pub provider: ProviderSettings,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderSettings {
+    /// Resolved OpenAPI/Cog input schema for this model, if supplied by discovery.
+    pub input_schema: Option<Value>,
+    pub prefer_wait_seconds: u8,
+    pub voice_clone_protocol: VoiceCloneProtocol,
+    pub voice_clone_encoding: VoiceCloneEncoding,
+    pub organization: Option<String>,
+    pub site_url: Option<String>,
+    pub app_name: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCloneProtocol {
+    #[default]
+    References,
+    ReferenceAudio,
+    PromptAudio,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceCloneEncoding {
+    #[default]
+    DataUri,
+    Base64,
+}
+
+pub(crate) struct Payload {
+    pub bytes: Vec<u8>,
+    pub mime: Option<String>,
+}
+
+async fn read_bounded(
+    response: &mut reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err("response exceeds byte limit");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "incomplete HTTP response")?
+    {
+        if chunk.len() > max - bytes.len() {
+            return Err("response exceeds byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+impl HttpClient {
+    /// The base includes the provider's API prefix, e.g. /v1 for OpenAI.
+    pub fn new(
+        base_url: &str,
+        credentials: Credentials,
+        config: HttpConfig,
+    ) -> Result<Self, DriverError> {
+        Self::with_builder(base_url, credentials, config, Client::builder())
+    }
+
+    pub(crate) fn with_builder(
+        base_url: &str,
+        credentials: Credentials,
+        config: HttpConfig,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, DriverError> {
+        let base = Url::parse(base_url)
+            .map_err(|_| DriverError::permanent("invalid provider base URL"))?;
+        let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let ip = host.parse::<IpAddr>().ok();
+        let loopback =
+            host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|v| v.is_loopback());
+        let private = match ip {
+            Some(IpAddr::V4(v)) => v.is_private(),
+            Some(IpAddr::V6(v)) => v.is_unique_local(),
+            None => host.ends_with(".local") || !host.contains('.'),
+        };
+        if host.is_empty()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || !(base.scheme() == "https"
+                || base.scheme() == "http" && (loopback || config.allow_private_http && private))
+        {
+            return Err(DriverError::permanent(
+                "invalid or insecure provider base URL",
+            ));
+        }
+        if config.max_poll_attempts == 0
+            || config.max_response_bytes == 0
+            || config.poll_timeout.is_zero()
+            || config.request_timeout.is_zero()
+            || config.connect_timeout.is_zero()
+        {
+            return Err(DriverError::permanent(
+                "timeouts and limits must be positive",
+            ));
+        }
+        let mut builder = builder
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        if loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|_| DriverError::permanent("could not initialize HTTP client"))?;
+        Ok(Self {
+            base,
+            client,
+            credentials,
+            config,
+            provider: ProviderSettings::default(),
+        })
+    }
+
+    pub fn redact(&self, input: &str) -> String {
+        self.credentials.redact(input)
+    }
+
+    /// Submit JSON to this account. Each element is an unescaped path segment.
+    pub async fn submit_json(&self, segments: &[&str], body: &Value) -> Result<Value, DriverError> {
+        let url = self.append("", segments)?;
+        let request = self.request(Method::POST, url, Auth::Bearer)?.json(body);
+        self.json(request, Phase::Submit).await
+    }
+
+    /// Read JSON for an already submitted job, preserving its ID on transport errors.
+    pub async fn poll_job_json(
+        &self,
+        segments: &[&str],
+        job: &RemoteJob,
+    ) -> Result<Value, DriverError> {
+        self.poll(self.append("", segments)?, Auth::Bearer, &job.id)
+            .await
+    }
+
+    // path is a protocol constant. Variable IDs are appended as individual URL segments.
+    pub(crate) fn endpoint(&self, path: &str) -> Url {
+        let mut url = self.base.clone();
+        let mut segments = url
+            .path_segments_mut()
+            .expect("HTTP base has path segments");
+        segments
+            .pop_if_empty()
+            .extend(path.split('/').filter(|s| !s.is_empty()));
+        drop(segments);
+        url
+    }
+
+    pub(crate) fn append(&self, path: &str, segments: &[&str]) -> Result<Url, DriverError> {
+        if segments
+            .iter()
+            .any(|s| s.is_empty() || matches!(*s, "." | ".."))
+        {
+            return Err(DriverError::permanent("invalid empty or dot path segment"));
+        }
+        let mut url = self.endpoint(path);
+        url.path_segments_mut()
+            .expect("HTTP URL")
+            .pop_if_empty()
+            .extend(segments);
+        Ok(url)
+    }
+
+    pub(crate) fn same_origin(&self, url: &Url) -> bool {
+        url.origin() == self.base.origin()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    }
+
+    pub(crate) fn request(
+        &self,
+        method: Method,
+        url: Url,
+        auth: Auth,
+    ) -> Result<RequestBuilder, DriverError> {
+        if !self.same_origin(&url) {
+            return Err(DriverError::permanent("credential origin mismatch"));
+        }
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in &self.credentials.headers {
+            headers.insert(name.clone(), sensitive(value)?);
+        }
+        for (name, value) in [
+            ("openai-organization", &self.provider.organization),
+            ("http-referer", &self.provider.site_url),
+            ("x-title", &self.provider.app_name),
+        ] {
+            if let Some(value) = value {
+                headers.insert(name, sensitive(value)?);
+            }
+        }
+        if !self.credentials.key.is_empty() {
+            let (name, prefix) = match auth {
+                Auth::Bearer => ("authorization", "Bearer "),
+                Auth::FalKey => ("authorization", "Key "),
+                Auth::ApiKey => ("x-api-key", ""),
+            };
+            let mut value = Zeroizing::new(String::with_capacity(
+                prefix.len() + self.credentials.key.len(),
+            ));
+            value.push_str(prefix);
+            value.push_str(&self.credentials.key);
+            headers.insert(name, sensitive(&value)?);
+        }
+        Ok(self.client.request(method, url).headers(headers))
+    }
+
+    pub(crate) async fn submit(
+        &self,
+        path: &str,
+        auth: Auth,
+        body: &Value,
+    ) -> Result<Value, DriverError> {
+        let request = self
+            .request(Method::POST, self.endpoint(path), auth)?
+            .json(body);
+        self.json(request, Phase::Submit).await
+    }
+
+    pub(crate) async fn poll(&self, url: Url, auth: Auth, id: &str) -> Result<Value, DriverError> {
+        self.json(self.request(Method::GET, url, auth)?, Phase::Poll(id))
+            .await
+    }
+
+    pub(crate) async fn json(
+        &self,
+        request: RequestBuilder,
+        phase: Phase<'_>,
+    ) -> Result<Value, DriverError> {
+        let payload = self.send(request, phase).await?;
+        let bytes = payload
+            .bytes
+            .strip_prefix(&[0xef, 0xbb, 0xbf])
+            .unwrap_or(&payload.bytes);
+        serde_json::from_slice(bytes)
+            .map_err(|_| phase.uncertain("malformed JSON success response"))
+    }
+
+    pub(crate) async fn send(
+        &self,
+        request: RequestBuilder,
+        phase: Phase<'_>,
+    ) -> Result<Payload, DriverError> {
+        let request = request
+            .build()
+            .map_err(|_| DriverError::permanent("invalid HTTP request"))?;
+        let mut response = self.client.execute(request).await.map_err(|e| {
+            if matches!(phase, Phase::Submit) && e.is_connect() && !e.is_timeout() {
+                DriverError::Retryable {
+                    message: "connection failed before dispatch".into(),
+                }
+            } else if e.is_timeout() {
+                phase.uncertain("HTTP request timed out")
+            } else {
+                phase.uncertain("connection lost after dispatch")
+            }
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let mut message = format!("provider returned HTTP {}", status.as_u16());
+            // Retain only a recognized error field. A broken error body cannot
+            // change the classification of an HTTP status already received.
+            if let Ok(bytes) =
+                read_bounded(&mut response, self.config.max_response_bytes.min(8192)).await
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(detail) = [
+                    "/error/message",
+                    "/message",
+                    "/error",
+                    "/detail",
+                    "/base_resp/status_msg",
+                ]
+                .iter()
+                .find_map(|p| value.pointer(p).and_then(Value::as_str))
+            {
+                message.push_str(" — ");
+                message.extend(
+                    self.redact(detail)
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(300),
+                );
+            }
+            return Err(if status.is_client_error() {
+                DriverError::permanent(message)
+            } else {
+                phase.uncertain(&message)
+            });
+        }
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let bytes = read_bounded(&mut response, self.config.max_response_bytes)
+            .await
+            .map_err(|m| phase.uncertain(m))?;
+        Ok(Payload { bytes, mime })
+    }
+
+    /// Polls only the already accepted job. The deadline includes in-flight requests.
+    pub(crate) async fn bounded_poll<F, Fut>(
+        &self,
+        id: &str,
+        mut poll: F,
+    ) -> Result<MediaDriverResult, DriverError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<MediaDriverResult, DriverError>>,
+    {
+        let run = async {
+            for attempt in 0..self.config.max_poll_attempts {
+                if attempt > 0 {
+                    tokio::time::sleep(self.config.poll_interval).await;
+                }
+                let result = poll().await.map_err(|error| error.with_job(id))?;
+                if result.state.terminal() {
+                    return Ok(result);
+                }
+            }
+            Err(DriverError::ambiguous(
+                "poll attempt limit reached",
+                Some(id),
+            ))
+        };
+        tokio::time::timeout(self.config.poll_timeout, run)
+            .await
+            .map_err(|_| DriverError::ambiguous("poll deadline reached", Some(id)))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_values_are_masked_and_wiped() {
+        let mut credentials = Credentials::bearer(Zeroizing::new("a-bare-secret".into()))
+            .with_header("x-api-secret", Zeroizing::new("custom-secret".into()))
+            .unwrap();
+        assert_eq!(
+            credentials.redact("a-bare-secret, custom-secret, Bearer third"),
+            "****, ****, Bearer ****"
+        );
+        assert!(!format!("{credentials:?}").contains("secret"));
+        assert!(sensitive(&credentials.key).unwrap().is_sensitive());
+        credentials.zeroize();
+        assert!(credentials.key.is_empty() && credentials.headers.is_empty());
+    }
+}

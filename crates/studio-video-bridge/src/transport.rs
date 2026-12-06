@@ -1,12 +1,5 @@
-//! On-demand Node 24 worker transport.
-//!
-//! The bridge never keeps a warm control-plane process around for the whole session:
-//! it spawns a thin `node` child on the first control-plane call, multiplexes NDJSON
-//! JSON-RPC over stdio, and lets the process exit when the bridge drops.
-//!
-//! Remotion exports do **not** go through this transport — they take a slot from the
-//! dedicated [`crate::render_gate::RenderGate`] first, so a heavy MP4 export can never
-//! block a control-plane round-trip.
+//! Explicit compatibility transport for the legacy control worker and RPC mocks.
+//! A Node transport starts on its first RPC and multiplexes frames until shutdown.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

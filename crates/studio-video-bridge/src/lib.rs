@@ -1,23 +1,20 @@
-//! Rust bridge for Video Studio: spawns on-demand thin Node 24 Control Worker
-//! (carrying video-workbench nodes/drivers) and enforces isolated Semaphore(1..=2) Remotion render concurrency.
-//!
-//! Layering:
-//! - [`protocol`] — NDJSON JSON-RPC 2.0 codec mirroring `workers/video-node/src/protocol.ts`.
-//! - [`render_gate`] — dedicated `Arc<Semaphore>` clamped to `1..=2` for MP4 exports.
-//! - [`transport`] — on-demand `tokio::process` Node child + mockable transport seam.
-//! - [`tools`] — worker tool definitions and lease-key resolution.
-//! - [`plugin`] — the `StudioPlugin` implementation.
+//! Video Studio runs local tools in Rust and starts one Remotion child per export.
+//! The SDK and the optional JSON-RPC transport share the same tool contract.
 
+mod native;
 pub mod plugin;
 pub mod protocol;
 pub mod render_gate;
+mod render_jobs;
+mod runner;
 pub mod tools;
 pub mod transport;
 
 use os_studio_sdk::{StudioError, StudioPlugin};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
-pub use plugin::VideoStudioBridge;
+pub use plugin::{ExecutionMode, VideoStudioBridge};
 pub use protocol::{
     CodecError, JsonRpcErrorObject, JsonRpcId, JsonRpcRequest, JsonRpcResponse, RenderJobRecord,
     RenderJobSpec, RenderJobStatus, RenderQueueStats, WorkerManifest,
@@ -25,15 +22,25 @@ pub use protocol::{
 pub use render_gate::{RenderGate, RenderGateStats, clamp_render_limit};
 pub use transport::{MockTransport, RpcCall, TransportError, WorkerTransport};
 
-/// Worker configuration for the on-demand Node 24 control worker.
+/// Storage, concurrency and executable locations supplied by the host.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VideoWorkerConfig {
     /// `node` executable (name or absolute path).
     pub node_bin: String,
     /// Worker entry point, e.g. `workers/video-node/src/index.ts`.
     pub worker_entry: String,
+    /// Host-owned storage for imports and the per-workspace trash ledger.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
     /// Requested Remotion render concurrency; clamped into `1..=2` by the gate.
     pub render_concurrency_limit: usize,
+}
+
+fn default_data_dir() -> PathBuf {
+    std::env::home_dir()
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".meridian")
 }
 
 impl Default for VideoWorkerConfig {
@@ -41,6 +48,7 @@ impl Default for VideoWorkerConfig {
         Self {
             node_bin: "node".to_string(),
             worker_entry: "workers/video-node/src/index.ts".to_string(),
+            data_dir: default_data_dir(),
             render_concurrency_limit: 2,
         }
     }
@@ -65,6 +73,9 @@ pub(crate) fn bridge_error(err: TransportError) -> StudioError {
 fn _assert_plugin_impl(bridge: &VideoStudioBridge) -> &dyn StudioPlugin {
     bridge
 }
+
+#[cfg(test)]
+mod verification;
 
 #[cfg(test)]
 mod tests {
@@ -92,6 +103,15 @@ mod tests {
         assert_eq!(back.node_bin, cfg.node_bin);
         assert_eq!(back.worker_entry, cfg.worker_entry);
         assert_eq!(back.render_concurrency_limit, cfg.render_concurrency_limit);
+        assert_eq!(back.data_dir, cfg.data_dir);
+        let mut old = serde_json::to_value(&cfg).unwrap();
+        old.as_object_mut().unwrap().remove("data_dir");
+        assert_eq!(
+            serde_json::from_value::<VideoWorkerConfig>(old)
+                .unwrap()
+                .data_dir,
+            cfg.data_dir
+        );
     }
 
     #[test]

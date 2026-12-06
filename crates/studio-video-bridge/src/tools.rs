@@ -277,6 +277,11 @@ pub(crate) fn tool_call_params(
     call_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    validate_call(tool, args)?;
+    Ok(studio_call_params(ctx, call_id, tool, args.clone()))
+}
+
+pub(crate) fn validate_call(tool: &str, args: &Value) -> Result<(), String> {
     if !is_known_tool(tool) {
         return Err(format!("unknown video tool: {tool}"));
     }
@@ -292,7 +297,7 @@ pub(crate) fn tool_call_params(
         }
         _ => {}
     }
-    Ok(studio_call_params(ctx, call_id, tool, args.clone()))
+    Ok(())
 }
 
 /// Wraps a studio tool call in the worker's session envelope.

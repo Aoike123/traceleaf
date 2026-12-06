@@ -1949,7 +1949,9 @@ dependencies = [
  "serde",
  "serde_json",
  "studio-code",
+ "studio-video",
  "studio-video-bridge",
+ "studio-video-drivers",
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",
@@ -3377,18 +3379,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "studio-video"
+version = "0.1.0"
+dependencies = [
+ "os-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "studio-video-bridge"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "os-core",
- "os-governance",
- "os-pool",
  "os-studio-sdk",
- "os-telemetry",
  "serde",
  "serde_json",
+ "studio-video",
+ "studio-video-drivers",
  "tokio",
+]
+
+[[package]]
+name = "studio-video-drivers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "os-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

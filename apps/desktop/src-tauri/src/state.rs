@@ -63,17 +63,20 @@ pub fn resolve_video_worker_config(
             ));
         }
         let entry = dir.join(WORKER_ENTRY_REL);
-        if entry.is_file() {
+        let runner = entry.with_file_name("remotion-runner.ts");
+        if runner.is_file() || entry.is_file() {
             let root = dir
                 .canonicalize()
                 .map_err(|e| OsError::Storage(e.to_string()))?;
-            let target = entry
-                .canonicalize()
-                .map_err(|e| OsError::Storage(e.to_string()))?;
-            if !target.starts_with(&root) {
-                return Err(OsError::InvalidArgument(
-                    "bundled worker is outside the resource directory".into(),
-                ));
+            for file in [&runner, &entry].into_iter().filter(|p| p.is_file()) {
+                let target = file
+                    .canonicalize()
+                    .map_err(|e| OsError::Storage(e.to_string()))?;
+                if !target.starts_with(&root) {
+                    return Err(OsError::InvalidArgument(
+                        "bundled video script is outside the resource directory".into(),
+                    ));
+                }
             }
             return Ok(VideoWorkerConfig {
                 worker_entry: entry.to_string_lossy().into_owned(),
@@ -85,7 +88,7 @@ pub fn resolve_video_worker_config(
     #[cfg(any(debug_assertions, test))]
     for dir in Path::new(env!("CARGO_MANIFEST_DIR")).ancestors() {
         let entry = dir.join(WORKER_ENTRY_REL);
-        if entry.is_file() {
+        if entry.with_file_name("remotion-runner.ts").is_file() {
             return Ok(VideoWorkerConfig {
                 worker_entry: entry.to_string_lossy().into_owned(),
                 ..Default::default()
@@ -93,9 +96,13 @@ pub fn resolve_video_worker_config(
         }
     }
 
-    Err(OsError::NotFound(format!(
-        "bundled worker {WORKER_ENTRY_REL}"
-    )))
+    // Local tools still work when the optional renderer is absent. An export
+    // reports the missing script against its job at the point of use.
+    let entry = resource_dir.unwrap_or(Path::new("")).join(WORKER_ENTRY_REL);
+    Ok(VideoWorkerConfig {
+        worker_entry: entry.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
 }
 
 fn watch_attention(db: &OsDb) -> Result<broadcast::Sender<()>, OsError> {
@@ -130,7 +137,7 @@ impl AppState {
         db: OsDb,
         db_path: PathBuf,
         data_dir: PathBuf,
-        resource_dir: Option<&Path>,
+        video_config: VideoWorkerConfig,
     ) -> Result<Self, OsError> {
         let endpoints = load_initial_endpoints(&db)?;
         let accounts = crate::runtime::cli_accounts(&endpoints);
@@ -150,9 +157,10 @@ impl AppState {
         let code_studio = Arc::new(
             CodeStudio::new().with_attention(Arc::new(crate::runtime::CodeAttention(db.clone()))),
         );
-        let video_studio = Arc::new(VideoStudioBridge::new(resolve_video_worker_config(
-            resource_dir,
-        )?));
+        let video_studio = Arc::new(VideoStudioBridge::new(VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..video_config
+        }));
         let lease_manager = Arc::new(SqliteLeaseManager::new(db.clone()));
         let runtime_services = RuntimeServices::new(
             db.clone(),
@@ -220,16 +228,22 @@ impl AppState {
         std::fs::create_dir_all(&data_dir).map_err(|e| OsError::Storage(e.to_string()))?;
         let db_path = data_dir.join(MERIDIAN_DB_FILENAME);
         let db = OsDb::open(&DbConfig::file(&db_path)).map_err(OsError::from)?;
-        Self::build(db, db_path, data_dir, Some(resource_dir))
+        Self::build(
+            db,
+            db_path,
+            data_dir,
+            resolve_video_worker_config(Some(resource_dir))?,
+        )
     }
 
     pub fn open_at(db_path: PathBuf) -> Result<Self, OsError> {
+        let db_path = std::path::absolute(db_path).map_err(|e| OsError::Storage(e.to_string()))?;
         let data_dir = db_path.parent().map(PathBuf::from).ok_or_else(|| {
             OsError::InvalidArgument("db_path must have a parent directory".to_string())
         })?;
         std::fs::create_dir_all(&data_dir).map_err(|e| OsError::Storage(e.to_string()))?;
         let db = OsDb::open(&DbConfig::file(&db_path)).map_err(OsError::from)?;
-        Self::build(db, db_path, data_dir, None)
+        Self::build(db, db_path, data_dir, resolve_video_worker_config(None)?)
     }
 
     pub fn in_memory() -> Result<Self, OsError> {
@@ -237,11 +251,14 @@ impl AppState {
         Self::build(
             db,
             PathBuf::from(":memory:"),
-            PathBuf::from(":memory:"),
-            None,
+            std::env::temp_dir().join(format!("meridian-memory-{}", uuid::Uuid::new_v4())),
+            resolve_video_worker_config(None)?,
         )
     }
 }
+
+#[cfg(test)]
+mod video_tests;
 
 #[cfg(test)]
 mod tests {
@@ -263,6 +280,11 @@ mod tests {
         let db_path = temp_dir.join(MERIDIAN_DB_FILENAME);
 
         let state = AppState::open_at(db_path.clone()).expect("AppState::open_at should succeed");
+        assert_eq!(state.video_studio.config.data_dir, state.data_dir);
+        assert_eq!(
+            state.video_studio.execution_mode(),
+            studio_video_bridge::ExecutionMode::Native
+        );
         assert!(db_path.exists());
 
         let tables: Vec<String> = state

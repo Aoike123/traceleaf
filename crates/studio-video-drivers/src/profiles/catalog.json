@@ -1,0 +1,159 @@
+[
+  {
+    "driver": "ark", "operation": "generate_image",
+    "rules": [
+      [{"key":"size","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":10},{"key":"negative_prompt","type":"string"}],
+      [{"key":"size","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":14},{"key":"negative_prompt","type":"string"}]
+    ],
+    "models": [
+      {"id":"doubao-seedream-5-0-pro-260628","label":"Seedream 5.0 Pro","note":"1K / 1.5K / 2K；可用 png；最多 10 张参考图；不支持组图、流式、联网搜索","rules":0},
+      {"id":"doubao-seedream-5-0-flash-260915","label":"Seedream 5.0 Flash","note":"1K / 1.5K / 2K；可用 png；最多 10 张参考图；不支持组图、流式、联网搜索","rules":0},
+      {"id":"doubao-seedream-5-0-260128","label":"Seedream 5.0 Lite","note":"5.0 Lite 的正式 id（-lite-260128 是别名）；2K / 3K / 4K","rules":1},
+      {"id":"doubao-seedream-5-0-lite-260128","label":"Seedream 5.0 Lite","note":"2K / 3K / 4K；可用 png；最多 14 张参考图；支持组图、流式、联网搜索","rules":1},
+      {"id":"doubao-seedream-4-5-251128","label":"Seedream 4.5","note":"2K / 4K；仅 jpeg；最多 14 张参考图；支持组图、流式","rules":1},
+      {"id":"doubao-seedream-4-0-250828","label":"Seedream 4.0","note":"1K / 2K / 4K；仅 jpeg；最多 14 张参考图；支持组图、流式；控制台标为即将下线","rules":1}
+    ]
+  },
+  {
+    "driver": "ark", "operation": "generate_video",
+    "rules": [
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":30},{"key":"duration_seconds","type":"number","min":4,"max":30},{"key":"aspect_ratio","type":"string","enum":["16:9","4:3","1:1","3:4","9:16","21:9","adaptive"]},{"key":"resolution","type":"string","enum":["480p","720p","1080p"]},{"key":"generate_audio","type":"boolean"}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":9},{"key":"duration_seconds","type":"number","min":4,"max":15},{"key":"aspect_ratio","type":"string","enum":["16:9","4:3","1:1","3:4","9:16","21:9","adaptive"]},{"key":"resolution","type":"string","enum":["480p","720p","1080p","4k"]},{"key":"generate_audio","type":"boolean"}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":9},{"key":"duration_seconds","type":"number","min":4,"max":15},{"key":"aspect_ratio","type":"string","enum":["16:9","4:3","1:1","3:4","9:16","21:9","adaptive"]},{"key":"resolution","type":"string","enum":["480p","720p"]},{"key":"generate_audio","type":"boolean"}]
+    ],
+    "models": [
+      {"id":"doubao-seedance-2-5-260628","label":"Seedance 2.5","note":"4–30 秒；参考图 1–30 张；可出 mov；联网搜索；draft；首帧 / 首尾帧的 ratio 必须 adaptive","rules":0},
+      {"id":"doubao-seedance-2-0-260128","label":"Seedance 2.0","note":"4–15 秒；参考图 1–9 张；最高 4k；首帧 / 首尾帧可给画幅（居中裁切），不给按 adaptive","rules":1},
+      {"id":"doubao-seedance-2-0-fast-260128","label":"Seedance 2.0 Fast","note":"4–15 秒；只支持 480p / 720p","rules":2},
+      {"id":"doubao-seedance-2-0-mini-260615","label":"Seedance 2.0 Mini","note":"4–15 秒；只支持 480p / 720p","rules":2}
+    ]
+  },
+  {
+    "driver": "ark", "operation": "generate_speech",
+    "rules": [
+      [{"key":"speed","type":"number","min":0.5,"max":2},{"key":"format","type":"string","enum":["mp3","ogg_opus","pcm"]}]
+    ],
+    "models": [
+      {"id":"seed-tts-2.0","label":"Seed TTS 2.0","note":"配 2.0 音色（*_uranus_bigtts）","rules":0},
+      {"id":"seed-tts-1.0","label":"Seed TTS 1.0","note":"配 1.0 音色（*_mars / *_moon_bigtts）","rules":0},
+      {"id":"seed-tts-1.0-concurr","label":"Seed TTS 1.0 并发版","note":"配 1.0 音色","rules":0},
+      {"id":"seed-icl-2.0","label":"Seed ICL 2.0","note":"配复刻音色（S_ 前缀）","rules":0},
+      {"id":"seed-icl-1.0","label":"Seed ICL 1.0","note":"配复刻音色（S_ 前缀）","rules":0},
+      {"id":"seed-icl-1.0-concurr","label":"Seed ICL 1.0 并发版","note":"配复刻音色（S_ 前缀）","rules":0}
+    ]
+  },
+  {
+    "driver": "dashscope", "operation": "generate_image",
+    "rules": [
+      [{"key":"aspect_ratio","type":"string","enum":["1:1","4:3","3:4","16:9","9:16","3:2","2:3","21:9"]},{"key":"size","type":"string"},{"key":"n","type":"integer","min":1,"max":4},{"key":"seed","type":"integer"},{"key":"negative_prompt","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":9}],
+      [{"key":"aspect_ratio","type":"string","enum":["1:1","4:3","3:4","16:9","9:16","3:2","2:3","21:9"]},{"key":"size","type":"string"},{"key":"n","type":"integer","min":1,"max":6},{"key":"seed","type":"integer"},{"key":"negative_prompt","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":3}],
+      [{"key":"aspect_ratio","type":"string","enum":["1:1","4:3","3:4","16:9","9:16"]},{"key":"size","type":"string"},{"key":"n","type":"integer","min":1,"max":4},{"key":"seed","type":"integer"},{"key":"negative_prompt","type":"string"}],
+      [{"key":"aspect_ratio","type":"string","enum":["1:1","4:3","3:4","16:9","9:16","3:2","2:3","21:9"]},{"key":"size","type":"string"},{"key":"n","type":"integer","min":1,"max":4},{"key":"seed","type":"integer"},{"key":"negative_prompt","type":"string"}]
+    ],
+    "models": [
+      {"id":"wan2.7-image","label":"万相 2.7 图像","note":"同步出图，参考图 ≤9 张；size 收 1K/2K 或 宽*高","rules":0},
+      {"id":"wan2.7-image-pro","label":"万相 2.7 图像 Pro","note":"同步；4K 仅限无图、非组图","rules":0},
+      {"id":"qwen-image-2.0","label":"Qwen Image 2.0","note":"同步；支持 negative_prompt，编辑 1–3 张参考图，n ≤6","rules":1},
+      {"id":"qwen-image-2.0-pro","label":"Qwen Image 2.0 Pro","note":"同步；支持 negative_prompt","rules":1},
+      {"id":"wan2.6-t2i","label":"万相 2.6 文生图","note":"同步 / 异步均可（本驱动走同步）","rules":2},
+      {"id":"wan2.5-t2i-preview","label":"万相 2.5 文生图","note":"旧版，只能异步","rules":2},
+      {"id":"wan2.2-t2i-plus","label":"万相 2.2 文生图 Plus","note":"旧版，只能异步；厂商 n 默认 4，这里始终显式传","rules":3},
+      {"id":"wanx2.1-t2i-turbo","label":"万相 2.1 文生图 Turbo","note":"旧版，只能异步","rules":3},
+      {"id":"wanx2.0-t2i-turbo","label":"万相 2.0 文生图 Turbo","note":"旧版，只能异步","rules":3}
+    ]
+  },
+  {
+    "driver": "dashscope", "operation": "generate_video",
+    "rules": [
+      [{"key":"duration_seconds","type":"number","min":2,"max":15},{"key":"resolution","type":"string","enum":["480p","720p","1080p"]},{"key":"seed","type":"integer"},{"key":"aspect_ratio","type":"string","enum":["16:9","9:16","1:1","4:3","3:4"]}],
+      [{"key":"duration_seconds","type":"number","min":2,"max":15},{"key":"resolution","type":"string","enum":["480p","720p","1080p"]},{"key":"seed","type":"integer"},{"key":"first_frame_asset_id","type":"string"}],
+      [{"key":"duration_seconds","type":"number","min":2,"max":15},{"key":"resolution","type":"string","enum":["480p","720p","1080p"]},{"key":"seed","type":"integer"},{"key":"aspect_ratio","type":"string","enum":["16:9","9:16","1:1","4:3","3:4"]},{"key":"reference_asset_ids","type":"array","maxItems":5}],
+      [{"key":"duration_seconds","type":"number","min":2,"max":15},{"key":"resolution","type":"string","enum":["480p","720p","1080p"]},{"key":"seed","type":"integer"},{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"}],
+      [{"key":"duration_seconds","type":"number","min":2,"max":15},{"key":"resolution","type":"string","enum":["480p","720p","1080p"]},{"key":"seed","type":"integer"},{"key":"aspect_ratio","type":"string","enum":["16:9","9:16","1:1","4:3","3:4"]},{"key":"first_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":5}]
+    ],
+    "models": [
+      {"id":"wan2.6-t2v","label":"万相 2.6 文生视频","note":"异步；2–15 秒，宽高比 + 分辨率换算成 size","rules":0},
+      {"id":"wan2.6-i2v","label":"万相 2.6 图生视频","note":"异步；首帧生视频，比例跟随输入图","rules":1},
+      {"id":"wan2.6-r2v","label":"万相 2.6 参考生视频","note":"异步；input.reference_urls，图片 + 视频合计 ≤5","rules":2},
+      {"id":"wan2.7-t2v","label":"万相 2.7 文生视频","note":"异步；resolution + ratio，2–15 秒","rules":0},
+      {"id":"wan2.7-i2v","label":"万相 2.7 图生视频","note":"异步；input.media 首帧 / 尾帧，无 ratio（比例跟随输入图）","rules":3},
+      {"id":"wan2.7-r2v","label":"万相 2.7 参考生视频","note":"异步；input.media 参考图 / 视频 ≤5，另可带 1 张首帧","rules":4},
+      {"id":"wan2.5-t2v-preview","label":"万相 2.5 文生视频","note":"异步；时长只能 5 或 10 秒","rules":0},
+      {"id":"wan2.2-t2v-plus","label":"万相 2.2 文生视频 Plus","note":"异步；固定 5 秒","rules":0},
+      {"id":"wan2.2-i2v-plus","label":"万相 2.2 图生视频 Plus","note":"异步；固定 5 秒，480P / 1080P","rules":1},
+      {"id":"wanx2.1-t2v-turbo","label":"万相 2.1 文生视频 Turbo","note":"异步；固定 5 秒","rules":0},
+      {"id":"wanx2.1-i2v-plus","label":"万相 2.1 图生视频 Plus","note":"异步；固定 5 秒，仅 720P","rules":1},
+      {"id":"wan2.2-kf2v-flash","label":"万相 2.2 首尾帧生视频","note":"异步；走 image2video 端点，固定 5 秒","rules":3},
+      {"id":"wanx2.1-kf2v-plus","label":"万相 2.1 首尾帧生视频","note":"异步；走 image2video 端点，固定 5 秒","rules":3}
+    ]
+  },
+  {
+    "driver": "dashscope", "operation": "generate_speech",
+    "rules": [
+      [{"key":"speed","type":"number","min":0.5,"max":2},{"key":"format","type":"string","enum":["mp3","wav","pcm","opus"]},{"key":"seed","type":"integer","min":0,"max":65535}],
+      []
+    ],
+    "models": [
+      {"id":"cosyvoice-v2","label":"CosyVoice v2","note":"同步；支持 rate / format / seed","rules":0},
+      {"id":"cosyvoice-v3.5-plus","label":"CosyVoice v3.5 Plus","note":"同步；音色须在该模型的音色表里","rules":0},
+      {"id":"cosyvoice-v3.5-flash","label":"CosyVoice v3.5 Flash","note":"同步；音色须在该模型的音色表里","rules":0},
+      {"id":"cosyvoice-v3-plus","label":"CosyVoice v3 Plus","note":"同步；音色须在该模型的音色表里","rules":0},
+      {"id":"cosyvoice-v3-flash","label":"CosyVoice v3 Flash","note":"同步；音色须在该模型的音色表里","rules":0},
+      {"id":"qwen3-tts-flash","label":"Qwen3 TTS Flash","note":"同步；只有 text / voice / language_type，语速、格式、seed 无法映射","rules":1}
+    ]
+  },
+  {
+    "driver": "minimax", "operation": "generate_image",
+    "rules": [
+      [{"key":"aspect_ratio","type":"string","enum":["1:1","16:9","4:3","3:2","2:3","3:4","9:16","21:9"]},{"key":"n","type":"integer","min":1,"max":9},{"key":"seed","type":"integer"},{"key":"reference_asset_ids","type":"array","maxItems":1},{"key":"size","type":"string"}],
+      [{"key":"aspect_ratio","type":"string","enum":["1:1","16:9","4:3","3:2","2:3","3:4","9:16"]},{"key":"n","type":"integer","min":1,"max":9},{"key":"seed","type":"integer"},{"key":"reference_asset_ids","type":"array","maxItems":1}]
+    ],
+    "models": [
+      {"id":"image-01","label":"Image 01","note":"文生图 / 图生图（人像参考 1 张）；aspect_ratio、width/height（512–2048，8 的倍数）、n 1–9、seed","rules":0},
+      {"id":"image-01-live","label":"Image 01 Live","note":"风格化出图；options.style.style_type 必填（漫画 / 元气 / 中世纪 / 水彩），不收 width/height","rules":1}
+    ]
+  },
+  {
+    "driver": "minimax", "operation": "generate_video",
+    "rules": [
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"duration_seconds","type":"number","enum":[6,10]},{"key":"resolution","type":"string","enum":["768P","1080P"]}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"},{"key":"duration_seconds","type":"number","enum":[6,10]},{"key":"resolution","type":"string","enum":["512P","768P","1080P"]}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"duration_seconds","type":"number","enum":[6,10]},{"key":"resolution","type":"string","enum":["720P"]}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":1},{"key":"duration_seconds","type":"number","enum":[6,10]},{"key":"resolution","type":"string","enum":["720P"]}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":9},{"key":"duration_seconds","type":"number","min":4,"max":15},{"key":"aspect_ratio","type":"string","enum":["adaptive","21:9","16:9","4:3","1:1","3:4","9:16"]},{"key":"resolution","type":"string","enum":["768P","2K"]}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":9},{"key":"duration_seconds","type":"number","min":4,"max":15},{"key":"aspect_ratio","type":"string","enum":["adaptive","21:9","16:9","4:3","1:1","3:4","9:16"]},{"key":"resolution","type":"string","enum":["480P","768P"]}],
+      [{"key":"first_frame_asset_id","type":"string"},{"key":"last_frame_asset_id","type":"string"},{"key":"reference_asset_ids","type":"array","maxItems":9},{"key":"duration_seconds","type":"number","min":5,"max":15},{"key":"aspect_ratio","type":"string","enum":["adaptive","21:9","16:9","4:3","1:1","3:4","9:16"]},{"key":"resolution","type":"string","enum":["480P","768P"]}]
+    ],
+    "models": [
+      {"id":"MiniMax-Hailuo-2.3","label":"Hailuo 2.3","note":"v1；文生 / 首帧；768P 6|10 秒、1080P 只能 6 秒；支持运镜标签","rules":0},
+      {"id":"MiniMax-Hailuo-2.3-Fast","label":"Hailuo 2.3 Fast","note":"v1；只能图生视频（first_frame_asset_id）；1080P 只能 6 秒","rules":0},
+      {"id":"MiniMax-Hailuo-02","label":"Hailuo 02","note":"v1；文生 / 首帧 / 首尾帧（尾帧只有这个模型）；i2v 另有 512P","rules":1},
+      {"id":"T2V-01-Director","label":"T2V-01 Director","note":"v1 文生视频；720P、固定 6 秒；支持运镜标签","rules":2},
+      {"id":"T2V-01","label":"T2V-01","note":"v1 文生视频；720P、固定 6 秒；不支持运镜标签","rules":2},
+      {"id":"I2V-01-Director","label":"I2V-01 Director","note":"v1 图生视频；720P、固定 6 秒","rules":2},
+      {"id":"I2V-01-live","label":"I2V-01 Live","note":"v1 图生视频；720P、固定 6 秒","rules":2},
+      {"id":"I2V-01","label":"I2V-01","note":"v1 图生视频；720P、固定 6 秒","rules":2},
+      {"id":"S2V-01","label":"S2V-01","note":"v1 主体参考；只收 1 张人像，固定 720P / 6 秒。","rules":3},
+      {"id":"MiniMax-H3","label":"H3","note":"v2；768P / 2K；4–15 秒；参考图 ≤9；文生视频 ratio 必填","rules":4},
+      {"id":"MiniMax-H3-Highspeed","label":"H3 Highspeed","note":"v2；480P / 768P；4–15 秒","rules":5},
+      {"id":"MiniMax-H3-Lite","label":"H3 Lite","note":"v2；480P / 768P；参考生视频的 ratio 必须显式（不支持 adaptive）","rules":5},
+      {"id":"MiniMax-H3-Max","label":"H3 Max","note":"v2；480P / 768P；5–15 秒；支持 extra.prompt_expansion_mode","rules":6}
+    ]
+  },
+  {
+    "driver": "minimax", "operation": "generate_speech",
+    "rules": [
+      [{"key":"speed","type":"number","min":0.5,"max":2},{"key":"format","type":"string","enum":["mp3","wav","flac","pcm","pcmu_raw","pcmu_wav","opus"]}]
+    ],
+    "models": [
+      {"id":"speech-2.8-hd","label":"Speech 2.8 HD","note":"同步；音质优先；2.8 不支持 whisper 情感","rules":0},
+      {"id":"speech-2.8-turbo","label":"Speech 2.8 Turbo","note":"同步；速度优先；2.8 不支持 whisper 情感","rules":0},
+      {"id":"speech-2.6-hd","label":"Speech 2.6 HD","note":"同步；支持 fluent / whisper 情感","rules":0},
+      {"id":"speech-2.6-turbo","label":"Speech 2.6 Turbo","note":"同步；支持 fluent / whisper 情感","rules":0},
+      {"id":"speech-02-hd","label":"Speech 02 HD","note":"同步","rules":0},
+      {"id":"speech-02-turbo","label":"Speech 02 Turbo","note":"同步","rules":0},
+      {"id":"speech-01-hd","label":"Speech 01 HD","note":"同步","rules":0},
+      {"id":"speech-01-turbo","label":"Speech 01 Turbo","note":"同步","rules":0}
+    ]
+  }
+]

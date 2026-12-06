@@ -1,0 +1,453 @@
+use super::*;
+use std::time::Duration;
+
+// Use the shipped runner unmodified. Only the renderer package is a fixture,
+// so no browser installation, network access or process-wide Node flags are needed.
+fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
+    let cfg = f.config();
+    let source = Path::new(&cfg.worker_entry)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for name in [
+        "package.json",
+        "src/remotion-runner.ts",
+        "src/protocol.ts",
+        "src/render-queue.ts",
+        "src/path-guard.ts",
+        "src/host/export/remotion/runtime.ts",
+        "nodes/composition/shared/document.ts",
+        "nodes/composition/shared/transitions.ts",
+    ] {
+        f.write(
+            &format!("worker/{name}"),
+            fs::read(source.join(name)).unwrap(),
+        );
+    }
+    f.write(
+        "worker/node_modules/@remotion/renderer/package.json",
+        r#"{"type":"module","exports":"./index.js"}"#,
+    );
+    f.write(
+        "worker/node_modules/@remotion/renderer/index.js",
+        r#"
+        import fs from 'node:fs';
+        import { spawn } from 'node:child_process';
+        import { setTimeout } from 'node:timers/promises';
+        export async function selectComposition({id}) { return {id}; }
+        export async function renderMedia({outputLocation}) {
+            fs.writeFileSync(outputLocation + '.pid', String(process.pid));
+            const hold = outputLocation + '.hold';
+            if (process.platform === 'win32' && fs.existsSync(hold)) {
+                fs.writeFileSync(outputLocation + '.launcher.pid', String(process.ppid));
+                const script = `
+                    const fs = require('node:fs');
+                    const output = process.argv[1];
+                    fs.writeFileSync(output + '.descendant.pid', String(process.pid));
+                    const timer = setInterval(() => {
+                        if (!fs.existsSync(output + '.hold')) clearInterval(timer);
+                    }, 10);
+                `;
+                spawn(process.execPath, ['-e', script, outputLocation], {
+                    stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true
+                });
+                if (outputLocation.endsWith('failed.mp4')) {
+                    while (fs.existsSync(hold) && !fs.existsSync(outputLocation + '.descendant.pid')) {
+                        await setTimeout(10);
+                    }
+                    process.exit(17);
+                }
+            }
+            while (fs.existsSync(hold)) await setTimeout(10);
+            fs.writeFileSync(outputLocation, 'fixture export');
+        }
+    "#,
+    );
+    for (name, body) in [
+        ("index.html", ""),
+        ("bundle.js", ""),
+        ("vw-bundle.json", r#"{"format":1}"#),
+    ] {
+        f.write(&format!("project/bundle/{name}"), body);
+    }
+    #[cfg(windows)]
+    let node_bin = {
+        // The launcher waits for the real Node, just like an nvm-windows shim.
+        // Exercise this topology independently of the developer's PATH order.
+        f.write(
+            "worker/node-shim.cmd",
+            "@node.exe %*\r\n@exit /b %errorlevel%\r\n",
+        );
+        f.0.join("worker/node-shim.cmd").to_str().unwrap().into()
+    };
+    VideoStudioBridge::new(VideoWorkerConfig {
+        #[cfg(windows)]
+        node_bin,
+        worker_entry: f.0.join("worker/src/index.ts").to_str().unwrap().into(),
+        render_concurrency_limit: 0,
+        ..cfg
+    })
+}
+
+/// Releasing the hold on unwind lets the fixture processes exit independently
+/// of bridge cleanup, even if an assertion fires before the PID was collected.
+struct HoldFile(PathBuf);
+
+impl HoldFile {
+    fn new(f: &Fixture, relative: &str) -> Self {
+        let name = format!("project/{relative}.hold");
+        f.write(&name, "");
+        Self(f.0.join(name))
+    }
+}
+
+impl Drop for HoldFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        #[cfg(windows)]
+        if std::thread::panicking() {
+            // Let the fixture close its files before the temp directory is removed.
+            for ext in ["descendant.pid", "pid", "launcher.pid"] {
+                if let Ok(text) = fs::read_to_string(self.0.with_extension(ext))
+                    && let Ok(id) = text.parse()
+                {
+                    let _ = wait_for_pid(id, 1000);
+                }
+            }
+        }
+    }
+}
+
+async fn eventually<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(15), future)
+        .await
+        .expect("render timed out")
+}
+
+fn args(id: &str, path: &str, wait: bool) -> Value {
+    json!({"job_id":id,"composition_id":"bundle","deliverable_id":"cut","output_rel_path":path,"wait":wait})
+}
+
+async fn pid(file: &Path) -> u32 {
+    eventually(async {
+        loop {
+            if let Ok(text) = fs::read_to_string(file)
+                && let Ok(id) = text.parse::<u32>()
+            {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+}
+
+#[cfg(windows)]
+fn wait_for_pid(id: u32, milliseconds: u32) -> std::io::Result<bool> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, id) };
+    if raw.is_null() {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(ERROR_INVALID_PARAMETER) => Ok(true),
+            _ => Err(error),
+        };
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), milliseconds) } {
+        0 => Ok(true),    // WAIT_OBJECT_0
+        258 => Ok(false), // WAIT_TIMEOUT
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(windows)]
+fn exited(id: u32) -> bool {
+    wait_for_pid(id, 0).expect("query test process")
+}
+
+#[cfg(not(windows))]
+fn exited(id: u32) -> bool {
+    !std::process::Command::new("kill")
+        .args(["-0", &id.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+async fn running_tree(root: &Path, output: &str) -> Vec<u32> {
+    let runner = pid(&root.join(format!("{output}.pid"))).await;
+    #[cfg(windows)]
+    let tree = vec![
+        pid(&root.join(format!("{output}.launcher.pid"))).await,
+        runner,
+        pid(&root.join(format!("{output}.descendant.pid"))).await,
+    ];
+    #[cfg(not(windows))]
+    let tree = vec![runner];
+    assert!(
+        tree.iter().all(|&pid| !exited(pid)),
+        "tree should be running: {tree:?}"
+    );
+    tree
+}
+
+async fn wait_for_exit(tree: &[u32]) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tree.iter().any(|&pid| !exited(pid)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("render process survived cleanup: {tree:?}"));
+}
+
+#[tokio::test]
+async fn shipped_runner_failure_is_recorded_and_unsafe_paths_never_start_it() {
+    let f = Fixture::new();
+    let (b, ctx) = (VideoStudioBridge::new(f.config()), f.ctx());
+    for path in ["../out.mp4", ".meridian/out.mp4", ".vw/out.mp4"] {
+        assert!(
+            !call(&b, &ctx, "vw_export_render", args("unsafe", path, true))
+                .await
+                .ok
+        );
+    }
+    assert_eq!(b.render_gate.acquired_total(), 0);
+    let r = eventually(call(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("missing", "out.mp4", true),
+    ))
+    .await;
+    assert!(!r.ok && r.wrote_targets.is_empty());
+    assert!(
+        r.content[0]["job"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("composition or entry not found")
+    );
+    let record = b.queue_status(Some("missing")).await.unwrap();
+    assert_eq!(json!(record.job), r.content[0]["job"]);
+    assert_eq!((record.stats.active, record.stats.failed), (0, 1));
+}
+
+#[tokio::test]
+async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
+    let f = Fixture::new();
+    let (b, ctx) = (renderer_fixture(&f), f.ctx());
+    let hold = HoldFile::new(&f, "out/held.mp4");
+    let held = success(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("first", "out/held.mp4", false),
+    )
+    .await;
+    assert_eq!(held["content"][0]["job"]["status"], "running");
+    let first_pid = pid(&ctx.root_path.join("out/held.mp4.pid")).await;
+    for (id, path) in [("first", "another.mp4"), ("other", "out/./held.mp4")] {
+        assert!(
+            !call(&b, &ctx, "vw_export_render", args(id, path, false))
+                .await
+                .ok
+        );
+    }
+    let second = success(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("second", "out/next.mp4", false),
+    )
+    .await;
+    assert_eq!(second["content"][0]["job"]["status"], "queued");
+    assert_eq!(second["content"][0]["stats"]["queued"], 1);
+    drop(hold);
+    eventually(async {
+        while b
+            .queue_status(Some("second"))
+            .await
+            .unwrap()
+            .job
+            .unwrap()
+            .status
+            != crate::RenderJobStatus::Completed
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let r = success(&b, &ctx, "vw_export_status", json!({})).await;
+    let block = &r["content"][0];
+    assert_eq!(block["jobs"][0]["job_id"], "first");
+    assert_eq!(block["jobs"][1]["deliverable_id"], "cut");
+    assert_eq!(
+        block["stats"],
+        json!({"limit":1,"active":0,"queued":0,"completed":2,"failed":0,"peak_active":1})
+    );
+    let second_pid = pid(&ctx.root_path.join("out/next.mp4.pid")).await;
+    assert_ne!(first_pid, second_pid);
+    assert!(exited(first_pid) && exited(second_pid));
+    let r = success(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("again", "out/next.mp4", true),
+    )
+    .await;
+    assert_eq!(r["content"][0]["job"]["status"], "completed");
+    assert_eq!(r["wrote_targets"], json!(["out/next.mp4"]));
+    assert_eq!(
+        fs::read(ctx.root_path.join("out/next.mp4")).unwrap(),
+        b"fixture export"
+    );
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_and_drop_reap_active_children_and_cancel_queued_jobs() {
+    for explicit in [true, false] {
+        let f = Fixture::new();
+        let (b, ctx) = (renderer_fixture(&f), f.ctx());
+        let _hold = HoldFile::new(&f, "held.mp4");
+        success(
+            &b,
+            &ctx,
+            "vw_export_render",
+            args("first", "held.mp4", false),
+        )
+        .await;
+        let tree = running_tree(&ctx.root_path, "held.mp4").await;
+        success(
+            &b,
+            &ctx,
+            "vw_export_render",
+            args("next", "queued.mp4", false),
+        )
+        .await;
+        if explicit {
+            eventually(b.shutdown()).await.unwrap();
+            let records = b.queue_status(None).await.unwrap().jobs.unwrap();
+            let survivors: Vec<_> = tree.iter().copied().filter(|&pid| !exited(pid)).collect();
+            assert!(
+                survivors.is_empty(),
+                "shutdown returned with live PIDs {survivors:?}: {records:?}"
+            );
+            assert!(
+                records.len() == 2
+                    && records
+                        .iter()
+                        .all(|j| j.status == crate::RenderJobStatus::Failed)
+            );
+            assert_eq!(
+                records[0].error.as_deref(),
+                Some("render cancelled on shutdown")
+            );
+            assert_eq!(
+                records[1].error.as_deref(),
+                Some("render cancelled while queued")
+            );
+        } else {
+            drop(b);
+            wait_for_exit(&tree).await;
+        }
+        assert!(!ctx.root_path.join("queued.mp4.pid").exists());
+    }
+}
+
+#[tokio::test]
+async fn timing_out_runner_future_reaps_its_process_tree() {
+    let f = Fixture::new();
+    let (b, ctx) = (renderer_fixture(&f), f.ctx());
+    let _hold = HoldFile::new(&f, "held.mp4");
+    let spec = crate::RenderJobSpec {
+        root_path: studio_video::tools::resolve_safe_workspace_path(&ctx.root_path, "held.mp4")
+            .unwrap()
+            .real_root
+            .to_str()
+            .unwrap()
+            .into(),
+        workspace_id: ctx.workspace_id,
+        job_id: Some("timeout".into()),
+        composition_id: Some("bundle".into()),
+        deliverable_id: None,
+        output_rel_path: "held.mp4".into(),
+    };
+    let (_stop, mut stop) = tokio::sync::watch::channel(false);
+    let mut render = Box::pin(crate::runner::run(&b.config, &spec, &mut stop));
+    let tree = tokio::select! {
+        result = &mut render => panic!("held render exited early: {result:?}"),
+        tree = running_tree(&ctx.root_path, "held.mp4") => tree,
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), render)
+            .await
+            .is_err()
+    );
+    wait_for_exit(&tree).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn early_launcher_exit_preserves_the_render_and_its_shutdown_guard() {
+    let f = Fixture::new();
+    let (b, ctx) = (renderer_fixture(&f), f.ctx());
+    f.write(
+        "worker/node-shim.cmd",
+        "@start \"\" /b node.exe %*\r\n@exit /b 0\r\n",
+    );
+    let result = eventually(success(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("done", "done.mp4", true),
+    ))
+    .await;
+    assert_eq!(result["content"][0]["job"]["status"], "completed");
+
+    let _hold = HoldFile::new(&f, "held.mp4");
+    success(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("held", "held.mp4", false),
+    )
+    .await;
+    let runner = pid(&ctx.root_path.join("held.mp4.pid")).await;
+    let descendant = pid(&ctx.root_path.join("held.mp4.descendant.pid")).await;
+    assert!(!exited(runner) && !exited(descendant));
+    eventually(b.shutdown()).await.unwrap();
+    assert!(exited(runner) && exited(descendant));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_runner_exits_even_with_descendant_holding_both_pipes() {
+    let f = Fixture::new();
+    let (b, ctx) = (renderer_fixture(&f), f.ctx());
+    let _hold = HoldFile::new(&f, "failed.mp4");
+    let result = eventually(call(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("failed", "failed.mp4", true),
+    ))
+    .await;
+    assert!(!result.ok);
+    assert_eq!(result.content[0]["job"]["status"], "failed");
+    let descendant = pid(&ctx.root_path.join("failed.mp4.descendant.pid")).await;
+    assert!(
+        exited(descendant),
+        "PID {descendant} survived runner failure"
+    );
+}

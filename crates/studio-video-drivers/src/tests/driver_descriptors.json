@@ -1,0 +1,545 @@
+[
+  {
+    "id": "custom",
+    "label": "自定义（工作台生成协议）",
+    "description": "本机 llm-backend 网关，或任何实现工作台生成协议的服务（/v1/media/catalog + /jobs + /assets）。",
+    "categories": [],
+    "supports": {},
+    "fields": [
+      {
+        "key": "allowPrivateHttp",
+        "label": "允许内网 HTTP",
+        "type": "boolean",
+        "optional": true
+      },
+      {
+        "key": "allowNoKey",
+        "label": "允许本机回环地址免密",
+        "type": "boolean",
+        "optional": true
+      },
+      {
+        "key": "base",
+        "label": "地址"
+      }
+    ],
+    "default_models": {},
+    "supports_managed_voice": true,
+    "inline_assets": false
+  },
+  {
+    "id": "openai-compatible",
+    "label": "OpenAI 兼容网关",
+    "description": "标准 OpenAI / New API / One API 兼容网关：支持生图、视频生成、语音合成、语音转写与模型列表拉取。",
+    "categories": [
+      "generate_image",
+      "generate_video",
+      "generate_speech"
+    ],
+    "supports": {
+      "generate_image": [
+        "prompt",
+        "negative_prompt",
+        "reference_asset_ids",
+        "size",
+        "n",
+        "seed"
+      ],
+      "generate_video": [
+        "prompt",
+        "first_frame_asset_id",
+        "reference_asset_ids",
+        "duration_seconds",
+        "aspect_ratio",
+        "size"
+      ],
+      "generate_speech": [
+        "text",
+        "voice",
+        "speed",
+        "format"
+      ]
+    },
+    "fields": [
+      {
+        "key": "allowPrivateHttp",
+        "label": "允许内网 HTTP",
+        "type": "boolean",
+        "optional": true
+      },
+      {
+        "key": "allowNoKey",
+        "label": "允许本机回环地址免密",
+        "type": "boolean",
+        "optional": true
+      },
+      {
+        "key": "voiceCloneProtocol",
+        "label": "零样本克隆协议",
+        "optional": true
+      },
+      {
+        "key": "voiceCloneEncoding",
+        "label": "参考音频编码",
+        "optional": true
+      },
+      {
+        "key": "base",
+        "label": "接口地址"
+      },
+      {
+        "key": "organization",
+        "label": "Organization ID",
+        "optional": true
+      },
+      {
+        "key": "customHeaders",
+        "label": "自定义请求头（JSON）",
+        "optional": true
+      }
+    ],
+    "default_models": {
+      "image": [
+        "gpt-image-1",
+        "dall-e-3"
+      ],
+      "video": [
+        "sora-2"
+      ],
+      "speech": [
+        "gpt-4o-mini-tts",
+        "tts-1"
+      ],
+      "audio": [
+        "whisper-1"
+      ]
+    },
+    "supports_managed_voice": true,
+    "inline_assets": false
+  },
+  {
+    "id": "openrouter",
+    "label": "OpenRouter",
+    "description": "OpenRouter 统一多模态网关：支持分模态模型发现、require_parameters 严格路由及异步视频轮询。",
+    "categories": [
+      "generate_image",
+      "generate_video",
+      "generate_speech"
+    ],
+    "supports": {
+      "generate_image": [
+        "prompt",
+        "reference_asset_ids",
+        "aspect_ratio",
+        "resolution",
+        "size",
+        "n",
+        "seed"
+      ],
+      "generate_video": [
+        "prompt",
+        "first_frame_asset_id",
+        "last_frame_asset_id",
+        "reference_asset_ids",
+        "duration_seconds",
+        "aspect_ratio",
+        "resolution",
+        "size",
+        "generate_audio",
+        "seed"
+      ],
+      "generate_speech": [
+        "text",
+        "voice",
+        "speed",
+        "format"
+      ]
+    },
+    "fields": [
+      {
+        "key": "base",
+        "label": "接口地址"
+      },
+      {
+        "key": "siteUrl",
+        "label": "Site URL (HTTP-Referer)",
+        "optional": true
+      },
+      {
+        "key": "appName",
+        "label": "App Name (X-Title)",
+        "optional": true
+      }
+    ],
+    "default_models": {
+      "image": [
+        "black-forest-labs/flux.2-pro"
+      ],
+      "video": [
+        "google/veo-3"
+      ],
+      "speech": [
+        "openai/gpt-4o-mini-tts"
+      ]
+    },
+    "supports_managed_voice": false,
+    "inline_assets": false
+  },
+  {
+    "id": "fal",
+    "label": "fal.ai",
+    "description": "fal.ai 队列推理平台：支持 OpenAPI 3.x 动态参数自省、fal.storage 分级上传、Queue 排队与取消。",
+    "categories": [
+      "generate_image",
+      "generate_video",
+      "generate_speech"
+    ],
+    "supports": {
+      "generate_image": [
+        "prompt",
+        "negative_prompt",
+        "reference_asset_ids",
+        "aspect_ratio",
+        "size",
+        "n",
+        "seed"
+      ],
+      "generate_video": [
+        "prompt",
+        "first_frame_asset_id",
+        "last_frame_asset_id",
+        "reference_asset_ids",
+        "duration_seconds",
+        "aspect_ratio",
+        "resolution",
+        "seed"
+      ],
+      "generate_speech": [
+        "text",
+        "voice",
+        "speed"
+      ]
+    },
+    "fields": [
+      {
+        "key": "queueBase",
+        "label": "队列地址"
+      },
+      {
+        "key": "apiBase",
+        "label": "目录接口地址"
+      },
+      {
+        "key": "openApiBase",
+        "label": "OpenAPI 自省地址",
+        "optional": true
+      },
+      {
+        "key": "allowPrivateHttp",
+        "label": "允许内网 HTTP",
+        "type": "boolean",
+        "optional": true
+      },
+      {
+        "key": "storageBase",
+        "label": "存储上传地址",
+        "optional": true
+      }
+    ],
+    "default_models": {
+      "image": [
+        "fal-ai/flux/dev"
+      ],
+      "video": [
+        "fal-ai/kling-video/v2/master/text-to-video"
+      ],
+      "speech": [
+        "fal-ai/f5-tts"
+      ]
+    },
+    "supports_managed_voice": true,
+    "inline_assets": false
+  },
+  {
+    "id": "replicate",
+    "label": "Replicate",
+    "description": "Replicate Predictions 平台：支持 Cog openapi_schema（allOf + $ref + x-order）自省、Prefer: wait 同步回退与 /v1/files 上传。",
+    "categories": [
+      "generate_image",
+      "generate_video",
+      "generate_speech"
+    ],
+    "supports": {
+      "generate_image": [
+        "prompt",
+        "negative_prompt",
+        "reference_asset_ids",
+        "aspect_ratio",
+        "seed"
+      ],
+      "generate_video": [
+        "prompt",
+        "first_frame_asset_id",
+        "duration_seconds",
+        "aspect_ratio",
+        "seed"
+      ],
+      "generate_speech": [
+        "text",
+        "voice",
+        "speed"
+      ]
+    },
+    "fields": [
+      {
+        "key": "base",
+        "label": "接口地址"
+      },
+      {
+        "key": "preferWaitSeconds",
+        "label": "同步等待秒数（0–60）",
+        "optional": true
+      }
+    ],
+    "default_models": {
+      "image": [
+        "black-forest-labs/flux-schnell"
+      ],
+      "video": [
+        "minimax/video-01"
+      ],
+      "speech": [
+        "resemble-ai/chatterbox"
+      ]
+    },
+    "supports_managed_voice": true,
+    "inline_assets": false
+  },
+  {
+    "id": "dashscope",
+    "label": "阿里云百炼（DashScope）",
+    "description": "支持万相 / Qwen 图像与视频、CosyVoice / Qwen3-TTS 语音。模型、服务地址与访问密钥必须处于同一地域（北京与新加坡密钥不通用）。",
+    "categories": [
+      "generate_image",
+      "generate_video",
+      "generate_speech"
+    ],
+    "supports": {
+      "generate_image": [
+        "prompt",
+        "negative_prompt",
+        "reference_asset_ids",
+        "aspect_ratio",
+        "size",
+        "n",
+        "seed"
+      ],
+      "generate_video": [
+        "prompt",
+        "first_frame_asset_id",
+        "last_frame_asset_id",
+        "reference_asset_ids",
+        "duration_seconds",
+        "aspect_ratio",
+        "resolution",
+        "seed"
+      ],
+      "generate_speech": [
+        "text",
+        "voice",
+        "speed",
+        "format",
+        "seed"
+      ]
+    },
+    "fields": [
+      {
+        "key": "base",
+        "label": "地址"
+      }
+    ],
+    "default_models": {
+      "image": [
+        "wan2.7-image",
+        "wan2.7-image-pro",
+        "qwen-image-2.0",
+        "qwen-image-2.0-pro",
+        "wan2.6-t2i",
+        "wan2.5-t2i-preview",
+        "wan2.2-t2i-plus",
+        "wanx2.1-t2i-turbo",
+        "wanx2.0-t2i-turbo"
+      ],
+      "video": [
+        "wan2.6-t2v",
+        "wan2.6-i2v",
+        "wan2.6-r2v",
+        "wan2.7-t2v",
+        "wan2.7-i2v",
+        "wan2.7-r2v",
+        "wan2.5-t2v-preview",
+        "wan2.2-t2v-plus",
+        "wan2.2-i2v-plus",
+        "wanx2.1-t2v-turbo",
+        "wanx2.1-i2v-plus",
+        "wan2.2-kf2v-flash",
+        "wanx2.1-kf2v-plus"
+      ],
+      "speech": [
+        "cosyvoice-v2",
+        "cosyvoice-v3.5-plus",
+        "cosyvoice-v3.5-flash",
+        "cosyvoice-v3-plus",
+        "cosyvoice-v3-flash",
+        "qwen3-tts-flash"
+      ]
+    },
+    "supports_managed_voice": true,
+    "inline_assets": true
+  },
+  {
+    "id": "ark",
+    "label": "火山引擎方舟（Ark）",
+    "description": "支持 Seedream 图像与 Seedance 视频生成，以及火山语音合成。若语音合成与图像/视频使用不同密钥，请为语音单独添加一条服务商配置并仅挂载到语音能力。",
+    "categories": [
+      "generate_image",
+      "generate_video",
+      "generate_speech"
+    ],
+    "supports": {
+      "generate_image": [
+        "prompt",
+        "negative_prompt",
+        "reference_asset_ids",
+        "size"
+      ],
+      "generate_video": [
+        "prompt",
+        "first_frame_asset_id",
+        "last_frame_asset_id",
+        "reference_asset_ids",
+        "duration_seconds",
+        "aspect_ratio",
+        "resolution",
+        "generate_audio",
+        "seed"
+      ],
+      "generate_speech": [
+        "text",
+        "voice",
+        "speed",
+        "format"
+      ]
+    },
+    "fields": [
+      {
+        "key": "base",
+        "label": "方舟地址"
+      },
+      {
+        "key": "speechBase",
+        "label": "语音合成地址"
+      }
+    ],
+    "default_models": {
+      "image": [
+        "doubao-seedream-5-0-pro-260628",
+        "doubao-seedream-5-0-flash-260915",
+        "doubao-seedream-5-0-260128",
+        "doubao-seedream-5-0-lite-260128",
+        "doubao-seedream-4-5-251128",
+        "doubao-seedream-4-0-250828"
+      ],
+      "video": [
+        "doubao-seedance-2-5-260628",
+        "doubao-seedance-2-0-260128",
+        "doubao-seedance-2-0-fast-260128",
+        "doubao-seedance-2-0-mini-260615"
+      ],
+      "speech": [
+        "seed-tts-2.0",
+        "seed-tts-1.0",
+        "seed-tts-1.0-concurr",
+        "seed-icl-2.0",
+        "seed-icl-1.0",
+        "seed-icl-1.0-concurr"
+      ]
+    },
+    "supports_managed_voice": false,
+    "inline_assets": true
+  },
+  {
+    "id": "minimax",
+    "label": "MiniMax（海螺）",
+    "description": "支持海螺图像、视频与语音合成。中国站（api.minimax.cn）与国际站（api.minimax.io）需分开配置，密钥不保证通用。",
+    "categories": [
+      "generate_image",
+      "generate_video",
+      "generate_speech"
+    ],
+    "supports": {
+      "generate_image": [
+        "prompt",
+        "reference_asset_ids",
+        "aspect_ratio",
+        "size",
+        "n",
+        "seed"
+      ],
+      "generate_video": [
+        "prompt",
+        "first_frame_asset_id",
+        "last_frame_asset_id",
+        "reference_asset_ids",
+        "duration_seconds",
+        "aspect_ratio",
+        "resolution"
+      ],
+      "generate_speech": [
+        "text",
+        "voice",
+        "speed",
+        "format"
+      ]
+    },
+    "fields": [
+      {
+        "key": "base",
+        "label": "地址"
+      }
+    ],
+    "default_models": {
+      "image": [
+        "image-01",
+        "image-01-live"
+      ],
+      "video": [
+        "MiniMax-Hailuo-2.3",
+        "MiniMax-Hailuo-2.3-Fast",
+        "MiniMax-Hailuo-02",
+        "T2V-01-Director",
+        "T2V-01",
+        "I2V-01-Director",
+        "I2V-01-live",
+        "I2V-01",
+        "S2V-01",
+        "MiniMax-H3",
+        "MiniMax-H3-Highspeed",
+        "MiniMax-H3-Lite",
+        "MiniMax-H3-Max"
+      ],
+      "speech": [
+        "speech-2.8-hd",
+        "speech-2.8-turbo",
+        "speech-2.6-hd",
+        "speech-2.6-turbo",
+        "speech-02-hd",
+        "speech-02-turbo",
+        "speech-01-hd",
+        "speech-01-turbo"
+      ]
+    },
+    "supports_managed_voice": true,
+    "inline_assets": true
+  }
+]

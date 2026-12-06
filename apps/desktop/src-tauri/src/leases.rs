@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -49,16 +49,15 @@ impl StudioLeases {
                 ON w.id=t.workspace_id WHERE t.id=?1 AND t.studio_id='video' AND w.studio_id='video'",
                 [holder], |r| r.get::<_, String>(0))?))
         })?;
-        let resolved = os_core::path_guard::normalize_and_validate_path(&root, Path::new(path))?;
-        let root = root
-            .canonicalize()
-            .map_err(|e| OsError::Storage(e.to_string()))?;
-        let relative = resolved
-            .strip_prefix(root)
-            .map_err(|_| OsError::InvalidArgument("video target outside workspace".into()))?;
-        let name = relative.to_string_lossy();
+        let name = studio_video::tools::resolve_safe_workspace_path(root, path)
+            .map_err(|e| match e {
+                studio_video::tools::ToolError::Path(e) => e,
+                studio_video::tools::ToolError::Io(e) => OsError::Storage(e.to_string()),
+                e => OsError::InvalidArgument(e.to_string()),
+            })?
+            .rel_path;
         #[cfg(windows)]
-        let name = name.replace('\\', "/").to_lowercase();
+        let name = name.to_lowercase();
         Ok(format!("{prefix}:{name}"))
     }
 

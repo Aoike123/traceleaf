@@ -1060,18 +1060,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "studio-video"
+version = "0.1.0"
+dependencies = [
+ "os-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "studio-video-bridge"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "os-core",
- "os-governance",
- "os-pool",
  "os-studio-sdk",
- "os-telemetry",
  "serde",
  "serde_json",
+ "studio-video",
+ "studio-video-drivers",
  "tokio",
+]
+
+[[package]]
+name = "studio-video-drivers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "os-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,0 +1,175 @@
+//! Synchronous Tier-1 tools. The session and the list of project roots come from the host.
+
+mod collation;
+pub mod hash;
+mod json_order;
+pub mod legacy_importer;
+mod legacy_text;
+pub mod node_io;
+pub mod path_guard;
+pub mod qa_probe;
+pub mod scanner;
+mod storage;
+pub mod voice;
+
+use os_core::Id;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+pub use legacy_importer::{import_legacy_item, scan_legacy_library};
+pub use node_io::{node_read, node_write};
+pub use path_guard::{is_within_normalized, resolve_canonical_path, resolve_safe_workspace_path};
+pub use qa_probe::{
+    ProbeCommandOutput, ProbeCommandRunner, QaProbeMetrics, QaProbeOptions, probe_qa_metrics,
+};
+pub use scanner::{WorkspaceScanSummary, read_canvas, scan_legacy_home, scan_workspace};
+pub use voice::{edit_voice, timing, validate_voice, voice_hash, voice_update};
+
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("conflict (409): {0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Path(#[from] os_core::OsError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, ToolError>;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VideoSessionCtx {
+    #[serde(default)]
+    pub studio_id: Id,
+    #[serde(default)]
+    pub workspace_id: Id,
+    pub root_path: PathBuf,
+    #[serde(default)]
+    pub thread_id: Id,
+    #[serde(default)]
+    pub role_id: Id,
+    #[serde(default)]
+    pub focus_json: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeToolOutput {
+    pub ok: bool,
+    pub content: Vec<Value>,
+    pub wrote_targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VideoContextBlock {
+    pub guide: String,
+    pub state: String,
+    pub state_hash: String,
+}
+
+pub fn verify_edits(ctx: &VideoSessionCtx, targets: &[String]) -> Vec<String> {
+    targets
+        .iter()
+        .filter_map(|target| {
+            path_guard::resolve_safe_workspace_path(&ctx.root_path, target)
+                .err()
+                .map(|e| e.to_string())
+        })
+        .collect()
+}
+
+pub fn render_context(ctx: &VideoSessionCtx) -> Result<VideoContextBlock> {
+    let scan = scan_workspace(&ctx.root_path)?;
+    Ok(VideoContextBlock {
+        guide: "Video Studio: pure project files only; coordinate node edits via ResourceLease."
+            .into(),
+        state: format!(
+            "workspace={} files={} has_canvas={}",
+            scan.root_path.display(),
+            scan.total_files,
+            scan.has_canvas
+        ),
+        state_hash: scan.state_hash,
+    })
+}
+
+pub(crate) fn string_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
+    args[field]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ToolError::Invalid(format!("expected non-empty string for {field}")))
+}
+
+fn opt_string<'a>(args: &'a Value, fields: &[&str]) -> Result<Option<&'a str>> {
+    fields
+        .iter()
+        .find(|k| args.get(**k).is_some())
+        .map(|k| string_arg(args, k))
+        .transpose()
+}
+
+fn opt_bool(args: &Value, fields: &[&str]) -> Result<Option<bool>> {
+    fields
+        .iter()
+        .find_map(|k| args.get(*k).map(|v| (*k, v)))
+        .map(|(k, v)| {
+            v.as_bool()
+                .ok_or_else(|| ToolError::Invalid(format!("expected boolean for {k}")))
+        })
+        .transpose()
+}
+
+pub fn dispatch_local_tool(
+    data_dir: &Path,
+    registered_roots: &[PathBuf],
+    ctx: &VideoSessionCtx,
+    tool_name: &str,
+    args: &Value,
+) -> Result<NativeToolOutput> {
+    if !args.is_object() {
+        return Err(ToolError::Invalid("expected tool arguments object".into()));
+    }
+    let root = &ctx.root_path;
+    let mut wrote_targets = Vec::new();
+    let payload = match tool_name {
+        "vw_workspace_scan" => json!({"scan": scan_workspace(root)?}),
+        "vw_canvas_read" => json!({"snapshot": read_canvas(root)?}),
+        "vw_legacy_scan" => {
+            json!({"legacy": scan_legacy_home(args["home_dir"].as_str().map(Path::new))?})
+        }
+        "vw_node_read" => node_read(root, args)?,
+        "vw_node_write" | "vw_voice_update" => {
+            let result = if tool_name == "vw_node_write" {
+                node_write(root, args)?
+            } else {
+                voice_update(root, args)?
+            };
+            wrote_targets.push(string_arg(&result, "path")?.into());
+            result
+        }
+        "vw_scan_legacy_library" => serde_json::to_value(scan_legacy_library(
+            opt_string(args, &["legacy_root_dir", "legacyRootDir", "home_dir"])?.map(Path::new),
+            opt_bool(args, &["dedupe_by_hash", "dedupeByHash"])?.unwrap_or(true),
+        )?)?,
+        "vw_import_legacy_item" => import_legacy_item(data_dir, registered_roots, ctx, args)?,
+        "vw_probe_qa_metrics" => qa_probe::dispatch(root, args)?,
+        _ => {
+            return Err(ToolError::Invalid(format!(
+                "unknown video tool: {tool_name}"
+            )));
+        }
+    };
+    Ok(NativeToolOutput {
+        ok: true,
+        content: vec![payload],
+        wrote_targets,
+    })
+}
+
+#[cfg(test)]
+mod tests;
