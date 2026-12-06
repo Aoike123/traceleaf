@@ -160,3 +160,17 @@
 3. **零双口径重复计数**：所有 LLM 调用按 `dedupe_key` 唯一落账，`output_tokens` 与 `reasoning_tokens` 严格分开；
 4. **项目目录 100% 纯净**：用户视频与代码目录下绝不写入任何 `.meridian/`、`.vw/` 或临时配置数据库（Code Worktree 置于 OS 数据目录或受控 worktree 根目录）；
 5. **媒体防重扣费 & 写后禁跨号重试**：`ambiguous` 状态必须 fail-closed 进 CEO 收件箱；外部 CLI 单步产生写副作用后严禁自动切号整轮重跑。
+
+---
+
+## 6. Phase 2 远期演进索引（M5–M7，暂未排期）
+
+> **说明**：以下为 Phase 1 底座验收并打穿三仓迁移后的远期扩展设计（尚未进入实现阶段），架构细则请查阅对应设计文档。
+
+- **设计基线索引**：
+  - [UI 架构规范（`agy-monochrome` · Phase 1 权威版）](design/ui-architecture.md)
+  - [统一做法 × 岗位 × 算力三层正交模型（Phase 2 目标设计）](design/playbook-role-model.md)
+  - [自主流转 MCN 运营架构（Phase 2 目标设计）](design/autonomous-mcn-os.md)
+- **M5 · 单号准无人出片闭环**：接入统一 `Method × Role × Pool` 四级继承解析与视频成品 Auto-QA Rubric，手动给 1 个选题跑通端到端自动生产、CEO 收件箱拍板与单条成本核算。
+- **M6 · 单部门多账号产线**：新增 `os-scheduler` 定时/工单总线、`accounts` / `content_calendar` 账号实体与硬预算熔断、以及部门总监定时巡检与 CEO 晨晚报。
+- **M7 · 调研提案 + 数据 ROI 飞轮**：按 `StudioPlugin` 协议接入 `studio-research`（提案卡投递收件箱）与 `studio-analytics`（24h/72h 外部表现 × `os-telemetry` 成本合表算 ROI），输出版本化 SOP 修订 Diff 与小样本灰度流程。

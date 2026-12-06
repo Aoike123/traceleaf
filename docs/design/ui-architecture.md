@@ -179,3 +179,11 @@ UI 层必须与以下全局红线逐条对齐，任何界面能力不得为其�
 5. **媒体 `ambiguous` fail-closed 进 CEO 收件箱**：媒体作业上游状态不明时，UI 侧表现为 `.approval-card` 中出现 `ambiguous_alert`，且不提供任何"重试/换渠道"按钮——处置只能经 CEO 收件箱人工拍板。
 
 以上红线在 UI 评审中按条逐项核对；违反任意一条即视为本文规范失效。
+
+---
+
+## 7. Phase 2 目标设计索引（尚未实现）
+
+以下远期演进规划均在 Phase 1 既有布局与单色克制锚点之上增量展开（Phase 1 左栏继续保持 §4.1 固定的 4 项顶层导航不变）：
+- **[统一做法 × 岗位 × 算力三层正交模型](playbook-role-model.md)**：以 `role_id` 解耦做法步骤、岗位方案与算力池，`分工矩阵` 远期整合为 `组织与做法`（`岗位与方案 | 做法库 | 模板与资产`），视频顶栏 `做法` 与代码新建 Worktree 按做法启动均为同一数据库的就地投影。
+- **[自主流转 MCN 运营架构](autonomous-mcn-os.md)**：保留「Human-on-the-Loop」4 道永久 CEO 收件箱硬闸门，通过 `os-scheduler`、账号实体与硬预算熔断、部门总监心跳日报、`studio-research` / `studio-analytics` 与 Auto-QA 实现 85%–90% 自动流转。
