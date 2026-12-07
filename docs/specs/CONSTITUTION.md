@@ -1,6 +1,6 @@
 # Meridian 项目宪法（Constitution）
 
-> 状态：FROZEN（Phase 1 冻结文档 · Constitutional Lock v1.1.0）
+> 状态：FROZEN（Phase 0 宪法修订 · Constitutional Lock v1.2.0）
 > 适用范围：Meridian 全仓（`crates/os-*` 内核层 + `crates/os-app` 组合根 + `crates/studio-*` 工作室 + `apps/desktop` Tauri 壳层 + `apps/web` 前端 + `workers/video-node` + 测试与门禁脚本）
 > 规范镜像：本文与 [`.specify/memory/constitution.md`](../../.specify/memory/constitution.md) 为同一宪法的双路径同步文本，二者红线与治理条款必须保持 100% 一致；与历史草案或局部设计文档冲突时，以本宪法及 `docs/specs/` 冻结规范为准。
 
@@ -19,10 +19,10 @@
 
 ### 1.2 契约先行、数据单源与跨 Crate 单向依赖（Red Line 4）
 
-1. **`docs/specs/IPC_CONTRACT.md` 为前后端通信唯一准绳**：
-   - 所有前后端能力必须严格通过 `docs/specs/IPC_CONTRACT.md` 声明的 Rust DTO、Tauri Commands 与 `os://*` 事件通道（`os://attention-updated`、`os://telemetry-updated`、`os://runtime-event`、`os://runtime-lagged`）及 `apps/web/src/lib/bridge/` 通信。
-   - 严禁在 `apps/web/src/lib/bridge/` 之外的任何组件/舞台中直接调用 `window.__TAURI_INTERNALS__.invoke`，严禁注册未载入 `IPC_CONTRACT.md` 的暗门命令或带外 HTTP/WebSocket 通道。
-   - `docs/specs/IPC_CONTRACT.md`、`apps/desktop/src-tauri/src/{lib.rs,commands.rs}`（及 `crates/os-app/src/dto.rs`）与 `apps/web/src/lib/bridge/` 三方必须保持命令签名、参数、返回结构与 SQLite 迁移编号 100% 对齐；若因增量迭代产生差异（例如当前核查记录的 `list_pool_strategies` / `set_pool_strategy`、`0004_pool_strategies_and_turn_recovery.sql`、`browser_capture_to_thread` 返回结构 `BrowserCaptureResult` 及 `fork_thread` 前端桥接缺失），必须走规范同步流程立即补齐或回退，严禁继续扩大漂移。
+1. **`docs/specs/IPC_CONTRACT.md` 为前后端通信唯一准绳（53 命令 + 4 事件 + 4 迁移三方同构）**：
+   - 所有前后端能力必须严格通过 `docs/specs/IPC_CONTRACT.md` 声明的 Rust DTO、全部 **53 条**已注册 Tauri Commands（33 条核心命令含 `list_pool_strategies`/`set_pool_strategy` + 20 条 Phase 2 命令）、**4 个** `os://*` 事件通道（`os://attention-updated`、`os://telemetry-updated`、`os://runtime-event`、`os://runtime-lagged`）及 **4 个** SQLite 迁移（`0001`–`0004`）与 `apps/web/src/lib/bridge/` 通信。
+   - 严禁在 `apps/web/src/lib/bridge/` 之外的任何组件、舞台或动作模块（含 `lib/thread-actions.ts` 与 `studios/*/ports/*`）中访问 `window.__TAURI_INTERNALS__` 或直接调用 `invokeKernel`；`fork_thread`、`studio_call_tool` 与 `convertFileSrc` 必须严格收口为 `lib/bridge/` 具名封装，严禁注册未载入 `IPC_CONTRACT.md` 的暗门命令或带外 HTTP/WebSocket 通道。
+   - `docs/specs/IPC_CONTRACT.md`、`apps/desktop/src-tauri/src/{lib.rs,commands.rs}`（及 `crates/os-app/src/dto.rs`）与 `apps/web/src/lib/bridge/` 三方必须保持 100% 签名、参数、返回结构（含 `browser_capture_to_thread -> BrowserCaptureResult`）与 SQLite 迁移编号对齐。
 2. **Web 无内核预览模式同构隔离**：
    - Web 无内核预览模式必须共用 `apps/web/src/lib/bridge/` 下的同构内存存储适配器；严禁在 UI 组件内部硬编码假业务数据、空壳「发现市场」或伪造成功回执；运行时目录（`apps/web/src/{app,shell,stages,studios}`）严禁直接导入 `preview-data` 或 `workspace-fixtures`。
 3. **跨 Crate 依赖严格单向（`crates/os-*` 禁止反向依赖 `studio-*`）**：
@@ -35,7 +35,7 @@
 1. **严禁污染用户工作区**：严禁向任何用户代码仓库或视频项目工作区写入 `.meridian/`、`.vw/` 或任何隐藏状态目录、临时配置数据库、回收站账本、Git Worktree 副本、CLI 隔离 `HOME` 或渲染暂存目录。
 2. **宿主机受控目录隔离与路径守卫**：
    - 所有应用数据库（`meridian.db`）、凭据保险箱（`CredentialVault`）、CLI 隔离目录（`cli-homes/`）、Code Git Worktree（`worktrees/`）、`ManagedTrashStore` 回收站账本、全局片库存储与 Remotion 渲染暂存区（`render-staging` / `MERIDIAN_RENDER_SCRATCH` / `os.tmpdir()`）必须严格落盘于宿主机受控 `data_dir` 或系统临时目录。
-   - `os_core::path_guard`、`studio_code::path_guard`、`studio_video::path_guard` / `ManagedTrashStore` 与 `workers/video-node/src/path-guard.ts` 必须对工作区路径强制拦截 `.meridian` / `.vw` 路径段、`..` 穿越、UNC 路径、NUL 字节与符号链接/联接越界，且必须保证 `data_dir` 永不落入任何已注册工作区目录之内（并防止未配置 `app_data_dir` 时向工作区 CWD 静默退化写入 `.meridian-data`）。
+   - `os_core::path_guard`、`studio_code::path_guard`、`studio_video::path_guard` / `ManagedTrashStore` 与 `workers/video-node/src/path-guard.ts` 必须对工作区路径强制拦截 `.meridian` / `.vw` 路径段、`..` 穿越、UNC 路径、NUL 字节与符号链接/联接越界；`data_dir` 与所有已注册工作区根目录必须保持**严格互不包含**（`apps/desktop/src-tauri/src/state.rs` 与 `crates/os-app/src/{lib.rs,catalog_service.rs}` 强制校验，严禁在缺失 `app_data_dir` 时静默回退到 `.meridian-data` CWD 目录）。
 
 ### 1.4 作用域铁律（六个边界互不越界）
 
@@ -50,7 +50,7 @@
 
 ## 2. 不可妥协的视觉宪章（单一 D65 暗房系统）
 
-1. **单一极性**：全站仅保留 D65 黑曜石暗房单一深色极性，严禁 `light-dark()`、浅色模式切换（含 `[data-theme="light"]` / `[data-color-scheme="light"]`）或高对比刺眼白块主按钮。辅文档（如 `PRODUCT.md`、`DESIGN.md`、`docs/design/ui-architecture.md`）中残留的浅色模式或 `34px`/`232px`/`#ededef` 历史描述均以本宪法及 `docs/specs/IA_AND_UI_DESIGN.md`、`docs/specs/FEEL_SPEC.md` 为准予以覆盖。
+1. **单一极性与零散值 Hex 清零**：全站仅保留 D65 黑曜石暗房单一深色极性，严禁 `light-dark()`、浅色模式切换（含 `[data-theme="light"]` / `[data-color-scheme="light"]`）或高对比刺眼白块主按钮。除 `apps/web/src/design/tokens.css`（及遥测 `#4c8df6` 白名单 `telemetry.css`、`quota-fixtures.ts`）外，全站 `.css` / `.tsx` / `.ts` UI 代码硬编码十六进制色值必须归零；所有旧式浅色、`34px`/`232px`/`#ededef` 等冲突规范文档已于 Phase 0 清理替代，统一以本宪法及 `docs/specs/IA_AND_UI_DESIGN.md`、`docs/specs/FEEL_SPEC.md` 为唯一准绳。
 2. **六层中性表面阶梯**（`apps/web/src/design/tokens.css` 与 `video-darkroom.css` 共用唯一真源；其中 `--surface-stage` 在 CSS 根令牌中对应 `--surface: #0b0c0e`，并由 `--vw-stage` 别名复用）：
    - `--surface-monitor: #0A0B0E`（监视器外框、纯黑播放区 `#000000`）
    - `--surface-stage: #0B0C0E`（对应 `--surface`，底层舞台、画布点阵底、时间线轨道底）
@@ -109,8 +109,8 @@
 | 红线 | 当前自动化门禁 | 当前人工/待补门禁缺口 |
 | :--- | :--- | :--- |
 | **Red Line 1**（净室融合 / 零软链 / 零 shim / 零 `@deepseek-ai/*`） | `apps/web`: `check:ui-feel` + `workbench-structure.test.ts`；`workers/video-node`: `worker.test.ts`（`Exit Gate #1`） | `workers/video-node` 尚缺 symlink 与 `/vw-api/` 检查；`crates/*` 与 `apps/desktop/*` 尚缺跨仓软链与禁词 CI 扫描 |
-| **Red Line 2**（`FEEL_SPEC.md` 不可私改 + D65 暗房） | `npm --workspace=apps/web run check:ui-feel`、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel` | `FEEL_SPEC.md` 尚缺 Git Diff 保护检查；若干纯数值物理参数（如 `cubic-bezier`、`24px/120px` 点阵、`6/cam.k` 吸附、分页 `8+16`/`16+32`）尚待补入自动化断言 |
-| **Red Line 3**（工作区零 `.meridian/` / `.vw/`） | `os-core::path_guard`、`studio-code` worktree/path_guard 测试、`studio-video` trash/path_guard 测试、`studio-video-bridge` `zero_node`/`one_shot` 测试、`workers/video-node` `remotion-runner.test.ts` / `worker.test.ts` | `apps/desktop/src-tauri/src/state.rs` 在 `app_data_dir` 缺失时存在 `current_dir().join(".meridian-data")` 兜底路径，需确保永不落入用户工作区 CWD |
-| **Red Line 4**（`IPC_CONTRACT.md` 唯一准绳 + 单向 Crate DAG） | `apps/desktop`: `cargo test` (`ipc_tests`)；`apps/web`: `bridge-ipc.test.ts`、`workbench-structure.test.ts` | `IPC_CONTRACT.md` 尚待同步 `list_pool_strategies`/`set_pool_strategy`、`0004` 迁移、`BrowserCaptureResult` 返回类型与 `os://*` 事件；`bridge` 尚缺 `fork_thread` 封装；`crates/os-runtime` 尚存 `[dev-dependencies] studio-code` 待清除，且缺全仓 Cargo DAG 自动校验脚本 |
+| **Red Line 2**（`FEEL_SPEC.md` 不可私改 + D65 暗房 + 零散值 Hex） | `npm --workspace=apps/web run check:ui-feel`、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel`；Phase 0 已对齐四方基线并清理冲突旧文档 | Phase 3A-FE/3B-FE/4 推进：`tokens.css` 外硬编码 Hex 归零并写入 `check-ui-feel` 门禁、GPU `transform` 合成、5 级 `Esc`/`Shift+\`、`cy-drill` 零跳动与 Playwright WCAG 2.2 AA 断言 |
+| **Red Line 3**（工作区零 `.meridian/` / `.vw/` + 互不包含） | `os-core::path_guard`、`studio-code` worktree/path_guard 测试、`studio-video` trash/path_guard 测试、`studio-video-bridge` `zero_node`/`one_shot` 测试、`workers/video-node` `remotion-runner.test.ts` / `worker.test.ts` | Phase 2A 推进：彻底移除 `apps/desktop/src-tauri/src/state.rs` 的 `.meridian-data` CWD 回退，并在 `crates/os-app` 强制执行 `data_dir` 与已注册工作区互不包含校验 |
+| **Red Line 4**（`IPC_CONTRACT.md` 53 命令同构 + 单向 Crate DAG） | Phase 0 已完成 `IPC_CONTRACT.md` 全量 53 命令 / 4 事件 / 4 迁移对齐；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | Phase 2A/2B 推进：移除 `crates/os-runtime` `[dev-dependencies] studio-code` 并补 Cargo DAG / 软链 CI 扫描；收口 `fork_thread`、`studio_call_tool`、`convertFileSrc` 进 `lib/bridge/` 并禁止外部访问 `invokeKernel` / `__TAURI_INTERNALS__` |
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 1.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07

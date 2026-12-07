@@ -1,7 +1,7 @@
 # Meridian 三路手感与物理交互参数冻结规范（FEEL_SPEC）
 
-> 状态：FROZEN（Phase 1 冻结文档）  
-> 来源依据：`video-workbench`、`agy-hub`、`agy-lens` 三路源码实测参数。Wave 3B 所有移植与集成必须逐条对齐本规范，禁止向均值回归或删减硬参数。
+> 状态：FROZEN（Phase 0 四方基线校准 · 对应 Constitution v1.2.0；冻结物理指标零改动）  
+> 来源依据：`video-workbench`、`agy-hub`、`agy-lens` 三路源码实测参数，并对齐 **Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot** 四方工业基线。所有改造必须逐条对齐本规范，未经 §4.2 宪法修订程序严禁改动任何冻结数值。
 
 ---
 

@@ -11,7 +11,7 @@
 | ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；OS Keychain / AES-GCM 加密保管密钥 + 流式跨 chunk 脱敏 DFA |
 | ADR-06 | **高并发三层治理** | `tokio` 异步调度 + 分端点并发槽位（`Semaphore` 放大多号池吞吐）+ 分部门隔离（代码部自动 Git Worktree / 视频部节点级 `ResourceLease` + Remotion 独立 1–2 路渲染限流队列）+ 顶部 **CEO 待办收件箱（Attention Queue）** |
 | ADR-07 | **CFO 精确看板** | 仅统计本 OS 内部发起的任务消耗（API 池 + 托管 CLI + 视频媒体作业），数据 100% 自洽隔离；外部占用由 `agy-lens` 外部用量过滤器自动剔除以保证周期估值精度 |
-| ADR-08 | **统一 UI 范式** | 单一套 React + D65 暗房设计系统，右侧统一指挥流复刻 `agy-hub` 实战交互（worked-blocks 折叠、追问排队、子员工托盘、Diff/审批/问答/灯箱），彻底淘汰双套 UI 与 DSH 宿主 |
+| ADR-08 | **统一 UI 范式** | 单一套 React + D65 黑曜石暗房设计系统（见 [宪法](specs/CONSTITUTION.md)、[UI 规范](specs/IA_AND_UI_DESIGN.md) 与 [手感规范](specs/FEEL_SPEC.md)），对齐 Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot 四方基线（`worked-blocks` 折叠、诚实顺序排队、子员工/Diff 托盘、流内吸顶浏览器、非模态编辑浮窗、遥测点阵），彻底淘汰双套 UI 与 DSH 宿主 |
 | ADR-09 | **Phase 1 MVP** | Rust OS 底座 + 完整 Video Studio + 最小可用 Code Studio（Worktree 并发 + Diff 审查 + PTY 终端）同步落地 |
 
 ---
@@ -25,11 +25,14 @@ flowchart TD
   POOL["os-pool<br/>(粘性 API 池 / Codex 多号池 / 媒体池 / Semaphore)"]
   TEL["os-telemetry<br/>(100点上下文 / tok·s / Pricing / LOOCV 周期校准 / 成本归因)"]
   GOV["os-governance<br/>(活计划 / gates.json 防自批 / SOP 沉淀 / ResourceLease / CEO 收件箱)"]
+  SCHED["os-scheduler<br/>(部门工单总线 / 账号硬预算 / Auto-QA / 零Token日报)"]
   SDK["os-studio-sdk<br/>(StudioPlugin Trait / Worker RPC 桥 / Scoped MCP Gate 协议)"]
   RT["os-runtime<br/>(轨道 A NativeLoop + 轨道 B CliOrchestrator + Handoff)"]
   CODE["studio-code<br/>(Git Worktree 池 / Diff 还原 / PTY 终端 / 文件监听)"]
-  VIDEO["studio-video-bridge<br/>(控制面 Node Worker + 1-2路 Remotion 渲染池)"]
-  APP["apps/desktop (Tauri v2) + apps/web (React 18 D65 UI)"]
+  VIDEOCORE["studio-video + studio-video-drivers<br/>(纯 Rust 工作区/资产/媒体驱动)"]
+  VIDEO["studio-video-bridge<br/>(Video Studio 插件桥 + 按需 Remotion 渲染池)"]
+  OSAPP["os-app<br/>(MeridianApp 宿主无关组合根与服务门面)"]
+  APP["apps/desktop (Tauri v2 53 IPC) + apps/web (React 18 D65 UI)"]
 
   CORE --> DB
   CORE --> POOL
@@ -39,6 +42,10 @@ flowchart TD
   CORE --> GOV
   DB --> GOV
   POOL --> GOV
+  CORE --> SCHED
+  DB --> SCHED
+  GOV --> SCHED
+  TEL --> SCHED
   CORE --> SDK
   GOV --> SDK
   CORE --> RT
@@ -50,17 +57,22 @@ flowchart TD
   SDK --> CODE
   GOV --> CODE
   CORE --> CODE
+  CORE --> VIDEOCORE
+  POOL --> VIDEOCORE
   SDK --> VIDEO
   GOV --> VIDEO
   POOL --> VIDEO
   TEL --> VIDEO
   CORE --> VIDEO
-  RT --> APP
-  CODE --> APP
-  VIDEO --> APP
+  VIDEOCORE --> VIDEO
+  RT --> OSAPP
+  SCHED --> OSAPP
+  CODE --> OSAPP
+  VIDEO --> OSAPP
+  OSAPP --> APP
 ```
 
-**编译期护栏**：`crates/os-*` 绝对禁止依赖 `studio-code` 或 `studio-video-bridge`，保证后续接入 Research / Content / Ops 等新工作室零侵入。
+**编译期护栏**：`crates/os-*` 内核层（含 `[dev-dependencies]`）绝对禁止反向依赖 `os-app` 或任何 `studio-*` crate，保证跨工作室零侵入单向 DAG。
 
 ---
 
@@ -123,11 +135,12 @@ flowchart LR
 
 ---
 
-## 5. Phase 1 交付里程碑（M1–M4）
+## 5. 规范与契约索引
 
-> 详细任务拆分、三仓迁移明细、验收测试与退出红线见 [Phase 1 实施路线与验收清单](roadmap.md)。
+> 详细红线、UI/手感规范与 53 条 IPC 接口定义见 `docs/specs/` 冻结规范族：
 
-- **M1（骨架与存储）**：Workspace 建仓、`os-core`、`os-db`（`0001_init.sql` WAL 迁移与单测）、Tauri v2 壳启动。
-- **M2（并发算力池 + 双轨 Runtime + 治理）**：`os-pool`、`os-runtime`（轨道 A Rust `NativeLoop` + 轨道 B `codex app-server` / `gemini` / `dsh` + `Scoped MCP Gate`）、`os-governance`（`ResourceLease` + `AttentionQueue`）。
-- **M3（双工作室接入）**：`studio-code`（自动 Git Worktree + Diff + `portable-pty`）与 `studio-video-bridge` + `workers/video-node`（剥离 DSH 的 `video-workbench` + 独立 Remotion 渲染队列）。
-- **M4（统一 D65 前端 + CFO 看板）**：单一 React 壳、`agy-hub` 范式指挥流、CEO 收件箱、算力池中心、迁移自 `agy-lens` 算法的 CFO 驾驶舱，跑通双部门并发出片与端到端对账。
+- [Meridian 项目宪法（v1.2.0）](specs/CONSTITUTION.md)
+- [统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）](specs/IA_AND_UI_DESIGN.md)
+- [三路手感与物理交互参数冻结规范（FEEL_SPEC）](specs/FEEL_SPEC.md)
+- [净室前后端通信契约（IPC_CONTRACT · 53 IPC + 4 事件 + 4 迁移）](specs/IPC_CONTRACT.md)
+- [全仓架构总览（14 Rust Crates）](design/architecture-overview.md)

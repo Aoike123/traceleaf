@@ -1,7 +1,7 @@
 # Video Studio Rust 迁移架构与资产审计蓝图（Wave 4 · Phase 1–2B）
 
 > **状态**：**Phase 2B（W4-F）裁剪已完成**（Tier 1–3 控制面与 8 组媒体驱动已全量迁入纯 Rust；`workers/video-node` 已完成瘦身，仅保留 `remotion-runner.ts`、精简健康/渲染 RPC 入口与全部 TS/JSON/CSS 创意资产）。
-> **关联文档**：[系统架构](../architecture.md) · [Phase 1 实施路线图](../roadmap.md)
+> **关联文档**：[系统架构](../architecture.md) · [前后端契约](../specs/IPC_CONTRACT.md)
 
 ---
 

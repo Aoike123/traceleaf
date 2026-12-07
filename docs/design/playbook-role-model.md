@@ -1,7 +1,7 @@
 # Meridian 统一做法 × 岗位 × 算力三层正交模型
 
 > **状态**：Phase 2 目标设计（尚未实现）。本文把原本分散在 `agy-hub`（偏分工与算力路由）与 `video-workbench`（偏流程、模板与门禁）的两套概念收束为一套跨部门统一模型。
-> **关联文档**：[UI 架构规范](ui-architecture.md) · [自主流转 MCN 运营架构](autonomous-mcn-os.md) · [实施路线图](../roadmap.md)
+> **关联文档**：[UI 架构规范](../specs/IA_AND_UI_DESIGN.md) · [自主流转 MCN 运营架构](autonomous-mcn-os.md) · [前后端契约](../specs/IPC_CONTRACT.md)
 
 ---
 
@@ -127,12 +127,12 @@ export interface UnifiedMethodSpec {
 
 ## 5. `agy-monochrome` UI 统一投影方案
 
-遵守 [UI 架构规范](ui-architecture.md)“不增设重型后台、不叠第二套管理界面”的约束，采用 **“底层一套库，界面按场景就地投影”**：
+遵守 [UI 架构规范](../specs/IA_AND_UI_DESIGN.md)“不增设重型后台、不叠第二套管理界面”的约束，采用 **“底层一套库，界面按场景就地投影”**：
 
-1. **左栏入口演进（Phase 2 目标）**：当前 Phase 1 顶层导航 `分工矩阵` 在接入做法统一模型后升级为 **`组织与做法`**，内部复用 `agy-monochrome` 原生 `2px` 底线 Tab 划分为 3 页：
-   - **`岗位与方案`**：配置各 `role_id` 职责、沙箱权限与 `Flagship / Balanced / Budget` 方案映射；
-   - **`做法库`**：按 `全部 | 视频 | 代码 | 调研 | 数据` 筛选，查看步骤图、绑定岗位、`role_overrides` 胶囊、门禁规则与历史版本 Diff；
-   - **`模板与资产`**：统一归档视频画面/风格母版与代码 CRUD/测试脚手架模板。
+1. **左栏入口规划**：主导航 `做法库` 与 `分工与策略` 协同投影统一模型，遵循 D65 暗房单色细线与 `2px` 下划线分段页签规范：
+   - **`分工与策略`**：配置各 `role_id` 职责、沙箱权限、`Flagship / Balanced / Budget` 方案映射（草稿 → 应用到全局）与全局执行护栏；
+   - **`做法库`**：按 `全部做法 | 全部模块` 与检索筛选步骤图、绑定岗位、`role_overrides`、门禁规则与历史版本 Diff；
+   - **`片库`**：统一归档跨项目模板、音色（`voice.timbre`）与公共媒体素材。
 2. **工作室内就地投影（同一数据源，绝不建第二套库）**：
    - **Video Studio**：顶栏原有 `做法` Tab 直接显示 `scope = video` 过滤视图；选中某条做法启动项目时，可一键选“跟账号方案走”或“本片切 `Flagship`”。
    - **Code Studio**：新建 Worktree 弹窗保留极简二选一——**默认「自由对话」**（适合探索与临时修补），可切换**「按做法启动」**（挑选 `标准 CRUD` / `疑难修复` 等固定模板）。
@@ -140,11 +140,11 @@ export interface UnifiedMethodSpec {
 
 ---
 
-## 6. 数据层增量演进草案（基于 `0001_init.sql`）
+## 6. 数据层增量演进草案（基于 `0001_schema.sql`）
 
-> 以下为设计草案，**尚未生成迁移文件**，待进入 Phase 2 时作为 `0002_playbooks_and_profiles.sql` 增量落盘。
+> 以下对应 [`0001_schema.sql`](../../crates/os-db/migrations/0001_schema.sql) 与 [`0003_assets_browser_guardrails.sql`](../../crates/os-db/migrations/0003_assets_browser_guardrails.sql) 的表结构演进：
 
-既有 [0001_init.sql](../../crates/os-db/migrations/0001_init.sql) 已存在 `role_routes` 与 `sop_methods`（`id`, `studio_id`, `title`, `version`, `method_json`, `gates_json`, `updated_at_ms`），可平滑向后兼容扩展：
+既有 [0001_schema.sql](../../crates/os-db/migrations/0001_schema.sql) 已存在 `role_routes`、`role_profiles`、`scope_role_bindings`、`sop_methods`、`sop_method_versions` 与 `playbook_runs` 等核心表，配合 `0003_assets_browser_guardrails.sql` 的 `archived_sop_methods` 平滑向后兼容扩展：
 - **`role_profiles`（方案定义表）**：`id`、`display_name`、`is_builtin`、`role_bindings_json`、`updated_at_ms`；
 - **`scope_role_bindings`（继承链覆盖表）**：`(scope_type, scope_key)`（`global` / `account` / `workspace` / `thread`）、`profile_id`、`method_id`、`role_overrides_json`、`updated_at_ms`；
 - **`sop_methods` 扩展字段与 `sop_method_versions` 历史表**：支持跨部门 `scope`、`role_overrides_json`、`source_deliverable_id`（记录从哪次成功交付提纯）、以及不可变版本快照（`version`, `diff_summary`, `approved_by`, `created_at_ms`），保证每次 SOP 更新均可审计与瞬间回滚。
