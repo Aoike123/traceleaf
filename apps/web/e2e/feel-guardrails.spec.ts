@@ -53,9 +53,16 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await expect(page.locator('.right-rail')).toHaveCount(0);
     const lensTrigger = page.locator('.titlebar .tb-lens-pill');
     await expect(lensTrigger).toBeVisible();
-    await lensTrigger.click();
+    await page.locator('.titlebar .tb-lens-pill').click();
     const lensPopover = page.locator('.tb-popover-card.is-lens');
     await expect(lensPopover).toBeVisible();
+    const lensOrigin = await lensPopover.evaluate((el) => getComputedStyle(el).transformOrigin);
+    const lensBox = await lensPopover.boundingBox();
+    expect(lensBox).not.toBeNull();
+    // top-right transform-origin: x near card width, y === 0px
+    const [oxStr, oyStr] = lensOrigin.split(' ');
+    expect(parseFloat(oxStr)).toBeGreaterThan((lensBox?.width ?? 0) * 0.8);
+    expect(parseFloat(oyStr)).toBeLessThanOrEqual(1);
     await lensPopover.locator('[role="tab"]', { hasText: '历史与清理' }).click();
     const cleanSubviewBtn = lensPopover.locator('button.seg-btn', { hasText: '清理' }).first();
     await expect(cleanSubviewBtn).toBeVisible();
@@ -63,6 +70,21 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await expect(lensPopover).toContainText('账本');
     await page.keyboard.press('Escape');
     await expect(lensPopover).toHaveCount(0);
+    await expect(lensTrigger).toBeFocused();
+
+    // Composer quick-switch popover opens upward from bottom-left and returns focus on Esc
+    const trackTrigger = page.locator('.composer button[title="切换主控引擎与模型"]');
+    await trackTrigger.click();
+    const composerPopover = page.locator('.composer-popover[aria-label="主控引擎与模型"]');
+    await expect(composerPopover).toBeVisible();
+    const compOrigin = await composerPopover.evaluate((el) => getComputedStyle(el).transformOrigin);
+    const compBox = await composerPopover.boundingBox();
+    const [cxStr, cyStr] = compOrigin.split(' ');
+    expect(parseFloat(cxStr)).toBeLessThanOrEqual(1);
+    expect(parseFloat(cyStr)).toBeGreaterThan((compBox?.height ?? 0) * 0.8);
+    await page.keyboard.press('Escape');
+    await expect(composerPopover).toHaveCount(0);
+    await expect(trackTrigger).toBeFocused();
 
     // 6. Global AssetHub (`全局资产库`) overlay + Esc returns to active Code studio
     await leftRail.getByRole('button', { name: '全局资产库' }).click();
@@ -132,6 +154,36 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await expect(page.locator('.left-slot-scroll .vw-drawer-left')).toHaveCount(0);
     await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
     await expect(page.locator('.left-slot-scroll .vw-drawer-left')).toBeVisible();
+
+    // FloatingEditor GPU translate3d drag + Esc Tier 1 close
+    const docNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).first();
+    await docNode.dblclick();
+    const floatingEditor = page.locator('.vw-floating-editor[role="dialog"]');
+    await expect(floatingEditor).toBeVisible();
+    const feBefore = await floatingEditor.boundingBox();
+    expect(feBefore).not.toBeNull();
+    const feLeftStyle = await floatingEditor.evaluate((el) => (el as HTMLElement).style.left);
+    expect(feLeftStyle).toBe('0px');
+    const feHead = floatingEditor.locator('.vw-floating-editor-head');
+    const feHeadBox = await feHead.boundingBox();
+    if (feHeadBox) {
+      await page.mouse.move(feHeadBox.x + 60, feHeadBox.y + 16);
+      await page.mouse.down();
+      await page.mouse.move(feHeadBox.x + 110, feHeadBox.y + 46, { steps: 4 });
+      await page.mouse.up();
+    }
+    const feAfter = await floatingEditor.boundingBox();
+    expect(feAfter).not.toBeNull();
+    expect(Math.abs((feAfter?.x ?? 0) - (feBefore?.x ?? 0))).toBeGreaterThanOrEqual(20);
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
+
+    // Reduced motion emulation: popovers open/close instantaneously with zero errors
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await lensTrigger.click();
+    await expect(lensPopover).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(lensPopover).toHaveCount(0);
 
     // Final overflow & zero console/page errors assertion
     const endOverflow = await page.evaluate(

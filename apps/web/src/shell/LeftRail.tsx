@@ -108,6 +108,7 @@ export function LeftRail({
           <button
             type="button"
             className="tb-icon-btn"
+            aria-pressed={compact}
             onClick={onToggleCompact}
             title={t(lang, 'rail.toggleCompact')}
             aria-label={t(lang, 'rail.toggleCompact')}

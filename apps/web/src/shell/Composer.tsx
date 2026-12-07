@@ -110,12 +110,17 @@ export function Composer({
   const [queueDraft, setQueueDraft] = useState('');
   const [queueOpen, setQueueOpen] = useState(false);
   const [openPopover, setOpenPopover] = useState<QuickPopoverId>(null);
+  const [renderedPopover, setRenderedPopover] = useState<QuickPopoverId>(null);
+  const [closingPopover, setClosingPopover] = useState<QuickPopoverId>(null);
   const [persistEmployeeDefault, setPersistEmployeeDefault] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const inFlight = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
+  const hubBtnRef = useRef<HTMLButtonElement | null>(null);
+  const trackBtnRef = useRef<HTMLButtonElement | null>(null);
+  const effortBtnRef = useRef<HTMLButtonElement | null>(null);
   const baseId = useId();
   const queuePanelId = `${baseId}-queue`;
   const hubPopoverId = `${baseId}-hub`;
@@ -144,20 +149,49 @@ export function Composer({
     [effortOptionsProp],
   );
 
+  useEffect(() => {
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (openPopover !== null) {
+      setRenderedPopover(openPopover);
+      setClosingPopover(null);
+      return;
+    }
+    if (renderedPopover === null) return;
+    if (reduced) {
+      setClosingPopover(null);
+      setRenderedPopover(null);
+      return;
+    }
+    setClosingPopover(renderedPopover);
+    const timer = window.setTimeout(() => {
+      setClosingPopover(null);
+      setRenderedPopover(null);
+    }, 130);
+    return () => window.clearTimeout(timer);
+  }, [openPopover, renderedPopover]);
+
   useEscapeLayer(2, openPopover !== null, () => {
+    const active = openPopover;
     setOpenPopover(null);
+    requestAnimationFrame(() => {
+      if (active === 'hub') hubBtnRef.current?.focus();
+      else if (active === 'track') trackBtnRef.current?.focus();
+      else if (active === 'effort') effortBtnRef.current?.focus();
+    });
     return true;
   });
 
   useEffect(() => {
     if (!openPopover) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (barRef.current && e.target instanceof Node && !barRef.current.contains(e.target)) {
         setOpenPopover(null);
       }
     };
-    window.addEventListener('mousedown', onPointerDown);
-    return () => window.removeEventListener('mousedown', onPointerDown);
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [openPopover]);
 
   useEffect(() => {
@@ -407,10 +441,11 @@ export function Composer({
           {/* Capsule 1: ComboHub quick-switch */}
           <div className="composer-capsule-wrap">
             <button
+              ref={hubBtnRef}
               type="button"
               className={`quick-trigger ${openPopover === 'hub' ? 'is-open' : ''}`}
               aria-expanded={openPopover === 'hub'}
-              aria-controls={openPopover === 'hub' ? hubPopoverId : undefined}
+              aria-controls={renderedPopover === 'hub' ? hubPopoverId : undefined}
               onClick={() => setOpenPopover((p) => (p === 'hub' ? null : 'hub'))}
               title="切换当前对话组合配置"
             >
@@ -427,8 +462,15 @@ export function Composer({
               <ChevronIcon size={10} />
             </button>
 
-            {openPopover === 'hub' && (
-              <div id={hubPopoverId} className="composer-popover" role="dialog" aria-label="组合配置快速切换">
+            {renderedPopover === 'hub' && (
+              <div
+                id={hubPopoverId}
+                className="composer-popover"
+                data-state={closingPopover === 'hub' ? 'closing' : 'open'}
+                aria-hidden={closingPopover === 'hub' ? true : undefined}
+                role="dialog"
+                aria-label="组合配置快速切换"
+              >
                 <div className="composer-popover-head">
                   <strong>组合配置 Hub</strong>
                   <label className="composer-check">
@@ -536,10 +578,11 @@ export function Composer({
               <span className="attribution-pill">{boundRouteLabel}</span>
             ) : (
               <button
+                ref={trackBtnRef}
                 type="button"
                 className={`quick-trigger ${openPopover === 'track' ? 'is-open' : ''}`}
                 aria-expanded={openPopover === 'track'}
-                aria-controls={openPopover === 'track' ? trackPopoverId : undefined}
+                aria-controls={renderedPopover === 'track' ? trackPopoverId : undefined}
                 onClick={() => setOpenPopover((p) => (p === 'track' ? null : 'track'))}
                 title="切换主控引擎与模型"
               >
@@ -555,8 +598,15 @@ export function Composer({
               </button>
             )}
 
-            {openPopover === 'track' && !boundRouteLabel && (
-              <div id={trackPopoverId} className="composer-popover" role="dialog" aria-label="主控引擎与模型">
+            {renderedPopover === 'track' && !boundRouteLabel && (
+              <div
+                id={trackPopoverId}
+                className="composer-popover"
+                data-state={closingPopover === 'track' ? 'closing' : 'open'}
+                aria-hidden={closingPopover === 'track' ? true : undefined}
+                role="dialog"
+                aria-label="主控引擎与模型"
+              >
                 <div className="composer-popover-head">
                   <strong>主控引擎与模型</strong>
                   {writeToolLocked && (
@@ -611,10 +661,11 @@ export function Composer({
           {/* Capsule 3: Reasoning Effort & Execution Baseline */}
           <div className="composer-capsule-wrap">
             <button
+              ref={effortBtnRef}
               type="button"
               className={`quick-trigger ${openPopover === 'effort' ? 'is-open' : ''}`}
               aria-expanded={openPopover === 'effort'}
-              aria-controls={openPopover === 'effort' ? effortPopoverId : undefined}
+              aria-controls={renderedPopover === 'effort' ? effortPopoverId : undefined}
               onClick={() => setOpenPopover((p) => (p === 'effort' ? null : 'effort'))}
               title="调整思考强度与执行基线"
             >
@@ -624,8 +675,15 @@ export function Composer({
               <ChevronIcon size={10} />
             </button>
 
-            {openPopover === 'effort' && (
-              <div id={effortPopoverId} className="composer-popover" role="dialog" aria-label="思考强度与执行基线">
+            {renderedPopover === 'effort' && (
+              <div
+                id={effortPopoverId}
+                className="composer-popover"
+                data-state={closingPopover === 'effort' ? 'closing' : 'open'}
+                aria-hidden={closingPopover === 'effort' ? true : undefined}
+                role="dialog"
+                aria-label="思考强度与执行基线"
+              >
                 <div className="composer-popover-head">
                   <strong>思考强度</strong>
                   {cascade?.context.clamped_effort && (

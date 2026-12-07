@@ -470,6 +470,17 @@
   display: grid;
   gap: 4px;
   cursor: pointer;
+  transition:
+    transform var(--dur-fast) var(--ease-lens),
+    opacity var(--dur-fast) var(--ease-lens);
+}
+@media (hover: hover) and (pointer: fine) {
+  .cbar:not(.ghost):hover .cell {
+    filter: brightness(1.16);
+  }
+}
+.cbar:not(.ghost):active {
+  transform: scale(0.985);
 }
 .cbar.ghost {
   cursor: default;
@@ -1130,6 +1141,7 @@
   inset: 0;
   overflow-y: auto;
   scrollbar-width: thin;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   opacity: 0;
@@ -1154,6 +1166,8 @@
 @media (prefers-reduced-motion: reduce) {
   .cy-overview,
   .cy-drill,
+  .cbar,
+  .cbar:not(.ghost):active,
   .dk-switch-track,
   .dk-switch-track::after {
     transition: none;

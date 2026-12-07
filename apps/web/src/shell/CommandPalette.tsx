@@ -27,6 +27,7 @@ export function CommandPalette() {
   const wasOpenRef = useRef(false);
   const paletteRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEscapeLayer(2, wb.paletteOpen, () => {
     wb.setPaletteOpen(false);
@@ -174,9 +175,14 @@ export function CommandPalette() {
     );
   }, [commands, query]);
 
-  if (!wb.paletteOpen) return null;
-
   const safeCursor = filtered.length > 0 ? Math.min(cursor, filtered.length - 1) : 0;
+
+  useEffect(() => {
+    if (!wb.paletteOpen) return;
+    optionRefs.current[safeCursor]?.scrollIntoView({ block: 'nearest' });
+  }, [safeCursor, wb.paletteOpen]);
+
+  if (!wb.paletteOpen) return null;
 
   const execute = (cmd: PaletteCommand | undefined) => {
     if (!cmd) return;
@@ -257,6 +263,9 @@ export function CommandPalette() {
             filtered.map((cmd, idx) => (
               <button
                 key={cmd.id}
+                ref={(el) => {
+                  optionRefs.current[idx] = el;
+                }}
                 type="button"
                 role="option"
                 aria-selected={idx === safeCursor}

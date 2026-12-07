@@ -158,6 +158,8 @@ function ActiveBrowserCard({
     <section
       id={id}
       className={`stream-browser-anchor${isSticky ? ' is-sticky' : ''}`}
+      data-sticky={isSticky ? 'true' : 'false'}
+      data-mode={session.mode}
       data-testid="inline-browser-card"
       aria-label="流内浏览器协作"
     >

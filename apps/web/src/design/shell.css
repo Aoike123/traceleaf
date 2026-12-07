@@ -102,6 +102,16 @@
   border-color: rgba(255, 255, 255, 0.22);
   background: var(--surface-raise);
 }
+.tb-chip.is-clickable:active:not(:disabled),
+.tb-icon-btn:active:not(:disabled),
+.tb-video-seg-btn:active:not(:disabled),
+.nav-item:active:not(:disabled),
+.project-group-head:active:not(:disabled),
+.wt-row:active:not(:disabled),
+.quick-trigger:active:not(:disabled),
+.composer-send:active:not(:disabled) {
+  transform: scale(0.985);
+}
 .tb-kbd {
   font-family: var(--mono);
   font-size: var(--fs-micro);
@@ -509,6 +519,17 @@ details[open] > summary .chev {
   flex-direction: column;
   background: var(--surface-center);
   overflow: hidden;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity var(--dur-in) var(--ease),
+    transform var(--dur-in) var(--ease);
+}
+@starting-style {
+  .plugin-overlay-layer {
+    opacity: 0;
+    transform: translateY(6px) scale(0.992);
+  }
 }
 .plugin-overlay-head {
   flex: none;
@@ -559,6 +580,26 @@ details[open] > summary .chev {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  transform-origin: top right;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity var(--dur-out) var(--ease-lens),
+    transform var(--dur-in) var(--ease-lens);
+}
+@starting-style {
+  .tb-popover-card {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+}
+.tb-popover-card[data-state='closing'] {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.985);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-out) var(--ease-lens),
+    transform var(--dur-out) var(--ease-lens);
 }
 .tb-popover-card.is-overview {
   width: min(380px, calc(100vw - 24px));
@@ -573,6 +614,7 @@ details[open] > summary .chev {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 .tb-popover-head {
   display: flex;
@@ -605,6 +647,7 @@ details[open] > summary .chev {
   gap: 4px;
   max-height: 220px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 .tb-overview-row {
   display: flex;
@@ -717,6 +760,17 @@ details[open] > summary .chev {
   align-items: center;
   gap: 6px;
   padding: 4px 10px 5px 14px;
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+}
+@starting-style {
+  .composer-queue-add {
+    opacity: 0;
+    transform: translateY(3px);
+  }
 }
 .composer-queue-add input {
   flex: 1 1 auto;
@@ -828,6 +882,26 @@ details[open] > summary .chev {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transform-origin: bottom left;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity var(--dur-out) var(--ease),
+    transform var(--dur-out) var(--ease);
+}
+@starting-style {
+  .composer-popover {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+}
+.composer-popover[data-state='closing'] {
+  opacity: 0;
+  transform: translateY(4px) scale(0.985);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
 .composer-popover-head {
   display: flex;
@@ -985,6 +1059,13 @@ details[open] > summary .chev {
   align-items: flex-start;
   justify-content: center;
   padding-top: min(14vh, 110px);
+  opacity: 1;
+  transition: opacity var(--dur-out) var(--ease);
+}
+@starting-style {
+  .cmd-palette-backdrop {
+    opacity: 0;
+  }
 }
 .cmd-palette {
   width: min(560px, calc(100vw - 32px));
@@ -995,6 +1076,18 @@ details[open] > summary .chev {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  transform-origin: top center;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity var(--dur-out) var(--ease),
+    transform var(--dur-out) var(--ease);
+}
+@starting-style {
+  .cmd-palette {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.99);
+  }
 }
 .cmd-palette-search,
 .cmd-palette-head {
@@ -1060,4 +1153,28 @@ details[open] > summary .chev {
   text-align: center;
   font-size: 12px;
   color: var(--dim);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plugin-overlay-layer,
+  .tb-popover-card,
+  .tb-popover-card[data-state='closing'],
+  .composer-popover,
+  .composer-popover[data-state='closing'],
+  .composer-queue-add,
+  .cmd-palette-backdrop,
+  .cmd-palette {
+    transition: opacity 80ms linear;
+    transform: none;
+  }
+  .tb-chip.is-clickable:active:not(:disabled),
+  .tb-icon-btn:active:not(:disabled),
+  .tb-video-seg-btn:active:not(:disabled),
+  .nav-item:active:not(:disabled),
+  .project-group-head:active:not(:disabled),
+  .wt-row:active:not(:disabled),
+  .quick-trigger:active:not(:disabled),
+  .composer-send:active:not(:disabled) {
+    transform: none;
+  }
 }

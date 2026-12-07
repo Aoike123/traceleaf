@@ -411,14 +411,17 @@ export function useCanvasGestures({
 
   const handleStagePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     cancelFitAnimation();
+    const pointerId = e.pointerId;
     if (e.button === 1 || (e.button === 0 && (spaceDown || activeTool === 'pan'))) {
       e.preventDefault();
+      activeGestureCleanupRef.current?.();
       const startX = e.clientX;
       const startY = e.clientY;
       const origX = latestVpRef.current.x;
       const origY = latestVpRef.current.y;
       const origK = latestVpRef.current.k;
       const onMove = (ev: globalThis.PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
         scheduleViewportUpdate({
           k: origK,
           x: origX + (ev.clientX - startX),
@@ -428,16 +431,25 @@ export function useCanvasGestures({
       const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        window.removeEventListener('blur', onCancel);
         if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
       };
-      const onUp = () => cleanup();
+      const onUp = (ev: globalThis.PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup();
+      };
+      const onCancel = () => cleanup();
       activeGestureCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+      window.addEventListener('blur', onCancel);
       return;
     }
 
     if (e.button !== 0) return;
+    activeGestureCleanupRef.current?.();
     onStageCleared?.();
     onSelectEdge(null);
     const initialSelected = e.shiftKey ? [...selectedNodeIds] : [];
@@ -451,6 +463,7 @@ export function useCanvasGestures({
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
     let autoPanRaf: number | null = null;
+    let marqueeRaf: number | null = null;
     let marqueeActive = false;
 
     const updateMarquee = (clientX: number, clientY: number) => {
@@ -487,10 +500,16 @@ export function useCanvasGestures({
     };
 
     const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       lastClientX = ev.clientX;
       lastClientY = ev.clientY;
-      updateMarquee(ev.clientX, ev.clientY);
-      if (marqueeActive && autoPanRaf === null) {
+      if (marqueeRaf === null) {
+        marqueeRaf = requestAnimationFrame(() => {
+          marqueeRaf = null;
+          updateMarquee(lastClientX, lastClientY);
+        });
+      }
+      if (autoPanRaf === null) {
         const stageRect = stageRef.current?.getBoundingClientRect();
         if (stageRect) {
           const { panX, panY } = computeEdgeAutoPan(ev.clientX, ev.clientY, stageRect);
@@ -501,12 +520,26 @@ export function useCanvasGestures({
 
     const cleanup = () => {
       if (autoPanRaf !== null) cancelAnimationFrame(autoPanRaf);
+      if (marqueeRaf !== null) cancelAnimationFrame(marqueeRaf);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
     };
 
+    const onCancel = () => {
+      cleanup();
+      setMarquee(null);
+    };
+
     const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (marqueeRaf !== null) {
+        cancelAnimationFrame(marqueeRaf);
+        marqueeRaf = null;
+        updateMarquee(ev.clientX, ev.clientY);
+      }
       cleanup();
       if (marqueeActive) {
         const endWorld = clientToWorld(ev.clientX, ev.clientY);
@@ -527,12 +560,16 @@ export function useCanvasGestures({
     activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handleNodePointerDown = (e: PointerEvent<HTMLDivElement>, node: CanvasNode) => {
     cancelFitAnimation();
     if (e.button !== 0 || spaceDown || activeTool === 'pan') return;
     e.stopPropagation();
+    activeGestureCleanupRef.current?.();
+    const pointerId = e.pointerId;
 
     const activeIds = selectedNodeIds.includes(node.id)
       ? selectedNodeIds
@@ -554,6 +591,7 @@ export function useCanvasGestures({
     let lastClientY = e.clientY;
     let lastAltKey = e.altKey;
     let autoPanRaf: number | null = null;
+    let moveRaf: number | null = null;
 
     const applyMove = (clientX: number, clientY: number, altKey: boolean) => {
       const cur = clientToWorld(clientX, clientY);
@@ -596,43 +634,68 @@ export function useCanvasGestures({
     };
 
     const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       lastClientX = ev.clientX;
       lastClientY = ev.clientY;
       lastAltKey = ev.altKey;
-      applyMove(ev.clientX, ev.clientY, ev.altKey);
-      if (moved && autoPanRaf === null) {
-        const stageRect = stageRef.current?.getBoundingClientRect();
-        if (stageRect) {
-          const { panX, panY } = computeEdgeAutoPan(ev.clientX, ev.clientY, stageRect);
-          if (panX !== 0 || panY !== 0) autoPanRaf = requestAnimationFrame(tickEdgePan);
-        }
+      if (moveRaf === null) {
+        moveRaf = requestAnimationFrame(() => {
+          moveRaf = null;
+          applyMove(lastClientX, lastClientY, lastAltKey);
+          if (moved && autoPanRaf === null) {
+            const stageRect = stageRef.current?.getBoundingClientRect();
+            if (stageRect) {
+              const { panX, panY } = computeEdgeAutoPan(lastClientX, lastClientY, stageRect);
+              if (panX !== 0 || panY !== 0) autoPanRaf = requestAnimationFrame(tickEdgePan);
+            }
+          }
+        });
       }
     };
 
     const cleanup = () => {
       if (autoPanRaf !== null) cancelAnimationFrame(autoPanRaf);
+      if (moveRaf !== null) cancelAnimationFrame(moveRaf);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       setGuides({ v: [], h: [] });
       if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
     };
 
-    const onUp = () => cleanup();
+    const onCancel = () => cleanup();
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (moveRaf !== null) {
+        cancelAnimationFrame(moveRaf);
+        moveRaf = null;
+        applyMove(ev.clientX, ev.clientY, ev.altKey);
+      }
+      cleanup();
+    };
     activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handleResizeDown = (e: PointerEvent<HTMLDivElement>, node: CanvasNode, dir: HandleDir) => {
     cancelFitAnimation();
     e.stopPropagation();
     e.preventDefault();
+    activeGestureCleanupRef.current?.();
+    const pointerId = e.pointerId;
     const start = clientToWorld(e.clientX, e.clientY);
     const orig = { x: node.x, y: node.y, w: node.w, h: node.h };
     let recorded = false;
+    let resizeRaf: number | null = null;
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
 
-    const onMove = (ev: globalThis.PointerEvent) => {
-      const cur = clientToWorld(ev.clientX, ev.clientY);
+    const applyResize = (clientX: number, clientY: number) => {
+      const cur = clientToWorld(clientX, clientY);
       const dx = cur.x - start.x;
       const dy = cur.y - start.y;
       let { x, y, w, h } = orig;
@@ -651,24 +714,53 @@ export function useCanvasGestures({
       onResizeNode(node.id, { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) }, !recorded);
       recorded = true;
     };
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (resizeRaf === null) {
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = null;
+          applyResize(lastClientX, lastClientY);
+        });
+      }
+    };
     const cleanup = () => {
+      if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
     };
-    const onUp = () => cleanup();
+    const onCancel = () => cleanup();
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (resizeRaf !== null) {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = null;
+        applyResize(ev.clientX, ev.clientY);
+      }
+      cleanup();
+    };
     activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handlePortDown = (e: PointerEvent<HTMLButtonElement>, fromNode: CanvasNode) => {
     cancelFitAnimation();
     e.stopPropagation();
     e.preventDefault();
+    activeGestureCleanupRef.current?.();
+    const pointerId = e.pointerId;
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
     let autoPanRaf: number | null = null;
+    let linkRaf: number | null = null;
 
     const updateDraft = (clientX: number, clientY: number) => {
       const w = clientToWorld(clientX, clientY);
@@ -689,9 +781,15 @@ export function useCanvasGestures({
     };
 
     const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       lastClientX = ev.clientX;
       lastClientY = ev.clientY;
-      updateDraft(ev.clientX, ev.clientY);
+      if (linkRaf === null) {
+        linkRaf = requestAnimationFrame(() => {
+          linkRaf = null;
+          updateDraft(lastClientX, lastClientY);
+        });
+      }
       if (autoPanRaf === null) {
         const stageRect = stageRef.current?.getBoundingClientRect();
         if (stageRect) {
@@ -703,12 +801,21 @@ export function useCanvasGestures({
 
     const cleanup = () => {
       if (autoPanRaf !== null) cancelAnimationFrame(autoPanRaf);
+      if (linkRaf !== null) cancelAnimationFrame(linkRaf);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
     };
 
+    const onCancel = () => {
+      cleanup();
+      setDraftLink(null);
+    };
+
     const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       cleanup();
       const w = clientToWorld(ev.clientX, ev.clientY);
       const hit = doc.nodes.find(
@@ -721,6 +828,8 @@ export function useCanvasGestures({
     activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {

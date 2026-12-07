@@ -35,7 +35,8 @@ button {
   transition:
     color var(--dur-fast) var(--ease),
     background-color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease);
+    border-color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
 svg {
   flex: none;
@@ -172,6 +173,20 @@ h3 {
 }
 .btn-cta-final:hover:not(:disabled) {
   background: var(--cta-final-bg-h);
+}
+.btn-cta-final:active:not(:disabled),
+.btn-ink:active:not(:disabled),
+.btn-accent-xs:active:not(:disabled),
+.btn-inst:active:not(:disabled),
+.btn-xs:active:not(:disabled),
+.btn-ghost:active:not(:disabled),
+.quiet-btn:active:not(:disabled),
+.btn-danger:active:not(:disabled),
+.pill:active:not(:disabled),
+.seg-btn:active:not(:disabled),
+.icon-btn:active:not(:disabled),
+.hit-24:active:not(:disabled) {
+  transform: scale(0.985);
 }
 .btn-cta-final.is-compact {
   height: 26px;
@@ -498,6 +513,9 @@ textarea.dk-input {
 }
 
 /* ---------- Worked Block Smooth Expand (::details-content 240ms) ---------- */
+details.worked-block {
+  overflow: clip;
+}
 details.worked-block::details-content {
   opacity: 0;
   transform: translateY(-4px);
@@ -522,6 +540,30 @@ details.worked-block[open]::details-content {
   html,
   body {
     scroll-behavior: auto;
+  }
+  button {
+    transition:
+      color var(--dur-fast) linear,
+      background-color var(--dur-fast) linear,
+      border-color var(--dur-fast) linear;
+  }
+  .btn-cta-final:active:not(:disabled),
+  .btn-ink:active:not(:disabled),
+  .btn-accent-xs:active:not(:disabled),
+  .btn-inst:active:not(:disabled),
+  .btn-xs:active:not(:disabled),
+  .btn-ghost:active:not(:disabled),
+  .quiet-btn:active:not(:disabled),
+  .btn-danger:active:not(:disabled),
+  .pill:active:not(:disabled),
+  .seg-btn:active:not(:disabled),
+  .icon-btn:active:not(:disabled),
+  .hit-24:active:not(:disabled) {
+    transform: none;
+  }
+  .dk-switch-track,
+  .dk-switch-track::after {
+    transition: none;
   }
   details.worked-block::details-content {
     transition: opacity 100ms linear;

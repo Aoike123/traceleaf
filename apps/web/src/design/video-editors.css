@@ -285,6 +285,16 @@
 }
 
 /* Non-modal Floating Node Editor & Embedded Right Sheet (FEEL_SPEC §2) */
+@keyframes vw-floating-scale-in {
+  from {
+    opacity: 0;
+    scale: 0.985;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
 .vw-floating-editor {
   position: fixed;
   z-index: var(--vw-z-floating-window);
@@ -298,6 +308,8 @@
   box-shadow: var(--vw-shadow), var(--vw-rim-float);
   overflow: hidden;
   pointer-events: auto;
+  transform-origin: center center;
+  animation: vw-floating-scale-in var(--vw-dur-in) var(--vw-ease);
 }
 .vw-floating-editor-head {
   height: 40px;
@@ -339,8 +351,10 @@
   .vw-modal-scrim,
   .vw-portal-dialog,
   .vw-pop,
+  .vw-floating-editor,
   .vw-right-sheet {
     animation: none;
     transform: none;
+    scale: none;
   }
 }

@@ -233,7 +233,7 @@ export function InfiniteCanvas({
         </span>
       </div>
 
-      <div className="vw-cam" style={{ transform: `translate(${vp.x}px, ${vp.y}px) scale(${vp.k})` }}>
+      <div className="vw-cam" style={{ transform: `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.k})` }}>
         {doc.groups.map((grp) => (
           <GroupFrame
             key={grp.id}

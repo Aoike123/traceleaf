@@ -5,7 +5,7 @@
  * 2. `AgyLensTitleCapsule`: Top-right floating `agy-lens` micro-capsule (`tok/s · ctx% · $`)
  *    expanding downward into the 4-tab floating popover (`实时 | 概览 | 额度 | 历史与清理`).
  */
-import { useEffect, useId, useRef } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import type { WorkspaceOverviewSummary } from '../app/WorkspaceViewRegistry.tsx';
 import { useWorkbench } from '../app/WorkbenchContext.tsx';
@@ -40,6 +40,37 @@ const CATEGORY_LABELS: Record<
   artifact: '生成产物',
 };
 
+function usePopoverPresence(open: boolean, exitMs = 150) {
+  const [rendered, setRendered] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (open) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+    if (!rendered) return;
+    if (reduced) {
+      setClosing(false);
+      setRendered(false);
+      return;
+    }
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setClosing(false);
+      setRendered(false);
+    }, exitMs);
+    return () => window.clearTimeout(timer);
+  }, [exitMs, open, rendered]);
+
+  return { rendered, state: closing ? 'closing' : 'open' } as const;
+}
+
 export function OverviewTitleTrigger({
   summary,
 }: {
@@ -47,7 +78,9 @@ export function OverviewTitleTrigger({
 }) {
   const wb = useWorkbench();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dialogId = useId();
+  const presence = usePopoverPresence(wb.overviewPopoverOpen, 150);
 
   const reviewTotal =
     (summary?.reviewStats?.additions ?? 0) + (summary?.reviewStats?.deletions ?? 0);
@@ -66,20 +99,25 @@ export function OverviewTitleTrigger({
     artifacts > 0 ||
     (summary?.items?.length ?? 0) > 0;
 
-  useEscapeLayer(2, wb.overviewPopoverOpen, () => {
+  const closeAndRestoreFocus = useCallback(() => {
     wb.setOverviewPopoverOpen(false);
+    requestAnimationFrame(() => triggerRef.current?.focus());
+  }, [wb]);
+
+  useEscapeLayer(2, wb.overviewPopoverOpen, () => {
+    closeAndRestoreFocus();
     return true;
   });
 
   useEffect(() => {
     if (!wb.overviewPopoverOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: PointerEvent) => {
       if (rootRef.current && e.target instanceof Node && !rootRef.current.contains(e.target)) {
         wb.setOverviewPopoverOpen(false);
       }
     };
-    window.addEventListener('mousedown', handlePointerDown);
-    return () => window.removeEventListener('mousedown', handlePointerDown);
+    window.addEventListener('pointerdown', handlePointerDown);
+    return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [wb, wb.overviewPopoverOpen]);
 
   if (!hasContent) return null;
@@ -87,11 +125,12 @@ export function OverviewTitleTrigger({
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className={`tb-chip num is-clickable ${wb.overviewPopoverOpen ? 'is-open' : ''}`}
         aria-expanded={wb.overviewPopoverOpen}
         aria-haspopup="dialog"
-        aria-controls={wb.overviewPopoverOpen ? dialogId : undefined}
+        aria-controls={presence.rendered ? dialogId : undefined}
         onClick={() => {
           wb.setLensPopoverOpen(false);
           wb.setOverviewPopoverOpen((v) => !v);
@@ -110,10 +149,12 @@ export function OverviewTitleTrigger({
         <ChevronIcon size={10} />
       </button>
 
-      {wb.overviewPopoverOpen && (
+      {presence.rendered && (
         <div
           id={dialogId}
           className="tb-popover-card is-overview"
+          data-state={presence.state}
+          aria-hidden={presence.state === 'closing' ? true : undefined}
           role="dialog"
           aria-label="当前工作区实时总览"
         >
@@ -128,7 +169,7 @@ export function OverviewTitleTrigger({
                 className="icon-btn"
                 aria-label="关闭工作区总览"
                 title="关闭"
-                onClick={() => wb.setOverviewPopoverOpen(false)}
+                onClick={closeAndRestoreFocus}
               >
                 <CloseIcon size={11} />
               </button>
@@ -211,8 +252,10 @@ export function OverviewTitleTrigger({
 export function AgyLensTitleCapsule() {
   const wb = useWorkbench();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const lensDialogId = useId();
   const isTauriMode = wb.bridge.mode === 'tauri';
+  const presence = usePopoverPresence(wb.lensPopoverOpen, 150);
 
   const ov = wb.derived.overviewMetrics;
   const ctxPct =
@@ -226,28 +269,30 @@ export function AgyLensTitleCapsule() {
 
   useEscapeLayer(2, wb.lensPopoverOpen, () => {
     wb.setLensPopoverOpen(false);
+    requestAnimationFrame(() => triggerRef.current?.focus());
     return true;
   });
 
   useEffect(() => {
     if (!wb.lensPopoverOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: PointerEvent) => {
       if (rootRef.current && e.target instanceof Node && !rootRef.current.contains(e.target)) {
         wb.setLensPopoverOpen(false);
       }
     };
-    window.addEventListener('mousedown', handlePointerDown);
-    return () => window.removeEventListener('mousedown', handlePointerDown);
+    window.addEventListener('pointerdown', handlePointerDown);
+    return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [wb, wb.lensPopoverOpen]);
 
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className={`tb-chip tb-lens-pill num is-clickable ${wb.lensPopoverOpen ? 'is-open' : ''}`}
         aria-expanded={wb.lensPopoverOpen}
         aria-haspopup="dialog"
-        aria-controls={wb.lensPopoverOpen ? lensDialogId : undefined}
+        aria-controls={presence.rendered ? lensDialogId : undefined}
         onClick={() => {
           wb.setOverviewPopoverOpen(false);
           wb.setLensPopoverOpen((v) => !v);
@@ -262,10 +307,12 @@ export function AgyLensTitleCapsule() {
         <strong>${wb.derived.liveCostUsd.toFixed(2)}</strong>
       </button>
 
-      {wb.lensPopoverOpen && (
+      {presence.rendered && (
         <div
           id={lensDialogId}
           className="tb-popover-card is-lens"
+          data-state={presence.state}
+          aria-hidden={presence.state === 'closing' ? true : undefined}
           role="dialog"
           aria-label="agy-lens 遥测面板"
         >

@@ -137,6 +137,19 @@
   overflow: hidden;
   border: 1px solid var(--line);
   background: var(--surface-panel);
+  transform-origin: top center;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity var(--dur-in) var(--ease),
+    transform var(--dur-in) var(--ease),
+    border-color var(--dur-in) var(--ease);
+}
+@starting-style {
+  .stream-browser-anchor {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.99);
+  }
 }
 .stream-browser-anchor.is-sticky {
   position: sticky;
@@ -191,6 +204,17 @@
   background: rgba(229, 154, 56, 0.1);
   border-bottom: 1px solid rgba(229, 154, 56, 0.25);
   color: var(--accent-bright);
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--dur-out) var(--ease),
+    transform var(--dur-out) var(--ease);
+}
+@starting-style {
+  .browser-handoff-banner {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
 }
 .browser-approval-strip {
   display: flex;
@@ -201,6 +225,17 @@
   background: var(--surface-strip);
   border-top: 1px solid var(--line);
   font-size: 12px;
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--dur-out) var(--ease),
+    transform var(--dur-out) var(--ease);
+}
+@starting-style {
+  .browser-approval-strip {
+    opacity: 0;
+    transform: translateY(4px);
+  }
 }
 .browser-viewport {
   position: relative;
@@ -265,6 +300,12 @@
   animation: inline-browser-click 0.6s ease-out forwards;
 }
 @media (prefers-reduced-motion: reduce) {
+  .stream-browser-anchor,
+  .browser-handoff-banner,
+  .browser-approval-strip {
+    transition: opacity 80ms linear;
+    transform: none;
+  }
   .browser-live-cursor {
     transition: none;
   }
@@ -349,11 +390,20 @@
   justify-content: space-between;
   gap: 6px;
   opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease);
+  transform: translateY(4px);
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
-.asset-card:hover .asset-card-actions,
+@media (hover: hover) and (pointer: fine) {
+  .asset-card:hover .asset-card-actions {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
 .asset-card:focus-within .asset-card-actions {
   opacity: 1;
+  transform: translateY(0);
 }
 .asset-card-meta {
   padding: 10px 12px;
@@ -369,8 +419,20 @@
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 16px;
   gap: 12px;
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity var(--dur-in) var(--ease),
+    transform var(--dur-in) var(--ease);
+}
+@starting-style {
+  .asset-detail-drawer {
+    opacity: 0;
+    transform: translateX(8px);
+  }
 }
 
 /* ---------- Workshop Stage (52px topbar + 260px index + 72ch manual) ---------- */
@@ -852,6 +914,27 @@ button.attribution-pill {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  transform-origin: top left;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+}
+@starting-style {
+  .dk-select-menu {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+}
+.composer .dk-select-menu {
+  transform-origin: bottom left;
+}
+@starting-style {
+  .composer .dk-select-menu {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
 }
 .dk-select-opt {
   padding: 5px 8px;
@@ -1050,4 +1133,14 @@ button.attribution-pill {
   border: 1px solid var(--line);
   font-size: 11px;
   color: var(--fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asset-card-actions,
+  .asset-detail-drawer,
+  .dk-select-menu,
+  .composer .dk-select-menu {
+    transition: opacity 80ms linear;
+    transform: none;
+  }
 }

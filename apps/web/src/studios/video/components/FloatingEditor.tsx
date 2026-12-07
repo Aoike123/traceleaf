@@ -39,7 +39,9 @@ function fit(frame: Frame, host: HTMLElement): Frame {
 export function FloatingEditor({ title, subtitle, busy, onClose, children, footer }: FloatingEditorProps) {
   const [frame, setFrame] = useState<Frame | null>(null);
   const panel = useRef<HTMLElement>(null);
-  const gesture = useRef<{ mode: 'move' | 'resize'; frame: Frame; x: number; y: number } | null>(null);
+  const gesture = useRef<{ mode: 'move' | 'resize'; frame: Frame; x: number; y: number; pointerId: number } | null>(null);
+  const moveRaf = useRef<number | null>(null);
+  const pendingFrame = useRef<Frame | null>(null);
   const titleId = useId();
   const hasShellNav = Boolean(useOptionalShellNavigation());
 
@@ -75,18 +77,21 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
     return () => window.removeEventListener('keydown', escape, true);
   }, [busy, hasShellNav, onClose]);
 
+  useEffect(() => {
+    return () => {
+      if (moveRaf.current !== null) cancelAnimationFrame(moveRaf.current);
+    };
+  }, []);
+
   function start(event: PointerEvent<HTMLElement>, mode: 'move' | 'resize') {
     if (!frame || !event.isPrimary || event.button !== 0 || (event.target as Element).closest('button')) return;
-    gesture.current = { mode, frame, x: event.clientX, y: event.clientY };
+    gesture.current = { mode, frame, x: event.clientX, y: event.clientY, pointerId: event.pointerId };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
-  function move(event: PointerEvent<HTMLElement>) {
-    const active = gesture.current;
-    const host = panel.current?.parentElement;
-    if (!active || !host || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-    const dx = event.clientX - active.x;
-    const dy = event.clientY - active.y;
+  function computeNextFrame(active: NonNullable<typeof gesture.current>, host: HTMLElement, clientX: number, clientY: number): Frame {
+    const dx = clientX - active.x;
+    const dy = clientY - active.y;
     const origin = active.frame;
     const next = active.mode === 'move'
       ? { ...origin, x: origin.x + dx, y: origin.y + dy }
@@ -95,10 +100,38 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
           width: Math.min(host.clientWidth - origin.x, origin.width + dx),
           height: Math.min(host.clientHeight - origin.y, origin.height + dy),
         };
-    setFrame(fit(next, host));
+    return fit(next, host);
   }
 
-  const end = () => { gesture.current = null; };
+  function move(event: PointerEvent<HTMLElement>) {
+    const active = gesture.current;
+    const host = panel.current?.parentElement;
+    if (!active || active.pointerId !== event.pointerId || !host || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    pendingFrame.current = computeNextFrame(active, host, event.clientX, event.clientY);
+    if (moveRaf.current === null) {
+      moveRaf.current = requestAnimationFrame(() => {
+        moveRaf.current = null;
+        if (pendingFrame.current) {
+          setFrame(pendingFrame.current);
+          pendingFrame.current = null;
+        }
+      });
+    }
+  }
+
+  function end(event: PointerEvent<HTMLElement>) {
+    const active = gesture.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    if (moveRaf.current !== null) {
+      cancelAnimationFrame(moveRaf.current);
+      moveRaf.current = null;
+    }
+    if (pendingFrame.current) {
+      setFrame(pendingFrame.current);
+      pendingFrame.current = null;
+    }
+    gesture.current = null;
+  }
 
   return (
     <section
@@ -109,8 +142,9 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
       aria-busy={busy}
       style={{
         position: 'absolute',
-        left: frame?.x,
-        top: frame?.y,
+        left: 0,
+        top: 0,
+        transform: frame ? `translate3d(${frame.x}px, ${frame.y}px, 0)` : undefined,
         width: frame?.width,
         height: frame?.height,
         visibility: frame ? undefined : 'hidden',
@@ -121,6 +155,8 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
         style={{ touchAction: 'none' }}
         onPointerDown={(event) => start(event, 'move')}
         onPointerMove={move}
+        onPointerUp={end}
+        onPointerCancel={end}
         onLostPointerCapture={end}
       >
         <div className="ellipsis">
@@ -139,6 +175,8 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
         style={{ touchAction: 'none', border: 'solid var(--vw-text-3)', borderWidth: '0 2px 2px 0' }}
         onPointerDown={(event) => start(event, 'resize')}
         onPointerMove={move}
+        onPointerUp={end}
+        onPointerCancel={end}
         onLostPointerCapture={end}
       />
     </section>

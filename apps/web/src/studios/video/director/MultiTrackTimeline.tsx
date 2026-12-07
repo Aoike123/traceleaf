@@ -135,9 +135,11 @@ export function MultiTrackTimeline({
   /* Split divider resize (150px - 640px) */
   const handleSplitDown = (e: PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    const pointerId = e.pointerId;
     const startY = e.clientY;
     const origH = heightPx;
     const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       const next = clampTimelineHeight(origH - (ev.clientY - startY));
       pendingDragRef.current = () => onResizeHeight(next);
       if (dragRafRef.current === null) {
@@ -148,9 +150,10 @@ export function MultiTrackTimeline({
         });
       }
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
       if (dragRafRef.current !== null) {
         cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = null;
@@ -158,12 +161,19 @@ export function MultiTrackTimeline({
       pendingDragRef.current?.();
       pendingDragRef.current = null;
     };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+    const onCancel = () => cleanup();
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   /* Ruler click/drag scrub (rAF-batched) */
   const handleRulerDown = (e: PointerEvent<HTMLDivElement>) => {
+    const pointerId = e.pointerId;
     const computeSec = (clientX: number) => {
       const el = tracksScrollRef.current;
       if (!el) return null;
@@ -175,6 +185,7 @@ export function MultiTrackTimeline({
     if (initialSec !== null) onSeek(initialSec);
 
     const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       const nextSec = computeSec(ev.clientX);
       if (nextSec === null) return;
       pendingSeekRef.current = nextSec;
@@ -187,9 +198,10 @@ export function MultiTrackTimeline({
         });
       }
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
       if (scrubRafRef.current !== null) {
         cancelAnimationFrame(scrubRafRef.current);
         scrubRafRef.current = null;
@@ -200,11 +212,17 @@ export function MultiTrackTimeline({
         onSeek(queued);
       }
     };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+    const onCancel = () => cleanup();
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
-  /* Clip drag move with snap to playhead & neighboring edges */
+  /* Clip drag move with rAF coalescing & snap to playhead & neighboring edges */
   const handleClipPointerDown = (
     e: PointerEvent<HTMLDivElement>,
     layer: CompositionLayer,
@@ -215,6 +233,7 @@ export function MultiTrackTimeline({
     onSelectLayer(layer);
     if (track?.locked || layer.locked) return;
 
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const origStart = layer.time.start;
     const snapTargets = [0, t];
@@ -224,8 +243,8 @@ export function MultiTrackTimeline({
       }
     }
 
-    const onMove = (ev: globalThis.PointerEvent) => {
-      let nextStart = Math.max(0, origStart + (ev.clientX - startX) / pxPerSec);
+    const applyMove = (clientX: number) => {
+      let nextStart = Math.max(0, origStart + (clientX - startX) / pxPerSec);
       let snapped: number | null = null;
       const thresholdSec = 8 / pxPerSec;
       for (const target of snapTargets) {
@@ -247,16 +266,42 @@ export function MultiTrackTimeline({
         in: layer.time.in,
       });
     };
-    const onUp = () => {
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const clientX = ev.clientX;
+      pendingDragRef.current = () => applyMove(clientX);
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          pendingDragRef.current?.();
+          pendingDragRef.current = null;
+        });
+      }
+    };
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      pendingDragRef.current?.();
+      pendingDragRef.current = null;
       setSnapSec(null);
     };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+    const onCancel = () => cleanup();
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
-  /* Trim left or right edge */
+  /* Trim left or right edge (rAF-coalesced) */
   const handleTrimDown = (
     e: PointerEvent<HTMLDivElement>,
     layer: CompositionLayer,
@@ -266,13 +311,14 @@ export function MultiTrackTimeline({
     e.stopPropagation();
     e.preventDefault();
     if (track?.locked || layer.locked) return;
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const origStart = layer.time.start;
     const origDur = layer.time.duration;
     const origIn = layer.time.in ?? 0;
 
-    const onMove = (ev: globalThis.PointerEvent) => {
-      const dt = (ev.clientX - startX) / pxPerSec;
+    const applyTrim = (clientX: number) => {
+      const dt = (clientX - startX) / pxPerSec;
       if (side === 'right') {
         onUpdateLayerTime(layer.id, {
           start: origStart,
@@ -288,12 +334,38 @@ export function MultiTrackTimeline({
         });
       }
     };
-    const onUp = () => {
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const clientX = ev.clientX;
+      pendingDragRef.current = () => applyTrim(clientX);
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          pendingDragRef.current?.();
+          pendingDragRef.current = null;
+        });
+      }
+    };
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      pendingDragRef.current?.();
+      pendingDragRef.current = null;
     };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+    const onCancel = () => cleanup();
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   const handleTrackDrop = (e: DragEvent<HTMLDivElement>, trackId: string) => {
