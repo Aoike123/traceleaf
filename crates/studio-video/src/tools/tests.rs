@@ -867,5 +867,101 @@ fn file_ops_mkdir_rename_move_delete_and_restore_work_safely_with_trash() {
     assert!(call(json!({"action": "delete", "path": "../escape"})).is_err());
 }
 
+#[test]
+fn storage_host_file_lock_child_worker() {
+    let Ok(target_raw) = std::env::var("MERIDIAN_VIDEO_LOCK_TARGET") else {
+        return;
+    };
+    let ready_flag = std::env::var("MERIDIAN_VIDEO_LOCK_READY").unwrap();
+    let release_flag = std::env::var("MERIDIAN_VIDEO_LOCK_RELEASE").unwrap();
+    let target = std::path::PathBuf::from(target_raw);
+    super::storage::with_target_lock(&target, || {
+        fs::write(&ready_flag, b"locked").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::path::Path::new(&release_flag).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for parent release signal"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::write(&target, b"from-child").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    println!("VIDEO_LOCK_CHILD_DONE");
+}
+
+#[test]
+fn storage_host_file_lock_serializes_writers_across_processes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let tmp = Tree::new();
+    let target = tmp.path("shared.json");
+    fs::write(&target, b"initial").unwrap();
+    let ready_flag = tmp.path("ready.flag");
+    let release_flag = tmp.path("release.flag");
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "tools::tests::storage_host_file_lock_child_worker",
+            "--nocapture",
+        ])
+        .env("MERIDIAN_VIDEO_LOCK_TARGET", &target)
+        .env("MERIDIAN_VIDEO_LOCK_READY", &ready_flag)
+        .env("MERIDIAN_VIDEO_LOCK_RELEASE", &release_flag)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let wait_ready = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_flag.exists() {
+        assert!(
+            std::time::Instant::now() < wait_ready,
+            "child did not acquire target lock in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let acquired_bg = std::sync::Arc::clone(&acquired);
+    let target_bg = target.clone();
+    let parent_handle = std::thread::spawn(move || {
+        super::storage::with_target_lock(&target_bg, || {
+            acquired_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(fs::read(&target_bg).unwrap(), b"from-child");
+            fs::write(&target_bg, b"from-parent").unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !acquired.load(std::sync::atomic::Ordering::SeqCst),
+        "parent must remain blocked while child process holds HostFileLock"
+    );
+
+    fs::write(&release_flag, b"go").unwrap();
+    parent_handle.join().unwrap();
+
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.contains("VIDEO_LOCK_CHILD_DONE") {
+            break;
+        }
+        line.clear();
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success(), "child process failed: {status}");
+    assert_eq!(fs::read(&target).unwrap(), b"from-parent");
+    let _ = fs::remove_dir_all(&tmp.0);
+}
+
 mod imports;
 mod media_probe;

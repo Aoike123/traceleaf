@@ -1,5 +1,6 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use os_studio_sdk::StudioError;
 
@@ -66,14 +67,24 @@ impl ShutdownGate {
             .shutting_down
     }
 
-    pub(super) fn wait_all_drained(&self) {
+    pub(super) fn wait_all_drained_timeout(&self, timeout: Duration) -> Result<(), usize> {
+        let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.in_flight > 0 {
-            state = self
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(state.in_flight);
+            }
+            let (next_state, wait_res) = self
                 .drained
-                .wait(state)
+                .wait_timeout(state, deadline - now)
                 .unwrap_or_else(PoisonError::into_inner);
+            state = next_state;
+            if wait_res.timed_out() && state.in_flight > 0 {
+                return Err(state.in_flight);
+            }
         }
+        Ok(())
     }
 }
 
@@ -140,4 +151,16 @@ pub(super) fn cancel_all_registered(calls: &ShellCalls) -> Result<(), StudioErro
         call.cancel();
     }
     Ok(())
+}
+
+pub(super) fn active_shell_summary(calls: &ShellCalls) -> Vec<String> {
+    let Ok(live) = calls.lock() else {
+        return vec!["<shell registry poisoned>".to_string()];
+    };
+    live.iter()
+        .map(|((thread_id, call_id), cancel)| match cancel.active_pid() {
+            Some(pid) => format!("{thread_id}:{call_id}(pid={pid})"),
+            None => format!("{thread_id}:{call_id}"),
+        })
+        .collect()
 }

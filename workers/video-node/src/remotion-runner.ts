@@ -191,6 +191,16 @@ export async function runOneShotExport(
       allowRoot: false,
       allowSymlinkLeaf: false,
     });
+    if (
+      spec.composition_id &&
+      (spec.composition_id.includes('\0') ||
+        /(^|[\\/])\.\.([\\/]|$)/.test(spec.composition_id) ||
+        /\.(tsx?|jsx?|mjs|cjs)$/i.test(spec.composition_id))
+    ) {
+      throw new RunnerInputError(
+        `unsafe or untrusted executable composition_id rejected: "${spec.composition_id}"`,
+      );
+    }
     const record = createJobRecord(spec, relPath);
     stagingOutputPath = prepareStagingOutput(
       spec.staging_output_path,

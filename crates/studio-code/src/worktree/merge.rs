@@ -1,11 +1,18 @@
+use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::attention::MergeConflictReport;
 use crate::diff::MergeState;
 use crate::error::{CodeError, CodeResult};
+use crate::git::{GitRunner, split_nul};
+use crate::path_guard::resolve_real_root;
 
+use super::hidden_scan::{scan_for_hidden_state, scan_git_tree_paths};
 use super::supervisor::WorktreeSupervisor;
 use super::types::{MergeReport, WorktreeRecord, now_ms};
+
+static MERGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn validate_commit_oid(oid: &str, label: &str) -> CodeResult<String> {
     let trimmed = oid.trim();
@@ -15,6 +22,80 @@ fn validate_commit_oid(oid: &str, label: &str) -> CodeResult<String> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+fn git_worktree_cli_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_path_cmp(path: &Path) -> String {
+    let raw = crate::path_guard::to_posix(path);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        raw.to_ascii_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        raw
+    }
+}
+
+struct IsolatedMergeWorktree<'a> {
+    git: &'a GitRunner,
+    repo_root: &'a Path,
+    wt_path: PathBuf,
+}
+
+impl Drop for IsolatedMergeWorktree<'_> {
+    fn drop(&mut self) {
+        let _ = self.git.run(
+            self.repo_root,
+            [
+                "worktree".as_ref(),
+                "remove".as_ref(),
+                "--force".as_ref(),
+                self.wt_path.as_os_str(),
+            ],
+        );
+        let _ = self.git.run(self.repo_root, ["worktree", "prune"]);
+        let _ = std::fs::remove_dir_all(&self.wt_path);
+    }
+}
+
+fn find_checked_out_worktree_for_branch(
+    git: &GitRunner,
+    repo_root: &Path,
+    target_branch: &str,
+) -> CodeResult<Option<PathBuf>> {
+    let target_ref = format!("refs/heads/{target_branch}");
+    let out = git.run_ok(repo_root, ["worktree", "list", "--porcelain", "-z"])?;
+    let mut current_path: Option<PathBuf> = None;
+    for token in out.split('\0') {
+        if token.is_empty() {
+            current_path = None;
+            continue;
+        }
+        if let Some(wt) = token.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(wt));
+        } else if let Some(branch) = token.strip_prefix("branch ")
+            && branch == target_ref
+            && let Some(path) = &current_path
+        {
+            let resolved = resolve_real_root(path).unwrap_or_else(|_| path.clone());
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
 }
 
 impl WorktreeSupervisor {
@@ -67,12 +148,14 @@ impl WorktreeSupervisor {
 
         let repo_mutex = self.repo_lock(&record.repo_root)?;
         let _repo_guard = repo_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        let _repo_file_lock = self.acquire_repo_file_lock(&record.repo_root)?;
 
         self.check_merge_locked(&record, target_branch, target_branch, &record.branch)
     }
 
-    /// Runs `check_merge` first, verifies both worktree and target repository are clean,
-    /// and safely merges the worktree branch into `target_branch` when clean.
+    /// Runs `check_merge` first, builds the candidate merge in an isolated temporary
+    /// worktree, scans the resulting tree/diff for reserved hidden entries, and
+    /// commits `target_branch` via `git update-ref` CAS.
     pub fn merge(&self, handle_id: &str, target_branch: &str) -> CodeResult<MergeReport> {
         self.merge_with_pre_apply_hook(handle_id, target_branch, |_| {})
     }
@@ -87,7 +170,10 @@ impl WorktreeSupervisor {
         F: FnOnce(&std::path::Path),
     {
         let target_branch = target_branch.trim();
-        if target_branch.is_empty() || target_branch.starts_with('-') {
+        if target_branch.is_empty()
+            || target_branch.starts_with('-')
+            || target_branch.contains('\0')
+        {
             return Err(CodeError::InvalidArgument(
                 "invalid target_branch for merge".into(),
             ));
@@ -117,6 +203,7 @@ impl WorktreeSupervisor {
 
         let repo_mutex = self.repo_lock(&record.repo_root)?;
         let _repo_guard = repo_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        let _repo_file_lock = self.acquire_repo_file_lock(&record.repo_root)?;
 
         // Fail closed if the target repository already has an in-progress merge.
         if self
@@ -147,34 +234,35 @@ impl WorktreeSupervisor {
             ));
         }
 
-        // Fail closed if the target repository is dirty or not checked out on `target_branch`.
-        let repo_status = self.git.run_ok(
-            &record.repo_root,
-            [
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-        )?;
-        if !repo_status.is_empty() {
-            return Err(CodeError::Conflict(
-                "target repository is dirty; clean working tree before merge".into(),
-            ));
+        let target_full_ref = format!("refs/heads/{target_branch}");
+        let checked_out_path =
+            find_checked_out_worktree_for_branch(&self.git, &record.repo_root, target_branch)?;
+        let checked_out_in_repo_root = checked_out_path
+            .as_ref()
+            .is_some_and(|p| normalize_path_cmp(p) == normalize_path_cmp(&record.repo_root));
+        if let Some(other_wt) = &checked_out_path
+            && !checked_out_in_repo_root
+        {
+            return Err(CodeError::Conflict(format!(
+                "target branch `{target_branch}` is checked out in another active worktree: {}",
+                other_wt.display()
+            )));
         }
 
-        let current_branch = self.git.current_branch(&record.repo_root);
-        match current_branch.as_deref() {
-            Some(branch) if branch == target_branch => {}
-            Some(other) => {
-                return Err(CodeError::Conflict(format!(
-                    "target repository is on branch `{other}`, expected `{target_branch}`"
-                )));
-            }
-            None => {
+        if checked_out_in_repo_root {
+            let repo_status = self.git.run_ok(
+                &record.repo_root,
+                [
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )?;
+            if !repo_status.is_empty() {
                 return Err(CodeError::Conflict(
-                    "target repository is in detached HEAD state".into(),
+                    "target repository is dirty; clean working tree before merge".into(),
                 ));
             }
         }
@@ -186,7 +274,7 @@ impl WorktreeSupervisor {
                     "rev-parse",
                     "--verify",
                     "--end-of-options",
-                    &format!("refs/heads/{target_branch}^{{commit}}"),
+                    &format!("{target_full_ref}^{{commit}}"),
                 ],
             )?,
             "before_commit",
@@ -234,49 +322,65 @@ impl WorktreeSupervisor {
             )?
             .ok;
 
-        pre_apply_hook(&record.repo_root);
+        // Build and scan the candidate merge inside an isolated temporary worktree
+        // before touching `refs/heads/<target_branch>` or the target repository.
+        let merge_tmp_root = git_worktree_cli_path(&self.locks_dir()).join("merge-tmp");
+        std::fs::create_dir_all(&merge_tmp_root)?;
+        let seq = MERGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_wt_path = merge_tmp_root.join(format!("m-{}-{seq}", std::process::id()));
 
-        // Re-verify right before applying the merge that target HEAD has not shifted externally
-        // and no external MERGE_HEAD appeared.
-        if self
-            .git
-            .rev_parse_verify(&record.repo_root, "MERGE_HEAD")
-            .is_some()
-        {
-            return Err(CodeError::Conflict(
-                "target repository entered an external merge before apply".into(),
-            ));
-        }
-        if self.git.current_branch(&record.repo_root).as_deref() != Some(target_branch) {
-            return Err(CodeError::Conflict(format!(
-                "target repository switched off `{target_branch}` before merge apply"
-            )));
-        }
-        let current_head = validate_commit_oid(
-            &self.git.run_ok(
+        let isolated = {
+            let add_out = self.git.run(
                 &record.repo_root,
-                ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
-            )?,
-            "HEAD",
-        )?;
-        if current_head != before_commit {
-            return Err(CodeError::Conflict(format!(
-                "target repository HEAD shifted from {before_commit} to {current_head} before merge"
-            )));
-        }
+                [
+                    "worktree".as_ref(),
+                    "add".as_ref(),
+                    "--detach".as_ref(),
+                    tmp_wt_path.as_os_str(),
+                    before_commit.as_ref(),
+                ],
+            )?;
+            if !add_out.ok {
+                return Err(CodeError::Git(format!(
+                    "failed to create isolated merge worktree: {}",
+                    if add_out.stderr.trim().is_empty() {
+                        add_out.stdout.trim()
+                    } else {
+                        add_out.stderr.trim()
+                    }
+                )));
+            }
+            IsolatedMergeWorktree {
+                git: &self.git,
+                repo_root: &record.repo_root,
+                wt_path: tmp_wt_path,
+            }
+        };
+
+        let tmp_admin_dir = PathBuf::from(
+            self.git
+                .run_ok(&isolated.wt_path, ["rev-parse", "--absolute-git-dir"])?
+                .trim()
+                .to_string(),
+        );
+        let owner_token = format!("meridian-merge-{}-{}-{}", std::process::id(), seq, now_ms());
+        let owner_marker_path = tmp_admin_dir.join("MERIDIAN_MERGE_OWNER");
+        std::fs::write(&owner_marker_path, owner_token.as_bytes())?;
 
         let merged = self
             .git
-            .run(&record.repo_root, ["merge", "--no-edit", &source_commit])?;
+            .run(&isolated.wt_path, ["merge", "--no-edit", &source_commit])?;
         if !merged.ok {
-            // Only abort if this transaction actually initiated MERGE_HEAD for `source_commit`.
-            if self
+            let owns_marker = std::fs::read_to_string(&owner_marker_path)
+                .ok()
+                .is_some_and(|raw| raw.trim() == owner_token);
+            let owns_merge_head = self
                 .git
-                .rev_parse_verify(&record.repo_root, "MERGE_HEAD")
+                .rev_parse_verify(&isolated.wt_path, "MERGE_HEAD")
                 .as_deref()
-                == Some(source_commit.as_str())
-            {
-                let _ = self.git.run(&record.repo_root, ["merge", "--abort"]);
+                == Some(source_commit.as_str());
+            if owns_marker && owns_merge_head {
+                let _ = self.git.run(&isolated.wt_path, ["merge", "--abort"]);
             }
             return Err(CodeError::Git(format!(
                 "git merge into `{target_branch}` failed: {}",
@@ -288,11 +392,160 @@ impl WorktreeSupervisor {
             )));
         }
 
-        let merged_commit = self
+        let merged_commit = validate_commit_oid(
+            &self.git.run_ok(&isolated.wt_path, ["rev-parse", "HEAD"])?,
+            "merged_commit",
+        )?;
+
+        // Scan the resulting git tree and diff for forbidden `.meridian`, `.vw`, or `.git`
+        // segments (case-insensitive, including NTFS trailing dots/spaces and ADS).
+        let tree_out = self.git.run_ok(
+            &isolated.wt_path,
+            ["ls-tree", "-r", "-z", "--name-only", &merged_commit],
+        )?;
+        let diff_out = self.git.run_ok(
+            &isolated.wt_path,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                &before_commit,
+                &merged_commit,
+            ],
+        )?;
+        let tree_paths = split_nul(&tree_out);
+        let diff_paths = split_nul(&diff_out);
+        let forbidden_tree_hits = scan_git_tree_paths(
+            tree_paths
+                .iter()
+                .map(String::as_str)
+                .chain(diff_paths.iter().map(String::as_str)),
+        );
+        if !forbidden_tree_hits.is_empty() {
+            return Err(CodeError::PathViolation(format!(
+                "merge blocked: candidate tree contains reserved path(s): {}",
+                forbidden_tree_hits.join(", ")
+            )));
+        }
+
+        let fs_scan = scan_for_hidden_state(&isolated.wt_path, 50_000);
+        if !fs_scan.hits.is_empty() {
+            return Err(CodeError::PathViolation(format!(
+                "merge blocked: candidate worktree contains hidden state: {}",
+                fs_scan.hits.join(", ")
+            )));
+        }
+        if !fs_scan.complete {
+            return Err(CodeError::Conflict(format!(
+                "merge blocked: hidden-state scan incomplete ({})",
+                fs_scan
+                    .truncated_reason
+                    .unwrap_or_else(|| "unknown reason".into())
+            )));
+        }
+
+        drop(isolated);
+
+        pre_apply_hook(&record.repo_root);
+
+        // Re-verify right before CAS ref update that target ref has not shifted externally
+        // and no external MERGE_HEAD appeared.
+        if self
             .git
-            .run_ok(&record.repo_root, ["rev-parse", "HEAD"])?
-            .trim()
-            .to_string();
+            .rev_parse_verify(&record.repo_root, "MERGE_HEAD")
+            .is_some()
+        {
+            return Err(CodeError::Conflict(
+                "target repository entered an external merge before apply".into(),
+            ));
+        }
+        if checked_out_in_repo_root {
+            if self.git.current_branch(&record.repo_root).as_deref() != Some(target_branch) {
+                return Err(CodeError::Conflict(format!(
+                    "target repository switched off `{target_branch}` before merge apply"
+                )));
+            }
+            let repo_status = self.git.run_ok(
+                &record.repo_root,
+                [
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )?;
+            if !repo_status.is_empty() {
+                return Err(CodeError::Conflict(
+                    "target repository became dirty before merge apply".into(),
+                ));
+            }
+        }
+        let current_target_oid = validate_commit_oid(
+            &self.git.run_ok(
+                &record.repo_root,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{target_full_ref}^{{commit}}"),
+                ],
+            )?,
+            "target_ref",
+        )?;
+        if current_target_oid != before_commit {
+            return Err(CodeError::Conflict(format!(
+                "target repository HEAD shifted from {before_commit} to {current_target_oid} before merge"
+            )));
+        }
+
+        // Atomic CAS update on `refs/heads/<target_branch>`.
+        let cas = self.git.run(
+            &record.repo_root,
+            [
+                "update-ref",
+                &target_full_ref,
+                &merged_commit,
+                &before_commit,
+            ],
+        )?;
+        if !cas.ok {
+            return Err(CodeError::Conflict(format!(
+                "atomic CAS update-ref for `{target_full_ref}` failed: {}",
+                if cas.stderr.trim().is_empty() {
+                    cas.stdout.trim()
+                } else {
+                    cas.stderr.trim()
+                }
+            )));
+        }
+
+        if checked_out_in_repo_root {
+            let sync_wt = self.git.run(
+                &record.repo_root,
+                ["read-tree", "-m", "-u", &before_commit, &merged_commit],
+            )?;
+            if !sync_wt.ok {
+                let _ = self.git.run(
+                    &record.repo_root,
+                    [
+                        "update-ref",
+                        &target_full_ref,
+                        &before_commit,
+                        &merged_commit,
+                    ],
+                );
+                return Err(CodeError::Git(format!(
+                    "failed to advance checked-out target `{target_branch}` working tree: {}",
+                    if sync_wt.stderr.trim().is_empty() {
+                        sync_wt.stdout.trim()
+                    } else {
+                        sync_wt.stderr.trim()
+                    }
+                )));
+            }
+        }
 
         Ok(MergeReport {
             handle_id: record.handle_id,

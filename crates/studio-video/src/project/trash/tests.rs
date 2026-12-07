@@ -143,6 +143,9 @@ fn crash_recovery_reconciles_pending_trash_moved_and_committed_journals() {
                 workspace_id: "ws_rec".into(),
                 state: TrashJournalState::PendingTrash,
                 entry,
+                source_staging_path: None,
+                target_payload_path: None,
+                source_identity: None,
             },
         )
         .unwrap();
@@ -183,6 +186,9 @@ fn crash_recovery_reconciles_pending_trash_moved_and_committed_journals() {
                 workspace_id: "ws_rec".into(),
                 state: TrashJournalState::PendingTrash,
                 entry,
+                source_staging_path: None,
+                target_payload_path: None,
+                source_identity: None,
             },
         )
         .unwrap();
@@ -225,6 +231,9 @@ fn crash_recovery_reconciles_pending_trash_moved_and_committed_journals() {
                 workspace_id: "ws_rec".into(),
                 state: TrashJournalState::Moved,
                 entry: entry.clone(),
+                source_staging_path: None,
+                target_payload_path: None,
+                source_identity: None,
             },
         )
         .unwrap();
@@ -280,6 +289,9 @@ fn crash_recovery_reconciles_pending_trash_moved_and_committed_journals() {
                 workspace_id: "ws_rec".into(),
                 state: TrashJournalState::Moved,
                 entry,
+                source_staging_path: None,
+                target_payload_path: None,
+                source_identity: None,
             },
         )
         .unwrap();
@@ -311,6 +323,9 @@ fn crash_recovery_reconciles_pending_trash_moved_and_committed_journals() {
                 workspace_id: "ws_rec".into(),
                 state: TrashJournalState::Committed,
                 entry: committed_entry.clone(),
+                source_staging_path: None,
+                target_payload_path: None,
+                source_identity: None,
             },
         )
         .unwrap();
@@ -319,5 +334,108 @@ fn crash_recovery_reconciles_pending_trash_moved_and_committed_journals() {
         assert!(!reopened.journal_path().exists());
         assert!(!stale_stage.exists());
         assert_eq!(reopened.list().unwrap(), vec![committed_entry]);
+    }
+}
+
+#[test]
+fn crash_recovery_restores_from_source_staging_path_and_preserves_journal_when_all_copies_missing()
+{
+    // 1. Source moved to cross-volume source_staging_path, target_payload_path absent -> restores source and verifies identity.
+    {
+        let tmp = TempDir::new("trash-recover-src-staging");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_stg", &project).unwrap();
+
+        let id = "t_00000000000100000001000000000010".to_string();
+        let bytes = b"critical cross-volume bytes";
+        let stage_dir = project.join(format!(".trash-stage-{id}.tmp"));
+        fs::create_dir_all(&stage_dir).unwrap();
+        let stage_file = stage_dir.join("original");
+        fs::write(&stage_file, bytes).unwrap();
+        let entry = TrashEntry {
+            id: id.clone(),
+            workspace_id: "ws_stg".into(),
+            relative_path: "clip.txt".into(),
+            name: "clip.txt".into(),
+            is_dir: false,
+            size_bytes: bytes.len() as u64,
+            actor: "test".into(),
+            deleted_at_ms: 500,
+        };
+        let identity = TrashSourceIdentity {
+            is_dir: false,
+            size_bytes: bytes.len() as u64,
+            sha256: Some(crate::tools::hash::sha256_hex(bytes)),
+            volume_serial: None,
+            file_index: None,
+        };
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_stg".into(),
+                state: TrashJournalState::PendingTrash,
+                entry,
+                source_staging_path: Some(stage_file.clone()),
+                target_payload_path: Some(store.payload_dir().join(&id)),
+                source_identity: Some(identity),
+            },
+        )
+        .unwrap();
+
+        let reopened = ManagedTrashStore::new(&data, "ws_stg", &project).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert!(!stage_file.exists());
+        assert!(!stage_dir.exists());
+        assert_eq!(fs::read(project.join("clip.txt")).unwrap(), bytes);
+    }
+
+    // 2. PendingTrash with zero intact copies anywhere -> recovery fails AND preserves journal.
+    {
+        let tmp = TempDir::new("trash-preserve-journal");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_miss", &project).unwrap();
+
+        let id = "t_00000000000100000001000000000011".to_string();
+        let entry = TrashEntry {
+            id: id.clone(),
+            workspace_id: "ws_miss".into(),
+            relative_path: "missing.txt".into(),
+            name: "missing.txt".into(),
+            is_dir: false,
+            size_bytes: 12,
+            actor: "test".into(),
+            deleted_at_ms: 600,
+        };
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_miss".into(),
+                state: TrashJournalState::PendingTrash,
+                entry,
+                source_staging_path: Some(project.join(format!(".trash-stage-{id}.tmp/original"))),
+                target_payload_path: Some(store.payload_dir().join(&id)),
+                source_identity: Some(TrashSourceIdentity {
+                    is_dir: false,
+                    size_bytes: 12,
+                    sha256: Some("00".repeat(32)),
+                    volume_serial: None,
+                    file_index: None,
+                }),
+            },
+        )
+        .unwrap();
+
+        let err = ManagedTrashStore::new(&data, "ws_miss", &project).unwrap_err();
+        assert!(matches!(err, TrashError::CorruptLedger(_)), "{err:?}");
+        assert!(
+            store.journal_path().exists(),
+            "journal must remain preserved until at least one intact copy is verified"
+        );
     }
 }

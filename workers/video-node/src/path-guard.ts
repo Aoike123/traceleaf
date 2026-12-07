@@ -283,9 +283,18 @@ export function resolveSafeWorkspacePath(
   return { realRoot, absPath, relPath };
 }
 
+function sameFileIdentity(a: fs.Stats | fs.BigIntStats, b: fs.Stats | fs.BigIntStats): boolean {
+  const inoA = Number(a.ino);
+  const inoB = Number(b.ino);
+  if (inoA > 0 && inoB > 0) {
+    return Number(a.dev) === Number(b.dev) && inoA === inoB;
+  }
+  return a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
 /**
  * Opens an existing regular non-symlink workspace file via `fs.promises.open` with `O_NOFOLLOW`
- * and re-verifies the opened handle before returning.
+ * and re-verifies the opened handle `(dev, ino)` identity before returning.
  */
 export async function openVerifiedRegularFile(
   rootPath: string,
@@ -301,6 +310,10 @@ export async function openVerifiedRegularFile(
   const rawLstat = fs.lstatSync(rawCandidate, { throwIfNoEntry: false });
   if (rawLstat?.isSymbolicLink()) {
     throw new PathGuardError(`symlink target blocked: ${rawTarget}`);
+  }
+  const preLstat = fs.lstatSync(resolved.absPath);
+  if (preLstat.isSymbolicLink() || !preLstat.isFile()) {
+    throw new PathGuardError(`target is not a verified regular file: ${rawTarget}`);
   }
   const noFollow = fs.constants.O_NOFOLLOW ?? 0;
   let handle: fs.promises.FileHandle;
@@ -319,8 +332,14 @@ export async function openVerifiedRegularFile(
       throw new PathGuardError(`target is not a regular file: ${rawTarget}`);
     }
     const postLstat = fs.lstatSync(resolved.absPath);
-    if (postLstat.isSymbolicLink()) {
+    if (postLstat.isSymbolicLink() || !postLstat.isFile()) {
       throw new PathGuardError(`symlink target blocked: ${rawTarget}`);
+    }
+    if (!sameFileIdentity(preLstat, stat) || !sameFileIdentity(stat, postLstat)) {
+      throw new PathGuardError(`file identity changed during open (TOCTOU blocked): ${rawTarget}`);
+    }
+    if (rawLstat && !sameFileIdentity(rawLstat, stat)) {
+      throw new PathGuardError(`leaf identity mismatch before/after open (TOCTOU blocked): ${rawTarget}`);
     }
     return {
       handle,

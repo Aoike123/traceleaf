@@ -11,17 +11,22 @@ mod payload;
 mod tests;
 
 pub(crate) use payload::rename_exclusive;
-use payload::{StagingDir, check_destination, compute_size, move_with_fallback, remove_payload};
+use payload::{
+    StagingDir, check_destination, compute_size, move_with_fallback, move_with_fallback_staged,
+    remove_payload,
+};
 
 use crate::project::store::{StoreError, TargetLockMap, atomic_write_json, read_json};
+use crate::tools::hash::sha256_hex;
 use crate::tools::path_guard::{
-    RegisteredProjectRoots, checked_spelling, is_link, no_symlinks, resolve_canonical_path,
-    resolve_safe_workspace_path, resolve_workspace_parent,
+    RegisteredProjectRoots, checked_spelling, file_identity, is_link, no_symlinks, open_regular,
+    resolve_canonical_path, resolve_safe_workspace_path, resolve_workspace_parent,
 };
 use os_core::OsError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -181,11 +186,30 @@ pub enum TrashJournalState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TrashSourceIdentity {
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub volume_serial: Option<u64>,
+    #[serde(default)]
+    pub file_index: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TrashJournal {
     pub version: u32,
     pub workspace_id: String,
     pub state: TrashJournalState,
     pub entry: TrashEntry,
+    #[serde(default)]
+    pub source_staging_path: Option<PathBuf>,
+    #[serde(default)]
+    pub target_payload_path: Option<PathBuf>,
+    #[serde(default)]
+    pub source_identity: Option<TrashSourceIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +532,89 @@ impl ManagedTrashStore {
         self.recover_journal_locked()
     }
 
+    fn capture_source_identity(
+        path: &Path,
+        is_dir: bool,
+        size_bytes: u64,
+    ) -> Result<TrashSourceIdentity, TrashError> {
+        let id_pair = file_identity(path).map_err(|e| TrashError::UnsafePath(e.to_string()))?;
+        let sha256 = if !is_dir {
+            let mut buf = Vec::new();
+            open_regular(path)
+                .map_err(|e| TrashError::UnsafePath(e.to_string()))?
+                .read_to_end(&mut buf)?;
+            Some(sha256_hex(&buf))
+        } else {
+            None
+        };
+        Ok(TrashSourceIdentity {
+            is_dir,
+            size_bytes,
+            sha256,
+            volume_serial: id_pair.map(|(vol, _)| vol),
+            file_index: id_pair.map(|(_, idx)| idx),
+        })
+    }
+
+    fn verify_candidate_copy(path: &Path, journal: &TrashJournal) -> Result<bool, TrashError> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(TrashError::Io(err)),
+        };
+        if is_link(&meta) {
+            return Ok(false);
+        }
+        let expected_is_dir = journal
+            .source_identity
+            .as_ref()
+            .map_or(journal.entry.is_dir, |i| i.is_dir);
+        if meta.is_dir() != expected_is_dir {
+            return Ok(false);
+        }
+        let expected_size = journal
+            .source_identity
+            .as_ref()
+            .map_or(journal.entry.size_bytes, |i| i.size_bytes);
+        let actual_size = compute_size(path, &meta)?;
+        if actual_size != expected_size {
+            return Ok(false);
+        }
+        if let Some(expected_sha) = journal
+            .source_identity
+            .as_ref()
+            .and_then(|i| i.sha256.as_deref())
+        {
+            if meta.is_dir() {
+                return Ok(false);
+            }
+            let mut buf = Vec::new();
+            let Ok(mut f) = open_regular(path) else {
+                return Ok(false);
+            };
+            f.read_to_end(&mut buf)?;
+            if !sha256_hex(&buf).eq_ignore_ascii_case(expected_sha) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn cleanup_source_staging_path(staging_path: Option<&Path>, is_dir_hint: bool) {
+        let Some(path) = staging_path else {
+            return;
+        };
+        let _ = remove_payload(path, is_dir_hint);
+        if let Some(parent) = path.parent()
+            && parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".trash-stage-") && n.ends_with(".tmp"))
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+
     fn recover_journal_locked(&self) -> Result<(), TrashError> {
         self.check_storage()?;
         let journal: TrashJournal = match read_json(&self.journal_path()) {
@@ -531,38 +638,79 @@ impl ManagedTrashStore {
         let source = resolve_safe_workspace_path(&self.project_root, &rel)
             .map_err(|e| TrashError::UnsafePath(e.to_string()))?
             .abs_path;
-        let payload_dst = self.payload_dir().join(&journal.entry.id);
-        no_symlinks(&payload_dst).map_err(|e| TrashError::UnsafePath(e.to_string()))?;
+        let payload_dst = journal
+            .target_payload_path
+            .clone()
+            .unwrap_or_else(|| self.payload_dir().join(&journal.entry.id));
+        if let Some(parent) = payload_dst.parent() {
+            no_symlinks(parent).map_err(|e| TrashError::UnsafePath(e.to_string()))?;
+        }
+        if payload_dst.symlink_metadata().is_ok() {
+            no_symlinks(&payload_dst).map_err(|e| TrashError::UnsafePath(e.to_string()))?;
+        }
 
-        let source_exists = match fs::symlink_metadata(&source) {
-            Ok(_) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(TrashError::Io(err)),
+        let source_staging = journal.source_staging_path.as_deref();
+        let source_intact = Self::verify_candidate_copy(&source, &journal)?;
+        let staging_intact = match source_staging {
+            Some(path) => Self::verify_candidate_copy(path, &journal)?,
+            None => false,
         };
-        let payload_exists = match fs::symlink_metadata(&payload_dst) {
-            Ok(_) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(TrashError::Io(err)),
-        };
+        let payload_intact = Self::verify_candidate_copy(&payload_dst, &journal)?;
 
         match journal.state {
             TrashJournalState::PendingTrash => {
-                if source_exists {
-                    if payload_exists {
+                if source_intact {
+                    if payload_dst.symlink_metadata().is_ok() {
                         remove_payload(&payload_dst, journal.entry.is_dir)?;
                     }
-                } else if payload_exists {
+                    Self::cleanup_source_staging_path(source_staging, journal.entry.is_dir);
+                } else if staging_intact {
+                    let staging_path = source_staging.ok_or_else(|| {
+                        TrashError::CorruptLedger("missing source staging path".into())
+                    })?;
                     let parent = source
                         .parent()
                         .ok_or_else(|| TrashError::UnsafePath(rel.clone()))?;
                     no_symlinks(parent)?;
                     fs::create_dir_all(parent)?;
+                    if source.symlink_metadata().is_ok() {
+                        remove_payload(&source, journal.entry.is_dir)?;
+                    }
+                    move_with_fallback(staging_path, &source, false)?;
+                    if !Self::verify_candidate_copy(&source, &journal)? {
+                        return Err(TrashError::CorruptLedger(
+                            "restored source copy failed verification; preserving journal".into(),
+                        ));
+                    }
+                    if payload_dst.symlink_metadata().is_ok() {
+                        remove_payload(&payload_dst, journal.entry.is_dir)?;
+                    }
+                    Self::cleanup_source_staging_path(source_staging, journal.entry.is_dir);
+                } else if payload_intact {
+                    let parent = source
+                        .parent()
+                        .ok_or_else(|| TrashError::UnsafePath(rel.clone()))?;
+                    no_symlinks(parent)?;
+                    fs::create_dir_all(parent)?;
+                    if source.symlink_metadata().is_ok() {
+                        remove_payload(&source, journal.entry.is_dir)?;
+                    }
                     move_with_fallback(&payload_dst, &source, false)?;
+                    if !Self::verify_candidate_copy(&source, &journal)? {
+                        return Err(TrashError::CorruptLedger(
+                            "restored payload copy failed verification; preserving journal".into(),
+                        ));
+                    }
+                    Self::cleanup_source_staging_path(source_staging, journal.entry.is_dir);
+                } else {
+                    return Err(TrashError::CorruptLedger(format!(
+                        "pending trash recovery for `{rel}` found no intact copy; preserving journal"
+                    )));
                 }
                 self.remove_journal_unlocked()?;
             }
             TrashJournalState::Moved => {
-                if payload_exists {
+                if payload_intact {
                     let mut ledger = self.read_ledger_unlocked()?;
                     if !ledger.items.iter().any(|e| e.id == journal.entry.id) {
                         ledger.items.push(journal.entry.clone());
@@ -575,21 +723,44 @@ impl ManagedTrashStore {
                         fs::create_dir_all(&self.state_dir)?;
                         atomic_write_json(&self.deletion_cursor_path(), &next_cursor)?;
                     }
+                    Self::cleanup_source_staging_path(source_staging, journal.entry.is_dir);
                     let mut committed = journal;
                     committed.state = TrashJournalState::Committed;
                     self.write_journal_unlocked(&committed)?;
-                } else {
+                    self.remove_journal_unlocked()?;
+                } else if staging_intact || source_intact {
+                    if !source_intact && let Some(staging_path) = source_staging {
+                        let parent = source
+                            .parent()
+                            .ok_or_else(|| TrashError::UnsafePath(rel.clone()))?;
+                        no_symlinks(parent)?;
+                        fs::create_dir_all(parent)?;
+                        if source.symlink_metadata().is_ok() {
+                            remove_payload(&source, journal.entry.is_dir)?;
+                        }
+                        move_with_fallback(staging_path, &source, false)?;
+                    }
+                    if !Self::verify_candidate_copy(&source, &journal)? {
+                        return Err(TrashError::CorruptLedger(
+                            "rolled-back source failed verification; preserving journal".into(),
+                        ));
+                    }
                     let mut ledger = self.read_ledger_unlocked()?;
                     let before = ledger.items.len();
                     ledger.items.retain(|e| e.id != journal.entry.id);
                     if ledger.items.len() != before {
                         self.write_ledger_unlocked(&ledger)?;
                     }
+                    Self::cleanup_source_staging_path(source_staging, journal.entry.is_dir);
+                    self.remove_journal_unlocked()?;
+                } else {
+                    return Err(TrashError::CorruptLedger(format!(
+                        "moved trash recovery for `{rel}` found no intact copy; preserving journal"
+                    )));
                 }
-                self.remove_journal_unlocked()?;
             }
             TrashJournalState::Committed => {
-                if payload_exists {
+                if payload_intact {
                     let mut ledger = self.read_ledger_unlocked()?;
                     if !ledger.items.iter().any(|e| e.id == journal.entry.id) {
                         ledger.items.push(journal.entry.clone());
@@ -602,8 +773,19 @@ impl ManagedTrashStore {
                         fs::create_dir_all(&self.state_dir)?;
                         atomic_write_json(&self.deletion_cursor_path(), &next_cursor)?;
                     }
+                    Self::cleanup_source_staging_path(source_staging, journal.entry.is_dir);
+                    self.remove_journal_unlocked()?;
+                } else {
+                    let ledger = self.read_ledger_unlocked()?;
+                    if !ledger.items.iter().any(|e| e.id == journal.entry.id) {
+                        Self::cleanup_source_staging_path(source_staging, journal.entry.is_dir);
+                        self.remove_journal_unlocked()?;
+                    } else {
+                        return Err(TrashError::CorruptLedger(format!(
+                            "committed trash recovery for `{rel}` missing payload while still indexed; preserving journal"
+                        )));
+                    }
                 }
-                self.remove_journal_unlocked()?;
             }
         }
         self.cleanup_stale_staging_dirs_unlocked();
@@ -643,6 +825,7 @@ impl ManagedTrashStore {
 
         let is_dir = meta.is_dir();
         let size_bytes = compute_size(&source, &meta)?;
+        let source_identity = Self::capture_source_identity(&source, is_dir, size_bytes)?;
         let name = Path::new(&rel)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -660,6 +843,12 @@ impl ManagedTrashStore {
         let payload_root = self.payload_dir();
         fs::create_dir_all(&payload_root)?;
         let payload_dst = payload_root.join(&id);
+        let src_parent = source
+            .parent()
+            .ok_or_else(|| TrashError::UnsafePath(rel.clone()))?;
+        let source_staging_path = src_parent
+            .join(format!(".trash-stage-{id}.tmp"))
+            .join("original");
 
         let entry = TrashEntry {
             id: id.clone(),
@@ -676,17 +865,25 @@ impl ManagedTrashStore {
             deleted_at_ms: now_ms(),
         };
 
-        // Phase 1: pending_trash journal before moving payload.
+        // Phase 1: pending_trash journal with staging, payload, and source identity before moving.
         let mut journal = TrashJournal {
             version: 1,
             workspace_id: self.workspace_id.clone(),
             state: TrashJournalState::PendingTrash,
             entry: entry.clone(),
+            source_staging_path: Some(source_staging_path.clone()),
+            target_payload_path: Some(payload_dst.clone()),
+            source_identity: Some(source_identity),
         };
         self.write_journal_unlocked(&journal)?;
 
-        if let Err(err) = move_with_fallback(&source, &payload_dst, false) {
-            let _ = self.remove_journal_unlocked();
+        if let Err(err) =
+            move_with_fallback_staged(&source, &payload_dst, false, Some(&source_staging_path))
+        {
+            Self::cleanup_source_staging_path(Some(&source_staging_path), is_dir);
+            if source.symlink_metadata().is_ok() {
+                let _ = self.remove_journal_unlocked();
+            }
             return Err(err);
         }
 

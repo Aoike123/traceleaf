@@ -81,8 +81,13 @@ pub fn node_read(root: &Path, args: &Value) -> Result<Value> {
         match args.get(key) {
             None => Ok(default),
             Some(n) => n
-                .as_f64()
-                .map(|n| n.trunc() as usize)
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .or_else(|| {
+                    n.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 1.0 && *f <= (u32::MAX as f64))
+                        .and_then(|f| usize::try_from(f.trunc() as u64).ok())
+                })
                 .filter(|&n| n > 0)
                 .ok_or_else(|| {
                     ToolError::Invalid(format!("expected positive line number for {key}"))

@@ -18,6 +18,33 @@ pub enum OutboundPolicy {
     AssetCdnDownload,
 }
 
+/// Outbound HTTP/HTTPS proxy policy for validated clients.
+///
+/// Defaults to [`ProxyPolicy::Disabled`] so outbound clients call `no_proxy()`
+/// and never bypass pre-checked IP allowlists through ambient system proxies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProxyPolicy {
+    /// Disable implicit system/environment HTTP(S) proxies (`no_proxy()`).
+    #[default]
+    Disabled,
+    /// Permit system proxy only when explicitly configured by trusted host settings.
+    System,
+}
+
+impl ProxyPolicy {
+    /// Returns `true` when ambient system proxies must be disabled (`no_proxy()`).
+    #[must_use]
+    pub const fn is_no_proxy(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// Returns `true` when explicit host configuration permits system proxy use.
+    #[must_use]
+    pub const fn allows_system_proxy(self) -> bool {
+        matches!(self, Self::System)
+    }
+}
+
 /// Validated URL components before DNS resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedOutboundUrl {
@@ -29,15 +56,136 @@ pub struct ParsedOutboundUrl {
     pub port: u16,
 }
 
+impl ParsedOutboundUrl {
+    /// Returns the canonical `(scheme, host, port)` origin tuple.
+    #[must_use]
+    pub fn origin_key(&self) -> (&str, &str, u16) {
+        (&self.scheme, &self.host, self.port)
+    }
+
+    /// Returns `true` when `other` shares the same canonical scheme, host, and port.
+    #[must_use]
+    pub fn same_origin(&self, other: &Self) -> bool {
+        self.origin_key() == other.origin_key()
+    }
+
+    /// Formats the canonical origin URL, omitting the scheme default port.
+    #[must_use]
+    pub fn canonical_origin_url(&self) -> String {
+        let host_part = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        if self.port == default_port {
+            format!("{}://{host_part}", self.scheme)
+        } else {
+            format!("{}://{host_part}:{}", self.scheme, self.port)
+        }
+    }
+}
+
 /// Resolved and policy-verified socket targets ready for address pinning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedTarget {
-    /// Normalized hostname or IP string.
+    /// Normalized hostname or IP string (lowercase, trailing dot stripped).
     pub host: String,
     /// Target TCP port.
     pub port: u16,
     /// Non-empty list of policy-approved socket addresses.
     pub addrs: Vec<SocketAddr>,
+}
+
+impl ValidatedTarget {
+    /// Returns the canonicalized hostname key used for DNS pinning.
+    #[must_use]
+    pub fn canonical_host(&self) -> &str {
+        &self.host
+    }
+
+    /// Returns `true` when `candidate` canonicalizes to the same host as this target.
+    #[must_use]
+    pub fn matches_hostname(&self, candidate: &str) -> bool {
+        canonicalize_hostname(candidate).is_ok_and(|normalized| normalized == self.host)
+    }
+
+    /// Returns the pinned socket addresses when `candidate_host` matches and addresses are non-empty.
+    #[must_use]
+    pub fn pin_addrs_for_host(&self, candidate_host: &str) -> Option<&[SocketAddr]> {
+        if !self.addrs.is_empty() && self.matches_hostname(candidate_host) {
+            Some(&self.addrs)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the default proxy policy for validated outbound targets (`no_proxy()`).
+    #[must_use]
+    pub const fn default_proxy_policy(&self) -> ProxyPolicy {
+        ProxyPolicy::Disabled
+    }
+}
+
+/// Canonicalizes a host string by stripping optional IPv6 brackets, trimming
+/// trailing DNS root dots, rejecting empty labels, and lowercasing ASCII.
+///
+/// # Errors
+///
+/// Returns [`OsError::InvalidArgument`] if the host is empty, contains invalid
+/// whitespace/control/authority characters, or has an invalid IPv6 literal or
+/// empty DNS label.
+pub fn canonicalize_hostname(raw_host: &str) -> Result<String, OsError> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return Err(OsError::InvalidArgument(
+            "outbound URL has an empty host".into(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+        || trimmed.contains('@')
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+    {
+        return Err(OsError::InvalidArgument(
+            "outbound host contains invalid characters".into(),
+        ));
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some(ipv6_part) = after_open.strip_suffix(']') else {
+            return Err(OsError::InvalidArgument(
+                "outbound URL has an unclosed IPv6 literal".into(),
+            ));
+        };
+        if ipv6_part.contains('%') {
+            return Err(OsError::InvalidArgument(
+                "outbound URL IPv6 zone identifiers are not permitted".into(),
+            ));
+        }
+        let addr = Ipv6Addr::from_str(ipv6_part).map_err(|_| {
+            OsError::InvalidArgument("outbound URL has an invalid IPv6 host".into())
+        })?;
+        return Ok(addr.to_string());
+    }
+    if trimmed.contains('[') || trimmed.contains(']') || trimmed.contains(':') {
+        return Err(OsError::InvalidArgument(
+            "outbound host has invalid bracket or colon syntax".into(),
+        ));
+    }
+    let stripped = trimmed.trim_end_matches('.');
+    if stripped.is_empty() {
+        return Err(OsError::InvalidArgument(
+            "outbound URL has an empty host".into(),
+        ));
+    }
+    if stripped.split('.').any(str::is_empty) {
+        return Err(OsError::InvalidArgument(
+            "outbound URL host contains an empty DNS label".into(),
+        ));
+    }
+    Ok(stripped.to_ascii_lowercase())
 }
 
 /// Parses an outbound HTTP/HTTPS URL without userinfo or control characters.
@@ -96,16 +244,9 @@ pub fn parse_outbound_url(raw_url: &str) -> Result<ParsedOutboundUrl, OsError> {
                 "outbound URL has an unclosed IPv6 literal".into(),
             ));
         };
-        if ipv6_part.contains('%') {
-            return Err(OsError::InvalidArgument(
-                "outbound URL IPv6 zone identifiers are not permitted".into(),
-            ));
-        }
-        let addr = Ipv6Addr::from_str(ipv6_part).map_err(|_| {
-            OsError::InvalidArgument("outbound URL has an invalid IPv6 host".into())
-        })?;
+        let canonical = canonicalize_hostname(&format!("[{ipv6_part}]"))?;
         let port = parse_optional_port(tail, default_port)?;
-        (addr.to_string(), port)
+        (canonical, port)
     } else {
         if authority.contains(']') {
             return Err(OsError::InvalidArgument(
@@ -124,13 +265,8 @@ pub fn parse_outbound_url(raw_url: &str) -> Result<ParsedOutboundUrl, OsError> {
             }
             None => (authority, default_port),
         };
-        let normalized_host = raw_host.trim_end_matches('.');
-        if normalized_host.is_empty() {
-            return Err(OsError::InvalidArgument(
-                "outbound URL has an empty host".into(),
-            ));
-        }
-        (normalized_host.to_ascii_lowercase(), port)
+        let canonical = canonicalize_hostname(raw_host)?;
+        (canonical, port)
     };
 
     Ok(ParsedOutboundUrl { scheme, host, port })
@@ -174,8 +310,12 @@ fn allows_loopback(policy: OutboundPolicy) -> bool {
     )
 }
 
-fn is_localhost_hostname(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
+/// Returns `true` when `host` (after trimming trailing DNS root dots) is `localhost` or `*.localhost`.
+#[must_use]
+pub fn is_localhost_hostname(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.');
+    normalized.eq_ignore_ascii_case("localhost")
+        || normalized.to_ascii_lowercase().ends_with(".localhost")
 }
 
 /// Validates a resolved IP address against `policy`.
@@ -349,4 +489,39 @@ pub async fn validate_outbound_url(
         port: parsed.port,
         addrs: resolved,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_host_and_origin_strip_trailing_dots_consistently() {
+        let a = parse_outbound_url("https://API.Example.COM.:443/v1/chat").unwrap();
+        let b = parse_outbound_url("https://api.example.com/v1/images").unwrap();
+        assert_eq!(a.host, "api.example.com");
+        assert!(a.same_origin(&b));
+        assert_eq!(a.canonical_origin_url(), "https://api.example.com");
+
+        let localhost_dot = parse_outbound_url("http://LocalHost.:8080/v1").unwrap();
+        assert_eq!(localhost_dot.host, "localhost");
+        assert!(is_localhost_hostname("localhost."));
+
+        let target = ValidatedTarget {
+            host: a.host.clone(),
+            port: a.port,
+            addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                443,
+            )],
+        };
+        assert!(target.matches_hostname("API.Example.COM."));
+        assert!(target.pin_addrs_for_host("api.example.com.").is_some());
+        assert!(target.pin_addrs_for_host("other.example.com").is_none());
+        assert_eq!(target.default_proxy_policy(), ProxyPolicy::Disabled);
+        assert!(ProxyPolicy::default().is_no_proxy());
+
+        assert!(parse_outbound_url("https://./v1").is_err());
+        assert!(parse_outbound_url("https://foo..bar/v1").is_err());
+    }
 }

@@ -256,3 +256,133 @@ fn merge_and_check_merge_reject_invalid_targets_unknown_handles_and_unborn_workt
     let _ = sup.release_all();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn hidden_state_scanner_matches_case_insensitively_and_ntfs_variants() {
+    use super::hidden_scan::scan_git_tree_paths;
+
+    let tree_hits = scan_git_tree_paths([
+        "src/main.rs",
+        "nested/.Meridian/cache.json",
+        "assets/.VW/meta",
+        "vendor/.GIT/config",
+        "bad/.meridian./x",
+        "bad/.vw /y",
+        "ads/.git::$DATA/z",
+    ]);
+    assert_eq!(
+        tree_hits,
+        vec![
+            "ads/.git::$DATA/z",
+            "assets/.VW/meta",
+            "bad/.meridian./x",
+            "bad/.vw /y",
+            "nested/.Meridian/cache.json",
+            "vendor/.GIT/config",
+        ]
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "meridian-wt-hidden-case-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(root.join("sub").join(".Meridian")).unwrap();
+    let report = scan_for_hidden_state(&root, 100);
+    assert!(report.complete);
+    assert_eq!(report.hits.len(), 1);
+    assert!(
+        report.hits[0].ends_with("sub/.Meridian"),
+        "{:?}",
+        report.hits
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn isolated_merge_blocks_hidden_tree_supports_unchecked_target_and_enforces_worktree_lock() {
+    let base = std::env::temp_dir().join(format!(
+        "meridian-wt-isolated-merge-lock-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let repo_dir = base.join("repo");
+    let wt_root = base.join("wt-root");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&wt_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let git = crate::git::GitRunner::default();
+    git.run_ok(&repo_dir, ["init"]).unwrap();
+    git.run_ok(&repo_dir, ["config", "user.email", "t@example.invalid"])
+        .unwrap();
+    git.run_ok(&repo_dir, ["config", "user.name", "T"]).unwrap();
+    git.run_ok(&repo_dir, ["config", "commit.gpgsign", "false"])
+        .unwrap();
+    std::fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    git.run_ok(&repo_dir, ["add", "-A"]).unwrap();
+    git.run_ok(&repo_dir, ["commit", "-m", "init"]).unwrap();
+    git.run_ok(&repo_dir, ["branch", "-M", "main"]).unwrap();
+    // Switch repo HEAD onto another branch so `main` is un-checked-out.
+    git.run_ok(&repo_dir, ["checkout", "-b", "other"]).unwrap();
+
+    let cfg = WorktreeConfig {
+        root: wt_root.clone(),
+        data_dir: Some(data_dir.clone()),
+        ..Default::default()
+    };
+    let sup1 = WorktreeSupervisor::new(git.clone(), cfg.clone());
+    let req = os_studio_sdk::PrepareWorkspaceReq {
+        workspace_id: "ws-iso".into(),
+        root_path: repo_dir.clone(),
+        thread_id: "thr-1".into(),
+        role_id: "architect".into(),
+    };
+    let handle = sup1.prepare(&req).unwrap();
+    assert!(sup1.has_active_lock(&handle.handle_id));
+
+    // A competing supervisor pointing at the same data_dir sees active host lock on prepare.
+    let sup2 = WorktreeSupervisor::new(git.clone(), cfg);
+    let err = sup2.prepare(&req).unwrap_err();
+    assert_eq!(err.kind(), "conflict", "unexpected lock error: {err:?}");
+
+    // 1. Clean isolated merge into un-checked-out `main` updates `refs/heads/main` via CAS.
+    std::fs::write(handle.effective_cwd.join("feature.txt"), "ok\n").unwrap();
+    git.run_ok(&handle.effective_cwd, ["add", "-A"]).unwrap();
+    git.run_ok(&handle.effective_cwd, ["commit", "-m", "feat"])
+        .unwrap();
+    let main_before = git.rev_parse_verify(&repo_dir, "refs/heads/main").unwrap();
+    let report = sup1.merge(&handle.handle_id, "main").unwrap();
+    assert_eq!(report.before_commit, main_before);
+    assert_ne!(report.merged_commit, main_before);
+    assert_eq!(
+        git.rev_parse_verify(&repo_dir, "refs/heads/main").unwrap(),
+        report.merged_commit
+    );
+    assert_eq!(git.current_branch(&repo_dir).as_deref(), Some("other"));
+
+    // 2. Hidden `.Meridian` tree in candidate branch is blocked before touching `refs/heads/main`.
+    std::fs::create_dir_all(handle.effective_cwd.join("leak/.Meridian")).unwrap();
+    std::fs::write(
+        handle.effective_cwd.join("leak/.Meridian/state.json"),
+        "{}\n",
+    )
+    .unwrap();
+    git.run_ok(
+        &handle.effective_cwd,
+        ["add", "-f", "leak/.Meridian/state.json"],
+    )
+    .unwrap();
+    git.run_ok(&handle.effective_cwd, ["commit", "-m", "hidden"])
+        .unwrap();
+    let hidden_err = sup1.merge(&handle.handle_id, "main").unwrap_err();
+    assert_eq!(hidden_err.kind(), "path_violation");
+    assert_eq!(
+        git.rev_parse_verify(&repo_dir, "refs/heads/main").unwrap(),
+        report.merged_commit
+    );
+
+    let _ = sup1.release_all();
+    let _ = std::fs::remove_dir_all(&base);
+}

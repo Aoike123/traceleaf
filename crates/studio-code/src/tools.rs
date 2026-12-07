@@ -3,7 +3,7 @@
 //! Every path argument goes through [`crate::path_guard`] before any I/O happens, so
 //! `..`, UNC paths, NUL bytes and symlink escapes are rejected at the boundary.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use os_studio_sdk::{StudioSessionCtx, ToolDef};
@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use crate::diff::{DiffOptions, DiffScope};
 use crate::error::{CodeError, CodeResult};
 use crate::path_guard::{
-    FileParent, ReplaceTarget, assert_within_root, local_path, resolve_within_root, writable_path,
+    FileParent, ReplaceTarget, acquire_target_file_lock, assert_within_root, local_path,
+    resolve_within_root, writable_path,
 };
 use crate::pty::{PtySpawnSpec, default_shell};
 use crate::worktree::{ReleaseOutcome, WorktreeRecord};
@@ -278,6 +279,8 @@ impl ReadOutcome {
 }
 
 /// Reads a UTF-8 file (optionally sliced by line range and capped by bytes).
+///
+/// Enforces `max_bytes` during streaming reads before allocating full-file buffers.
 pub fn read_file(
     root: &Path,
     rel: &str,
@@ -285,43 +288,169 @@ pub fn read_file(
     end: Option<u64>,
     max_bytes: Option<u64>,
 ) -> CodeResult<ReadOutcome> {
+    let cap = match max_bytes {
+        Some(0) => {
+            return Err(CodeError::InvalidArgument(
+                "max_bytes must be at least 1".into(),
+            ));
+        }
+        Some(b) => usize::try_from(b).unwrap_or(usize::MAX),
+        None => DEFAULT_MAX_READ_BYTES,
+    };
+
     let (root, abs) = resolve_within_root(root, rel)?;
-    let mut bytes = Vec::new();
-    FileParent::new(&root, &abs, false)?
-        .open(crate::path_guard::FileAccess::Read)?
-        .read_to_end(&mut bytes)?;
-    if bytes.contains(&0) {
-        return Err(CodeError::InvalidArgument(format!(
-            "refusing to read binary file as text: {rel}"
-        )));
+    let file = FileParent::new(&root, &abs, false)?.open(crate::path_guard::FileAccess::Read)?;
+
+    let start_line = match start {
+        Some(0) | None => 1usize,
+        Some(s) => usize::try_from(s).unwrap_or(usize::MAX),
+    };
+    let end_line_opt = end.map(|e| usize::try_from(e).unwrap_or(usize::MAX).max(start_line));
+
+    if start_line == 1 && end_line_opt.is_none() {
+        let take_limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+        let mut reader = BufReader::new(file).take(take_limit);
+        let mut bytes = Vec::with_capacity(cap.min(64 * 1024));
+        reader.read_to_end(&mut bytes)?;
+        if bytes.contains(&0) {
+            return Err(CodeError::InvalidArgument(format!(
+                "refusing to read binary file as text: {rel}"
+            )));
+        }
+        let truncated = bytes.len() > cap;
+        if truncated {
+            bytes.truncate(cap);
+        }
+        let text = decode_utf8_bounded(&bytes, truncated);
+        let all: Vec<&str> = text.lines().collect();
+        let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
+        let mut content = all.join("\n");
+        if content.len() > cap {
+            content = truncate_utf8(&content, cap);
+        }
+        return Ok(ReadOutcome {
+            path: rel_display(&root, &abs),
+            content,
+            total_lines: total,
+            start_line: 1,
+            end_line: total,
+            truncated,
+        });
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    let all: Vec<&str> = text.lines().collect();
-    let total = all.len() as u32;
 
-    let start_line = start.unwrap_or(1).max(1) as usize;
-    let end_line = end.map(|e| e as usize).unwrap_or(all.len()).max(start_line);
-    let start_idx = start_line.saturating_sub(1).min(all.len());
-    let end_idx = end_line.min(all.len());
-    let mut content = all[start_idx..end_idx].join("\n");
-
-    let cap = max_bytes
-        .map(|b| b as usize)
-        .unwrap_or(DEFAULT_MAX_READ_BYTES);
+    let mut reader = BufReader::new(file);
+    let mut selected = Vec::with_capacity(cap.min(64 * 1024));
     let mut truncated = false;
-    if content.len() > cap {
-        content = truncate_utf8(&content, cap);
-        truncated = true;
+    let mut total_lines = 0usize;
+    let mut current_line = 0usize;
+    let mut line_has_bytes = false;
+    let mut first_selected = true;
+    let mut last_selected_line = 0usize;
+    let mut total_scanned = 0usize;
+    let scan_budget = cap.max(DEFAULT_MAX_READ_BYTES);
+
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if line_has_bytes {
+                total_lines = total_lines.saturating_add(1);
+            }
+            break;
+        }
+        if buf.contains(&0) {
+            return Err(CodeError::InvalidArgument(format!(
+                "refusing to read binary file as text: {rel}"
+            )));
+        }
+
+        let newline_pos = buf.iter().position(|&b| b == b'\n');
+        let consume_len = newline_pos.map_or(buf.len(), |idx| idx + 1);
+        total_scanned = total_scanned.saturating_add(consume_len);
+
+        let chunk = &buf[..consume_len];
+        let ended_line = newline_pos.is_some();
+        let content_chunk = if ended_line {
+            let trimmed = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+            trimmed.strip_suffix(b"\r").unwrap_or(trimmed)
+        } else {
+            chunk
+        };
+
+        if !line_has_bytes {
+            current_line = current_line.saturating_add(1);
+        }
+
+        let in_range =
+            current_line >= start_line && end_line_opt.is_none_or(|end| current_line <= end);
+        if in_range && !truncated {
+            if !line_has_bytes {
+                if !first_selected {
+                    if selected.len() < cap {
+                        selected.push(b'\n');
+                    } else {
+                        truncated = true;
+                    }
+                }
+                first_selected = false;
+                last_selected_line = current_line;
+            }
+            if !truncated && !content_chunk.is_empty() {
+                let remaining = cap.saturating_sub(selected.len());
+                if content_chunk.len() > remaining {
+                    selected.extend_from_slice(&content_chunk[..remaining]);
+                    truncated = true;
+                } else {
+                    selected.extend_from_slice(content_chunk);
+                }
+            }
+        }
+
+        line_has_bytes = !ended_line;
+        if ended_line {
+            total_lines = total_lines.saturating_add(1);
+        }
+        reader.consume(consume_len);
+
+        if (truncated || end_line_opt.is_some_and(|end| current_line >= end && ended_line))
+            && total_scanned > scan_budget
+        {
+            break;
+        }
     }
+
+    let content = decode_utf8_bounded(&selected, truncated);
+    let total_u32 = u32::try_from(total_lines).unwrap_or(u32::MAX);
+    let start_idx = start_line.saturating_sub(1).min(total_lines);
+    let end_idx = if last_selected_line > 0 {
+        last_selected_line.min(total_lines)
+    } else {
+        end_line_opt.unwrap_or(total_lines).min(total_lines)
+    };
 
     Ok(ReadOutcome {
         path: rel_display(&root, &abs),
         content,
-        total_lines: total,
-        start_line: start_idx as u32 + 1,
-        end_line: end_idx as u32,
+        total_lines: total_u32,
+        start_line: u32::try_from(start_idx.saturating_add(1)).unwrap_or(u32::MAX),
+        end_line: u32::try_from(end_idx).unwrap_or(u32::MAX),
         truncated,
     })
+}
+
+fn decode_utf8_bounded(bytes: &[u8], truncated: bool) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut end = bytes.len();
+    // Avoid emitting U+FFFD if `cap` split a trailing multi-byte UTF-8 sequence.
+    let min_start = end.saturating_sub(3);
+    while end > min_start {
+        if std::str::from_utf8(&bytes[min_start..end]).is_ok() {
+            break;
+        }
+        end -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 /// Result of `code_edit`.
@@ -357,7 +486,28 @@ pub fn edit_file(
     new: &str,
     replace_all: bool,
 ) -> CodeResult<EditOutcome> {
-    edit_file_with_hooks(
+    edit_file_in_locks_dir(
+        &os_core::locks::default_locks_dir(),
+        root,
+        rel,
+        old,
+        new,
+        replace_all,
+    )
+}
+
+/// Applies an exact-match search/replace edit guarded by a cross-process
+/// [`os_core::locks::HostFileLock`] inside `locks_dir`.
+pub fn edit_file_in_locks_dir(
+    locks_dir: &Path,
+    root: &Path,
+    rel: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> CodeResult<EditOutcome> {
+    edit_file_with_hooks_in(
+        locks_dir,
         root,
         rel,
         old,
@@ -368,7 +518,38 @@ pub fn edit_file(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn edit_file_with_hooks<W, H>(
+    root: &Path,
+    rel: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    write_fn: W,
+    pre_commit_hook: H,
+) -> CodeResult<EditOutcome>
+where
+    W: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    H: FnOnce(),
+{
+    edit_file_with_hooks_in(
+        &os_core::locks::default_locks_dir(),
+        root,
+        rel,
+        old,
+        new,
+        replace_all,
+        write_fn,
+        pre_commit_hook,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal test hook wrapper adding explicit locks_dir"
+)]
+pub(crate) fn edit_file_with_hooks_in<W, H>(
+    locks_dir: &Path,
     root: &Path,
     rel: &str,
     old: &str,
@@ -387,6 +568,7 @@ where
         ));
     }
     let (root, abs) = writable_path(root, rel)?;
+    let _file_lock = acquire_target_file_lock(locks_dir, &abs)?;
     let parent = FileParent::new(&root, &abs, false)?;
     let (mut file, expected_rev) =
         parent.open_with_revision(crate::path_guard::FileAccess::Edit)?;
@@ -457,7 +639,26 @@ pub fn write_file(
     content: &str,
     create_parents: bool,
 ) -> CodeResult<WriteOutcome> {
-    write_file_with_hooks(
+    write_file_in_locks_dir(
+        &os_core::locks::default_locks_dir(),
+        root,
+        rel,
+        content,
+        create_parents,
+    )
+}
+
+/// Creates or overwrites a file guarded by a cross-process
+/// [`os_core::locks::HostFileLock`] inside `locks_dir`.
+pub fn write_file_in_locks_dir(
+    locks_dir: &Path,
+    root: &Path,
+    rel: &str,
+    content: &str,
+    create_parents: bool,
+) -> CodeResult<WriteOutcome> {
+    write_file_with_hooks_in(
+        locks_dir,
         root,
         rel,
         content,
@@ -467,6 +668,7 @@ pub fn write_file(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn write_file_with_hooks<W, H>(
     root: &Path,
     rel: &str,
@@ -479,8 +681,43 @@ where
     W: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
     H: FnOnce(),
 {
+    write_file_with_hooks_in(
+        &os_core::locks::default_locks_dir(),
+        root,
+        rel,
+        content,
+        create_parents,
+        write_fn,
+        pre_commit_hook,
+    )
+}
+
+pub(crate) fn write_file_with_hooks_in<W, H>(
+    locks_dir: &Path,
+    root: &Path,
+    rel: &str,
+    content: &str,
+    create_parents: bool,
+    write_fn: W,
+    pre_commit_hook: H,
+) -> CodeResult<WriteOutcome>
+where
+    W: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    H: FnOnce(),
+{
     let (root, abs) = writable_path(root, rel)?;
+    let initial_lock = acquire_target_file_lock(locks_dir, &abs)?;
     let parent = FileParent::new(&root, &abs, create_parents)?;
+    let post_parent_lock = {
+        let leaf_lock_path = os_core::locks::lock_path_for_target(locks_dir, &abs)
+            .map_err(|e| CodeError::PathViolation(e.to_string()))?;
+        if leaf_lock_path != initial_lock.lock_path() {
+            Some(acquire_target_file_lock(locks_dir, &abs)?)
+        } else {
+            None
+        }
+    };
+    let _locks = (initial_lock, post_parent_lock);
     let (target, created) = match parent.inspect_existing() {
         Ok((file, revision)) => {
             drop(file);
@@ -543,10 +780,10 @@ pub fn shell_spec(
 pub fn diff_options(args: &Value) -> DiffOptions {
     let scope = DiffScope::parse(arg_str_opt(args, "scope").as_deref());
     let max_files = arg_u64(args, "max_files")
-        .map(|v| v as usize)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
         .unwrap_or(500);
     let max_hunk_bytes = arg_u64(args, "max_hunk_bytes")
-        .map(|v| v as usize)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
         .unwrap_or(200_000);
     DiffOptions {
         scope,

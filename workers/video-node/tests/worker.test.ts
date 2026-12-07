@@ -13,6 +13,11 @@ import {
   resolveSafeWorkspacePath,
 } from '../src/path-guard.ts';
 import {
+  assertLoopbackServeUrl,
+  chromiumOptions,
+  sanitizeChromiumArgs,
+} from '../src/host/export/remotion/runtime.ts';
+import {
   createRemotionExecutor,
   RenderOutputConflictError,
   RenderQueue,
@@ -313,9 +318,11 @@ const MP4_STAGED = Buffer.concat([
 ]);
 
 test('createRemotionExecutor passes { composition: doc } as inputProps to selectComposition and renderMedia', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-inputprops-'));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-inputprops-'));
+  const tmp = path.join(base, 'ws');
+  fs.mkdirSync(tmp, { recursive: true });
   try {
-    const bundleDir = createPrebuiltBundleDir(tmp);
+    const bundleDir = createPrebuiltBundleDir(base, 'host-bundle');
     fs.mkdirSync(path.join(tmp, 'assets'));
     fs.writeFileSync(path.join(tmp, 'assets', 'bg.png'), 'fixture');
     fs.writeFileSync(
@@ -364,12 +371,14 @@ test('createRemotionExecutor passes { composition: doc } as inputProps to select
     assert.deepEqual(renderedProps, selectedProps);
     assert.deepEqual(fs.readFileSync(path.join(tmp, 'out', 'main.mp4')), MP4_INPUTPROPS);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 
 test('one-shot document export applies dimensions and fractional fps to both renderer calls', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-export-options-'));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-export-options-'));
+  const root = path.join(base, 'ws');
+  fs.mkdirSync(root, { recursive: true });
   try {
     const doc = {
       ...compositionDocument, name: '片头 / Title',
@@ -381,7 +390,7 @@ test('one-shot document export applies dimensions and fractional fps to both ren
     const options = { width: 854, height: 480, fps: 23.976 };
     const inputProps = { composition: { ...doc, ...options } };
     const executor = createRemotionExecutor({
-      resolveBundle: async () => createPrebuiltBundleDir(root),
+      resolveBundle: async () => createPrebuiltBundleDir(base, 'host-bundle'),
       loadRenderer: async () => ({
         selectComposition: async (args) => {
           assert.equal(args.id, 'Main');
@@ -404,7 +413,7 @@ test('one-shot document export applies dimensions and fractional fps to both ren
     assert.equal(result.ok, true, result.error);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'main.composition.json'), 'utf8')), doc);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 
@@ -433,9 +442,16 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
   const staging = path.join(base, '.meridian', 'render-staging', 'job_stage', 'job_stage.mp4.tmp');
   fs.mkdirSync(ws, { recursive: true });
   try {
-    createPrebuiltBundleDir(ws);
+    const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+    const doc = {
+      ...compositionDocument,
+      sources: { title: { kind: 'text', text: 'Stage' } },
+      layers: [{ id: 'title', name: 'Title', time: { start: 0, duration: 1 }, source: 'title' }],
+      duration: 1,
+    };
+    fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(doc));
     const executor = createRemotionExecutor({
-      resolveBundle: async () => path.join(ws, 'dist-bundle'),
+      resolveBundle: async () => hostBundle,
       loadRenderer: async () => ({
         selectComposition: async ({ id }) => ({
           id,
@@ -447,7 +463,7 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
         renderMedia: async ({ outputLocation, codec, composition }) => {
           assert.equal(path.extname(outputLocation), '.mov');
           assert.equal(codec, 'prores');
-          assert.deepEqual(composition, { id: 'dist-bundle', width: 640, height: 720, fps: 24, durationInFrames: 24 });
+          assert.deepEqual(composition, { id: 'Main', width: 640, height: 1080, fps: 24, durationInFrames: 24 });
           fs.writeFileSync(outputLocation, MP4_STAGED);
         },
       }),
@@ -458,7 +474,7 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
         job_id: 'job_stage',
         workspace_id: 'ws_stage',
         root_path: ws,
-        composition_id: 'dist-bundle',
+        composition_id: 'main',
         output_rel_path: 'out/final.mp4',
         staging_output_path: staging,
         width: 640, fps: 24, format: 'mov',
@@ -466,7 +482,7 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
       { executor },
     );
     assert.equal(res.protocol_version, 1);
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, true, res.error);
     assert.equal(res.job?.status, 'completed');
     assert.equal(res.job?.output_path, staging);
     const stat = fs.lstatSync(staging);
@@ -519,7 +535,14 @@ test('one-shot runner subprocess exits cleanly with a single protocol_version 1 
   const staging = path.join(base, 'staging', 'ren_cli_stage', 'cli.mp4.tmp');
   fs.mkdirSync(ws, { recursive: true });
   try {
-    createPrebuiltBundleDir(ws);
+    const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+    const doc = {
+      ...compositionDocument,
+      sources: { title: { kind: 'text', text: 'CLI' } },
+      layers: [{ id: 'title', name: 'Title', time: { start: 0, duration: 3 }, source: 'title' }],
+      duration: 3,
+    };
+    fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(doc));
     const hookPath = path.join(base, 'remotion-fixture-hook.mjs');
     fs.writeFileSync(
       hookPath,
@@ -561,14 +584,18 @@ test('one-shot runner subprocess exits cleanly with a single protocol_version 1 
       job_id: 'ren_cli_stage',
       workspace_id: 'ws_cli',
       root_path: ws,
-      composition_id: 'dist-bundle',
+      composition_id: 'main',
       output_rel_path: 'exports/cli-final.mp4',
       staging_output_path: staging,
     });
     const child = spawn(
       process.execPath,
       ['--import', pathToFileURL(hookPath).href, RUNNER_ENTRY, '--request', requestJson],
-      { cwd: WORKER_ROOT, stdio: ['pipe', 'pipe', 'pipe'] },
+      {
+        cwd: WORKER_ROOT,
+        env: { ...process.env, VW_REMOTION_BUNDLE: hostBundle },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
     );
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -644,17 +671,27 @@ test('RenderQueue clamps concurrency to 1..=2 and caps peak active jobs without 
 });
 
 test('RenderQueue reports a descriptive failure when the renderer is absent', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-remotion-'));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-remotion-'));
+  const tmp = path.join(base, 'ws');
+  fs.mkdirSync(tmp, { recursive: true });
   try {
-    createPrebuiltBundleDir(tmp);
+    const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+    const doc = {
+      ...compositionDocument,
+      sources: { title: { kind: 'text', text: 'Absent' } },
+      layers: [{ id: 'title', name: 'Title', time: { start: 0, duration: 2 }, source: 'title' }],
+      duration: 2,
+    };
+    fs.writeFileSync(path.join(tmp, 'main.composition.json'), JSON.stringify(doc));
     const queue = new RenderQueue(2, createRemotionExecutor({
+      resolveBundle: async () => hostBundle,
       loadRenderer: async () => { throw new Error('fixture: missing renderer'); },
     }));
     const { completion } = queue.enqueue({
       job_id: 'ren_real_runtime',
       workspace_id: 'ws_rt',
       root_path: tmp,
-      composition_id: 'dist-bundle',
+      composition_id: 'main',
       output_rel_path: 'out/final.mp4',
     });
     const finalRecord = await completion;
@@ -662,7 +699,7 @@ test('RenderQueue reports a descriptive failure when the renderer is absent', as
     assert.ok(finalRecord.error && finalRecord.error.includes('@remotion/renderer'));
     assert.notEqual(finalRecord.error, 'remotion_renderer_not_attached');
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 
@@ -681,7 +718,14 @@ test('Gate 4: export path validation blocks symlinks escaping root and TOCTOU pa
   fs.symlinkSync(path.join(ws, '.meridian'), path.join(ws, 'exports', 'hidden-meridian'), dirLinkType);
   fs.symlinkSync(path.join(ws, '.vw'), path.join(ws, 'exports', 'hidden-vw'), dirLinkType);
 
-  createPrebuiltBundleDir(ws, 'dist-bundle');
+  const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+  const doc = {
+    ...compositionDocument,
+    sources: { title: { kind: 'text', text: 'TOCTOU' } },
+    layers: [{ id: 'title', name: 'Title', time: { start: 0, duration: 1 }, source: 'title' }],
+    duration: 1,
+  };
+  fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(doc));
 
   try {
     const queue = new RenderQueue(2);
@@ -703,7 +747,7 @@ test('Gate 4: export path validation blocks symlinks escaping root and TOCTOU pa
 
     let renderMediaCalled = false;
     const toctouExecutor = createRemotionExecutor({
-      resolveBundle: async () => path.join(ws, 'dist-bundle'),
+      resolveBundle: async () => hostBundle,
       loadRenderer: async () => ({
         selectComposition: async ({ id }) => {
           const toctouParent = path.join(ws, 'toctou-out');
@@ -728,7 +772,7 @@ test('Gate 4: export path validation blocks symlinks escaping root and TOCTOU pa
       job_id: 'ren_toctou',
       workspace_id: 'ws_sym',
       root_path: ws,
-      composition_id: 'dist-bundle',
+      composition_id: 'main',
       output_rel_path: 'toctou-out/film.mp4',
     });
     const toctouResult = await completion;
@@ -855,7 +899,14 @@ test('remotion executor rejects non-per-job staging paths and invalid rendered c
   const ws = path.join(base, 'ws');
   fs.mkdirSync(ws, { recursive: true });
   try {
-    createPrebuiltBundleDir(ws);
+    const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+    const doc = {
+      ...compositionDocument,
+      sources: { title: { kind: 'text', text: 'Hdr' } },
+      layers: [{ id: 'title', name: 'Title', time: { start: 0, duration: 1 }, source: 'title' }],
+      duration: 1,
+    };
+    fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(doc));
 
     // Staging outside a per-job private subdir is rejected.
     const sharedStaging = await runOneShotExport({
@@ -863,7 +914,7 @@ test('remotion executor rejects non-per-job staging paths and invalid rendered c
       job_id: 'job_priv',
       workspace_id: 'ws_priv',
       root_path: ws,
-      composition_id: 'dist-bundle',
+      composition_id: 'main',
       output_rel_path: 'out/final.mp4',
       staging_output_path: path.join(base, 'shared', 'job_priv.mp4'),
     });
@@ -872,7 +923,7 @@ test('remotion executor rejects non-per-job staging paths and invalid rendered c
 
     // Non-container garbage bytes are rejected by container header validation.
     const garbageExecutor = createRemotionExecutor({
-      resolveBundle: async () => path.join(ws, 'dist-bundle'),
+      resolveBundle: async () => hostBundle,
       loadRenderer: async () => ({
         selectComposition: async ({ id }) => ({
           id,
@@ -892,13 +943,91 @@ test('remotion executor rejects non-per-job staging paths and invalid rendered c
         job_id: 'job_bad_hdr',
         workspace_id: 'ws_bad_hdr',
         root_path: ws,
-        composition_id: 'dist-bundle',
+        composition_id: 'main',
         output_rel_path: 'out/bad.mp4',
       },
       { executor: garbageExecutor },
     );
     assert.equal(invalidMedia.ok, false);
     assert.ok(invalidMedia.error && invalidMedia.error.includes('ISO BMFF'));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('worker rejects workspace-local JS bundles by default and hardens Chromium flags and serveUrl origins', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-sandbox-sec-'));
+  const ws = path.join(base, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  try {
+    // 1. Chromium options and arg sanitization strip --no-sandbox / disable-web-security and lock host rules to loopback.
+    const opts = chromiumOptions('http://127.0.0.1:43210');
+    assert.equal(opts.ignoreCertificateErrors, false);
+    assert.equal(opts.enableMultiProcessOnLinux, true);
+    assert.equal(opts.disableWebSecurity, false);
+    assert.equal(opts.allowFileAccessFromFiles, false);
+    assert.ok(opts.hostResolverRules?.includes('MAP * ~NOTFOUND'));
+    assert.ok(opts.hostResolverRules?.includes('EXCLUDE 127.0.0.1'));
+
+    const sanitized = sanitizeChromiumArgs(
+      ['--no-sandbox', '--disable-web-security', '--allow-file-access-from-files', '--headless=new'],
+      'http://127.0.0.1:43210',
+    );
+    assert.equal(sanitized.some((a) => a.includes('--no-sandbox')), false);
+    assert.equal(sanitized.some((a) => a.includes('--disable-web-security')), false);
+    assert.equal(sanitized.some((a) => a.includes('--allow-file-access-from-files')), false);
+    assert.ok(sanitized.includes('--headless=new'));
+    assert.ok(sanitized.some((a) => a.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')));
+
+    assert.throws(() => assertLoopbackServeUrl('https://evil.example.com/bundle'), /non-loopback/);
+    assert.throws(() => assertLoopbackServeUrl('file:///etc/passwd'), /disallowed serveUrl protocol/);
+    assert.ok(assertLoopbackServeUrl('http://127.0.0.1:3000/index.html'));
+
+    // 2. Project-local executable entries / bundles inside ws are rejected by default.
+    const wsBundle = createPrebuiltBundleDir(ws, 'dist-bundle');
+    const rejectedBundleExec = createRemotionExecutor({
+      loadRenderer: async () => ({
+        selectComposition: async ({ id }) => ({ id, width: 1280, height: 720, fps: 30, durationInFrames: 30 }),
+        renderMedia: async () => {},
+      }),
+    });
+    const queue = new RenderQueue(1, rejectedBundleExec);
+    const { completion: c1 } = queue.enqueue({
+      job_id: 'job_reject_ws_bundle',
+      workspace_id: 'ws_sec',
+      root_path: ws,
+      composition_id: 'dist-bundle',
+      output_rel_path: 'out/evil.mp4',
+    });
+    const r1 = await c1;
+    assert.equal(r1.status, 'failed');
+    assert.ok(r1.error?.includes('Untrusted project executable'));
+
+    // Even with main.composition.json, a bundle path pointing inside ws is rejected unless explicitly authorized.
+    const doc = {
+      ...compositionDocument,
+      sources: { title: { kind: 'text', text: 'Sec' } },
+      layers: [{ id: 'title', name: 'Title', time: { start: 0, duration: 1 }, source: 'title' }],
+      duration: 1,
+    };
+    fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(doc));
+    const insideBundleExecutor = createRemotionExecutor({
+      resolveBundle: async () => wsBundle,
+      loadRenderer: async () => ({
+        selectComposition: async ({ id }) => ({ id, width: 1280, height: 720, fps: 30, durationInFrames: 30 }),
+        renderMedia: async () => {},
+      }),
+    });
+    const { completion: c2 } = new RenderQueue(1, insideBundleExecutor).enqueue({
+      job_id: 'job_reject_inside_bundle',
+      workspace_id: 'ws_sec',
+      root_path: ws,
+      composition_id: 'main',
+      output_rel_path: 'out/evil2.mp4',
+    });
+    const r2 = await c2;
+    assert.equal(r2.status, 'failed');
+    assert.ok(r2.error?.includes('inside project workspace'));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
