@@ -139,8 +139,10 @@ fn v1_body(input: &Input<'_>, raw: &Value) -> Result<Value, DriverError> {
     if subject {
         body["subject_reference"] =
             json!([{"type":"character","image":[input_url(&refs(raw)[0])?]}]);
-        body.as_object_mut().unwrap().remove("duration");
-        body.as_object_mut().unwrap().remove("resolution");
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("duration");
+            obj.remove("resolution");
+        }
         return Ok(body);
     }
     if let Some(want) = a["resolution"].as_str() {
@@ -323,7 +325,9 @@ async fn speech(http: &HttpClient, input: &Input<'_>) -> Result<MediaDriverResul
     let a = &input.args;
     let text = required(a, "text")?;
     let mut body = input.options.clone();
-    let opts = body.as_object_mut().unwrap();
+    let opts = body
+        .as_object_mut()
+        .ok_or_else(|| DriverError::permanent("provider options must be an object"))?;
     let asynchronous = opts
         .remove("async")
         .and_then(|v| v.as_bool())
@@ -364,14 +368,14 @@ async fn speech(http: &HttpClient, input: &Input<'_>) -> Result<MediaDriverResul
     body["text"] = text.into();
     body["voice_setting"] = voice;
     if asynchronous {
-        body.as_object_mut().unwrap().remove("stream");
-        body.as_object_mut().unwrap().remove("output_format");
-        if let Some(n) = audio.as_object_mut().unwrap().remove("sample_rate") {
-            audio
-                .as_object_mut()
-                .unwrap()
-                .entry("audio_sample_rate")
-                .or_insert(n);
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("stream");
+            obj.remove("output_format");
+        }
+        if let Some(audio_obj) = audio.as_object_mut()
+            && let Some(n) = audio_obj.remove("sample_rate")
+        {
+            audio_obj.entry("audio_sample_rate").or_insert(n);
         }
     } else {
         body["stream"] = false.into();

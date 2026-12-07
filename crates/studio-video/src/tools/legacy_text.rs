@@ -126,8 +126,10 @@ pub(super) fn sanitize(s: &str) -> (String, bool) {
             out.push_str(&s[start..i]);
             i += n;
             start = i;
+        } else if let Some(ch) = s[i..].chars().next() {
+            i += ch.len_utf8();
         } else {
-            i += s[i..].chars().next().unwrap().len_utf8();
+            break;
         }
     }
     if start == 0 {

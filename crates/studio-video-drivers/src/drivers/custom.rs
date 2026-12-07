@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 /// respectively. The response mapping is also applied to status replies.
 #[derive(Default)]
 pub struct CustomDriver {
-    pub request_transform: Option<Transform>,
-    pub response_transform: Option<Transform>,
+    pub(crate) request_transform: Option<Transform>,
+    pub(crate) response_transform: Option<Transform>,
 }
 
 pub(super) static GATEWAY: CustomDriver = CustomDriver {
@@ -113,7 +113,9 @@ impl MediaDriver for CustomDriver {
     ) -> Result<MediaDriverResult, DriverError> {
         let options = request.options("custom")?;
         let mut args = request.args.clone();
-        let fields = args.as_object_mut().expect("validated args");
+        let fields = args
+            .as_object_mut()
+            .ok_or_else(|| DriverError::permanent("args must be an object"))?;
         for key in ["options", "providerOptions", "strictParameters"] {
             fields.remove(key);
         }
@@ -147,7 +149,9 @@ impl MediaDriver for CustomDriver {
             super::openai_compat::validate_voice_options(&args, false)?;
             if let Some(sample) = args.get("voice").cloned() {
                 let (mime, bytes, text) = super::openai_compat::managed_voice(&sample)?;
-                args.as_object_mut().unwrap().remove("voice");
+                if let Some(obj) = args.as_object_mut() {
+                    obj.remove("voice");
+                }
                 args["references"] = json!([{"audio_base64":crate::base64_util::encode(&bytes),"transcript":text,"mime":mime}]);
             }
         }

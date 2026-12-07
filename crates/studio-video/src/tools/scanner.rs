@@ -90,13 +90,10 @@ pub(super) fn walk_files(
         if meta.is_dir() && stack.len() <= max_depth {
             let children = names(&path);
             stack.push((path, children.into_iter()));
-        } else if meta.is_file() {
-            files.push(
-                path.strip_prefix(dir)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(dir)
+        {
+            files.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
     (files, false)

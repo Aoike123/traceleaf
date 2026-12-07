@@ -19,7 +19,9 @@ fn physical_path(path: &Path) -> std::io::Result<PathBuf> {
     for parent in absolute.ancestors() {
         match fs::canonicalize(parent) {
             Ok(mut base) => {
-                let suffix = absolute.strip_prefix(parent).expect("ancestor of path");
+                let Ok(suffix) = absolute.strip_prefix(parent) else {
+                    continue;
+                };
                 if !suffix.as_os_str().is_empty() {
                     base.push(suffix);
                 }

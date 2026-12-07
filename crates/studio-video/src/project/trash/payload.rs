@@ -102,7 +102,13 @@ pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
         }
         let wide = |p: &Path| {
             // Canonicalize only the parent: the leaf may itself be a link.
-            let path = fs::canonicalize(p.parent().unwrap())?.join(p.file_name().unwrap());
+            let parent = p
+                .parent()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+            let file_name = p.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path has no file name")
+            })?;
+            let path = fs::canonicalize(parent)?.join(file_name);
             Ok::<Vec<u16>, io::Error>(path.as_os_str().encode_wide().chain(Some(0)).collect())
         };
         let (src, dst) = (wide(src)?, wide(dst)?);
@@ -185,7 +191,9 @@ pub(super) fn check_destination(dst: &Path, overwrite: bool) -> Result<(), Trash
 }
 
 fn publish(src: &Path, dst: &Path, overwrite: bool) -> Result<(), TrashError> {
-    let parent = dst.parent().unwrap();
+    let parent = dst
+        .parent()
+        .ok_or_else(|| TrashError::UnsafePath(dst.display().to_string()))?;
     let _parent = VerifiedDir::open(parent)?;
     check_destination(dst, overwrite)?;
     // Windows cannot rename a file over a directory junction. Move the link
@@ -239,14 +247,20 @@ pub(super) fn copy_across_volumes(
     overwrite: bool,
 ) -> Result<(), TrashError> {
     check_destination(dst, overwrite)?;
-    let stage = StagingDir::new(dst.parent().unwrap())?;
+    let dst_parent = dst
+        .parent()
+        .ok_or_else(|| TrashError::UnsafePath(dst.display().to_string()))?;
+    let stage = StagingDir::new(dst_parent)?;
     let copy = stage.path.join("payload");
     let original =
         file_identity(src)?.ok_or_else(|| TrashError::NotFound(src.display().to_string()))?;
     copy_payload(src, &copy)?;
     // Unlinking a directory recursively could fail halfway. Detach the
     // complete original with a same-volume rename before publishing the copy.
-    let source_stage = StagingDir::new(src.parent().unwrap())?;
+    let src_parent = src
+        .parent()
+        .ok_or_else(|| TrashError::UnsafePath(src.display().to_string()))?;
+    let source_stage = StagingDir::new(src_parent)?;
     let saved = source_stage.path.join("original");
     if file_identity(src)? != Some(original) {
         return Err(TrashError::Conflict(format!(

@@ -144,7 +144,7 @@ pub struct HttpClient {
     client: Client,
     credentials: Credentials,
     config: HttpConfig,
-    pub provider: ProviderSettings,
+    pub(crate) provider: ProviderSettings,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -315,7 +315,7 @@ impl HttpClient {
         }
         let mut url = self.endpoint(path);
         url.path_segments_mut()
-            .expect("HTTP URL")
+            .map_err(|_| DriverError::permanent("provider base URL cannot accept path segments"))?
             .pop_if_empty()
             .extend(segments);
         Ok(url)

@@ -80,7 +80,9 @@ impl<'a> Input<'a> {
                 || raw.as_str() == Some("")
                 || raw.as_array().is_some_and(Vec::is_empty)
             {
-                args.as_object_mut().unwrap().remove(key);
+                if let Some(obj) = args.as_object_mut() {
+                    obj.remove(key);
+                }
                 continue;
             }
             let rule = profile.and_then(|p| p.rule(key));
@@ -141,8 +143,8 @@ impl<'a> Input<'a> {
             }
             if let Some(v) = applied {
                 args[key] = v;
-            } else {
-                args.as_object_mut().unwrap().remove(key);
+            } else if let Some(obj) = args.as_object_mut() {
+                obj.remove(key);
             }
         }
         Ok(Self {
@@ -493,7 +495,9 @@ pub(super) fn model_input(
                 _ => None,
             })
             .ok_or_else(|| DriverError::permanent("model has no reference audio field"))?;
-            body.as_object_mut().unwrap().remove("voice");
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("voice");
+            }
             body[field] = format!("data:{mime};base64,{}", base64_util::encode(&bytes)).into();
             for field in ["ref_text", "reference_text", "prompt_text"] {
                 if (has(field) || field == "ref_text" && input.model == "fal-ai/f5-tts")

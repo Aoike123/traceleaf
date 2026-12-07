@@ -134,7 +134,9 @@ async fn video(http: &HttpClient, input: &Input<'_>) -> Result<MediaDriverResult
         {
             return Err(DriverError::permanent("invalid frame count for model"));
         }
-        body.as_object_mut().unwrap().remove("duration");
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("duration");
+        }
     }
     if body["draft"] == true {
         if !is25 || body.get("resolution").is_some_and(|v| v != "480p") {

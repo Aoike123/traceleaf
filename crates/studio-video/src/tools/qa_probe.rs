@@ -54,7 +54,10 @@ impl ProbeCommandRunner for SystemFfprobe {
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         let mut child = cmd.spawn()?;
-        let stdout = child.stdout.take().unwrap();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("ffprobe stdout pipe unavailable"))?;
         let reader = std::thread::spawn(move || {
             let mut bytes = Vec::new();
             stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
@@ -264,14 +267,19 @@ fn sidecar(media: &Path, opts: &QaProbeOptions) -> Result<Option<QaFields>> {
 }
 
 fn be32(buf: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(
-        buf.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
 }
 fn be64(buf: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(
-        buf.get(offset..offset + 8)?.try_into().ok()?,
-    ))
+    let end = offset.checked_add(8)?;
+    let bytes: [u8; 8] = buf.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+fn le32(buf: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 // A child only ever sees its own payload. Malformed, extended and zero-sized boxes
@@ -285,7 +293,7 @@ fn boxes(mut buf: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
             n => (n as usize, 8),
         };
         let payload = buf.get(header..size)?;
-        buf = &buf[size..];
+        buf = buf.get(size..).unwrap_or_default();
         Some((tag, payload))
     })
 }
@@ -351,19 +359,29 @@ fn wave(buf: &[u8]) -> QaFields {
     let (mut byte_rate, mut data_size) = (0, 0);
     let mut chunks = &buf[12..];
     while chunks.len() >= 8 {
-        let size = u32::from_le_bytes(chunks[4..8].try_into().unwrap());
-        match &chunks[..4] {
-            b"fmt " if size >= 16 && chunks.len() >= 24 => {
-                byte_rate = u32::from_le_bytes(chunks[16..20].try_into().unwrap())
+        let Some(tag) = chunks.get(..4) else {
+            break;
+        };
+        let Some(size) = le32(chunks, 4) else {
+            break;
+        };
+        match tag {
+            b"fmt " if size >= 16 => {
+                if let Some(rate) = le32(chunks, 16) {
+                    byte_rate = rate;
+                }
             }
             b"data" => data_size = size,
             _ => (),
         }
         let advance = 8 + u64::from(size) + u64::from(size % 2);
-        if advance > chunks.len() as u64 {
+        let Some(next) = usize::try_from(advance)
+            .ok()
+            .and_then(|offset| chunks.get(offset..))
+        else {
             break;
-        }
-        chunks = &chunks[advance as usize..];
+        };
+        chunks = next;
     }
     QaFields {
         duration_sec: (byte_rate > 0 && data_size > 0)

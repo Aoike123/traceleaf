@@ -80,7 +80,10 @@ fn install_index<T>(
     install: &impl Fn(&Path, &Path) -> std::io::Result<()>,
     next: impl FnOnce() -> Result<T, TrashError>,
 ) -> Result<T, TrashError> {
-    let staged = stage.path.join(target.file_name().unwrap());
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| TrashError::UnsafePath(target.display().to_string()))?;
+    let staged = stage.path.join(file_name);
     let backup = staged.with_extension("previous");
     let existed = match fs::copy(target, &backup) {
         Ok(_) => true,
@@ -550,12 +553,18 @@ impl ManagedTrashStore {
             .iter()
             .position(|e| e.id == id)
             .ok_or_else(|| TrashError::NotFound(id.to_string()))?;
-        let entry = ledger.items[pos].clone();
+        let entry = ledger.items.remove(pos);
 
         let rel = normalize_rel_posix(&entry.relative_path)?;
         let relative = checked_spelling(Path::new(&rel))?;
-        let parent = resolve_workspace_parent(&self.project_root, relative.parent().unwrap())?;
-        let dest = parent.join(relative.file_name().unwrap());
+        let rel_parent = relative
+            .parent()
+            .ok_or_else(|| TrashError::UnsafePath(rel.clone()))?;
+        let file_name = relative
+            .file_name()
+            .ok_or_else(|| TrashError::UnsafePath(rel.clone()))?;
+        let parent = resolve_workspace_parent(&self.project_root, rel_parent)?;
+        let dest = parent.join(file_name);
         check_destination(&dest, overwrite)?;
 
         let payload_src = self.payload_dir().join(&entry.id);
@@ -569,7 +578,6 @@ impl ManagedTrashStore {
         }
         no_symlinks(&parent)?;
         fs::create_dir_all(&parent)?;
-        ledger.items.remove(pos);
         let stage = StagingDir::new(&self.state_dir)?;
         atomic_write_json(&stage.path.join(TRASH_META_FILE), &ledger)?;
         install_index(

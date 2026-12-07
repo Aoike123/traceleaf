@@ -8,12 +8,14 @@
 //! use serde_json::json;
 //!
 //! # async fn generate(credentials: Credentials) -> Result<(), DriverError> {
-//! let driver = driver_by_id("replicate").unwrap();
+//! let driver = driver_by_id("replicate")
+//!     .ok_or_else(|| DriverError::Permanent { message: "missing replicate driver".into() })?;
 //! let http = HttpClient::new(driver.default_base_url(Operation::Image), credentials, Default::default())?;
 //! let request = MediaDriverRequest::new(Operation::Image, json!({"prompt": "A blue heron"}));
 //! let result = driver.submit(&http, &request).await?;
-//! if !result.state.terminal() {
-//!     let job = result.remote_job(request.operation).unwrap();
+//! if !result.state.terminal()
+//!     && let Some(job) = result.remote_job(request.operation)
+//! {
 //!     let completed = driver.wait(&http, &job).await?;
 //!     assert!(completed.state.terminal());
 //! }

@@ -31,9 +31,9 @@ pub enum ExecutionMode {
 /// Rust bridge for the Video Studio.
 pub struct VideoStudioBridge {
     /// Worker configuration (node binary, entry point, render limit).
-    pub config: VideoWorkerConfig,
+    pub(crate) config: VideoWorkerConfig,
     /// Dedicated `Semaphore(1..=2)` isolating Remotion MP4 exports.
-    pub render_gate: Arc<RenderGate>,
+    pub(crate) render_gate: Arc<RenderGate>,
     roots: RegisteredProjectRoots,
     jobs: RenderJobs,
 }
@@ -86,6 +86,11 @@ impl VideoStudioBridge {
     /// Always [`ExecutionMode::Native`].
     pub fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Native
+    }
+
+    /// Host worker configuration for this bridge.
+    pub fn config(&self) -> &VideoWorkerConfig {
+        &self.config
     }
 
     fn register_root(&self, root: &Path) -> Result<(), StudioError> {
@@ -224,8 +229,10 @@ impl VideoStudioBridge {
         let payload = match kind {
             ToolKind::Drivers => json!({"drivers": native::drivers()}),
             ToolKind::Status => {
-                let id = call.arguments["job_id"]
-                    .as_str()
+                let id = call
+                    .arguments
+                    .get("job_id")
+                    .and_then(Value::as_str)
                     .filter(|id| !id.is_empty());
                 let status = self.jobs.status(id, &self.render_gate, Some(workspace_id));
                 if id.is_some() {
@@ -235,8 +242,9 @@ impl VideoStudioBridge {
                 }
             }
             ToolKind::Cancel => {
-                let id = call.arguments["job_id"].as_str().expect("validated job_id");
-                let job = self.jobs.cancel(Some(workspace_id), id).await?;
+                let id =
+                    tools::arg_str(&call.arguments, "job_id").map_err(StudioError::Validation)?;
+                let job = self.jobs.cancel(Some(workspace_id), &id).await?;
                 json!({"job": job, "stats": self.render_gate.stats()})
             }
             ToolKind::Render => {
