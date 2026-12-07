@@ -1,11 +1,13 @@
-//! Thread-safe in-process path lock table (`TargetLockMap`) and atomic temp+rename storage helpers.
+//! Thread-safe and cross-process path lock table (`TargetLockMap`) and atomic storage helpers.
+
+// Rust guideline compliant 2026-10-09
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
@@ -13,25 +15,83 @@ use thiserror::Error;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+fn append_normalized_suffix(mut base: PathBuf, suffix: &Path) -> Result<PathBuf, StoreError> {
+    for component in suffix.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(seg) => base.push(seg),
+            Component::ParentDir => {
+                if !base.pop() {
+                    return Err(StoreError::InvalidPath(
+                        "target path escapes filesystem root".to_string(),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(base)
+}
+
 /// Keeps the same canonical spelling before and after a storage file is created.
-fn physical_path(path: &Path) -> std::io::Result<PathBuf> {
+fn physical_path(path: &Path) -> Result<PathBuf, StoreError> {
     let absolute = std::path::absolute(path)?;
     for parent in absolute.ancestors() {
         match fs::canonicalize(parent) {
-            Ok(mut base) => {
+            Ok(base) => {
                 let Ok(suffix) = absolute.strip_prefix(parent) else {
                     continue;
                 };
-                if !suffix.as_os_str().is_empty() {
-                    base.push(suffix);
+                if suffix.as_os_str().is_empty() {
+                    return Ok(base);
                 }
-                return Ok(base);
+                return append_normalized_suffix(base, suffix);
             }
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(StoreError::Io(e)),
         }
     }
-    Err(ErrorKind::NotFound.into())
+    Err(StoreError::Io(ErrorKind::NotFound.into()))
+}
+
+fn canonical_parent_and_name(resolved: &Path) -> Result<(PathBuf, String), StoreError> {
+    let parent = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| StoreError::InvalidPath(resolved.display().to_string()))?;
+    let file_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| StoreError::InvalidPath(resolved.display().to_string()))?;
+    Ok((parent.to_path_buf(), file_name.to_string()))
+}
+
+fn lock_file_path(resolved: &Path) -> Result<(PathBuf, PathBuf), StoreError> {
+    let (parent, file_name) = canonical_parent_and_name(resolved)?;
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+    Ok((parent, lock_path))
+}
+
+#[cfg(windows)]
+fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    match handle.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
+    File::open(dir)?.sync_all()
 }
 
 #[derive(Debug, Error)]
@@ -51,28 +111,56 @@ pub enum StoreError {
 }
 
 #[derive(Default)]
+struct LockState {
+    readers: usize,
+    writer: bool,
+}
+
+#[derive(Default)]
 struct LockSlot {
-    locked: Mutex<bool>,
+    state: Mutex<LockState>,
     cvar: Condvar,
+}
+
+struct SlotLockGuard {
+    slot: Arc<LockSlot>,
+    exclusive: bool,
+}
+
+impl Drop for SlotLockGuard {
+    fn drop(&mut self) {
+        let mut state = match self.slot.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.exclusive {
+            state.writer = false;
+            self.slot.cvar.notify_all();
+        } else {
+            state.readers = state.readers.saturating_sub(1);
+            if state.readers == 0 {
+                self.slot.cvar.notify_all();
+            }
+        }
+    }
+}
+
+struct AdvisoryFileLock(File);
+
+impl Drop for AdvisoryFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// RAII guard for an acquired per-path lock in [`TargetLockMap`].
 pub struct TargetLockGuard {
-    slot: Arc<LockSlot>,
+    // Field drop order is significant: release OS lock before waking in-process waiters.
+    _file_lock: Option<AdvisoryFileLock>,
+    _slot_guard: SlotLockGuard,
 }
 
-impl Drop for TargetLockGuard {
-    fn drop(&mut self) {
-        let mut guard = match self.slot.locked.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = false;
-        self.slot.cvar.notify_one();
-    }
-}
-
-/// Thread-safe in-process lock table keyed by normalized filesystem path.
+/// Thread-safe and cross-process lock table keyed by normalized filesystem path.
 #[derive(Clone, Default)]
 pub struct TargetLockMap {
     slots: Arc<Mutex<HashMap<String, Weak<LockSlot>>>>,
@@ -87,10 +175,12 @@ impl std::fmt::Debug for TargetLockMap {
 }
 
 impl TargetLockMap {
+    /// Creates an empty [`TargetLockMap`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns the number of currently active in-process lock slots.
     pub fn active_count(&self) -> usize {
         let guard = match self.slots.lock() {
             Ok(g) => g,
@@ -99,66 +189,176 @@ impl TargetLockMap {
         guard.values().filter(|w| w.strong_count() > 0).count()
     }
 
-    fn normalize_key(path: &Path) -> Result<String, StoreError> {
+    fn key_from_resolved(resolved: &Path) -> String {
+        let raw = resolved.to_string_lossy();
+        #[cfg(windows)]
+        {
+            raw.replace('/', "\\").to_lowercase()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            raw.to_lowercase()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            raw.into_owned()
+        }
+    }
+
+    fn resolve_path_and_key(path: &Path) -> Result<(PathBuf, String), StoreError> {
         if path.as_os_str().is_empty() {
             return Err(StoreError::InvalidPath("empty target path".to_string()));
         }
         let resolved = physical_path(path)?;
-        let raw = resolved.to_string_lossy();
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        {
-            Ok(raw.to_lowercase())
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            Ok(raw.into_owned())
-        }
+        let key = Self::key_from_resolved(&resolved);
+        Ok((resolved, key))
     }
 
-    fn slot_for(&self, path: &Path) -> Result<Arc<LockSlot>, StoreError> {
-        let key = Self::normalize_key(path)?;
+    fn slot_for_key(&self, key: String) -> Arc<LockSlot> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if slots.len() > 128 {
             slots.retain(|_, weak| weak.strong_count() > 0);
         }
         let weak = slots.entry(key).or_default();
-        Ok(weak.upgrade().unwrap_or_else(|| {
+        weak.upgrade().unwrap_or_else(|| {
             let slot = Arc::new(LockSlot::default());
             *weak = Arc::downgrade(&slot);
             slot
-        }))
+        })
     }
 
-    /// Acquires an exclusive in-process lock for `path`, blocking other threads targeting the same path.
+    fn open_lock_file(lock_path: &Path) -> Result<File, StoreError> {
+        Ok(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?)
+    }
+
+    /// Acquires an exclusive in-process and cross-process advisory lock for `path`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `path` is invalid or lock file creation/locking fails.
     pub fn lock(&self, path: &Path) -> Result<TargetLockGuard, StoreError> {
-        let slot = self.slot_for(path)?;
-        let locked = slot.locked.lock().unwrap_or_else(|e| e.into_inner());
-        *slot
+        let (resolved, key) = Self::resolve_path_and_key(path)?;
+        let (parent, lock_path) = lock_file_path(&resolved)?;
+        let slot = self.slot_for_key(key);
+
+        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = slot
             .cvar
-            .wait_while(locked, |held| *held)
-            .unwrap_or_else(|e| e.into_inner()) = true;
-        Ok(TargetLockGuard { slot })
+            .wait_while(state, |s| s.writer || s.readers > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        state.writer = true;
+        drop(state);
+
+        let slot_guard = SlotLockGuard {
+            slot,
+            exclusive: true,
+        };
+
+        fs::create_dir_all(&parent)?;
+        let file = Self::open_lock_file(&lock_path)?;
+        file.lock()?;
+
+        Ok(TargetLockGuard {
+            _file_lock: Some(AdvisoryFileLock(file)),
+            _slot_guard: slot_guard,
+        })
     }
 
-    /// Attempts to acquire the per-path lock without blocking.
+    /// Acquires a shared in-process and cross-process advisory lock for `path`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `path` is invalid or lock file locking fails.
+    pub fn lock_shared(&self, path: &Path) -> Result<TargetLockGuard, StoreError> {
+        let (resolved, key) = Self::resolve_path_and_key(path)?;
+        let (parent, lock_path) = lock_file_path(&resolved)?;
+        let slot = self.slot_for_key(key);
+
+        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = slot
+            .cvar
+            .wait_while(state, |s| s.writer)
+            .unwrap_or_else(|e| e.into_inner());
+        state.readers += 1;
+        drop(state);
+
+        let slot_guard = SlotLockGuard {
+            slot,
+            exclusive: false,
+        };
+
+        let file_lock = if parent.exists() {
+            let file = Self::open_lock_file(&lock_path)?;
+            file.lock_shared()?;
+            Some(AdvisoryFileLock(file))
+        } else {
+            None
+        };
+
+        Ok(TargetLockGuard {
+            _file_lock: file_lock,
+            _slot_guard: slot_guard,
+        })
+    }
+
+    /// Attempts to acquire the exclusive per-path lock without blocking.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `path` is invalid or lock file operations fail.
     pub fn try_lock(&self, path: &Path) -> Result<Option<TargetLockGuard>, StoreError> {
-        let slot = self.slot_for(path)?;
+        let (resolved, key) = Self::resolve_path_and_key(path)?;
+        let (parent, lock_path) = lock_file_path(&resolved)?;
+        let slot = self.slot_for_key(key);
+
         {
-            let mut locked = slot.locked.lock().unwrap_or_else(|e| e.into_inner());
-            if *locked {
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.writer || state.readers > 0 {
                 return Ok(None);
             }
-            *locked = true;
+            state.writer = true;
         }
-        Ok(Some(TargetLockGuard { slot }))
+
+        let slot_guard = SlotLockGuard {
+            slot,
+            exclusive: true,
+        };
+
+        fs::create_dir_all(&parent)?;
+        let file = Self::open_lock_file(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(TargetLockGuard {
+                _file_lock: Some(AdvisoryFileLock(file)),
+                _slot_guard: slot_guard,
+            })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(StoreError::Io(err)),
+        }
     }
 
-    /// Runs `f` while holding the exclusive in-process lock for `path`.
+    /// Runs `f` while holding the exclusive lock for `path`.
+    ///
+    /// # Errors
+    /// Propagates lock acquisition errors or errors returned by `f`.
     pub fn with_lock<F, T>(&self, path: &Path, f: F) -> Result<T, StoreError>
     where
         F: FnOnce() -> Result<T, StoreError>,
     {
         let _guard = self.lock(path)?;
+        f()
+    }
+
+    /// Runs `f` while holding the shared read lock for `path`.
+    ///
+    /// # Errors
+    /// Propagates lock acquisition errors or errors returned by `f`.
+    pub fn with_shared_lock<F, T>(&self, path: &Path, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce() -> Result<T, StoreError>,
+    {
+        let _guard = self.lock_shared(path)?;
         f()
     }
 }
@@ -198,8 +398,10 @@ fn retry_transient_rename(from: &Path, to: &Path) -> Result<(), std::io::Error> 
     }
 }
 
-/// Atomically writes `bytes` to `target` using a same-directory temporary file
-/// (`create_new`, `write_all`, `sync_all`) followed by `rename`.
+/// Atomically writes `bytes` to `target` using temp file, `sync_all`, rename, and `sync_dir`.
+///
+/// # Errors
+/// Returns [`StoreError`] if path validation, file write, sync, or rename fails.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     if target.as_os_str().is_empty() {
         return Err(StoreError::InvalidPath("empty target path".to_string()));
@@ -229,6 +431,7 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), StoreError>
         let _ = fs::remove_file(&tmp_path);
         return Err(StoreError::Io(err));
     }
+    sync_dir(&parent)?;
     Ok(())
 }
 
@@ -278,7 +481,7 @@ pub fn locked_read_json<T: DeserializeOwned>(
     locks: &TargetLockMap,
     target: &Path,
 ) -> Result<T, StoreError> {
-    locks.with_lock(target, || read_json(target))
+    locks.with_shared_lock(target, || read_json(target))
 }
 
 pub fn locked_update_json<T, F, R>(
@@ -328,7 +531,7 @@ pub fn read_versioned_json<T: DeserializeOwned + Default>(
     locks: &TargetLockMap,
     target: &Path,
 ) -> Result<VersionedDoc<T>, StoreError> {
-    locks.with_lock(target, || match fs::read_to_string(target) {
+    locks.with_shared_lock(target, || match fs::read_to_string(target) {
         Ok(raw) => {
             let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
             let doc: VersionedDoc<T> = serde_json::from_str(stripped)?;

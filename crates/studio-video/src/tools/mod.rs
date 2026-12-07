@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use audio::{
-    atomic_write_workspace_bytes, inspect_audio_duration, inspect_audio_sample_rate,
+    VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit, atomic_write_workspace_bytes,
+    commit_voice_synthesis_bytes, commit_voice_synthesis_update, ensure_distinct_voice_audio_paths,
+    inspect_audio_duration, inspect_audio_sample_rate, read_voice_sentence_snapshot,
     write_voice_synthesis_update,
 };
 pub use composition::{composition_write, validate_composition};

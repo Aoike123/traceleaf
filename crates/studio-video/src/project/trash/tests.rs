@@ -110,3 +110,214 @@ fn soft_delete_index_failure_preserves_source_and_both_previous_indexes() {
         }
     }
 }
+
+#[test]
+fn crash_recovery_reconciles_pending_trash_moved_and_committed_journals() {
+    // 1. pending_trash with source still present and partial payload -> discards partial payload & journal.
+    {
+        let tmp = TempDir::new("trash-recover-pending-src");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+        let src = project.join("clip.txt");
+        fs::write(&src, b"live bytes").unwrap();
+
+        let id = "t_00000000000100000001000000000001".to_string();
+        let entry = TrashEntry {
+            id: id.clone(),
+            workspace_id: "ws_rec".into(),
+            relative_path: "clip.txt".into(),
+            name: "clip.txt".into(),
+            is_dir: false,
+            size_bytes: 10,
+            actor: "test".into(),
+            deleted_at_ms: 100,
+        };
+        fs::create_dir_all(store.payload_dir()).unwrap();
+        fs::write(store.payload_dir().join(&id), b"partial").unwrap();
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_rec".into(),
+                state: TrashJournalState::PendingTrash,
+                entry,
+            },
+        )
+        .unwrap();
+
+        let reopened = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert!(!reopened.payload_dir().join(&id).exists());
+        assert_eq!(fs::read(&src).unwrap(), b"live bytes");
+        assert!(reopened.list().unwrap().is_empty());
+        assert_eq!(reopened.read_deletion_cursor().unwrap().deletion_epoch, 0);
+    }
+
+    // 2. pending_trash with source already moved to payload_dir -> rolls back payload to source.
+    {
+        let tmp = TempDir::new("trash-recover-pending-moved");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+
+        let id = "t_00000000000100000001000000000002".to_string();
+        let entry = TrashEntry {
+            id: id.clone(),
+            workspace_id: "ws_rec".into(),
+            relative_path: "sub/clip.txt".into(),
+            name: "clip.txt".into(),
+            is_dir: false,
+            size_bytes: 14,
+            actor: "test".into(),
+            deleted_at_ms: 200,
+        };
+        fs::create_dir_all(store.payload_dir()).unwrap();
+        fs::write(store.payload_dir().join(&id), b"moved payload!").unwrap();
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_rec".into(),
+                state: TrashJournalState::PendingTrash,
+                entry,
+            },
+        )
+        .unwrap();
+
+        let reopened = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert!(!reopened.payload_dir().join(&id).exists());
+        assert_eq!(
+            fs::read(project.join("sub/clip.txt")).unwrap(),
+            b"moved payload!"
+        );
+        assert!(reopened.list().unwrap().is_empty());
+    }
+
+    // 3. moved state without updated ledger/cursor -> rolls forward ledger + cursor, allows restore.
+    {
+        let tmp = TempDir::new("trash-recover-moved");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+
+        let id = "t_00000000000100000001000000000003".to_string();
+        let entry = TrashEntry {
+            id: id.clone(),
+            workspace_id: "ws_rec".into(),
+            relative_path: "assets/shot.txt".into(),
+            name: "shot.txt".into(),
+            is_dir: false,
+            size_bytes: 12,
+            actor: "test".into(),
+            deleted_at_ms: 300,
+        };
+        fs::create_dir_all(store.payload_dir()).unwrap();
+        fs::write(store.payload_dir().join(&id), b"trashed shot").unwrap();
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_rec".into(),
+                state: TrashJournalState::Moved,
+                entry: entry.clone(),
+            },
+        )
+        .unwrap();
+
+        let reopened = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert_eq!(reopened.list().unwrap(), vec![entry]);
+        let cursor = reopened.read_deletion_cursor().unwrap();
+        assert_eq!(cursor.deletion_epoch, 1);
+        assert_eq!(cursor.deleted_paths, vec!["assets/shot.txt"]);
+
+        reopened.restore(&id).unwrap();
+        assert_eq!(
+            fs::read(project.join("assets/shot.txt")).unwrap(),
+            b"trashed shot"
+        );
+    }
+
+    // 4. moved state with ledger already updated but cursor missing -> completes cursor without duplicating ledger.
+    {
+        let tmp = TempDir::new("trash-recover-partial-moved");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+
+        let id = "t_00000000000100000001000000000004".to_string();
+        let entry = TrashEntry {
+            id: id.clone(),
+            workspace_id: "ws_rec".into(),
+            relative_path: "shot2.txt".into(),
+            name: "shot2.txt".into(),
+            is_dir: false,
+            size_bytes: 5,
+            actor: "test".into(),
+            deleted_at_ms: 400,
+        };
+        fs::create_dir_all(store.payload_dir()).unwrap();
+        fs::write(store.payload_dir().join(&id), b"hello").unwrap();
+        atomic_write_json(
+            &store.trash_meta_path(),
+            &TrashLedger {
+                version: 1,
+                workspace_id: "ws_rec".into(),
+                items: vec![entry.clone()],
+            },
+        )
+        .unwrap();
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_rec".into(),
+                state: TrashJournalState::Moved,
+                entry,
+            },
+        )
+        .unwrap();
+
+        let reopened = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        let cursor = reopened.read_deletion_cursor().unwrap();
+        assert_eq!(cursor.deletion_epoch, 1);
+        assert_eq!(cursor.deleted_paths, vec!["shot2.txt"]);
+    }
+
+    // 5. committed state with leftover journal and stale staging dir -> cleans up cleanly.
+    {
+        let tmp = TempDir::new("trash-recover-committed");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+
+        fs::write(project.join("done.txt"), b"done").unwrap();
+        let committed_entry = store.soft_delete("done.txt", "test").unwrap();
+        let stale_stage = store.state_dir().join(".meridian-restore-999-1.tmp");
+        fs::create_dir_all(&stale_stage).unwrap();
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_rec".into(),
+                state: TrashJournalState::Committed,
+                entry: committed_entry.clone(),
+            },
+        )
+        .unwrap();
+
+        let reopened = ManagedTrashStore::new(&data, "ws_rec", &project).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert!(!stale_stage.exists());
+        assert_eq!(reopened.list().unwrap(), vec![committed_entry]);
+    }
+}

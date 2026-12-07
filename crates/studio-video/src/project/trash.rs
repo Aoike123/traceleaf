@@ -29,6 +29,7 @@ use thiserror::Error;
 
 pub const TRASH_META_FILE: &str = "trash-meta.json";
 pub const DELETION_CURSOR_FILE: &str = "deletions.json";
+pub const TRASH_JOURNAL_FILE: &str = "trash-journal.json";
 pub const TRASH_PAYLOAD_DIR: &str = "trash-payload";
 const DELETION_HISTORY_LIMIT: usize = 64;
 
@@ -168,6 +169,23 @@ pub struct DeletionCursorSince {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transaction: Option<String>,
     pub history_incomplete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashJournalState {
+    PendingTrash,
+    Moved,
+    Committed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashJournal {
+    pub version: u32,
+    pub workspace_id: String,
+    pub state: TrashJournalState,
+    pub entry: TrashEntry,
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +357,7 @@ impl ManagedTrashStore {
             registered: RegisteredProjectRoots::default(),
         };
         store.check_storage()?;
+        store.recover_pending_journal()?;
         Ok(store)
     }
 
@@ -391,6 +410,10 @@ impl ManagedTrashStore {
         self.state_dir.join(DELETION_CURSOR_FILE)
     }
 
+    pub fn journal_path(&self) -> PathBuf {
+        self.state_dir.join(TRASH_JOURNAL_FILE)
+    }
+
     pub fn payload_dir(&self) -> PathBuf {
         self.state_dir.join(TRASH_PAYLOAD_DIR)
     }
@@ -402,6 +425,7 @@ impl ManagedTrashStore {
             self.payload_dir(),
             self.trash_meta_path(),
             self.deletion_cursor_path(),
+            self.journal_path(),
         ] {
             no_symlinks(&path).map_err(|e| TrashError::UnsafePath(e.to_string()))?;
         }
@@ -439,6 +463,150 @@ impl ManagedTrashStore {
         self.check_storage()?;
         fs::create_dir_all(&self.state_dir)?;
         atomic_write_json(&self.trash_meta_path(), ledger)?;
+        Ok(())
+    }
+
+    fn write_journal_unlocked(&self, journal: &TrashJournal) -> Result<(), TrashError> {
+        self.check_storage()?;
+        fs::create_dir_all(&self.state_dir)?;
+        atomic_write_json(&self.journal_path(), journal)?;
+        Ok(())
+    }
+
+    fn remove_journal_unlocked(&self) -> Result<(), TrashError> {
+        match fs::remove_file(self.journal_path()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(TrashError::Io(err)),
+        }
+    }
+
+    fn cleanup_stale_staging_dirs_unlocked(&self) {
+        let Ok(entries) = fs::read_dir(&self.state_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            if s.starts_with(".meridian-restore-")
+                && s.ends_with(".tmp")
+                && entry.file_type().is_ok_and(|ft| ft.is_dir())
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    pub(super) fn recover_pending_journal(&self) -> Result<(), TrashError> {
+        if !self.journal_path().exists() {
+            return Ok(());
+        }
+        let _ledger_guard = self.locks.lock(&self.trash_meta_path())?;
+        let _cursor_guard = self.locks.lock(&self.deletion_cursor_path())?;
+        self.recover_journal_locked()
+    }
+
+    fn recover_journal_locked(&self) -> Result<(), TrashError> {
+        self.check_storage()?;
+        let journal: TrashJournal = match read_json(&self.journal_path()) {
+            Ok(j) => j,
+            Err(StoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(err) => return Err(TrashError::Store(err)),
+        };
+        if journal.version != 1
+            || journal.workspace_id != self.workspace_id
+            || journal.entry.workspace_id != self.workspace_id
+            || !is_valid_trash_id(&journal.entry.id)
+        {
+            return Err(TrashError::CorruptLedger(
+                "invalid trash journal identity".to_string(),
+            ));
+        }
+
+        let rel = normalize_rel_posix(&journal.entry.relative_path)?;
+        let source = resolve_safe_workspace_path(&self.project_root, &rel)
+            .map_err(|e| TrashError::UnsafePath(e.to_string()))?
+            .abs_path;
+        let payload_dst = self.payload_dir().join(&journal.entry.id);
+        no_symlinks(&payload_dst).map_err(|e| TrashError::UnsafePath(e.to_string()))?;
+
+        let source_exists = match fs::symlink_metadata(&source) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(TrashError::Io(err)),
+        };
+        let payload_exists = match fs::symlink_metadata(&payload_dst) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(TrashError::Io(err)),
+        };
+
+        match journal.state {
+            TrashJournalState::PendingTrash => {
+                if source_exists {
+                    if payload_exists {
+                        remove_payload(&payload_dst, journal.entry.is_dir)?;
+                    }
+                } else if payload_exists {
+                    let parent = source
+                        .parent()
+                        .ok_or_else(|| TrashError::UnsafePath(rel.clone()))?;
+                    no_symlinks(parent)?;
+                    fs::create_dir_all(parent)?;
+                    move_with_fallback(&payload_dst, &source, false)?;
+                }
+                self.remove_journal_unlocked()?;
+            }
+            TrashJournalState::Moved => {
+                if payload_exists {
+                    let mut ledger = self.read_ledger_unlocked()?;
+                    if !ledger.items.iter().any(|e| e.id == journal.entry.id) {
+                        ledger.items.push(journal.entry.clone());
+                        self.write_ledger_unlocked(&ledger)?;
+                    }
+                    let current_cursor = self.read_deletion_cursor_unlocked()?;
+                    if current_cursor.transaction.as_deref() != Some(journal.entry.id.as_str()) {
+                        let next_cursor = self
+                            .next_deletion_cursor(&journal.entry.id, std::slice::from_ref(&rel))?;
+                        fs::create_dir_all(&self.state_dir)?;
+                        atomic_write_json(&self.deletion_cursor_path(), &next_cursor)?;
+                    }
+                    let mut committed = journal;
+                    committed.state = TrashJournalState::Committed;
+                    self.write_journal_unlocked(&committed)?;
+                } else {
+                    let mut ledger = self.read_ledger_unlocked()?;
+                    let before = ledger.items.len();
+                    ledger.items.retain(|e| e.id != journal.entry.id);
+                    if ledger.items.len() != before {
+                        self.write_ledger_unlocked(&ledger)?;
+                    }
+                }
+                self.remove_journal_unlocked()?;
+            }
+            TrashJournalState::Committed => {
+                if payload_exists {
+                    let mut ledger = self.read_ledger_unlocked()?;
+                    if !ledger.items.iter().any(|e| e.id == journal.entry.id) {
+                        ledger.items.push(journal.entry.clone());
+                        self.write_ledger_unlocked(&ledger)?;
+                    }
+                    let current_cursor = self.read_deletion_cursor_unlocked()?;
+                    if current_cursor.deletion_epoch == 0 {
+                        let next_cursor = self
+                            .next_deletion_cursor(&journal.entry.id, std::slice::from_ref(&rel))?;
+                        fs::create_dir_all(&self.state_dir)?;
+                        atomic_write_json(&self.deletion_cursor_path(), &next_cursor)?;
+                    }
+                }
+                self.remove_journal_unlocked()?;
+            }
+        }
+        self.cleanup_stale_staging_dirs_unlocked();
         Ok(())
     }
 
@@ -483,6 +651,9 @@ impl ManagedTrashStore {
 
         let _ledger_guard = self.locks.lock(&self.trash_meta_path())?;
         let _cursor_guard = self.locks.lock(&self.deletion_cursor_path())?;
+        if self.journal_path().exists() {
+            self.recover_journal_locked()?;
+        }
 
         let mut ledger = self.read_ledger_unlocked()?;
         let cursor = self.next_deletion_cursor(&id, std::slice::from_ref(&rel))?;
@@ -505,23 +676,67 @@ impl ManagedTrashStore {
             deleted_at_ms: now_ms(),
         };
 
+        // Phase 1: pending_trash journal before moving payload.
+        let mut journal = TrashJournal {
+            version: 1,
+            workspace_id: self.workspace_id.clone(),
+            state: TrashJournalState::PendingTrash,
+            entry: entry.clone(),
+        };
+        self.write_journal_unlocked(&journal)?;
+
+        if let Err(err) = move_with_fallback(&source, &payload_dst, false) {
+            let _ = self.remove_journal_unlocked();
+            return Err(err);
+        }
+
+        // Phase 2: moved journal once payload resides in external data_dir.
+        journal.state = TrashJournalState::Moved;
+        if let Err(err) = self.write_journal_unlocked(&journal) {
+            let _ = move_with_fallback(&payload_dst, &source, false);
+            let _ = self.remove_journal_unlocked();
+            return Err(err);
+        }
+
         ledger.items.push(entry.clone());
         let stage = StagingDir::new(&self.state_dir)?;
         atomic_write_json(&stage.path.join(TRASH_META_FILE), &ledger)?;
         atomic_write_json(&stage.path.join(DELETION_CURSOR_FILE), &cursor)?;
         self.check_storage()?;
-        install_index(&stage, &self.trash_meta_path(), &install, || {
-            install_index(&stage, &self.deletion_cursor_path(), &install, || {
-                move_with_fallback(&source, &payload_dst, false)
-            })
-        })?;
+
+        let install_res = install_index(&stage, &self.trash_meta_path(), &install, || {
+            install_index(&stage, &self.deletion_cursor_path(), &install, || Ok(()))
+        });
+        if let Err(err) = install_res {
+            let _ = move_with_fallback(&payload_dst, &source, false);
+            let _ = self.remove_journal_unlocked();
+            return Err(err);
+        }
+
+        // Phase 3: committed journal before removing journal file.
+        journal.state = TrashJournalState::Committed;
+        self.write_journal_unlocked(&journal)?;
+        self.remove_journal_unlocked()?;
 
         Ok(entry)
     }
 
     /// Lists all soft-deleted entries in `trash-meta.json` (newest first).
     pub fn list(&self) -> Result<Vec<TrashEntry>, TrashError> {
-        let _guard = self.locks.lock(&self.trash_meta_path())?;
+        if self.journal_path().exists() {
+            self.recover_pending_journal()?;
+        }
+        let guard = self.locks.lock_shared(&self.trash_meta_path())?;
+        if self.journal_path().exists() {
+            drop(guard);
+            self.recover_pending_journal()?;
+            let _guard = self.locks.lock_shared(&self.trash_meta_path())?;
+            return self.list_unlocked();
+        }
+        self.list_unlocked()
+    }
+
+    fn list_unlocked(&self) -> Result<Vec<TrashEntry>, TrashError> {
         let mut items = self.read_ledger_unlocked()?.items;
         items.sort_by(|a, b| {
             b.deleted_at_ms
@@ -546,7 +761,11 @@ impl ManagedTrashStore {
         if !is_valid_trash_id(id) {
             return Err(TrashError::InvalidTrashId(id.to_string()));
         }
-        let _guard = self.locks.lock(&self.trash_meta_path())?;
+        let _ledger_guard = self.locks.lock(&self.trash_meta_path())?;
+        let _cursor_guard = self.locks.lock(&self.deletion_cursor_path())?;
+        if self.journal_path().exists() {
+            self.recover_journal_locked()?;
+        }
         let mut ledger = self.read_ledger_unlocked()?;
         let pos = ledger
             .items
@@ -597,7 +816,11 @@ impl ManagedTrashStore {
         {
             return Err(TrashError::InvalidTrashId(target_id.to_string()));
         }
-        let _guard = self.locks.lock(&self.trash_meta_path())?;
+        let _ledger_guard = self.locks.lock(&self.trash_meta_path())?;
+        let _cursor_guard = self.locks.lock(&self.deletion_cursor_path())?;
+        if self.journal_path().exists() {
+            self.recover_journal_locked()?;
+        }
         let mut ledger = self.read_ledger_unlocked()?;
         let mut purged = 0usize;
 

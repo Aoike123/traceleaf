@@ -2,10 +2,10 @@
 
 // Rust guideline compliant 2026-10-09
 
-use super::hash::sha256_hex;
+use super::hash::{sha1_hex, sha256_hex};
 use super::json_order::{Order, stringify};
 use super::path_guard::{
-    WorkspacePath, open_regular, resolve_safe_workspace_path, same, workspace_root,
+    WorkspacePath, file_identity, open_regular, resolve_safe_workspace_path, same, workspace_root,
 };
 use super::storage::{atomic_write, with_target_lock};
 use super::voice::{now_iso, validate_voice};
@@ -200,6 +200,175 @@ fn verify_publish_candidate(
     Ok(())
 }
 
+/// Captured `.voice.json` document revision and target sentence text prior to synthesis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceSentenceSnapshot {
+    pub voice_rel_path: String,
+    pub doc_rev: String,
+    pub sentence_id: String,
+    pub sentence_text: String,
+}
+
+/// Expected sentence text and document revision verified before updating `.voice.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceSentenceGuard<'a> {
+    pub expected_text: &'a str,
+    pub expected_doc_rev: &'a str,
+}
+
+/// Result of committing a synthesized audio file and updating `.voice.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceSynthesisCommit {
+    pub audio_rel_path: String,
+    pub sha256: String,
+    pub duration_sec: f64,
+    pub sample_rate: Option<u32>,
+    pub doc_rev: String,
+    pub document: Value,
+}
+
+fn lock_pair<T>(p1: &Path, p2: &Path, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    #[cfg(windows)]
+    let (k1, k2) = (
+        p1.to_string_lossy().to_lowercase(),
+        p2.to_string_lossy().to_lowercase(),
+    );
+    #[cfg(not(windows))]
+    let (k1, k2) = (p1.to_path_buf(), p2.to_path_buf());
+    if k1 == k2 {
+        return with_target_lock(p1, op);
+    }
+    if k1 < k2 {
+        with_target_lock(p1, || with_target_lock(p2, op))
+    } else {
+        with_target_lock(p2, || with_target_lock(p1, op))
+    }
+}
+
+/// Rejects `output_rel_path` when it resolves to the same workspace file as `voice_rel_path`.
+///
+/// # Errors
+/// Returns [`ToolError::Invalid`] if either path is unsafe or both resolve to the same file.
+pub fn ensure_distinct_voice_audio_paths(
+    root: &Path,
+    voice_rel_path: &str,
+    output_rel_path: &str,
+) -> Result<(WorkspacePath, WorkspacePath)> {
+    let voice_target = resolve_safe_workspace_path(root, voice_rel_path)?;
+    let audio_target = resolve_safe_workspace_path(root, output_rel_path)?;
+    if voice_target.rel_path == audio_target.rel_path
+        || same(&voice_target.abs_path, &audio_target.abs_path)
+    {
+        return Err(ToolError::Invalid(format!(
+            "voice audio output path `{}` must not alias voice script `{}`",
+            audio_target.rel_path, voice_target.rel_path
+        )));
+    }
+    if let (Some(voice_id), Some(audio_id)) = (
+        file_identity(&voice_target.abs_path)?,
+        file_identity(&audio_target.abs_path)?,
+    ) && voice_id == audio_id
+    {
+        return Err(ToolError::Invalid(format!(
+            "voice audio output path `{}` must not alias voice script `{}`",
+            audio_target.rel_path, voice_target.rel_path
+        )));
+    }
+    Ok((voice_target, audio_target))
+}
+
+fn read_voice_doc_and_rev(abs_path: &Path) -> Result<(Value, Order, String)> {
+    let mut raw_bytes = Vec::new();
+    open_regular(abs_path)?.read_to_end(&mut raw_bytes)?;
+    let rev = sha256_hex(&raw_bytes);
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|_| ToolError::Invalid("voice document must be valid UTF-8".into()))?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let doc: Value = serde_json::from_str(trimmed)?;
+    let order: Order = serde_json::from_str(trimmed)?;
+    validate_voice(&doc)?;
+    Ok((doc, order, rev))
+}
+
+fn check_voice_guard(
+    raw_bytes: &[u8],
+    doc: &Value,
+    voice_rel_path: &str,
+    sentence_id: &str,
+    guard: VoiceSentenceGuard<'_>,
+) -> Result<()> {
+    let expected_rev = guard.expected_doc_rev.trim();
+    if expected_rev.is_empty() {
+        return Err(ToolError::Invalid(
+            "expected_doc_rev must not be empty".into(),
+        ));
+    }
+    let actual_rev = if expected_rev.len() == 40 {
+        sha1_hex(raw_bytes)
+    } else {
+        sha256_hex(raw_bytes)
+    };
+    if !actual_rev.eq_ignore_ascii_case(expected_rev) {
+        return Err(ToolError::Conflict(format!(
+            "voice document revision conflict for {voice_rel_path}"
+        )));
+    }
+    let sentences = doc["sentences"]
+        .as_array()
+        .ok_or_else(|| ToolError::Invalid("expected voice sentences array".into()))?;
+    let sentence = sentences
+        .iter()
+        .find(|s| s["id"].as_str() == Some(sentence_id))
+        .ok_or_else(|| {
+            ToolError::Conflict(format!(
+                "sentence `{sentence_id}` no longer exists in {voice_rel_path}"
+            ))
+        })?;
+    if sentence["text"].as_str() != Some(guard.expected_text) {
+        return Err(ToolError::Conflict(format!(
+            "sentence `{sentence_id}` text changed in {voice_rel_path}"
+        )));
+    }
+    Ok(())
+}
+
+/// Captures a `.voice.json` document revision and target sentence text before synthesis.
+///
+/// # Errors
+/// Returns [`ToolError`] if the voice document is missing, invalid, or lacks `sentence_id`.
+pub fn read_voice_sentence_snapshot(
+    root: &Path,
+    voice_rel_path: &str,
+    sentence_id: &str,
+) -> Result<VoiceSentenceSnapshot> {
+    let target = resolve_safe_workspace_path(root, voice_rel_path)?;
+    with_target_lock(&target.abs_path, || {
+        let (doc, _order, doc_rev) = read_voice_doc_and_rev(&target.abs_path)?;
+        let sentences = doc["sentences"]
+            .as_array()
+            .ok_or_else(|| ToolError::Invalid("expected voice sentences array".into()))?;
+        let sentence = sentences
+            .iter()
+            .find(|s| s["id"].as_str() == Some(sentence_id))
+            .ok_or_else(|| {
+                ToolError::Invalid(format!(
+                    "sentence `{sentence_id}` not found in {}",
+                    target.rel_path
+                ))
+            })?;
+        let sentence_text = sentence["text"]
+            .as_str()
+            .ok_or_else(|| ToolError::Invalid("sentence is missing text".into()))?
+            .to_string();
+        Ok(VoiceSentenceSnapshot {
+            voice_rel_path: target.rel_path,
+            doc_rev,
+            sentence_id: sentence_id.to_string(),
+            sentence_text,
+        })
+    })
+}
+
 /// Atomically writes binary bytes to a workspace-relative path and returns `(rel_path, sha256_hex)`.
 ///
 /// # Errors
@@ -229,11 +398,95 @@ pub fn atomic_write_workspace_bytes(
     Ok((target.rel_path, digest))
 }
 
+struct VoiceDocUpdate<'a> {
+    root: &'a Path,
+    voice_rel_path: &'a str,
+    voice_target: &'a WorkspacePath,
+    sentence_id: &'a str,
+    audio_rel_path: &'a str,
+    duration_sec: f64,
+    sha256: &'a str,
+    sample_rate: Option<u32>,
+    guard: Option<VoiceSentenceGuard<'a>>,
+}
+
+fn update_voice_doc_locked(update: VoiceDocUpdate<'_>) -> Result<(Value, String)> {
+    let VoiceDocUpdate {
+        root,
+        voice_rel_path,
+        voice_target,
+        sentence_id,
+        audio_rel_path,
+        duration_sec,
+        sha256,
+        sample_rate,
+        guard,
+    } = update;
+    let mut raw_bytes = Vec::new();
+    open_regular(&voice_target.abs_path)?.read_to_end(&mut raw_bytes)?;
+    let raw = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| ToolError::Invalid("voice document must be valid UTF-8".into()))?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let mut doc: Value = serde_json::from_str(trimmed)?;
+    let order: Order = serde_json::from_str(trimmed)?;
+    validate_voice(&doc)?;
+
+    if let Some(g) = guard {
+        check_voice_guard(&raw_bytes, &doc, &voice_target.rel_path, sentence_id, g)?;
+    }
+
+    let sentences = doc["sentences"]
+        .as_array_mut()
+        .ok_or_else(|| ToolError::Invalid("expected voice sentences array".into()))?;
+    let sentence = sentences
+        .iter_mut()
+        .find(|s| s["id"].as_str() == Some(sentence_id))
+        .ok_or_else(|| {
+            ToolError::Invalid(format!(
+                "sentence `{sentence_id}` not found in {voice_rel_path}"
+            ))
+        })?;
+
+    let mut audio_obj = json!({
+        "file": audio_rel_path,
+        "duration": duration_sec,
+        "sha256": sha256,
+    });
+    if let Some(sr) = sample_rate {
+        audio_obj["sampleRate"] = json!(sr);
+    }
+    sentence["state"] = json!("ready");
+    sentence["audio"] = audio_obj;
+    if let Some(obj) = sentence.as_object_mut() {
+        for stale_key in ["error", "recognized", "diff", "words"] {
+            obj.remove(stale_key);
+        }
+    }
+    doc["updatedAt"] = json!(now_iso());
+    validate_voice(&doc)?;
+
+    let mut out = stringify(&doc, &order, true);
+    out.push('\n');
+    let next_rev = sha256_hex(out.as_bytes());
+    atomic_write(
+        &voice_target.abs_path,
+        |candidate| verify_publish_candidate(root, voice_rel_path, voice_target, candidate),
+        |file| {
+            file.write_all(out.as_bytes())?;
+            Ok(())
+        },
+        || {
+            resolve_safe_workspace_path(root, voice_rel_path)?;
+            Ok(())
+        },
+    )?;
+    Ok((doc, next_rev))
+}
+
 /// Atomically updates a sentence's synthesized audio metadata inside a `.voice.json` document.
 ///
 /// # Errors
-/// Returns [`ToolError`] if the document is missing, fails strict 6-key schema validation, or
-/// the sentence id is not found.
+/// Returns [`ToolError`] if paths alias, the document is invalid, or the sentence is missing.
 pub fn write_voice_synthesis_update(
     root: &Path,
     voice_rel_path: &str,
@@ -248,60 +501,160 @@ pub fn write_voice_synthesis_update(
             "invalid synthesized audio duration: {duration_sec}"
         )));
     }
-    let target = resolve_safe_workspace_path(root, voice_rel_path)?;
+    let (target, audio_target) =
+        ensure_distinct_voice_audio_paths(root, voice_rel_path, audio_rel_path)?;
     with_target_lock(&target.abs_path, || {
-        let mut raw = String::new();
-        open_regular(&target.abs_path)?.read_to_string(&mut raw)?;
+        let (doc, _rev) = update_voice_doc_locked(VoiceDocUpdate {
+            root,
+            voice_rel_path,
+            voice_target: &target,
+            sentence_id,
+            audio_rel_path: &audio_target.rel_path,
+            duration_sec,
+            sha256,
+            sample_rate,
+            guard: None,
+        })?;
+        Ok(doc)
+    })
+}
+
+/// Verifies `guard` and synced audio file, then atomically updates `.voice.json`.
+///
+/// # Errors
+/// Returns [`ToolError::Conflict`] on stale revision or changed sentence text, or
+/// [`ToolError::Invalid`] on path aliasing, missing/empty/mismatched audio, or schema failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors write_voice_synthesis_update with explicit guard"
+)]
+pub fn commit_voice_synthesis_update(
+    root: &Path,
+    voice_rel_path: &str,
+    sentence_id: &str,
+    audio_rel_path: &str,
+    duration_sec: f64,
+    sha256: &str,
+    sample_rate: Option<u32>,
+    guard: VoiceSentenceGuard<'_>,
+) -> Result<Value> {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return Err(ToolError::Invalid(format!(
+            "invalid synthesized audio duration: {duration_sec}"
+        )));
+    }
+    let (voice_target, audio_target) =
+        ensure_distinct_voice_audio_paths(root, voice_rel_path, audio_rel_path)?;
+    lock_pair(&voice_target.abs_path, &audio_target.abs_path, || {
+        let mut audio_bytes = Vec::new();
+        open_regular(&audio_target.abs_path)?.read_to_end(&mut audio_bytes)?;
+        if audio_bytes.is_empty() {
+            return Err(ToolError::Invalid(format!(
+                "synthesized audio file `{}` is empty",
+                audio_target.rel_path
+            )));
+        }
+        let actual_sha = sha256_hex(&audio_bytes);
+        if !actual_sha.eq_ignore_ascii_case(sha256) {
+            return Err(ToolError::Conflict(format!(
+                "audio checksum mismatch for `{}`",
+                audio_target.rel_path
+            )));
+        }
+        let (doc, _rev) = update_voice_doc_locked(VoiceDocUpdate {
+            root,
+            voice_rel_path,
+            voice_target: &voice_target,
+            sentence_id,
+            audio_rel_path: &audio_target.rel_path,
+            duration_sec,
+            sha256: &actual_sha,
+            sample_rate,
+            guard: Some(guard),
+        })?;
+        Ok(doc)
+    })
+}
+
+/// Validates audio bytes, verifies `guard`, writes synced audio, and commits `.voice.json`.
+///
+/// # Errors
+/// Returns [`ToolError::Conflict`] on stale revision or changed sentence text, or
+/// [`ToolError::Invalid`] on path aliasing, invalid/empty audio, or schema failure.
+pub fn commit_voice_synthesis_bytes(
+    root: &Path,
+    voice_rel_path: &str,
+    sentence_id: &str,
+    output_rel_path: &str,
+    audio_bytes: &[u8],
+    guard: VoiceSentenceGuard<'_>,
+) -> Result<VoiceSynthesisCommit> {
+    if audio_bytes.is_empty() {
+        return Err(ToolError::Invalid(
+            "synthesized audio payload must not be empty".into(),
+        ));
+    }
+    let duration_sec = inspect_audio_duration(audio_bytes).ok_or_else(|| {
+        ToolError::Invalid(
+            "synthesized audio is not a recognized WAV or MP3 stream; cannot compute real duration"
+                .into(),
+        )
+    })?;
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return Err(ToolError::Invalid(format!(
+            "invalid synthesized audio duration: {duration_sec}"
+        )));
+    }
+    let sample_rate = inspect_audio_sample_rate(audio_bytes);
+    let sha256 = sha256_hex(audio_bytes);
+
+    let (voice_target, audio_target) =
+        ensure_distinct_voice_audio_paths(root, voice_rel_path, output_rel_path)?;
+
+    lock_pair(&voice_target.abs_path, &audio_target.abs_path, || {
+        // Pre-verify revision and sentence text before writing audio bytes to disk.
+        let mut raw_bytes = Vec::new();
+        open_regular(&voice_target.abs_path)?.read_to_end(&mut raw_bytes)?;
+        let raw = std::str::from_utf8(&raw_bytes)
+            .map_err(|_| ToolError::Invalid("voice document must be valid UTF-8".into()))?;
         let trimmed = raw.trim_start_matches('\u{feff}');
-        let mut doc: Value = serde_json::from_str(trimmed)?;
-        let order: Order = serde_json::from_str(trimmed)?;
+        let doc: Value = serde_json::from_str(trimmed)?;
         validate_voice(&doc)?;
+        check_voice_guard(&raw_bytes, &doc, &voice_target.rel_path, sentence_id, guard)?;
 
-        let sentences = doc["sentences"]
-            .as_array_mut()
-            .ok_or_else(|| ToolError::Invalid("expected voice sentences array".into()))?;
-        let sentence = sentences
-            .iter_mut()
-            .find(|s| s["id"].as_str() == Some(sentence_id))
-            .ok_or_else(|| {
-                ToolError::Invalid(format!(
-                    "sentence `{sentence_id}` not found in {voice_rel_path}"
-                ))
-            })?;
-
-        let mut audio_obj = json!({
-            "file": audio_rel_path,
-            "duration": duration_sec,
-            "sha256": sha256,
-        });
-        if let Some(sr) = sample_rate {
-            audio_obj["sampleRate"] = json!(sr);
-        }
-        sentence["state"] = json!("ready");
-        sentence["audio"] = audio_obj;
-        if let Some(obj) = sentence.as_object_mut() {
-            for stale_key in ["error", "recognized", "diff", "words"] {
-                obj.remove(stale_key);
-            }
-        }
-        doc["updatedAt"] = json!(now_iso());
-        validate_voice(&doc)?;
-
-        let mut out = stringify(&doc, &order, true);
-        out.push('\n');
         atomic_write(
-            &target.abs_path,
-            |candidate| verify_publish_candidate(root, voice_rel_path, &target, candidate),
+            &audio_target.abs_path,
+            |candidate| verify_publish_candidate(root, output_rel_path, &audio_target, candidate),
             |file| {
-                file.write_all(out.as_bytes())?;
+                file.write_all(audio_bytes)?;
                 Ok(())
             },
             || {
-                resolve_safe_workspace_path(root, voice_rel_path)?;
+                resolve_safe_workspace_path(root, output_rel_path)?;
                 Ok(())
             },
         )?;
-        Ok(doc)
+
+        let (document, doc_rev) = update_voice_doc_locked(VoiceDocUpdate {
+            root,
+            voice_rel_path,
+            voice_target: &voice_target,
+            sentence_id,
+            audio_rel_path: &audio_target.rel_path,
+            duration_sec,
+            sha256: &sha256,
+            sample_rate,
+            guard: Some(guard),
+        })?;
+
+        Ok(VoiceSynthesisCommit {
+            audio_rel_path: audio_target.rel_path.clone(),
+            sha256,
+            duration_sec,
+            sample_rate,
+            doc_rev,
+            document,
+        })
     })
 }
 
@@ -466,6 +819,212 @@ mod tests {
             )
             .is_err()
         );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn audio_commit_rejects_alias_paths_and_stale_sentence_revisions() {
+        let root = scratch_dir();
+        let wav = pcm_wav(24_000, 24_000);
+        let voice_doc = json!({
+            "version": 1,
+            "title": "Alias & Rev Test",
+            "voice": Value::Null,
+            "sentences": [
+                {
+                    "id": "s1",
+                    "text": "First line",
+                    "state": "empty",
+                    "audio": Value::Null
+                },
+                {
+                    "id": "s2",
+                    "text": "Second line",
+                    "state": "empty",
+                    "audio": Value::Null
+                }
+            ],
+            "audio": Value::Null,
+            "updatedAt": "2026-12-07T00:00:00Z"
+        });
+        let voice_rel = "sub/script.voice.json";
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let initial_text = format!("{}\n", serde_json::to_string_pretty(&voice_doc).unwrap());
+        fs::write(root.join(voice_rel), &initial_text).unwrap();
+
+        let snap = read_voice_sentence_snapshot(&root, voice_rel, "s1").unwrap();
+        assert_eq!(snap.sentence_text, "First line");
+
+        // Reject identical and aliased output paths before writing audio or touching .voice.json.
+        let aliases = [
+            "sub/script.voice.json",
+            "./sub/script.voice.json",
+            "sub//script.voice.json",
+            "sub\\script.voice.json",
+            #[cfg(windows)]
+            "SUB/SCRIPT.VOICE.JSON",
+        ];
+        for alias in aliases {
+            assert!(
+                ensure_distinct_voice_audio_paths(&root, voice_rel, alias).is_err(),
+                "expected alias rejection for {alias}"
+            );
+            assert!(
+                commit_voice_synthesis_bytes(
+                    &root,
+                    voice_rel,
+                    "s1",
+                    alias,
+                    &wav,
+                    VoiceSentenceGuard {
+                        expected_text: &snap.sentence_text,
+                        expected_doc_rev: &snap.doc_rev,
+                    },
+                )
+                .is_err(),
+                "expected commit_voice_synthesis_bytes alias rejection for {alias}"
+            );
+            assert!(
+                write_voice_synthesis_update(
+                    &root,
+                    voice_rel,
+                    "s1",
+                    alias,
+                    0.5,
+                    &sha256_hex(&wav),
+                    Some(24_000),
+                )
+                .is_err(),
+                "expected write_voice_synthesis_update alias rejection for {alias}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(root.join(voice_rel)).unwrap(),
+            initial_text
+        );
+
+        // Reject empty or unrecognized audio before touching disk.
+        assert!(
+            commit_voice_synthesis_bytes(
+                &root,
+                voice_rel,
+                "s1",
+                "audio/s1.wav",
+                b"",
+                VoiceSentenceGuard {
+                    expected_text: &snap.sentence_text,
+                    expected_doc_rev: &snap.doc_rev,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            commit_voice_synthesis_bytes(
+                &root,
+                voice_rel,
+                "s1",
+                "audio/s1.wav",
+                b"not-valid-audio",
+                VoiceSentenceGuard {
+                    expected_text: &snap.sentence_text,
+                    expected_doc_rev: &snap.doc_rev,
+                },
+            )
+            .is_err()
+        );
+        assert!(!root.join("audio/s1.wav").exists());
+
+        // Reject stale sentence text or stale doc_rev before updating .voice.json.
+        assert!(matches!(
+            commit_voice_synthesis_bytes(
+                &root,
+                voice_rel,
+                "s1",
+                "audio/s1.wav",
+                &wav,
+                VoiceSentenceGuard {
+                    expected_text: "Edited line",
+                    expected_doc_rev: &snap.doc_rev,
+                },
+            ),
+            Err(ToolError::Conflict(_))
+        ));
+        assert!(!root.join("audio/s1.wav").exists());
+
+        // Happy path commit writes synced audio and advances .voice.json.
+        let committed = commit_voice_synthesis_bytes(
+            &root,
+            voice_rel,
+            "s1",
+            "audio/s1.wav",
+            &wav,
+            VoiceSentenceGuard {
+                expected_text: &snap.sentence_text,
+                expected_doc_rev: &snap.doc_rev,
+            },
+        )
+        .unwrap();
+        assert_eq!(committed.audio_rel_path, "audio/s1.wav");
+        assert_eq!(committed.document["sentences"][0]["state"], "ready");
+        assert_ne!(committed.doc_rev, snap.doc_rev);
+        assert_eq!(fs::read(root.join("audio/s1.wav")).unwrap(), wav);
+
+        // Reusing the old `snap.doc_rev` for s2 fails with Conflict (stale doc_rev).
+        let (s2_audio_rel, s2_sha) =
+            atomic_write_workspace_bytes(&root, "audio/s2.wav", &wav).unwrap();
+        assert!(matches!(
+            commit_voice_synthesis_update(
+                &root,
+                voice_rel,
+                "s2",
+                &s2_audio_rel,
+                0.5,
+                &s2_sha,
+                Some(24_000),
+                VoiceSentenceGuard {
+                    expected_text: "Second line",
+                    expected_doc_rev: &snap.doc_rev,
+                },
+            ),
+            Err(ToolError::Conflict(_))
+        ));
+
+        // Mismatched audio sha256 fails cleanly.
+        let s2_snap = read_voice_sentence_snapshot(&root, voice_rel, "s2").unwrap();
+        assert!(matches!(
+            commit_voice_synthesis_update(
+                &root,
+                voice_rel,
+                "s2",
+                &s2_audio_rel,
+                0.5,
+                &sha256_hex(b"wrong-bytes"),
+                Some(24_000),
+                VoiceSentenceGuard {
+                    expected_text: &s2_snap.sentence_text,
+                    expected_doc_rev: &s2_snap.doc_rev,
+                },
+            ),
+            Err(ToolError::Conflict(_))
+        ));
+
+        // Valid snapshot succeeds.
+        let s2_updated = commit_voice_synthesis_update(
+            &root,
+            voice_rel,
+            "s2",
+            &s2_audio_rel,
+            0.5,
+            &s2_sha,
+            Some(24_000),
+            VoiceSentenceGuard {
+                expected_text: &s2_snap.sentence_text,
+                expected_doc_rev: &s2_snap.doc_rev,
+            },
+        )
+        .unwrap();
+        assert_eq!(s2_updated["sentences"][1]["state"], "ready");
 
         fs::remove_dir_all(&root).unwrap();
     }
