@@ -1,86 +1,93 @@
 # Meridian 统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）
 
-> 状态：FROZEN（Phase 0 深度重设计对齐 · 对应 Constitution v1.2.2）  
-> 四方参考基线：**Claude Code Desktop**（克制对话流与渐进披露）· **Figma**（无限画布与贴边轨密度）· **DaVinci Resolve**（暗房监视器与时间线导演台）· **Grok Bot**（高信噪比流式节律与内嵌实时视口）。
+> 状态：LOCKED（Phase 0 最终产品架构重构 · 对应 Constitution v2.1.0）  
+> 四方参考基线（Pinned Direction）：**Claude Code Desktop**（克制对话流与渐进披露）· **Figma**（无限画布与贴边轨密度）· **DaVinci Resolve**（暗房监视器与时间线导演台）· **Grok Bot**（高信噪比流式节律与内嵌实时视口）。
 
 ---
 
-## 一、空间架构总图（单一外壳 + 上下文感知左右栏）
+## 一、核心心智模型：动态「部门 → 员工 (Bot)」×「N:M 做法 ↔ 模型组合 Hub」×「动态人类工学视窗」
+
+1. **彻底废除平级 8 空间与特权 CEO / 财务窗口**：
+   - 破坏性删除 `ceo` 空间及特权总控/财务/部门日报组件（`CeoInboxStage`、`ApprovalQueueSection`、`CeoRunningTasksList`、`AccountMatrixPane`、`DepartmentReportPane`、`space === 'ceo'` 与 `ceoTab`）。
+   - 所有岗位、团队与能力通过持久化数据库实体 **「部门（`departments`）→ 员工（`employees`）」**（迁移 `0005_departments_and_employees.sql`）平等组织；未来若需组织者或分析类角色，均作为绑定对应「做法」的普通员工实体动态创建与扩展，不存在凌驾于部门之上的特权总控页。
+2. **五层正交配置体系：N:M `做法` ↔ `ComboHub`（`method_combo_bindings`）与晚绑定替补**：
+   - 「做法（`sop_methods`）」描述工作流程步骤与门禁；「组合配置 Hub（`combo_hubs`）」封装主控默认执行轨道、各步骤/子角色分配、`exclusive_group`、`priority`、`auto_substitute`、`preferred_patterns`（面向实时 `AvailableModelPool` 晚绑定，而非写死脆弱模型 ID）及有序 `fallback_pool_ids`；二者通过 `method_combo_bindings` 建立 N:M 推荐关联，同时任意固定做法均可自由挂载任意兼容组合 Hub！
+   - **独立逐字段作用域级联（`Thread > Employee > Method > Global`）**：系统逐字段独立解析 `combo_hub_source`、`usage_priority_source`、`pinned_account_source`，若引用的自定义组合已被删除则平滑执行 `missing_combo_hub` 降级提醒；受阻/限流并在 `exclusive_group` 内启用 `auto_substitute` 时，向界面与 `agy-lens` 透传 `↪ 替补` 提示。
+   - **只读支配、强度收敛与正交基线**：支持 `'panel' | 'role' | 'call'` 三级 `param_priority`、`lock_model` 开关、`clamp_effort`（按 `EFFORT_LADDER` 自动将思考深度收敛到目标引擎上限）、正交的 `execution_baseline`（`'lean' | 'risk_tested' | 'custom'`）与 `UsagePriority`（`'matrix'` 组合路由 vs 固定主控引擎一键无损切换）。
+   - 底栏 `Composer` 快速切换默认严格作为 **Thread 级热覆盖**（`switch_thread_combo_hub` / `switch_track`），不污染全局或员工默认，除非用户显式点击「设为该员工默认」。
+3. **运行时确认、告警与浏览器协作 100% 行内就地闭环**：
+   - 任意运行时的工具审批（`approval`）、人工提问（`ask_user`）、阶段门禁（`phase_gate`）、合并冲突（`merge_conflict`）、媒体/配音 `ambiguous` 失败锁死告警以及流内浏览器接管（`InlineBrowserCard`），均**行内呈现在触发它的员工对话流或编辑器视窗内**（同时保留后端 `os-governance` 安全闸门，零降级）。
+
+---
+
+## 二、自适应三栏空间架构 + `WorkspaceViewRegistry` 双向槽位协议 + 顶栏双悬浮面板
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ 单一顶栏 40px │ ● Meridian / [面包屑 · 项目切换 / 画布|导演台]   ⌘K · 运行 · 待确认 · [右栏] │
-├───┬───────────┬──────────────────────────────────────────┬───────────────────┤
-│   │           │                                          │                   │
-│   │ 左主导航   │                 中央主舞台                │     右侧辅助栏     │
-│   │ 220px     │                                          │   (按场景自适应)   │
-│   │           │  · 总览: 收件箱/产线/日报 + 内置流式浏览器  │ · 非视频页(360px): │
-│   │ (进入视频  │  · 视频: D65 暗房(左40px轨+抽屉 / 画布|导演台)│   实时|概览|额度|历史│
-│   │  项目时自  │  · 代码: Worktree + 托盘 + 内置浏览器     │   (清理在历史第4项) │
-│   │  动收敛为  │  · 片库: 全局 16:10 接触印相表 + 详情抽屉 │                   │
-│   │  48px轨)  │  · 做法库: 52px顶栏 + 260px目录 + 72ch手册│ · 视频页(352px):   │
-│   │           │  · 分工与策略 / 引擎与模型 / 偏好设置      │   40px轨 + 属性|助手 │
-│   │           │                                          │   (一键切换至遥测) │
-└───┴───────────┴──────────────────────────────────────────┴───────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ 顶栏 40px │ ● 部门 / 员工 · 做法  │ [Overview胶囊(可无) ▾] [agy-lens胶囊(悬浮)] │ ⌘K [右] │
+├─────────────────┬────────────────────────────────────────────────────┬─────────────────┤
+│ 左壳 (220/48px) │                 动态中间主视角                     │ 右栏 (允许没有)  │
+│                 │           (WorkspaceViewRegistry 注册)             │ (`rightSlot`)   │
+│ ① 固定纵向插件列 │                                                    │ · 'code':       │
+│  ├ 部门/员工切换 │ · `centerStage`:                                   │   文件树/预览   │
+│  ├ 全局资产库    │   - 'code': 对话流 · worked-blocks · 行内审批/     │   Worktree & Git│
+│  ├ 做法与组合Hub │     ambiguous/Browser · Diff/PTY 折叠托盘          │ · 'video':      │
+│  ├ 引擎接入      │   - 'video': Figma 无限画布 / Resolve 导演台       │   属性/配音TTS  │
+│  └ 偏好设置      │                                                    │   生图视频/导出 │
+│ ─────────────── │   ┌─ 点击 Overview 胶囊向下展开悬浮卡 ───────┐   │   按需资产选取  │
+│ ② `leftSlot`    │   │ Review +/- · Files · Terminal · Subagents│   │ · `null`/未注册:│
+│  (跟随变化·可无) │   │ Background Tasks · Artifacts             │   │   完全隐藏(零占位)│
+│  默认部门/员工树 │   └──────────────────────────────────────────┘   │                 │
+│  或视窗上下文树  │   ┌─ 点击 agy-lens 胶囊向下展开悬浮卡 ───────┐   │                 │
+│  (`null`则零占位)│   │ 实时 | 概览 | 额度 | 历史与清理 (绝非侧栏)│   │                 │
+│                 │   └──────────────────────────────────────────┘   │                 │
+│                 ├────────────────────────────────────────────────────┤                 │
+│                 │ ④ 底部 Composer: [+][组合配置Hub▾][主控引擎·模型▾][强度▾] │                 │
+└─────────────────┴────────────────────────────────────────────────────┴─────────────────┘
 ```
 
-### 外壳核心纪律
-1. **消灭双顶栏与顶栏重复堆叠**：全应用永远只有最上方一条 `40px` 顶栏（`TitleBar`），承载面包屑、当前并行/待确认摘要、全局 `⌘K`、右栏开关，以及进入视频工作台后的 `[ 画布 | 导演台 ]` 切换开关、项目切换器与紧凑型 `[ 导出成片 ]` 状态触发（`.btn-cta-final.is-compact`，`26px` 高）。`VideoStudioStage` 内部严禁渲染第二条 `.vw-topbar`；`ceo` / `code` / `strategy` / `engines` 等页严禁在 `stage-tabs` 之上再叠放重复并行数或项目名的冗余 `.detail-bar`。
-2. **消灭双左栏挤压**：进入 `space === 'video'` 时，外层主左导航自动收敛为 `48px` 极简图标轨（用户可随时手动展开切项目），把完整空间让给视频左抽屉（`240–320px`，仅占画布全高 / 导演台上半截不挤时间线）与主舞台（占宽 **>= 65%**）。离开视频页时自动恢复用户之前展开/收起状态。
-3. **消灭右栏 6 页签拥挤与互斥 `useRightSheet`**：
-   - 非视频页：右栏固定显示 **`实时 | 概览 | 额度 | 历史`** 4 个下划线页签；
-   - 视频页：右栏默认收敛为纯粹的 **`属性 | 助手`** 双页签 + 右侧 `40px` 贴边轨（`属性` / `助手` / `遥测` 三图标）；当点击「遥测」图标或顶栏成本胶囊时临时切换为 4 个遥测页签，点击返回图标或 `属性`/`助手` 立即切回创作上下文。
-   - **视频右栏头互斥抽屉（`useRightSheet`）**：`[ 做法 · xxx ▾ ]`、`[ 模型 ▾ ]`、`[ 导出 ]` 挂载于视频右栏头并在右栏内部下推互斥展开，导出操作绝不遮挡中央监视器；存在未确认 `stale` 节点时 `[ 导出 ]` 亮起琥珀警示点并在抽屉内提供逐项确认或豁免。
-4. **键盘专注与 5 层 `Esc` 退栈（Figma 基线）**：
-   - `Shift+\` 一键同时收起/恢复双侧栏（并同步收起/恢复视频左抽屉），严格记住各自先前的开合状态；
-   - `Esc` 严格按 5 级优先顺序逐层退栈并归还焦点：**① 节点编辑浮窗（`FloatingEditor`）→ ② 浮层/菜单/下拉/下钻（`CommandPalette` / `DarkroomSelect` / `RightSheet` / `ProductImpactDialog` / `cy-drill`）→ ③ 页面进行中手势（框选 `marquee` / 草案连线 / 行内新建重命名）→ ④ 当前画布工具 → ⑤ 画布/时间线选择集**。
-5. **统一右键上下文菜单与无障碍底线（WCAG 2.2 AA）**：
-   - **六大操作面统一右键上下文菜单**：
-     - `LeftRail`：视频项目行（`重命名`、`打开所在目录`、`新建对话`）；代码 Worktree 行（`准备隔离副本`、`查看改动`、`切换分支`）；
-     - `InfiniteCanvas`：空白画布（`新建文稿节点`、`全览适应`、`切换网格`、`粘贴`）；节点（`打开编辑`、`锁定/设为参考`、`复制路径`、`添加批注`、`建组`、`移除`）；连线菜单；
-     - `WorkspaceFileTree`：文件/目录行（`打开`、`重命名`、`移动`、`移入回收站`、`复制相对路径`）；
-     - `MultiTrackTimeline`：片段（`在播放头分割 (S)`、`复制片段`、`静音/隐藏`、`打开子合成`、`删除`）；空轨道头（`+ 添加视频/音频/字幕轨道`）；
-     - `CodeStudioStage`：Diff 文件行（`查看完整文件`、`复制相对路径`、`还原此文件`）；助手消息（`复制回复`、`从此节点分叉对话`）；
-     - `AssetHubStage`：资产卡（`用到项目…`、`编辑资产`、`试听/预览`、`移入回收站` / `恢复`）。
-   - **WCAG 2.2 AA 强制底线**：
-     - 所有错误与危险态文本在 `--surface-card` / `--surface-raise` 上使用 `--crit-soft`（`#F27D75`，对比度 `>= 4.5:1`）；
-     - 所有可交互图标/小按钮命中面积 **`>= 24×24px`**（`WCAG 2.5.8`）；
-     - `DarkroomSelect` 支持完整 `ArrowUp` / `ArrowDown` / `Home` / `End` / `Enter` 键盘导航并在 `Esc` 或选定后把焦点归还触发按钮；
-     - `CommandPalette` 实施模态 `Tab` 焦点陷阱（Focus Trap）并在关闭时把焦点归还先前激活元素。
+### 六大视觉锚区与 `WorkspaceViewRegistry` 双向槽位协议
+1. **全局固定左壳：顶部一列纵向插件入口 + 极简底栏状态位（Anchor #1）**：
+   - 全局左壳**仅固定拥有**顶部一列纵向插件列表（**严禁横向一排挤在一起的小按钮**）与底部极简状态位；展开态 `220px` 显示线性 SVG 图标 + 名称，收窄态 `48px` 居中对齐图标：
+     - **`部门/员工切换`**（确保即使当前主视角将 `leftSlot` 设为 `null`，用户也随时能切换部门/员工并 `+ 新建部门/员工`）
+     - **`全局资产库`**
+     - **`做法与模型组合 Hub`**（管理 N:M `sop_methods` ↔ `combo_hubs` 关联、`exclusive_group` / `auto_substitute` / `preferred_patterns`、`param_priority` / `lock_model`、`UsagePriority` 切换与正交 `execution_baseline` 护栏）
+     - **`引擎接入`**
+     - **`偏好设置`**
+     - （预留纵向插件扩展槽位）
+   - 点击插件以干净的上下文覆盖面板/抽屉打开（`Esc` Tier 2 或关闭即返回当前员工主视角）。
+2. **`WorkspaceViewRegistry` 双向槽位注册协议（Anchor #2、`#3`、`#6`）**：
+   - 每个动态主视角（`code`、`video` 及后续做法视窗）通过 `WorkspaceViewRegistration` 向全局壳层注册 3 个槽位：
+     - **`leftSlot?: ReactNode`（Anchor #2，跟随变化，允许没有）**：由当前视窗向外壳注册左栏下方目录（默认/常用为动态「部门 → 员工 (Bot)」与工作区树：`code` 展开 Worktree 分支，`video` 提供项目文件/已入库/组；极简做法可注册 `null` 完全隐藏，**零空白占位**）；
+     - **`centerStage: ReactNode`（Anchor #3，跟随变化的主视角）**：按选中员工 `view_kind` 动态渲染 `'code'`（Claude Code Desktop + Grok Bot 对话流/`worked-blocks`/行内确认与 `ambiguous` 阻断/`InlineBrowserCard`/Diff 与 PTY 托盘）或 `'video'`（Figma 无限画布 + DaVinci Resolve 导演台监视器与时间线 + 可收放视频助手）；
+     - **`rightSlot?: ReactNode`（Anchor #6，跟随变化，允许没有）**：由当前视窗向外壳注册右栏面板（`code` 注册实时项目文件树 + 右侧实时文件/Diff 预览 + Worktree 分支/Git 变更检查；`video` 注册视频编辑器/属性/`VoiceStudioEditor` 逐句配音与实时 TTS/生图生视频/导出抽屉/按需资产选取；不需要右栏或收起时注册/切换为 `null`，**完全不渲染、零空白占位**，彻底不含遥测四页签）。
+3. **底部 `Composer` 快速切换工具条（Anchor #4）**：
+   - 中间主视角与视频助手统一共用 `Composer`，输入栏底檐内嵌 4 组紧凑快速按钮/胶囊：
+     - **`[ + ]`**：附件与排队；
+     - **`[ 组合配置 Hub ▾ ]`**：在固定做法下热切换兼容的 `ComboHub`（默认「仅本会话热覆盖」，可选「设为该员工默认」，调用 `switch_thread_combo_hub`），并支持 `'matrix'` 与固定引擎 `UsagePriority` 快速切换；
+     - **`[ 主控引擎 · 模型 ▾ ]`**：一键切换主控轨道（`自适应轮转 / 直连 API / Codex / DSH / Gemini / ACP`）与经 `probe_pool_endpoint` 探测缓存的协议兼容动态模型（调用 `switch_track`，自动按 `EFFORT_LADDER` 收敛强度并在替补时显示 `↪ 替补`）；
+     - **`[ 强度 / 模式 ▾ ]`**：快速切换思考深度（经 `clamp_effort` 自动对齐目标模型上限）或运行基线/轮转模式。
+4. **顶栏中右双悬浮触发区（Anchor #5：`Overview` 上下文浮层 + `agy-lens` 遥测浮层）**：
+   - **左侧 `Overview` 触发胶囊（可激活的子 Agent 与附加内容，允许没有）**：仅当存在活跃子 Agent、待审 `Review +/-`、附加 `Files`、活跃 `Terminal`、`Background Tasks` 或 `Artifacts` 时出现在顶栏（无附加项时**严格不占位/允许没有**）；点击后向下展开深色悬浮 `Overview` 卡片（`Review +/-` / `Files` / `Terminal` / `Plugins` / `Subagents` / `Background Tasks` / `Artifacts`），绝不永久占用静态页面列；
+   - **右侧 `agy-lens` 悬浮微胶囊（严格悬浮，绝非固定侧栏）**：收起态常驻顶栏右上角，实时展示活跃会话 `tok/s`、上下文水位与花费（`$`）；点击向下平滑展开悬浮 4 时态 `agy-lens` 浮层（`实时 | 概览 | 额度 | 历史与清理`、`100-dot`/`20-dot`、`10×3` + 零跳动 `cy-drill`、`3-seg hbar`、无页码渐进分页及第 4 分段清理），`Esc`（Tier 2）或失焦立即收起。**`agy-lens` 严禁成为固定右侧栏**。
+5. **键盘专注、5 层 `Esc` 退栈与无障碍底线（WCAG 2.2 AA）**：
+   - `Shift+\` 一键收放左右槽位（`leftSlot` / `rightSlot`）并记忆各自先前状态；`Esc` 严格按 5 级退栈：**① `FloatingEditor` → ② `Overview` 悬浮面板 / `agy-lens` 悬浮面板 / 左栏插件覆盖抽屉 / `CommandPalette` / `DarkroomSelect` / `RightSheet` / `cy-drill` → ③ 页面手势 → ④ 画布工具 → ⑤ 选择集**；
+   - 六大操作面统一右键上下文菜单；错误文本 `--crit-soft`（`#F27D75`，`>= 4.5:1`），所有交互命中区 `>= 24×24px`，`DarkroomSelect` 与模态焦点陷阱完备。
 
 ---
 
-## 二、4 组导航与 8 个权威工作空间（`SpaceId` 清单）
+## 三、统一 `Composer` 与四方交互基线对齐矩阵
 
-> 正式移除的旧顶层入口：`browser`（移入总览/代码对话流内 `InlineBrowserCard`）、`cleanup`（移入右栏 `历史` 第 4 子视图）。
-
-| 分组 | `SpaceId` | 中文名 | 子视图 / 内部模式 | 唯一作用域与职责 |
-| :--- | :--- | :--- | :--- | :--- |
-| **指挥** | `ceo` | **总览** | `收件箱（拍板队列）` · `账号产线` · `部门日报`；仅 `收件箱` 内嵌流式指令回复、`worked-blocks`、`InlineBrowserCard` 与底部 `Composer`（无冗余 `.detail-bar`） | 全局审批、账号产能监控、跨部门下达指令与对话内浏览器接管 |
-| **项目** | `video` | **视频项目** | 顶栏切换 `画布 \| 导演台`；左抽屉 `文件 \| 已入库 \| 组`（导演台 `媒体池 \| 索引 \| 已入库`）；右抽屉 `属性 \| 助手` + 互斥弹层 `做法 \| 模型 \| 导出`；3 态安全框 `关 \| 16:9 \| 9:16` | 单个视频项目物理工作区真源；默认做法绑定仅作用于当前项目 |
-| | `code` | **代码项目** | Worktree 分支列表 + 单行 `36px` Worktree 控制条 + 代码对话流（`worked-blocks`、吸顶 `InlineBrowserCard`、底部 `220px` 子代理 / `180px` Diff 托盘、单文件真实还原、可展开 PTY 终端） | 单个代码仓库与隔离 Worktree 开发工作区 |
-| **跨项目库** | `assets` | **片库** | `全部 \| 画面 \| 镜头 \| 音色 \| 模板 \| 回收站` + 16:10 接触印相表 + 右侧详情抽屉 + 试听 + 拖拽入画布 + 「用到项目」与回收站清空确认 | 机器级跨项目可读可写素材库；画面/镜头/音色/模板统一归口于此 |
-| | `workshop` | **做法库** | 52px 顶栏（`全部做法 \| 全部模块` + 搜索 + 新建）+ `260px` 目录（含灰度/待审微标）+ `72ch` 导演手册阅读栏 | 机器级跨项目流程标准、步骤链、门禁、版本灰度/回滚与旧 Skill 安全清洗预览 |
-| **配置与资源**（沉底） | `strategy` | **分工与策略** | 双分段：`分工方案`（**草稿 → 应用到全局**，高亮变更行与未保存提示） \| `全局执行护栏`（**立即全局生效**，含 `.dk-switch-track` 琥珀开关与基线重置） | 角色路由、降级链、档位试算（草稿）与浏览器/子代理/超时/联网/基线安全姿态（即时） |
-| | `engines` | **引擎与模型** | 双栏切换：`对话引擎与账号池` \| `媒体与配音生成服务`；`CredentialVault` 加密状态、线路编辑/删除与实时连通性 `测速`（零 `.meridian` 路径泄露） | 机器级 CLI 运行时、账号授权、API 网关、生图/生视频/TTS 服务商配置 |
-| | `settings` | **偏好设置** | `200px` 侧导航 + `640px` 表单：`画幅与默认参数`（默认画幅/帧率/格式/响度） \| `界面与快捷键` \| `系统诊断` | 纯本机界面语言、完整快捷键表（`⌘K`/`⌘B`/`⌘\`/`Shift+\`/`Esc`/`Space/J/K/L/S`/`F2`）、画幅默认值与隔离状态诊断 |
-
-### 左栏层级契约（平铺视频项目 vs 可折叠代码 Worktree）
-- **结构汇总**：顶部与底部共 **6 项固定功能入口**（`总览`、`片库`、`做法库`、`分工与策略`、`引擎与模型`、`偏好设置`）+ **2 组实时项目树**（`视频项目`、`代码项目`），覆盖全部 **8 个** `SpaceId`。
-- **视频项目（严格平铺）**：`视频项目` 仅展示纯平可点击项目行（运行态只保留行内 `.ring-pulse` 微点）；**严禁在视频项目行下渲染任何缩进子行（含派生线程预览行）**，视频派生线程统一收敛至右栏 `实时` 与 `⌘K` 命令面板。
-- **代码项目（显式 Worktree 树）**：`代码项目` 使用 `.project-group` / `.project-group-head` / 旋转 `.chev` / `FOLDER_SVG` + `1px` 竖向引导线（`.project-group-body`）展开真实的 Git Worktree 分支会话，允许分叉（Fork）与切换分支视图。
-
-### 四方交互基线对齐矩阵
 | 对照产品 | 继承交互与视觉纪律 | Meridian 落地位置 |
 | :--- | :--- | :--- |
-| **Claude Code Desktop** | 克制单栏对话流、连续步骤折叠（`worked-blocks`）、诚实顺序排队（禁止伪中途抢插）、输入框上方独立托盘与单文件还原 | `CodeStudioStage`、`CeoInboxStage`、`Composer`、底部 `220px/180px` Dock |
-| **Figma** | 舒展无限画布（`24/120px` 双频点阵、`>= 3px` 框选、`6/cam.k` 边+中线吸附、`>=70%/<50%` LOD 标签）、`40px` 贴边轨、非模态 `320×240` 浮窗、`Shift+\` 与 5 级 `Esc` | `InfiniteCanvas`、`FloatingEditor`、`Shell` |
-| **DaVinci Resolve** | 紧凑剪辑台密度（`clamp(164px, 28vh, 260px)` 时间线、`150px` 底限、`12px` 标尺前导、`44px` 轨道头）、`#0A0B0E` 纯黑监视器、3 态安全框（含 `9:16` 下三分之一字幕收窄）、右栏互斥抽屉与顶檐 `DirectorDock` | `DirectorStage`、`MonitorViewport`、`MultiTrackTimeline`、`DirectorAssistantPane`、`VideoNodeInspectorPane`、`RightSheetContainer` |
-| **Grok Bot** | 极简高信噪比流式回复（去掉每条消息的多余边框盒子）、渐进式工具轨迹披露、状态绑定式流内实时浏览器视口（空闲 `null`、活跃吸顶、真实耗时计数） | `InlineBrowserCard`、对话流消息渲染 |
+| **Claude Code Desktop** | 克制单栏对话流、连续步骤折叠（`worked-blocks`）、诚实顺序排队、输入框上方独立托盘、单文件还原与右侧文件/Git 联动 | `CodeViewport`、`Composer`、代码右栏文件树与 Git 面板 |
+| **Figma** | 舒展无限画布（`24/120px` 点阵、`>= 3px` 框选、`6/cam.k` 吸附、`>=70%/<50%` LOD）、非模态 `320×240` 浮窗、`Shift+\` 与 5 级 `Esc` | `InfiniteCanvas`、`FloatingEditor`、`WorkbenchShell` |
+| **DaVinci Resolve** | 紧凑剪辑台密度（`clamp(164px,28vh,260px)` 时间线、`12px` 标尺前导、`44px` 轨道头）、`#0A0B0E` 纯黑监视器、3 态安全框、右栏编辑器与导出抽屉 | `DirectorStage`、`MonitorViewport`、`MultiTrackTimeline`、视频右栏属性/配音/导出面板 |
+| **Grok Bot** | 极简高信噪比流式回复（去冗余盒框）、渐进式工具轨迹、状态绑定型流内实时浏览器视口与行内人工确认、动态 Bot 身份与轻量悬浮指标 | `InlineBrowserCard`、员工对话流、动态 `部门 → 员工 (Bot)`、顶栏悬浮 `Overview` / `agy-lens` |
 
 ---
 
-## 三、统一 D65 Token 体系与四级按钮文法
+## 四、统一 D65 Token 体系与四级按钮文法
 
 ### 1. Token 对照表（`apps/web/src/design/tokens.css` 唯一真源）
 
@@ -89,21 +96,21 @@
 - **表面阶梯**：
   `--surface-monitor: #0A0B0E` · `--monitor-pure: #000000` · `--surface: #0B0C0E` · `--surface-panel: #121417` · `--surface-strip: #16191F` · `--surface-card: #181B20`（微渐变顶/底：`--surface-card-top: #1E2229` · `--surface-card-bot: #171A20`） · `--surface-raise: #20242B` · `--transport-bg: #22262E`
 - **文字四档**：
-  `--fg: #ECEEEB`（主） · `--dim: #B0B8C4`（次） · `--muted: #8E97A6`（辅助，禁低于 WCAG 4.5:1 死灰） · `--disabled: #6E7785`
-- **边框与高光**：
-  `--line: rgba(255, 255, 255, 0.09)` · `--line-soft: rgba(255, 255, 255, 0.06)` · `--rim-top: inset 0 1px 0 rgba(255, 255, 255, 0.06)`
+  `--fg: #ECEEEB`（主） · `--dim: #B0B8C4`（次） · `--muted: #8E97A6`（辅助，严格满足 WCAG AA `>= 4.5:1`） · `--disabled: #6E7785`
+- **边框、高光与悬浮层阴影**：
+  `--line: rgba(255, 255, 255, 0.09)` · `--line-soft: rgba(255, 255, 255, 0.06)` · `--rim-top: inset 0 1px 0 rgba(255, 255, 255, 0.06)` · `--rim-float: inset 0 1px 0 rgba(255, 255, 255, 0.10)`（仅用于悬浮 `Overview` / `agy-lens` 与插件覆盖抽屉的细微受光边，禁止重投影与大面积磨砂玻璃模糊）
 - **全站主信号色与无障碍文本阶**：
   `--accent: #E59A38`（高亮 `#F5C378`、弱底 `rgba(229, 154, 56, 0.14)`） · `--ok: #38A39D` · `--warn: #E59A38` · `--crit: #E0483E` · `--crit-soft: #F27D75`（暗房卡片前景报错/危险字色 WCAG AA `>= 4.5:1`） · `--switch-knob: #FFFFFF`
 - **交互开关色隔离**：
-  - 非遥测工作区的全局开关（`GuardrailsPanel`、`SettingsStage`）统一使用 **`.dk-switch-track`**，激活底色为 **`--accent`（`#E59A38`）**；严禁复用遥测蓝 `--t-agent`（`#4C8DF6`）。
-- **遥测图表专用量化色**（仅允许 `telemetry.css` / 右栏遥测图表使用）：
+  - 非遥测工作区的全局开关统一使用 **`.dk-switch-track`**，激活底色为 **`--accent`（`#E59A38`）**；严禁复用遥测蓝 `--t-agent`（`#4C8DF6`）。
+- **遥测图表专用量化色**（仅允许悬浮 `agy-lens` `telemetry.css` 使用）：
   `--t-system: #9AA0A6` · `--t-user: #A8C7FA` · `--t-agent: #4C8DF6` · `--t-tool: #F9AB00` · `--t-custom: #C58AF9` · `--t-sysmsg: #F28B82`
 - **圆角阶梯**：
-  `--r-hair: 2px` · `--r-sm: 4px` · `--r-seg: 6px` · `--r-ctrl: 8px` · `--r-card: 12px` · `--r-modal: 16px` · `--r-composer: 20px`（彻底移除全局 `--btn-radius: 999px` 大白胶囊）。
+  `--r-hair: 2px` · `--r-sm: 4px` · `--r-seg: 6px` · `--r-ctrl: 8px` · `--r-card: 12px` · `--r-modal: 16px` · `--r-composer: 20px`
 
 ### 2. 四级按钮与统一表单控件规范
-1. **终极出口按钮（`.btn-cta-final` / `.btn-cta-final.is-compact`）**：缎面钨丝琥珀渐变（`linear-gradient(180deg, #F0AD4E 0%, #E09128 100%)`，文字 `#120E08`），**全站仅用于最终交付导出动作**（「导出成片」「开始导出」）；顶栏紧凑态使用 `.btn-cta-final.is-compact`（高 `26px`）。
-2. **面板主确认按钮（`.btn-ink`）**：阳极氧化石墨键帽（`#252831` 底 + `rgba(255,255,255,0.16)` 细边 + `#EEF0F4` 字色，高 `30px–32px`），消除暗色界面的刺眼白块，用于「应用到全局」「用到项目」「进入导演台」「确认并继续」「发送」。
+1. **终极出口按钮（`.btn-cta-final` / `.btn-cta-final.is-compact`）**：缎面钨丝琥珀渐变，**全站仅用于最终交付导出动作**（「导出成片」「开始导出」）；顶栏紧凑态使用 `.btn-cta-final.is-compact`（高 `26px`）。
+2. **面板主确认按钮（`.btn-ink`）**：阳极氧化石墨键帽（高 `30px–32px`），消除暗色界面的刺眼白块，用于「应用」「用到项目」「创建员工」「确认并继续」「发送」。
 3. **二级仪器按钮（`.btn-inst`）**：高 `28px`、`border-radius: 8px`、`1px solid var(--line)`、`var(--surface-card)` 底色；激活态为 `rgba(229,154,56,0.14)` 底 + `#F5C378` 字色。
 4. **三级幽灵 / 四级克制危险按钮（`.btn-ghost` / `.btn-danger`）**：无框透明（悬停轻提亮 `--raise`）；危险按钮常态保持中性细边文字，**仅在 `:hover` 时亮起 `#E0483E` 淡红警告底**。
-5. **统一单行输入与选择控件（`.dk-input` / `DarkroomSelect`）**：全站 8 个工作空间表单输入统一使用 `base.css` 的 **`.dk-input`**（禁止未定义 `.input`），下拉选择统一使用 **`DarkroomSelect`**（禁止原生 `<select>`）。
+5. **统一单行输入与选择控件（`.dk-input` / `DarkroomSelect`）**：全站表单输入统一使用 `base.css` 的 **`.dk-input`**，下拉选择统一使用 **`DarkroomSelect`**（禁止原生 `<select>` 与 `<dialog>`）。

@@ -1,21 +1,22 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
-> 状态：FROZEN（Phase 0 对齐更新 · 对应 Constitution v1.2.2）  
-> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0004` 与 `apps/web/src/lib/bridge/` 全部 **53 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **4 个** SQLite 迁移文件实现 100% 三方对齐。
+> 状态：LOCKED（Phase 0 最终产品架构对齐 · 对应 Constitution v2.1.0）  
+> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0005` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **5 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---
 
-## 一、基础与治理 IPC（33 条核心命令）
+## 一、基础与治理 IPC（33 条基线核心命令）
 
-> 注：`commands.rs` 中 Rust 蛇形参数经 Tauri IPC 自动映射为前端 `camelCase` 键（结构体包装参数 `request`/`spec`/`input`/`message`/`route`/`guardrails`/`ctx`/`call` 保持 serde 字段定义；`evaluate_qa_gate` 直接从 Invoke JSON 根对象反序列化 `EvaluateQaRequest`，支持 `camelCase` 别名）。
+> 注：`commands.rs` 中 Rust 蛇形参数经 Tauri IPC 自动映射为前端 `camelCase` 键（结构体包装参数 `request`/`spec`/`input`/`message`/`route`/`guardrails`/`ctx`/`call`/`track`/`hub` 保持 serde 字段定义；`evaluate_qa_gate` 直接从 Invoke JSON 根对象反序列化 `EvaluateQaRequest`，支持 `camelCase` 别名）。  
+> **UI 边界注记**：前端已破坏性删除特权 `ceo` 空间与全局财务/日报页面，运行时审批、`ambiguous_alert` 与人工确认均在触发员工的视窗/对话流内通过 `list_attention_queue` + `resolve_attention_item` + `os://attention-updated` 行内闭环；后端 `os-governance` / `os-scheduler` 安全闸门与基线命令完整保留零降级。
 
 - **引导、注意力队列与调度（8 条）**：
-  1. `get_bootstrap_state() -> BootstrapState`
+  1. `get_bootstrap_state() -> BootstrapState`（已扩展包含 `departments`、`employees`、`combo_hubs` 与 `method_combo_bindings`，`#[serde(default)]` 向后兼容）
   2. `list_attention_queue(include_resolved: Option<bool>) -> Vec<AttentionItem>`
   3. `resolve_attention_item(id: String, resolution: Value) -> AttentionItem`
   4. `list_dept_tickets() -> Vec<TicketView>`
   5. `evaluate_qa_gate(request: EvaluateQaRequest) -> QaReportView`
-  6. `list_ceo_digest() -> Vec<DepartmentDigest>`
+  6. `list_ceo_digest() -> Vec<DepartmentDigest>`（后端内部调度摘要保留用于部门统计与兼容性测试，前端不渲染独立 CEO 特权总控页）
   7. `list_accounts() -> Vec<AccountView>`
   8. `set_account_circuit_breaker(account_id: String, frozen: bool) -> AccountView`
 - **引擎池、路由策略与角色分工（8 条）**：
@@ -49,6 +50,29 @@
   33. `get_telemetry_overview(thread_id: Option<String>) -> TelemetryOverview`
 
 ```rust
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "track", rename_all = "snake_case")]
+pub enum ExecutionTrack {
+    Native {
+        pool_id: String,
+        model: String,
+        reasoning_effort: Option<String>,
+    },
+    ExternalCli {
+        backend: CliBackend,
+        pool_id: String,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    },
+    Adaptive {
+        pool_chain: Vec<String>,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_cli_backend: Option<CliBackend>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingStrategy {
@@ -83,22 +107,31 @@ pub struct PoolEndpointView {
     pub cooldown_until_ms: Option<i64>,
     pub cooldown_reason: Option<String>,
     pub auth_invalid_at_ms: Option<i64>,
+    #[serde(default)]
+    pub credential_bound: bool,
+    /// Cached model list from real `probe_pool_endpoint` (never hardcoded static 5 models).
+    #[serde(default)]
+    pub supported_models: Vec<String>,
+    /// Optional preferred execution track derived from protocol/driver capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_track: Option<String>,
 }
 ```
 
-> **前端桥接对齐状态**：后端 `crates/os-app/src/dto.rs` 与前端 `apps/web/src/lib/bridge/{types.ts,core.ts}` 已三方同步 `UpsertPoolEndpointRequest.secret?: string`（仅写入 `FileCredentialVault`，`skip_serializing` 永不回传前端）；`apps/web/src/lib/bridge/index.ts` 已具名导出 `forkThread`、`studioCallTool`、`convertFileSrc` 等全部桥接封装并收口 `invokeKernel`；全仓注册 53 条命令，端点编辑/密钥轮换复用 `upsert_pool_endpoint`。
+> **前端桥接与安全边界**：`UpsertPoolEndpointRequest.secret?: string` 仅写入 `FileCredentialVault`（`skip_serializing` 永不回传前端）；`PoolEndpointView.credential_bound: bool` 由服务端检查 `vault.resolve(&ep.credential_ref)` 存在性计算得出。`apps/web/src/lib/bridge/index.ts` 统一具名导出全部 69 条命令封装与 `convertFileSrc`。
 
 ---
 
-## 二、Phase 2 净室新增契约（4 组领域能力，20 条 IPC）
+## 二、Phase 2 净室新增契约（4 组领域能力，20 条 IPC：#34–#53）
 
-> 存储迁移清单（`crates/os-db/migrations/` 共 4 个幂等迁移，禁止修改已落盘历史迁移）：
+> 存储迁移清单（`crates/os-db/migrations/` 共 **5 个**幂等迁移，禁止修改已落盘历史迁移）：
 > - `0001_schema.sql`：核心 13+ 张表与基础视图
 > - `0002_seed_defaults.sql`：默认角色档位与内置做法种子
 > - `0003_assets_browser_guardrails.sql`：`global_assets`、`execution_guardrails`、`archived_sop_methods`、`browser_sessions`
 > - `0004_pool_strategies_and_turn_recovery.sql`：`pool_strategies`（持久化的流量池路由策略表）
+> - `0005_departments_and_employees.sql`：`departments`、`employees`、`combo_hubs`、`method_combo_bindings`（N:M 做法 ↔ 组合 Hub）、`threads.combo_hub_id` / `threads.usage_priority_json` / `threads.pinned_pool_id` 列扩展及 `role_profiles` / 初始员工组合种子
 
-### Group A · 全局片库（AssetHub）与跨项目复用（5 条）
+### Group A · 全局资产库（AssetHub）与跨项目复用（5 条：#34–#38）
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,11 +196,11 @@ Tauri Commands（34–38）：
 35. `upsert_global_asset(request: UpsertGlobalAssetRequest) -> GlobalAssetRecord`
 36. `trash_global_asset(asset_id: String, permanent: Option<bool>) -> ()`
 37. `restore_global_asset(asset_id: String) -> GlobalAssetRecord`
-38. `apply_asset_to_project(asset_id: String, workspace_id: String) -> ApplyAssetResult`（在工作区存在物理目录时将源资产或生成的结构清单安全写入工作区，返回工作区内相对路径）
+38. `apply_asset_to_project(asset_id: String, workspace_id: String) -> ApplyAssetResult`
 
 ---
 
-### Group B · 做法库 CRUD、项目绑定与全局执行护栏（6 条）
+### Group B · 做法与组合 Hub、项目绑定与全局执行护栏（6 条：#39–#44）
 
 ```rust
 #[derive(Clone, Debug, Deserialize)]
@@ -183,7 +216,7 @@ pub struct UpsertUnifiedMethodRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectMethodBinding {
     pub workspace_id: String,
-    pub method_id: Option<String>, // None => 自由创作
+    pub method_id: Option<String>,
     pub method_version: Option<i64>,
     pub active_phase: Option<String>,
     pub updated_at_ms: i64,
@@ -227,7 +260,7 @@ Tauri Commands（39–44）：
 
 ---
 
-### Group C · 流内浏览器协作会话（与 Thread / Run 同生命周期，6 条）
+### Group C · 流内浏览器协作会话（与 Thread / Run 同生命周期，6 条：#45–#50）
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,11 +327,9 @@ Tauri Commands（45–50）：
 49. `browser_capture_to_thread(thread_id: String) -> BrowserCaptureResult`
 50. `resolve_browser_approval(thread_id: String, approval_id: String, allow: bool) -> BrowserSessionSnapshot`
 
-> **实现与持久化边界注记**：`crates/os-app/src/browser_service.rs` 已提供可插拔 `BrowserDriver` trait 与 `HostChromiumBrowserDriver`（本地无头 Chromium/Edge 导航与截帧），并将会话快照、坐标与审批请求持久化于 SQLite `browser_sessions`（可通过 `AppOptions::browser_driver` 注入自定义/测试驱动）。
-
 ---
 
-### Group D · 历史会话清理与周期原地 `cy-drill` 分段数据（3 条）
+### Group D · 历史会话清理与周期原地 `cy-drill` 分段数据（3 条：#51–#53）
 
 ```rust
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,18 +364,262 @@ pub type CycleDrillView = os_telemetry::CycleDrill;
 Tauri Commands（51–53）：
 51. `list_cleanup_candidates() -> Vec<CleanupCandidateView>`
 52. `execute_session_cleanup(request: ExecuteCleanupRequest) -> ExecuteCleanupResult`
-53. `get_quota_cycle_drill(cycle_id: String) -> CycleDrillView`（复用 `os_telemetry::CycleDrill` 结构返回分段估值与峰值）
+53. `get_quota_cycle_drill(cycle_id: String) -> CycleDrillView`
 
 ---
 
-## 三、运行时事件通道（4 个 `os://*` Event Schemas）
+## 三、R1 / R3 / 动态部门员工与 N:M `ComboHub`（`0005`）新增契约（2 组，16 条 IPC：#54–#69）
+
+### Group E · 主控轨切换、端点探测清理与媒体作业状态（4 条：#54–#57）
+
+```rust
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeEndpointResult {
+    pub endpoint_id: String,
+    pub ok: bool,
+    pub status: String, // "ok" | "auth_error" | "unreachable" | "cli_missing" | "info"
+    pub latency_ms: u64,
+    pub http_status: Option<u16>,
+    pub detected_models: Vec<String>,
+    pub message: String, // 已通过 RedactionDfa 脱敏，严禁包含密钥明文
+}
+```
+
+Tauri Commands（54–57）：
+54. `switch_track(thread_id: String, track: ExecutionTrack) -> ThreadSummary`（校验非空池链/模型并调用 `AgentRuntime::switch_track`，在下一轮/排队轮生效并返回持久化的 `ThreadSummary`）
+55. `probe_pool_endpoint(endpoint_id: String) -> ProbeEndpointResult`（读取 `FileCredentialVault` 并按协议向官方 `/models`、CLI 版本握手或 `studio-video-drivers` 安全健康端点执行真实探测，严禁触发计费 `POST` 生成与路径/密钥泄露）
+56. `delete_pool_endpoint(id: String) -> ()`（删除端点、释放 `ManagedPoolRouter` 信号量与粘性亲和、校验或重置受影响的路由/Hub 引用并在无其他引用时清理关联凭据）
+57. `list_recent_media_jobs(workspace_id: Option<String>, limit: Option<u32>) -> Vec<MediaJobTelemetry>`（返回按 `created_at_ms DESC` 排序的生图/生视频/TTS 作业状态，供 `video` 右栏编辑器与员工视窗行内呈现 `running`/`completed`/`failed`/`ambiguous` 锁死告警）
+
+---
+
+### Group F · 动态「部门 → 员工 (Bot)」与 N:M「做法 ↔ `ComboHub`」（12 条：#58–#69）
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmployeeViewKind {
+    Code,
+    Video,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamPriority {
+    Panel,
+    #[default]
+    Role,
+    Call,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum UsagePriority {
+    #[default]
+    Matrix,
+    Pinned { pool_id: String },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoleCombinationSlot {
+    pub role_id: String,
+    pub label: String,
+    pub primary_pool_id: String,
+    pub fallback_pool_ids: Vec<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub tier: Option<String>,
+    pub exclusive_group: Option<String>,
+    pub priority: i32,
+    pub auto_substitute: bool,
+    pub preferred_patterns: Vec<String>,
+    pub lock_model: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelCombinationHub {
+    pub primary_track: Option<ExecutionTrack>,
+    pub step_assignments: Vec<RoleCombinationSlot>,
+    pub param_priority: ParamPriority,
+    pub usage_priority: UsagePriority,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ComboHubRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub primary_track: Option<ExecutionTrack>,
+    pub step_assignments: Vec<RoleCombinationSlot>,
+    #[serde(default)]
+    pub param_priority: ParamPriority,
+    pub is_builtin: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpsertComboHubRequest {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub primary_track: Option<ExecutionTrack>,
+    #[serde(default)]
+    pub step_assignments: Vec<RoleCombinationSlot>,
+    #[serde(default)]
+    pub param_priority: ParamPriority,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MethodComboBinding {
+    pub method_id: String,
+    pub combo_hub_id: String,
+    pub is_recommended: bool,
+    pub sort_order: i32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResolvedConfigContext {
+    pub combo_hub_id: Option<String>,
+    pub combo_hub_source: String,     // "thread" | "employee" | "method" | "global"
+    pub usage_priority_source: String,
+    pub pinned_account_source: String,
+    pub missing_combo_hub: Option<String>,
+    pub overrides_applied: Vec<String>,
+    pub substituted_from: Option<String>, // ↪ 替补来源池/模型标识
+    pub clamped_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DepartmentRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub sort_order: i32,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpsertDepartmentRequest {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmployeeRecord {
+    pub id: String,
+    pub department_id: String,
+    pub name: String,
+    pub persona_prompt: String,
+    pub avatar_kind: String,
+    pub role_id: String,
+    pub method_id: Option<String>,
+    pub combo_hub_id: Option<String>,
+    pub model_hub: ModelCombinationHub,
+    pub workspace_id: Option<String>,
+    pub view_kind: EmployeeViewKind, // "code" | "video"
+    pub status: String,              // "idle" | "running" | "blocked"
+    pub sort_order: i32,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpsertEmployeeRequest {
+    pub id: Option<String>,
+    pub department_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub persona_prompt: String,
+    #[serde(default = "default_avatar_kind")]
+    pub avatar_kind: String,
+    pub role_id: String,
+    pub method_id: Option<String>,
+    pub combo_hub_id: Option<String>,
+    pub model_hub: Option<ModelCombinationHub>,
+    pub workspace_id: Option<String>,
+    pub view_kind: EmployeeViewKind,
+    pub sort_order: Option<i32>,
+}
+```
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: String,
+    pub workspace_id: String,
+    pub studio_id: String,
+    pub parent_thread_id: Option<String>,
+    pub role_id: String,
+    pub title: String,
+    pub active_leaf_id: Option<String>,
+    pub track: ExecutionTrack,
+    pub ext_session_id: Option<String>,
+    pub isolation_ref: Option<String>,
+    pub status: String,
+    pub archived: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub combo_hub_id: Option<String>,
+    #[serde(default)]
+    pub usage_priority: UsagePriority,
+    #[serde(default)]
+    pub pinned_pool_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BootstrapState {
+    pub app_version: String,
+    pub db_path: String,
+    pub studios: Vec<StudioManifest>,
+    pub workspaces: Vec<WorkspaceSummary>,
+    pub threads: Vec<ThreadSummary>,
+    pub attention_pending_count: usize,
+    pub pool_endpoints: Vec<PoolEndpointView>,
+    pub role_routes: Vec<RoleRouteView>,
+    pub telemetry: TelemetryOverview,
+    #[serde(default)]
+    pub departments: Vec<DepartmentRecord>,
+    #[serde(default)]
+    pub employees: Vec<EmployeeRecord>,
+    #[serde(default)]
+    pub combo_hubs: Vec<ComboHubRecord>,
+    #[serde(default)]
+    pub method_combo_bindings: Vec<MethodComboBinding>,
+}
+
+Tauri Commands（58–69）：
+58. `list_departments() -> Vec<DepartmentRecord>`
+59. `upsert_department(request: UpsertDepartmentRequest) -> DepartmentRecord`
+60. `delete_department(id: String) -> ()`（级联清理部门及其名下员工绑定，保留物理工作区文件与全局历史账本）
+61. `list_employees(department_id: Option<String>) -> Vec<EmployeeRecord>`
+62. `upsert_employee(request: UpsertEmployeeRequest) -> EmployeeRecord`（校验 `department_id`、`view_kind`、`combo_hub_id` 与工作区兼容性；若 `role_id` 尚无 `role_profiles` 档位则幂等补齐默认三档）
+63. `delete_employee(id: String) -> ()`
+64. `set_employee_method_hub(employee_id: String, method_id: Option<String>, combo_hub_id: Option<String>, overrides: Option<ModelCombinationHub>) -> EmployeeRecord`（更新员工固定做法 `method_id`、挂载的 `combo_hub_id` 与可选覆盖槽位）
+65. `list_combo_hubs() -> Vec<ComboHubRecord>`
+66. `upsert_combo_hub(request: UpsertComboHubRequest) -> ComboHubRecord`
+67. `delete_combo_hub(id: String) -> ()`（拒绝删除 `is_builtin == true` 的内置组合 Hub 并返回错误；仅允许删除自定义组合 Hub 并清理 `method_combo_bindings` 及 `employees`/`threads` 外键引用；已引用会话自动触发 `missing_combo_hub` 降级提示）
+68. `link_method_combo_hub(method_id: String, combo_hub_id: String, is_recommended: Option<bool>, sort_order: Option<i32>, unlink: Option<bool>) -> Vec<MethodComboBinding>`（维护做法与组合 Hub 的 N:M 关联 `method_combo_bindings`）
+69. `switch_thread_combo_hub(thread_id: String, combo_hub_id: Option<String>, persist_for_employee_id: Option<String>, usage_priority: Option<UsagePriority>, pinned_pool_id: Option<String>) -> ThreadSummary`（会话内免重启热切换 `ComboHub` 与 Layer-5 `UsagePriority` / `pinned_pool_id`；`usage_priority` 与 `pinned_pool_id` 缺省等价于 `#[serde(default)] None`，现有 3 参数调用无缝兼容：即使 `hub.primary_track` 为 `None` 也**始终持久化更新** `threads.combo_hub_id`，不覆写既有 `threads.track_json`；当 `hub.primary_track` 非 `None` 时同步调用 `switch_track`；提供 `usage_priority` / `pinned_pool_id` 时同步持久化 `threads.usage_priority_json` / `threads.pinned_pool_id`，并在传入 `persist_for_employee_id` 时同步更新对应员工的默认 `combo_hub_id` 与 `model_hub_json.usage_priority`）
+
+---
+
+## 四、运行时事件通道（4 个 `os://*` Event Schemas）
 
 由 `apps/desktop/src-tauri/src/lib.rs` 转发、`crates/os-app/src/dto.rs` 定义常量、`apps/web/src/lib/bridge/core.ts` 通过 `subscribeKernelEvent` 订阅：
 
 | 事件名 | Rust 常量 | Payload 类型 | 触发时机与载荷要点 |
 | :--- | :--- | :--- | :--- |
-| `os://attention-updated` | `EVENT_ATTENTION_UPDATED` | `AttentionItem` | 注意力队列新增或状态更新提交至 SQLite 后推送单条 `AttentionItem` |
-| `os://telemetry-updated` | `EVENT_TELEMETRY_UPDATED` | `TelemetryOverview` | `UsageRecorded`、`TurnCompleted` 或解决 `AmbiguousAlert` 后推送最新聚合总览 |
+| `os://attention-updated` | `EVENT_ATTENTION_UPDATED` | `AttentionItem` | 注意力队列新增或状态更新（含 `approval`/`ask_user`/`phase_gate`/`ambiguous_alert`/`merge_conflict`）提交至 SQLite 后推送，由触发员工视窗行内订阅呈现 |
+| `os://telemetry-updated` | `EVENT_TELEMETRY_UPDATED` | `TelemetryOverview` | `UsageRecorded`、`TurnCompleted` 或解决 `AmbiguousAlert` 后推送最新聚合总览，驱动顶栏悬浮 `agy-lens` 微胶囊与 4 时态面板 |
 | `os://runtime-event` | `EVENT_RUNTIME_EVENT` | `RuntimeEvent` | 运行时广播流事件（`#[serde(tag = "type", rename_all = "snake_case")]`） |
 | `os://runtime-lagged` | `EVENT_RUNTIME_LAGGED` | `{ skipped: u64 }` | 当 tokio `broadcast::Receiver` 发生滞后丢帧时推送 `{ "skipped": <count> }` |
 
@@ -362,7 +637,13 @@ Tauri Commands（51–53）：
 
 ---
 
-## 四、前端 Bridge 封装边界要求
+## 五、Studio 工具扩展（`studio-video-bridge`）与前端 Bridge 封装边界
 
-- `apps/web/src/lib/bridge/` 是全前端唯一允许访问 `window.__TAURI_INTERNALS__`（`invoke`、`convertFileSrc`、`transformCallback`）与 `invokeKernel` 的模块。
-- 所有 53 条命令（含 `fork_thread`、`studio_call_tool`、`list_pool_strategies`、`set_pool_strategy` 与资源路径转换 `convertFileSrc`）必须通过 `apps/web/src/lib/bridge/` 暴露类型安全的具名封装函数；`apps/web/src/lib/thread-actions.ts` 与 `apps/web/src/studios/*/ports/*` 严禁绕过桥接层直接调用 `invokeKernel` 或 `window.__TAURI_INTERNALS__`。
+1. **`studio-video-bridge` 新增媒体与配音工具（保留既有 16 条 `vw_*` 工具）**：
+   - `vw_generate_image`（`is_write: true`, lease `video:file:<output_rel_path>`）
+   - `vw_generate_video`（`is_write: true`, lease `video:file:<output_rel_path>`）
+   - `vw_synthesize_voice`（`is_write: true`, lease `video:file:<path>`；原子更新 `.voice.json` `sentences[i].state = "ready"`、`audio.file`、`audio.duration`、`audio.sha256`）
+   - 三者均通过 `ManagedPoolRouter::acquire_for_job` 强制校验凭据、并发、断路器与 `ambiguous` fail-closed 锁，并在 `telemetry_media_jobs` 记录 `pack: "generation" | "voice"`。
+2. **前端 Bridge 封装边界要求**：
+   - `apps/web/src/lib/bridge/` 是全前端唯一允许访问 `window.__TAURI_INTERNALS__`（`invoke`、`convertFileSrc`、`transformCallback`）与 `invokeKernel` 的模块。
+   - 全部 69 条命令（含 `switchTrack`、`switchThreadComboHub`、`probePoolEndpoint`、`deletePoolEndpoint`、`listRecentMediaJobs` 与 `departments`/`employees`/`comboHubs`/`linkMethodComboHub` CRUD）及 `convertFileSrc`、`execution_baseline`（`'lean' | 'risk_tested' | 'custom'`）必须通过 `apps/web/src/lib/bridge/` 暴露类型安全的具名封装函数；`apps/web/src/lib/thread-actions.ts` 与 `apps/web/src/studios/*/ports/*` 严禁绕过桥接层直接调用 `invokeKernel` 或 `window.__TAURI_INTERNALS__`。
