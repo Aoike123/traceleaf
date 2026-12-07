@@ -18,6 +18,7 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
         "src/path-guard.ts",
         "src/host/export/remotion/runtime.ts",
         "nodes/composition/shared/document.ts",
+        "nodes/composition/shared/clock.ts",
         "nodes/composition/shared/transitions.ts",
     ] {
         f.write(
@@ -35,8 +36,10 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
         import fs from 'node:fs';
         import { spawn } from 'node:child_process';
         import { setTimeout } from 'node:timers/promises';
-        export async function selectComposition({id}) { return {id}; }
-        export async function renderMedia({outputLocation}) {
+        export async function selectComposition({id}) {
+            return {id, width: 1920, height: 1080, fps: 30, durationInFrames: 60};
+        }
+        export async function renderMedia({outputLocation, composition, codec}) {
             fs.writeFileSync(outputLocation + '.pid', String(process.pid));
             const hold = outputLocation + '.hold';
             if (process.platform === 'win32' && fs.existsSync(hold)) {
@@ -52,7 +55,7 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
                 spawn(process.execPath, ['-e', script, outputLocation], {
                     stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true
                 });
-                if (outputLocation.endsWith('failed.mp4.tmp') || outputLocation.endsWith('crash.mp4.tmp')) {
+                if (outputLocation.endsWith('failed.tmp.mp4') || outputLocation.endsWith('crash.tmp.mp4')) {
                     while (fs.existsSync(hold) && !fs.existsSync(outputLocation + '.descendant.pid')) {
                         await setTimeout(10);
                     }
@@ -60,7 +63,8 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
                 }
             }
             while (fs.existsSync(hold)) await setTimeout(10);
-            fs.writeFileSync(outputLocation, 'fixture export');
+            const bytes = outputLocation.endsWith('.webm') ? JSON.stringify({composition, codec}) : 'fixture export';
+            fs.writeFileSync(outputLocation, bytes);
         }
     "#,
     );
@@ -90,11 +94,53 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
     })
 }
 
-/// Host staging file for a job: `data_dir/render-staging/{job_id}.mp4.tmp`.
+/// Host staging file for an MP4 job.
 fn staging_path(f: &Fixture, job_id: &str) -> PathBuf {
     f.0.join(".meridian")
         .join("render-staging")
-        .join(format!("{job_id}.mp4.tmp"))
+        .join(format!("{job_id}.tmp.mp4"))
+}
+
+#[tokio::test]
+async fn export_options_reach_render_media_in_the_shipped_runner() {
+    let f = Fixture::new();
+    let bridge = renderer_fixture(&f);
+    let ctx = f.ctx();
+    let result = call(&bridge, &ctx, "vw_export_render", json!({
+        "output_rel_path": "out/title.webm", "composition_id": "bundle", "wait": true,
+        "width": 854, "height": 480, "fps": 23.976, "format": "webm", "codec": "vp8"
+    })).await;
+    assert!(result.ok, "{:?}", result.content);
+    let bytes = fs::read(ctx.root_path.join("out/title.webm")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({
+        "codec": "vp8", "composition": {
+            "id": "bundle", "width": 854, "height": 480, "fps": 23.976, "durationInFrames": 48
+        }
+    }));
+}
+
+#[tokio::test]
+async fn ping_checks_the_installed_bundle_and_loads_the_worker_local_renderer() {
+    let f = Fixture::new();
+    let bridge = renderer_fixture(&f);
+    for name in ["index.html", "bundle.js", "vw-bundle.json"] {
+        f.write(
+            &format!("worker/dist/bundle/{name}"),
+            fs::read(f.0.join("project/bundle").join(name)).unwrap(),
+        );
+    }
+    let health = bridge.ping().await.unwrap();
+    assert!(health.ok, "{:?}", health.diagnostics);
+    fs::remove_file(f.0.join("worker/dist/bundle/bundle.js")).unwrap();
+    fs::remove_file(f.0.join("worker/node_modules/@remotion/renderer/index.js")).unwrap();
+    let health = bridge.ping().await.unwrap();
+    assert!(!health.ok);
+    assert!(health.diagnostics.iter().any(|d| d.contains("bundle.js")));
+    assert!(health.diagnostics.iter().any(|d| d.contains("@remotion/renderer")));
+    fs::remove_dir_all(f.0.join("worker/dist/bundle")).unwrap();
+    let health = bridge.ping().await.unwrap();
+    assert!(health.diagnostics.iter().any(|d| d.contains("entry.tsx")));
+    assert!(health.diagnostics.iter().any(|d| d.contains("@remotion/bundler")));
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -397,6 +443,11 @@ async fn timing_out_runner_future_reaps_its_process_tree() {
         composition_id: Some("bundle".into()),
         deliverable_id: None,
         output_rel_path: "held.mp4".into(),
+        width: None,
+        height: None,
+        fps: None,
+        format: None,
+        codec: None,
         staging_output_path: Some(staging.to_string_lossy().into_owned()),
     };
     let cancel = tokio_util::sync::CancellationToken::new();

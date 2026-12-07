@@ -173,7 +173,7 @@ impl RenderJobStatus {
 }
 
 /// `RenderJobSpec` — enqueue payload.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RenderJobSpec {
     /// Contract version sent to `remotion-runner.ts`.
     #[serde(default = "default_protocol_version")]
@@ -188,12 +188,27 @@ pub struct RenderJobSpec {
     /// Remotion composition id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composition_id: Option<String>,
-    /// Workspace-relative MP4 output path.
+    /// Workspace-relative output path.
     pub output_rel_path: String,
+    /// Optional export width in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u64>,
+    /// Optional export height in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u64>,
+    /// Optional export frame rate in frames per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    /// Requested container (`mp4`, `mov`, or `webm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Requested video codec for this container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
     /// Optional deliverable id for cost attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliverable_id: Option<String>,
-    /// Host-owned staging file (`data_dir/render-staging/{job_id}.mp4.tmp`).
+    /// Host-owned staging file with the container's extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_output_path: Option<String>,
 }
@@ -355,6 +370,9 @@ pub struct RenderStatusEnvelope {
 pub struct WorkerHealth {
     /// Always `true` on a healthy worker.
     pub ok: bool,
+    /// Missing or unusable export runtime artifacts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
     /// Worker package name.
     pub worker: String,
     /// Worker version.

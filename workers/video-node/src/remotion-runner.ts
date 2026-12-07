@@ -3,28 +3,24 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { PathGuardError, resolveSafeWorkspacePath } from './path-guard.ts';
+import { runtimeDiagnostics } from './host/export/remotion/runtime.ts';
 import {
   RENDER_PROTOCOL_VERSION,
+  readRenderOptions,
   type RenderJobRecord,
   type RenderJobSpec,
   type RenderQueueStats,
 } from './protocol.ts';
 import {
   defaultRemotionExecutor,
-  RenderOutputConflictError,
-  RenderQueue,
+  createJobRecord,
+  executeRecord,
+  resolveEncoding,
   type RenderJobExecutor,
 } from './render-queue.ts';
 
-export interface RemotionRunnerRequest {
+export interface RemotionRunnerRequest extends RenderJobSpec {
   protocol_version: typeof RENDER_PROTOCOL_VERSION;
-  job_id?: string;
-  workspace_id: string;
-  root_path: string;
-  output_rel_path: string;
-  composition_id?: string;
-  deliverable_id?: string;
-  staging_output_path?: string;
 }
 
 export interface RemotionRunnerResult {
@@ -73,7 +69,7 @@ export function parseRunnerRequest(raw: unknown): RemotionRunnerRequest {
       `unsupported protocol_version: expected ${RENDER_PROTOCOL_VERSION}, got ${String(rec.protocol_version)}`,
     );
   }
-  return {
+  const request: RemotionRunnerRequest = {
     protocol_version: RENDER_PROTOCOL_VERSION,
     job_id: optionalNonEmptyString(rec.job_id, 'job_id'),
     workspace_id: requireNonEmptyString(rec.workspace_id, 'workspace_id'),
@@ -83,6 +79,13 @@ export function parseRunnerRequest(raw: unknown): RemotionRunnerRequest {
     deliverable_id: optionalNonEmptyString(rec.deliverable_id, 'deliverable_id'),
     staging_output_path: optionalNonEmptyString(rec.staging_output_path, 'staging_output_path'),
   };
+  try {
+    Object.assign(request, readRenderOptions(rec));
+    resolveEncoding(request);
+  } catch (error) {
+    throw new RunnerInputError(error instanceof Error ? error.message : String(error));
+  }
+  return request;
 }
 
 /**
@@ -184,70 +187,57 @@ async function readSingleStdinLine(): Promise<string> {
 }
 
 /**
- * Executes a single on-demand Remotion render job on an isolated RenderQueue(limit = 1).
+ * Executes one render. The Rust host owns admission and output reservations.
  * Enforces workspace root containment, symlink checks, and `.meridian`/`.vw` guards.
  */
 export async function runOneShotExport(
   rawRequest: unknown,
   options: RunOneShotExportOptions = {},
 ): Promise<RemotionRunnerResult> {
-  const req = parseRunnerRequest(rawRequest);
-  const queue = new RenderQueue(1, options.executor ?? defaultRemotionExecutor);
+  const { protocol_version, ...spec } = parseRunnerRequest(rawRequest);
+  const stats = { limit: 1, active: 0, queued: 0, completed: 0, failed: 0, peak_active: 0 };
   let stagingOutputPath: string | undefined;
 
   try {
-    const { relPath } = resolveSafeWorkspacePath(req.root_path, req.output_rel_path, {
+    const { absPath, relPath } = resolveSafeWorkspacePath(spec.root_path, spec.output_rel_path, {
       allowRoot: false,
       allowSymlinkLeaf: false,
     });
-    stagingOutputPath = prepareStagingOutput(req.staging_output_path);
-
-    const spec: RenderJobSpec = {
-      job_id: req.job_id,
-      workspace_id: req.workspace_id,
-      root_path: req.root_path,
-      composition_id: req.composition_id,
-      output_rel_path: relPath,
-      deliverable_id: req.deliverable_id,
-      staging_output_path: stagingOutputPath,
-    };
-
-    const { completion } = queue.enqueue(spec);
-    const finalJob = await completion;
+    stagingOutputPath = prepareStagingOutput(spec.staging_output_path);
+    const record = createJobRecord({ ...spec, staging_output_path: stagingOutputPath }, relPath);
+    const finalJob = await executeRecord(
+      record,
+      absPath,
+      options.executor ?? defaultRemotionExecutor,
+    );
+    stats.peak_active = 1;
 
     if (finalJob.status === 'completed') {
-      return {
-        protocol_version: RENDER_PROTOCOL_VERSION,
-        ok: true,
-        job: finalJob,
-        stats: queue.stats(),
-      };
+      stats.completed = 1;
+      return { protocol_version, ok: true, job: finalJob, stats };
     }
 
     if (stagingOutputPath) {
       fs.rmSync(stagingOutputPath, { force: true });
     }
+    stats.failed = 1;
     return {
-      protocol_version: RENDER_PROTOCOL_VERSION,
+      protocol_version,
       ok: false,
       job: finalJob,
-      stats: queue.stats(),
+      stats,
       error: finalJob.error ?? 'render job failed',
     };
   } catch (err) {
     if (stagingOutputPath) {
       fs.rmSync(stagingOutputPath, { force: true });
     }
-    if (
-      err instanceof PathGuardError ||
-      err instanceof RenderOutputConflictError ||
-      err instanceof RunnerInputError
-    ) {
+    if (err instanceof PathGuardError || err instanceof RunnerInputError) {
       return {
-        protocol_version: RENDER_PROTOCOL_VERSION,
+        protocol_version,
         ok: false,
         job: null,
-        stats: queue.stats(),
+        stats,
         error: err.message,
       };
     }
@@ -261,6 +251,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
   };
 
   try {
+    if (argv.length === 1 && argv[0] === '--preflight') {
+      process.stdout.write(`${JSON.stringify(await runtimeDiagnostics())}\n`);
+      return 0;
+    }
     const source = parseRunnerCliArgs(argv);
     const rawText = source.mode === 'arg' ? source.rawJson : await readSingleStdinLine();
     let parsed: unknown;

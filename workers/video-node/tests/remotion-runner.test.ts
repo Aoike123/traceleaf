@@ -259,7 +259,9 @@ test('in-process and subprocess CLI report clean structured failed state when Re
       root_path: tmp,
       composition_id: 'dist-bundle',
       output_rel_path: 'out/final.mp4',
-    });
+    }, { executor: createRemotionExecutor({
+      loadRenderer: async () => { throw new Error('fixture: missing renderer'); },
+    }) });
     assert.equal(inProc.ok, false);
     assert.equal(inProc.job?.status, 'failed');
     assert.equal(inProc.stats?.limit, 1);
@@ -277,7 +279,15 @@ test('in-process and subprocess CLI report clean structured failed state when Re
         output_rel_path: 'out/cli-absent.mp4',
       }) + '\n';
 
-    const outcome = await runRunnerSubprocess([RUNNER_ENTRY], {
+    const hook = path.join(tmp, 'missing-renderer.mjs');
+    fs.writeFileSync(hook, `
+      import { registerHooks } from 'node:module';
+      registerHooks({ resolve(specifier, context, next) {
+        if (specifier === '@remotion/renderer') throw new Error('fixture: missing renderer');
+        return next(specifier, context);
+      } });
+    `);
+    const outcome = await runRunnerSubprocess(['--import', pathToFileURL(hook).href, RUNNER_ENTRY], {
       stdinText: stdinPayload,
       closeStdinImmediately: false,
     });

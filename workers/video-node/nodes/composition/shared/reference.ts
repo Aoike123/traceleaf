@@ -179,6 +179,7 @@ export function validateCompositionReferenceBundle(
 
   for (const [compPath, comp] of Object.entries(compositions)) {
     for (const [sid, src] of Object.entries(comp.sources)) {
+      if (src.kind === 'text') continue;
       const p = normalizePosix(src.path);
       if (src.kind === 'composition') {
         if (!Object.hasOwn(compositions, p)) {

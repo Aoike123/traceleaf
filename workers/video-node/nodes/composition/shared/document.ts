@@ -10,10 +10,19 @@ export interface Composition {
   fps: number;
   duration: number; // 秒；帧号只在渲染边界换算
   sources: Record<string, CompositionSource>;
+  tracks?: CompositionTrack[];
   layers: CompositionLayer[]; // 从底到顶，组内沿用同一顺序
 }
+export interface CompositionTrack {
+  id: string;
+  order?: number;
+  hidden?: boolean;
+  muted?: boolean;
+  solo?: boolean;
+}
 export type CompositionSource =
-  | { kind: 'image' | 'video' | 'audio'; path: string }
+  | { kind: 'image' | 'video' | 'audio'; path: string; width?: number; height?: number; duration?: number }
+  | { kind: 'text'; text: string; style?: Record<string, string | number> }
   | { kind: 'composition'; path: string }
   | { kind: 'code'; path: string; export: string };
 export type JsonValue =
@@ -35,6 +44,8 @@ export type LayerAudio = { volume?: number; muted?: boolean; fadeIn?: number; fa
 export interface CompositionLayer {
   id: string;
   name: string;
+  trackId?: string;
+  locked?: boolean;
   time: { start: number; duration: number; in?: number; rate?: number };
   hidden?: boolean;
   transform?: LayerTransform;
@@ -92,7 +103,7 @@ export const LAYER_PATCH_KEYS = [
   'transitionIn',
   'transitionOut',
 ];
-export const LAYER_KEYS = ['id', ...LAYER_PATCH_KEYS, 'children'];
+export const LAYER_KEYS = ['id', ...LAYER_PATCH_KEYS, 'trackId', 'locked', 'children'];
 
 export function validateLayerAudio(value: unknown, at: string): CompositionProblem[] {
   if (!object(value)) return [{ path: at, message: '需要图层音频对象' }];
@@ -135,7 +146,7 @@ export function validateComposition(value: unknown): CompositionProblem[] {
   if (!object(value)) return [{ path: '', message: '需要合成对象' }];
   fields(
     value,
-    ['version', 'id', 'name', 'width', 'height', 'fps', 'duration', 'sources', 'layers'],
+    ['version', 'id', 'name', 'width', 'height', 'fps', 'duration', 'sources', 'layers', 'tracks'],
     '',
   );
   if (value.version !== 1) add('/version', '不支持的合成版本');
@@ -151,6 +162,11 @@ export function validateComposition(value: unknown): CompositionProblem[] {
   if (!finite(value.duration) || value.duration <= 0 || value.duration > 86400)
     add('/duration', '时长须大于 0 且不超过一天');
   const sources = object(value.sources) ? value.sources : {};
+  if (value.tracks !== undefined && (!Array.isArray(value.tracks) || !value.tracks.every((track) =>
+    object(track) && validCompositionId(track.id) &&
+    (track.order === undefined || finite(track.order)) &&
+    ['hidden', 'muted', 'solo'].every((key) => track[key] === undefined || typeof track[key] === 'boolean')
+  ))) add('/tracks', '需要带有效 ID 的轨道数组');
   if (!object(value.sources)) add('/sources', '需要来源字典');
   if (Object.keys(sources).length > MAX_LAYERS) add('/sources', '来源数量超限');
   for (const [id, source] of Object.entries(sources).slice(0, MAX_LAYERS)) {
@@ -160,7 +176,19 @@ export function validateComposition(value: unknown): CompositionProblem[] {
       add(at, '需要来源对象');
       continue;
     }
-    fields(source, source.kind === 'code' ? ['kind', 'path', 'export'] : ['kind', 'path'], at);
+    if (source.kind === 'text') {
+      fields(source, ['kind', 'text', 'style'], at);
+      if (typeof source.text !== 'string') add(at + '/text', '需要文本');
+      if (source.style !== undefined && (!object(source.style) ||
+        !Object.values(source.style).every((v) => typeof v === 'string' || finite(v)))) {
+        add(at + '/style', '需要文本样式');
+      }
+      continue;
+    }
+    const keys = ['kind', 'path'];
+    if (source.kind === 'code') keys.push('export');
+    if (['image', 'audio', 'video'].includes(String(source.kind))) keys.push('duration', 'width', 'height');
+    fields(source, keys, at);
     if (
       typeof source.kind !== 'string' ||
       !['image', 'video', 'audio', 'composition', 'code'].includes(source.kind)
@@ -225,6 +253,7 @@ export function validateComposition(value: unknown): CompositionProblem[] {
         seen.add(layer.id);
       }
       name(layer.name, p + '/name');
+      if (layer.trackId !== undefined && !validCompositionId(layer.trackId)) add(p + '/trackId', '轨道 ID 无效');
       if (!object(layer.time)) add(p + '/time', '需要外层时间区间');
       else {
         fields(layer.time, ['start', 'duration', 'in', 'rate'], p + '/time');
@@ -433,6 +462,8 @@ export function layerVisualSignature(
           e: src.export,
           ...(sh !== undefined ? { h: sh } : {}),
         };
+      } else if (src.kind === 'text') {
+        sources[sid] = src;
       } else {
         const sh = getSourceHash(src.path);
         sources[sid] = {

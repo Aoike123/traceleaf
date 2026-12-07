@@ -36,7 +36,7 @@ fn default_render_timeout() -> Duration {
 pub struct VideoWorkerConfig {
     /// `node` executable (name or absolute path).
     pub node_bin: String,
-    /// Worker entry point, e.g. `workers/video-node/src/index.ts`.
+    /// One-shot worker entry point. Legacy `index.ts` settings resolve to its sibling runner.
     pub worker_entry: String,
     /// Host-owned storage for imports, render staging, and the per-workspace trash ledger.
     #[serde(default = "default_data_dir")]
@@ -59,7 +59,7 @@ impl Default for VideoWorkerConfig {
     fn default() -> Self {
         Self {
             node_bin: "node".to_string(),
-            worker_entry: "workers/video-node/src/index.ts".to_string(),
+            worker_entry: "workers/video-node/src/remotion-runner.ts".to_string(),
             data_dir: default_data_dir(),
             render_concurrency_limit: 2,
             render_timeout: DEFAULT_RENDER_TIMEOUT,
@@ -83,7 +83,7 @@ mod tests {
     fn default_config_matches_the_one_shot_runner() {
         let cfg = VideoWorkerConfig::default();
         assert_eq!(cfg.node_bin, "node");
-        assert_eq!(cfg.worker_entry, "workers/video-node/src/index.ts");
+        assert_eq!(cfg.worker_entry, "workers/video-node/src/remotion-runner.ts");
         assert_eq!(cfg.render_concurrency_limit, 2);
         assert_eq!(cfg.render_timeout, DEFAULT_RENDER_TIMEOUT);
         assert_eq!(clamp_render_limit(cfg.render_concurrency_limit), 2);

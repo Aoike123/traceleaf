@@ -16,6 +16,7 @@ use crate::render_gate::{RenderGate, RenderGateStats};
 use crate::render_jobs::{MediaJobRecorder, RenderJobs};
 use crate::runner::{self, ProcessRenderRunner, RenderRunner};
 use crate::{VideoWorkerConfig, native, tools};
+use crate::tools::ToolKind;
 
 /// Execution mode. The bridge is native-only; it never multiplexes a control
 /// worker. Each export starts exactly one `remotion-runner.ts` child.
@@ -123,22 +124,33 @@ impl VideoStudioBridge {
         self.render_gate.stats()
     }
 
-    /// `worker/health` probe. `ok` reflects real `node_bin` and runner presence.
+    /// Probes the configured Node executable, worker entry, bundle and renderer.
     pub async fn ping(&self) -> Result<WorkerHealth, StudioError> {
-        let node = match tokio::time::timeout(
-            Duration::from_secs(5),
-            Command::new(&self.config.node_bin).arg("--version").output(),
-        )
-        .await
-        {
-            Ok(Ok(output)) if output.status.success() => {
-                Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        let mut diagnostics = Vec::new();
+        let mut version = Command::new(&self.config.node_bin);
+        let node = match probe(version.arg("--version")).await {
+            Ok(stdout) => Some(stdout.trim().to_owned()),
+            Err(error) => {
+                diagnostics.push(format!("node_bin {}: {error}", self.config.node_bin));
+                None
             }
-            _ => None,
         };
         let script = runner::runner_script(&self.config.worker_entry);
+        if !script.is_file() {
+            diagnostics.push(format!("worker_entry missing: {}", script.display()));
+        } else if node.is_some() {
+            let mut command = Command::new(&self.config.node_bin);
+            let readiness = probe(command.arg(&script).arg("--preflight"))
+                .await
+                .and_then(|stdout| serde_json::from_str::<Vec<String>>(&stdout).map_err(|e| e.to_string()));
+            match readiness {
+                Ok(issues) => diagnostics.extend(issues),
+                Err(error) => diagnostics.push(format!("worker_entry {}: {error}", script.display())),
+            }
+        }
         Ok(WorkerHealth {
-            ok: node.is_some() && script.is_file(),
+            ok: diagnostics.is_empty(),
+            diagnostics,
             worker: "studio-video".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             node,
@@ -199,15 +211,16 @@ impl VideoStudioBridge {
         call: &ToolCall,
     ) -> Result<ToolResult, StudioError> {
         self.register_root(&ctx.root_path)?;
-        tools::validate_call(&call.name, &call.arguments).map_err(StudioError::Validation)?;
+        let kind =
+            tools::validated_kind(&call.name, &call.arguments).map_err(StudioError::Validation)?;
         let workspace_id = if ctx.workspace_id.is_empty() {
             "ws_default"
         } else {
             ctx.workspace_id.as_str()
         };
-        let payload = match call.name.as_str() {
-            "vw_drivers_list" => json!({"drivers": native::drivers()}),
-            "vw_export_status" => {
+        let payload = match kind {
+            ToolKind::Drivers => json!({"drivers": native::drivers()}),
+            ToolKind::Status => {
                 let id = call.arguments["job_id"]
                     .as_str()
                     .filter(|id| !id.is_empty());
@@ -220,23 +233,20 @@ impl VideoStudioBridge {
                     json!(status)
                 }
             }
-            "vw_export_cancel" => {
-                let id = call.arguments["job_id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        StudioError::Validation("expected non-empty string for `job_id`".into())
-                    })?;
+            ToolKind::Cancel => {
+                let id = call.arguments["job_id"].as_str().expect("validated job_id");
                 let job = self.jobs.cancel(Some(workspace_id), id).await?;
                 json!({"job": job, "stats": self.render_gate.stats()})
             }
-            "vw_export_render" => {
+            ToolKind::Render => {
                 return self
                     .jobs
                     .export(&self.config, &self.render_gate, ctx, &call.arguments)
                     .await;
             }
-            _ => return native::local(&self.config.data_dir, &self.roots, ctx, call).await,
+            ToolKind::Read | ToolKind::FileWrite | ToolKind::FileOps | ToolKind::Import => {
+                return native::local(&self.config.data_dir, &self.roots, kind, ctx, call).await;
+            }
         };
         Ok(ToolResult {
             ok: true,
@@ -245,6 +255,21 @@ impl VideoStudioBridge {
             workspace_released: false,
         })
     }
+}
+
+async fn probe(command: &mut Command) -> Result<String, String> {
+    let output = tokio::time::timeout(Duration::from_secs(10), command.kill_on_drop(true).output())
+        .await
+        .map_err(|_| "probe timed out".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|error| error.to_string())
 }
 
 #[async_trait]
@@ -292,11 +317,7 @@ impl StudioPlugin for VideoStudioBridge {
     }
 
     fn resolve_lease_keys(&self, tool: &str, args: &Value) -> Vec<String> {
-        if tool == "vw_import_legacy_item" {
-            // Imports from different sessions publish into the same host library.
-            return vec!["video:legacy-imports".into()];
-        }
-        tools::lease_keys(tool, args)
+        tools::host_lease_keys(tool, args)
     }
 
     async fn verify_edits(
