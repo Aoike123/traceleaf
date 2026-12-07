@@ -564,6 +564,104 @@ async fn draining_alert_events_does_not_reopen_the_breaker() {
 }
 
 #[tokio::test]
+async fn configured_strategy_applies_to_leases_and_allows_a_single_request_override() {
+    let router = ManagedPoolRouter::new([endpoint("a", "pool", 1), endpoint("b", "pool", 1)]);
+    router.report("a", EndpointOutcome::Ok { latency_ms: 10 });
+    router.report("b", EndpointOutcome::Ok { latency_ms: 40 });
+    router.record_quota_snapshot("a", 0.1, None, QuotaWindowKind::Weekly);
+    router.record_quota_snapshot("b", 0.9, None, QuotaWindowKind::Weekly);
+    let req = request("pool", RoutingStrategy::LowestLatency);
+    assert_eq!(
+        router
+            .acquire(req.clone(), token())
+            .await
+            .unwrap()
+            .endpoint
+            .id,
+        "a"
+    );
+
+    router
+        .set_pool_strategy("pool", RoutingStrategy::MostRemaining)
+        .unwrap();
+    assert_eq!(
+        crate::PoolRouter::acquire(&router, req.clone(), token())
+            .await
+            .unwrap()
+            .endpoint
+            .id,
+        "b"
+    );
+    assert_eq!(
+        router
+            .acquire_with_strategy(req.clone(), Some(RoutingStrategy::LowestLatency), token())
+            .await
+            .unwrap()
+            .endpoint
+            .id,
+        "a"
+    );
+    assert_eq!(
+        router
+            .acquire_for_job(req, "job", token())
+            .await
+            .unwrap()
+            .endpoint
+            .id,
+        "b"
+    );
+}
+
+#[test]
+fn pool_strategies_survive_reopen_and_failed_writes_preserve_the_cache() {
+    use RoutingStrategy::*;
+    let path = std::env::temp_dir().join(format!(
+        "meridian-strategies-{}-{}.db",
+        std::process::id(),
+        now_ms()
+    ));
+    let config = os_db::DbConfig::file(&path);
+    let db = OsDb::open(&config).unwrap();
+    PoolEndpointStore::set_pool_strategy(&db, "api", ExpiringSoon).unwrap();
+    let router = ManagedPoolRouter::default();
+    assert_eq!(router.effective_strategy("unconfigured"), StickyPriority);
+    assert!(router.list_pool_strategies().is_empty());
+    router.set_pool_strategy("api", StickyPriority).unwrap();
+    router
+        .set_pool_strategy("media", WeightedRoundRobin)
+        .unwrap();
+    router.attach_db(db.clone()).unwrap();
+    assert_eq!(router.effective_strategy("api"), ExpiringSoon);
+    assert_eq!(
+        router.clone().effective_strategy("media"),
+        WeightedRoundRobin
+    );
+    router.set_pool_strategy("api", MostRemaining).unwrap();
+    router.set_pool_strategy("cli", LowestLatency).unwrap();
+    router.set_pool_strategy("other", StickyPriority).unwrap();
+    let expected = router.list_pool_strategies();
+    assert_eq!(expected.len(), 4);
+    drop((router, db));
+
+    let db = OsDb::open(&config).unwrap();
+    let router = ManagedPoolRouter::with_db([], db.clone()).unwrap();
+    assert_eq!(router.list_pool_strategies(), expected);
+    db.with_conn(|conn| {
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(router.set_pool_strategy("api", LowestLatency).is_err());
+    assert_eq!(router.effective_strategy("api"), MostRemaining);
+    assert_eq!(
+        PoolEndpointStore::load_pool_strategies(&db).unwrap(),
+        expected
+    );
+    drop((router, db));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn all_five_routing_strategies_choose_the_expected_endpoint() {
     // StickyPriority is covered by its own test.
 

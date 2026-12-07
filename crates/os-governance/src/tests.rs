@@ -433,5 +433,54 @@ fn role_routes_round_trip_fallback_chain_and_delete() {
     );
 }
 
+#[test]
+fn explicit_tracks_replace_metadata_and_pool_only_edits_stay_scoped() {
+    let db = test_db();
+    let routes = SqliteRoleRouteTable::new(db.clone());
+    let mut route = RoleRoute {
+        role_id: "editor".into(),
+        studio_id: "code".into(),
+        primary_pool_id: "main".into(),
+        fallback_pool_ids: vec![],
+    };
+    let native = json!({"track":"native", "pool_id":"main", "model":"one"});
+    routes.upsert_with_track(&route, Some(&native)).unwrap();
+    let video = RoleRoute {
+        studio_id: "video".into(),
+        ..route.clone()
+    };
+    routes.upsert_with_track(&video, Some(&native)).unwrap();
+
+    let stored = |studio| -> Value {
+        let row = db.role_route("editor", studio).unwrap().unwrap();
+        serde_json::from_str(&row.primary_track_json).unwrap()
+    };
+    let cli = json!({"track":"external_cli", "pool_id":"main", "backend":"codex", "model":"two"});
+    routes.upsert_with_track(&route, Some(&cli)).unwrap();
+    route.fallback_pool_ids.push("backup".into());
+    routes.upsert(&route).unwrap();
+    assert_eq!(stored("code"), cli);
+    assert_eq!(
+        routes
+            .get("editor", "code")
+            .unwrap()
+            .unwrap()
+            .fallback_pool_ids,
+        ["backup"]
+    );
+
+    route.primary_pool_id = "other".into();
+    routes.upsert(&route).unwrap();
+    assert_eq!(stored("code"), json!({"pool_id":"other"}));
+    assert_eq!(stored("video"), native);
+
+    let mut legacy = db.role_route("editor", "video").unwrap().unwrap();
+    let legacy_track = json!({"primary_pool_id":"main", "model":"legacy"});
+    legacy.primary_track_json = legacy_track.to_string();
+    db.save_role_route(&legacy).unwrap();
+    routes.upsert(&video).unwrap();
+    assert_eq!(stored("video"), legacy_track);
+}
+
 mod sop;
 mod workflow;

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use os_core::OsError;
 use os_db::OsDb;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::RoleRoute;
 
@@ -16,14 +16,16 @@ const UPSERT_ROUTE_SQL: &str = r#"
 INSERT INTO role_routes
     (role_id, studio_id, primary_track_json, fallback_chain_json, updated_at_ms)
 VALUES
-    (?1, ?2, ?3, ?4, ?5)
+    (?1, ?2, COALESCE(?4, json_object('pool_id', ?3)), ?5, ?6)
 ON CONFLICT(role_id, studio_id) DO UPDATE SET
-    -- A pool-only edit can retain the track settings for the same pool.
     primary_track_json = CASE
-        WHEN NOT json_valid(role_routes.primary_track_json) THEN excluded.primary_track_json
-        WHEN json_extract(role_routes.primary_track_json, '$.track') IN ('native', 'external_cli')
-         AND json_extract(role_routes.primary_track_json, '$.pool_id') =
-             json_extract(excluded.primary_track_json, '$.pool_id')
+        WHEN ?4 IS NOT NULL OR NOT json_valid(role_routes.primary_track_json)
+        THEN excluded.primary_track_json
+        WHEN COALESCE(
+            json_extract(role_routes.primary_track_json, '$.pool_id'),
+            json_extract(role_routes.primary_track_json, '$.primary_pool_id'),
+            json_extract(role_routes.primary_track_json, '$.track_id')
+        ) = ?3
         THEN role_routes.primary_track_json
         ELSE excluded.primary_track_json
     END,
@@ -50,9 +52,27 @@ impl SqliteRoleRouteTable {
     }
 
     pub fn upsert(&self, route: &RoleRoute) -> Result<(), OsError> {
-        validate_route(route)?;
+        self.upsert_with_track(route, None)
+    }
 
-        let primary_track_json = json!({"pool_id": route.primary_pool_id}).to_string();
+    /// An explicit track replaces the stored JSON. A pool-only edit retains
+    /// the current track when the primary pool stays the same.
+    pub fn upsert_with_track(
+        &self,
+        route: &RoleRoute,
+        primary_track_json: Option<&Value>,
+    ) -> Result<(), OsError> {
+        validate_route(route)?;
+        if let Some(track) = primary_track_json
+            && track
+                .get("pool_id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(OsError::InvalidArgument(
+                "primary track must contain a non-empty pool_id".into(),
+            ));
+        }
         let fallback_chain_json = serde_json::to_string(&route.fallback_pool_ids)
             .map_err(|error| OsError::InvalidArgument(format!("ROLE_ROUTE_FALLBACK: {error}")))?;
         let updated_at_ms = crate::util::now_ms();
@@ -64,7 +84,8 @@ impl SqliteRoleRouteTable {
                     (
                         route.role_id.as_str(),
                         route.studio_id.as_str(),
-                        primary_track_json.as_str(),
+                        route.primary_pool_id.as_str(),
+                        primary_track_json.map(Value::to_string),
                         fallback_chain_json.as_str(),
                         updated_at_ms,
                     ),
