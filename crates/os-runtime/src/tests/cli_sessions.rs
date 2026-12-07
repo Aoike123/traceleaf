@@ -739,7 +739,8 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
         let dir = TestDir::default();
         let db = os_db::OsDb::open(&os_db::DbConfig::file(dir.0.join("os.sqlite"))).unwrap();
         let mut cfg = RuntimeConfig::default();
-        cfg.studios.insert("studio".into(), Arc::new(Studio::default()));
+        cfg.studios
+            .insert("studio".into(), Arc::new(Studio::default()));
         cfg.workspaces.insert("ws".into(), std::env::temp_dir());
         let rt = AgentRuntimeImpl::new(
             cfg,
@@ -779,7 +780,10 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
             .await
             .unwrap();
         let mut rx = rt.subscribe();
-        let turn = rt.send_turn(&thread.thread_id, input("hello acp")).await.unwrap();
+        let turn = rt
+            .send_turn(&thread.thread_id, input("hello acp"))
+            .await
+            .unwrap();
         assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Completed);
         assert!(saw_host_auth_mode.load(Ordering::SeqCst));
         let sent = frames.lock().unwrap();
@@ -805,7 +809,8 @@ struct DshHeadlessIo {
 #[async_trait]
 impl CliLauncher for DshHeadlessMock {
     async fn launch(&self, c: &CliLaunch) -> Result<Box<dyn CliIo>, RuntimeError> {
-        *self.saw_api_secret.lock().unwrap() = c.api_secret.as_ref().map(|s| s.as_str().to_string());
+        *self.saw_api_secret.lock().unwrap() =
+            c.api_secret.as_ref().map(|s| s.as_str().to_string());
         Ok(Box::new(DshHeadlessIo {
             queue: VecDeque::new(),
             prompts: self.prompts.clone(),
@@ -878,7 +883,8 @@ async fn dsh_headless_json_driver_isolates_and_redacts_api_secret() {
     });
     let db = os_db::OsDb::open(&os_db::DbConfig::file(dir.0.join("os.sqlite"))).unwrap();
     let mut cfg = RuntimeConfig::default();
-    cfg.studios.insert("studio".into(), Arc::new(Studio::default()));
+    cfg.studios
+        .insert("studio".into(), Arc::new(Studio::default()));
     cfg.workspaces.insert("ws".into(), std::env::temp_dir());
     let rt = AgentRuntimeImpl::new(
         cfg,
@@ -921,7 +927,10 @@ async fn dsh_headless_json_driver_isolates_and_redacts_api_secret() {
         .await
         .unwrap();
     let mut rx = rt.subscribe();
-    let _turn = rt.send_turn(&thread.thread_id, input("hello dsh")).await.unwrap();
+    let _turn = rt
+        .send_turn(&thread.thread_id, input("hello dsh"))
+        .await
+        .unwrap();
     let mut output = String::new();
     loop {
         let ev = rx.recv().await.unwrap();
@@ -969,7 +978,9 @@ async fn live_agy_acp_initialize_handshake() {
         .unwrap(),
     ));
     let server = crate::mcp_http::McpServer::start(
-        gate, "live-smoke-token".into(), &CancellationToken::new(),
+        gate,
+        "live-smoke-token".into(),
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -1004,9 +1015,14 @@ async fn live_agy_acp_initialize_handshake() {
         session_token: "live-smoke-token".into(),
         api_secret: None,
         resume_session_id: None,
-        guardrails: TurnGuardrails::load(&os_db::OsDb::open_in_memory().unwrap()).await.unwrap(),
+        guardrails: TurnGuardrails::load(&os_db::OsDb::open_in_memory().unwrap())
+            .await
+            .unwrap(),
     };
-    let mut io = crate::cli_orchestrator::ProcessCliLauncher.launch(&launch).await.unwrap();
+    let mut io = crate::cli_orchestrator::ProcessCliLauncher
+        .launch(&launch)
+        .await
+        .unwrap();
     io.send(json!({
         "jsonrpc": "2.0",
         "id": 1,

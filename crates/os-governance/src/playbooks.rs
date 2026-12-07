@@ -492,7 +492,10 @@ pub struct MethodStepDiff {
 /// Compare by stable step id. Inserting or removing a step does not turn the
 /// following unchanged steps into moves. Indexes refer to the actual versions.
 pub fn diff_method_versions(
-    db: &OsDb, method_id: &str, from: i64, to: i64,
+    db: &OsDb,
+    method_id: &str,
+    from: i64,
+    to: i64,
 ) -> Result<Vec<MethodStepDiff>, OsError> {
     let (before, after) = db.with_conn(|conn| {
         let load = |number| parse_stored(&load_version(conn, method_id, number)?.definition_json);
@@ -507,8 +510,14 @@ pub fn diff_method_versions(
         if new_ids.contains(id) {
             common.insert(id, (common.len(), index, step));
         } else {
-            diff.push(MethodStepDiff { step_id: id.into(), change: StepChange::Removed,
-                before_index: Some(index), after_index: None, before: Some(step.clone()), after: None });
+            diff.push(MethodStepDiff {
+                step_id: id.into(),
+                change: StepChange::Removed,
+                before_index: Some(index),
+                after_index: None,
+                before: Some(step.clone()),
+                after: None,
+            });
         }
     }
     let mut rank = 0;
@@ -517,7 +526,11 @@ pub fn diff_method_versions(
             Some(&(old_rank, old_index, old_step)) => {
                 rank += 1;
                 if old_step != step {
-                    (StepChange::Modified, Some(old_index), Some(old_step.clone()))
+                    (
+                        StepChange::Modified,
+                        Some(old_index),
+                        Some(old_step.clone()),
+                    )
                 } else if old_rank != rank - 1 {
                     (StepChange::Moved, Some(old_index), Some(old_step.clone()))
                 } else {
@@ -526,8 +539,14 @@ pub fn diff_method_versions(
             }
             None => (StepChange::Added, None, None),
         };
-        diff.push(MethodStepDiff { step_id: id.into(), change, before_index,
-            after_index: Some(index), before, after: Some(step.clone()) });
+        diff.push(MethodStepDiff {
+            step_id: id.into(),
+            change,
+            before_index,
+            after_index: Some(index),
+            before,
+            after: Some(step.clone()),
+        });
     }
     Ok(diff)
 }

@@ -200,12 +200,12 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
         let before_ok = haystack[..start]
             .chars()
             .next_back()
-            .map_or(true, |ch| !is_word(ch));
+            .is_none_or(|ch| !is_word(ch));
         let after = start + needle.len();
         let after_ok = haystack[after..]
             .chars()
             .next()
-            .map_or(true, |ch| !is_word(ch));
+            .is_none_or(|ch| !is_word(ch));
         if before_ok && after_ok {
             return true;
         }

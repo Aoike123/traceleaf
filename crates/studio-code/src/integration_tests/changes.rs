@@ -351,25 +351,30 @@ fn code_revert_restores_to_base_ref_even_after_worktree_commits_and_supports_exp
     // Explicit base_ref = "HEAD" reverts to the worktree's HEAD commit (v1).
     let to_head = block_on(studio.call_tool(
         &ctx,
-        call("code_revert", json!({ "path": "src/a.rs", "base_ref": "HEAD" })),
+        call(
+            "code_revert",
+            json!({ "path": "src/a.rs", "base_ref": "HEAD" }),
+        ),
     ))
     .expect("revert to HEAD");
     assert!(to_head.ok);
     assert_eq!(
-        std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n"),
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\r\n", "\n"),
         "committed-v1\n"
     );
 
     // Default code_revert restores against record.base_ref (base-v0), even across worktree commits.
-    let to_base = block_on(studio.call_tool(
-        &ctx,
-        call("code_revert", json!({ "path": "src/a.rs" })),
-    ))
-    .expect("revert to base_ref");
+    let to_base =
+        block_on(studio.call_tool(&ctx, call("code_revert", json!({ "path": "src/a.rs" }))))
+            .expect("revert to base_ref");
     assert!(to_base.ok);
     assert_eq!(to_base.content[0]["revert"]["outcome"], "restored");
     assert_eq!(
-        std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n"),
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\r\n", "\n"),
         "base-v0\n"
     );
 }
@@ -390,7 +395,10 @@ fn worktree_merge_executes_clean_merge_and_rejects_conflicts_and_dirty_trees() {
     std::fs::write(handle.effective_cwd.join("src/b.rs"), "from worktree\n").unwrap();
     let dirty_wt = block_on(studio_ok.call_tool(
         &ctx,
-        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+        call(
+            "code_worktree",
+            json!({ "action": "merge", "target_branch": "main" }),
+        ),
     ))
     .expect("dirty worktree result");
     assert!(!dirty_wt.ok);
@@ -411,7 +419,10 @@ fn worktree_merge_executes_clean_merge_and_rejects_conflicts_and_dirty_trees() {
     std::fs::write(repo.path().join("scratch.tmp"), "dirty\n").unwrap();
     let dirty_repo = block_on(studio_ok.call_tool(
         &ctx,
-        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+        call(
+            "code_worktree",
+            json!({ "action": "merge", "target_branch": "main" }),
+        ),
     ))
     .expect("dirty repo result");
     assert!(!dirty_repo.ok);
@@ -420,7 +431,10 @@ fn worktree_merge_executes_clean_merge_and_rejects_conflicts_and_dirty_trees() {
 
     let merged = block_on(studio_ok.call_tool(
         &ctx,
-        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+        call(
+            "code_worktree",
+            json!({ "action": "merge", "target_branch": "main" }),
+        ),
     ))
     .expect("clean merge");
     assert!(merged.ok, "{:?}", merged.content);
@@ -471,7 +485,10 @@ fn worktree_merge_executes_clean_merge_and_rejects_conflicts_and_dirty_trees() {
 
     let rejected = block_on(studio_conflict.call_tool(
         &conflict_ctx,
-        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+        call(
+            "code_worktree",
+            json!({ "action": "merge", "target_branch": "main" }),
+        ),
     ))
     .expect("conflict merge result");
     assert!(!rejected.ok);
@@ -489,5 +506,10 @@ fn worktree_merge_executes_clean_merge_and_rejects_conflicts_and_dirty_trees() {
             .replace("\r\n", "\n"),
         "main-edit\n"
     );
-    assert!(conflict_repo.git.conflicted_files(conflict_repo.path()).is_empty());
+    assert!(
+        conflict_repo
+            .git
+            .conflicted_files(conflict_repo.path())
+            .is_empty()
+    );
 }

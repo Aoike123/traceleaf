@@ -25,7 +25,7 @@ impl TokenComponent {
         }
     }
 
-    fn from_stat(self, stat: &ModelStat) -> f64 {
+    fn stat_value(self, stat: &ModelStat) -> f64 {
         match self {
             Self::Input => stat.input,
             Self::Output => stat.output,
@@ -309,7 +309,7 @@ pub fn calibrate_pool_weights_with_names(
                     (TokenComponent::Output, MULTIPLIER_MIN),
                     (TokenComponent::CacheRead, CACHE_MULTIPLIER_MIN),
                 ] {
-                    if component.from_stat(stat) >= 0.01 * total_cost {
+                    if component.stat_value(stat) >= 0.01 * total_cost {
                         features.push(Feature {
                             kind: FeatureKind::ModelComponent(model.clone(), component),
                             min_bound,
@@ -402,13 +402,13 @@ pub fn calibrate_pool_weights_with_names(
         }
         CalibrationMode::ModelIo => {
             for (feature, alpha) in winner.features.iter().zip(winner.fit.alphas.iter()) {
-                if let FeatureKind::ModelComponent(model, component) = &feature.kind {
-                    if let Some(weights) = per_model.get_mut(model) {
-                        match component {
-                            TokenComponent::Input => weights.input = *alpha,
-                            TokenComponent::Output => weights.output = *alpha,
-                            TokenComponent::CacheRead => weights.cache_read = *alpha,
-                        }
+                if let FeatureKind::ModelComponent(model, component) = &feature.kind
+                    && let Some(weights) = per_model.get_mut(model)
+                {
+                    match component {
+                        TokenComponent::Input => weights.input = *alpha,
+                        TokenComponent::Output => weights.output = *alpha,
+                        TokenComponent::CacheRead => weights.cache_read = *alpha,
                     }
                 }
             }

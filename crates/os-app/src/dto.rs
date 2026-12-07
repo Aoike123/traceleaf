@@ -1,8 +1,6 @@
 use os_governance::{AttentionItem, RoleBindingLevel, RoleRoute};
 pub use os_pool::RoutingStrategy;
-use os_pool::{
-    CliDriverSpec, EndpointKind, PoolEndpoint,
-};
+use os_pool::{CliDriverSpec, EndpointKind, PoolEndpoint};
 use os_runtime::{ExecutionTrack, RuntimeEvent};
 use os_scheduler::{
     AttentionSummary, Department, DepartmentStats, QaGateReport, TicketPriority, TicketState,

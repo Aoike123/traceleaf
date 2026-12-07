@@ -180,18 +180,18 @@ pub fn classify_observation_segment(
         _ => None,
     };
 
-    if let Some(ratio) = segment.burn_ratio {
-        if segment.kind != QuotaSegmentKind::External {
-            segment.kind = if segment.low_confidence {
-                QuotaSegmentKind::Normal
-            } else if ratio >= BURN_SURGE_RATIO {
-                QuotaSegmentKind::Surge
-            } else if ratio <= BURN_SLOW_RATIO {
-                QuotaSegmentKind::Slow
-            } else {
-                QuotaSegmentKind::Normal
-            };
-        }
+    if let Some(ratio) = segment.burn_ratio
+        && segment.kind != QuotaSegmentKind::External
+    {
+        segment.kind = if segment.low_confidence {
+            QuotaSegmentKind::Normal
+        } else if ratio >= BURN_SURGE_RATIO {
+            QuotaSegmentKind::Surge
+        } else if ratio <= BURN_SLOW_RATIO {
+            QuotaSegmentKind::Slow
+        } else {
+            QuotaSegmentKind::Normal
+        };
     }
     segment.kind
 }

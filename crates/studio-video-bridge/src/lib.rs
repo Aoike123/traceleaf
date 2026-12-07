@@ -83,7 +83,10 @@ mod tests {
     fn default_config_matches_the_one_shot_runner() {
         let cfg = VideoWorkerConfig::default();
         assert_eq!(cfg.node_bin, "node");
-        assert_eq!(cfg.worker_entry, "workers/video-node/src/remotion-runner.ts");
+        assert_eq!(
+            cfg.worker_entry,
+            "workers/video-node/src/remotion-runner.ts"
+        );
         assert_eq!(cfg.render_concurrency_limit, 2);
         assert_eq!(cfg.render_timeout, DEFAULT_RENDER_TIMEOUT);
         assert_eq!(clamp_render_limit(cfg.render_concurrency_limit), 2);

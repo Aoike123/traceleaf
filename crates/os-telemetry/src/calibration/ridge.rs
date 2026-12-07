@@ -60,8 +60,8 @@ pub fn solve_linear_system(matrix: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>>
     for col in 0..n {
         let mut pivot_row = col;
         let mut pivot_abs = a[col][col].abs();
-        for row in (col + 1)..n {
-            let value = a[row][col].abs();
+        for (row, a_row) in a.iter().enumerate().take(n).skip(col + 1) {
+            let value = a_row[col].abs();
             if value > pivot_abs {
                 pivot_abs = value;
                 pivot_row = row;
@@ -121,8 +121,8 @@ pub fn invert_matrix(matrix: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     for col in 0..n {
         let mut pivot_row = col;
         let mut pivot_abs = aug[col][col].abs();
-        for row in (col + 1)..n {
-            let value = aug[row][col].abs();
+        for (row, aug_row) in aug.iter().enumerate().take(n).skip(col + 1) {
+            let value = aug_row[col].abs();
             if value > pivot_abs {
                 pivot_abs = value;
                 pivot_row = row;

@@ -90,6 +90,17 @@ struct TimedStream {
     first: Option<Duration>,
     duration: Option<Duration>,
 }
+pub(crate) struct NativeRunRequest<'a> {
+    pub turn: &'a mut Turn,
+    pub studio: &'a dyn StudioPlugin,
+    pub lease_manager: &'a Arc<dyn os_governance::LeaseManager>,
+    pub history: &'a mut CanonicalTranscript,
+    pub pool_id: &'a str,
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    pub auto_substitute: bool,
+}
+
 impl NativeLoopDriver {
     async fn stream(
         &self,
@@ -143,17 +154,17 @@ impl NativeLoopDriver {
         }
     }
 
-    pub(crate) async fn run(
-        &self,
-        turn: &mut Turn,
-        studio: &dyn StudioPlugin,
-        lease_manager: &Arc<dyn os_governance::LeaseManager>,
-        history: &mut CanonicalTranscript,
-        pool_id: &str,
-        model: &str,
-        effort: Option<&str>,
-        auto_substitute: bool,
-    ) -> Result<(), RuntimeError> {
+    pub(crate) async fn run(&self, req: NativeRunRequest<'_>) -> Result<(), RuntimeError> {
+        let NativeRunRequest {
+            turn,
+            studio,
+            lease_manager,
+            history,
+            pool_id,
+            model,
+            effort,
+            auto_substitute,
+        } = req;
         let mut pinned_endpoint_id: Option<String> = None;
         // Tool results and text steers cannot introduce new user images during this turn.
         let vision = history
@@ -264,7 +275,9 @@ impl NativeLoopDriver {
                         self.pool
                             .report(&endpoint_id, outcome(status, retry_after_ms).unwrap());
                         if !auto_substitute {
-                            return Err(error(format!("HTTP {status}: automatic substitution disabled")));
+                            return Err(error(format!(
+                                "HTTP {status}: automatic substitution disabled"
+                            )));
                         }
                         if pinned_endpoint_id.is_some() {
                             return Err(error(format!(

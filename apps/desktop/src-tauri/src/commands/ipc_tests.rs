@@ -82,7 +82,8 @@ impl Ipc {
 }
 
 fn account(state: &AppState) {
-    state.app
+    state
+        .app
         .db()
         .insert_account(&Account {
             account_id: "channel".into(),
@@ -106,7 +107,8 @@ fn account(state: &AppState) {
 #[test]
 fn ipc_catalog_uses_seeded_and_legacy_methods_and_preserves_configured_profiles() {
     let state = AppState::in_memory().unwrap();
-    let mut writer = state.app
+    let mut writer = state
+        .app
         .db()
         .role_profile_for_tier("writer", "balanced")
         .unwrap()
@@ -114,7 +116,8 @@ fn ipc_catalog_uses_seeded_and_legacy_methods_and_preserves_configured_profiles(
     writer.model = Some("my-writer".into());
     state.app.db().save_role_profile(&writer).unwrap();
     state.app.db().migrate_idempotent().unwrap();
-    state.app
+    state
+        .app
         .db()
         .save_sop_method(&os_db::SopMethod {
             id: "legacy".into(),
@@ -174,7 +177,8 @@ fn ipc_catalog_uses_seeded_and_legacy_methods_and_preserves_configured_profiles(
 fn ipc_binding_uses_governance_scopes_and_the_requested_snapshot() {
     let state = AppState::in_memory().unwrap();
     account(&state);
-    state.app
+    state
+        .app
         .db()
         .save_scope_role_binding(&ScopeRoleBinding {
             binding_id: "account-scope".into(),
@@ -188,8 +192,16 @@ fn ipc_binding_uses_governance_scopes_and_the_requested_snapshot() {
             updated_at: 1,
         })
         .unwrap();
-    let mut body: Value =
-        serde_json::from_str(&state.app.db().sop_method(VIDEO).unwrap().unwrap().method_json).unwrap();
+    let mut body: Value = serde_json::from_str(
+        &state
+            .app
+            .db()
+            .sop_method(VIDEO)
+            .unwrap()
+            .unwrap()
+            .method_json,
+    )
+    .unwrap();
     body["version"] = json!(2);
     body["role_overrides"] = json!({"writer":{"tier":"flagship"}});
     os_governance::publish_method_version(state.app.db(), &body, "new writer", "owner").unwrap();
@@ -228,7 +240,8 @@ fn ipc_lists_real_accounts_tickets_and_zero_token_department_totals() {
     }
     account(&state);
     os_governance::record_account_spend(state.app.db(), "channel", 1.0).unwrap_err();
-    state.app
+    state
+        .app
         .db()
         .save_content_slot(&ContentCalendarSlot {
             slot_id: "project".into(),
@@ -283,7 +296,14 @@ fn ipc_qa_accepts_both_casings_persists_evidence_and_reads_it_without_resubmissi
     let provisional = eval(ids.clone()).unwrap();
     assert_eq!(provisional["decision"], "needs_review");
     assert_eq!(provisional["score"], 0);
-    assert!(state.app.db().qa_reports_for_run("project").unwrap().is_empty());
+    assert!(
+        state
+            .app
+            .db()
+            .qa_reports_for_run("project")
+            .unwrap()
+            .is_empty()
+    );
     let metrics = json!({"deliverableId":"cut","hookQualityScore":1.0,"integratedLufs":-15.0,
         "blackFrameRatio":0.0,"subtitleCoverage":1.0,"actualWidth":720,"actualHeight":1280,
         "expectedWidth":720,"expectedHeight":1280});
@@ -294,7 +314,10 @@ fn ipc_qa_accepts_both_casings_persists_evidence_and_reads_it_without_resubmissi
     assert_eq!(pass["score"], 100);
     assert_eq!(eval(ids.clone()).unwrap(), pass);
     assert_eq!(eval(submit.clone()).unwrap(), pass);
-    assert_eq!(state.app.db().qa_reports_for_run("project").unwrap().len(), 1);
+    assert_eq!(
+        state.app.db().qa_reports_for_run("project").unwrap().len(),
+        1
+    );
     submit["metrics"]["integratedLufs"] = json!(-40);
     assert_eq!(eval(submit.clone()).unwrap_err()["code"], "conflict");
     submit["report_id"] = json!("rework");
@@ -324,7 +347,8 @@ fn studio_thread(state: &AppState, studio: &str) {
 #[test]
 fn ipc_lists_positional_array_gates_and_keeps_object_extensions() {
     let state = AppState::in_memory().unwrap();
-    state.app
+    state
+        .app
         .db()
         .save_sop_method(&os_db::SopMethod {
             id: "arrays".into(),
@@ -360,7 +384,12 @@ fn ipc_lists_positional_array_gates_and_keeps_object_extensions() {
 fn ipc_method_change_queues_one_approval_for_the_requested_snapshot() {
     let state = AppState::in_memory().unwrap();
     studio_thread(&state, "video");
-    let mut draft = state.app.db().sop_method_version(VIDEO, 1).unwrap().unwrap();
+    let mut draft = state
+        .app
+        .db()
+        .sop_method_version(VIDEO, 1)
+        .unwrap()
+        .unwrap();
     draft.version_num = 2;
     draft.version_id = "draft".into();
     draft.canary_state = "draft".into();
@@ -418,7 +447,8 @@ fn ipc_manual_account_freeze_survives_rollover_and_respects_caps_on_release() {
     assert_eq!(view["id"], "channel");
     assert_eq!(view["frozen"], true);
     assert_eq!(view["calendar"], json!([]));
-    state.app
+    state
+        .app
         .db()
         .with_conn(|conn| {
             Ok(conn.execute(
@@ -473,7 +503,8 @@ fn ipc_launch_pins_worktree_runs_and_set_tier_is_durable_and_run_local() {
         json!({"role_id":"director","tier_id":"budget"})
     );
     let path = std::env::temp_dir().join(format!("meridian-run-{}.db", uuid::Uuid::new_v4()));
-    state.app
+    state
+        .app
         .db()
         .with_conn(|conn| Ok(conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?))
         .unwrap();
@@ -547,7 +578,8 @@ fn ipc_set_run_tier_updates_an_existing_calendar_run_and_its_account_view() {
     let state = AppState::in_memory().unwrap();
     studio_thread(&state, "video");
     account(&state);
-    state.app
+    state
+        .app
         .db()
         .save_workflow(&os_db::Workflow {
             workspace_id: "video".into(),
@@ -560,7 +592,8 @@ fn ipc_set_run_tier_updates_an_existing_calendar_run_and_its_account_view() {
             updated_at_ms: 1,
         })
         .unwrap();
-    state.app
+    state
+        .app
         .db()
         .save_content_slot(&ContentCalendarSlot {
             slot_id: "episode".into(),
@@ -742,10 +775,8 @@ fn ipc_pool_strategies_round_trip_and_survive_reopen() {
 
 #[test]
 fn ipc_register_workspace_list_thread_nodes_switch_branch_and_turn_control() {
-    let ws_root = std::env::temp_dir().join(format!(
-        "meridian-ipc-b1-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let ws_root =
+        std::env::temp_dir().join(format!("meridian-ipc-b1-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&ws_root).unwrap();
 
     let state = AppState::in_memory().unwrap();
@@ -850,8 +881,7 @@ fn ipc_register_workspace_list_thread_nodes_switch_branch_and_turn_control() {
         .unwrap_err()["code"],
         "runtime"
     );
-    ipc.call("cancel_turn", json!({ "threadId": tid }))
-        .unwrap();
+    ipc.call("cancel_turn", json!({ "threadId": tid })).unwrap();
 
     let _ = std::fs::remove_dir_all(&ws_root);
 }

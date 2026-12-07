@@ -10,7 +10,9 @@ use os_runtime::{
     DelegationResolveReq, DelegationResolver, DelegationTarget, ExecutionTrack, RuntimeError,
 };
 use os_studio_sdk::StudioError;
-use os_telemetry::{LlmCallTelemetry, MediaJobTelemetry, QuotaWindow, SqliteTelemetryStore, TelemetryStore};
+use os_telemetry::{
+    LlmCallTelemetry, MediaJobTelemetry, QuotaWindow, SqliteTelemetryStore, TelemetryStore,
+};
 use studio_code::attention::AttentionPort;
 
 fn safe_endpoint_dir_segment(raw: &str) -> String {
@@ -98,7 +100,9 @@ fn resolve_delegation_sync(
         .map_err(|e| RuntimeError::Internal(e.to_string()))?
         .into_iter()
         .find(|e| e.enabled)
-        .ok_or_else(|| RuntimeError::Internal(format!("no enabled endpoint in pool `{pool_id}`")))?;
+        .ok_or_else(|| {
+            RuntimeError::Internal(format!("no enabled endpoint in pool `{pool_id}`"))
+        })?;
 
     if let Some(ResolvedCliDriver {
         account_id: Some(account_id),

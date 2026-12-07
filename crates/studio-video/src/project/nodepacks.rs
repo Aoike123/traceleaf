@@ -1,8 +1,6 @@
 //! Disk nodepack loader (`nodes/*/pack.json` and `*.json` node definitions).
 
-use crate::project::nodetypes::{
-    NodeTypeDef, NodeTypeOrigin, builtin_node_types, normalize_type,
-};
+use crate::project::nodetypes::{NodeTypeDef, NodeTypeOrigin, builtin_node_types, normalize_type};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -77,7 +75,10 @@ fn is_valid_semver(version: &str) -> bool {
     };
     let _ = pre;
     let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_valid_summary(summary: &str) -> bool {
@@ -233,19 +234,23 @@ fn packs_in_root(root: &Path, origin: &str) -> Vec<NodePack> {
                     };
                     match normalize_type(&val, &origin_info) {
                         Ok(def) => {
-                            if let Some(ref script) = def.script {
-                                if resolve_inside(&dir, script).is_none() {
-                                    pack.errors
-                                        .push(format!("{file_name}：{}：script 必须在包文件夹里", def.id));
-                                    continue;
-                                }
+                            if let Some(ref script) = def.script
+                                && resolve_inside(&dir, script).is_none()
+                            {
+                                pack.errors.push(format!(
+                                    "{file_name}：{}：script 必须在包文件夹里",
+                                    def.id
+                                ));
+                                continue;
                             }
-                            if let Some(ref style) = def.style {
-                                if resolve_inside(&dir, style).is_none() {
-                                    pack.errors
-                                        .push(format!("{file_name}：{}：style 必须在包文件夹里", def.id));
-                                    continue;
-                                }
+                            if let Some(ref style) = def.style
+                                && resolve_inside(&dir, style).is_none()
+                            {
+                                pack.errors.push(format!(
+                                    "{file_name}：{}：style 必须在包文件夹里",
+                                    def.id
+                                ));
+                                continue;
                             }
                             pack.types.push(def);
                         }
@@ -288,7 +293,11 @@ fn parse_pack_manifest(
         return Ok(false);
     }
 
-    if let Some(label) = obj.get("label").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(label) = obj
+        .get("label")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         pack.label = label.to_string();
     }
     if let Some(ver_val) = obj.get("version") {
@@ -447,10 +456,7 @@ pub fn load_node_packs_with_builtins(
         _ => LoadedNodePacks::default(),
     };
     for builtin in builtin_node_types() {
-        loaded
-            .types
-            .entry(builtin.id.clone())
-            .or_insert(builtin);
+        loaded.types.entry(builtin.id.clone()).or_insert(builtin);
     }
     loaded
 }

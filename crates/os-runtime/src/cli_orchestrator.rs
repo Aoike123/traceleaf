@@ -122,20 +122,33 @@ pub struct CliOrchestrator {
     pub max_verify_steer_retries: u8,
 }
 
+pub(crate) struct CliRunRequest<'a> {
+    pub turn: &'a mut Turn,
+    pub studio: Arc<dyn StudioPlugin>,
+    pub drivers: &'a CliDriverRegistry,
+    pub history: &'a mut CanonicalTranscript,
+    pub telemetry: &'a dyn TelemetryStore,
+    pub backend: &'a CliBackend,
+    pub pool: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub guardrails: TurnGuardrails,
+}
+
 impl CliOrchestrator {
-    pub(crate) async fn run(
-        &self,
-        turn: &mut Turn,
-        studio: Arc<dyn StudioPlugin>,
-        drivers: &CliDriverRegistry,
-        history: &mut CanonicalTranscript,
-        telemetry: &dyn TelemetryStore,
-        backend: &CliBackend,
-        pool: &str,
-        model: Option<&str>,
-        effort: Option<&str>,
-        guardrails: TurnGuardrails,
-    ) -> Result<(), RuntimeError> {
+    pub(crate) async fn run(&self, req: CliRunRequest<'_>) -> Result<(), RuntimeError> {
+        let CliRunRequest {
+            turn,
+            studio,
+            drivers,
+            history,
+            telemetry,
+            backend,
+            pool,
+            model,
+            effort,
+            guardrails,
+        } = req;
         let mut excluded = HashSet::new();
         let mut failed = None;
         loop {
@@ -210,10 +223,7 @@ impl CliOrchestrator {
                 .isolated_home
                 .clone()
                 .unwrap_or_else(|| default_isolated_home(&resolved.driver_id, &ep.id));
-            let account_id = resolved
-                .account_id
-                .clone()
-                .unwrap_or_else(|| ep.id.clone());
+            let account_id = resolved.account_id.clone().unwrap_or_else(|| ep.id.clone());
             let launch = CliLaunch {
                 #[cfg(test)]
                 test_client: server.test_client.clone(),
@@ -265,21 +275,21 @@ impl CliOrchestrator {
             let server_closed = server.close().await;
             let mut g = gate.lock().await;
             let released = g.release().await;
-            if let Err(e) = &result {
-                if let Some(out) = e.status.and_then(|s| outcome(s, None)) {
-                    self.pool.report(&ep.id, out);
-                    if guardrails.auto_substitute
-                        && !g.has_writes()
-                        && released.is_ok()
-                        && server_closed.is_ok()
-                    {
-                        for text in steers {
-                            history.user(turn.redactor.text(&text));
-                        }
-                        excluded.insert(ep.id.clone());
-                        failed = Some((ep.id.clone(), e.err.to_string()));
-                        continue;
+            if let Err(e) = &result
+                && let Some(out) = e.status.and_then(|s| outcome(s, None))
+            {
+                self.pool.report(&ep.id, out);
+                if guardrails.auto_substitute
+                    && !g.has_writes()
+                    && released.is_ok()
+                    && server_closed.is_ok()
+                {
+                    for text in steers {
+                        history.user(turn.redactor.text(&text));
                     }
+                    excluded.insert(ep.id.clone());
+                    failed = Some((ep.id.clone(), e.err.to_string()));
+                    continue;
                 }
             }
             for msg in &mut g.transcript.messages {
@@ -333,7 +343,10 @@ async fn session(
     let mut state = DriverState::new();
     let mut deltas = crate::redaction::DeltaStream::new(t);
     let mut recorded = HashSet::new();
-    let mut model = base_launch.model.clone().unwrap_or_else(|| "unknown".into());
+    let mut model = base_launch
+        .model
+        .clone()
+        .unwrap_or_else(|| "unknown".into());
     let mut pending = vec![];
     let mut steering = BTreeMap::<u64, String>::new();
     let mut verifying: Option<(u64, String)> = None;

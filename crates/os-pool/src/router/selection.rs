@@ -85,11 +85,11 @@ impl ManagedPoolRouter {
         let state = &endpoints[chosen];
         let endpoint_id = state.endpoint.id.clone();
 
-        if matches!(&req.strategy, RoutingStrategy::StickyPriority) {
-            if let Some(thread_id) = req.thread_id.as_deref() {
-                lock(&self.inner.sticky)
-                    .insert(sticky_key(&req.pool_id, thread_id), endpoint_id.clone());
-            }
+        if matches!(&req.strategy, RoutingStrategy::StickyPriority)
+            && let Some(thread_id) = req.thread_id.as_deref()
+        {
+            lock(&self.inner.sticky)
+                .insert(sticky_key(&req.pool_id, thread_id), endpoint_id.clone());
         }
 
         Some((

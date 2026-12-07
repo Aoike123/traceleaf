@@ -107,7 +107,7 @@ pub enum RuntimeEvent {
         reason: String,
     },
     UsageRecorded {
-        call: LlmCallTelemetry,
+        call: Box<LlmCallTelemetry>,
     },
     TurnCompleted {
         thread_id: String,
@@ -203,7 +203,9 @@ mod runtime;
 pub mod scoped_mcp;
 mod sse;
 pub mod wire;
-pub use delegation::{DelegationPolicy, DelegationResolveReq, DelegationResolver, DelegationTarget};
+pub use delegation::{
+    DelegationPolicy, DelegationResolveReq, DelegationResolver, DelegationTarget,
+};
 pub use guardrails::{SubagentPolicy, TurnGuardrails};
 pub use runtime::{AgentRuntimeImpl, RuntimeConfig};
 pub use wire::{CanonicalMessage, CanonicalTranscript};

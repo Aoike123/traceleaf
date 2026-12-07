@@ -83,11 +83,11 @@ fn sop_distillation_redacts_secrets_and_produces_line_diff() {
         change
             .before
             .as_deref()
-            .map_or(true, |line| !line.contains(secret))
+            .is_none_or(|line| !line.contains(secret))
             && change
                 .after
                 .as_deref()
-                .map_or(true, |line| !line.contains(secret))
+                .is_none_or(|line| !line.contains(secret))
     }));
 
     let committed = distiller.commit(&preview).expect("commit sop");

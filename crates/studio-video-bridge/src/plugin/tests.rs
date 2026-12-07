@@ -42,7 +42,6 @@ fn config(limit: usize) -> VideoWorkerConfig {
         data_dir: scratch(),
         render_concurrency_limit: limit,
         render_timeout: Duration::from_secs(60),
-        ..Default::default()
     }
 }
 
@@ -86,15 +85,9 @@ impl RenderRunner for ScriptedRunner {
 
 /// Minimal executor for synchronous plugin calls.
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::{Context, Poll, Waker};
 
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-
-    let waker = Waker::from(std::sync::Arc::new(NoopWake));
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut future = Box::pin(future);
     loop {
         match future.as_mut().poll(&mut cx) {
@@ -257,8 +250,14 @@ async fn export_writes_targets_only_after_completion() {
         let staging = PathBuf::from(spec.staging_output_path.as_deref().unwrap());
         assert!(staging.starts_with(&staging_dir));
         if spec.job_id.as_deref() == Some("waited_job") {
-            assert_eq!((spec.width, spec.height, spec.fps), (Some(640), Some(360), Some(23.976)));
-            assert_eq!((spec.format.as_deref(), spec.codec.as_deref()), (Some("webm"), Some("vp8")));
+            assert_eq!(
+                (spec.width, spec.height, spec.fps),
+                (Some(640), Some(360), Some(23.976))
+            );
+            assert_eq!(
+                (spec.format.as_deref(), spec.codec.as_deref()),
+                (Some("webm"), Some("vp8"))
+            );
             assert!(staging.ends_with("waited_job.tmp.webm"));
         } else {
             assert_eq!((spec.width, spec.height, spec.fps), (None, None, None));
@@ -362,9 +361,8 @@ async fn cancellation_waits_for_the_runner_and_is_recorded() {
     });
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = recorded.clone();
-    let bridge = VideoStudioBridge::with_runner(config(1), runner).with_media_job_recorder(
-        Arc::new(move |record| sink.lock().unwrap().push(record)),
-    );
+    let bridge = VideoStudioBridge::with_runner(config(1), runner)
+        .with_media_job_recorder(Arc::new(move |record| sink.lock().unwrap().push(record)));
     let root = scratch();
     fs::create_dir_all(&root).unwrap();
     let mut session = ctx();
@@ -435,7 +433,12 @@ async fn ping_reflects_node_and_runner_presence() {
     });
     let health = bridge.ping().await.unwrap();
     assert!(!health.ok);
-    assert!(health.diagnostics.iter().any(|issue| issue.contains("missing.ts")));
+    assert!(
+        health
+            .diagnostics
+            .iter()
+            .any(|issue| issue.contains("missing.ts"))
+    );
     assert!(health.node.as_deref().unwrap().starts_with('v'));
     assert_eq!(health.driver_ids.len(), 8);
 
@@ -446,7 +449,12 @@ async fn ping_reflects_node_and_runner_presence() {
     let health = missing.ping().await.unwrap();
     assert!(!health.ok);
     assert!(health.node.is_none());
-    assert!(health.diagnostics.iter().any(|issue| issue.contains("__nonexistent_node_binary__")));
+    assert!(
+        health
+            .diagnostics
+            .iter()
+            .any(|issue| issue.contains("__nonexistent_node_binary__"))
+    );
 }
 
 #[test]

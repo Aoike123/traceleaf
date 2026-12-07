@@ -1,8 +1,8 @@
 //! Role bindings and versioned SOP catalog reads share one database snapshot per request.
 
 use crate::{
-    Account, DbError, OsDb, PlaybookRun, RoleProfile, ScopeRoleBinding, SopMethod, SopMethodVersion,
-    select_rows,
+    Account, DbError, OsDb, PlaybookRun, RoleProfile, ScopeRoleBinding, SopMethod,
+    SopMethodVersion, select_rows,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::io::{Error, ErrorKind};
@@ -65,11 +65,13 @@ impl OsDb {
         tier: &str,
     ) -> Result<Option<RoleProfile>, DbError> {
         self.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT * FROM role_profiles WHERE role_id=?1 AND tier=?2",
-                [role_id, tier],
-                RoleProfile::read,
-            ).optional()?)
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM role_profiles WHERE role_id=?1 AND tier=?2",
+                    [role_id, tier],
+                    RoleProfile::read,
+                )
+                .optional()?)
         })
     }
 
@@ -117,17 +119,23 @@ impl OsDb {
 
     pub fn save_scope_role_binding(&self, binding: &ScopeRoleBinding) -> Result<(), DbError> {
         self.with_conn(|conn| {
-            binding.write(conn, "ON CONFLICT(scope_type,scope_id,role_id) DO UPDATE SET
+            binding.write(
+                conn,
+                "ON CONFLICT(scope_type,scope_id,role_id) DO UPDATE SET
                 profile_id=excluded.profile_id, override_json=excluded.override_json,
-                priority=excluded.priority, updated_at=excluded.updated_at")?;
+                priority=excluded.priority, updated_at=excluded.updated_at",
+            )?;
             Ok(())
         })
     }
 
     pub fn delete_scope_role_binding(&self, binding_id: &str) -> Result<bool, DbError> {
-        self.with_conn(|conn| Ok(conn.execute(
-            "DELETE FROM scope_role_bindings WHERE binding_id=?1", [binding_id],
-        )? == 1))
+        self.with_conn(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM scope_role_bindings WHERE binding_id=?1",
+                [binding_id],
+            )? == 1)
+        })
     }
 
     pub fn role_binding_rows(
@@ -139,12 +147,19 @@ impl OsDb {
     ) -> Result<RoleBindingRows, DbError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let account = tx.query_row(
-                "SELECT * FROM accounts WHERE account_id=?1", [account_id], Account::read,
-            ).optional()?;
+            let account = tx
+                .query_row(
+                    "SELECT * FROM accounts WHERE account_id=?1",
+                    [account_id],
+                    Account::read,
+                )
+                .optional()?;
             let workspace = workspace_id.or_else(|| account.as_ref()?.workspace_id.as_deref());
             let profiles = select_rows(
-                &tx, "SELECT * FROM role_profiles WHERE role_id=?1", [role_id], RoleProfile::read,
+                &tx,
+                "SELECT * FROM role_profiles WHERE role_id=?1",
+                [role_id],
+                RoleProfile::read,
             )?;
             let bindings = select_rows(
                 &tx,
@@ -154,11 +169,20 @@ impl OsDb {
                 params![role_id, workspace, account_id],
                 ScopeRoleBinding::read,
             )?;
-            let method = tx.query_row(
-                "SELECT * FROM sop_methods WHERE id=?1", [method_id], SopMethod::read,
-            ).optional()?;
+            let method = tx
+                .query_row(
+                    "SELECT * FROM sop_methods WHERE id=?1",
+                    [method_id],
+                    SopMethod::read,
+                )
+                .optional()?;
             tx.commit()?;
-            Ok(RoleBindingRows { profiles, bindings, account, method })
+            Ok(RoleBindingRows {
+                profiles,
+                bindings,
+                account,
+                method,
+            })
         })
     }
 
@@ -179,11 +203,13 @@ impl OsDb {
         version: i64,
     ) -> Result<Option<SopMethodVersion>, DbError> {
         self.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT * FROM sop_method_versions WHERE method_id=?1 AND version_num=?2",
-                params![method_id, version],
-                SopMethodVersion::read,
-            ).optional()?)
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM sop_method_versions WHERE method_id=?1 AND version_num=?2",
+                    params![method_id, version],
+                    SopMethodVersion::read,
+                )
+                .optional()?)
         })
     }
 

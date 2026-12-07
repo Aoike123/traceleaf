@@ -491,7 +491,10 @@ impl CliLauncher for ProcessCliLauncher {
         {
             env.insert(env_name.into(), secret.as_str().into());
         }
-        env.insert("MERIDIAN_STUDIO_TOKEN".into(), c.session_token.as_str().into());
+        env.insert(
+            "MERIDIAN_STUDIO_TOKEN".into(),
+            c.session_token.as_str().into(),
+        );
 
         let mut cmd = Command::new(resolve_cli_command(&driver.command));
         let close_stdin_after_send = driver.protocol == CliProtocol::DshHeadlessJson;
@@ -548,9 +551,7 @@ priority = 999
                 let path = dir.join(&name);
                 let yaml = build_dsh_patch_yaml(
                     c,
-                    c.api_secret
-                        .as_ref()
-                        .and_then(|_| driver.api_key_env.as_deref()),
+                    c.api_secret.as_ref().and(driver.api_key_env.as_deref()),
                 );
                 let mut patch_file = create_workspace_file(dir, &name).map_err(error)?;
                 policy = Some(PolicyFile(path.clone()));
@@ -565,7 +566,12 @@ priority = 999
                 cmd.args(&driver.sandbox_args)
                     .arg("--patch")
                     .arg(&path)
-                    .args(["--permission-mode", "read-only", "--approval-policy", "never"]);
+                    .args([
+                        "--permission-mode",
+                        "read-only",
+                        "--approval-policy",
+                        "never",
+                    ]);
                 if let Some(sid) = &c.resume_session_id {
                     cmd.args(["--session-id", sid]);
                 }
@@ -580,7 +586,11 @@ priority = 999
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = AsyncProcessTree::spawn(&mut cmd).await.map_err(error)?;
-        let stdout = child.child_mut().stdout.take().ok_or_else(|| error("CLI stdout unavailable"))?;
+        let stdout = child
+            .child_mut()
+            .stdout
+            .take()
+            .ok_or_else(|| error("CLI stdout unavailable"))?;
         let stderr = child.child_mut().stderr.take().map(spawn_stderr_tail);
         Ok(Box::new(ProcessIo {
             stdin: child.child_mut().stdin.take(),

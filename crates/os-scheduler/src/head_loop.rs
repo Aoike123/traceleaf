@@ -337,9 +337,7 @@ impl DepartmentHeadLoop {
                     source_id: ticket.id.clone(),
                     summary: format!(
                         "Ticket '{}' hit {} rework cycles (threshold {})",
-                        ticket.title,
-                        ticket.rework_count,
-                        self.config.rework_escalation_threshold
+                        ticket.title, ticket.rework_count, self.config.rework_escalation_threshold
                     ),
                     recommended_action: "Inspect SOP pitfall notes or approve manual override"
                         .to_string(),

@@ -203,14 +203,14 @@ impl EndpointState {
             EndpointHealth::QuotaExhausted { until_ms, .. } => Some((*until_ms, true)),
             _ => None,
         };
-        if let Some((until_ms, was_quota)) = expiry {
-            if now_ms >= until_ms {
-                self.health = EndpointHealth::Healthy;
-                if was_quota {
-                    self.remaining_fraction = Some(1.0);
-                    self.resets_at_ms = None;
-                    self.quota_window = None;
-                }
+        if let Some((until_ms, was_quota)) = expiry
+            && now_ms >= until_ms
+        {
+            self.health = EndpointHealth::Healthy;
+            if was_quota {
+                self.remaining_fraction = Some(1.0);
+                self.resets_at_ms = None;
+                self.quota_window = None;
             }
         }
     }

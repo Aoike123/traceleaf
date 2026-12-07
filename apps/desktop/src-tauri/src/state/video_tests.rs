@@ -6,8 +6,10 @@ use serde_json::json;
 use studio_video_bridge::ExecutionMode;
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("meridian-video-state-{name}-{}", uuid::Uuid::new_v4().simple()));
+    let dir = std::env::temp_dir().join(format!(
+        "meridian-video-state-{name}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -18,8 +20,15 @@ fn resolve_video_worker_config_points_to_remotion_runner() {
     let res = temp_dir("cfg-res");
     let cfg = resolve_video_worker_config(&data, &res);
     assert_eq!(cfg.data_dir, data);
-    assert!(cfg.worker_entry.replace('\\', "/").ends_with("workers/video-node/src/remotion-runner.ts"));
-    assert_eq!(cfg.render_concurrency_limit.clamp(1, 2), cfg.render_concurrency_limit);
+    assert!(
+        cfg.worker_entry
+            .replace('\\', "/")
+            .ends_with("workers/video-node/src/remotion-runner.ts")
+    );
+    assert_eq!(
+        cfg.render_concurrency_limit.clamp(1, 2),
+        cfg.render_concurrency_limit
+    );
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&res);
 }

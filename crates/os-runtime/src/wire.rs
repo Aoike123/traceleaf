@@ -265,6 +265,7 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_request(
     p: &LlmProtocol,
     base: &str,

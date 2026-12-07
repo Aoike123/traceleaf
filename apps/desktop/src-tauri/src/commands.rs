@@ -68,10 +68,7 @@ pub async fn get_telemetry_overview(
     state: State<'_, AppState>,
     thread_id: Option<String>,
 ) -> Result<TelemetryOverview, CommandError> {
-    state
-        .app
-        .get_telemetry_overview(thread_id.as_deref())
-        .await
+    state.app.get_telemetry_overview(thread_id.as_deref()).await
 }
 
 #[tauri::command]

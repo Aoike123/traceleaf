@@ -74,7 +74,11 @@ pub struct VideoQaMetrics {
     /// Any forbidden metadata tags/watermarks/signatures detected in container/stream.
     #[serde(default, alias = "detectedBannedMetadata")]
     pub detected_banned_metadata: Vec<String>,
-    #[serde(default, alias = "metadataUnchecked", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        alias = "metadataUnchecked",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub metadata_unchecked: bool,
     /// First-run / canary method deliverables must pause for CEO review.
     #[serde(default, alias = "isNewMethodTrial")]
@@ -185,7 +189,11 @@ pub fn evaluate_qa_gate_with_config(
                 QaSeverity::Minor
             },
             field: "hook_quality_score".to_string(),
-            actual: if metrics.hook_quality_score.is_finite() { format!("{:.2}", metrics.hook_quality_score) } else { "unmeasured".into() },
+            actual: if metrics.hook_quality_score.is_finite() {
+                format!("{:.2}", metrics.hook_quality_score)
+            } else {
+                "unmeasured".into()
+            },
             expected: format!(">= {:.2}", config.min_hook_quality),
             message: "Opening script hook quality is below threshold".to_string(),
         });
@@ -229,35 +237,40 @@ pub fn evaluate_qa_gate_with_config(
     };
 
     // 3. Black frame ratio <= 0.02 (20 pts)
-    let black_frame_pts = if !metrics.black_frame_ratio.is_finite() || metrics.black_frame_ratio < 0.0 {
-        reasons.push(QaFailureReason {
-            code: QaCheckCode::BlackFrameRatioExceeded,
-            severity: QaSeverity::HardBlock,
-            field: "black_frame_ratio".to_string(),
-            actual: if metrics.black_frame_ratio.is_finite() { metrics.black_frame_ratio.to_string() } else { "unmeasured".into() },
-            expected: format!("0.00..={:.2}", config.max_black_frame_ratio),
-            message: "Black frame ratio is invalid".to_string(),
-        });
-        0.0
-    } else if metrics.black_frame_ratio <= config.max_black_frame_ratio {
-        20.0
-    } else {
-        let severity = if metrics.black_frame_ratio >= config.hard_black_frame_ratio {
-            QaSeverity::HardBlock
+    let black_frame_pts =
+        if !metrics.black_frame_ratio.is_finite() || metrics.black_frame_ratio < 0.0 {
+            reasons.push(QaFailureReason {
+                code: QaCheckCode::BlackFrameRatioExceeded,
+                severity: QaSeverity::HardBlock,
+                field: "black_frame_ratio".to_string(),
+                actual: if metrics.black_frame_ratio.is_finite() {
+                    metrics.black_frame_ratio.to_string()
+                } else {
+                    "unmeasured".into()
+                },
+                expected: format!("0.00..={:.2}", config.max_black_frame_ratio),
+                message: "Black frame ratio is invalid".to_string(),
+            });
+            0.0
+        } else if metrics.black_frame_ratio <= config.max_black_frame_ratio {
+            20.0
         } else {
-            QaSeverity::Major
+            let severity = if metrics.black_frame_ratio >= config.hard_black_frame_ratio {
+                QaSeverity::HardBlock
+            } else {
+                QaSeverity::Major
+            };
+            reasons.push(QaFailureReason {
+                code: QaCheckCode::BlackFrameRatioExceeded,
+                severity,
+                field: "black_frame_ratio".to_string(),
+                actual: format!("{:.4}", metrics.black_frame_ratio),
+                expected: format!("<= {:.2}", config.max_black_frame_ratio),
+                message: "Black frame ratio exceeds maximum allowed threshold".to_string(),
+            });
+            let excess = (metrics.black_frame_ratio - config.max_black_frame_ratio) / 0.18;
+            20.0 * (1.0 - excess.clamp(0.0, 1.0))
         };
-        reasons.push(QaFailureReason {
-            code: QaCheckCode::BlackFrameRatioExceeded,
-            severity,
-            field: "black_frame_ratio".to_string(),
-            actual: format!("{:.4}", metrics.black_frame_ratio),
-            expected: format!("<= {:.2}", config.max_black_frame_ratio),
-            message: "Black frame ratio exceeds maximum allowed threshold".to_string(),
-        });
-        let excess = (metrics.black_frame_ratio - config.max_black_frame_ratio) / 0.18;
-        20.0 * (1.0 - excess.clamp(0.0, 1.0))
-    };
 
     // 4. Subtitle coverage >= 0.85 (15 pts)
     let sub_cov = if metrics.subtitle_coverage.is_finite() {
@@ -381,17 +394,17 @@ pub fn evaluate_qa_gate_with_config(
     };
 
     // Optional budget cap gate
-    if let (Some(cost), Some(max_cost)) = (metrics.cost_usd, metrics.max_cost_usd) {
-        if !cost.is_finite() || cost > max_cost {
-            reasons.push(QaFailureReason {
-                code: QaCheckCode::CostBudgetExceeded,
-                severity: QaSeverity::HardBlock,
-                field: "cost_usd".to_string(),
-                actual: format!("${cost:.2}"),
-                expected: format!("<= ${max_cost:.2}"),
-                message: "Deliverable cost exceeded hard per-item budget".to_string(),
-            });
-        }
+    if let (Some(cost), Some(max_cost)) = (metrics.cost_usd, metrics.max_cost_usd)
+        && (!cost.is_finite() || cost > max_cost)
+    {
+        reasons.push(QaFailureReason {
+            code: QaCheckCode::CostBudgetExceeded,
+            severity: QaSeverity::HardBlock,
+            field: "cost_usd".to_string(),
+            actual: format!("${cost:.2}"),
+            expected: format!("<= ${max_cost:.2}"),
+            message: "Deliverable cost exceeded hard per-item budget".to_string(),
+        });
     }
 
     if metrics.is_new_method_trial {
@@ -414,9 +427,7 @@ pub fn evaluate_qa_gate_with_config(
         .round()
         .clamp(0.0, 100.0) as u8;
 
-    let has_hard_block = reasons
-        .iter()
-        .any(|r| r.severity == QaSeverity::HardBlock);
+    let has_hard_block = reasons.iter().any(|r| r.severity == QaSeverity::HardBlock);
 
     let verdict = if has_hard_block || raw_score < config.revision_score_threshold {
         QaVerdict::EscalateCeo

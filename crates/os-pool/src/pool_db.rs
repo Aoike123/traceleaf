@@ -531,7 +531,11 @@ struct StoredCliDriverConfig {
     models: Vec<String>,
 }
 
-fn decode_cli_driver(protocol_col: &str, base_url_col: Option<String>, config_json: &str) -> EndpointKind {
+fn decode_cli_driver(
+    protocol_col: &str,
+    base_url_col: Option<String>,
+    config_json: &str,
+) -> EndpointKind {
     let parsed: StoredCliDriverConfig = serde_json::from_str(config_json).unwrap_or_default();
     let driver_id = if parsed.driver_id.is_empty() {
         protocol_col.to_string()
@@ -721,10 +725,10 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
                         for _ in 0..4 {
                             hex.push(chars.next()?);
                         }
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(decoded) = char::from_u32(code) {
-                                value.push(decoded);
-                            }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(decoded) = char::from_u32(code)
+                        {
+                            value.push(decoded);
                         }
                     }
                     other => value.push(other),

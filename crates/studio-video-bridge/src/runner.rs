@@ -1,8 +1,7 @@
 //! One NDJSON request and one terminal response per Remotion process.
 
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -32,11 +31,8 @@ const MAX_RUNNER_PIPE_BYTES: usize = 4 * 1024 * 1024;
 #[async_trait]
 pub trait RenderRunner: Send + Sync {
     /// Renders one job and returns the published absolute output path.
-    async fn run(
-        &self,
-        spec: &RenderJobSpec,
-        cancel: &CancellationToken,
-    ) -> Result<String, String>;
+    async fn run(&self, spec: &RenderJobSpec, cancel: &CancellationToken)
+    -> Result<String, String>;
 }
 
 /// Production runner: one `node remotion-runner.ts` process per job.
@@ -114,17 +110,14 @@ impl RunnerChild {
             #[cfg(windows)]
             if status.success() {
                 const MAX_FORWARDED_RENDER: Duration = Duration::from_secs(24 * 60 * 60);
-                tokio::time::timeout(
-                    MAX_FORWARDED_RENDER,
-                    self.tree.wait_for_writers(launcher),
-                )
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "forwarded Remotion runner timed out",
-                    )
-                })??;
+                tokio::time::timeout(MAX_FORWARDED_RENDER, self.tree.wait_for_writers(launcher))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "forwarded Remotion runner timed out",
+                        )
+                    })??;
             }
             tokio::time::sleep(PIPE_GRACE).await;
             Ok::<(), io::Error>(())
@@ -276,10 +269,13 @@ impl Drop for RenderScratch {
 }
 
 fn validate_staging(path: &Path, rel: &str) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|e| format!("staging output missing for {rel}: {e}"))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| format!("staging output missing for {rel}: {e}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!("staging output is not a regular file: {}", path.display()));
+        return Err(format!(
+            "staging output is not a regular file: {}",
+            path.display()
+        ));
     }
     if metadata.len() == 0 {
         return Err(format!("staging output is empty: {}", path.display()));
@@ -401,11 +397,8 @@ async fn run_process(
                 .terminal_status(read_pipe(&mut stdout, &mut response, true))
                 .await?;
             runner.finish_tree().await?;
-            if let Ok(result) = tokio::time::timeout(
-                PIPE_GRACE,
-                read_pipe(&mut stdout, &mut response, false),
-            )
-            .await
+            if let Ok(result) =
+                tokio::time::timeout(PIPE_GRACE, read_pipe(&mut stdout, &mut response, false)).await
             {
                 result?;
             }
@@ -492,8 +485,11 @@ async fn run_process(
         return Err("render cancelled".into());
     }
     if spec.staging_output_path.is_some() {
-        let published =
-            publish_staging(Path::new(&spec.root_path), &render_path, &spec.output_rel_path)?;
+        let published = publish_staging(
+            Path::new(&spec.root_path),
+            &render_path,
+            &spec.output_rel_path,
+        )?;
         drop(staging_guard);
         Ok(published)
     } else if !expected.is_file() {
@@ -508,7 +504,7 @@ async fn run_process(
 }
 
 fn format_duration(duration: Duration) -> String {
-    if duration.as_secs() % 60 == 0 {
+    if duration.as_secs().is_multiple_of(60) {
         format!("{} minutes", duration.as_secs() / 60)
     } else {
         format!("{duration:?}")

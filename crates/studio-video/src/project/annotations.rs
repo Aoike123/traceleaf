@@ -203,10 +203,10 @@ pub fn merge_annotations(current: &mut Vec<Annotation>, restored: &[Annotation])
                     .collect()
             });
             for t in &cm.targets {
-                if let Ok(key) = serde_json::to_string(t) {
-                    if keys.insert(key) {
-                        existing.targets.push(t.clone());
-                    }
+                if let Ok(key) = serde_json::to_string(t)
+                    && keys.insert(key)
+                {
+                    existing.targets.push(t.clone());
                 }
             }
         } else {

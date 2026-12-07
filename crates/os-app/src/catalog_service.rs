@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     path::{Component, Path, PathBuf},
 };
 
@@ -115,7 +115,7 @@ pub(crate) fn parse_endpoint_kind(
                         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                         .collect()
                 })
-                .unwrap_or_else(BTreeMap::new);
+                .unwrap_or_default();
             EndpointKind::CliDriver {
                 driver_id,
                 protocol: config
@@ -397,10 +397,7 @@ fn validate_cli_home_path(db: &OsDb, home: &Path) -> Result<(), AppError> {
             "cli isolated_home must not be empty".into(),
         ));
     }
-    if home
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if home.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(AppError::InvalidArgument(format!(
             "cli isolated_home cannot contain `..`: {}",
             home.display()
@@ -761,7 +758,10 @@ impl MeridianApp {
             .map_err(AppError::from)
     }
 
-    pub async fn set_role_route(&self, req: SetRoleRouteRequest) -> Result<RoleRouteView, AppError> {
+    pub async fn set_role_route(
+        &self,
+        req: SetRoleRouteRequest,
+    ) -> Result<RoleRouteView, AppError> {
         let route = RoleRoute {
             role_id: req.role_id,
             studio_id: req.studio_id,
@@ -822,7 +822,7 @@ impl MeridianApp {
             .filter(|job| job.workspace_id == cancelled.workspace_id)
             .map(|job| RenderJobView {
                 id: job.job_id,
-                project_id: job.deliverable_id.unwrap_or_else(|| job.workspace_id),
+                project_id: job.deliverable_id.unwrap_or(job.workspace_id),
                 state: job.status.as_str().to_owned(),
             })
             .collect();

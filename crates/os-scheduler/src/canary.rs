@@ -213,14 +213,8 @@ mod tests {
 
     #[test]
     fn promotes_after_three_strong_trial_runs() {
-        let mut guard = SopCanaryGuard::new(
-            "tech-60s",
-            3,
-            4,
-            CanaryPolicy::default(),
-            1_000,
-        )
-        .with_target_accounts(vec!["acc-pilot".into()]);
+        let mut guard = SopCanaryGuard::new("tech-60s", 3, 4, CanaryPolicy::default(), 1_000)
+            .with_target_accounts(vec!["acc-pilot".into()]);
 
         assert!(guard.applies_to_account("acc-pilot"));
         assert!(!guard.applies_to_account("acc-flagship"));

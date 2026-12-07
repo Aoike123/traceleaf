@@ -115,7 +115,9 @@ fn descendant_holding_pipes_is_terminated_at_the_original_deadline() {
     let exe = std::env::current_exe().unwrap();
     match std::env::var(STAGE).as_deref() {
         Ok("parent") => {
-            // The leader exits immediately. Its child retains both inherited pipes.
+            // The leader intentionally exits immediately without waiting so its child
+            // becomes an orphan holding inherited pipes across deadline reaping.
+            #[allow(clippy::zombie_processes)]
             Command::new(&exe)
                 .args(["--exact", NAME, "--nocapture"])
                 .env(STAGE, "descendant")

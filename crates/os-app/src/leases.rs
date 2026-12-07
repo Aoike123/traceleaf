@@ -303,7 +303,10 @@ trait DbLeaseAsyncExt {
         now_ms: i64,
         expires_at_ms: i64,
     ) -> Result<bool, os_db::DbError>;
-    async fn release_lease_async(&self, lease: os_db::ResourceLease) -> Result<bool, os_db::DbError>;
+    async fn release_lease_async(
+        &self,
+        lease: os_db::ResourceLease,
+    ) -> Result<bool, os_db::DbError>;
 }
 
 #[async_trait::async_trait]
@@ -333,7 +336,10 @@ impl DbLeaseAsyncExt for OsDb {
         .await
     }
 
-    async fn release_lease_async(&self, lease: os_db::ResourceLease) -> Result<bool, os_db::DbError> {
+    async fn release_lease_async(
+        &self,
+        lease: os_db::ResourceLease,
+    ) -> Result<bool, os_db::DbError> {
         self.run(move |conn| {
             let changed = conn.execute(
                 "DELETE FROM resource_leases
@@ -384,7 +390,10 @@ impl Drop for HeldWrites<'_> {
         }
         for lease in self.leases.drain(..) {
             if let Err(e) = self.db.release_lease(&lease) {
-                eprintln!("Releasing studio lease `{}` on drop failed: {e}", lease.lease_key);
+                eprintln!(
+                    "Releasing studio lease `{}` on drop failed: {e}",
+                    lease.lease_key
+                );
             }
         }
     }
@@ -437,10 +446,8 @@ impl StudioLeases {
                     match db.renew_lease_async(lease, now, expires).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            *lost_flag.lock().unwrap() = Some(format!(
-                                "studio lease {} expired",
-                                lease.lease_key
-                            ));
+                            *lost_flag.lock().unwrap() =
+                                Some(format!("studio lease {} expired", lease.lease_key));
                             return;
                         }
                         Err(e) => {

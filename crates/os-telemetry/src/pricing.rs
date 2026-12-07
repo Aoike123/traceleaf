@@ -108,16 +108,14 @@ impl ModelPricing {
                 .map(|tier| prompt_tokens > tier.threshold)
                 .unwrap_or(false),
         };
-        if use_tier {
-            if let Some(tier) = &self.long_context {
-                return EffectiveRates {
-                    input: tier.input,
-                    output: tier.output,
-                    cache_read: tier.cache_read,
-                    cache_write: tier.cache_write,
-                    long_context_applied: true,
-                };
-            }
+        if use_tier && let Some(tier) = &self.long_context {
+            return EffectiveRates {
+                input: tier.input,
+                output: tier.output,
+                cache_read: tier.cache_read,
+                cache_write: tier.cache_write,
+                long_context_applied: true,
+            };
         }
         EffectiveRates {
             input: self.input,
@@ -482,13 +480,7 @@ impl PricingCatalog {
                 best = Some((key.as_str(), price));
             }
         }
-        if best_score >= 5_000 {
-            best
-        } else if best_score > 0 {
-            best
-        } else {
-            None
-        }
+        if best_score > 0 { best } else { None }
     }
 }
 
@@ -498,7 +490,7 @@ fn validate_pricing(price: &ModelPricing, model: &str) -> Result<(), PricingErro
         && finite(price.output)
         && finite(price.cache_read)
         && finite(price.cache_write)
-        && price.long_context.as_ref().map_or(true, |tier| {
+        && price.long_context.as_ref().is_none_or(|tier| {
             finite(tier.input)
                 && finite(tier.output)
                 && finite(tier.cache_read)

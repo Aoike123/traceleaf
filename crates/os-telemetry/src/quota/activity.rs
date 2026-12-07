@@ -4,7 +4,7 @@ use crate::{LlmCallTelemetry, MediaJobTelemetry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ActivityRange {
     #[serde(rename = "today")]
     Today,
@@ -13,13 +13,8 @@ pub enum ActivityRange {
     #[serde(rename = "30d")]
     Days30,
     #[serde(rename = "all")]
+    #[default]
     All,
-}
-
-impl Default for ActivityRange {
-    fn default() -> Self {
-        Self::All
-    }
 }
 
 impl ActivityRange {

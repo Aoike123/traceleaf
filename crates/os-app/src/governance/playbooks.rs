@@ -5,7 +5,9 @@ use os_db::{
     OsDb, PlaybookRun as DbPlaybookRun, SopMethod,
     rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params},
 };
-use os_governance::{AttentionItem, GateEvaluator, RoleRoute, check_account_budget, diff_method_versions};
+use os_governance::{
+    AttentionItem, GateEvaluator, RoleRoute, check_account_budget, diff_method_versions,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -14,8 +16,8 @@ use crate::{
     MeridianApp,
     catalog_service::list_role_routes_sync,
     dto::{
-        CanaryView, PlaybookLaunchRequest, PlaybookRun, ProfileBinding, ProfileTier,
-        RolloutAction, UnifiedMethod,
+        CanaryView, PlaybookLaunchRequest, PlaybookRun, ProfileBinding, ProfileTier, RolloutAction,
+        UnifiedMethod,
     },
     error::AppError,
 };
@@ -175,7 +177,10 @@ fn method_view(
     let mut versions = Vec::with_capacity(snapshots.len());
     let mut canary = None;
     for snapshot in snapshots {
-        versions.push(snapshot_version(snapshot.version_num, &snapshot.definition_json)?);
+        versions.push(snapshot_version(
+            snapshot.version_num,
+            &snapshot.definition_json,
+        )?);
         if let Some(remaining) = remaining.remove(&(snapshot.method_id, snapshot.version_num)) {
             canary = Some(CanaryView {
                 version: snapshot.version_num,
@@ -572,11 +577,9 @@ impl MeridianApp {
         let role = role_id.to_owned();
         tokio::task::spawn_blocking(move || -> Result<PlaybookRun, AppError> {
             let run_override = if let Some(tier) = tier {
-                let profile = db
-                    .role_profile_for_tier(&role, &tier)?
-                    .ok_or_else(|| {
-                        AppError::InvalidArgument(format!("unknown profile for {role} / {tier}"))
-                    })?;
+                let profile = db.role_profile_for_tier(&role, &tier)?.ok_or_else(|| {
+                    AppError::InvalidArgument(format!("unknown profile for {role} / {tier}"))
+                })?;
                 Some(
                     json!({"role_id": role, "tier_id": profile.tier.to_ascii_lowercase()})
                         .to_string(),

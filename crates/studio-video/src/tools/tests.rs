@@ -615,10 +615,16 @@ fn windows_sharing_retry_rechecks_before_rename() {
 fn composition_write_validates_path_schema_and_cas_guards() {
     let t = Tree::new();
     let ctx = t.ctx();
-    let call = |args| dispatch_local_tool(&t.path("data"), &[], &ctx, "vw_composition_write", &args);
+    let call =
+        |args| dispatch_local_tool(&t.path("data"), &[], &ctx, "vw_composition_write", &args);
 
     // Reject non-.composition.json paths and traversal/hidden dirs
-    for bad_path in ["main.json", ".composition.json", "../out.composition.json", ".meridian/a.composition.json"] {
+    for bad_path in [
+        "main.json",
+        ".composition.json",
+        "../out.composition.json",
+        ".meridian/a.composition.json",
+    ] {
         assert!(
             call(json!({
                 "path": bad_path,
@@ -679,7 +685,13 @@ fn composition_write_validates_path_schema_and_cas_guards() {
     assert_eq!(created.content[0]["node_type"], "composition");
 
     // vw_node_write must continue rejecting raw .composition.json
-    assert!(node_write(&ctx.root_path, &json!({"path": "main.composition.json", "text": "{}"})).is_err());
+    assert!(
+        node_write(
+            &ctx.root_path,
+            &json!({"path": "main.composition.json", "text": "{}"})
+        )
+        .is_err()
+    );
 
     // CAS guards: stale hash/mtime/revision must fail closed with Conflict; valid CAS succeeds via `text`
     let err = call(json!({
@@ -723,11 +735,31 @@ fn list_dir_returns_full_tree_without_40_file_cap_and_filters_hidden_roots() {
     assert_eq!(payload["truncated"], false);
     let entries = payload["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 57);
-    assert!(entries.iter().any(|e| e["path"] == "clips" && e["dir"] == true));
-    assert!(entries.iter().any(|e| e["path"] == "clips/c54.mp4" && e["kind"] == "video"));
-    assert!(!entries.iter().any(|e| e["path"].as_str().unwrap().contains(".meridian")));
-    assert!(!entries.iter().any(|e| e["path"].as_str().unwrap().contains(".vw")));
-    assert!(!entries.iter().any(|e| e["path"].as_str().unwrap().contains("node_modules")));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "clips" && e["dir"] == true)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "clips/c54.mp4" && e["kind"] == "video")
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["path"].as_str().unwrap().contains(".meridian"))
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["path"].as_str().unwrap().contains(".vw"))
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["path"].as_str().unwrap().contains("node_modules"))
+    );
 
     // Non-recursive listing of root returns only direct children
     let shallow = dispatch_local_tool(
@@ -786,9 +818,15 @@ fn file_ops_mkdir_rename_move_delete_and_restore_work_safely_with_trash() {
         "target_path": "assets/raw/take1_final.txt"
     }))
     .unwrap();
-    assert_eq!(renamed.wrote_targets, ["assets/raw/take1.txt", "assets/raw/take1_final.txt"]);
+    assert_eq!(
+        renamed.wrote_targets,
+        ["assets/raw/take1.txt", "assets/raw/take1_final.txt"]
+    );
     assert!(!ctx.root_path.join("assets/raw/take1.txt").exists());
-    assert_eq!(fs::read_to_string(ctx.root_path.join("assets/raw/take1_final.txt")).unwrap(), "hello");
+    assert_eq!(
+        fs::read_to_string(ctx.root_path.join("assets/raw/take1_final.txt")).unwrap(),
+        "hello"
+    );
 
     let moved = call(json!({
         "action": "move",
@@ -809,13 +847,20 @@ fn file_ops_mkdir_rename_move_delete_and_restore_work_safely_with_trash() {
     // Restore by trash_id
     let restored = call(json!({"action": "restore", "trash_id": trash_id})).unwrap();
     assert_eq!(restored.content[0]["path"], "shots/take1_final.txt");
-    assert_eq!(fs::read_to_string(ctx.root_path.join("shots/take1_final.txt")).unwrap(), "hello");
+    assert_eq!(
+        fs::read_to_string(ctx.root_path.join("shots/take1_final.txt")).unwrap(),
+        "hello"
+    );
 
     // Delete and restore by path
     call(json!({"action": "delete", "path": "shots/take1_final.txt"})).unwrap();
-    let restored_by_path = call(json!({"action": "restore", "path": "shots/take1_final.txt"})).unwrap();
+    let restored_by_path =
+        call(json!({"action": "restore", "path": "shots/take1_final.txt"})).unwrap();
     assert_eq!(restored_by_path.content[0]["path"], "shots/take1_final.txt");
-    assert_eq!(fs::read_to_string(ctx.root_path.join("shots/take1_final.txt")).unwrap(), "hello");
+    assert_eq!(
+        fs::read_to_string(ctx.root_path.join("shots/take1_final.txt")).unwrap(),
+        "hello"
+    );
 
     // Traversal is rejected
     assert!(call(json!({"action": "mkdir", "path": "../escape"})).is_err());

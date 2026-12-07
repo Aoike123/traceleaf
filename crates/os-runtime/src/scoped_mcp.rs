@@ -157,6 +157,7 @@ pub struct ScopedMcpGate {
     sealed: bool,
 }
 impl ScopedMcpGate {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: ScopedMcpGateConfig,
         ctx: StudioSessionCtx,
@@ -345,11 +346,11 @@ impl ScopedMcpGate {
         });
         let state =
             crate::native_loop::interruptible(cancel, self.studio.render_context(&self.ctx)).await;
-        if let Ok(state) = &state {
-            if self.state_hash.as_ref() != Some(&state.state_hash) {
-                r.content.push(json!({"type":"text","text":format!("<studio_state_delta>{}</studio_state_delta>",self.redactor.text(&state.state))}));
-                self.state_hash = Some(state.state_hash.clone());
-            }
+        if let Ok(state) = &state
+            && self.state_hash.as_ref() != Some(&state.state_hash)
+        {
+            r.content.push(json!({"type":"text","text":format!("<studio_state_delta>{}</studio_state_delta>",self.redactor.text(&state.state))}));
+            self.state_hash = Some(state.state_hash.clone());
         }
         self.transcript.messages.push(CanonicalMessage::Assistant {
             text: String::new(),

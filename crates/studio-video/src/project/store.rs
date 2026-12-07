@@ -357,13 +357,13 @@ pub fn write_versioned_json<T: Serialize + DeserializeOwned + Default>(
             Err(err) if err.kind() == ErrorKind::NotFound => VersionedDoc::new(0, T::default()),
             Err(err) => return Err(StoreError::Io(err)),
         };
-        if let Some(exp) = expected_rev {
-            if current.rev != exp {
-                return Err(StoreError::RevisionConflict {
-                    expected: exp,
-                    actual: current.rev,
-                });
-            }
+        if let Some(exp) = expected_rev
+            && current.rev != exp
+        {
+            return Err(StoreError::RevisionConflict {
+                expected: exp,
+                actual: current.rev,
+            });
         }
         let next = VersionedDoc::new(current.rev + 1, next_data);
         atomic_write_json(target, &next)?;

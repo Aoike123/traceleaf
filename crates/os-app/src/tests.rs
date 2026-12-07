@@ -28,7 +28,10 @@ use crate::{
 };
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("meridian-os-app-{name}-{}", Uuid::new_v4().simple()));
+    let dir = std::env::temp_dir().join(format!(
+        "meridian-os-app-{name}-{}",
+        Uuid::new_v4().simple()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -86,7 +89,12 @@ impl WireTransport for ScriptedTransport {
     }
 }
 
-fn register_workspace_and_thread(app: &MeridianApp, ws_id: &str, th_id: &str, root: &std::path::Path) {
+fn register_workspace_and_thread(
+    app: &MeridianApp,
+    ws_id: &str,
+    th_id: &str,
+    root: &std::path::Path,
+) {
     if app.db().workspace(ws_id).unwrap().is_none() {
         app.db()
             .insert_workspace(&DbWorkspace {
@@ -513,7 +521,10 @@ async fn render_completion_records_telemetry_and_cancel_returns_workspace_jobs()
         .unwrap();
     notified.await;
 
-    let views = blocking_app.cancel_queued_render("job_cancel").await.unwrap();
+    let views = blocking_app
+        .cancel_queued_render("job_cancel")
+        .await
+        .unwrap();
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].id, "job_cancel");
     assert_eq!(views[0].project_id, "proj_c");
@@ -790,9 +801,7 @@ async fn canary_approval_and_atomic_trial_quota_enforce_limits() {
     assert_eq!(successes, limit);
     assert_eq!(conflicts, 1);
     assert_eq!(
-        app.db()
-            .count_playbook_trial_runs("sop_canary", 3)
-            .unwrap(),
+        app.db().count_playbook_trial_runs("sop_canary", 3).unwrap(),
         i64::try_from(limit).unwrap()
     );
 
@@ -940,16 +949,22 @@ async fn register_workspace_list_thread_nodes_and_switch_branch_roundtrip() {
     // Non-existent path and unknown studio must fail cleanly.
     let missing_path = ws_root.join("does-not-exist");
     assert!(matches!(
-        app.register_workspace("video", missing_path.to_str().unwrap(), None).await,
+        app.register_workspace("video", missing_path.to_str().unwrap(), None)
+            .await,
         Err(AppError::NotFound(_))
     ));
     assert!(matches!(
-        app.register_workspace("unknown", ws_root.to_str().unwrap(), None).await,
+        app.register_workspace("unknown", ws_root.to_str().unwrap(), None)
+            .await,
         Err(AppError::NotFound(_))
     ));
 
     let ws1 = app
-        .register_workspace("video", ws_root.to_str().unwrap(), Some("My Project".into()))
+        .register_workspace(
+            "video",
+            ws_root.to_str().unwrap(),
+            Some("My Project".into()),
+        )
         .await
         .unwrap();
     assert_eq!(ws1.studio_id, "video");
@@ -964,7 +979,8 @@ async fn register_workspace_list_thread_nodes_and_switch_branch_roundtrip() {
 
     // Registering the same canonical root under a different studio returns Conflict.
     assert!(matches!(
-        app.register_workspace("code", ws_root.to_str().unwrap(), None).await,
+        app.register_workspace("code", ws_root.to_str().unwrap(), None)
+            .await,
         Err(AppError::Conflict(_))
     ));
 
@@ -1014,11 +1030,12 @@ async fn register_workspace_list_thread_nodes_and_switch_branch_roundtrip() {
         .await
         .unwrap();
     let leaf1 = loop {
-        if let os_runtime::RuntimeEvent::TurnCompleted { turn_id, node_id, .. } =
-            tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
+        if let os_runtime::RuntimeEvent::TurnCompleted {
+            turn_id, node_id, ..
+        } = tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
             && turn_id == t1.turn_id
         {
             break node_id;
@@ -1113,7 +1130,9 @@ async fn phase2_assets_hub_supports_crud_trash_restore_and_apply_to_project() {
         json!([{"id": "s1", "text": "默认旁白句子", "state": "empty"}])
     );
 
-    app.trash_global_asset(&created.id, Some(false)).await.unwrap();
+    app.trash_global_asset(&created.id, Some(false))
+        .await
+        .unwrap();
     assert!(app.list_global_assets(None).await.unwrap().is_empty());
 
     let trashed = app
@@ -1128,7 +1147,9 @@ async fn phase2_assets_hub_supports_crud_trash_restore_and_apply_to_project() {
     let restored = app.restore_global_asset(&created.id).await.unwrap();
     assert!(!restored.trashed);
 
-    app.trash_global_asset(&created.id, Some(true)).await.unwrap();
+    app.trash_global_asset(&created.id, Some(true))
+        .await
+        .unwrap();
     assert!(
         app.list_global_assets(Some(ListGlobalAssetsQuery {
             include_trashed: Some(true),
@@ -1361,7 +1382,10 @@ async fn phase2_browser_session_lifecycle_cleanup_and_cycle_drill() {
     register_workspace_and_thread(&app, "ws_br", "thr_running", &ws_root);
     app.db()
         .with_conn(|conn| {
-            conn.execute("UPDATE threads SET status = 'running' WHERE id = 'thr_running'", [])?;
+            conn.execute(
+                "UPDATE threads SET status = 'running' WHERE id = 'thr_running'",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -2168,11 +2192,14 @@ async fn meridian_app_shutdown_and_media_inbox_thread_bootstrap_integration() {
     assert_eq!(inbox_thread.role_id, "ceo");
 
     let errors = app.shutdown().await;
-    assert!(errors.is_empty(), "expected clean studio shutdown: {errors:?}");
+    assert!(
+        errors.is_empty(),
+        "expected clean studio shutdown: {errors:?}"
+    );
 
     let post_shutdown = app
         .send_turn(
-            "thr_int".into(),
+            "thr_int",
             TurnInput {
                 text: "after shutdown".into(),
                 image_paths: vec![],

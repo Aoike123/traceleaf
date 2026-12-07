@@ -10,8 +10,8 @@ mod payload;
 #[cfg(test)]
 mod tests;
 
-use payload::{StagingDir, check_destination, compute_size, move_with_fallback, remove_payload};
 pub(crate) use payload::rename_exclusive;
+use payload::{StagingDir, check_destination, compute_size, move_with_fallback, remove_payload};
 
 use crate::project::store::{StoreError, TargetLockMap, atomic_write_json, read_json};
 use crate::tools::path_guard::{
@@ -147,6 +147,7 @@ pub struct DeletionRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct DeletionCursor {
     pub deletion_epoch: u64,
     pub deleted_paths: Vec<String>,
@@ -154,17 +155,6 @@ pub struct DeletionCursor {
     pub transaction: Option<String>,
     #[serde(default)]
     pub history: Vec<DeletionRecord>,
-}
-
-impl Default for DeletionCursor {
-    fn default() -> Self {
-        Self {
-            deletion_epoch: 0,
-            deleted_paths: Vec::new(),
-            transaction: None,
-            history: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,10 +584,10 @@ impl ManagedTrashStore {
     /// Permanently purges a specific trash entry (`Some(id)`), or all entries (`None`).
     pub fn purge(&self, id: Option<&str>) -> Result<usize, TrashError> {
         let _roots = self.external_storage()?;
-        if let Some(target_id) = id {
-            if !is_valid_trash_id(target_id) {
-                return Err(TrashError::InvalidTrashId(target_id.to_string()));
-            }
+        if let Some(target_id) = id
+            && !is_valid_trash_id(target_id)
+        {
+            return Err(TrashError::InvalidTrashId(target_id.to_string()));
         }
         let _guard = self.locks.lock(&self.trash_meta_path())?;
         let mut ledger = self.read_ledger_unlocked()?;

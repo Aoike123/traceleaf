@@ -82,8 +82,9 @@ async fn bootstrap_state_and_studio_manifests_serialize() {
 async fn attention_queue_list_and_resolve_roundtrip() {
     let state = AppState::in_memory().expect("in_memory");
     seed_workspace(&state, "ws_1", "video");
-    let thr = state.app.create_thread(
-        CreateThreadSpec {
+    let thr = state
+        .app
+        .create_thread(CreateThreadSpec {
             workspace_id: "ws_1".to_string(),
             studio_id: "video".to_string(),
             role_id: "video_director".to_string(),
@@ -94,10 +95,9 @@ async fn attention_queue_list_and_resolve_roundtrip() {
                 reasoning_effort: None,
             },
             parent_thread_id: None,
-        },
-    )
-    .await
-    .expect("create thread");
+        })
+        .await
+        .expect("create thread");
 
     state.app
             .db()
@@ -111,28 +111,43 @@ async fn attention_queue_list_and_resolve_roundtrip() {
             })
             .expect("insert attention");
 
-    let pending = state.app.list_attention_queue(Some(false)).await.expect("list pending");
+    let pending = state
+        .app
+        .list_attention_queue(Some(false))
+        .await
+        .expect("list pending");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].kind, AttentionKind::AmbiguousAlert);
 
-    let resolved = state.app.resolve_attention_item("att_1", json!({ "approved": false }))
+    let resolved = state
+        .app
+        .resolve_attention_item("att_1", json!({ "approved": false }))
         .await
         .expect("resolve attention");
     assert_eq!(resolved.status, "resolved");
     assert_eq!(resolved.payload_json["resolution"]["approved"], false);
 
-    let remaining = state.app.list_attention_queue(Some(false)).await.expect("list pending after");
+    let remaining = state
+        .app
+        .list_attention_queue(Some(false))
+        .await
+        .expect("list pending after");
     assert!(remaining.is_empty());
 
-    let all = state.app.list_attention_queue(Some(true)).await.expect("list all");
+    let all = state
+        .app
+        .list_attention_queue(Some(true))
+        .await
+        .expect("list all");
     assert_eq!(all.len(), 1);
 }
 
 #[tokio::test]
 async fn role_route_set_and_list_roundtrip() {
     let state = AppState::in_memory().expect("in_memory");
-    let saved = state.app.set_role_route(
-        SetRoleRouteRequest {
+    let saved = state
+        .app
+        .set_role_route(SetRoleRouteRequest {
             role_id: "rust_architect".to_string(),
             studio_id: "code".to_string(),
             primary_pool_id: "pool_codex_oauth".to_string(),
@@ -143,13 +158,16 @@ async fn role_route_set_and_list_roundtrip() {
                 model: Some("gpt-6.2-astra".to_string()),
                 reasoning_effort: Some("max".to_string()),
             }),
-        },
-    )
-    .await
-    .expect("set role route");
+        })
+        .await
+        .expect("set role route");
     assert_eq!(saved.route.primary_pool_id, "pool_codex_oauth");
 
-    let routes = state.app.list_role_routes().await.expect("list role routes");
+    let routes = state
+        .app
+        .list_role_routes()
+        .await
+        .expect("list role routes");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].route.fallback_pool_ids, vec!["pool_api_sticky"]);
     assert!(routes[0].primary_track.is_some());
@@ -160,8 +178,9 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
     let state = AppState::in_memory().expect("in_memory");
     seed_workspace(&state, "ws_code", "code");
 
-    let thr = state.app.create_thread(
-        CreateThreadSpec {
+    let thr = state
+        .app
+        .create_thread(CreateThreadSpec {
             workspace_id: "ws_code".to_string(),
             studio_id: "code".to_string(),
             role_id: "rust_architect".to_string(),
@@ -172,46 +191,52 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
                 reasoning_effort: Some("high".to_string()),
             },
             parent_thread_id: None,
-        },
-    )
-    .await
-    .expect("create thread");
+        })
+        .await
+        .expect("create thread");
 
-    let turn1 = state.app.send_turn(
-        &thr.thread_id,
-        TurnInput {
-            text: "First turn".to_string(),
-            image_paths: vec![],
-            focus_json: None,
-        },
-    )
-    .await
-    .expect("turn 1");
+    let turn1 = state
+        .app
+        .send_turn(
+            &thr.thread_id,
+            TurnInput {
+                text: "First turn".to_string(),
+                image_paths: vec![],
+                focus_json: None,
+            },
+        )
+        .await
+        .expect("turn 1");
     assert_eq!(turn1.turn_seq, 1);
 
-    let turn2 = state.app.send_turn(
-        &thr.thread_id,
-        TurnInput {
-            text: "Second turn".to_string(),
-            image_paths: vec![],
-            focus_json: Some(json!({ "file": "lib.rs" })),
-        },
-    )
-    .await
-    .expect("turn 2");
+    let turn2 = state
+        .app
+        .send_turn(
+            &thr.thread_id,
+            TurnInput {
+                text: "Second turn".to_string(),
+                image_paths: vec![],
+                focus_json: Some(json!({ "file": "lib.rs" })),
+            },
+        )
+        .await
+        .expect("turn 2");
     assert_eq!(turn2.turn_seq, 2);
 
-    let forked = state.app.fork_thread(
-        &thr.thread_id,
-        &turn1.user_node_id,
-        Some("Forked at turn 1".to_string()),
-    )
-    .await
-    .expect("fork");
+    let forked = state
+        .app
+        .fork_thread(
+            &thr.thread_id,
+            &turn1.user_node_id,
+            Some("Forked at turn 1".to_string()),
+        )
+        .await
+        .expect("fork");
     assert_ne!(forked.thread_id, thr.thread_id);
     assert!(forked.active_leaf_id.is_some());
 
-    let forked_count: i64 = state.app
+    let forked_count: i64 = state
+        .app
         .db()
         .with_conn(|conn| {
             conn.query_row(
@@ -229,8 +254,9 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
 async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints() {
     let state = AppState::in_memory().expect("in_memory");
     seed_workspace(&state, "ws_v", "video");
-    let thr = state.app.create_thread(
-        CreateThreadSpec {
+    let thr = state
+        .app
+        .create_thread(CreateThreadSpec {
             workspace_id: "ws_v".to_string(),
             studio_id: "video".to_string(),
             role_id: "video_director".to_string(),
@@ -241,12 +267,13 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
                 reasoning_effort: None,
             },
             parent_thread_id: None,
-        },
-    )
-    .await
-    .expect("create thread");
+        })
+        .await
+        .expect("create thread");
 
-    let other = state.app.create_thread(spec("ws_v", "video"))
+    let other = state
+        .app
+        .create_thread(spec("ws_v", "video"))
         .await
         .unwrap();
     state.app
@@ -277,11 +304,19 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
             })
             .expect("seed telemetry & endpoint");
 
-    let endpoints = state.app.list_pool_endpoints().await.expect("list endpoints");
+    let endpoints = state
+        .app
+        .list_pool_endpoints()
+        .await
+        .expect("list endpoints");
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].endpoint.models, vec!["gpt-5.4"]);
 
-    let overview = state.app.get_telemetry_overview(None).await.expect("telemetry overview");
+    let overview = state
+        .app
+        .get_telemetry_overview(None)
+        .await
+        .expect("telemetry overview");
     assert_eq!(overview.llm_call_count, 2);
     assert_eq!(overview.total_output_tokens, 207);
     assert_eq!(overview.total_reasoning_tokens, 511);
@@ -292,7 +327,11 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
             .get("session_llm_call_count")
             .is_none()
     );
-    let scoped = state.app.get_telemetry_overview(Some(&other.thread_id)).await.unwrap();
+    let scoped = state
+        .app
+        .get_telemetry_overview(Some(&other.thread_id))
+        .await
+        .unwrap();
     assert_eq!(scoped.total_cost_usd, overview.total_cost_usd);
     let view = serde_json::to_value(scoped).unwrap();
     assert_eq!(view["session_thread_id"], other.thread_id);
@@ -302,13 +341,17 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
     assert_eq!(view["session_output_tokens"], 7);
     assert_eq!(view["session_reasoning_tokens"], 11);
     assert_eq!(view["session_cost_usd"], 1.0);
-    let first = state.app.get_telemetry_overview(Some(&thr.thread_id))
+    let first = state
+        .app
+        .get_telemetry_overview(Some(&thr.thread_id))
         .await
         .unwrap()
         .session
         .unwrap();
     assert_eq!(first.session_cost_usd, 0.30);
-    let empty = state.app.get_telemetry_overview(Some("no-calls"))
+    let empty = state
+        .app
+        .get_telemetry_overview(Some("no-calls"))
         .await
         .unwrap()
         .session
@@ -435,7 +478,10 @@ async fn write_conflict_precedes_worker_call_and_completion_releases_the_lease()
         ..call.clone()
     };
     assert!(matches!(
-        state.app.studio_call_tool("video", ctx.clone(), alias).await,
+        state
+            .app
+            .studio_call_tool("video", ctx.clone(), alias)
+            .await,
         Err(CommandError::Conflict(_))
     ));
     assert!(!root.join("notes.txt").exists());
@@ -504,7 +550,10 @@ async fn code_write_respects_an_existing_file_lease() {
         )
         .await;
     assert!(matches!(result, Err(CommandError::Conflict(_))));
-    assert_eq!(leases.get(&key).unwrap().unwrap().holder_thread, holder.thread_id);
+    assert_eq!(
+        leases.get(&key).unwrap().unwrap().holder_thread,
+        holder.thread_id
+    );
 }
 
 #[test]
@@ -630,7 +679,12 @@ async fn resolving_one_confirmed_job_keeps_its_sibling_blocked() {
         .unwrap();
     assert!(!state.app.pool_router().is_job_fail_closed("j1"));
     assert!(state.app.pool_router().is_job_fail_closed("j2"));
-    assert!(state.app.pool_router().is_pool_fail_closed("pool_media_drivers"));
+    assert!(
+        state
+            .app
+            .pool_router()
+            .is_pool_fail_closed("pool_media_drivers")
+    );
     assert_eq!(
         state
             .app
@@ -655,5 +709,10 @@ async fn resolving_one_confirmed_job_keeps_its_sibling_blocked() {
         .resolve_attention_item(&ids[1], json!({"approved":false}))
         .await
         .unwrap();
-    assert!(!state.app.pool_router().is_pool_fail_closed("pool_media_drivers"));
+    assert!(
+        !state
+            .app
+            .pool_router()
+            .is_pool_fail_closed("pool_media_drivers")
+    );
 }

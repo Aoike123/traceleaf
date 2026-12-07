@@ -82,10 +82,25 @@ async fn all_local_operations_work_with_a_missing_node_executable() {
     ] {
         success(&b, &ctx, name, args).await;
     }
-    let deleted = success(&b, &ctx, "vw_file_ops", json!({"action":"delete","path":"notes.md"})).await;
-    let trash_id = deleted["content"][0]["trash_id"].as_str().unwrap().to_string();
+    let deleted = success(
+        &b,
+        &ctx,
+        "vw_file_ops",
+        json!({"action":"delete","path":"notes.md"}),
+    )
+    .await;
+    let trash_id = deleted["content"][0]["trash_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(!ctx.root_path.join("notes.md").exists());
-    let restored = success(&b, &ctx, "vw_file_ops", json!({"action":"restore","trash_id":trash_id})).await;
+    let restored = success(
+        &b,
+        &ctx,
+        "vw_file_ops",
+        json!({"action":"restore","trash_id":trash_id}),
+    )
+    .await;
     assert_eq!(restored["content"][0]["path"], "notes.md");
     assert!(ctx.root_path.join("notes.md").is_file());
     let status = success(&b, &ctx, "vw_export_status", json!({"job_id":"missing"})).await;

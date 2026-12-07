@@ -106,17 +106,26 @@ async fn export_options_reach_render_media_in_the_shipped_runner() {
     let f = Fixture::new();
     let bridge = renderer_fixture(&f);
     let ctx = f.ctx();
-    let result = call(&bridge, &ctx, "vw_export_render", json!({
-        "output_rel_path": "out/title.webm", "composition_id": "bundle", "wait": true,
-        "width": 854, "height": 480, "fps": 23.976, "format": "webm", "codec": "vp8"
-    })).await;
+    let result = call(
+        &bridge,
+        &ctx,
+        "vw_export_render",
+        json!({
+            "output_rel_path": "out/title.webm", "composition_id": "bundle", "wait": true,
+            "width": 854, "height": 480, "fps": 23.976, "format": "webm", "codec": "vp8"
+        }),
+    )
+    .await;
     assert!(result.ok, "{:?}", result.content);
     let bytes = fs::read(ctx.root_path.join("out/title.webm")).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({
-        "codec": "vp8", "composition": {
-            "id": "bundle", "width": 854, "height": 480, "fps": 23.976, "durationInFrames": 48
-        }
-    }));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({
+            "codec": "vp8", "composition": {
+                "id": "bundle", "width": 854, "height": 480, "fps": 23.976, "durationInFrames": 48
+            }
+        })
+    );
 }
 
 #[tokio::test]
@@ -136,11 +145,21 @@ async fn ping_checks_the_installed_bundle_and_loads_the_worker_local_renderer() 
     let health = bridge.ping().await.unwrap();
     assert!(!health.ok);
     assert!(health.diagnostics.iter().any(|d| d.contains("bundle.js")));
-    assert!(health.diagnostics.iter().any(|d| d.contains("@remotion/renderer")));
+    assert!(
+        health
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("@remotion/renderer"))
+    );
     fs::remove_dir_all(f.0.join("worker/dist/bundle")).unwrap();
     let health = bridge.ping().await.unwrap();
     assert!(health.diagnostics.iter().any(|d| d.contains("entry.tsx")));
-    assert!(health.diagnostics.iter().any(|d| d.contains("@remotion/bundler")));
+    assert!(
+        health
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("@remotion/bundler"))
+    );
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -370,7 +389,10 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
         fs::read(ctx.root_path.join("out/next.mp4")).unwrap(),
         b"fixture export"
     );
-    assert!(!staging_path(&f, "second").exists(), "staging file must be published");
+    assert!(
+        !staging_path(&f, "second").exists(),
+        "staging file must be published"
+    );
     b.shutdown().await.unwrap();
 }
 

@@ -39,8 +39,10 @@ impl AppState {
     }
 
     pub fn open_at(db_path: PathBuf, data_dir: PathBuf) -> Result<Self, AppError> {
-        let mut cfg = VideoWorkerConfig::default();
-        cfg.data_dir = data_dir.clone();
+        let cfg = VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
         Self::open_at_with_config(db_path, data_dir, cfg)
     }
 

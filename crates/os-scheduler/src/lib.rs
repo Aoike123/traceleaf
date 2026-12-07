@@ -11,7 +11,9 @@ pub mod tickets;
 pub use canary::{
     CanaryPolicy, CanaryRecommendation, CanaryRunSample, CanaryStatus, SopCanaryGuard,
 };
-pub use cron::{CronError, CronExpr, UtcDateTime, civil_from_days, days_from_civil, days_in_month, is_leap_year};
+pub use cron::{
+    CronError, CronExpr, UtcDateTime, civil_from_days, days_from_civil, days_in_month, is_leap_year,
+};
 pub use head_loop::{
     AccountBudgetStatus, AttentionSummary, CeoDigestReport, ContentSlot, ContentSlotStatus,
     DepartmentHeadConfig, DepartmentHeadLoop, DepartmentStats, DigestCategory, DigestInput,

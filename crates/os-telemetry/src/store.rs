@@ -271,9 +271,8 @@ fn write_quota_observation(
         .optional()?;
 
     let (cycle_id, cycle_start, resets_at_ms) = if let Some((id, old_reset, frozen)) = latest {
-        let reset_changed = requested_reset.map_or(false, |reset| {
-            reset > old_reset.saturating_add(RESET_MATCH_TOLERANCE_MS)
-        });
+        let reset_changed = requested_reset
+            .is_some_and(|reset| reset > old_reset.saturating_add(RESET_MATCH_TOLERANCE_MS));
         let reset_passed = requested_reset
             .map(|_| observed_at_ms >= old_reset)
             .unwrap_or(false);

@@ -183,8 +183,7 @@ async fn rate_limited_endpoint_cools_down_and_fails_over() {
             token(),
         )
         .await
-        .err()
-        .expect("all endpoints are cooling down");
+        .expect_err("all endpoints are cooling down");
     assert!(matches!(error, PoolError::NoHealthyEndpoint(_)));
 }
 
@@ -500,8 +499,7 @@ async fn ambiguous_is_fail_closed_with_zero_cross_endpoint_retry() {
             token(),
         )
         .await
-        .err()
-        .expect("ambiguous job must be fail-closed");
+        .expect_err("ambiguous job must be fail-closed");
     assert!(matches!(error, PoolError::NoHealthyEndpoint(_)));
 
     // Even an ordinary acquire cannot bypass the pool-level breaker.

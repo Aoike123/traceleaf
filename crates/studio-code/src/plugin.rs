@@ -281,7 +281,12 @@ impl CodeStudio {
         "HEAD".to_string()
     }
 
-    fn call_revert(&self, ctx: &StudioSessionCtx, cwd: &Path, args: &Value) -> CodeResult<ToolResult> {
+    fn call_revert(
+        &self,
+        ctx: &StudioSessionCtx,
+        cwd: &Path,
+        args: &Value,
+    ) -> CodeResult<ToolResult> {
         let base_ref = match tools::arg_str_opt(args, "base_ref") {
             Some(explicit) if !explicit.trim().is_empty() => explicit,
             _ => match self.record(ctx) {
@@ -660,7 +665,10 @@ impl StudioPlugin for CodeStudio {
         req: PrepareWorkspaceReq,
     ) -> Result<WorkspaceHandle, StudioError> {
         let supervisor = self.supervisor.clone();
-        run_blocking("prepare_workspace task", move || Ok(supervisor.prepare(&req)?)).await?
+        run_blocking("prepare_workspace task", move || {
+            Ok(supervisor.prepare(&req)?)
+        })
+        .await?
     }
 
     async fn release_workspace(&self, handle_id: &str) -> Result<(), StudioError> {

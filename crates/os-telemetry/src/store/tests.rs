@@ -1,24 +1,26 @@
 use super::*;
 use os_db::rusqlite::params;
-fn call(
-    id: &str,
-    dedupe: &str,
-    workspace: &str,
-    studio: &str,
-    deliverable: Option<&str>,
+struct TestCall<'a> {
+    id: &'a str,
+    dedupe: &'a str,
+    workspace: &'a str,
+    studio: &'a str,
+    deliverable: Option<&'a str>,
     output: u64,
     reasoning: u64,
     cost: f64,
     created_at_ms: i64,
-) -> LlmCallTelemetry {
+}
+
+fn call(spec: TestCall<'_>) -> LlmCallTelemetry {
     LlmCallTelemetry {
-        id: id.to_string(),
-        dedupe_key: dedupe.to_string(),
-        workspace_id: workspace.to_string(),
-        studio_id: studio.to_string(),
-        thread_id: format!("thread-{workspace}"),
+        id: spec.id.to_string(),
+        dedupe_key: spec.dedupe.to_string(),
+        workspace_id: spec.workspace.to_string(),
+        studio_id: spec.studio.to_string(),
+        thread_id: format!("thread-{}", spec.workspace),
         parent_thread_id: None,
-        deliverable_id: deliverable.map(str::to_string),
+        deliverable_id: spec.deliverable.map(str::to_string),
         workflow_phase: None,
         purpose: CallPurpose::Main,
         track_kind: "native".to_string(),
@@ -28,15 +30,15 @@ fn call(
         input_tokens: 1_000,
         cache_read_tokens: 200,
         cache_write_tokens: 100,
-        output_tokens: output,
-        reasoning_tokens: reasoning,
+        output_tokens: spec.output,
+        reasoning_tokens: spec.reasoning,
         ttft_ms: Some(100),
         stream_duration_ms: Some(1_000),
         stream_tok_per_sec: Some(50.0),
         context: None,
-        cost_usd: Some(cost),
+        cost_usd: Some(spec.cost),
         cost_source: CostSource::ListPrice,
-        created_at_ms,
+        created_at_ms: spec.created_at_ms,
     }
 }
 
@@ -57,29 +59,29 @@ fn count_calls(store: &SqliteTelemetryStore) -> i64 {
 #[test]
 fn dedupe_key_is_idempotent_and_output_reasoning_stay_separate() {
     let store = SqliteTelemetryStore::open_in_memory().unwrap();
-    let first = call(
-        "c1",
-        "resp_1",
-        "ws",
-        "code",
-        Some("pr_1"),
-        300,
-        450,
-        0.05,
-        1_000,
-    );
+    let first = call(TestCall {
+        id: "c1",
+        dedupe: "resp_1",
+        workspace: "ws",
+        studio: "code",
+        deliverable: Some("pr_1"),
+        output: 300,
+        reasoning: 450,
+        cost: 0.05,
+        created_at_ms: 1_000,
+    });
     store.record_llm_call_sync(&first).unwrap();
-    let duplicate = call(
-        "c1-dup",
-        "resp_1",
-        "ws",
-        "code",
-        Some("pr_1"),
-        9_999,
-        9_999,
-        9.99,
-        1_000,
-    );
+    let duplicate = call(TestCall {
+        id: "c1-dup",
+        dedupe: "resp_1",
+        workspace: "ws",
+        studio: "code",
+        deliverable: Some("pr_1"),
+        output: 9_999,
+        reasoning: 9_999,
+        cost: 9.99,
+        created_at_ms: 1_000,
+    });
     store.record_llm_call_sync(&duplicate).unwrap();
     assert_eq!(count_calls(&store), 1);
 
@@ -245,44 +247,44 @@ fn media_and_quota_writes_are_idempotent() {
 fn four_level_attribution_sums_company_studio_workspace_and_deliverable() {
     let store = SqliteTelemetryStore::open_in_memory().unwrap();
     store
-        .record_llm_call_sync(&call(
-            "c1",
-            "resp_1",
-            "ws_vid",
-            "video",
-            Some("deliv_mv"),
-            300,
-            450,
-            0.05,
-            1_000,
-        ))
+        .record_llm_call_sync(&call(TestCall {
+            id: "c1",
+            dedupe: "resp_1",
+            workspace: "ws_vid",
+            studio: "video",
+            deliverable: Some("deliv_mv"),
+            output: 300,
+            reasoning: 450,
+            cost: 0.05,
+            created_at_ms: 1_000,
+        }))
         .unwrap();
     // Duplicate dedupe_key is ignored by the ledger.
     store
-        .record_llm_call_sync(&call(
-            "c1dup",
-            "resp_1",
-            "ws_vid",
-            "video",
-            Some("deliv_mv"),
-            999,
-            999,
-            9.99,
-            1_000,
-        ))
+        .record_llm_call_sync(&call(TestCall {
+            id: "c1dup",
+            dedupe: "resp_1",
+            workspace: "ws_vid",
+            studio: "video",
+            deliverable: Some("deliv_mv"),
+            output: 999,
+            reasoning: 999,
+            cost: 9.99,
+            created_at_ms: 1_000,
+        }))
         .unwrap();
     store
-        .record_llm_call_sync(&call(
-            "c2",
-            "resp_2",
-            "ws_code",
-            "code",
-            Some("pr_42"),
-            700,
-            900,
-            0.12,
-            1_500,
-        ))
+        .record_llm_call_sync(&call(TestCall {
+            id: "c2",
+            dedupe: "resp_2",
+            workspace: "ws_code",
+            studio: "code",
+            deliverable: Some("pr_42"),
+            output: 700,
+            reasoning: 900,
+            cost: 0.12,
+            created_at_ms: 1_500,
+        }))
         .unwrap();
     let job = MediaJobTelemetry {
         job_id: "m1".to_string(),

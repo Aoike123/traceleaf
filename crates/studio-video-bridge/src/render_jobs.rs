@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 use os_studio_sdk::{StudioError, StudioSessionCtx, ToolResult};
 use serde_json::{Value, json};
@@ -58,10 +58,7 @@ fn now_ms() -> i64 {
     os_core::time::now_ms()
 }
 
-fn prune_locked(
-    records: &mut HashMap<String, RenderJobRecord>,
-    index: &mut JobIndex,
-) {
+fn prune_locked(records: &mut HashMap<String, RenderJobRecord>, index: &mut JobIndex) {
     while index.order.len() > MAX_HISTORY {
         let Some(position) = index
             .order
@@ -109,12 +106,12 @@ impl RenderJobs {
     ) -> RenderStatusEnvelope {
         let records = self.records.lock().unwrap();
         let matches = |record: &RenderJobRecord| {
-            workspace_id.map_or(true, |workspace| record.workspace_id == workspace)
+            workspace_id.is_none_or(|workspace| record.workspace_id == workspace)
         };
         RenderStatusEnvelope {
             job: id
                 .and_then(|id| records.get(id))
-                .filter(|record| matches(*record))
+                .filter(|record| matches(record))
                 .cloned(),
             jobs: id.is_none().then(|| {
                 self.index
@@ -123,7 +120,7 @@ impl RenderJobs {
                     .order
                     .iter()
                     .filter_map(|id| records.get(id))
-                    .filter(|record| matches(*record))
+                    .filter(|record| matches(record))
                     .cloned()
                     .collect()
             }),
@@ -133,13 +130,7 @@ impl RenderJobs {
 
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
-        let controls: Vec<JobControl> = self
-            .controls
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let controls: Vec<JobControl> = self.controls.lock().unwrap().values().cloned().collect();
         for control in controls {
             control.cancel.cancel();
         }
@@ -157,7 +148,7 @@ impl RenderJobs {
             let record = records
                 .get(job_id)
                 .filter(|record| {
-                    workspace_id.map_or(true, |workspace| record.workspace_id == workspace)
+                    workspace_id.is_none_or(|workspace| record.workspace_id == workspace)
                 })
                 .cloned()
                 .ok_or_else(|| StudioError::Validation(format!("unknown render job: {job_id}")))?;
@@ -170,9 +161,7 @@ impl RenderJobs {
                 .get(job_id)
                 .cloned()
                 .ok_or_else(|| {
-                    StudioError::Message(format!(
-                        "render job has no cancellation handle: {job_id}"
-                    ))
+                    StudioError::Message(format!("render job has no cancellation handle: {job_id}"))
                 })?
         };
         control.cancel.cancel();
@@ -364,11 +353,8 @@ impl RenderJobs {
                 if cancel.is_cancelled() {
                     RenderEnd::Cancelled
                 } else {
-                    match tokio::time::timeout(
-                        config.render_timeout,
-                        runner.run(&spec, &cancel),
-                    )
-                    .await
+                    match tokio::time::timeout(config.render_timeout, runner.run(&spec, &cancel))
+                        .await
                     {
                         Ok(Ok(path)) => {
                             if cancel.is_cancelled() {

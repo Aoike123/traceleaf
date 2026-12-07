@@ -244,7 +244,7 @@ async fn shutdown_closes_admission_and_joins_workers_after_tool_cleanup_and_pers
         assert_eq!(f.db.thread(tid).unwrap().unwrap().status, "error");
         let rows = payloads(&f.db, tid);
         assert_eq!(rows.len(), 2 * turns.len());
-        for (turn, pair) in turns.iter().zip(rows.chunks_exact(2)) {
+        for (turn, pair) in turns.iter().zip(rows.as_chunks::<2>().0) {
             assert_eq!(state.turn_statuses[turn], TurnFinishStatus::Interrupted);
             for node in pair {
                 assert_eq!(node["turn_id"], *turn);
@@ -471,7 +471,9 @@ async fn queue_and_steer_backpressure_preserve_all_accepted_turns() {
     let rows = ancestry(&f.db, &tid);
     assert_eq!(rows.len(), 130);
     assert!(
-        rows.chunks_exact(2)
+        rows.as_chunks::<2>()
+            .0
+            .iter()
             .all(|pair| pair[0].turn_seq == pair[1].turn_seq)
     );
 }

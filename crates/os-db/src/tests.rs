@@ -253,11 +253,17 @@ fn list_thread_nodes_and_switch_branch_enforce_order_and_thread_ownership() -> R
     );
     assert!(db.list_thread_nodes("missing")?.is_empty());
 
-    assert_eq!(db.thread("a")?.unwrap().active_leaf_id.as_deref(), Some("left"));
+    assert_eq!(
+        db.thread("a")?.unwrap().active_leaf_id.as_deref(),
+        Some("left")
+    );
 
     let switched = db.switch_branch("a", "tip")?;
     assert_eq!(switched.active_leaf_id.as_deref(), Some("tip"));
-    assert_eq!(db.thread("a")?.unwrap().active_leaf_id.as_deref(), Some("tip"));
+    assert_eq!(
+        db.thread("a")?.unwrap().active_leaf_id.as_deref(),
+        Some("tip")
+    );
 
     let switched_root = db.switch_branch("a", "root")?;
     assert_eq!(switched_root.active_leaf_id.as_deref(), Some("root"));
@@ -266,7 +272,10 @@ fn list_thread_nodes_and_switch_branch_enforce_order_and_thread_ownership() -> R
     assert!(db.switch_branch("a", "other-node").is_err());
     assert!(db.switch_branch("a", "does-not-exist").is_err());
     assert!(db.switch_branch("missing-thread", "root").is_err());
-    assert_eq!(db.thread("a")?.unwrap().active_leaf_id.as_deref(), Some("root"));
+    assert_eq!(
+        db.thread("a")?.unwrap().active_leaf_id.as_deref(),
+        Some("root")
+    );
     assert_eq!(
         db.thread("b")?.unwrap().active_leaf_id.as_deref(),
         Some("other-node")

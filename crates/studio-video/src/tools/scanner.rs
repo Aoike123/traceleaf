@@ -207,7 +207,9 @@ pub fn list_dir(root: &Path, args: &Value) -> Result<Value> {
             .as_u64()
             .filter(|&n| n >= 1)
             .map(|n| (n as usize).min(50_000))
-            .ok_or_else(|| ToolError::Invalid("expected positive integer for max_entries".into()))?,
+            .ok_or_else(|| {
+                ToolError::Invalid("expected positive integer for max_entries".into())
+            })?,
     };
     let max_depth = if recursive { 16usize } else { 0usize };
 
@@ -249,7 +251,11 @@ pub fn list_dir(root: &Path, args: &Value) -> Result<Value> {
         let is_dir = meta.is_dir();
         if is_link(&meta)
             || hidden(&name)
-            || (is_dir && matches!(name.as_str(), ".git" | "node_modules" | ".next" | "dist" | "target"))
+            || (is_dir
+                && matches!(
+                    name.as_str(),
+                    ".git" | "node_modules" | ".next" | "dist" | "target"
+                ))
         {
             continue;
         }

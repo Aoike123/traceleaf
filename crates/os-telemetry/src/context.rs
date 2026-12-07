@@ -384,27 +384,20 @@ pub fn static_dots(segments: &[ContextDotSegment]) -> usize {
 mod tests {
     use super::*;
 
-    fn breakdown(
-        window: u64,
-        system_prompt: u64,
-        studio_guide: u64,
-        studio_state: u64,
-        tools_schema: u64,
-        skills_sop: u64,
-        subagents: u64,
-        chat_history: u64,
-        tool_results: u64,
-    ) -> ContextBreakdown {
+    fn breakdown(window: u64, parts: [u64; 8]) -> ContextBreakdown {
+        let [
+            system_prompt,
+            studio_guide,
+            studio_state,
+            tools_schema,
+            skills_sop,
+            subagents,
+            chat_history,
+            tool_results,
+        ] = parts;
         ContextBreakdown {
             context_window: window,
-            total_tokens: system_prompt
-                + studio_guide
-                + studio_state
-                + tools_schema
-                + skills_sop
-                + subagents
-                + chat_history
-                + tool_results,
+            total_tokens: parts.iter().sum(),
             system_prompt,
             studio_guide,
             studio_state,
@@ -419,7 +412,8 @@ mod tests {
     #[test]
     fn normal_window_always_sums_to_exactly_100_and_separates_static_dynamic() {
         let b = breakdown(
-            200_000, 4_200, 3_100, 6_400, 9_800, 2_500, 1_500, 45_000, 12_000,
+            200_000,
+            [4_200, 3_100, 6_400, 9_800, 2_500, 1_500, 45_000, 12_000],
         );
         let allocation = allocate_context(&b);
         let segments = allocate_context_dots(&b);
@@ -442,7 +436,7 @@ mod tests {
     #[test]
     fn zero_window_puts_all_100_dots_in_free_segment() {
         for usage in [0, 1000] {
-            let b = breakdown(0, 0, 0, 0, 0, 0, 0, usage, 0);
+            let b = breakdown(0, [0, 0, 0, 0, 0, 0, usage, 0]);
             let segments = allocate_context_dots(&b);
             assert_eq!(total_dots(&segments), 100);
             assert_eq!(segments.len(), 9);
@@ -455,13 +449,13 @@ mod tests {
 
     #[test]
     fn tiny_window_and_tiny_usage_still_strictly_sum_to_100() {
-        let tiny_window = breakdown(5, 1, 1, 1, 1, 1, 0, 0, 0);
+        let tiny_window = breakdown(5, [1, 1, 1, 1, 1, 0, 0, 0]);
         let a = allocate_context(&tiny_window);
         assert_eq!(a.mode, ContextWindowMode::Tiny);
         assert_eq!(a.total_dots, 100);
         assert_eq!(total_dots(&a.segments), 100);
 
-        let tiny_usage = breakdown(1_000_000, 1, 1, 1, 1, 1, 1, 1, 1);
+        let tiny_usage = breakdown(1_000_000, [1, 1, 1, 1, 1, 1, 1, 1]);
         let b = allocate_context(&tiny_usage);
         assert_eq!(b.mode, ContextWindowMode::Tiny);
         assert_eq!(b.total_dots, 100);
@@ -471,7 +465,8 @@ mod tests {
     #[test]
     fn overflow_usage_has_no_free_dots_and_sums_to_100() {
         let b = breakdown(
-            10_000, 3_000, 1_000, 2_000, 2_000, 1_000, 1_000, 3_000, 2_000,
+            10_000,
+            [3_000, 1_000, 2_000, 2_000, 1_000, 1_000, 3_000, 2_000],
         );
         let allocation = allocate_context(&b);
         assert_eq!(allocation.mode, ContextWindowMode::Overflow);
@@ -483,7 +478,7 @@ mod tests {
 
     #[test]
     fn empty_usage_with_a_real_window_still_sums_to_100() {
-        let b = breakdown(200_000, 0, 0, 0, 0, 0, 0, 0, 0);
+        let b = breakdown(200_000, [0, 0, 0, 0, 0, 0, 0, 0]);
         let segments = allocate_context_dots(&b);
         assert_eq!(total_dots(&segments), 100);
         assert_eq!(segments.last().unwrap().dots, 100);

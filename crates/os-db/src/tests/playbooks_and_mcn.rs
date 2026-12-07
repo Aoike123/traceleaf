@@ -35,8 +35,14 @@ fn reseeding_keeps_configured_profiles_and_builtin_snapshots() -> Result<(), DbE
     assert_eq!(db.sop_method(VIDEO)?, Some(head));
     assert_eq!(db.list_sop_method_versions(VIDEO)?, [snapshot]);
     assert_eq!(db.list_sop_methods(None)?.len(), 2);
-    assert_eq!(db.list_sop_methods(Some("code"))?[0].id, "code-crud-feature-v1");
-    assert_eq!(db.list_sop_method_versions("code-crud-feature-v1")?.len(), 1);
+    assert_eq!(
+        db.list_sop_methods(Some("code"))?[0].id,
+        "code-crud-feature-v1"
+    );
+    assert_eq!(
+        db.list_sop_method_versions("code-crud-feature-v1")?.len(),
+        1
+    );
     Ok(())
 }
 
@@ -49,9 +55,15 @@ fn profiles_and_scope_bindings_keep_natural_keys_and_reject_foreign_roles() -> R
     duplicate.tier = "BUDGET".into();
     assert!(db.save_role_profile(&duplicate).is_err());
     let mut binding = ScopeRoleBinding {
-        binding_id: "original".into(), scope_type: "workspace".into(), scope_id: "w".into(),
-        role_id: "writer".into(), profile_id: Some(profile.profile_id.clone()),
-        override_json: r#"{"daily_token_cap":15}"#.into(), priority: 2, created_at: 1, updated_at: 1,
+        binding_id: "original".into(),
+        scope_type: "workspace".into(),
+        scope_id: "w".into(),
+        role_id: "writer".into(),
+        profile_id: Some(profile.profile_id.clone()),
+        override_json: r#"{"daily_token_cap":15}"#.into(),
+        priority: 2,
+        created_at: 1,
+        updated_at: 1,
     };
     db.save_scope_role_binding(&binding)?;
     assert_eq!(db.scope_role_binding("original")?, Some(binding.clone()));
@@ -62,12 +74,22 @@ fn profiles_and_scope_bindings_keep_natural_keys_and_reject_foreign_roles() -> R
     db.save_scope_role_binding(&binding)?;
     assert!(db.scope_role_binding("replacement")?.is_none());
     let saved = db.scope_role_binding("original")?.unwrap();
-    assert_eq!((saved.created_at, saved.updated_at, saved.priority), (1, 12, 5));
-    assert_eq!(db.list_scope_role_bindings("workspace", "w")?, [saved.clone()]);
+    assert_eq!(
+        (saved.created_at, saved.updated_at, saved.priority),
+        (1, 12, 5)
+    );
+    assert_eq!(
+        db.list_scope_role_bindings("workspace", "w")?,
+        std::slice::from_ref(&saved)
+    );
     assert!(db.list_scope_role_bindings("account", "w")?.is_empty());
     binding.profile_id = Some("coder:balanced".into());
     assert!(db.save_scope_role_binding(&binding).is_err());
-    assert_eq!(db.role_binding_rows("writer", Some("w"), None, None)?.bindings, [saved]);
+    assert_eq!(
+        db.role_binding_rows("writer", Some("w"), None, None)?
+            .bindings,
+        [saved]
+    );
     assert!(db.delete_scope_role_binding("original")?);
     assert!(!db.delete_scope_role_binding("original")?);
     Ok(())
@@ -78,7 +100,10 @@ fn snapshots_reject_update_delete_replace_and_unversioned_head_writes() -> Resul
     let db = database()?;
     let v1 = db.sop_method_version(VIDEO, 1)?.unwrap();
     assert_eq!(db.sop_version_by_id(&v1.version_id)?, Some(v1.clone()));
-    let duplicate = SopMethodVersion { version_id: "another-id".into(), ..v1.clone() };
+    let duplicate = SopMethodVersion {
+        version_id: "another-id".into(),
+        ..v1.clone()
+    };
     assert!(db.insert_sop_method_version(&duplicate).is_err());
     assert!(db.sop_version_by_id("another-id")?.is_none());
     for sql in [
@@ -86,13 +111,22 @@ fn snapshots_reject_update_delete_replace_and_unversioned_head_writes() -> Resul
         "DELETE FROM sop_method_versions WHERE version_id=?1",
         "INSERT OR REPLACE INTO sop_method_versions SELECT * FROM sop_method_versions WHERE version_id=?1",
     ] {
-        assert!(db.with_conn(|c| Ok(c.execute(sql, [&v1.version_id])?)).is_err());
+        assert!(
+            db.with_conn(|c| Ok(c.execute(sql, [&v1.version_id])?))
+                .is_err()
+        );
     }
     let head = db.sop_method(VIDEO)?.unwrap();
     let mut forged = head.clone();
     forged.method_json = "{}".into();
     assert!(db.save_sop_method(&forged).is_err());
-    assert!(db.with_conn(|c| Ok(c.execute("UPDATE sop_methods SET title='changed' WHERE id=?1", [VIDEO])?)).is_err());
+    assert!(
+        db.with_conn(|c| Ok(c.execute(
+            "UPDATE sop_methods SET title='changed' WHERE id=?1",
+            [VIDEO]
+        )?))
+        .is_err()
+    );
     assert_eq!(db.sop_method(VIDEO)?, Some(head));
     assert_eq!(db.list_sop_method_versions(VIDEO)?, [v1]);
     Ok(())
@@ -103,19 +137,35 @@ fn failed_snapshot_insert_rolls_back_the_head_and_baseline() -> Result<(), DbErr
     let db = database()?;
     let existing = db.sop_method_version(VIDEO, 1)?.unwrap();
     let old = SopMethod {
-        id: "own".into(), studio_id: "code".into(), title: "Original".into(),
-        version: 1, method_json: "{}".into(), gates_json: "[]".into(), updated_at_ms: 2,
+        id: "own".into(),
+        studio_id: "code".into(),
+        title: "Original".into(),
+        version: 1,
+        method_json: "{}".into(),
+        gates_json: "[]".into(),
+        updated_at_ms: 2,
     };
     db.save_sop_method(&old)?;
     let baseline = SopMethodVersion {
-        version_id: "own:v1".into(), method_id: old.id.clone(),
-        definition_json: old.method_json.clone(), ..existing.clone()
+        version_id: "own:v1".into(),
+        method_id: old.id.clone(),
+        definition_json: old.method_json.clone(),
+        ..existing.clone()
     };
-    let next = SopMethod { version: 2, title: "New".into(), ..old.clone() };
+    let next = SopMethod {
+        version: 2,
+        title: "New".into(),
+        ..old.clone()
+    };
     let collision = SopMethodVersion {
-        version_id: existing.version_id, version_num: 2, ..baseline.clone()
+        version_id: existing.version_id,
+        version_num: 2,
+        ..baseline.clone()
     };
-    assert!(db.commit_sop_method_version(&next, &collision, Some((&old, &baseline))).is_err());
+    assert!(
+        db.commit_sop_method_version(&next, &collision, Some((&old, &baseline)))
+            .is_err()
+    );
     assert_eq!(db.sop_method("own")?, Some(old));
     assert!(db.list_sop_method_versions("own")?.is_empty());
     Ok(())
@@ -148,7 +198,10 @@ fn playbook_run_dao_updates_overrides_and_counts_distinct_trials() -> Result<(),
         Some(run.clone())
     );
     run.run_override_json = None;
-    assert_eq!(db.update_playbook_run_override(&run.id, None)?, Some(run.clone()));
+    assert_eq!(
+        db.update_playbook_run_override(&run.id, None)?,
+        Some(run.clone())
+    );
     assert_eq!(db.playbook_run(&run.id)?, Some(run.clone()));
 
     let mut report = QaReport {
@@ -209,12 +262,22 @@ fn calendar_and_ticket_daos_round_trip_and_order_work() -> Result<(), DbError> {
     let db = database()?;
     db.insert_account(&account("one"))?;
     let mut slot = ContentCalendarSlot {
-        slot_id: "later".into(), account_id: "one".into(), method_id: Some(VIDEO.into()),
-        title: "Episode".into(), scheduled_for: 20, status: "planned".into(),
-        thread_id: Some("a".into()), created_at: 1, updated_at: 1,
+        slot_id: "later".into(),
+        account_id: "one".into(),
+        method_id: Some(VIDEO.into()),
+        title: "Episode".into(),
+        scheduled_for: 20,
+        status: "planned".into(),
+        thread_id: Some("a".into()),
+        created_at: 1,
+        updated_at: 1,
     };
     db.save_content_slot(&slot)?;
-    let early = ContentCalendarSlot { slot_id: "early".into(), scheduled_for: 10, ..slot.clone() };
+    let early = ContentCalendarSlot {
+        slot_id: "early".into(),
+        scheduled_for: 10,
+        ..slot.clone()
+    };
     db.save_content_slot(&early)?;
     slot.status = "published".into();
     slot.updated_at = 4;
@@ -226,14 +289,29 @@ fn calendar_and_ticket_daos_round_trip_and_order_work() -> Result<(), DbError> {
     assert!(db.list_content_calendar("missing")?.is_empty());
 
     let mut ticket = DeptTicket {
-        ticket_id: "low".into(), source_dept: "research".into(), target_dept: "video".into(),
-        account_id: Some("one".into()), title: "Proposal".into(), payload_json: r#"{"topic":"AI"}"#.into(),
-        priority: 1, status: "open".into(), assigned_thread_id: Some("a".into()), created_at: 1, updated_at: 1,
+        ticket_id: "low".into(),
+        source_dept: "research".into(),
+        target_dept: "video".into(),
+        account_id: Some("one".into()),
+        title: "Proposal".into(),
+        payload_json: r#"{"topic":"AI"}"#.into(),
+        priority: 1,
+        status: "open".into(),
+        assigned_thread_id: Some("a".into()),
+        created_at: 1,
+        updated_at: 1,
     };
     db.save_dept_ticket(&ticket, None)?;
-    let high = DeptTicket { ticket_id: "high".into(), priority: 2, ..ticket.clone() };
+    let high = DeptTicket {
+        ticket_id: "high".into(),
+        priority: 2,
+        ..ticket.clone()
+    };
     db.save_dept_ticket(&high, None)?;
-    assert_eq!(db.list_dept_tickets("video", "open")?, [high.clone(), ticket.clone()]);
+    assert_eq!(
+        db.list_dept_tickets("video", "open")?,
+        [high.clone(), ticket.clone()]
+    );
     ticket.status = "closed".into();
     ticket.updated_at = db.save_dept_ticket(&ticket, Some(("open", ticket.updated_at)))?;
     assert_eq!(db.dept_ticket("low")?, Some(ticket));
@@ -246,13 +324,29 @@ fn scheduled_jobs_filter_by_enabled_and_due_time() -> Result<(), DbError> {
     let db = database()?;
     db.insert_account(&account("one"))?;
     let mut job = ScheduledJob {
-        job_id: "due".into(), name: "Morning brief".into(), dept: "video".into(),
-        cron_expr: "0 9 * * *".into(), method_id: Some(VIDEO.into()), account_id: Some("one".into()),
-        enabled: true, last_run_at: None, next_run_at: Some(10), created_at: 1,
+        job_id: "due".into(),
+        name: "Morning brief".into(),
+        dept: "video".into(),
+        cron_expr: "0 9 * * *".into(),
+        method_id: Some(VIDEO.into()),
+        account_id: Some("one".into()),
+        enabled: true,
+        last_run_at: None,
+        next_run_at: Some(10),
+        created_at: 1,
     };
     db.save_scheduled_job(&job)?;
-    for (id, enabled, next_run_at) in [("later", true, Some(11)), ("off", false, Some(1)), ("unset", true, None)] {
-        db.save_scheduled_job(&ScheduledJob { job_id: id.into(), enabled, next_run_at, ..job.clone() })?;
+    for (id, enabled, next_run_at) in [
+        ("later", true, Some(11)),
+        ("off", false, Some(1)),
+        ("unset", true, None),
+    ] {
+        db.save_scheduled_job(&ScheduledJob {
+            job_id: id.into(),
+            enabled,
+            next_run_at,
+            ..job.clone()
+        })?;
     }
     assert_eq!(db.due_scheduled_jobs(10)?, [job.clone()]);
     job.last_run_at = job.next_run_at;
@@ -269,26 +363,48 @@ fn reports_and_publish_metrics_round_trip_and_keep_histories_scoped() -> Result<
     db.insert_account(&account("one"))?;
     db.insert_account(&account("two"))?;
     let report = QaReport {
-        report_id: "report".into(), run_id: "run".into(), account_id: Some("one".into()),
-        method_id: Some(VIDEO.into()), score: 92.5, verdict: "pass".into(),
-        rubric_json: r#"{"sound":"pass"}"#.into(), created_at: 1,
+        report_id: "report".into(),
+        run_id: "run".into(),
+        account_id: Some("one".into()),
+        method_id: Some(VIDEO.into()),
+        score: 92.5,
+        verdict: "pass".into(),
+        rubric_json: r#"{"sound":"pass"}"#.into(),
+        created_at: 1,
     };
     db.insert_qa_report(&report)?;
     assert_eq!(db.qa_report("report")?, Some(report.clone()));
-    assert_eq!(db.qa_reports_for_run("run")?, [report.clone()]);
+    assert_eq!(db.qa_reports_for_run("run")?, std::slice::from_ref(&report));
     assert!(db.qa_reports_for_run("other")?.is_empty());
     assert!(db.insert_qa_report(&report).is_err());
     let later = PublishMetric {
-        metric_id: "72h".into(), account_id: "one".into(), content_id: "post".into(),
-        views: 200, completion_rate: Some(0.8), ctr: None, engagement_rate: Some(0.1), recorded_at: 72,
+        metric_id: "72h".into(),
+        account_id: "one".into(),
+        content_id: "post".into(),
+        views: 200,
+        completion_rate: Some(0.8),
+        ctr: None,
+        engagement_rate: Some(0.1),
+        recorded_at: 72,
     };
-    let early = PublishMetric { metric_id: "24h".into(), recorded_at: 24, ..later.clone() };
-    let other = PublishMetric { metric_id: "other".into(), account_id: "two".into(), ..early.clone() };
+    let early = PublishMetric {
+        metric_id: "24h".into(),
+        recorded_at: 24,
+        ..later.clone()
+    };
+    let other = PublishMetric {
+        metric_id: "other".into(),
+        account_id: "two".into(),
+        ..early.clone()
+    };
     for metric in [&later, &early, &other] {
         db.insert_publish_metric(metric)?;
     }
     assert_eq!(db.publish_metric("72h")?, Some(later.clone()));
-    assert_eq!(db.publish_metrics_for_content("one", "post")?, [early, later]);
+    assert_eq!(
+        db.publish_metrics_for_content("one", "post")?,
+        [early, later]
+    );
     assert_eq!(db.publish_metrics_for_content("two", "post")?, [other]);
     assert!(db.publish_metrics_for_content("one", "other")?.is_empty());
     Ok(())

@@ -373,11 +373,11 @@ impl DiffEngine {
                 });
             }
             // Status codes from porcelain (authoritative for staged renames/deletes).
-            if let Ok(status) = self.git.run(repo_path, ["status", "--porcelain"]) {
-                if status.ok {
-                    for (path, code) in parse_porcelain_status(&status.stdout) {
-                        statuses.insert(path, code);
-                    }
+            if let Ok(status) = self.git.run(repo_path, ["status", "--porcelain"])
+                && status.ok
+            {
+                for (path, code) in parse_porcelain_status(&status.stdout) {
+                    statuses.insert(path, code);
                 }
             }
         }

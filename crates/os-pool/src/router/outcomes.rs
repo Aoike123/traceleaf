@@ -68,7 +68,7 @@ impl ManagedPoolRouter {
                     state.consecutive_server_errors = 0;
                     let attempts = state.consecutive_rate_limits;
                     let delay_ms = match retry_after_ms {
-                        Some(ms) => ms.max(1).min(86_400_000),
+                        Some(ms) => ms.clamp(1, 86_400_000),
                         None => {
                             exponential_delay_ms(RATE_LIMIT_BASE_MS, attempts, RATE_LIMIT_CAP_MS)
                         }

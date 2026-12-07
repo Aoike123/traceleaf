@@ -220,9 +220,7 @@ impl MeridianApp {
         let aid = account_id.to_owned();
         tokio::task::spawn_blocking(move || -> Result<AccountView, AppError> {
             let account = os_governance::set_account_circuit_breaker(&db, &aid, frozen)?;
-            let calendar = calendars(&db, Some(&aid))?
-                .remove(&aid)
-                .unwrap_or_default();
+            let calendar = calendars(&db, Some(&aid))?.remove(&aid).unwrap_or_default();
             Ok(account_view(account, calendar))
         })
         .await
@@ -232,10 +230,7 @@ impl MeridianApp {
     pub async fn list_dept_tickets(&self) -> Result<Vec<TicketView>, AppError> {
         let scheduler = self.scheduler.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<TicketView>, AppError> {
-            let mut tickets = scheduler
-                .tickets()
-                .list_all()
-                .map_err(OsError::from)?;
+            let mut tickets = scheduler.tickets().list_all().map_err(OsError::from)?;
             sort_tickets_by_sla(&mut tickets, now_ms());
             Ok(tickets
                 .into_iter()
@@ -316,7 +311,10 @@ impl MeridianApp {
         .map_err(|e| AppError::Runtime(format!("list ceo digest failed: {e}")))?
     }
 
-    pub async fn evaluate_qa_gate(&self, request: EvaluateQaRequest) -> Result<QaReportView, AppError> {
+    pub async fn evaluate_qa_gate(
+        &self,
+        request: EvaluateQaRequest,
+    ) -> Result<QaReportView, AppError> {
         let app = self.clone();
         tokio::task::spawn_blocking(move || -> Result<QaReportView, AppError> {
             if request.project_id.trim().is_empty()

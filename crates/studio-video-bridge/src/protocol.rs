@@ -11,10 +11,10 @@
 mod payloads;
 pub use payloads::{
     DriverField, DriverSummary, NodeReadParams, NodeWriteParams, QueueStatusParams,
-    RENDER_PROTOCOL_VERSION,
-    RenderExportParams, RenderJobRecord, RenderJobSpec, RenderJobStatus, RenderQueueStats,
-    RenderStatusEnvelope, VoiceUpdateParams, WorkerContextBlock, WorkerHealth, WorkerManifest,
-    WorkerSessionCtx, WorkerToolCall, WorkerToolDef, WorkerToolResult, WorkspaceScanSummary,
+    RENDER_PROTOCOL_VERSION, RenderExportParams, RenderJobRecord, RenderJobSpec, RenderJobStatus,
+    RenderQueueStats, RenderStatusEnvelope, VoiceUpdateParams, WorkerContextBlock, WorkerHealth,
+    WorkerManifest, WorkerSessionCtx, WorkerToolCall, WorkerToolDef, WorkerToolResult,
+    WorkspaceScanSummary,
 };
 
 use std::fmt;
@@ -214,12 +214,12 @@ impl JsonRpcRequest {
                 "invalid JSON-RPC 2.0 request envelope".to_string(),
             ));
         }
-        if let Some(params) = &self.params {
-            if !params.is_object() {
-                return Err(CodecError::InvalidParams(
-                    "params must be a JSON object".to_string(),
-                ));
-            }
+        if let Some(params) = &self.params
+            && !params.is_object()
+        {
+            return Err(CodecError::InvalidParams(
+                "params must be a JSON object".to_string(),
+            ));
         }
         Ok(())
     }

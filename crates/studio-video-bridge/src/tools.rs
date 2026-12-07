@@ -44,7 +44,14 @@ macro_rules! tool {
         }
     };
     ($name:literal, $kind:ident, $description:literal, $properties:expr, $required:expr,) => {
-        tool!($name, $kind, $description, $properties, $required, accept_args,)
+        tool!(
+            $name,
+            $kind,
+            $description,
+            $properties,
+            $required,
+            accept_args,
+        )
     };
 }
 
@@ -553,7 +560,7 @@ pub(crate) fn export_format(args: &Value) -> Result<&'static str, String> {
 
 pub(crate) fn render_dimension(value: &Value) -> Option<u64> {
     let n = value.as_f64()?;
-    (n >= 16.0 && n <= 9_007_199_254_740_991.0 && n.fract() == 0.0).then_some(n as u64)
+    ((16.0..=9_007_199_254_740_991.0).contains(&n) && n.fract() == 0.0).then_some(n as u64)
 }
 
 fn validate_render(args: &Value) -> Result<(), String> {
@@ -641,8 +648,14 @@ mod tests {
         );
         assert!(lease_keys("vw_node_read", &json!({"path":"a.txt"})).is_empty());
         assert!(lease_keys("vw_list_dir", &json!({})).is_empty());
-        assert_eq!(lease_keys("vw_import_legacy_item", &json!({"node":"n"})), ["video:node:n"]);
-        assert_eq!(host_lease_keys("vw_import_legacy_item", &json!({"node":"n"})), ["video:legacy-imports"]);
+        assert_eq!(
+            lease_keys("vw_import_legacy_item", &json!({"node":"n"})),
+            ["video:node:n"]
+        );
+        assert_eq!(
+            host_lease_keys("vw_import_legacy_item", &json!({"node":"n"})),
+            ["video:legacy-imports"]
+        );
     }
 
     #[test]

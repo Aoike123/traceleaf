@@ -285,22 +285,20 @@ async fn serve(
                 name: msg["params"]["name"].as_str().unwrap_or("").into(),
                 arguments: msg["params"].get("arguments").cloned().unwrap_or(json!({})),
             };
-            g.call_tool_cancellable(call, tools_cancel)
-                .await
-                .map(|r| {
-                    let content: Vec<_> = r
-                        .content
-                        .into_iter()
-                        .map(|v| {
-                            if v.get("type").is_some() {
-                                v
-                            } else {
-                                json!({"type":"text","text":v.to_string()})
-                            }
-                        })
-                        .collect();
-                    json!({"content":content,"isError":!r.ok})
-                })
+            g.call_tool_cancellable(call, tools_cancel).await.map(|r| {
+                let content: Vec<_> = r
+                    .content
+                    .into_iter()
+                    .map(|v| {
+                        if v.get("type").is_some() {
+                            v
+                        } else {
+                            json!({"type":"text","text":v.to_string()})
+                        }
+                    })
+                    .collect();
+                json!({"content":content,"isError":!r.ok})
+            })
         }
         _ => Err(error("unsupported MCP method")),
     }

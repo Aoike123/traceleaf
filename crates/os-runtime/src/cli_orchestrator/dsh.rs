@@ -142,15 +142,14 @@ impl CliProtocolDriver for DshRpcDriver {
         }
 
         let mut actions = Vec::new();
-        if id == Some(state.prompt_id) || method == "turn/started" {
-            if let Some(turn_id) = r
+        if (id == Some(state.prompt_id) || method == "turn/started")
+            && let Some(turn_id) = r
                 .pointer("/turn/id")
                 .or_else(|| p.pointer("/turn/id"))
                 .and_then(Value::as_str)
-            {
-                state.turn_id = turn_id.to_owned();
-                actions.push(DriverAction::TurnStarted);
-            }
+        {
+            state.turn_id = turn_id.to_owned();
+            actions.push(DriverAction::TurnStarted);
         }
 
         let delta = match method {

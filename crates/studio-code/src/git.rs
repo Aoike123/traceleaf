@@ -150,14 +150,13 @@ impl GitRunner {
                 "--short",
                 "refs/remotes/origin/HEAD",
             ],
-        ) {
-            if out.ok {
-                let trimmed = out.stdout.trim();
-                if let Some(stripped) = trimmed.strip_prefix("origin/") {
-                    if !stripped.is_empty() {
-                        return stripped.to_string();
-                    }
-                }
+        ) && out.ok
+        {
+            let trimmed = out.stdout.trim();
+            if let Some(stripped) = trimmed.strip_prefix("origin/")
+                && !stripped.is_empty()
+            {
+                return stripped.to_string();
             }
         }
         for candidate in ["main", "master"] {
@@ -324,10 +323,10 @@ pub fn parse_classic_merge_tree(raw: &str) -> Vec<String> {
             continue;
         }
         // Rows look like `  base   100644 <sha> <path>`; the path is the last field.
-        if let Some(path) = line.split_whitespace().last() {
-            if path.len() > 1 {
-                push_unique(&mut out, path);
-            }
+        if let Some(path) = line.split_whitespace().last()
+            && path.len() > 1
+        {
+            push_unique(&mut out, path);
         }
     }
     out

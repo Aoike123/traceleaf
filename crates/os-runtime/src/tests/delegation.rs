@@ -79,7 +79,8 @@ async fn cancelling_parent_finishes_delegate_wait_while_child_is_still_active() 
             "function":{"name":"os_delegate","arguments":arguments.to_string()}
         }]},
         "finish_reason":"tool_calls"
-    }]})) + "data: [DONE]\n\n";
+    }]}))
+        + "data: [DONE]\n\n";
     let f = Fixture::configured(vec![Ok(stream)], false, |cfg, _, _| {
         cfg.delegation_resolver = Some(Arc::new(StaticResolver {
             default_track: native(),
@@ -106,7 +107,13 @@ async fn cancelling_parent_finishes_delegate_wait_while_child_is_still_active() 
         finish_turn(&mut events, &turn).await.1,
         TurnFinishStatus::Cancelled
     );
-    assert!(f.rt.thread_snapshot(&child).await.unwrap().active_turn_id.is_some());
+    assert!(
+        f.rt.thread_snapshot(&child)
+            .await
+            .unwrap()
+            .active_turn_id
+            .is_some()
+    );
     f.rt.shutdown().await;
 }
 
@@ -488,14 +495,17 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
         ),
     ]));
 
-    let f = Fixture::configured(vec![Ok(chat("native worker done"))], false, |cfg, cli_orch, _| {
-        cfg.delegation_resolver = Some(resolver);
-        cli_orch.launcher = launcher;
-    });
+    let f = Fixture::configured(
+        vec![Ok(chat("native worker done"))],
+        false,
+        |cfg, cli_orch, _| {
+            cfg.delegation_resolver = Some(resolver);
+            cli_orch.launcher = launcher;
+        },
+    );
 
-    let parent = f
-        .rt
-        .create_thread(CreateThreadSpec {
+    let parent =
+        f.rt.create_thread(CreateThreadSpec {
             workspace_id: "ws".into(),
             studio_id: "studio".into(),
             role_id: "orchestrator".into(),
@@ -512,13 +522,24 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
         .unwrap();
 
     let mut rx = f.rt.subscribe();
-    let turn = f.rt.send_turn(&parent.thread_id, input("coordinate")).await.unwrap();
+    let turn =
+        f.rt.send_turn(&parent.thread_id, input("coordinate"))
+            .await
+            .unwrap();
     let (_, status) = finish_turn(&mut rx, &turn).await;
-    assert_eq!(status, TurnFinishStatus::Completed, "{:?}", f.rt.turn_error(&parent.thread_id, &turn));
+    assert_eq!(
+        status,
+        TurnFinishStatus::Completed,
+        "{:?}",
+        f.rt.turn_error(&parent.thread_id, &turn)
+    );
 
     let listed = agy_tools.lock().unwrap().clone();
     for tool_name in DELEGATION_TOOL_NAMES {
-        assert!(listed.contains(&(*tool_name).to_owned()), "missing {tool_name} in {listed:?}");
+        assert!(
+            listed.contains(&(*tool_name).to_owned()),
+            "missing {tool_name} in {listed:?}"
+        );
     }
 
     let sync_raw = sync_reply.lock().unwrap().clone().unwrap();
@@ -529,7 +550,10 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
     assert!(sync_json["error"].is_null());
     let native_child_id = sync_json["child_thread_id"].as_str().unwrap().to_owned();
     let native_snap = f.rt.thread_snapshot(&native_child_id).await.unwrap();
-    assert_eq!(native_snap.parent_thread_id.as_deref(), Some(parent.thread_id.as_str()));
+    assert_eq!(
+        native_snap.parent_thread_id.as_deref(),
+        Some(parent.thread_id.as_str())
+    );
     assert_eq!(native_snap.depth, 1);
 
     let start_raw = async_start_reply.lock().unwrap().clone().unwrap();
@@ -550,12 +574,18 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
     assert!(wait_json["error"].is_null());
 
     let codex_snap = f.rt.thread_snapshot(&codex_child_id).await.unwrap();
-    assert_eq!(codex_snap.parent_thread_id.as_deref(), Some(parent.thread_id.as_str()));
+    assert_eq!(
+        codex_snap.parent_thread_id.as_deref(),
+        Some(parent.thread_id.as_str())
+    );
     assert_eq!(codex_snap.depth, 1);
 
     let child_tools = codex_tools.lock().unwrap().clone();
     for tool_name in DELEGATION_TOOL_NAMES {
-        assert!(!child_tools.contains(&(*tool_name).to_owned()), "child unexpectedly saw {tool_name}");
+        assert!(
+            !child_tools.contains(&(*tool_name).to_owned()),
+            "child unexpectedly saw {tool_name}"
+        );
     }
 }
 
@@ -604,9 +634,8 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
         },
     );
 
-    let parent = f
-        .rt
-        .create_thread(CreateThreadSpec {
+    let parent =
+        f.rt.create_thread(CreateThreadSpec {
             workspace_id: "ws".into(),
             studio_id: "studio".into(),
             role_id: "orchestrator".into(),
@@ -618,9 +647,8 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
         .unwrap();
 
     // Child created at depth == max_depth (1), even with role_id = "orchestrator".
-    let cli_child = f
-        .rt
-        .create_thread(CreateThreadSpec {
+    let cli_child =
+        f.rt.create_thread(CreateThreadSpec {
             workspace_id: "ws".into(),
             studio_id: "studio".into(),
             role_id: "orchestrator".into(),
@@ -630,15 +658,30 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
         })
         .await
         .unwrap();
-    assert_eq!(f.rt.thread_snapshot(&cli_child.thread_id).await.unwrap().depth, 1);
+    assert_eq!(
+        f.rt.thread_snapshot(&cli_child.thread_id)
+            .await
+            .unwrap()
+            .depth,
+        1
+    );
 
     let mut rx = f.rt.subscribe();
-    let cli_turn = f.rt.send_turn(&cli_child.thread_id, input("try delegate")).await.unwrap();
-    assert_eq!(finish_turn(&mut rx, &cli_turn).await.1, TurnFinishStatus::Completed);
+    let cli_turn =
+        f.rt.send_turn(&cli_child.thread_id, input("try delegate"))
+            .await
+            .unwrap();
+    assert_eq!(
+        finish_turn(&mut rx, &cli_turn).await.1,
+        TurnFinishStatus::Completed
+    );
 
     let listed = child_cli_tools.lock().unwrap().clone();
     for tool_name in DELEGATION_TOOL_NAMES {
-        assert!(!listed.contains(&(*tool_name).to_owned()), "depth-1 child saw {tool_name}");
+        assert!(
+            !listed.contains(&(*tool_name).to_owned()),
+            "depth-1 child saw {tool_name}"
+        );
     }
     let attempted = child_delegate_reply.lock().unwrap().clone().unwrap();
     assert!(
@@ -649,9 +692,8 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
     );
 
     // Native child at depth == max_depth (1) also does not receive os_delegate* tools and is rejected.
-    let native_child = f
-        .rt
-        .create_thread(CreateThreadSpec {
+    let native_child =
+        f.rt.create_thread(CreateThreadSpec {
             workspace_id: "ws".into(),
             studio_id: "studio".into(),
             role_id: "orchestrator".into(),
@@ -661,18 +703,29 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
         })
         .await
         .unwrap();
-    let native_turn = f.rt.send_turn(&native_child.thread_id, input("try native delegate")).await.unwrap();
-    assert_eq!(finish_turn(&mut rx, &native_turn).await.1, TurnFinishStatus::Completed);
+    let native_turn =
+        f.rt.send_turn(&native_child.thread_id, input("try native delegate"))
+            .await
+            .unwrap();
+    assert_eq!(
+        finish_turn(&mut rx, &native_turn).await.1,
+        TurnFinishStatus::Completed
+    );
 
-    let reqs = f.transport.requests.lock().unwrap();
-    let native_tool_names: Vec<_> = reqs[0].1["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
+    let native_tool_names: Vec<String> = {
+        let reqs = f.transport.requests.lock().unwrap();
+        reqs[0].1["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
     for tool_name in DELEGATION_TOOL_NAMES {
-        assert!(!native_tool_names.contains(tool_name), "native depth-1 saw {tool_name}");
+        assert!(
+            !native_tool_names.iter().any(|n| n == tool_name),
+            "native depth-1 saw {tool_name}"
+        );
     }
     let transcript = f.rt.transcript(&native_child.thread_id).unwrap();
     assert!(transcript.messages.iter().any(|m| matches!(
@@ -752,7 +805,10 @@ async fn peer_symmetry_native_orchestrator_delegates_to_cli_worker() {
     })) + "data: [DONE]\n\n";
 
     let f = Fixture::configured(
-        vec![Ok(tool_call_stream), Ok(chat("native orchestrator complete"))],
+        vec![
+            Ok(tool_call_stream),
+            Ok(chat("native orchestrator complete")),
+        ],
         false,
         |cfg, cli_orch, _| {
             cfg.delegation_resolver = Some(resolver);
@@ -760,9 +816,8 @@ async fn peer_symmetry_native_orchestrator_delegates_to_cli_worker() {
         },
     );
 
-    let parent = f
-        .rt
-        .create_thread(CreateThreadSpec {
+    let parent =
+        f.rt.create_thread(CreateThreadSpec {
             workspace_id: "ws".into(),
             studio_id: "studio".into(),
             role_id: "orchestrator".into(),
@@ -774,18 +829,29 @@ async fn peer_symmetry_native_orchestrator_delegates_to_cli_worker() {
         .unwrap();
 
     let mut rx = f.rt.subscribe();
-    let turn = f.rt.send_turn(&parent.thread_id, input("delegate")).await.unwrap();
-    assert_eq!(finish_turn(&mut rx, &turn).await.1, TurnFinishStatus::Completed);
+    let turn =
+        f.rt.send_turn(&parent.thread_id, input("delegate"))
+            .await
+            .unwrap();
+    assert_eq!(
+        finish_turn(&mut rx, &turn).await.1,
+        TurnFinishStatus::Completed
+    );
 
-    let reqs = f.transport.requests.lock().unwrap();
-    let exposed_names: Vec<_> = reqs[0].1["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
+    let exposed_names: Vec<String> = {
+        let reqs = f.transport.requests.lock().unwrap();
+        reqs[0].1["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
     for tool_name in DELEGATION_TOOL_NAMES {
-        assert!(exposed_names.contains(tool_name), "missing {tool_name} on Native orchestrator");
+        assert!(
+            exposed_names.iter().any(|n| n == tool_name),
+            "missing {tool_name} on Native orchestrator"
+        );
     }
 
     let transcript = f.rt.transcript(&parent.thread_id).unwrap();
@@ -803,7 +869,10 @@ async fn peer_symmetry_native_orchestrator_delegates_to_cli_worker() {
 
     let child_id = tool_msg.content[0]["child_thread_id"].as_str().unwrap();
     let child_snap = f.rt.thread_snapshot(child_id).await.unwrap();
-    assert_eq!(child_snap.parent_thread_id.as_deref(), Some(parent.thread_id.as_str()));
+    assert_eq!(
+        child_snap.parent_thread_id.as_deref(),
+        Some(parent.thread_id.as_str())
+    );
     assert_eq!(child_snap.depth, 1);
 
     let child_listed = child_tools.lock().unwrap().clone();
@@ -830,15 +899,18 @@ async fn non_orchestrator_role_does_not_receive_delegation_tools() {
         },
     )]));
 
-    let f = Fixture::configured(vec![Ok(chat("native editor reply"))], false, |cfg, cli_orch, _| {
-        cfg.delegation_resolver = Some(resolver);
-        cli_orch.launcher = launcher;
-    });
+    let f = Fixture::configured(
+        vec![Ok(chat("native editor reply"))],
+        false,
+        |cfg, cli_orch, _| {
+            cfg.delegation_resolver = Some(resolver);
+            cli_orch.launcher = launcher;
+        },
+    );
 
     // Depth-0 "editor" on Native
-    let native_editor = f
-        .rt
-        .create_thread(CreateThreadSpec {
+    let native_editor =
+        f.rt.create_thread(CreateThreadSpec {
             workspace_id: "ws".into(),
             studio_id: "studio".into(),
             role_id: "editor".into(),
@@ -849,24 +921,31 @@ async fn non_orchestrator_role_does_not_receive_delegation_tools() {
         .await
         .unwrap();
     let mut rx = f.rt.subscribe();
-    let t1 = f.rt.send_turn(&native_editor.thread_id, input("edit")).await.unwrap();
-    assert_eq!(finish_turn(&mut rx, &t1).await.1, TurnFinishStatus::Completed);
+    let t1 =
+        f.rt.send_turn(&native_editor.thread_id, input("edit"))
+            .await
+            .unwrap();
+    assert_eq!(
+        finish_turn(&mut rx, &t1).await.1,
+        TurnFinishStatus::Completed
+    );
 
-    let reqs = f.transport.requests.lock().unwrap();
-    let native_names: Vec<_> = reqs[0].1["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
+    let native_names: Vec<String> = {
+        let reqs = f.transport.requests.lock().unwrap();
+        reqs[0].1["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
     for tool_name in DELEGATION_TOOL_NAMES {
-        assert!(!native_names.contains(tool_name));
+        assert!(!native_names.iter().any(|n| n == tool_name));
     }
 
     // Depth-0 "editor" on CLI
-    let cli_editor = f
-        .rt
-        .create_thread(CreateThreadSpec {
+    let cli_editor =
+        f.rt.create_thread(CreateThreadSpec {
             workspace_id: "ws".into(),
             studio_id: "studio".into(),
             role_id: "editor".into(),
@@ -876,8 +955,14 @@ async fn non_orchestrator_role_does_not_receive_delegation_tools() {
         })
         .await
         .unwrap();
-    let t2 = f.rt.send_turn(&cli_editor.thread_id, input("edit")).await.unwrap();
-    assert_eq!(finish_turn(&mut rx, &t2).await.1, TurnFinishStatus::Completed);
+    let t2 =
+        f.rt.send_turn(&cli_editor.thread_id, input("edit"))
+            .await
+            .unwrap();
+    assert_eq!(
+        finish_turn(&mut rx, &t2).await.1,
+        TurnFinishStatus::Completed
+    );
 
     let cli_listed = cli_tools.lock().unwrap().clone();
     for tool_name in DELEGATION_TOOL_NAMES {

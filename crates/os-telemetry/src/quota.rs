@@ -271,7 +271,7 @@ impl QuotaCycleFreezer {
 
         if let Some(list) = self.cycles.get_mut(&key) {
             let transition = if let Some(current) = list.last() {
-                let reset_changed = requested_reset.map_or(false, |reset| {
+                let reset_changed = requested_reset.is_some_and(|reset| {
                     reset
                         > current
                             .resets_at_ms
@@ -398,7 +398,7 @@ impl QuotaCycleFreezer {
             .values()
             .flat_map(|list| list.iter().cloned())
             .collect();
-        out.sort_by(|a, b| b.resets_at_ms.cmp(&a.resets_at_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.resets_at_ms));
         out
     }
 
@@ -410,7 +410,7 @@ impl QuotaCycleFreezer {
             .filter(|cycle| !cycle.frozen)
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.resets_at_ms.cmp(&a.resets_at_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.resets_at_ms));
         out
     }
 
@@ -422,7 +422,7 @@ impl QuotaCycleFreezer {
             .filter(|cycle| cycle.frozen)
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.resets_at_ms.cmp(&a.resets_at_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.resets_at_ms));
         out
     }
 

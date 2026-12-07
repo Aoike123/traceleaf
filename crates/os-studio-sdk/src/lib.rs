@@ -100,11 +100,22 @@ pub trait StudioPlugin: Send + Sync {
     fn manifest(&self) -> StudioManifest;
 
     async fn list_tools(&self, ctx: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError>;
-    async fn call_tool(&self, ctx: &StudioSessionCtx, call: ToolCall) -> Result<ToolResult, StudioError>;
-    async fn cancel_tool(&self, _ctx: &StudioSessionCtx, _call_id: &str) -> Result<(), StudioError> {
+    async fn call_tool(
+        &self,
+        ctx: &StudioSessionCtx,
+        call: ToolCall,
+    ) -> Result<ToolResult, StudioError>;
+    async fn cancel_tool(
+        &self,
+        _ctx: &StudioSessionCtx,
+        _call_id: &str,
+    ) -> Result<(), StudioError> {
         Ok(())
     }
-    async fn render_context(&self, ctx: &StudioSessionCtx) -> Result<StudioContextBlock, StudioError>;
+    async fn render_context(
+        &self,
+        ctx: &StudioSessionCtx,
+    ) -> Result<StudioContextBlock, StudioError>;
 
     fn resolve_lease_keys(&self, tool: &str, args: &Value) -> Vec<String>;
 
@@ -118,9 +129,16 @@ pub trait StudioPlugin: Send + Sync {
         Ok(())
     }
 
-    async fn verify_edits(&self, ctx: &StudioSessionCtx, targets: &[String]) -> Result<Vec<String>, StudioError>;
+    async fn verify_edits(
+        &self,
+        ctx: &StudioSessionCtx,
+        targets: &[String],
+    ) -> Result<Vec<String>, StudioError>;
 
-    async fn prepare_workspace(&self, req: PrepareWorkspaceReq) -> Result<WorkspaceHandle, StudioError>;
+    async fn prepare_workspace(
+        &self,
+        req: PrepareWorkspaceReq,
+    ) -> Result<WorkspaceHandle, StudioError>;
     async fn release_workspace(&self, handle_id: &str) -> Result<(), StudioError>;
 
     async fn shutdown(&self) -> Result<(), StudioError> {

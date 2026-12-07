@@ -69,7 +69,10 @@ pub(super) async fn local(
     let ctx = session(ctx);
     let call = call.clone();
     let output = blocking(move || {
-        if matches!(kind, crate::tools::ToolKind::Import | crate::tools::ToolKind::FileOps) {
+        if matches!(
+            kind,
+            crate::tools::ToolKind::Import | crate::tools::ToolKind::FileOps
+        ) {
             let protected = roots.read();
             let registered = protected.iter().cloned().collect::<Vec<_>>();
             return tools::dispatch_local_tool(

@@ -177,7 +177,8 @@ impl ProcessTree {
             let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
             while found != 0 {
                 if entry.th32OwnerProcessID == child.id() {
-                    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                    let thread =
+                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
                     if thread.is_null() {
                         return Err(io::Error::last_os_error());
                     }
@@ -540,12 +541,14 @@ pub mod windows_async {
                 let members = self.member_handles()?;
                 move || {
                     let _ = handle;
-                    let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+                    let snapshot =
+                        owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
                     let mut entry = PROCESSENTRY32W {
                         dwSize: size_of::<PROCESSENTRY32W>() as u32,
                         ..Default::default()
                     };
-                    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+                    let mut found =
+                        unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
                     let mut pids = Vec::new();
                     while found != 0 {
                         if entry.th32ParentProcessID == launcher {

@@ -416,10 +416,10 @@ pub fn read_scope(
     let mut file_seen = HashSet::new();
     let mut files = Vec::new();
     for item in &items {
-        if let Some(asset) = &item.asset {
-            if file_seen.insert(asset.clone()) {
-                files.push(asset.clone());
-            }
+        if let Some(asset) = &item.asset
+            && file_seen.insert(asset.clone())
+        {
+            files.push(asset.clone());
         }
     }
 

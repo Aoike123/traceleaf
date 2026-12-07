@@ -129,7 +129,14 @@ impl MeridianApp {
             .vault
             .clone()
             .unwrap_or_else(|| Arc::new(MemoryCredentialVault::new()));
-        Self::build(":memory:".into(), db, data_dir, video_config, vault, options)
+        Self::build(
+            ":memory:".into(),
+            db,
+            data_dir,
+            video_config,
+            vault,
+            options,
+        )
     }
 
     fn build(
@@ -146,7 +153,10 @@ impl MeridianApp {
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
         let endpoints = load_pool_endpoints(&db)?;
-        let pool_router = Arc::new(ManagedPoolRouter::with_vault(endpoints.clone(), vault.clone()));
+        let pool_router = Arc::new(ManagedPoolRouter::with_vault(
+            endpoints.clone(),
+            vault.clone(),
+        ));
         pool_router.attach_db(db.clone())?;
         let accounts = cli_accounts(&endpoints, &data_dir);
 
@@ -262,9 +272,11 @@ impl MeridianApp {
             max_steps: 12,
             max_verify_steer_retries: 2,
         };
-        let mut config = RuntimeConfig::default();
-        config.studios = studios.as_map().clone();
-        config.delegation_resolver = Some(Arc::new(AppDelegationResolver { db: db.clone() }));
+        let config = RuntimeConfig {
+            studios: studios.as_map().clone(),
+            delegation_resolver: Some(Arc::new(AppDelegationResolver { db: db.clone() })),
+            ..Default::default()
+        };
         let runtime = AgentRuntimeImpl::new(config, native, cli, db.clone());
 
         Ok(Self {

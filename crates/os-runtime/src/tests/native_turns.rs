@@ -218,15 +218,16 @@ async fn execution_baseline_is_read_at_turn_start_and_sent_to_both_tracks() {
         finish(&mut events, &external).await.1,
         TurnFinishStatus::Completed
     );
-    let frames = f.cli.frames.lock().unwrap();
-    let prompt = frames.iter().find(|f| f["method"] == "turn/start").unwrap();
-    assert!(
-        prompt["params"]["input"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("updated baseline")
-    );
-    drop(frames);
+    {
+        let frames = f.cli.frames.lock().unwrap();
+        let prompt = frames.iter().find(|f| f["method"] == "turn/start").unwrap();
+        assert!(
+            prompt["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("updated baseline")
+        );
+    }
     set_baseline("  \t");
     f.rt.switch_track(&thread, native()).await.unwrap();
     f.transport

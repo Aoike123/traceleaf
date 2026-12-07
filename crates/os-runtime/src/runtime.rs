@@ -155,7 +155,9 @@ impl Turn {
         call: LlmCallTelemetry,
     ) -> Result<(), RuntimeError> {
         store.record_llm_call(call.clone()).await.map_err(error)?;
-        self.emit(RuntimeEvent::UsageRecorded { call });
+        self.emit(RuntimeEvent::UsageRecorded {
+            call: Box::new(call),
+        });
         Ok(())
     }
     pub fn failover(&self, from_endpoint: String, to_endpoint: String, reason: String) {
@@ -722,16 +724,16 @@ impl AgentRuntimeImpl {
             } => {
                 self.inner
                     .native
-                    .run(
+                    .run(crate::native_loop::NativeRunRequest {
                         turn,
-                        &*studio,
-                        &self.inner.cli.leases,
+                        studio: &*studio,
+                        lease_manager: &self.inner.cli.leases,
                         history,
                         pool_id,
                         model,
-                        reasoning_effort.as_deref(),
-                        guardrails.auto_substitute,
-                    )
+                        effort: reasoning_effort.as_deref(),
+                        auto_substitute: guardrails.auto_substitute,
+                    })
                     .await
             }
             ExecutionTrack::ExternalCli {
@@ -742,18 +744,18 @@ impl AgentRuntimeImpl {
             } => {
                 self.inner
                     .cli
-                    .run(
+                    .run(crate::cli_orchestrator::CliRunRequest {
                         turn,
                         studio,
-                        &cfg.cli_drivers,
+                        drivers: &cfg.cli_drivers,
                         history,
-                        &*self.inner.native.telemetry,
+                        telemetry: &*self.inner.native.telemetry,
                         backend,
-                        pool_id,
-                        model.as_deref(),
-                        reasoning_effort.as_deref(),
+                        pool: pool_id,
+                        model: model.as_deref(),
+                        effort: reasoning_effort.as_deref(),
                         guardrails,
-                    )
+                    })
                     .await
             }
         }

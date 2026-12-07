@@ -458,10 +458,10 @@ impl SseParser {
             } else {
                 serde_json::from_str(&c.args).map_err(bad)?
             };
-            if self.protocol == LlmProtocol::AnthropicMessages {
-                if let Some(b) = self.native.get_mut(&index) {
-                    b["input"] = arguments.clone();
-                }
+            if self.protocol == LlmProtocol::AnthropicMessages
+                && let Some(b) = self.native.get_mut(&index)
+            {
+                b["input"] = arguments.clone();
             }
             self.output.calls.push(ToolCall {
                 call_id: c.id,

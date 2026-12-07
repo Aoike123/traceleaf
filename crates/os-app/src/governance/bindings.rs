@@ -30,10 +30,11 @@ fn method_patch(
     role: &str,
 ) -> Result<Option<Override>, AppError> {
     let raw = match version {
-        Some(v) if v != head.version => db
-            .sop_method_version(&head.id, v)?
-            .ok_or_else(|| AppError::NotFound(format!("SOP {} v{v}", head.id)))?
-            .definition_json,
+        Some(v) if v != head.version => {
+            db.sop_method_version(&head.id, v)?
+                .ok_or_else(|| AppError::NotFound(format!("SOP {} v{v}", head.id)))?
+                .definition_json
+        }
         _ => head.method_json.clone(),
     };
     override_list(&stored_json(&raw)?)?

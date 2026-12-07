@@ -99,10 +99,11 @@ impl MeridianApp {
         }
         let db = self.db.clone();
         let id_owned = id.to_owned();
-        let (item, job_id) =
-            tokio::task::spawn_blocking(move || resolve_attention_and_apply(&db, &id_owned, resolution))
-                .await
-                .map_err(|e| AppError::Runtime(format!("resolve attention failed: {e}")))??;
+        let (item, job_id) = tokio::task::spawn_blocking(move || {
+            resolve_attention_and_apply(&db, &id_owned, resolution)
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("resolve attention failed: {e}")))??;
 
         if let Some(job_id) = job_id {
             self.pool_router.resolve_ambiguous(&job_id);

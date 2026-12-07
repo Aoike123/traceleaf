@@ -18,8 +18,8 @@ use crate::protocol::{RenderStatusEnvelope, WorkerHealth, WorkspaceScanSummary};
 use crate::render_gate::{RenderGate, RenderGateStats};
 use crate::render_jobs::{MediaJobRecorder, RenderJobs};
 use crate::runner::{self, ProcessRenderRunner, RenderRunner};
-use crate::{VideoWorkerConfig, native, tools};
 use crate::tools::ToolKind;
+use crate::{VideoWorkerConfig, native, tools};
 
 /// Execution mode. The bridge is native-only; it never multiplexes a control
 /// worker. Each export starts exactly one `remotion-runner.ts` child.
@@ -53,8 +53,7 @@ impl VideoStudioBridge {
     /// The render limit is clamped into `1..=2` by
     /// [`crate::render_gate::clamp_render_limit`].
     pub fn new(config: VideoWorkerConfig) -> Self {
-        let runner: Arc<dyn RenderRunner> =
-            Arc::new(ProcessRenderRunner::new(config.clone()));
+        let runner: Arc<dyn RenderRunner> = Arc::new(ProcessRenderRunner::new(config.clone()));
         Self::build(config, runner)
     }
 
@@ -64,10 +63,7 @@ impl VideoStudioBridge {
     }
 
     /// Alias for [`Self::with_runner`] that names the injection seam explicitly.
-    pub fn with_render_runner(
-        config: VideoWorkerConfig,
-        runner: Arc<dyn RenderRunner>,
-    ) -> Self {
+    pub fn with_render_runner(config: VideoWorkerConfig, runner: Arc<dyn RenderRunner>) -> Self {
         Self::build(config, runner)
     }
 
@@ -145,10 +141,14 @@ impl VideoStudioBridge {
             let mut command = Command::new(&self.config.node_bin);
             let readiness = probe(command.arg(&script).arg("--preflight"))
                 .await
-                .and_then(|stdout| serde_json::from_str::<Vec<String>>(&stdout).map_err(|e| e.to_string()));
+                .and_then(|stdout| {
+                    serde_json::from_str::<Vec<String>>(&stdout).map_err(|e| e.to_string())
+                });
             match readiness {
                 Ok(issues) => diagnostics.extend(issues),
-                Err(error) => diagnostics.push(format!("worker_entry {}: {error}", script.display())),
+                Err(error) => {
+                    diagnostics.push(format!("worker_entry {}: {error}", script.display()))
+                }
             }
         }
         Ok(WorkerHealth {
@@ -227,9 +227,7 @@ impl VideoStudioBridge {
                 let id = call.arguments["job_id"]
                     .as_str()
                     .filter(|id| !id.is_empty());
-                let status = self
-                    .jobs
-                    .status(id, &self.render_gate, Some(workspace_id));
+                let status = self.jobs.status(id, &self.render_gate, Some(workspace_id));
                 if id.is_some() {
                     json!({"job": status.job, "stats": status.stats})
                 } else {

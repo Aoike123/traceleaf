@@ -694,7 +694,12 @@ impl WorktreeSupervisor {
             .git
             .run(
                 &record.repo_root,
-                ["merge-base", "--is-ancestor", &before_commit, &source_commit],
+                [
+                    "merge-base",
+                    "--is-ancestor",
+                    &before_commit,
+                    &source_commit,
+                ],
             )?
             .ok;
 

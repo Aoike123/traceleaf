@@ -35,14 +35,14 @@ fn normalize_rename_path(path: &str) -> String {
     if !trimmed.contains("=>") {
         return trimmed.replace('\\', "/");
     }
-    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if open < close {
-            let prefix = &trimmed[..open];
-            let suffix = &trimmed[close + 1..];
-            let inner = &trimmed[open + 1..close];
-            if let Some((_, new_part)) = inner.split_once("=>") {
-                return format!("{prefix}{}{suffix}", new_part.trim()).replace('\\', "/");
-            }
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && open < close
+    {
+        let prefix = &trimmed[..open];
+        let suffix = &trimmed[close + 1..];
+        let inner = &trimmed[open + 1..close];
+        if let Some((_, new_part)) = inner.split_once("=>") {
+            return format!("{prefix}{}{suffix}", new_part.trim()).replace('\\', "/");
         }
     }
     match trimmed.split_once("=>") {

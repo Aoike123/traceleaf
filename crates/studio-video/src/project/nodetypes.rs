@@ -450,14 +450,14 @@ fn match_chars(pat: &[char], text: &[char]) -> bool {
             ti += 1;
             continue;
         }
-        if let Some((star_pi, star_ti, cross_slash)) = star {
-            if cross_slash || text[star_ti] != '/' {
-                let next_ti = star_ti + 1;
-                star = Some((star_pi, next_ti, cross_slash));
-                pi = star_pi;
-                ti = next_ti;
-                continue;
-            }
+        if let Some((star_pi, star_ti, cross_slash)) = star
+            && (cross_slash || text[star_ti] != '/')
+        {
+            let next_ti = star_ti + 1;
+            star = Some((star_pi, next_ti, cross_slash));
+            pi = star_pi;
+            ti = next_ti;
+            continue;
         }
         return false;
     }
@@ -498,10 +498,10 @@ pub fn match_score(type_def: &NodeTypeDef, asset: &str) -> Option<i32> {
 
 /// Resolves the winning `NodeTypeDef` for `asset` (honoring optional `pinned` ID).
 pub fn resolve_type(types: &[NodeTypeDef], asset: &str, pinned: Option<&str>) -> NodeTypeDef {
-    if let Some(pin) = pinned.filter(|s| !s.is_empty()) {
-        if let Some(found) = types.iter().find(|t| t.id == pin) {
-            return found.clone();
-        }
+    if let Some(pin) = pinned.filter(|s| !s.is_empty())
+        && let Some(found) = types.iter().find(|t| t.id == pin)
+    {
+        return found.clone();
     }
     best_match(types.iter(), asset)
 }
@@ -534,10 +534,10 @@ pub fn resolve_type_in_map(
     asset: &str,
     pinned: Option<&str>,
 ) -> NodeTypeDef {
-    if let Some(pin) = pinned.filter(|s| !s.is_empty()) {
-        if let Some(found) = types.get(pin) {
-            return found.clone();
-        }
+    if let Some(pin) = pinned.filter(|s| !s.is_empty())
+        && let Some(found) = types.get(pin)
+    {
+        return found.clone();
     }
     best_match(types.values(), asset)
 }

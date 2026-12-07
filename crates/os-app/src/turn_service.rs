@@ -286,11 +286,9 @@ impl MeridianApp {
             .db
             .run(move |conn| {
                 let thread = conn
-                    .query_row(
-                        "SELECT archived FROM threads WHERE id = ?1",
-                        [&tid],
-                        |r| r.get::<_, bool>(0),
-                    )
+                    .query_row("SELECT archived FROM threads WHERE id = ?1", [&tid], |r| {
+                        r.get::<_, bool>(0)
+                    })
                     .optional()
                     .map_err(os_db::DbError::from)?;
                 let node_thread = conn

@@ -21,7 +21,12 @@ fn trash_err(err: TrashError) -> ToolError {
     }
 }
 
-fn verify_safe_target(root: &Path, raw: &str, initial: &WorkspacePath, candidate: &Path) -> Result<()> {
+fn verify_safe_target(
+    root: &Path,
+    raw: &str,
+    initial: &WorkspacePath,
+    candidate: &Path,
+) -> Result<()> {
     let now = resolve_safe_workspace_path(root, raw)?;
     if !same(&now.abs_path, &initial.abs_path) {
         return Err(ToolError::Conflict("target path changed".into()));

@@ -174,10 +174,18 @@ impl OrchestratedStudioPlugin {
         args: &Value,
     ) -> Result<ToolResult, StudioError> {
         let timeout_ms = optional_timeout_ms(args)?;
-        let (child_thread_id, turn_id, rx) = self.spawn_child_turn(runtime, ctx, args, true).await?;
+        let (child_thread_id, turn_id, rx) =
+            self.spawn_child_turn(runtime, ctx, args, true).await?;
         let mut rx = rx.expect("subscribed before send_turn");
-        await_turn_result(runtime, &mut rx, &child_thread_id, &turn_id, timeout_ms, &self.cancel)
-            .await
+        await_turn_result(
+            runtime,
+            &mut rx,
+            &child_thread_id,
+            &turn_id,
+            timeout_ms,
+            &self.cancel,
+        )
+        .await
     }
 
     async fn delegate_start(
@@ -186,7 +194,8 @@ impl OrchestratedStudioPlugin {
         ctx: &StudioSessionCtx,
         args: &Value,
     ) -> Result<ToolResult, StudioError> {
-        let (child_thread_id, turn_id, _) = self.spawn_child_turn(runtime, ctx, args, false).await?;
+        let (child_thread_id, turn_id, _) =
+            self.spawn_child_turn(runtime, ctx, args, false).await?;
         Ok(ToolResult {
             ok: true,
             content: vec![json!({
@@ -317,14 +326,16 @@ impl StudioPlugin for OrchestratedStudioPlugin {
             return self.inner.call_tool(ctx, call).await;
         }
         if !self.can_delegate(&ctx.role_id) {
-            return Err(StudioError::Message(if self.depth >= self.policy.max_depth {
-                format!(
-                    "delegation depth limit reached (depth {} >= max_depth {})",
-                    self.depth, self.policy.max_depth
-                )
-            } else {
-                format!("role `{}` is not allowed to delegate", ctx.role_id)
-            }));
+            return Err(StudioError::Message(
+                if self.depth >= self.policy.max_depth {
+                    format!(
+                        "delegation depth limit reached (depth {} >= max_depth {})",
+                        self.depth, self.policy.max_depth
+                    )
+                } else {
+                    format!("role `{}` is not allowed to delegate", ctx.role_id)
+                },
+            ));
         }
         let runtime = self
             .runtime
