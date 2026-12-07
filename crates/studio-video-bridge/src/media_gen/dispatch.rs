@@ -1,90 +1,29 @@
-// Rust guideline compliant 2026-10-09
-
-//! Native media generation tool execution (`vw_generate_image`, `vw_generate_video`, `vw_synthesize_voice`)
-//! backed by `os-pool` leases, `studio-video-drivers` HTTP execution, and `os-telemetry` persistence.
-
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use os_core::id::next_id;
 use os_core::time::now_ms;
 use os_pool::{
-    EndpointKind, EndpointKindFilter, EndpointOutcome, ManagedPoolRouter, PoolAcquireRequest,
-    RoutingStrategy,
+    EndpointKind, EndpointKindFilter, EndpointOutcome, PoolAcquireRequest, RoutingStrategy,
 };
 use os_studio_sdk::{StudioError, StudioSessionCtx, ToolCall, ToolResult};
 use os_telemetry::{MediaJobTelemetry, TelemetryStore};
-use serde_json::{Map, Value, json};
-use studio_video::tools::{
-    atomic_write_workspace_bytes, hash::sha256_hex, inspect_audio_duration,
-    inspect_audio_sample_rate, resolve_safe_workspace_path, validate_voice,
-    write_voice_synthesis_update,
-};
+use serde_json::json;
+use studio_video::tools::{atomic_write_workspace_bytes, resolve_safe_workspace_path};
 use studio_video_drivers::{
-    Credentials, DriverError, HttpClient, HttpConfig, JobState, MediaDriverRequest, Operation,
-    base64_util, driver_by_id,
+    Credentials, DriverError, HttpClient, JobState, Operation, driver_by_id,
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::tools::{arg_str, arg_str_opt};
+use crate::tools::arg_str_opt;
 
-/// Resolved voice timbre audio sample supplied by the host vault/asset store.
-#[derive(Clone, Debug)]
-pub struct VoiceAssetSample {
-    pub mime: String,
-    pub data: Vec<u8>,
-    pub transcript: Option<String>,
-    pub preset_id: Option<String>,
-}
-
-/// Host resolver translating abstract `VoiceTimbreId` tokens (`m_...`) into managed audio samples.
-#[async_trait]
-pub trait VoiceAssetResolver: Send + Sync {
-    async fn resolve_voice_timbre(
-        &self,
-        voice_timbre_id: &str,
-    ) -> Result<VoiceAssetSample, StudioError>;
-}
-
-/// Host runtime collaborators for `ToolKind::MediaGen`.
-#[derive(Clone, Default)]
-pub(crate) struct MediaGenContext {
-    pub pool_router: Option<Arc<ManagedPoolRouter>>,
-    pub telemetry: Option<Arc<dyn TelemetryStore>>,
-    pub voice_resolver: Option<Arc<dyn VoiceAssetResolver>>,
-    pub http_config: HttpConfig,
-}
-
-/// Canonicalizes legacy or UI driver identifiers to `studio-video-drivers` IDs.
-pub(crate) fn canonical_media_driver_id(raw: &str) -> &str {
-    match raw.trim() {
-        "image_api" | "video_gen_api" | "voice_tts_api" | "openai" => "openai-compatible",
-        other => other,
-    }
-}
-
-pub(crate) async fn probe_media_endpoint(
-    driver_id: &str,
-    base_url: Option<&str>,
-    secret: Option<&str>,
-    http_config: &HttpConfig,
-) -> Result<(u16, String), StudioError> {
-    let canonical = canonical_media_driver_id(driver_id);
-    let driver = driver_by_id(canonical)
-        .ok_or_else(|| StudioError::Validation(format!("unknown media driver: {driver_id}")))?;
-    let resolved_url = base_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| driver.default_base_url(Operation::Image));
-    let credentials = Credentials::bearer(Zeroizing::new(secret.unwrap_or_default().to_string()));
-    HttpClient::probe_endpoint(resolved_url, credentials, http_config.clone())
-        .await
-        .map_err(|err| StudioError::Message(err.to_string()))
-}
+use super::driver::{MediaGenContext, canonical_media_driver_id, resolve_candidate_pools};
+use super::request::{
+    DriverRequestBuild, MediaTargets, build_driver_request, validate_and_extract_targets,
+};
+use super::voice::{finalize_voice_update, replace_audio_extension};
 
 pub(crate) async fn execute_media_tool(
     ctx: &StudioSessionCtx,
@@ -403,33 +342,24 @@ pub(crate) async fn execute_media_tool(
                     });
 
                     if operation == Operation::Speech {
-                        let Some(duration_sec) = inspect_audio_duration(&bytes) else {
-                            record_failed_job(telemetry, job_record, latency_ms).await;
-                            return Err(StudioError::Message(
-                                "synthesized audio is not a recognized WAV or MP3 stream; cannot compute real duration"
-                                    .to_string(),
-                            ));
-                        };
-                        let sample_rate = inspect_audio_sample_rate(&bytes);
                         let voice_rel = voice_path.as_deref().ok_or_else(|| {
                             StudioError::Validation("missing voice file path".into())
                         })?;
                         let sid = sentence_id
                             .as_deref()
                             .ok_or_else(|| StudioError::Validation("missing sentence_id".into()))?;
-                        let voice_doc = match write_voice_synthesis_update(
+                        let (duration_sec, voice_doc) = match finalize_voice_update(
                             &ctx.root_path,
                             voice_rel,
                             sid,
                             &saved_rel,
-                            duration_sec,
                             &sha256,
-                            sample_rate,
+                            &bytes,
                         ) {
-                            Ok(doc) => doc,
+                            Ok(res) => res,
                             Err(err) => {
                                 record_failed_job(telemetry, job_record, latency_ms).await;
-                                return Err(StudioError::Validation(err.to_string()));
+                                return Err(err);
                             }
                         };
                         wrote_targets.push(voice_rel.to_string());
@@ -515,351 +445,4 @@ async fn record_failed_job(
     job_record.duration_ms = Some(latency_ms);
     job_record.finished_at_ms = Some(now_ms());
     let _ = telemetry.record_media_job(job_record).await;
-}
-
-struct MediaTargets {
-    prompt_or_text: String,
-    target_rel: String,
-    voice_path: Option<String>,
-    sentence_id: Option<String>,
-    timbre_id: Option<String>,
-    explicit_output_rel: bool,
-    other_sentence_audio_files: HashSet<String>,
-}
-
-fn validate_and_extract_targets(
-    ctx: &StudioSessionCtx,
-    operation: Operation,
-    args: &Value,
-) -> Result<MediaTargets, StudioError> {
-    if operation != Operation::Speech {
-        let prompt = arg_str(args, "prompt").map_err(StudioError::Validation)?;
-        let out_rel = arg_str(args, "output_rel_path").map_err(StudioError::Validation)?;
-        let resolved = resolve_safe_workspace_path(&ctx.root_path, &out_rel)
-            .map_err(|err| StudioError::Validation(err.to_string()))?;
-        return Ok(MediaTargets {
-            prompt_or_text: prompt,
-            target_rel: resolved.rel_path,
-            voice_path: None,
-            sentence_id: None,
-            timbre_id: None,
-            explicit_output_rel: true,
-            other_sentence_audio_files: HashSet::new(),
-        });
-    }
-
-    let path = arg_str(args, "path").map_err(StudioError::Validation)?;
-    let voice_target = resolve_safe_workspace_path(&ctx.root_path, &path)
-        .map_err(|err| StudioError::Validation(err.to_string()))?;
-    if !voice_target.rel_path.ends_with(".voice.json") {
-        return Err(StudioError::Validation(
-            "vw_synthesize_voice `path` must end with `.voice.json`".into(),
-        ));
-    }
-    if !voice_target.abs_path.is_file() {
-        return Err(StudioError::Validation(format!(
-            "voice script `{}` does not exist",
-            voice_target.rel_path
-        )));
-    }
-    let sentence_id = arg_str(args, "sentence_id").map_err(StudioError::Validation)?;
-    let text = arg_str(args, "text").map_err(StudioError::Validation)?;
-
-    let explicit_out = arg_str_opt(args, "output_rel_path");
-    let explicit_output_rel = explicit_out.is_some();
-    let out_rel = match explicit_out {
-        Some(rel) => rel,
-        None => default_voice_audio_rel_path(&voice_target.rel_path, &sentence_id, args),
-    };
-    let out_target = resolve_safe_workspace_path(&ctx.root_path, &out_rel)
-        .map_err(|err| StudioError::Validation(err.to_string()))?;
-
-    let raw = std::fs::read_to_string(&voice_target.abs_path).map_err(|err| {
-        StudioError::Validation(format!("read {}: {err}", voice_target.abs_path.display()))
-    })?;
-    let trimmed = raw.trim_start_matches('\u{feff}');
-    let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
-        StudioError::Validation(format!("parse {}: {err}", voice_target.abs_path.display()))
-    })?;
-    validate_voice(&parsed).map_err(|err| StudioError::Validation(err.to_string()))?;
-
-    let sentences = parsed["sentences"]
-        .as_array()
-        .ok_or_else(|| StudioError::Validation("expected voice sentences array".into()))?;
-    let target_sentence = sentences
-        .iter()
-        .find(|s| s.get("id").and_then(Value::as_str) == Some(sentence_id.as_str()))
-        .ok_or_else(|| {
-            StudioError::Validation(format!(
-                "sentence `{sentence_id}` not found in {}",
-                voice_target.rel_path
-            ))
-        })?;
-
-    let mut timbre_id = arg_str_opt(args, "voice_timbre_id");
-    if timbre_id.is_none() {
-        timbre_id = target_sentence
-            .get("voice")
-            .and_then(Value::as_str)
-            .or_else(|| parsed.get("voice").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-    }
-
-    let mut other_sentence_audio_files = HashSet::new();
-    for entry in sentences {
-        let sid = entry.get("id").and_then(Value::as_str).unwrap_or_default();
-        let existing_file = entry
-            .pointer("/audio/file")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !existing_file.is_empty() && sid != sentence_id {
-            if existing_file == out_target.rel_path {
-                return Err(StudioError::Validation(format!(
-                    "audio output `{}` is already bound to sentence `{sid}`",
-                    out_target.rel_path
-                )));
-            }
-            other_sentence_audio_files.insert(existing_file.to_string());
-        }
-    }
-
-    Ok(MediaTargets {
-        prompt_or_text: text,
-        target_rel: out_target.rel_path,
-        voice_path: Some(voice_target.rel_path),
-        sentence_id: Some(sentence_id),
-        timbre_id,
-        explicit_output_rel,
-        other_sentence_audio_files,
-    })
-}
-
-fn default_voice_audio_rel_path(voice_rel: &str, sentence_id: &str, args: &Value) -> String {
-    let ext = args
-        .get("format")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| matches!(*s, "wav" | "mp3" | "ogg" | "flac" | "opus" | "aac"))
-        .unwrap_or("wav");
-    let safe_sid: String = sentence_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let path = Path::new(voice_rel);
-    let parent = path
-        .parent()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .filter(|s| !s.is_empty() && s != ".");
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("voice.voice.json");
-    let stem = file_name.strip_suffix(".voice.json").unwrap_or(file_name);
-    match parent {
-        Some(dir) => format!("{dir}/{stem}_audio/{safe_sid}.{ext}"),
-        None => format!("{stem}_audio/{safe_sid}.{ext}"),
-    }
-}
-
-fn replace_audio_extension(rel_path: &str, new_ext_with_dot: &str) -> String {
-    let ext = new_ext_with_dot.trim_start_matches('.');
-    if ext.is_empty() {
-        return rel_path.to_string();
-    }
-    match rel_path.rsplit_once('.') {
-        Some((stem, _)) => format!("{stem}.{ext}"),
-        None => format!("{rel_path}.{ext}"),
-    }
-}
-
-fn resolve_candidate_pools(
-    pool_router: &ManagedPoolRouter,
-    explicit_pool: Option<&str>,
-    requested_driver: Option<&str>,
-    requested_model: Option<&str>,
-) -> Result<Vec<String>, StudioError> {
-    if let Some(pool) = explicit_pool.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(vec![pool.to_string()]);
-    }
-
-    let statuses = pool_router
-        .statuses()
-        .map_err(|err| StudioError::Message(err.to_string()))?;
-    let wanted_driver = requested_driver.map(canonical_media_driver_id);
-
-    let mut preferred = Vec::new();
-    let mut fallback = Vec::new();
-    for st in statuses {
-        if !st.endpoint.enabled {
-            continue;
-        }
-        let EndpointKind::MediaDriver { ref driver_id, .. } = st.endpoint.endpoint_kind else {
-            continue;
-        };
-        let ep_driver = canonical_media_driver_id(driver_id);
-        let driver_ok = wanted_driver.is_none_or(|d| d == ep_driver);
-        let model_ok = requested_model.is_none_or(|m| {
-            st.endpoint.models.is_empty() || st.endpoint.models.iter().any(|item| item == m)
-        });
-        if driver_ok && model_ok {
-            if !preferred.contains(&st.endpoint.pool_id) {
-                preferred.push(st.endpoint.pool_id);
-            }
-        } else if !fallback.contains(&st.endpoint.pool_id) {
-            fallback.push(st.endpoint.pool_id);
-        }
-    }
-
-    if !preferred.is_empty() {
-        Ok(preferred)
-    } else if !fallback.is_empty() {
-        Ok(fallback)
-    } else {
-        Ok(vec!["pool_media_default".to_string()])
-    }
-}
-
-struct DriverRequestBuild<'a> {
-    ctx: &'a StudioSessionCtx,
-    operation: Operation,
-    canonical_driver_id: &'a str,
-    model: Option<&'a str>,
-    args: &'a Value,
-    timbre_id: Option<&'a str>,
-    prompt_or_text: &'a str,
-    voice_resolver: Option<&'a Arc<dyn VoiceAssetResolver>>,
-}
-
-async fn build_driver_request(
-    build: DriverRequestBuild<'_>,
-) -> Result<MediaDriverRequest, StudioError> {
-    let DriverRequestBuild {
-        ctx,
-        operation,
-        canonical_driver_id,
-        model,
-        args,
-        timbre_id,
-        prompt_or_text,
-        voice_resolver,
-    } = build;
-    let mut driver_args = Map::new();
-    if let Some(opts) = args.get("provider_options").filter(|v| v.is_object()) {
-        driver_args.insert(
-            "providerOptions".to_string(),
-            json!({ canonical_driver_id: opts.clone() }),
-        );
-    }
-
-    match operation {
-        Operation::Image | Operation::Video => {
-            driver_args.insert("prompt".to_string(), json!(prompt_or_text));
-            for (src_key, dst_key) in [
-                ("negative_prompt", "negative_prompt"),
-                ("aspect_ratio", "aspect_ratio"),
-                ("size", "size"),
-                ("seed", "seed"),
-                ("duration_sec", "duration_seconds"),
-                ("duration_seconds", "duration_seconds"),
-                ("fps", "fps"),
-                ("resolution", "resolution"),
-            ] {
-                if let Some(val) = args.get(src_key).filter(|v| !v.is_null()) {
-                    driver_args.insert(dst_key.to_string(), val.clone());
-                }
-            }
-            if operation == Operation::Video
-                && let Some(src_img) = arg_str_opt(args, "source_image_rel_path")
-            {
-                let img_target = resolve_safe_workspace_path(&ctx.root_path, &src_img)
-                    .map_err(|err| StudioError::Validation(err.to_string()))?;
-                let bytes = std::fs::read(&img_target.abs_path).map_err(|err| {
-                    StudioError::Validation(format!(
-                        "read source_image_rel_path {}: {err}",
-                        img_target.abs_path.display()
-                    ))
-                })?;
-                if bytes.is_empty() {
-                    return Err(StudioError::Validation(format!(
-                        "source_image_rel_path `{}` is empty",
-                        img_target.rel_path
-                    )));
-                }
-                let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    "image/png"
-                } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-                    "image/jpeg"
-                } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-                    "image/webp"
-                } else {
-                    "image/png"
-                };
-                let data_uri = format!("data:{mime};base64,{}", base64_util::encode(&bytes));
-                driver_args.insert("first_frame_asset_id".to_string(), json!(data_uri));
-            }
-        }
-        Operation::Speech => {
-            driver_args.insert("text".to_string(), json!(prompt_or_text));
-            for key in ["speed", "format", "language"] {
-                if let Some(val) = args.get(key).filter(|v| !v.is_null()) {
-                    driver_args.insert(key.to_string(), val.clone());
-                }
-            }
-            if let Some(timbre) = timbre_id {
-                let resolver = voice_resolver.ok_or_else(|| {
-                    StudioError::Message(
-                        "voice_timbre_id provided but VoiceAssetResolver is not configured".into(),
-                    )
-                })?;
-                let sample = resolver.resolve_voice_timbre(timbre).await?;
-                if canonical_driver_id == "openrouter" {
-                    let preset = sample.preset_id.unwrap_or_else(|| "alloy".to_string());
-                    driver_args.insert("voice".to_string(), json!(preset));
-                } else {
-                    let digest = sha256_hex(&sample.data);
-                    let b64 = base64_util::encode(&sample.data);
-                    let transcript = sample
-                        .transcript
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| prompt_or_text.to_string());
-                    driver_args.insert(
-                        "voice".to_string(),
-                        json!({
-                            "kind": "managed-voice",
-                            "mime": sample.mime,
-                            "data": b64,
-                            "sha256": digest,
-                            "transcript": transcript,
-                        }),
-                    );
-                }
-            } else if canonical_driver_id == "openrouter" {
-                driver_args.insert("voice".to_string(), json!("alloy"));
-            } else {
-                return Err(StudioError::Validation(
-                    "vw_synthesize_voice requires `voice_timbre_id` (or `.voice.json` voice timbre binding) for managed voice drivers"
-                        .into(),
-                ));
-            }
-        }
-        Operation::TranscribeAudio => {
-            return Err(StudioError::Validation(
-                "transcribe_audio is not exposed via media_gen".into(),
-            ));
-        }
-    }
-
-    Ok(MediaDriverRequest {
-        operation,
-        model: model.map(str::to_string),
-        args: Value::Object(driver_args),
-    })
 }
