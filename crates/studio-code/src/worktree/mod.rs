@@ -10,7 +10,7 @@ mod merge;
 mod supervisor;
 mod types;
 
-pub use hidden_scan::{list_user_visible_entries, scan_for_hidden_state};
+pub use hidden_scan::{HiddenScanResult, list_user_visible_entries, scan_for_hidden_state};
 pub use supervisor::WorktreeSupervisor;
 pub use types::{
     MergeReport, ReleaseOutcome, WorktreeConfig, WorktreeRecord, default_worktree_root,

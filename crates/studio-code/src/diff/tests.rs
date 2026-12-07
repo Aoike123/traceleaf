@@ -151,3 +151,49 @@ fn add_counts_accumulates() {
     add_counts(&mut map, "a.rs", (3, 4, true));
     assert_eq!(map.get("a.rs"), Some(&(4, 6, true)));
 }
+
+#[test]
+fn non_zero_unparseable_merge_tree_returns_unknown_never_clean() {
+    let dir = std::env::temp_dir().join(format!(
+        "meridian-merge-tree-stub-{}-{}",
+        std::process::id(),
+        crate::worktree::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    #[cfg(windows)]
+    let make_stub = |name: &str, code: i32, msg: &str| -> std::path::PathBuf {
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(&p, format!("@echo off\r\necho {msg}\r\nexit /b {code}\r\n")).unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let make_stub = |name: &str, code: i32, msg: &str| -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(format!("{name}.sh"));
+        std::fs::write(&p, format!("#!/bin/sh\necho \"{msg}\"\nexit {code}\n")).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    let unparseable_exit_1 = make_stub("stub1", 1, "unparseable conflict detail");
+    let engine_1 = DiffEngine::new(GitRunner::new(&unparseable_exit_1));
+    let state_1 = engine_1.merge_state(&dir, "main", "feat");
+    assert!(
+        matches!(state_1, MergeState::Unknown(_)),
+        "exit 1 with unparseable output must return Unknown, got {state_1:?}"
+    );
+    assert!(!state_1.is_clean());
+
+    let fatal_exit_128 = make_stub("stub128", 128, "100644 aaaa 1\tfake.rs");
+    let engine_128 = DiffEngine::new(GitRunner::new(&fatal_exit_128));
+    let state_128 = engine_128.merge_state(&dir, "main", "feat");
+    assert!(
+        matches!(state_128, MergeState::Unknown(_)),
+        "fatal exit 128 must return Unknown, got {state_128:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,7 @@
 //! Every path argument goes through [`crate::path_guard`] before any I/O happens, so
 //! `..`, UNC paths, NUL bytes and symlink escapes are rejected at the boundary.
 
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use os_studio_sdk::{StudioSessionCtx, ToolDef};
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::diff::{DiffOptions, DiffScope};
 use crate::error::{CodeError, CodeResult};
 use crate::path_guard::{
-    FileParent, assert_within_root, local_path, resolve_within_root, writable_path,
+    FileParent, ReplaceTarget, assert_within_root, local_path, resolve_within_root, writable_path,
 };
 use crate::pty::{PtySpawnSpec, default_shell};
 use crate::worktree::{ReleaseOutcome, WorktreeRecord};
@@ -357,16 +357,43 @@ pub fn edit_file(
     new: &str,
     replace_all: bool,
 ) -> CodeResult<EditOutcome> {
+    edit_file_with_hooks(
+        root,
+        rel,
+        old,
+        new,
+        replace_all,
+        |file, bytes| file.write_all(bytes),
+        || {},
+    )
+}
+
+pub(crate) fn edit_file_with_hooks<W, H>(
+    root: &Path,
+    rel: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    write_fn: W,
+    pre_commit_hook: H,
+) -> CodeResult<EditOutcome>
+where
+    W: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    H: FnOnce(),
+{
     if old.is_empty() {
         return Err(CodeError::InvalidArgument(
             "old_string must not be empty (use code_write for full rewrites)".into(),
         ));
     }
     let (root, abs) = writable_path(root, rel)?;
-    let mut file =
-        FileParent::new(&root, &abs, false)?.open(crate::path_guard::FileAccess::Edit)?;
+    let parent = FileParent::new(&root, &abs, false)?;
+    let (mut file, expected_rev) =
+        parent.open_with_revision(crate::path_guard::FileAccess::Edit)?;
     let mut current = String::new();
     file.read_to_string(&mut current)?;
+    // Close the target handle before staging/renaming so Windows never blocks replacement.
+    drop(file);
 
     let occurrences = current.matches(old).count();
     if occurrences == 0 {
@@ -385,9 +412,14 @@ pub fn edit_file(
     } else {
         current.replacen(old, new, 1)
     };
-    file.rewind()?;
-    file.set_len(0)?;
-    file.write_all(updated.as_bytes())?;
+    parent.atomic_write_with(
+        ReplaceTarget::Existing {
+            revision: expected_rev,
+            expected_bytes: Some(current.as_bytes()),
+        },
+        |tmp| write_fn(tmp, updated.as_bytes()),
+        pre_commit_hook,
+    )?;
 
     Ok(EditOutcome {
         path: rel_display(&root, &abs),
@@ -425,20 +457,49 @@ pub fn write_file(
     content: &str,
     create_parents: bool,
 ) -> CodeResult<WriteOutcome> {
+    write_file_with_hooks(
+        root,
+        rel,
+        content,
+        create_parents,
+        |file, bytes| file.write_all(bytes),
+        || {},
+    )
+}
+
+pub(crate) fn write_file_with_hooks<W, H>(
+    root: &Path,
+    rel: &str,
+    content: &str,
+    create_parents: bool,
+    write_fn: W,
+    pre_commit_hook: H,
+) -> CodeResult<WriteOutcome>
+where
+    W: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    H: FnOnce(),
+{
     let (root, abs) = writable_path(root, rel)?;
     let parent = FileParent::new(&root, &abs, create_parents)?;
-    let (mut file, created) = match parent.open(crate::path_guard::FileAccess::CreateNew) {
-        Ok(file) => (file, true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (
-            parent.open(crate::path_guard::FileAccess::WriteExisting)?,
-            false,
-        ),
+    let (target, created) = match parent.inspect_existing() {
+        Ok((file, revision)) => {
+            drop(file);
+            (
+                ReplaceTarget::Existing {
+                    revision,
+                    expected_bytes: None,
+                },
+                false,
+            )
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (ReplaceTarget::CreateNew, true),
         Err(e) => return Err(e.into()),
     };
-    if !created {
-        file.set_len(0)?;
-    }
-    file.write_all(content.as_bytes())?;
+    parent.atomic_write_with(
+        target,
+        |tmp| write_fn(tmp, content.as_bytes()),
+        pre_commit_hook,
+    )?;
     Ok(WriteOutcome {
         path: rel_display(&root, &abs),
         bytes: content.len() as u64,

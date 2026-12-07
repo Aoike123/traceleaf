@@ -26,6 +26,7 @@ pub struct WorktreeSupervisor {
     pub(super) attention: Arc<dyn AttentionPort>,
     records: Mutex<BTreeMap<String, WorktreeRecord>>,
     op_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    repo_locks: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for WorktreeSupervisor {
@@ -57,6 +58,7 @@ impl WorktreeSupervisor {
             attention: Arc::new(NullAttention),
             records: Mutex::new(BTreeMap::new()),
             op_locks: Mutex::new(BTreeMap::new()),
+            repo_locks: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -83,12 +85,51 @@ impl WorktreeSupervisor {
             .clone()
     }
 
+    pub(super) fn repo_lock(&self, repo_root: &Path) -> CodeResult<Arc<Mutex<()>>> {
+        let canonical = resolve_real_root(repo_root)?;
+        let mut locks = self
+            .repo_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !locks.contains_key(&canonical) && locks.len() >= 512 {
+            let live: HashSet<PathBuf> = self
+                .lock()
+                .values()
+                .map(|record| record.repo_root.clone())
+                .collect();
+            locks.retain(|key, mutex| live.contains(key) || Arc::strong_count(mutex) > 1);
+        }
+        Ok(locks
+            .entry(canonical)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
     fn prune_op_lock(&self, handle_id: &str) {
         let mut locks = self.op_locks.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = locks.get(handle_id)
             && Arc::strong_count(entry) <= 2
         {
             locks.remove(handle_id);
+        }
+    }
+
+    fn prune_repo_lock(&self, repo_root: &Path) {
+        let still_live = self
+            .lock()
+            .values()
+            .any(|record| record.repo_root == repo_root);
+        if still_live {
+            return;
+        }
+        let mut locks = self
+            .repo_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = locks.get(repo_root)
+            && Arc::strong_count(entry) <= 1
+        {
+            locks.remove(repo_root);
         }
     }
 
@@ -346,6 +387,7 @@ impl WorktreeSupervisor {
         };
         self.lock().remove(handle_id);
         self.prune_op_lock(handle_id);
+        self.prune_repo_lock(&record.repo_root);
         Ok(outcome)
     }
 

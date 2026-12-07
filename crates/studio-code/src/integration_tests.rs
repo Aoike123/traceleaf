@@ -162,11 +162,18 @@ fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
 }
 
 fn assert_no_hidden_state(root: &Path) {
-    let found = scan_for_hidden_state(root, 5_000);
+    let scan = scan_for_hidden_state(root, 5_000);
     assert!(
-        found.is_empty(),
-        "Exit Gate #4 violated — hidden Meridian state found in {}: {found:?}",
-        root.display()
+        scan.complete,
+        "hidden state scan incomplete for {}: {:?}",
+        root.display(),
+        scan.truncated_reason
+    );
+    assert!(
+        scan.hits.is_empty(),
+        "Exit Gate #4 violated — hidden Meridian state found in {}: {:?}",
+        root.display(),
+        scan.hits
     );
 }
 

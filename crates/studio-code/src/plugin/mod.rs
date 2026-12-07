@@ -22,7 +22,9 @@ use crate::pty::{CommandPtyRunner, PtyBackend};
 use crate::tools;
 use crate::worktree::{WorktreeConfig, WorktreeRecord, WorktreeSupervisor};
 
-use self::shell_calls::{ShellCall, ShellCalls, cancel_registered};
+use self::shell_calls::{
+    ShellCall, ShellCalls, ShutdownGate, cancel_all_registered, cancel_registered,
+};
 
 async fn run_blocking<T: Send + 'static>(
     label: &str,
@@ -43,6 +45,7 @@ pub struct CodeStudio {
     supervisor: Arc<WorktreeSupervisor>,
     pty: Arc<dyn PtyBackend>,
     shells: ShellCalls,
+    gate: Arc<ShutdownGate>,
 }
 
 impl std::fmt::Debug for CodeStudio {
@@ -67,6 +70,7 @@ impl CodeStudio {
             supervisor: Arc::new(WorktreeSupervisor::default()),
             pty: Arc::new(CommandPtyRunner::new()),
             shells: ShellCalls::default(),
+            gate: Arc::new(ShutdownGate::default()),
         }
     }
 
@@ -76,6 +80,7 @@ impl CodeStudio {
             supervisor: Arc::new(WorktreeSupervisor::new(git, config)),
             pty: Arc::new(CommandPtyRunner::new()),
             shells: ShellCalls::default(),
+            gate: Arc::new(ShutdownGate::default()),
         }
     }
 
@@ -143,6 +148,7 @@ impl StudioPlugin for CodeStudio {
         ctx: &StudioSessionCtx,
         call: ToolCall,
     ) -> Result<ToolResult, StudioError> {
+        let admission = self.gate.try_enter()?;
         let this = self.clone();
         let ctx = ctx.clone();
         let tool_name = call.name.clone();
@@ -151,7 +157,16 @@ impl StudioPlugin for CodeStudio {
                 ShellCall::register(&self.shells, (ctx.thread_id.clone(), call.call_id.clone()))
             })
             .transpose()?;
+        if self.gate.is_shutting_down() {
+            if let Some(shell) = &shell {
+                shell.token().cancel();
+            }
+            return Err(StudioError::Message(
+                "code studio is shutting down; new calls are rejected".into(),
+            ));
+        }
         let outcome = run_blocking("code tool task", move || {
+            let _admission = admission;
             this.dispatch(&ctx, &call, shell.as_ref())
         })
         .await?;
@@ -187,9 +202,11 @@ impl StudioPlugin for CodeStudio {
         &self,
         ctx: &StudioSessionCtx,
     ) -> Result<StudioContextBlock, StudioError> {
+        let admission = self.gate.try_enter()?;
         let this = self.clone();
         let ctx = ctx.clone();
         run_blocking("code context task", move || {
+            let _admission = admission;
             let cwd = this.effective_cwd(&ctx);
             let (state, state_hash) = this.context_state(&ctx, &cwd);
             Ok(StudioContextBlock {
@@ -225,10 +242,12 @@ impl StudioPlugin for CodeStudio {
         ctx: &StudioSessionCtx,
         targets: &[String],
     ) -> Result<Vec<String>, StudioError> {
+        let admission = self.gate.try_enter()?;
         let this = self.clone();
         let ctx = ctx.clone();
         let targets = targets.to_vec();
         run_blocking("code verify_edits task", move || {
+            let _admission = admission;
             this.verify_edits_sync(&ctx, &targets)
         })
         .await?
@@ -238,8 +257,10 @@ impl StudioPlugin for CodeStudio {
         &self,
         req: PrepareWorkspaceReq,
     ) -> Result<WorkspaceHandle, StudioError> {
+        let admission = self.gate.try_enter()?;
         let supervisor = self.supervisor.clone();
         run_blocking("prepare_workspace task", move || {
+            let _admission = admission;
             Ok(supervisor.prepare(&req)?)
         })
         .await?
@@ -256,13 +277,23 @@ impl StudioPlugin for CodeStudio {
     }
 
     async fn shutdown(&self) -> Result<(), StudioError> {
-        let supervisor = self.supervisor.clone();
+        // 1. Close admission immediately so no new tool/shell/workspace calls enter.
+        self.gate.begin_shutdown();
+
+        // 2. Cancel & drain all in-flight one-shot `code_shell` tasks and other admitted calls,
+        //    then terminate any spawned PTY sessions, and ONLY THEN release worktrees.
+        let gate = self.gate.clone();
+        let shells = self.shells.clone();
         let pty = self.pty.clone();
+        let supervisor = self.supervisor.clone();
         run_blocking("code shutdown task", move || {
-            supervisor.release_all();
+            cancel_all_registered(&shells)?;
+            gate.wait_all_drained();
             pty.shutdown();
+            supervisor.release_all();
+            Ok::<(), StudioError>(())
         })
-        .await?;
+        .await??;
         Ok(())
     }
 }
@@ -467,5 +498,295 @@ mod tests {
     async fn shutdown_completes_cleanly() {
         let studio = CodeStudio::new();
         studio.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_admission_and_drains_blocking_shell_before_releasing_worktrees() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingMockPty {
+            supervisor: Arc<WorktreeSupervisor>,
+            handle_id: String,
+            started_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            events: std::sync::Mutex<Vec<&'static str>>,
+            pty_shutdown_called: AtomicBool,
+        }
+
+        impl PtyBackend for BlockingMockPty {
+            fn id(&self) -> &'static str {
+                "mock-blocking"
+            }
+
+            fn allocates_pty(&self) -> bool {
+                false
+            }
+
+            fn run(
+                &self,
+                _spec: &crate::pty::PtySpawnSpec,
+            ) -> crate::CodeResult<crate::pty::PtyOutput> {
+                unreachable!("code_shell must use run_cancellable")
+            }
+
+            fn run_cancellable(
+                &self,
+                _spec: &crate::pty::PtySpawnSpec,
+                cancel: &crate::pty::PtyCancellation,
+            ) -> crate::CodeResult<crate::pty::PtyOutput> {
+                if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                while cancel.check().is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                // Worktree MUST still exist and be registered until this one-shot shell finishes draining!
+                let record = self
+                    .supervisor
+                    .record(&self.handle_id)
+                    .expect("worktree released prematurely before shell drained");
+                assert!(
+                    record.worktree_path.is_dir(),
+                    "worktree directory deleted before shell drained"
+                );
+                assert!(
+                    !self.pty_shutdown_called.load(Ordering::Acquire),
+                    "pty.shutdown() ran before one-shot shell drained"
+                );
+                self.events.lock().unwrap().push("shell_drained");
+                cancel.check()?;
+                unreachable!()
+            }
+
+            fn spawn(
+                &self,
+                _spec: &crate::pty::PtySpawnSpec,
+            ) -> crate::CodeResult<(
+                crate::pty::PtySession,
+                std::sync::mpsc::Receiver<crate::pty::PtyEvent>,
+            )> {
+                unreachable!()
+            }
+
+            fn kill(&self, _session_id: &str) -> crate::CodeResult<()> {
+                Ok(())
+            }
+
+            fn shutdown(&self) {
+                self.pty_shutdown_called.store(true, Ordering::Release);
+                self.events.lock().unwrap().push("pty_shutdown");
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-shutdown-drain-{}-{}",
+            std::process::id(),
+            crate::worktree::now_ms()
+        ));
+        let repo_dir = dir.join("repo");
+        let wt_root = dir.join("wt-root");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        let git = GitRunner::default();
+        git.run_ok(&repo_dir, ["init"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "user.email", "t@example.invalid"])
+            .unwrap();
+        git.run_ok(&repo_dir, ["config", "user.name", "T"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+        git.run_ok(&repo_dir, ["add", "-A"]).unwrap();
+        git.run_ok(&repo_dir, ["commit", "-m", "init"]).unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut studio = CodeStudio::with_config(
+            git,
+            WorktreeConfig {
+                root: wt_root,
+                ..Default::default()
+            },
+        );
+        let mock_pty = Arc::new(BlockingMockPty {
+            supervisor: studio.supervisor.clone(),
+            handle_id: "code:thr-drain".into(),
+            started_tx: std::sync::Mutex::new(Some(started_tx)),
+            events: std::sync::Mutex::new(Vec::new()),
+            pty_shutdown_called: AtomicBool::new(false),
+        });
+        studio.pty = mock_pty.clone();
+
+        let ctx = StudioSessionCtx {
+            studio_id: "code".into(),
+            workspace_id: "ws-drain".into(),
+            root_path: repo_dir.clone(),
+            thread_id: "thr-drain".into(),
+            role_id: "architect".into(),
+            focus_json: None,
+        };
+        let handle = studio
+            .prepare_workspace(PrepareWorkspaceReq {
+                workspace_id: ctx.workspace_id.clone(),
+                root_path: repo_dir.clone(),
+                thread_id: ctx.thread_id.clone(),
+                role_id: ctx.role_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(handle.effective_cwd.is_dir());
+
+        let studio_shell = studio.clone();
+        let ctx_shell = ctx.clone();
+        let shell_task = tokio::spawn(async move {
+            studio_shell
+                .call_tool(
+                    &ctx_shell,
+                    ToolCall {
+                        call_id: "shell-blocking".into(),
+                        name: "code_shell".into(),
+                        arguments: json!({ "command": "sleep 60" }),
+                    },
+                )
+                .await
+        });
+
+        started_rx.await.unwrap();
+
+        // Initiate shutdown while the blocking shell call is in flight.
+        let studio_shutdown = studio.clone();
+        let shutdown_task = tokio::spawn(async move { studio_shutdown.shutdown().await });
+
+        // Wait until admission is closed (happens synchronously on shutdown entry).
+        while !studio.gate.is_shutting_down() {
+            tokio::task::yield_now().await;
+        }
+
+        // New tool and prepare_workspace calls must be rejected immediately.
+        let rejected_tool = studio
+            .call_tool(
+                &ctx,
+                ToolCall {
+                    call_id: "after-shutdown".into(),
+                    name: "code_read".into(),
+                    arguments: json!({ "path": "a.txt" }),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(rejected_tool.to_string().contains("shutting down"));
+
+        let rejected_prepare = studio
+            .prepare_workspace(PrepareWorkspaceReq {
+                workspace_id: ctx.workspace_id.clone(),
+                root_path: repo_dir.clone(),
+                thread_id: "thr-after".into(),
+                role_id: ctx.role_id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(rejected_prepare.to_string().contains("shutting down"));
+
+        shutdown_task.await.unwrap().unwrap();
+        let shell_err = shell_task.await.unwrap().unwrap_err();
+        assert!(shell_err.to_string().contains("cancelled"));
+
+        assert_eq!(
+            *mock_pty.events.lock().unwrap(),
+            vec!["shell_drained", "pty_shutdown"]
+        );
+        assert!(studio.supervisor.record("code:thr-drain").is_none());
+        assert!(!handle.effective_cwd.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_and_drains_real_blocking_command_pty_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-real-shutdown-{}-{}",
+            std::process::id(),
+            crate::worktree::now_ms()
+        ));
+        let repo_dir = dir.join("repo");
+        let wt_root = dir.join("wt-root");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        let git = GitRunner::default();
+        git.run_ok(&repo_dir, ["init"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "user.email", "t@example.invalid"])
+            .unwrap();
+        git.run_ok(&repo_dir, ["config", "user.name", "T"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+        git.run_ok(&repo_dir, ["add", "-A"]).unwrap();
+        git.run_ok(&repo_dir, ["commit", "-m", "init"]).unwrap();
+
+        let studio = CodeStudio::with_config(
+            git,
+            WorktreeConfig {
+                root: wt_root,
+                ..Default::default()
+            },
+        );
+        let ctx = StudioSessionCtx {
+            studio_id: "code".into(),
+            workspace_id: "ws-real-drain".into(),
+            root_path: repo_dir.clone(),
+            thread_id: "thr-real-drain".into(),
+            role_id: "architect".into(),
+            focus_json: None,
+        };
+        let handle = studio
+            .prepare_workspace(PrepareWorkspaceReq {
+                workspace_id: ctx.workspace_id.clone(),
+                root_path: repo_dir.clone(),
+                thread_id: ctx.thread_id.clone(),
+                role_id: ctx.role_id.clone(),
+            })
+            .await
+            .unwrap();
+
+        #[cfg(windows)]
+        let cmd = "ping -n 30 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let cmd = "sleep 30";
+
+        let studio_shell = studio.clone();
+        let ctx_shell = ctx.clone();
+        let shell_task = tokio::spawn(async move {
+            studio_shell
+                .call_tool(
+                    &ctx_shell,
+                    ToolCall {
+                        call_id: "real-blocking".into(),
+                        name: "code_shell".into(),
+                        arguments: json!({ "command": cmd, "timeout_secs": 30 }),
+                    },
+                )
+                .await
+        });
+
+        // Wait until the one-shot shell call is registered in `studio.shells`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while studio.shells.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for shell registration"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Give the spawned process a moment to start so shutdown exercises live tree termination.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        studio.shutdown().await.unwrap();
+        let shell_err = shell_task.await.unwrap().unwrap_err();
+        assert!(
+            shell_err.to_string().contains("cancelled")
+                || shell_err.to_string().contains("shutting down"),
+            "unexpected shell error: {shell_err}"
+        );
+        assert!(studio.supervisor.records().is_empty());
+        assert!(!handle.effective_cwd.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

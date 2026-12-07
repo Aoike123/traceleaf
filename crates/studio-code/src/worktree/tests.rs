@@ -72,13 +72,17 @@ fn hidden_state_scanner_finds_forbidden_dirs() {
     std::fs::create_dir_all(base.join(".meridian")).unwrap();
     std::fs::create_dir_all(base.join("nested")).unwrap();
     std::fs::write(base.join("nested").join("ok.txt"), b"x").unwrap();
-    let found = scan_for_hidden_state(&base, 100);
-    assert_eq!(found.len(), 1);
-    assert!(found[0].ends_with(".meridian"));
+    let scan = scan_for_hidden_state(&base, 100);
+    assert!(scan.complete);
+    assert_eq!(scan.truncated_reason, None);
+    assert_eq!(scan.hits.len(), 1);
+    assert!(scan.hits[0].ends_with(".meridian"));
 
     // A clean tree reports nothing.
     std::fs::remove_dir_all(base.join(".meridian")).unwrap();
-    assert!(scan_for_hidden_state(&base, 100).is_empty());
+    let clean = scan_for_hidden_state(&base, 100);
+    assert!(clean.complete);
+    assert!(clean.hits.is_empty());
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -115,17 +119,57 @@ fn hidden_state_scanner_finds_vw_skips_git_and_honors_depth_and_entry_caps() {
     let deep = base.join("d1/d2/d3/d4/d5/d6/d7/.vw");
     std::fs::create_dir_all(&deep).unwrap();
 
-    let found = scan_for_hidden_state(&base, 200);
-    assert_eq!(found.len(), 2, "found: {found:?}");
-    assert!(found[0].ends_with("a/.meridian"));
-    assert!(found[1].ends_with("sub/.vw"));
+    let scan = scan_for_hidden_state(&base, 200);
+    assert_eq!(scan.hits.len(), 2, "found: {:?}", scan.hits);
+    assert!(scan.hits[0].ends_with("a/.meridian"));
+    assert!(scan.hits[1].ends_with("sub/.vw"));
+    assert!(!scan.complete, "depth > 6 must report incomplete scan");
+    assert!(
+        scan.truncated_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("depth limit"),
+        "unexpected reason: {:?}",
+        scan.truncated_reason
+    );
 
-    // Tiny max_entries cap bounds traversal without panicking.
+    // Tiny max_entries cap bounds traversal and reports truncation explicitly.
     let capped = scan_for_hidden_state(&base, 1);
-    assert!(capped.len() <= 1);
+    assert!(capped.hits.len() <= 1);
+    assert!(!capped.complete);
+    assert!(
+        capped
+            .truncated_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("entry limit"),
+        "unexpected reason: {:?}",
+        capped.truncated_reason
+    );
 
-    // Missing root returns empty cleanly.
-    assert!(scan_for_hidden_state(&base.join("does-not-exist"), 100).is_empty());
+    let zero_cap = scan_for_hidden_state(&base, 0);
+    assert!(!zero_cap.complete);
+    assert!(
+        zero_cap
+            .truncated_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("entry limit")
+    );
+
+    // Missing root returns empty hits and marks scan incomplete with read error.
+    let missing = scan_for_hidden_state(&base.join("does-not-exist"), 100);
+    assert!(missing.hits.is_empty());
+    assert!(!missing.complete);
+    assert!(
+        missing
+            .truncated_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("failed to read directory"),
+        "unexpected reason: {:?}",
+        missing.truncated_reason
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 

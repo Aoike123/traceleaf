@@ -6,14 +6,19 @@
 
 use std::borrow::Cow;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CodeError, CodeResult};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetFileInformationByHandle,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub use os_core::path_guard::{is_within, normalize_lexical};
 
@@ -135,8 +140,36 @@ pub(crate) fn writable_path(root: &Path, target: &str) -> CodeResult<(PathBuf, P
 pub(crate) enum FileAccess {
     Read,
     Edit,
-    WriteExisting,
     CreateNew,
+}
+
+/// Snapshot of a regular file's identity and revision used to detect concurrent races
+/// before an atomic temp-file replace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileRevision {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    len: u64,
+    #[cfg(unix)]
+    modified: Option<std::time::SystemTime>,
+}
+
+pub(crate) enum ReplaceTarget<'a> {
+    CreateNew,
+    Existing {
+        revision: FileRevision,
+        expected_bytes: Option<&'a [u8]>,
+    },
 }
 
 /// Pins each parent while opening the leaf. On Unix each lookup is relative to
@@ -246,6 +279,13 @@ impl FileParent {
     }
 
     pub(crate) fn open(&self, access: FileAccess) -> std::io::Result<fs::File> {
+        self.open_with_revision(access).map(|(file, _)| file)
+    }
+
+    pub(crate) fn open_with_revision(
+        &self,
+        access: FileAccess,
+    ) -> std::io::Result<(fs::File, FileRevision)> {
         #[cfg(unix)]
         let file = {
             use std::os::fd::{AsRawFd, FromRawFd};
@@ -253,9 +293,9 @@ impl FileParent {
             flags |= match access {
                 FileAccess::Read => libc::O_RDONLY,
                 FileAccess::Edit => libc::O_RDWR,
-                FileAccess::WriteExisting => libc::O_WRONLY,
                 FileAccess::CreateNew => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             };
+            // SAFETY: `self.dir` is a valid open directory fd and `self.leaf` is NUL-terminated.
             let fd = unsafe {
                 libc::openat(
                     self.dir.as_raw_fd(),
@@ -267,6 +307,7 @@ impl FileParent {
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // SAFETY: `fd` was just returned as a valid owned file descriptor from `openat`.
             unsafe { fs::File::from_raw_fd(fd) }
         };
         #[cfg(windows)]
@@ -283,25 +324,289 @@ impl FileParent {
         if !meta.is_file() || is_link(&meta) {
             return Err(std::io::Error::other("expected a regular non-link file"));
         }
-        if matches!(access, FileAccess::WriteExisting | FileAccess::Edit) {
+        if access == FileAccess::Edit {
             #[cfg(unix)]
             let multi_link = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
             #[cfg(windows)]
-            let multi_link = {
-                use std::os::windows::io::AsRawHandle;
-                let mut info = BY_HANDLE_FILE_INFORMATION::default();
-                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                info.nNumberOfLinks > 1
-            };
+            let multi_link = file_info(&file)?.nNumberOfLinks > 1;
             if multi_link {
                 return Err(std::io::Error::other(
                     "refusing to modify a hard-linked file in place",
                 ));
             }
         }
-        Ok(file)
+        let rev = capture_revision(&file, &meta)?;
+        Ok((file, rev))
+    }
+
+    pub(crate) fn inspect_existing(&self) -> std::io::Result<(fs::File, FileRevision)> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+            // SAFETY: `self.dir` is a valid open directory fd and `self.leaf` is NUL-terminated.
+            let fd = unsafe { libc::openat(self.dir.as_raw_fd(), self.leaf.as_ptr(), flags, 0) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fd` was just returned as a valid owned file descriptor from `openat`.
+            unsafe { fs::File::from_raw_fd(fd) }
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.path)?
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || is_link(&meta) {
+            return Err(std::io::Error::other("expected a regular non-link file"));
+        }
+        #[cfg(unix)]
+        let multi_link = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
+        #[cfg(windows)]
+        let multi_link = file_info(&file)?.nNumberOfLinks > 1;
+        if multi_link {
+            return Err(std::io::Error::other(
+                "refusing to modify a hard-linked file in place",
+            ));
+        }
+        let rev = capture_revision(&file, &meta)?;
+        Ok((file, rev))
+    }
+
+    /// Writes payload to an exclusive temp file inside this pinned parent directory,
+    /// calls `sync_all()`, verifies target identity/revision, and atomically replaces
+    /// (or creates) the target without ever truncating a live handle.
+    pub(crate) fn atomic_write_with<W, H>(
+        &self,
+        target: ReplaceTarget<'_>,
+        write_fn: W,
+        pre_commit_hook: H,
+    ) -> CodeResult<()>
+    where
+        W: FnOnce(&mut fs::File) -> std::io::Result<()>,
+        H: FnOnce(),
+    {
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".sc-tmp-{}-{seq}", std::process::id());
+
+        #[cfg(unix)]
+        let tmp_cstr = std::ffi::CString::new(tmp_name.as_str())
+            .map_err(|_| CodeError::PathViolation("NUL in temp file name".into()))?;
+        #[cfg(windows)]
+        let tmp_path = {
+            let parent_dir = self
+                .path
+                .parent()
+                .ok_or_else(|| CodeError::InvalidArgument("expected a file path".into()))?;
+            parent_dir.join(&tmp_name)
+        };
+
+        struct TempGuard<'a> {
+            #[cfg(unix)]
+            dir: &'a fs::File,
+            #[cfg(unix)]
+            tmp_cstr: &'a std::ffi::CString,
+            #[cfg(windows)]
+            tmp_path: &'a Path,
+            armed: bool,
+        }
+        impl Drop for TempGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: `self.dir` is an open directory fd and `self.tmp_cstr` is NUL-terminated.
+                    unsafe {
+                        let _ = libc::unlinkat(self.dir.as_raw_fd(), self.tmp_cstr.as_ptr(), 0);
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let _ = fs::remove_file(self.tmp_path);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        let mut tmp_file = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let flags =
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `self.dir` is a valid open directory fd and `tmp_cstr` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    self.dir.as_raw_fd(),
+                    tmp_cstr.as_ptr(),
+                    flags,
+                    0o666 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: `fd` is a newly opened owned file descriptor from `openat`.
+            unsafe { fs::File::from_raw_fd(fd) }
+        };
+        #[cfg(windows)]
+        let mut tmp_file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&tmp_path)?
+        };
+
+        let mut guard = TempGuard {
+            #[cfg(unix)]
+            dir: &self.dir,
+            #[cfg(unix)]
+            tmp_cstr: &tmp_cstr,
+            #[cfg(windows)]
+            tmp_path: &tmp_path,
+            armed: true,
+        };
+
+        write_fn(&mut tmp_file)?;
+        if let ReplaceTarget::Existing { revision, .. } = &target {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let mode = (revision.mode & 0o7777) as libc::mode_t;
+                // SAFETY: `tmp_file` is a valid open file descriptor.
+                if unsafe { libc::fchmod(tmp_file.as_raw_fd(), mode) } < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            let _ = revision;
+        }
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+
+        pre_commit_hook();
+
+        match target {
+            ReplaceTarget::Existing {
+                revision,
+                expected_bytes,
+            } => {
+                let (mut current_file, current_rev) = match self.inspect_existing() {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(CodeError::Conflict(
+                            "target file disappeared during atomic write".into(),
+                        ));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                if current_rev != revision {
+                    return Err(CodeError::Conflict(
+                        "target file was modified concurrently during atomic write".into(),
+                    ));
+                }
+                if let Some(expected) = expected_bytes {
+                    let mut actual = Vec::with_capacity(expected.len());
+                    current_file.read_to_end(&mut actual)?;
+                    if actual != expected {
+                        return Err(CodeError::Conflict(
+                            "target file content changed concurrently during atomic edit".into(),
+                        ));
+                    }
+                }
+                drop(current_file);
+
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: `self.dir` is a valid directory fd and both names are NUL-terminated.
+                    if unsafe {
+                        libc::renameat(
+                            self.dir.as_raw_fd(),
+                            tmp_cstr.as_ptr(),
+                            self.dir.as_raw_fd(),
+                            self.leaf.as_ptr(),
+                        )
+                    } < 0
+                    {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    let _ = self.dir.sync_all();
+                }
+                #[cfg(windows)]
+                {
+                    let src = wide_null(&tmp_path);
+                    let dst = wide_null(&self.path);
+                    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 path strings.
+                    if unsafe {
+                        MoveFileExW(
+                            src.as_ptr(),
+                            dst.as_ptr(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        )
+                    } == 0
+                    {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+                guard.armed = false;
+            }
+            ReplaceTarget::CreateNew => {
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: `self.dir` is a valid directory fd and both names are NUL-terminated.
+                    if unsafe {
+                        libc::linkat(
+                            self.dir.as_raw_fd(),
+                            tmp_cstr.as_ptr(),
+                            self.dir.as_raw_fd(),
+                            self.leaf.as_ptr(),
+                            0,
+                        )
+                    } < 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::AlreadyExists {
+                            return Err(CodeError::Conflict(
+                                "target file appeared concurrently during atomic write".into(),
+                            ));
+                        }
+                        return Err(err.into());
+                    }
+                    // Unlink the temporary name now that the target link is established.
+                    // SAFETY: `self.dir` is a valid directory fd and `tmp_cstr` is NUL-terminated.
+                    unsafe {
+                        let _ = libc::unlinkat(self.dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+                    }
+                    let _ = self.dir.sync_all();
+                    guard.armed = false;
+                }
+                #[cfg(windows)]
+                {
+                    let src = wide_null(&tmp_path);
+                    let dst = wide_null(&self.path);
+                    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 path strings.
+                    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::AlreadyExists {
+                            return Err(CodeError::Conflict(
+                                "target file appeared concurrently during atomic write".into(),
+                            ));
+                        }
+                        return Err(err.into());
+                    }
+                    guard.armed = false;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn remove_file(&self) -> std::io::Result<()> {
@@ -315,6 +620,52 @@ impl FileParent {
         }
         #[cfg(windows)]
         fs::remove_file(&self.path)
+    }
+}
+
+#[cfg(windows)]
+fn file_info(file: &fs::File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle and `info` is stack-allocated.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn capture_revision(file: &fs::File, meta: &fs::Metadata) -> std::io::Result<FileRevision> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        Ok(FileRevision {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let info = file_info(file)?;
+        Ok(FileRevision {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            last_write_time: (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+                | u64::from(info.ftLastWriteTime.dwLowDateTime),
+            len: meta.len(),
+        })
     }
 }
 
