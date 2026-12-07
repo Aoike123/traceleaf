@@ -1308,3 +1308,94 @@ test('interrupted turn status stays terminal across history hydration and live r
   );
   assert.equal(routingPanelRaw.includes('./StrategyStage.tsx'), false);
 });
+
+test('extensible StudioDescriptorRegistry: 3rd studio (research) registers dynamically, preserves method scope, and excludes legacy ceo inbox threads', async () => {
+  const {
+    getStudioDescriptor,
+    listStudioDescriptors,
+    registerStudioDescriptor,
+  } = await import('../src/app/studioDescriptorRegistry.ts');
+  const { isLegacySystemInboxThread } = await import('../src/app/hooks/threadStreamingReducer.ts');
+  const { buildScopeOptions, scopeLabel } = await import('../src/stages/workshop/methodFields.ts');
+  const { collectAmbiguousMediaAlerts } = await import('../src/studios/video/components/ambiguousAlerts.ts');
+
+  const unregister = registerStudioDescriptor({
+    id: 'research',
+    labelZh: '深度调研室',
+    labelEn: 'Research Studio',
+    crumbRootZh: '深度调研',
+    crumbRootEn: 'Research',
+    defaultRoleId: 'researcher',
+    renderCenterStage: () => null,
+  });
+
+  try {
+    const desc = getStudioDescriptor('research');
+    assert.ok(desc);
+    assert.equal(desc.labelZh, '深度调研室');
+    assert.ok(listStudioDescriptors().some((d) => d.id === 'research'));
+
+    const dept = await bridgeExports.upsertDepartment({ name: '调研部' });
+    const emp = await bridgeExports.upsertEmployee({
+      department_id: dept.id,
+      name: '行业研究员',
+      role_id: 'researcher',
+      view_kind: 'research',
+    });
+    assert.equal(emp.view_kind, 'research');
+
+    const scopeOpts = buildScopeOptions(
+      [
+        {
+          id: 'research',
+          label: 'Research Studio',
+          icon: 'search',
+          concurrency_mode: 'resource_lease',
+          cost_unit_label: null,
+          capabilities: {
+            supports_canvas: false,
+            supports_timeline: false,
+            supports_worktree: false,
+            supports_media_drivers: false,
+            supports_tts: false,
+            supports_browser_session: true,
+            default_role_id: 'researcher',
+            label_zh: '深度调研室',
+          },
+        },
+      ],
+      listStudioDescriptors(),
+    );
+    assert.ok(scopeOpts.some((o) => o.value === 'research' && o.label === '深度调研室'));
+    assert.equal(scopeLabel('research'), 'research');
+
+    // Legacy synthetic 'ceo' / 'os-pool:media-inbox:' threads are excluded while thread_id === null alerts surface
+    assert.equal(isLegacySystemInboxThread({ id: 'os-pool:media-inbox:ws_1', role_id: 'ceo' }), true);
+    assert.equal(isLegacySystemInboxThread({ id: 'thr_1', role_id: 'researcher' }), false);
+
+    const nullThreadAlerts = collectAmbiguousMediaAlerts({
+      workspaceId: 'ws_vid_1',
+      pendingItems: [
+        {
+          id: 'attn_ws_null',
+          studio_id: 'video',
+          workspace_id: 'ws_vid_1',
+          thread_id: null,
+          kind: 'ambiguous_alert',
+          priority: 100,
+          summary: '工作区未归属线程的媒体扣费待核实',
+          payload_json: { job_id: 'job_null_1', pack: 'generation' },
+          status: 'pending',
+          created_at_ms: 1000,
+        },
+      ],
+    });
+    assert.equal(nullThreadAlerts.length, 1);
+    assert.equal(nullThreadAlerts[0]!.attentionId, 'attn_ws_null');
+
+    await bridgeExports.deleteEmployee(emp.id);
+    await bridgeExports.deleteDepartment(dept.id);
+  } finally {
+    unregister();
+  }
+});

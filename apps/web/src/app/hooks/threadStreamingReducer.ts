@@ -9,6 +9,7 @@ import type {
   ComboHubRecord,
   EmployeeRecord,
   ExecutionTrack,
+  MethodComboBinding,
   PoolEndpoint,
   RoleRoute,
   StudioId,
@@ -62,8 +63,15 @@ export function resolveCodeWorkspaceId(params: {
   return undefined;
 }
 
+export function isLegacySystemInboxThread(thread: { id: string; role_id?: string }): boolean {
+  return thread.role_id === 'ceo' || thread.id.startsWith('os-pool:media-inbox:');
+}
+
 export function selectScopedThread<
-  T extends Pick<ThreadSummary, 'id' | 'studio_id' | 'workspace_id' | 'archived' | 'isolation_ref'>,
+  T extends Pick<ThreadSummary, 'id' | 'studio_id' | 'workspace_id' | 'archived' | 'isolation_ref'> & {
+    employee_id?: string | null;
+    role_id?: string;
+  },
 >(
   list: readonly T[],
   params: {
@@ -71,6 +79,8 @@ export function selectScopedThread<
     workspaceId?: string;
     preferredThreadId?: string | null;
     isolationRef?: string | null;
+    employeeId?: string | null;
+    roleId?: string | null;
     strictWorkspace?: boolean;
   },
 ): T | null {
@@ -79,23 +89,48 @@ export function selectScopedThread<
   }
   const inScope = (thread: T) =>
     !thread.archived &&
+    !isLegacySystemInboxThread(thread) &&
     thread.studio_id === params.studioId &&
     (params.workspaceId === undefined || thread.workspace_id === params.workspaceId);
 
+  const employeeId = params.employeeId?.trim() || null;
+  const matchesEmployeeExact = (thread: T) =>
+    inScope(thread) && (!employeeId || thread.employee_id === employeeId);
+  const matchesLegacyFallback = (thread: T) =>
+    inScope(thread) &&
+    (!employeeId ||
+      ((thread.employee_id == null || thread.employee_id === '') &&
+        (!params.roleId || !thread.role_id || thread.role_id === params.roleId)));
+
+  const hasExactEmployeeThread = Boolean(employeeId && list.some(matchesEmployeeExact));
+
   const preferred = params.preferredThreadId
-    ? list.find((t) => t.id === params.preferredThreadId && inScope(t))
+    ? list.find((t) => {
+        if (t.id !== params.preferredThreadId) return false;
+        if (employeeId) {
+          if (t.employee_id) return t.employee_id === employeeId && inScope(t);
+          return !hasExactEmployeeThread && matchesLegacyFallback(t);
+        }
+        return inScope(t);
+      })
     : undefined;
   if (preferred) return preferred;
 
   if (params.isolationRef) {
-    const exactIsolation = list.find(
-      (t) => inScope(t) && t.isolation_ref === params.isolationRef,
-    );
+    const exactIsolation =
+      list.find((t) => matchesEmployeeExact(t) && t.isolation_ref === params.isolationRef) ??
+      (!hasExactEmployeeThread
+        ? list.find((t) => matchesLegacyFallback(t) && t.isolation_ref === params.isolationRef)
+        : undefined);
     if (exactIsolation) return exactIsolation;
     if (params.strictWorkspace) return null;
   }
 
-  return list.find(inScope) ?? null;
+  return (
+    list.find(matchesEmployeeExact) ??
+    (!hasExactEmployeeThread ? list.find(matchesLegacyFallback) : undefined) ??
+    null
+  );
 }
 
 export function buildPreviewTurnPair(params: {
@@ -409,6 +444,8 @@ export interface DispatchTurnDeps {
   endpoints: readonly PoolEndpoint[];
   roleRoutes: readonly RoleRoute[];
   comboHubs: readonly ComboHubRecord[];
+  methodComboBindings?: readonly MethodComboBinding[];
+  projectMethodId?: string | null;
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   threads: readonly ThreadRecord[];
@@ -438,6 +475,8 @@ export function resolveInitialThreadTrack(params: {
   endpoints: readonly PoolEndpoint[];
   roleRoutes: readonly RoleRoute[];
   comboHubs: readonly ComboHubRecord[];
+  methodComboBindings?: readonly MethodComboBinding[];
+  projectMethodId?: string | null;
   activeEmployee?: EmployeeRecord | null;
   roleId: string;
   studioId: StudioId;
@@ -452,15 +491,17 @@ export function resolveInitialThreadTrack(params: {
       track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
     },
     employee: params.activeEmployee ?? null,
-    methodId: params.activeEmployee?.method_id ?? null,
+    methodId: params.activeEmployee?.method_id ?? params.projectMethodId ?? null,
+    projectMethodId: params.projectMethodId ?? null,
     comboHubs: params.comboHubs,
+    methodComboBindings: params.methodComboBindings,
     endpoints: params.endpoints,
     roleRoutes: params.roleRoutes,
     requestedModel: params.model || null,
     requestedEffort: params.effort || null,
   });
 
-  if (params.preferredTrackMode) {
+  if (params.preferredTrackMode && cascade.effectiveUsagePriority.mode !== 'pinned') {
     const built = buildExecutionTrack({
       endpoints: params.endpoints,
       roleRoutes: params.roleRoutes,
@@ -535,6 +576,8 @@ export async function dispatchStudioTurnAction(
       endpoints: p.endpoints,
       roleRoutes: p.roleRoutes,
       comboHubs: p.comboHubs,
+      methodComboBindings: p.methodComboBindings,
+      projectMethodId: p.projectMethodId,
       activeEmployee: p.activeEmployee,
       roleId,
       studioId,
@@ -554,6 +597,8 @@ export async function dispatchStudioTurnAction(
       workspaceId: req.workspaceId,
       preferredThreadId: req.preferredThreadId ?? p.activeThreadIdRef.current,
       isolationRef: req.isolationRef,
+      employeeId: p.activeEmployee?.id ?? null,
+      roleId: req.roleId,
       strictWorkspace,
     });
     let threadId = matched?.id ?? null;
@@ -566,6 +611,7 @@ export async function dispatchStudioTurnAction(
         role_id: req.roleId,
         title: req.title,
         track: initial.track,
+        employee_id: p.activeEmployee?.id ?? null,
       });
       threadId = created.thread_id;
       p.setThreads((prev) => [
@@ -584,6 +630,10 @@ export async function dispatchStudioTurnAction(
           archived: false,
           created_at_ms: now,
           updated_at_ms: now,
+          employee_id: p.activeEmployee?.id ?? null,
+          combo_hub_id: initial.cascade.context.combo_hub_id,
+          usage_priority: initial.cascade.effectiveUsagePriority,
+          pinned_pool_id: initial.cascade.effectivePinnedPoolId,
         },
         ...prev,
       ]);
@@ -623,6 +673,8 @@ export async function dispatchStudioTurnAction(
       workspaceId: req.workspaceId,
       preferredThreadId: req.preferredThreadId ?? p.activeThreadIdRef.current,
       isolationRef: req.isolationRef,
+      employeeId: p.activeEmployee?.id ?? null,
+      roleId: req.roleId,
       strictWorkspace,
     });
     let threadId = existing?.id ?? null;
@@ -643,6 +695,7 @@ export async function dispatchStudioTurnAction(
         role_id: req.roleId,
         title: req.title,
         track,
+        employee_id: p.activeEmployee?.id ?? null,
       });
       threadId = handle.thread_id;
       const now = Date.now();
@@ -662,8 +715,11 @@ export async function dispatchStudioTurnAction(
         created_at_ms: now,
         updated_at_ms: now,
         combo_hub_id: cascade.context.combo_hub_id,
+        employee_id: p.activeEmployee?.id ?? null,
         usage_priority: cascade.effectiveUsagePriority,
+        usage_priority_explicit: cascade.context.usage_priority_source === 'thread',
         pinned_pool_id: cascade.effectivePinnedPoolId,
+        missing_combo_hub: cascade.context.missing_combo_hub,
       };
       p.setTauriThreads((prev) => [createdSummary, ...(prev ?? [])]);
       p.setThreads((prev) => [{ ...createdSummary, studio_id: req.studioId, status: 'idle' }, ...prev]);

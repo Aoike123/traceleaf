@@ -18,10 +18,10 @@ import type {
   CliBackend,
   ExecutionBaseline,
   ExecutionTrack,
-  KnownStudioId,
   PluginOverlayId,
   RightTabId,
   SpaceId,
+  StudioId,
 } from '../../contracts/os.ts';
 import { getExecutionGuardrails, updateExecutionGuardrails } from '../../lib/bridge/platform.ts';
 import { parseExecutionBaseline, serializeExecutionBaseline } from '../../lib/execution-baseline.ts';
@@ -78,7 +78,7 @@ export interface ShellNavigationContextValue {
   expandedProjectIds: string[];
   setExpandedProjectIds: (next: string[] | ((prev: string[]) => string[])) => void;
   handleToggleProject: (projectId: string) => void;
-  lastStudio: KnownStudioId;
+  lastStudio: StudioId;
   activeOverlay: PluginOverlayId | null;
   setActiveOverlay: Dispatch<SetStateAction<PluginOverlayId | null>>;
   activeDepartmentId: string | null;
@@ -128,7 +128,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [leftCompact, setLeftCompact] = useState(false);
   const [videoDrawerCollapsed, setVideoDrawerCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [lastStudio, setLastStudio] = useState<KnownStudioId>('code');
+  const [lastStudio, setLastStudio] = useState<StudioId>('code');
   const [activeOverlay, setActiveOverlay] = useState<PluginOverlayId | null>(null);
   const [activeDepartmentId, setActiveDepartmentId] = useLocalPreference<string | null>(
     'activeDepartmentId',
@@ -283,7 +283,15 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       const prev = prevSpaceRef.current;
       prevSpaceRef.current = next;
       setSpace(next);
-      if (next === 'video' || next === 'code') setLastStudio(next);
+      if (
+        next !== 'assets' &&
+        next !== 'workshop' &&
+        next !== 'strategy' &&
+        next !== 'engines' &&
+        next !== 'settings'
+      ) {
+        setLastStudio(next);
+      }
       if (videoAutoCompact) {
         if (next === 'video' && prev !== 'video') {
           leftBeforeVideoRef.current = leftCompact;

@@ -7,6 +7,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type {
   CliDriverPreset,
+  DriverDescriptor,
   LlmProtocol,
   PoolEndpoint,
   RoutingStrategy,
@@ -27,6 +28,7 @@ export interface EnginesStageProps {
   endpoints: PoolEndpoint[];
   strategies: Record<string, RoutingStrategy>;
   cliPresets?: CliDriverPreset[];
+  mediaDriverDescriptors?: DriverDescriptor[];
   onToggleEndpoint: (id: string) => void;
   onDeleteEndpoint?: (id: string) => Promise<void> | void;
   onProbeEndpoint?: (id: string) => Promise<ProbeEndpointResult>;
@@ -51,6 +53,7 @@ export function EnginesStage({
   endpoints,
   strategies,
   cliPresets,
+  mediaDriverDescriptors,
   onToggleEndpoint,
   onDeleteEndpoint,
   onProbeEndpoint,
@@ -324,6 +327,7 @@ export function EnginesStage({
         <div className="detail-stream-col">
           <MediaTtsProvidersPane
             mediaEndpoints={mediaEndpoints}
+            mediaDriverDescriptors={mediaDriverDescriptors}
             probeById={probeById}
             onToggleEndpoint={onToggleEndpoint}
             onProbeEndpoint={(ep) => void handleProbe(ep)}

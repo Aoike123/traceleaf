@@ -101,7 +101,7 @@ const SAMPLE_ROUTES: RoleRoute[] = [
 ];
 
 test('trackResolution: EFFORT_LADDER & clampEffort gracefully clamp unsupported ceilings', () => {
-  assert.deepEqual([...EFFORT_LADDER], ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual([...EFFORT_LADDER], ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 
   const clamped = clampEffort('Max', 'high');
   assert.equal(clamped.effort, 'high');
@@ -116,6 +116,10 @@ test('trackResolution: EFFORT_LADDER & clampEffort gracefully clamp unsupported 
   const unchanged = clampEffort('Medium', 'high');
   assert.equal(unchanged.effort, 'medium');
   assert.equal(unchanged.clamped, false);
+
+  const floored = clampEffort('none', { min: 'low', max: 'xhigh' });
+  assert.equal(floored.effort, 'low');
+  assert.equal(floored.clamped, true);
 });
 
 test('trackResolution: deriveAvailableModels & resolveRoute derive dynamically without hardcoded pool_api_sticky', () => {
@@ -160,7 +164,7 @@ test('trackResolution: deriveAvailableModels & resolveRoute derive dynamically w
   assert.equal(adaptive.track.track, 'adaptive');
   if (adaptive.track.track === 'adaptive') {
     assert.deepEqual(adaptive.track.pool_chain, ['pool_openai_main', 'pool_codex_oauth']);
-    assert.equal(adaptive.track.reasoning_effort, 'high');
+    assert.equal(adaptive.track.reasoning_effort, 'medium');
     assert.equal('pool_id' in adaptive.track, false);
   }
   assert.equal(adaptive.clampedEffort.clamped, true);
@@ -262,10 +266,11 @@ test('trackResolution: resolveConfigCascade handles Thread>Employee>Method>Globa
     endpoints: degradedEndpoints,
     roleRoutes: SAMPLE_ROUTES,
   });
-  assert.ok(subCascade.substitutedFrom?.startsWith('pool_codex_oauth'));
-  assert.equal(subCascade.effectiveTrack.track, 'adaptive');
-  if (subCascade.effectiveTrack.track === 'adaptive') {
-    assert.equal(subCascade.effectiveTrack.pool_chain[0], 'pool_openai_main');
+  assert.equal(subCascade.substitutedFrom, '↪ 替补 pool_codex_oauth -> pool_openai_main');
+  assert.equal(subCascade.context.substituted_from, '↪ 替补 pool_codex_oauth -> pool_openai_main');
+  assert.equal(subCascade.effectiveTrack.track, 'native');
+  if (subCascade.effectiveTrack.track === 'native') {
+    assert.equal(subCascade.effectiveTrack.pool_id, 'pool_openai_main');
     assert.equal(subCascade.effectiveTrack.model, 'gpt-5.4');
   }
 });
@@ -514,11 +519,11 @@ test('Composer trackResolution & clampEffort: protocol matching by EndpointKind,
   assert.equal(clampedSwitch.ok, true);
   if (clampedSwitch.ok) {
     assert.equal(clampedSwitch.clampedEffort.clamped, true);
-    assert.equal(clampedSwitch.clampedEffort.clampedTo, 'high');
+    assert.equal(clampedSwitch.clampedEffort.clampedTo, 'medium');
     assert.equal(clampedSwitch.track.track, 'native');
     if (clampedSwitch.track.track === 'native') {
       assert.equal(clampedSwitch.track.model, 'gpt-5.4-mini');
-      assert.equal(clampedSwitch.track.reasoning_effort, 'high');
+      assert.equal(clampedSwitch.track.reasoning_effort, 'medium');
     }
   }
 
@@ -537,7 +542,7 @@ test('Composer trackResolution & clampEffort: protocol matching by EndpointKind,
   if (initialOverride.track.track === 'native') {
     assert.equal(initialOverride.track.pool_id, 'pool_openai_main');
     assert.equal(initialOverride.track.model, 'gpt-5.4-mini');
-    assert.equal(initialOverride.track.reasoning_effort, 'high');
+    assert.equal(initialOverride.track.reasoning_effort, 'medium');
   }
 });
 
@@ -664,4 +669,291 @@ test('collectAmbiguousMediaAlerts deduplicates ambiguous_alert + ambiguous media
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0]!.attentionId, 'attn_tts_1');
   assert.equal(alerts[0]!.title, '待核实（已阻断自动重试）');
+});
+
+test('golden_config_vectors.json: 100% parity with Rust config_resolver across all 15 vectors', () => {
+  const testsDir = path.dirname(fileURLToPath(import.meta.url));
+  const vectorsPath = path.resolve(
+    testsDir,
+    '..',
+    '..',
+    '..',
+    'crates',
+    'os-app',
+    'tests',
+    'golden_config_vectors.json',
+  );
+  const raw = JSON.parse(fs.readFileSync(vectorsPath, 'utf8')) as {
+    version: number;
+    effort_ladder: string[];
+    vectors: Array<{
+      id: string;
+      description: string;
+      input: {
+        thread?: {
+          combo_hub_id?: string | null;
+          usage_priority?: { mode: 'matrix' } | { mode: 'pinned'; pool_id: string };
+          usage_priority_explicit?: boolean;
+          pinned_pool_id?: string | null;
+          missing_combo_hub?: string | null;
+        };
+        employee?: {
+          id?: string;
+          combo_hub_id?: string | null;
+          method_id?: string | null;
+          model_hub?: EmployeeRecord['model_hub'];
+          missing_combo_hub?: string | null;
+        };
+        project_method_id?: string | null;
+        method_bindings?: MethodComboBinding[];
+        combo_hubs?: Array<
+          Pick<ComboHubRecord, 'id' | 'primary_track' | 'step_assignments' | 'param_priority'>
+        >;
+        role_route?: RoleRoute | null;
+        global_auto_substitute?: boolean;
+        exhausted_pools?: string[];
+        blocked_accounts?: string[];
+        request: {
+          role_id: string;
+          studio_id: string;
+          model?: string | null;
+          reasoning_effort?: string | null;
+        };
+        endpoints: PoolEndpoint[];
+      };
+      expected: {
+        combo_hub_id: string | null;
+        combo_hub_source: string;
+        usage_priority_source: string;
+        pinned_account_source: string;
+        missing_combo_hub: string | null;
+        overrides_applied?: string[];
+        substituted_from?: string | null;
+        clamped_effort?: string | null;
+        track: Record<string, unknown>;
+      };
+    }>;
+  };
+
+  assert.deepEqual([...EFFORT_LADDER], raw.effort_ladder);
+  assert.ok(raw.vectors.length >= 15);
+
+  for (const vec of raw.vectors) {
+    const inp = vec.input;
+    const res = resolveConfigCascade({
+      thread: inp.thread
+        ? {
+            role_id: inp.request.role_id,
+            studio_id: inp.request.studio_id,
+            combo_hub_id: inp.thread.combo_hub_id ?? null,
+            usage_priority: inp.thread.usage_priority,
+            usage_priority_explicit: inp.thread.usage_priority_explicit,
+            pinned_pool_id: inp.thread.pinned_pool_id ?? null,
+            missing_combo_hub: inp.thread.missing_combo_hub ?? null,
+            track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
+          }
+        : {
+            role_id: inp.request.role_id,
+            studio_id: inp.request.studio_id,
+            track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
+          },
+      employee: inp.employee
+        ? {
+            id: inp.employee.id ?? 'emp_vec',
+            role_id: inp.request.role_id,
+            view_kind: inp.request.studio_id,
+            combo_hub_id: inp.employee.combo_hub_id ?? null,
+            method_id: inp.employee.method_id ?? null,
+            missing_combo_hub: inp.employee.missing_combo_hub ?? null,
+            model_hub: {
+              primary_track: inp.employee.model_hub?.primary_track ?? null,
+              step_assignments: inp.employee.model_hub?.step_assignments ?? [],
+              param_priority: inp.employee.model_hub?.param_priority ?? 'role',
+              usage_priority: inp.employee.model_hub?.usage_priority ?? { mode: 'matrix' },
+            },
+          }
+        : null,
+      projectMethodId: inp.project_method_id ?? null,
+      methodComboBindings: inp.method_bindings ?? [],
+      comboHubs: (inp.combo_hubs ?? []).map((h) => ({
+        id: h.id,
+        name: h.id,
+        description: '',
+        primary_track: h.primary_track ?? null,
+        step_assignments: h.step_assignments ?? [],
+        param_priority: h.param_priority ?? 'role',
+        is_builtin: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+      })),
+      endpoints: inp.endpoints,
+      roleRoutes: inp.role_route ? [inp.role_route] : [],
+      globalAutoSubstitute: inp.global_auto_substitute ?? false,
+      exhaustedPools: inp.exhausted_pools ?? [],
+      blockedAccounts: inp.blocked_accounts ?? [],
+      requestedModel: inp.request.model ?? null,
+      requestedEffort: inp.request.reasoning_effort ?? null,
+    });
+
+    assert.equal(res.context.combo_hub_id, vec.expected.combo_hub_id, `${vec.id}: combo_hub_id`);
+    assert.equal(res.context.combo_hub_source, vec.expected.combo_hub_source, `${vec.id}: combo_hub_source`);
+    assert.equal(res.context.usage_priority_source, vec.expected.usage_priority_source, `${vec.id}: usage_priority_source`);
+    assert.equal(res.context.pinned_account_source, vec.expected.pinned_account_source, `${vec.id}: pinned_account_source`);
+    assert.equal(res.context.missing_combo_hub, vec.expected.missing_combo_hub, `${vec.id}: missing_combo_hub`);
+    if (vec.expected.overrides_applied) {
+      for (const ov of vec.expected.overrides_applied) {
+        assert.ok(res.context.overrides_applied.includes(ov), `${vec.id}: missing override ${ov}`);
+      }
+    }
+    if (vec.expected.substituted_from !== undefined) {
+      assert.equal(res.context.substituted_from, vec.expected.substituted_from, `${vec.id}: substituted_from`);
+    }
+    if (vec.expected.clamped_effort !== undefined) {
+      assert.equal(res.context.clamped_effort, vec.expected.clamped_effort, `${vec.id}: clamped_effort`);
+    }
+    assert.deepEqual(res.effectiveTrack, vec.expected.track, `${vec.id}: track`);
+  }
+});
+
+test('Pinned(A) single-pool truth, methodComboBindings initial turn dispatch & employee_id thread isolation', async () => {
+  const { selectScopedThread } = await import('../src/app/hooks/threadStreamingReducer.ts');
+
+  const endpoints: PoolEndpoint[] = [
+    ...SAMPLE_ENDPOINTS,
+    {
+      id: 'ep_pool_c',
+      pool_id: 'pool_backup_c',
+      endpoint_kind: {
+        kind: 'llm_api',
+        protocol: 'openai_completions',
+        base_url: 'https://backup.invalid/v1',
+      },
+      credential_ref: 'vault:backup',
+      models: ['gpt-5.4'],
+      weight: 50,
+      max_concurrency: 2,
+      enabled: true,
+    },
+  ];
+  const hubB: ComboHubRecord = {
+    id: 'hub_target_b',
+    name: 'Target B',
+    description: '',
+    primary_track: {
+      track: 'native',
+      pool_id: 'pool_openai_main',
+      model: 'gpt-5.4',
+      reasoning_effort: 'high',
+    },
+    step_assignments: [
+      {
+        role_id: 'rust_architect',
+        label: 'Arch',
+        primary_pool_id: 'pool_openai_main',
+        fallback_pool_ids: ['pool_backup_c'],
+        model: 'gpt-5.4',
+        reasoning_effort: 'high',
+        tier: 'flagship',
+        exclusive_group: null,
+        priority: 100,
+        auto_substitute: true,
+        preferred_patterns: [],
+        lock_model: false,
+      },
+    ],
+    param_priority: 'panel',
+    is_builtin: false,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+
+  // Pinned(pool_codex_oauth) never expands to [A, B] even when hub primary_track targets pool_openai_main
+  const pinnedRes = resolveConfigCascade({
+    thread: {
+      role_id: 'rust_architect',
+      studio_id: 'code',
+      combo_hub_id: 'hub_target_b',
+      usage_priority: { mode: 'pinned', pool_id: 'pool_codex_oauth' },
+      usage_priority_explicit: true,
+      pinned_pool_id: 'pool_codex_oauth',
+      track: { track: 'native', pool_id: 'pool_openai_main', model: 'gpt-5.4', reasoning_effort: 'high' },
+    },
+    comboHubs: [hubB],
+    endpoints,
+    roleRoutes: SAMPLE_ROUTES,
+  });
+  assert.equal(pinnedRes.effectiveTrack.track, 'external_cli');
+  if (pinnedRes.effectiveTrack.track === 'external_cli') {
+    assert.equal(pinnedRes.effectiveTrack.pool_id, 'pool_codex_oauth');
+  }
+
+  // methodComboBindings propagates on initial turn even when employee has method_id: null & combo_hub_id: null
+  const empNoMethod: EmployeeRecord = {
+    id: 'emp_proj_method',
+    department_id: 'dept_1',
+    name: 'Project Member',
+    persona_prompt: '',
+    avatar_kind: 'code',
+    role_id: 'rust_architect',
+    method_id: null,
+    combo_hub_id: null,
+    model_hub: {
+      primary_track: null,
+      step_assignments: [],
+      param_priority: 'panel',
+      usage_priority: { mode: 'matrix' },
+    },
+    workspace_id: 'ws_1',
+    view_kind: 'code',
+    status: 'idle',
+    sort_order: 1,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+  const initialTurn = resolveInitialThreadTrack({
+    endpoints,
+    roleRoutes: SAMPLE_ROUTES,
+    comboHubs: [hubB],
+    methodComboBindings: [
+      { method_id: 'wf_method_1', combo_hub_id: 'hub_target_b', is_recommended: true, sort_order: 0 },
+    ],
+    projectMethodId: 'wf_method_1',
+    activeEmployee: empNoMethod,
+    roleId: 'rust_architect',
+    studioId: 'code',
+    model: '',
+    effort: '',
+  });
+  assert.equal(initialTurn.cascade.context.combo_hub_id, 'hub_target_b');
+  assert.equal(initialTurn.cascade.context.combo_hub_source, 'method');
+  assert.equal(initialTurn.track.track, 'adaptive');
+  if (initialTurn.track.track === 'adaptive') {
+    assert.deepEqual(initialTurn.track.pool_chain, ['pool_openai_main', 'pool_backup_c']);
+  }
+
+  // employee_id isolates two employees sharing the same workspace & studio
+  const sharedWsThreads = [
+    { id: 'thr_emp1', studio_id: 'video', workspace_id: 'ws_vid', archived: false, isolation_ref: null, employee_id: 'emp_1', role_id: 'video_director' },
+    { id: 'thr_emp2', studio_id: 'video', workspace_id: 'ws_vid', archived: false, isolation_ref: null, employee_id: 'emp_2', role_id: 'video_director' },
+  ];
+  assert.equal(
+    selectScopedThread(sharedWsThreads, {
+      studioId: 'video',
+      workspaceId: 'ws_vid',
+      preferredThreadId: 'thr_emp1',
+      employeeId: 'emp_2',
+      roleId: 'video_director',
+    })?.id,
+    'thr_emp2',
+  );
+  assert.equal(
+    selectScopedThread(sharedWsThreads, {
+      studioId: 'video',
+      workspaceId: 'ws_vid',
+      preferredThreadId: 'thr_emp1',
+      employeeId: 'emp_3',
+      roleId: 'video_director',
+    }),
+    null,
+  );
 });

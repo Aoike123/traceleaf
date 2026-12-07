@@ -6,12 +6,43 @@
  */
 import { useMemo, useState } from 'react';
 import { useWorkbench } from '../../app/WorkbenchContext.tsx';
+import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
 import type { EmployeeViewKind } from '../../contracts/os.ts';
 import { humanizeRoleId } from '../../lib/humanize.ts';
 import { BotIcon, FolderIcon, PlayFrameIcon, PlusIcon } from '../../shell/Icons.tsx';
 
 export function OrgSwitchDrawer() {
   const wb = useWorkbench();
+  const registeredStudios = useStudioDescriptors();
+  const studioOptions = useMemo(() => {
+    const map = new Map<string, { id: string; label: string; defaultRoleId: string }>();
+    for (const s of wb.studioDescriptors) {
+      map.set(s.id, {
+        id: s.id,
+        label: s.capabilities.label_zh || s.label || s.id,
+        defaultRoleId:
+          s.capabilities.default_role_id ||
+          (s.id === 'video' ? 'video_director' : s.id === 'code' ? 'rust_architect' : `${s.id}_lead`),
+      });
+    }
+    for (const reg of registeredStudios) {
+      const existing = map.get(reg.id);
+      if (!existing) {
+        map.set(reg.id, {
+          id: reg.id,
+          label: reg.labelZh || reg.labelEn || reg.id,
+          defaultRoleId:
+            reg.defaultRoleId ||
+            (reg.id === 'video' ? 'video_director' : reg.id === 'code' ? 'rust_architect' : `${reg.id}_lead`),
+        });
+      }
+    }
+    if (map.size === 0) {
+      map.set('code', { id: 'code', label: '研发代码区', defaultRoleId: 'rust_architect' });
+      map.set('video', { id: 'video', label: '视频制作区', defaultRoleId: 'video_director' });
+    }
+    return Array.from(map.values());
+  }, [registeredStudios, wb.studioDescriptors]);
 
   const [creatingDept, setCreatingDept] = useState(false);
   const [deptName, setDeptName] = useState('');
@@ -218,28 +249,20 @@ export function OrgSwitchDrawer() {
                     <label className="form-field">
                       <span className="form-label">工作区类型</span>
                       <div className="seg-pills" role="radiogroup" aria-label="工作区类型">
-                        <button
-                          type="button"
-                          className="btn-inst"
-                          aria-pressed={empViewKind === 'code'}
-                          onClick={() => {
-                            setEmpViewKind('code');
-                            setEmpRoleId('rust_architect');
-                          }}
-                        >
-                          研发代码区
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-inst"
-                          aria-pressed={empViewKind === 'video'}
-                          onClick={() => {
-                            setEmpViewKind('video');
-                            setEmpRoleId('video_director');
-                          }}
-                        >
-                          视频制作区
-                        </button>
+                        {studioOptions.map((st) => (
+                          <button
+                            key={st.id}
+                            type="button"
+                            className="btn-inst"
+                            aria-pressed={empViewKind === st.id}
+                            onClick={() => {
+                              setEmpViewKind(st.id);
+                              setEmpRoleId(st.defaultRoleId);
+                            }}
+                          >
+                            {st.label}
+                          </button>
+                        ))}
                       </div>
                     </label>
                     <label className="form-field">
@@ -365,7 +388,9 @@ export function OrgSwitchDrawer() {
                           />
                         </div>
                         <div className="org-emp-meta">
-                          <span>{emp.view_kind === 'video' ? '视频工作区' : '研发工作区'}</span>
+                          <span>
+                            {studioOptions.find((s) => s.id === emp.view_kind)?.label ?? emp.view_kind}
+                          </span>
                           <span>·</span>
                           <span>{humanizeRoleId(emp.role_id)}</span>
                           {hubLabel && (

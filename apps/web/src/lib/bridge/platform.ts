@@ -56,7 +56,7 @@ export interface ApplyAssetResult {
 
 export interface UpsertUnifiedMethodRequest {
   id?: string;
-  scope: 'video' | 'code' | 'general';
+  scope: StudioId | 'general';
   title: string;
   summary?: string;
   steps_json: Array<Record<string, unknown>>;
@@ -382,19 +382,20 @@ export function upsertUnifiedMethod(
   return invokeKernel<UnifiedMethod>('upsert_unified_method', { request }, () => {
     const id = request.id?.trim() || `method-${crypto.randomUUID().replaceAll('-', '')}`;
     const title = request.title.trim();
-    if (!title || !['video', 'code', 'general'].includes(request.scope)) throw new Error('做法名称或适用范围无效');
+    const scope = request.scope.trim();
+    if (!title || !scope) throw new Error('做法名称或适用范围无效');
     const prev = previewMethodHistory(id);
     const nextVersion = (prev?.versions.reduce((max, v) => Math.max(max, v.version), prev.active_version) ?? 0) + 1;
     const versionObj = {
       version: nextVersion,
-      id, title, scope: request.scope, summary: request.summary ?? '',
+      id, title, scope, summary: request.summary ?? '',
       steps: previewSteps(request.steps_json),
       role_overrides: [],
       gates: previewGates(request.gates_json ?? []),
     };
     const next: UnifiedMethod = {
       id,
-      scope: request.scope as UnifiedMethod['scope'],
+      scope: scope as UnifiedMethod['scope'],
       title,
       active_version: nextVersion,
       canary: null,
@@ -643,7 +644,12 @@ function cleanupCatalog(seed: Awaited<ReturnType<typeof loadShellTelemetrySeed>>
       is_active: !!supplied && (supplied.is_active || supplied.status === 'running' || supplied.status === 'blocked'),
     });
   }
-  const pending = new Set(getPreviewSession().attentions(false).map((item) => item.thread_id));
+  const pending = new Set(
+    getPreviewSession()
+      .attentions(false)
+      .map((item) => item.thread_id)
+      .filter((id): id is string => Boolean(id)),
+  );
   for (const [id, row] of rows) {
     if (previewPlatform.cleanupDeletedIds.has(id)) rows.delete(id);
     else row.is_active ||= row.status === 'running' || row.status === 'blocked' || pending.has(id)

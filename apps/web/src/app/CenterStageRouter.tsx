@@ -1,34 +1,37 @@
 /**
  * Center Stage Router:
- * - Always renders the active digital employee's studio (`code` or `video`).
+ * - Resolves and renders the active employee's studio dynamically via `StudioDescriptorRegistry`
+ *   (no hardcoded `code` vs `video` JSX branching).
  * - When a top-left plugin overlay (`org`, `assets`, `combo_hub`, `engines`, `settings`)
  *   is active, mounts a clean contextual overlay panel above the stage; `Esc` (Tier 2)
  *   or clicking "返回工作区" closes the overlay directly back to the active employee viewport.
  */
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
+import {
+  DefaultRegisteredStudioHost,
+  ensureBuiltinStudiosRegistered,
+} from '../app/registerBuiltinStudios.tsx';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import {
   useKernelSession,
   useOperationsCatalog,
   useShellNavigation,
-  useVideoWorkspace,
 } from '../app/WorkbenchContext.tsx';
+import { useStudioDescriptor } from '../app/WorkspaceViewRegistry.tsx';
 import { AssetHubStage } from '../stages/assets/AssetHubStage.tsx';
 import { EnginesStage } from '../stages/engines/EnginesStage.tsx';
 import { OrgSwitchDrawer } from '../stages/org/OrgSwitchDrawer.tsx';
 import { SettingsStage } from '../stages/settings/SettingsStage.tsx';
 import { StrategyStage } from '../stages/strategy/StrategyStage.tsx';
-import { CodeStudioStage } from '../studios/code/CodeStudioStage.tsx';
-import { VideoStudioStage } from '../studios/video/VideoStudioStage.tsx';
+
+ensureBuiltinStudiosRegistered();
 
 export function CenterStageRouter() {
   const nav = useShellNavigation();
   const ops = useOperationsCatalog();
-  const video = useVideoWorkspace();
   const session = useKernelSession();
   const { space, activeOverlay, setActiveOverlay } = nav;
   const { derived, actions } = session;
-  const playbookError = ops.methodsError || ops.accountError || derived.bindings.error;
 
   useEscapeLayer(2, Boolean(activeOverlay), () => {
     setActiveOverlay(null);
@@ -39,89 +42,23 @@ export function CenterStageRouter() {
     ? LEFT_PLUGIN_STACK.find((p) => p.id === activeOverlay) ?? null
     : null;
 
-  const effectiveStudio =
-    session.activeEmployee?.view_kind ?? (space === 'video' ? 'video' : 'code');
+  const effectiveStudio = session.activeEmployee?.view_kind ?? nav.lastStudio ?? space;
+  const studioDescriptor = useStudioDescriptor(effectiveStudio);
+
+  const stageProps = {
+    studioId: effectiveStudio,
+    activeEmployee: session.activeEmployee,
+    activeThread: session.activeThread,
+    kernelConnected: ops.bridge.kernelConnected,
+    onNotify: (text: string) => actions.pushMessage(effectiveStudio === 'code' ? 'code' : 'ops', text),
+  };
 
   return (
     <main className="center-stage">
-      {effectiveStudio === 'code' ? (
-        <CodeStudioStage
-          key={session.worktree}
-          worktree={session.worktree}
-          codePort={session.codePort}
-          sessionCtx={session.codeSessionCtx}
-          activeThread={derived.activeCodeThread}
-          seedContext={ops.worktreeSeedContexts[session.worktree] ?? null}
-          scope={derived.codeScope}
-          methods={ops.methodsData}
-          catalogError={ops.catalogError}
-          run={ops.codeRuns[session.worktree]}
-          onLaunch={session.launchCodeRun}
-          messages={session.codeMessages}
-          queue={session.codeQueue}
-          model={nav.model}
-          effort={nav.effort}
-          modelOptions={session.availableModels}
-          effortOptions={nav.effortOptions}
-          onSend={actions.handleCodeSend}
-          onSteerTurn={
-            derived.activeCodeThread
-              ? async (text) => {
-                  await session.steerTurn(derived.activeCodeThread!.id, text);
-                }
-              : undefined
-          }
-          onCancelTurn={
-            derived.activeCodeThread
-              ? () => session.cancelTurn(derived.activeCodeThread!.id)
-              : undefined
-          }
-          onForkThread={
-            derived.activeCodeThread
-              ? async (fromNodeId, title) => {
-                  await session.forkThread(derived.activeCodeThread!.id, fromNodeId, title);
-                }
-              : undefined
-          }
-          onAddQueue={(text) =>
-            session.setCodeQueue((prev) => [...prev, { id: `kq_${Date.now()}`, text }])
-          }
-          onRemoveQueue={(id) =>
-            session.setCodeQueue((prev) => prev.filter((q) => q.id !== id))
-          }
-          onChangeModel={nav.setModel}
-          onChangeEffort={nav.setEffort}
-          onNotify={(text) => actions.pushMessage('code', text)}
-        />
+      {studioDescriptor ? (
+        studioDescriptor.renderCenterStage(stageProps)
       ) : (
-        <VideoStudioStage
-          key={derived.activeVideoProject.id}
-          project={derived.activeVideoProject}
-          projects={ops.videoProjects}
-          mode={video.videoMode}
-          frozen={!!derived.videoAccount?.frozen}
-          kernelConnected={ops.bridge.kernelConnected}
-          workspaceContext={session.videoSessionCtx}
-          activeThreadId={derived.activeVideoThread?.id ?? null}
-          run={derived.videoRun}
-          method={derived.currentMethod}
-          version={derived.currentVersion}
-          bindings={derived.bindings.data}
-          playbookError={playbookError}
-          focusedSelection={video.videoFocusSelection}
-          pendingInspectorPatch={video.pendingInspectorPatch}
-          onChangeMode={video.setVideoMode}
-          onFocusSelection={video.setVideoFocusSelection}
-          onClearPendingInspectorPatch={video.clearPendingInspectorPatch}
-          onSendDirectorTurn={(text, focus) => session.handleAssistantSend(text, focus)}
-          onForkDirectorThread={
-            derived.activeVideoThread
-              ? async (fromNodeId, title) => {
-                  await session.forkThread(derived.activeVideoThread!.id, fromNodeId, title);
-                }
-              : undefined
-          }
-        />
+        <DefaultRegisteredStudioHost {...stageProps} />
       )}
 
       {activeOverlay && (
@@ -168,6 +105,7 @@ export function CenterStageRouter() {
                 endpoints={ops.endpoints}
                 strategies={ops.poolStrategies}
                 cliPresets={ops.cliPresets}
+                mediaDriverDescriptors={ops.mediaDriverDescriptors}
                 onToggleEndpoint={actions.handleToggleEndpoint}
                 onDeleteEndpoint={actions.handleDeleteEndpoint}
                 onProbeEndpoint={actions.handleProbeEndpoint}

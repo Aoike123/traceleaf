@@ -5,9 +5,10 @@
  * with center-right `Overview` & far-right `agy-lens` floating popovers in the 40px TitleBar.
  */
 import { CenterStageRouter } from './app/CenterStageRouter.tsx';
-import { SPACE_REGISTRY } from './app/spaces.ts';
+import { ensureBuiltinStudiosRegistered } from './app/registerBuiltinStudios.tsx';
 import { WorkbenchProvider, useWorkbench } from './app/WorkbenchContext.tsx';
 import {
+  useStudioDescriptor,
   useWorkspaceSlots,
   WorkspaceViewRegistryProvider,
 } from './app/WorkspaceViewRegistry.tsx';
@@ -16,18 +17,25 @@ import { LeftRail } from './shell/LeftRail.tsx';
 import { TitleBar } from './shell/TitleBar.tsx';
 import { AgyLensTitleCapsule, OverviewTitleTrigger } from './shell/TitleBarPopovers.tsx';
 
+ensureBuiltinStudiosRegistered();
+
 function WorkbenchShell() {
   const wb = useWorkbench();
   const slots = useWorkspaceSlots();
-  const effectiveStudio =
-    wb.activeEmployee?.view_kind ?? (wb.space === 'video' ? 'video' : 'code');
-  const isVideo = effectiveStudio === 'video';
-  const meta = SPACE_REGISTRY[effectiveStudio];
+  const effectiveStudio = wb.activeEmployee?.view_kind ?? wb.lastStudio ?? wb.space;
+  const studioDesc = useStudioDescriptor(effectiveStudio);
+  const backendDesc = wb.studioDescriptors.find((s) => s.id === effectiveStudio);
 
-  const crumbRoot = wb.activeDepartment?.name ?? (wb.lang === 'zh' ? meta.crumbRootZh : meta.crumbRootEn);
-  const crumbTarget = isVideo
-    ? wb.derived.activeVideoProject.label
-    : wb.worktree;
+  const crumbRootFallback =
+    wb.lang === 'zh'
+      ? (studioDesc?.crumbRootZh ?? backendDesc?.capabilities.crumb_root_zh ?? backendDesc?.label ?? effectiveStudio)
+      : (studioDesc?.crumbRootEn ?? backendDesc?.label ?? effectiveStudio);
+  const crumbRoot = wb.activeDepartment?.name ?? crumbRootFallback;
+  const crumbTarget =
+    studioDesc?.getCrumbTarget?.({
+      worktree: wb.worktree,
+      activeVideoProjectLabel: wb.derived.activeVideoProject.label,
+    }) ?? effectiveStudio;
   const crumbCurrent = wb.activeEmployee
     ? `${wb.activeEmployee.name} · ${crumbTarget}`
     : crumbTarget;
@@ -62,7 +70,7 @@ function WorkbenchShell() {
       <div
         className={[
           'workspace-grid',
-          isVideo ? 'is-video' : 'is-code',
+          `is-${effectiveStudio}`,
           wb.leftCompact ? 'left-collapsed' : '',
           showRightColumn ? 'has-right-slot' : 'right-collapsed',
         ]
@@ -84,7 +92,10 @@ function WorkbenchShell() {
         <CenterStageRouter />
 
         {showRightColumn && (
-          <aside className="right-slot" aria-label={isVideo ? '视频检视与助手' : '代码工作区文件与分支'}>
+          <aside
+            className="right-slot"
+            aria-label={studioDesc?.rightColumnAriaLabel ?? `${effectiveStudio} 工作区辅助面板`}
+          >
             {slots.rightSlot}
           </aside>
         )}

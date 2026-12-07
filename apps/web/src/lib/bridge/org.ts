@@ -13,7 +13,7 @@ import type {
   UpsertEmployeeRequest,
   UsagePriority,
 } from '../../contracts/os.ts';
-import { getPreviewKernelState, invokeKernel } from './core.ts';
+import { getPreviewKernelState, invokeKernel, KernelCommandError } from './core.ts';
 import type { ThreadSummary } from './types.ts';
 
 function nextId(prefix: string): string {
@@ -202,6 +202,7 @@ export function setEmployeeMethodHub(
         method_id: methodId,
         combo_hub_id: comboHubId,
         model_hub: overrides ? structuredClone(overrides) : structuredClone(prev.model_hub),
+        missing_combo_hub: null,
         updated_at_ms: Date.now(),
       };
       state.employees[idx] = structuredClone(next);
@@ -285,10 +286,10 @@ export function deleteComboHub(
       state.comboHubs = state.comboHubs.filter((h) => h.id !== id);
       state.methodComboBindings = state.methodComboBindings.filter((b) => b.combo_hub_id !== id);
       state.employees = state.employees.map((e) =>
-        e.combo_hub_id === id ? { ...e, combo_hub_id: null } : e,
+        e.combo_hub_id === id ? { ...e, combo_hub_id: null, missing_combo_hub: id } : e,
       );
       state.threads = state.threads.map((t) =>
-        t.combo_hub_id === id ? { ...t, combo_hub_id: null } : t,
+        t.combo_hub_id === id ? { ...t, combo_hub_id: null, missing_combo_hub: id } : t,
       );
     });
   return invokeKernel<void>('delete_combo_hub', { id }, fallback);
@@ -356,57 +357,106 @@ export function switchThreadComboHub(
     (() => {
       const state = getPreviewKernelState();
       const now = Date.now();
-      const hub = comboHubId ? state.comboHubs.find((h) => h.id === comboHubId) : undefined;
-      const thread = state.threads.find((t) => t.id === threadId);
-      if (thread) {
-        thread.combo_hub_id = comboHubId;
-        if (usagePriority) thread.usage_priority = structuredClone(usagePriority);
-        if (pinnedPoolId !== undefined) thread.pinned_pool_id = pinnedPoolId;
-        if (hub?.primary_track) thread.track = structuredClone(hub.primary_track);
-        thread.updated_at_ms = now;
+      const cleanThreadId = threadId.trim();
+      if (!cleanThreadId) {
+        throw new KernelCommandError('thread_id must not be empty', 'InvalidArgument');
       }
-      if (persistForEmployeeId) {
-        const emp = state.employees.find((e) => e.id === persistForEmployeeId);
-        if (emp) {
-          emp.combo_hub_id = comboHubId;
-          if (usagePriority) {
-            emp.model_hub = { ...emp.model_hub, usage_priority: structuredClone(usagePriority) };
-          }
-          emp.updated_at_ms = now;
+      const thread = state.threads.find((t) => t.id === cleanThreadId);
+      if (!thread) {
+        throw new KernelCommandError(`thread \`${cleanThreadId}\` not found`, 'NotFound');
+      }
+      const cleanHubId = comboHubId?.trim() || null;
+      const hub = cleanHubId ? state.comboHubs.find((h) => h.id === cleanHubId) : undefined;
+      if (cleanHubId && !hub) {
+        throw new KernelCommandError(`combo_hub \`${cleanHubId}\` not found`, 'NotFound');
+      }
+      const cleanEmpId = persistForEmployeeId?.trim() || null;
+      const emp = cleanEmpId ? state.employees.find((e) => e.id === cleanEmpId) : undefined;
+      if (cleanEmpId && !emp) {
+        throw new KernelCommandError(`employee \`${cleanEmpId}\` not found`, 'NotFound');
+      }
+      if (emp) {
+        if (emp.view_kind !== thread.studio_id) {
+          throw new KernelCommandError(
+            `employee \`${cleanEmpId}\` studio \`${emp.view_kind}\` does not match thread studio \`${thread.studio_id}\``,
+            'InvalidArgument',
+          );
+        }
+        if (emp.workspace_id && emp.workspace_id !== thread.workspace_id) {
+          throw new KernelCommandError(
+            `employee \`${cleanEmpId}\` belongs to a different workspace than thread \`${cleanThreadId}\``,
+            'InvalidArgument',
+          );
+        }
+        if (thread.employee_id && thread.employee_id !== cleanEmpId) {
+          throw new KernelCommandError(
+            `thread \`${cleanThreadId}\` is owned by a different employee`,
+            'InvalidArgument',
+          );
         }
       }
+
+      thread.combo_hub_id = cleanHubId;
+      thread.missing_combo_hub = null;
+      if (usagePriority) {
+        thread.usage_priority = structuredClone(usagePriority);
+        thread.usage_priority_explicit = true;
+        if (pinnedPoolId === undefined) {
+          thread.pinned_pool_id = usagePriority.mode === 'pinned' ? usagePriority.pool_id : null;
+        }
+      }
+      if (pinnedPoolId !== undefined) {
+        thread.pinned_pool_id = pinnedPoolId;
+      }
+      if (thread.usage_priority?.mode === 'pinned' && thread.pinned_pool_id) {
+        const pinnedPool = thread.pinned_pool_id;
+        thread.track =
+          thread.track.track === 'external_cli'
+            ? { ...thread.track, pool_id: pinnedPool }
+            : {
+                track: 'native',
+                pool_id: pinnedPool,
+                model:
+                  (thread.track.track === 'native' ? thread.track.model : thread.track.model) ??
+                  hub?.primary_track?.model ??
+                  '',
+                reasoning_effort: thread.track.reasoning_effort ?? null,
+              };
+      } else if (hub?.primary_track) {
+        thread.track = structuredClone(hub.primary_track);
+      }
+      thread.updated_at_ms = now;
+
+      if (emp) {
+        emp.combo_hub_id = cleanHubId;
+        emp.missing_combo_hub = null;
+        if (usagePriority) {
+          emp.model_hub = { ...emp.model_hub, usage_priority: structuredClone(usagePriority) };
+        }
+        emp.updated_at_ms = now;
+      }
+
       return {
-        id: thread?.id ?? threadId,
-        workspace_id: thread?.workspace_id ?? state.workspaces[0]?.id ?? 'preview',
-        studio_id: thread?.studio_id ?? state.workspaces[0]?.studio_id ?? 'code',
-        parent_thread_id: thread?.parent_thread_id ?? null,
-        role_id: thread?.role_id ?? 'rust_architect',
-        title: thread?.title ?? threadId,
-        active_leaf_id: thread?.active_leaf_id ?? null,
-        track: structuredClone(
-          thread?.track ??
-            hub?.primary_track ?? {
-              track: 'adaptive',
-              pool_chain: Array.from(
-                new Set(
-                  state.endpoints
-                    .filter((ep) => ep.enabled && ep.endpoint_kind.kind !== 'media_driver')
-                    .map((ep) => ep.pool_id),
-                ),
-              ),
-              model: null,
-              reasoning_effort: 'high',
-            },
-        ),
-        ext_session_id: thread?.ext_session_id ?? null,
-        isolation_ref: thread?.isolation_ref ?? null,
-        status: thread?.status ?? 'idle',
-        archived: thread?.archived ?? false,
-        created_at_ms: thread?.created_at_ms ?? now,
-        updated_at_ms: now,
-        combo_hub_id: comboHubId,
-        usage_priority: usagePriority ?? thread?.usage_priority ?? { mode: 'matrix' },
-        pinned_pool_id: pinnedPoolId !== undefined ? pinnedPoolId : (thread?.pinned_pool_id ?? null),
+        id: thread.id,
+        workspace_id: thread.workspace_id,
+        studio_id: thread.studio_id,
+        parent_thread_id: thread.parent_thread_id,
+        role_id: thread.role_id,
+        title: thread.title,
+        active_leaf_id: thread.active_leaf_id,
+        track: structuredClone(thread.track),
+        ext_session_id: thread.ext_session_id,
+        isolation_ref: thread.isolation_ref,
+        status: thread.status,
+        archived: thread.archived,
+        created_at_ms: thread.created_at_ms,
+        updated_at_ms: thread.updated_at_ms,
+        combo_hub_id: thread.combo_hub_id ?? null,
+        employee_id: thread.employee_id ?? null,
+        usage_priority: thread.usage_priority ?? { mode: 'matrix' },
+        usage_priority_explicit: thread.usage_priority_explicit ?? false,
+        pinned_pool_id: thread.pinned_pool_id ?? null,
+        missing_combo_hub: thread.missing_combo_hub ?? null,
       };
     });
   return invokeKernel<ThreadSummary>(

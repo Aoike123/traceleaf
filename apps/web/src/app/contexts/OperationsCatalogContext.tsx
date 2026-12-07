@@ -20,6 +20,7 @@ import type {
   CodeProjectGroup,
   ComboHubRecord,
   DepartmentRecord,
+  DriverDescriptor,
   EmployeeRecord,
   LiveSessionViewData,
   LlmCallTelemetry,
@@ -33,6 +34,7 @@ import type {
   RoleRoute,
   RoleViewData,
   RoutingStrategy,
+  StudioDescriptor,
   UnifiedMethod,
   VideoProjectEntry,
 } from '../../contracts/os.ts';
@@ -66,6 +68,11 @@ export interface OperationsCatalogContextValue {
   accountsData: McnAccount[];
   profilesData: RoleProfile[];
   cliPresets?: CliDriverPreset[];
+  setBootstrapCliPresets: Dispatch<SetStateAction<CliDriverPreset[] | undefined>>;
+  studioDescriptors: StudioDescriptor[];
+  setStudioDescriptors: Dispatch<SetStateAction<StudioDescriptor[]>>;
+  mediaDriverDescriptors: DriverDescriptor[];
+  setMediaDriverDescriptors: Dispatch<SetStateAction<DriverDescriptor[]>>;
   pendingItems: AttentionItem[] | undefined;
   accountError?: string;
   inboxError?: string;
@@ -151,6 +158,11 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   const [poolStrategies, setPoolStrategies] = useState<Record<string, RoutingStrategy>>({});
   const [quotaCycles, setQuotaCycles] = useState<QuotaCycleSnapshot[]>([]);
   const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, string>>({});
+  const [bootstrapCliPresets, setBootstrapCliPresets] = useState<CliDriverPreset[] | undefined>(
+    undefined,
+  );
+  const [studioDescriptors, setStudioDescriptors] = useState<StudioDescriptor[]>([]);
+  const [mediaDriverDescriptors, setMediaDriverDescriptors] = useState<DriverDescriptor[]>([]);
 
   const [departments, setDepartments] = useState<DepartmentRecord[]>([]);
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
@@ -196,7 +208,12 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       methodsData,
       accountsData,
       profilesData,
-      cliPresets: cliPresets.data,
+      cliPresets: bootstrapCliPresets ?? cliPresets.data,
+      setBootstrapCliPresets,
+      studioDescriptors,
+      setStudioDescriptors,
+      mediaDriverDescriptors,
+      setMediaDriverDescriptors,
       pendingItems: pending.data,
       accountError: accounts.error,
       inboxError: pending.error,
@@ -264,7 +281,10 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       methodsData,
       accountsData,
       profilesData,
+      bootstrapCliPresets,
       cliPresets.data,
+      studioDescriptors,
+      mediaDriverDescriptors,
       pending.data,
       accounts.error,
       pending.error,

@@ -162,6 +162,9 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setComboHubs: ops.setComboHubs,
     setMethodComboBindings: ops.setMethodComboBindings,
     setRecentMediaJobs: ops.setRecentMediaJobs,
+    setStudioDescriptors: ops.setStudioDescriptors,
+    setMediaDriverDescriptors: ops.setMediaDriverDescriptors,
+    setBootstrapCliPresets: ops.setBootstrapCliPresets,
     setResolvedApprovals: ops.setResolvedApprovals,
     setOperationsRevision: ops.refreshOperations,
     setOpsLog: ops.setOpsLog,
@@ -175,7 +178,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
       if (matched) return matched;
     }
     return (
-      ops.employees.find((e) => (nav.space === 'video' ? e.view_kind === 'video' : e.view_kind === 'code')) ??
+      ops.employees.find((e) => e.view_kind === nav.space) ??
       ops.employees[0] ??
       null
     );
@@ -194,7 +197,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
       nav.setActiveEmployeeId(emp.id);
       nav.setActiveDepartmentId(emp.department_id);
       nav.setActiveOverlay(null);
-      nav.selectSpace(emp.view_kind === 'video' ? 'video' : 'code');
+      nav.selectSpace(emp.view_kind);
       if (emp.view_kind === 'video' && emp.workspace_id) {
         const vp = ops.videoProjects.find((p) => p.workspaceId === emp.workspace_id || p.id === emp.workspace_id);
         if (vp) catalog.handleSelectVideoProject(vp);
@@ -242,6 +245,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     tauriRuntimeCalls,
     tauriContextByThread,
     activeThreadId,
+    activeEmployeeId: activeEmployee?.id ?? null,
     runningTaskIds: nav.runningTaskIds,
     activeVideoProjectId: video.activeVideoProjectId,
     worktree,

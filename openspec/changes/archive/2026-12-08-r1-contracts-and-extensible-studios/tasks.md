@@ -29,5 +29,5 @@
 
 ## Workflow follow-up
 
-- Wave A-2: Align `apps/web` contracts, `trackResolution.ts` (against `golden_config_vectors.json`), `StudioDescriptorRegistry`, `methodComboBindings` propagation, preview `NotFound`/`AccountView.run` parity, and `openspec/specs/frontend-bridge-v2-parity/spec.md`.
-- Wave A-2: Run `openspec sync-specs` / `openspec archive "r1-contracts-and-extensible-studios"` after full Wave A verification and commit.
+- [x] 5.2 Wave A-2: Align `apps/web` contracts, `trackResolution.ts` (against `golden_config_vectors.json`), `StudioDescriptorRegistry`, `methodComboBindings` propagation, preview `NotFound`/`AccountView.run` parity, and `openspec/specs/frontend-bridge-v2-parity/spec.md`.
+- [x] 5.3 Wave A-2: Run `openspec sync-specs` / `openspec archive "r1-contracts-and-extensible-studios"` after full Wave A verification and commit.

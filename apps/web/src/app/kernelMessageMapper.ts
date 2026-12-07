@@ -37,8 +37,15 @@ export function toThreadRecord(summary: ThreadSummary): ThreadRecord {
     created_at_ms: summary.created_at_ms,
     updated_at_ms: summary.updated_at_ms,
     ...(summary.combo_hub_id !== undefined ? { combo_hub_id: summary.combo_hub_id } : {}),
+    ...(summary.employee_id !== undefined ? { employee_id: summary.employee_id } : {}),
     ...(summary.usage_priority !== undefined ? { usage_priority: summary.usage_priority } : {}),
+    ...(summary.usage_priority_explicit !== undefined
+      ? { usage_priority_explicit: summary.usage_priority_explicit }
+      : {}),
     ...(summary.pinned_pool_id !== undefined ? { pinned_pool_id: summary.pinned_pool_id } : {}),
+    ...(summary.missing_combo_hub !== undefined
+      ? { missing_combo_hub: summary.missing_combo_hub }
+      : {}),
   };
 }
 

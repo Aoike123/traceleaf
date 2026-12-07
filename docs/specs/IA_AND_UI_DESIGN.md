@@ -9,7 +9,7 @@
 
 1. **彻底废除平级 8 空间与特权 CEO / 财务窗口**：
    - 破坏性删除 `ceo` 空间及特权总控/财务/部门日报组件（`CeoInboxStage`、`ApprovalQueueSection`、`CeoRunningTasksList`、`AccountMatrixPane`、`DepartmentReportPane`、`space === 'ceo'` 与 `ceoTab`）。
-   - 所有岗位、团队与能力通过持久化数据库实体 **「部门（`departments`）→ 员工（`employees`）」**（迁移 `0005_departments_and_employees.sql`）平等组织；未来若需组织者或分析类角色，均作为绑定对应「做法」的普通员工实体动态创建与扩展，不存在凌驾于部门之上的特权总控页。
+   - 所有岗位、团队与能力通过持久化数据库实体 **「部门（`departments`）→ 员工（`employees`）」**（迁移 `0005_departments_and_employees.sql` 与 `0006_extensible_studios_and_scoping.sql`）平等组织；未来若需组织者或分析类角色，均作为绑定对应「做法」的普通员工实体动态创建与扩展，不存在凌驾于部门之上的特权总控页。`threads.employee_id` 精确隔离共享工作区的多员工会话，无关联线程的系统级告警以 `thread_id = NULL` 写入 `attention_queue` 并在工作区内联呈现。
 2. **五层正交配置体系：N:M `做法` ↔ `ComboHub`（`method_combo_bindings`）与晚绑定替补**：
    - 「做法（`sop_methods`）」描述工作流程步骤与门禁；「组合配置 Hub（`combo_hubs`）」封装主控默认执行轨道、各步骤/子角色分配、`exclusive_group`、`priority`、`auto_substitute`、`preferred_patterns`（面向实时 `AvailableModelPool` 晚绑定，而非写死脆弱模型 ID）及有序 `fallback_pool_ids`；二者通过 `method_combo_bindings` 建立 N:M 推荐关联，同时任意固定做法均可自由挂载任意兼容组合 Hub！
    - **独立逐字段作用域级联（`Thread > Employee > Method > Global`）**：系统逐字段独立解析 `combo_hub_source`、`usage_priority_source`、`pinned_account_source`，若引用的自定义组合已被删除则平滑执行 `missing_combo_hub` 降级提醒；受阻/限流并在 `exclusive_group` 内启用 `auto_substitute` 时，向界面与 `agy-lens` 透传 `↪ 替补` 提示。
@@ -56,10 +56,10 @@
      - **`引擎接入`**（`EnginesStage`，含 `PoolEndpointsList`、`AddServiceDrawer` 与 `MediaTtsProvidersPane`）
      - **`偏好设置`**（`SettingsStage`）
    - 点击插件由 `CenterStageRouter` 以干净的上下文覆盖层（`.plugin-overlay-layer`）打开（`Esc` Tier 2 或点击「返回当前工作区 · Esc」立即返回当前员工主视角）。
-2. **`WorkspaceViewRegistry` 双向槽位注册协议（Anchor #2、`#3`、`#6` · `WorkspaceViewRegistryProvider` / `useRegisterWorkspaceView` / `useWorkspaceSlots`）**：
-   - 每个动态主视角（`CodeStudioStage`、`VideoStudioStage` 及后续做法视窗）通过 `useRegisterWorkspaceView(slots: WorkspaceViewRegistration)` 向全局壳层双向注册 3 个槽位（含 `leftSlot?`、`rightSlot?`、`overviewSummary?`）：
+2. **`StudioDescriptorRegistry` 与 `WorkspaceViewRegistry` 双向槽位注册协议（Anchor #2、`#3`、`#6` · `registerStudioDescriptor` / `WorkspaceViewRegistryProvider` / `useRegisterWorkspaceView` / `useWorkspaceSlots`）**：
+   - 各工作区插件通过 `StudioDescriptorRegistry`（`registerStudioDescriptor` / `getStudioDescriptor` / `listStudioDescriptors`）声明动态主视角，无硬编码二元分支；每个动态主视角（`CodeStudioStage`、`VideoStudioStage` 及后续扩展视窗）再通过 `useRegisterWorkspaceView(slots: WorkspaceViewRegistration)` 向全局壳层双向注册 3 个槽位（含 `leftSlot?`、`rightSlot?`、`overviewSummary?`）：
      - **`leftSlot?: ReactNode`（Anchor #2，跟随变化，允许没有）**：由当前视窗向外壳注册左栏下方目录（`CodeStudioStage` 注册当前部门/员工切换卡 + `codeProjects` Worktree/分叉树；`VideoStudioStage` 注册当前部门/员工切换卡 + `WorkspaceFileTree` 媒体池/索引/已入库目录；极简或收起态注册 `null` 时 `.left-stack-divider` 与 `.left-slot-scroll` 完全不渲染，**零空白占位**）；
-     - **`centerStage: ReactNode`（Anchor #3，跟随变化的主视角）**：`CenterStageRouter` 按选中员工 `view_kind` 动态渲染 `CodeStudioStage`（Claude Code Desktop + Grok Bot 对话流/`CodeConversationStream`/`worked-blocks`/行内审批与 `ambiguous_alert` 阻断/`InlineBrowserCard`/`CodeDockPanels` Diff 与 PTY 托盘 + `CodeLaunchBar`）或 `VideoStudioStage`（`OpticalCueStrip` + `InfiniteCanvas` 无限画布 / `DirectorStage` 监视器与多轨时间线 + 非模态 `VoiceStudioEditor`/`NodeDocumentModal`/`ExportDialog`）；
+     - **`centerStage: ReactNode`（Anchor #3，跟随变化的主视角）**：`CenterStageRouter` 通过 `getStudioDescriptor(effectiveStudio).renderCenterStage(...)` 动态渲染对应主视角（如 `CodeStudioStage` 的 Claude Code Desktop + Grok Bot 对话流/`CodeConversationStream`/`worked-blocks`/行内审批与 `ambiguous_alert` 阻断/`InlineBrowserCard`/`CodeDockPanels` Diff 与 PTY 托盘 + `CodeLaunchBar`，`VideoStudioStage` 的 `OpticalCueStrip` + `InfiniteCanvas` 无限画布 / `DirectorStage` 监视器与多轨时间线 + 非模态 `VoiceStudioEditor`/`NodeDocumentModal`/`ExportDialog`，或任意新注册 Studio 插件）；
      - **`rightSlot?: ReactNode`（Anchor #6，跟随变化，允许没有）**：由当前视窗向外壳注册右栏面板（`CodeStudioStage` 注册 `CodeRightInspector`，含 `文件` 变更列表/实时预览/两步还原与 `分支与合入` Worktree 状态及两步合并确认；`VideoStudioStage` 注册 `VideoRightInspector`，含 `属性与生成` `InspectorPane` / 做法绑定 / 全局资产库按需拾取 / AI 图像与视频生成，以及 `导演助手` `AssistantPane`；不需要右栏或收起时 `.workspace-grid` 第三列为 `0px`，**完全不渲染、零空白占位**，彻底不含遥测四页签）。
 3. **底部 `Composer` 快速切换工具条（Anchor #4 · `apps/web/src/shell/Composer.tsx`）**：
    - `CodeLaunchBar` 与 `DirectorAssistantPane` 统一共用 `Composer`，输入栏底檐内嵌 4 组紧凑快速按钮/胶囊（外加可选流内浏览器按钮）：

@@ -20,7 +20,9 @@ import {
   fetchBootstrapState,
   forkThread,
   getTelemetryOverview,
+  KernelCommandError,
   linkMethodComboHub,
+  listAccounts,
   listCliDriverPresets,
   listComboHubs,
   listDepartments,
@@ -43,6 +45,7 @@ import {
   upsertDepartment,
   upsertEmployee,
   upsertPoolEndpoint,
+  upsertUnifiedMethod,
   listRenderJobs,
   enqueueRender,
   cancelQueuedRender,
@@ -1255,4 +1258,141 @@ test('Commands #54-#69: preview fallbacks & Tauri IPC forwarding for Adaptive tr
     usagePriority: { mode: 'matrix' },
     pinnedPoolId: null,
   });
+});
+
+test('Wave A-2 parity: switchThreadComboHub preview NotFound/mismatch errors, nullable AttentionItem.thread_id, nullable AccountView.calendar.run & BootstrapState descriptors', async () => {
+  // Missing threadId in preview mode must reject with NotFound instead of synthesizing a thread
+  await assert.rejects(
+    () => switchThreadComboHub('thr_does_not_exist', 'hub_code_adaptive'),
+    (err: unknown) => err instanceof KernelCommandError && err.code === 'NotFound',
+  );
+
+  // Missing comboHubId in preview mode must reject with NotFound
+  await assert.rejects(
+    () => switchThreadComboHub('thr_code_wt1', 'hub_does_not_exist'),
+    (err: unknown) => err instanceof KernelCommandError && err.code === 'NotFound',
+  );
+
+  // Studio mismatch between employee and thread must reject
+  await assert.rejects(
+    () => switchThreadComboHub('thr_code_wt1', null, 'emp_video_director'),
+    (err: unknown) => err instanceof KernelCommandError && err.code === 'InvalidArgument',
+  );
+
+  // Threadless workspace alert (thread_id: null) maps cleanly without synthesizing 'ceo'
+  const threadlessCards = mapAttentionToApprovalCards([
+    {
+      id: 'attn_null_thread',
+      studio_id: 'video',
+      workspace_id: 'ws_vid_mv',
+      thread_id: null,
+      kind: 'ambiguous_alert',
+      priority: 100,
+      summary: 'Untracked media ambiguous outcome',
+      payload_json: { job_id: 'j_null_1', pool_id: 'pool_media_drivers' },
+      status: 'pending',
+      created_at_ms: Date.now(),
+    },
+  ]);
+  assert.equal(threadlessCards.length, 1);
+  assert.match(threadlessCards[0]!.command, /workspace: ws_vid_mv/);
+  assert.equal(threadlessCards[0]!.command.includes('thread: null'), false);
+
+  // Nullable calendar[].run & 3rd studio method scope parity
+  await withMockTauriInternals(
+    {
+      invoke: async <T = unknown>(cmd: string): Promise<T> => {
+        if (cmd === 'list_accounts') {
+          return [
+            {
+              id: 'acct_1',
+              name: 'Main',
+              platform: 'youtube',
+              workspace_id: 'ws_vid_mv',
+              tier_id: 'flagship',
+              daily_spend_usd: 0,
+              daily_cap_usd: 20,
+              monthly_spend_usd: 0,
+              monthly_cap_usd: 200,
+              frozen: false,
+              circuit_reason: null,
+              calendar: [
+                {
+                  project_id: 'proj_unscheduled',
+                  title: 'Pending Slot',
+                  scheduled_at_ms: 1700000000000,
+                  status: 'planned',
+                  method_id: null,
+                  thread_id: null,
+                  run: null,
+                },
+              ],
+            },
+          ] as T;
+        }
+        if (cmd === 'get_bootstrap_state') {
+          return {
+            app_version: '0.1.0',
+            db_path: 'memory',
+            studios: [],
+            workspaces: [],
+            threads: [],
+            attention_pending_count: 0,
+            pool_endpoints: [],
+            role_routes: [],
+            telemetry: {
+              llm_call_count: 0,
+              media_job_count: 0,
+              total_input_tokens: 0,
+              total_cache_read_tokens: 0,
+              total_cache_write_tokens: 0,
+              total_output_tokens: 0,
+              total_reasoning_tokens: 0,
+              total_llm_cost_usd: 0,
+              total_media_cost_usd: 0,
+              total_cost_usd: 0,
+              ambiguous_media_jobs: 0,
+              quota_cycles: [],
+            },
+            studio_descriptors: [
+              {
+                id: 'research',
+                label: 'Research Studio',
+                icon: 'search',
+                concurrency_mode: 'resource_lease',
+                cost_unit_label: null,
+                capabilities: {
+                  supports_canvas: false,
+                  supports_timeline: false,
+                  supports_worktree: false,
+                  supports_media_drivers: false,
+                  supports_tts: false,
+                  supports_browser_session: true,
+                  default_role_id: 'researcher',
+                  label_zh: '深度调研室',
+                  crumb_root_zh: '深度调研',
+                },
+              },
+            ],
+            media_driver_descriptors: [],
+            cli_presets: [],
+          } as T;
+        }
+        throw new Error(`unexpected: ${cmd}`);
+      },
+    },
+    async () => {
+      const accounts = await listAccounts();
+      assert.equal(accounts[0]?.calendar[0]?.run, null);
+      const boot = await fetchBootstrapState();
+      assert.equal(boot.studio_descriptors?.[0]?.id, 'research');
+    },
+  );
+
+  const researchMethod = await upsertUnifiedMethod({
+    scope: 'research',
+    title: '深度行业调研',
+    steps_json: [{ id: 's1', title: '检索一手信源', owner_role: 'researcher' }],
+  });
+  assert.equal(researchMethod.scope, 'research');
 });

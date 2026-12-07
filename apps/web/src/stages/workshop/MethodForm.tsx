@@ -1,11 +1,25 @@
-import { useState, type FormEvent } from 'react';
-import type { MethodGate, MethodStep, MethodVersion, UnifiedMethod } from '../../contracts/os.ts';
+import { useMemo, useState, type FormEvent } from 'react';
+import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
+import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
+import type {
+  MethodGate,
+  MethodStep,
+  MethodVersion,
+  StudioDescriptor,
+  UnifiedMethod,
+} from '../../contracts/os.ts';
 import type { UpsertUnifiedMethodRequest } from '../../lib/bridge/platform.ts';
 import { humanizeRoleId } from '../../lib/humanize.ts';
 import { BUILTIN_ROLE_PROFILES } from '../../lib/playbook-resolver.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { CheckIcon } from '../../shell/Icons.tsx';
-import { methodSummary, scopeOptions, splitEntries, type MethodScope } from './methodFields.ts';
+import {
+  buildScopeOptions,
+  methodSummary,
+  scopeLabel,
+  splitEntries,
+  type MethodScope,
+} from './methodFields.ts';
 
 interface StepDraft {
   step: MethodStep;
@@ -21,6 +35,7 @@ interface GateDraft {
 interface MethodFormProps {
   method?: UnifiedMethod;
   version?: MethodVersion;
+  studioDescriptors?: readonly StudioDescriptor[];
   busy: boolean;
   onDirtyChange?: () => void;
   onSave: (request: UpsertUnifiedMethodRequest) => Promise<void>;
@@ -36,14 +51,26 @@ function newStep(): StepDraft {
   return { step: { id: crypto.randomUUID(), title: '', owner_role: '', expected_outputs: [] }, outputs: '' };
 }
 
-export function MethodForm({ method, version, busy, onDirtyChange, onSave, onCancel }: MethodFormProps) {
-  const [scope, setScope] = useState<MethodScope>(
-    method?.scope === 'code'
-      ? 'code'
-      : (method?.scope as string | undefined) === 'general'
-        ? 'general'
-        : 'video',
-  );
+export function MethodForm({
+  method,
+  version,
+  studioDescriptors,
+  busy,
+  onDirtyChange,
+  onSave,
+  onCancel,
+}: MethodFormProps) {
+  const ops = useOptionalOperationsCatalog();
+  const registeredStudios = useStudioDescriptors();
+  const effectiveDescriptors = studioDescriptors ?? ops?.studioDescriptors;
+  const [scope, setScope] = useState<MethodScope>(() => method?.scope ?? 'video');
+  const dynamicScopeOptions = useMemo(() => {
+    const base = buildScopeOptions(effectiveDescriptors, registeredStudios);
+    if (scope && !base.some((o) => o.value === scope)) {
+      return [...base, { value: scope, label: scopeLabel(scope, effectiveDescriptors) }];
+    }
+    return base;
+  }, [effectiveDescriptors, registeredStudios, scope]);
   const [steps, setSteps] = useState<StepDraft[]>(() =>
     version?.steps.length
       ? version.steps.map((step) => ({ step, outputs: step.expected_outputs.join('，') }))
@@ -136,7 +163,7 @@ export function MethodForm({ method, version, busy, onDirtyChange, onSave, onCan
         </label>
         <div className="workshop-field">
           <span>适用模块</span>
-          <DarkroomSelect ariaLabel="适用模块" value={scope} options={scopeOptions} onChange={(value) => { onDirtyChange?.(); setScope(value as MethodScope); }} />
+          <DarkroomSelect ariaLabel="适用模块" value={scope} options={dynamicScopeOptions} onChange={(value) => { onDirtyChange?.(); setScope(value as MethodScope); }} />
         </div>
         <label className="workshop-field">
           简介

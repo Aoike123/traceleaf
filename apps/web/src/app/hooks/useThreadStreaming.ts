@@ -96,7 +96,11 @@ export interface UseThreadStreamingParams {
 }
 
 export function useThreadStreaming(p: UseThreadStreamingParams) {
-  const dispatchDeps = { ...p, comboHubs: p.comboHubs ?? [] };
+  const dispatchDeps = {
+    ...p,
+    comboHubs: p.comboHubs ?? [],
+    methodComboBindings: p.methodComboBindings ?? [],
+  };
 
   const handleForkThread = (threadId: string, fromNodeId: string, title?: string) =>
     forkThreadAction(p, threadId, fromNodeId, title);

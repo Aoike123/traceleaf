@@ -1,0 +1,185 @@
+/**
+ * Registers built-in `code` and `video` studios into `StudioDescriptorRegistry`.
+ * Third-party / additional studios register via `registerStudioDescriptor(...)`
+ * without editing `CenterStageRouter.tsx` or `App.tsx`.
+ */
+import { useMemo } from 'react';
+import {
+  useKernelSession,
+  useOperationsCatalog,
+  useShellNavigation,
+  useVideoWorkspace,
+} from './WorkbenchContext.tsx';
+import {
+  getStudioDescriptor,
+  registerStudioDescriptor,
+  type StudioStageRenderProps,
+} from './WorkspaceViewRegistry.tsx';
+import { CodeStudioStage } from '../studios/code/CodeStudioStage.tsx';
+import { VideoStudioStage } from '../studios/video/VideoStudioStage.tsx';
+
+function BuiltinCodeStudioStageHost() {
+  const nav = useShellNavigation();
+  const ops = useOperationsCatalog();
+  const session = useKernelSession();
+  const { derived, actions } = session;
+
+  return (
+    <CodeStudioStage
+      key={session.worktree}
+      worktree={session.worktree}
+      codePort={session.codePort}
+      sessionCtx={session.codeSessionCtx}
+      activeThread={derived.activeCodeThread}
+      seedContext={ops.worktreeSeedContexts[session.worktree] ?? null}
+      scope={derived.codeScope}
+      methods={ops.methodsData}
+      catalogError={ops.catalogError}
+      run={ops.codeRuns[session.worktree]}
+      onLaunch={session.launchCodeRun}
+      messages={session.codeMessages}
+      queue={session.codeQueue}
+      model={nav.model}
+      effort={nav.effort}
+      modelOptions={session.availableModels}
+      effortOptions={nav.effortOptions}
+      onSend={actions.handleCodeSend}
+      onSteerTurn={
+        derived.activeCodeThread
+          ? async (text) => {
+              await session.steerTurn(derived.activeCodeThread!.id, text);
+            }
+          : undefined
+      }
+      onCancelTurn={
+        derived.activeCodeThread
+          ? () => session.cancelTurn(derived.activeCodeThread!.id)
+          : undefined
+      }
+      onForkThread={
+        derived.activeCodeThread
+          ? async (fromNodeId, title) => {
+              await session.forkThread(derived.activeCodeThread!.id, fromNodeId, title);
+            }
+          : undefined
+      }
+      onAddQueue={(text) =>
+        session.setCodeQueue((prev) => [...prev, { id: `kq_${Date.now()}`, text }])
+      }
+      onRemoveQueue={(id) =>
+        session.setCodeQueue((prev) => prev.filter((q) => q.id !== id))
+      }
+      onChangeModel={nav.setModel}
+      onChangeEffort={nav.setEffort}
+      onNotify={(text) => actions.pushMessage('code', text)}
+    />
+  );
+}
+
+function BuiltinVideoStudioStageHost() {
+  const ops = useOperationsCatalog();
+  const video = useVideoWorkspace();
+  const session = useKernelSession();
+  const { derived } = session;
+  const playbookError = ops.methodsError || ops.accountError || derived.bindings.error;
+
+  return (
+    <VideoStudioStage
+      key={derived.activeVideoProject.id}
+      project={derived.activeVideoProject}
+      projects={ops.videoProjects}
+      mode={video.videoMode}
+      frozen={!!derived.videoAccount?.frozen}
+      kernelConnected={ops.bridge.kernelConnected}
+      workspaceContext={session.videoSessionCtx}
+      activeThreadId={derived.activeVideoThread?.id ?? null}
+      run={derived.videoRun}
+      method={derived.currentMethod}
+      version={derived.currentVersion}
+      bindings={derived.bindings.data}
+      playbookError={playbookError}
+      focusedSelection={video.videoFocusSelection}
+      pendingInspectorPatch={video.pendingInspectorPatch}
+      onChangeMode={video.setVideoMode}
+      onFocusSelection={video.setVideoFocusSelection}
+      onClearPendingInspectorPatch={video.clearPendingInspectorPatch}
+      onSendDirectorTurn={(text, focus) => session.handleAssistantSend(text, focus)}
+      onForkDirectorThread={
+        derived.activeVideoThread
+          ? async (fromNodeId, title) => {
+              await session.forkThread(derived.activeVideoThread!.id, fromNodeId, title);
+            }
+          : undefined
+      }
+    />
+  );
+}
+
+export function DefaultRegisteredStudioHost({ studioId }: StudioStageRenderProps) {
+  const ops = useOperationsCatalog();
+  const session = useKernelSession();
+  const descriptor = useMemo(
+    () => ops.studioDescriptors.find((s) => s.id === studioId),
+    [ops.studioDescriptors, studioId],
+  );
+  return (
+    <section className="space-view" data-testid={`studio-${studioId}`}>
+      <div className="detail-scroll">
+        <div className="detail-stream-col">
+          <div className="stage-head">
+            <div>
+              <h1 className="stage-title">
+                {descriptor?.capabilities.label_zh || descriptor?.label || studioId}
+              </h1>
+              <p className="stage-sub">
+                已通过 StudioDescriptorRegistry 动态挂载工作区「{studioId}」
+                {session.activeEmployee ? ` · 当前员工：${session.activeEmployee.name}` : ''}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+let builtinsRegistered = false;
+
+export function ensureBuiltinStudiosRegistered(): void {
+  if (builtinsRegistered && getStudioDescriptor('code') && getStudioDescriptor('video')) {
+    return;
+  }
+  builtinsRegistered = true;
+
+  if (!getStudioDescriptor('code')) {
+    registerStudioDescriptor({
+      id: 'code',
+      labelZh: '代码研发',
+      labelEn: 'Code Studio',
+      crumbRootZh: '代码研发',
+      crumbRootEn: 'Code Studio',
+      icon: 'code',
+      concurrencyMode: 'git_worktree',
+      defaultRoleId: 'rust_architect',
+      rightColumnAriaLabel: '代码工作区文件与分支',
+      getCrumbTarget: ({ worktree }) => worktree,
+      renderCenterStage: () => <BuiltinCodeStudioStageHost />,
+    });
+  }
+
+  if (!getStudioDescriptor('video')) {
+    registerStudioDescriptor({
+      id: 'video',
+      labelZh: '视频制作',
+      labelEn: 'Video Studio',
+      crumbRootZh: '视频制作',
+      crumbRootEn: 'Video Studio',
+      icon: 'play',
+      concurrencyMode: 'resource_lease',
+      defaultRoleId: 'video_director',
+      rightColumnAriaLabel: '视频检视与助手',
+      getCrumbTarget: ({ activeVideoProjectLabel }) => activeVideoProjectLabel,
+      renderCenterStage: () => <BuiltinVideoStudioStageHost />,
+    });
+  }
+}

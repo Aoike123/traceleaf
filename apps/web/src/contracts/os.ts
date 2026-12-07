@@ -122,7 +122,51 @@ export type ExecutionTrack =
       preferred_cli_backend?: CliBackend | null;
     };
 
-export type EmployeeViewKind = 'code' | 'video';
+export type EmployeeViewKind = StudioId;
+
+export interface StudioCapabilities {
+  supports_canvas: boolean;
+  supports_timeline: boolean;
+  supports_worktree: boolean;
+  supports_media_drivers: boolean;
+  supports_tts: boolean;
+  supports_browser_session: boolean;
+  default_role_id?: string | null;
+  label_zh?: string | null;
+  crumb_root_zh?: string | null;
+  extra?: unknown;
+}
+
+export interface StudioManifest {
+  id: string;
+  label: string;
+  icon: string;
+  concurrency_mode: 'git_worktree' | 'resource_lease';
+  cost_unit_label: string | null;
+}
+
+export interface StudioDescriptor extends StudioManifest {
+  capabilities: StudioCapabilities;
+}
+
+export interface DriverField {
+  key: string;
+  label: string;
+  type?: string;
+  optional?: boolean;
+}
+
+export interface DriverDescriptor {
+  id: string;
+  label: string;
+  description?: string;
+  categories: string[];
+  supports: Record<string, string[]>;
+  fields: DriverField[];
+  default_models: Record<string, string[]>;
+  supports_managed_voice: boolean;
+  inline_assets: boolean;
+}
 export type ParamPriority = 'panel' | 'role' | 'call';
 export type ExecutionBaseline = 'lean' | 'risk_tested' | 'custom';
 
@@ -221,6 +265,7 @@ export interface EmployeeRecord {
   view_kind: EmployeeViewKind;
   status: 'idle' | 'running' | 'blocked' | (string & {});
   sort_order: number;
+  missing_combo_hub?: string | null;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -266,8 +311,11 @@ export interface ThreadRecord {
   created_at_ms: number;
   updated_at_ms: number;
   combo_hub_id?: string | null;
+  employee_id?: string | null;
   usage_priority?: UsagePriority;
+  usage_priority_explicit?: boolean;
   pinned_pool_id?: string | null;
+  missing_combo_hub?: string | null;
 }
 
 export interface WorkedStep {
@@ -402,7 +450,7 @@ export interface AttentionItem {
   id: string;
   studio_id: StudioId;
   workspace_id: string;
-  thread_id: string;
+  thread_id: string | null;
   kind: AttentionKind;
   priority: number;
   summary: string;
@@ -565,13 +613,24 @@ export interface PlaybookRun {
 export interface McnAccount {
   id: string;
   name: string;
+  platform?: string;
+  workspace_id?: string | null;
   tier_id: ProfileTierId;
   daily_spend_usd: number;
   daily_cap_usd: number;
   monthly_spend_usd: number;
   monthly_cap_usd: number;
   frozen: boolean;
-  calendar: { project_id: string; title: string; scheduled_at_ms: number; status: string; run: PlaybookRun }[];
+  circuit_reason?: string | null;
+  calendar: {
+    project_id: string;
+    title: string;
+    scheduled_at_ms: number;
+    status: string;
+    method_id?: string | null;
+    thread_id?: string | null;
+    run: PlaybookRun | null;
+  }[];
 }
 
 export interface DeptTicket {
@@ -626,7 +685,7 @@ export interface RenderJob {
 
 /* ---------- Cross-Studio Session, Space & Tool Call Contracts ---------- */
 
-export type SpaceId =
+export type KnownSpaceId =
   | 'video'
   | 'code'
   | 'assets'
@@ -634,6 +693,8 @@ export type SpaceId =
   | 'strategy'
   | 'engines'
   | 'settings';
+
+export type SpaceId = StudioId | 'assets' | 'workshop' | 'strategy' | 'engines' | 'settings';
 
 export type PluginOverlayId =
   | 'org'

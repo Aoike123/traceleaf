@@ -1,8 +1,8 @@
 /**
- * Bidirectional 3-column WorkspaceViewRegistry:
- * Active studio (`code` or `video`) registers `leftSlot`, `rightSlot`, and
- * `overviewSummary` without hardcoding shell layout inside stages.
- * When `leftSlot` or `rightSlot` is null/undefined, the shell renders zero gutter.
+ * Bidirectional 3-column WorkspaceViewRegistry + re-exported StudioDescriptorRegistry:
+ * - Active studio registers `leftSlot`, `rightSlot`, and `overviewSummary` without hardcoding shell layout.
+ * - Host / plugins register studios via `registerStudioDescriptor(...)` (3rd+ studios such as `research`
+ *   render through `CenterStageRouter` and `App` without modifying core shell/router files).
  */
 import {
   createContext,
@@ -13,6 +13,16 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+
+export {
+  getStudioDescriptor,
+  listStudioDescriptors,
+  registerStudioDescriptor,
+  useStudioDescriptor,
+  useStudioDescriptors,
+  type FrontendStudioDescriptor,
+  type StudioStageRenderProps,
+} from './studioDescriptorRegistry.ts';
 
 export interface OverviewSummaryItem {
   id: string;

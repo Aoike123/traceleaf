@@ -5,9 +5,11 @@
 import type {
   ApprovalCardFixture,
   AttentionKind,
+  CliDriverPreset,
   ComboHubRecord,
   ContextBreakdown,
   DepartmentRecord,
+  DriverDescriptor,
   EmployeeRecord,
   EndpointKind,
   ExecutionTrack,
@@ -20,7 +22,9 @@ import type {
   PoolEndpoint,
   QuotaCycleSnapshot,
   RoleRoute,
+  StudioDescriptor,
   StudioId,
+  StudioManifest,
   UsagePriority,
 } from '../../contracts/os.ts';
 
@@ -28,6 +32,8 @@ export type {
   CliDriverPreset,
   ComboHubRecord,
   DepartmentRecord,
+  DriverDescriptor,
+  DriverField,
   EmployeeRecord,
   EmployeeViewKind,
   ExecutionBaseline,
@@ -38,6 +44,9 @@ export type {
   ProbeEndpointResult,
   ResolvedConfigContext,
   RoleCombinationSlot,
+  StudioCapabilities,
+  StudioDescriptor,
+  StudioManifest,
   UpsertComboHubRequest,
   UpsertDepartmentRequest,
   UpsertEmployeeRequest,
@@ -66,14 +75,6 @@ export type KernelEventName =
   | 'os://runtime-event'
   | 'os://runtime-lagged';
 
-export interface StudioManifest {
-  id: string;
-  label: string;
-  icon: string;
-  concurrency_mode: 'git_worktree' | 'resource_lease';
-  cost_unit_label: string | null;
-}
-
 export interface WorkspaceSummary {
   id: string;
   studio_id: string;
@@ -100,8 +101,11 @@ export interface ThreadSummary {
   created_at_ms: number;
   updated_at_ms: number;
   combo_hub_id?: string | null;
+  employee_id?: string | null;
   usage_priority?: UsagePriority;
+  usage_priority_explicit?: boolean;
   pinned_pool_id?: string | null;
+  missing_combo_hub?: string | null;
 }
 
 export type PoolEndpointView = PoolEndpoint;
@@ -185,6 +189,7 @@ export interface CreateThreadSpec {
   title: string;
   track: ExecutionTrack;
   parent_thread_id?: string | null;
+  employee_id?: string | null;
 }
 
 export interface ThreadHandle {
@@ -304,6 +309,9 @@ export interface BootstrapState {
   combo_hubs?: ComboHubRecord[];
   method_combo_bindings?: MethodComboBinding[];
   recent_media_jobs?: MediaJobTelemetry[];
+  studio_descriptors?: StudioDescriptor[];
+  media_driver_descriptors?: DriverDescriptor[];
+  cli_presets?: CliDriverPreset[];
 }
 
 export interface CeoApprovalCard extends ApprovalCardFixture {
@@ -361,4 +369,7 @@ export const EMPTY_BOOTSTRAP_STATE: BootstrapState = {
   combo_hubs: [],
   method_combo_bindings: [],
   recent_media_jobs: [],
+  studio_descriptors: [],
+  media_driver_descriptors: [],
+  cli_presets: [],
 };

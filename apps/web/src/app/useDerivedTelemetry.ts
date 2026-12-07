@@ -17,10 +17,12 @@ import type {
   RoutingStrategy,
   RunningTaskSeed,
   ScopeBinding,
+  StudioId,
   ThreadRecord,
   UnifiedMethod,
   VideoProjectEntry,
 } from '../contracts/os.ts';
+import { isLegacySystemInboxThread, selectScopedThread } from './hooks/threadStreamingReducer.ts';
 import {
   buildTauriHistoryFixture,
   buildTauriOverviewFixture,
@@ -63,13 +65,14 @@ export interface UseDerivedTelemetryParams {
   tauriRuntimeCalls: LlmCallTelemetry[];
   tauriContextByThread: Record<string, ContextBreakdown>;
   activeThreadId: string | null;
+  activeEmployeeId?: string | null;
   pendingItems: AttentionItem[] | undefined;
   resolvedApprovals: Record<string, string>;
   runningTaskIds: string[];
   activeVideoProjectId: string;
   videoProjects: VideoProjectEntry[];
   worktree: string;
-  lastStudio: 'video' | 'code';
+  lastStudio: StudioId;
   codeRuns: Record<string, PlaybookRun>;
   accountsData: McnAccount[] | undefined;
   methodsData: UnifiedMethod[] | undefined;
@@ -209,6 +212,7 @@ export function useDerivedTelemetry({
   tauriRuntimeCalls,
   tauriContextByThread,
   activeThreadId,
+  activeEmployeeId,
   pendingItems,
   resolvedApprovals,
   runningTaskIds,
@@ -246,22 +250,32 @@ export function useDerivedTelemetry({
     [approvalCards, resolvedApprovals],
   );
 
+  const visibleTauriThreads = useMemo(
+    () => (tauriThreads ?? []).filter((t) => !t.archived && !isLegacySystemInboxThread(t)),
+    [tauriThreads],
+  );
+
+  const visibleThreads = useMemo(
+    () => threads.filter((t) => !t.archived && !isLegacySystemInboxThread(t)),
+    [threads],
+  );
+
   const parallelCount = useMemo(
     () =>
       bridge.mode === 'tauri'
-        ? (tauriThreads ?? []).filter((t) => t.status === 'running' && !t.archived).length
+        ? visibleTauriThreads.filter((t) => t.status === 'running').length
         : runningTaskIds.length,
-    [bridge.mode, tauriThreads, runningTaskIds],
+    [bridge.mode, visibleTauriThreads, runningTaskIds],
   );
 
   const activeTauriThread = useMemo(() => {
-    if (bridge.mode !== 'tauri' || !tauriThreads || tauriThreads.length === 0) return null;
+    if (bridge.mode !== 'tauri' || visibleTauriThreads.length === 0) return null;
     if (activeThreadId) {
-      const matched = tauriThreads.find((t) => t.id === activeThreadId && !t.archived);
+      const matched = visibleTauriThreads.find((t) => t.id === activeThreadId);
       if (matched) return matched;
     }
-    return tauriThreads.find((t) => !t.archived) ?? tauriThreads[0] ?? null;
-  }, [bridge.mode, tauriThreads, activeThreadId]);
+    return visibleTauriThreads[0] ?? null;
+  }, [bridge.mode, visibleTauriThreads, activeThreadId]);
 
   const activeVideoProject: VideoProjectEntry =
     videoProjects.find((project) => project.id === activeVideoProjectId) ??
@@ -270,35 +284,32 @@ export function useDerivedTelemetry({
   const activeVideoThread = useMemo(() => {
     const workspaceId = activeVideoProject.workspaceId;
     if (!workspaceId) return null;
-    const matchesProject = (thread: ThreadRecord) =>
-      !thread.archived && thread.studio_id === 'video' && thread.workspace_id === workspaceId;
-    return (
-      threads.find((thread) => thread.id === activeThreadId && matchesProject(thread)) ??
-      threads.find(matchesProject) ??
-      null
-    );
-  }, [threads, activeThreadId, activeVideoProject.workspaceId]);
+    return selectScopedThread(visibleThreads, {
+      studioId: 'video',
+      workspaceId,
+      preferredThreadId: activeThreadId,
+      employeeId: activeEmployeeId,
+      strictWorkspace: true,
+    });
+  }, [visibleThreads, activeThreadId, activeEmployeeId, activeVideoProject.workspaceId]);
 
   const activeCodeThread = useMemo(() => {
-    if (activeThreadId) {
-      const matched = threads.find(
-        (t) =>
-          t.id === activeThreadId &&
-          !t.archived &&
-          t.studio_id === 'code' &&
-          (t.isolation_ref === worktree || t.id === worktree || !t.isolation_ref),
-      );
-      if (matched) return matched;
-    }
     return (
-      threads.find(
+      selectScopedThread(visibleThreads, {
+        studioId: 'code',
+        preferredThreadId: activeThreadId,
+        isolationRef: worktree,
+        employeeId: activeEmployeeId,
+      }) ??
+      visibleThreads.find(
         (t) =>
-          !t.archived &&
           t.studio_id === 'code' &&
+          (!activeEmployeeId || !t.employee_id || t.employee_id === activeEmployeeId) &&
           (t.isolation_ref === worktree || t.id === worktree),
-      ) ?? null
+      ) ??
+      null
     );
-  }, [threads, activeThreadId, worktree]);
+  }, [visibleThreads, activeThreadId, activeEmployeeId, worktree]);
 
   const callsByThread = useMemo(() => {
     const map = new Map<string, LlmCallTelemetry[]>();
@@ -348,7 +359,7 @@ export function useDerivedTelemetry({
   }, [bridge.mode, seedHistory, tauriTelemetry, tauriThreads, tauriRuntimeCalls]);
 
   const runningTasks = useMemo<RunningTaskSeed[]>(() => {
-    const sourceThreads = bridge.mode === 'tauri' ? (tauriThreads ?? []) : threads;
+    const sourceThreads = bridge.mode === 'tauri' ? visibleTauriThreads : visibleThreads;
     return sourceThreads
       .filter((t) => !t.archived && (t.status === 'running' || t.status === 'blocked'))
       .map((t) => {
@@ -365,7 +376,7 @@ export function useDerivedTelemetry({
           id: t.id,
           title: t.title,
           subtitle: `${humanizeRoleId(t.role_id)} · ${trackModelOrPool}`,
-          space: t.studio_id === 'code' ? 'code' : 'video',
+          space: t.studio_id,
           elapsed: `${mins}:${secs}`,
           costUsd: 0,
           state: t.status === 'running' ? 'running' : 'review',
@@ -377,7 +388,7 @@ export function useDerivedTelemetry({
               : 'team',
         };
       });
-  }, [bridge.mode, tauriThreads, threads]);
+  }, [bridge.mode, visibleTauriThreads, visibleThreads]);
 
   const codeWorkspaceId = useMemo(
     () => tauriWorkspaces.find((ws) => ws.studio_id === 'code')?.id ?? 'ws_code_meridian',
@@ -391,7 +402,7 @@ export function useDerivedTelemetry({
   const { videoAccount, videoRun } = useMemo(() => {
     for (const acct of accountsData ?? []) {
       const slot = acct.calendar.find((s) => s.project_id === activeVideoProject.id);
-      if (slot) return { videoAccount: acct, videoRun: slot.run };
+      if (slot) return { videoAccount: acct, videoRun: slot.run ?? undefined };
     }
     return { videoAccount: undefined, videoRun: undefined };
   }, [accountsData, activeVideoProject.id]);

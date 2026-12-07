@@ -5,8 +5,9 @@
  * (`pool_media_image`, `pool_media_video`, `pool_media_tts`), with `credential_bound`
  * status and 2-step delete confirmation.
  */
-import { useState } from 'react';
-import type { PoolEndpoint } from '../../contracts/os.ts';
+import { useMemo, useState } from 'react';
+import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
+import type { DriverDescriptor, PoolEndpoint } from '../../contracts/os.ts';
 import { formatBridgeError, type UpsertPoolEndpointRequest } from '../../lib/bridge.ts';
 import { humanizeEndpointName } from '../../lib/humanize.ts';
 import { DRIVER_IDS } from '../../lib/studio-options.ts';
@@ -16,7 +17,7 @@ import type { ProbeState } from './PoolEndpointsList.tsx';
 
 interface MediaPreset {
   id: string;
-  defaultDriverId: (typeof DRIVER_IDS)[number];
+  defaultDriverId: string;
   poolId: string;
   title: string;
   category: '图像生成' | '视频生成' | '语音合成 (TTS)';
@@ -56,6 +57,7 @@ const MEDIA_PRESETS: readonly MediaPreset[] = [
 
 export interface MediaTtsProvidersPaneProps {
   mediaEndpoints: PoolEndpoint[];
+  mediaDriverDescriptors?: readonly DriverDescriptor[];
   probeById: Record<string, ProbeState>;
   onToggleEndpoint: (id: string) => void;
   onProbeEndpoint: (ep: PoolEndpoint) => void;
@@ -74,12 +76,14 @@ function isValidHttpUrl(raw: string): boolean {
 
 export function MediaTtsProvidersPane({
   mediaEndpoints,
+  mediaDriverDescriptors,
   probeById,
   onToggleEndpoint,
   onProbeEndpoint,
   onDeleteEndpoint,
   onUpsertEndpoint,
 }: MediaTtsProvidersPaneProps) {
+  const ops = useOptionalOperationsCatalog();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [driverDraft, setDriverDraft] = useState<string>('openai-compatible');
   const [urlDraft, setUrlDraft] = useState('');
@@ -88,6 +92,18 @@ export function MediaTtsProvidersPane({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const effectiveDescriptors = mediaDriverDescriptors ?? ops?.mediaDriverDescriptors;
+  const driverOptions = useMemo(() => {
+    const base =
+      effectiveDescriptors && effectiveDescriptors.length > 0
+        ? effectiveDescriptors.map((d) => ({ value: d.id, label: d.label || d.id }))
+        : DRIVER_IDS.map((d) => ({ value: d, label: d }));
+    if (driverDraft && !base.some((o) => o.value === driverDraft)) {
+      return [...base, { value: driverDraft, label: driverDraft }];
+    }
+    return base;
+  }, [driverDraft, effectiveDescriptors]);
 
   const byPoolOrDriver = new Map<string, PoolEndpoint>();
   for (const ep of mediaEndpoints) {
@@ -227,7 +243,7 @@ export function MediaTtsProvidersPane({
                     <DarkroomSelect
                       ariaLabel={`${preset.title}驱动`}
                       value={driverDraft}
-                      options={DRIVER_IDS.map((d) => ({ value: d, label: d }))}
+                      options={driverOptions}
                       onChange={setDriverDraft}
                     />
                   </label>

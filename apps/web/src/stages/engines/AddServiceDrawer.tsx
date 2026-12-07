@@ -87,6 +87,68 @@ export function AddServiceDrawer({
     [cliPresets],
   );
 
+  const effectiveCliPills = useMemo(() => {
+    const pills = new Map<
+      string,
+      {
+        id: string;
+        label: string;
+        defaults: {
+          pool_id: string;
+          driver_id: string;
+          protocol: CliProtocol;
+          command: string;
+          args: string[];
+          auth_mode: CliAuthMode;
+        };
+      }
+    >();
+    for (const preset of cliPresets ?? []) {
+      pills.set(preset.driver_id, {
+        id: preset.driver_id,
+        label: preset.display_name || preset.driver_id,
+        defaults: {
+          pool_id: `pool_cli_${preset.driver_id}`,
+          driver_id: preset.driver_id,
+          protocol: preset.protocol,
+          command: preset.command,
+          args: [...preset.args],
+          auth_mode: preset.auth_mode,
+        },
+      });
+    }
+    for (const spec of CLI_PILL_SPECS) {
+      if (!pills.has(spec.id)) {
+        pills.set(spec.id, {
+          ...spec,
+          defaults: { ...spec.defaults, args: [...spec.defaults.args] },
+        });
+      }
+    }
+    return Array.from(pills.values());
+  }, [cliPresets]);
+
+  const effectiveProtocolOptions = useMemo(() => {
+    const seen = new Set<string>(CLI_PROTOCOL_OPTIONS);
+    const list: { value: string; label: string }[] = CLI_PROTOCOL_OPTIONS.map((value) => ({
+      value,
+      label: PROTOCOL_LABEL[value],
+    }));
+    for (const preset of cliPresets ?? []) {
+      if (preset.protocol && !seen.has(preset.protocol)) {
+        seen.add(preset.protocol);
+        list.push({
+          value: preset.protocol,
+          label: PROTOCOL_LABEL[preset.protocol] ?? preset.protocol,
+        });
+      }
+    }
+    if (cliProtocol && !seen.has(cliProtocol)) {
+      list.push({ value: cliProtocol, label: PROTOCOL_LABEL[cliProtocol] ?? cliProtocol });
+    }
+    return list;
+  }, [cliPresets, cliProtocol]);
+
   const apiPoolOptions = useMemo(() => {
     const ids = new Set<string>([defaultPoolForProtocol(apiProtocol, endpoints)]);
     for (const ep of endpoints) {
@@ -130,7 +192,7 @@ export function AddServiceDrawer({
   }, [editingEndpoint]);
 
   const selectPreset = (pillId: string) => {
-    const pill = CLI_PILL_SPECS.find((p) => p.id === pillId);
+    const pill = effectiveCliPills.find((p) => p.id === pillId);
     if (!pill) return;
     const live = presetById.get(pill.id);
     const driver = live?.driver_id ?? pill.defaults.driver_id;
@@ -416,7 +478,7 @@ export function AddServiceDrawer({
               aria-label="常用命令行工具"
               style={{ flexWrap: 'wrap' }}
             >
-              {CLI_PILL_SPECS.map((pill) => {
+              {effectiveCliPills.map((pill) => {
                 const detectedPath = presetById.get(pill.id)?.detected_path;
                 return (
                   <button
@@ -474,7 +536,7 @@ export function AddServiceDrawer({
             <DarkroomSelect
               ariaLabel="通信协议"
               value={cliProtocol}
-              options={CLI_PROTOCOL_OPTIONS.map((value) => ({ value, label: PROTOCOL_LABEL[value] }))}
+              options={effectiveProtocolOptions}
               onChange={(value) => setCliProtocol(value as CliProtocol)}
             />
           </label>

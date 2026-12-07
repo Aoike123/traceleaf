@@ -211,7 +211,11 @@ export function createPlaybookPreview() {
   }
 
   const runs = new Map<string, PlaybookRun>(
-    accounts.flatMap((a) => a.calendar.map((s) => [s.run.id, s.run] as const)),
+    accounts.flatMap((a) =>
+      a.calendar
+        .filter((s): s is typeof s & { run: PlaybookRun } => s.run != null)
+        .map((s) => [s.run.id, s.run] as const),
+    ),
   );
   const renderJobs: (RenderJob & { complete_at: number })[] = [];
 

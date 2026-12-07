@@ -56,15 +56,7 @@ import { DEFAULT_VIDEO_WORKFLOW } from '../contexts/VideoWorkspaceContext.tsx';
 import type { VideoWorkspaceContextValue } from '../contexts/VideoWorkspaceContext.tsx';
 
 export function isSpaceId(value: string): value is SpaceId {
-  return (
-    value === 'video' ||
-    value === 'code' ||
-    value === 'assets' ||
-    value === 'workshop' ||
-    value === 'strategy' ||
-    value === 'engines' ||
-    value === 'settings'
-  );
+  return value.trim().length > 0;
 }
 
 export function nodesToTurnMessages(threadId: string, nodes: ThreadNode[]): ThreadTurnMessage[] {

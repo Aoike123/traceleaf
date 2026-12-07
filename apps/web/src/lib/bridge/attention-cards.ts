@@ -1,5 +1,5 @@
 /**
- * Pure mapper converting pending kernel AttentionItems into CEO approval cards.
+ * Pure mapper converting pending kernel AttentionItems into inline approval cards.
  * Exit Gate #5: `ambiguous_alert` cards never expose retry or pool-switching labels.
  */
 import type { AttentionItem, SpaceId } from '../../contracts/os.ts';
@@ -23,7 +23,10 @@ function studioDisplayMeta(studioId: string): {
   if (studioId === 'code') {
     return { department: '代码开发', space: 'code', spaceLabel: '前往代码工作台' };
   }
-  return { department: '视频生产', space: 'video', spaceLabel: '前往视频画布' };
+  if (studioId === 'video') {
+    return { department: '视频生产', space: 'video', spaceLabel: '前往视频画布' };
+  }
+  return { department: studioId, space: studioId, spaceLabel: `前往 ${studioId} 工作区` };
 }
 
 function readPayloadString(payload: Record<string, unknown>, keys: string[]): string | null {
@@ -51,7 +54,10 @@ const INTERESTING_PAYLOAD_KEYS = [
 function formatPayloadCommand(item: AttentionItem): string {
   const payload =
     item.payload_json && typeof item.payload_json === 'object' ? item.payload_json : {};
-  const parts: string[] = [`studio: ${item.studio_id}`, `thread: ${item.thread_id}`];
+  const parts: string[] = [
+    `studio: ${item.studio_id}`,
+    item.thread_id ? `thread: ${item.thread_id}` : `workspace: ${item.workspace_id}`,
+  ];
   for (const key of INTERESTING_PAYLOAD_KEYS) {
     const val = payload[key];
     if (typeof val === 'string' && val.trim().length > 0) {

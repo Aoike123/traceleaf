@@ -1,7 +1,6 @@
 /**
  * Pure 5-layer dynamic track, model, effort-clamping, and protocol-compatible route resolution.
- * Extracted from `useThreadStreaming.ts` (R4 split) with zero hardcoded `'native'`,
- * `'pool_api_sticky'`, or static 5-model constraints.
+ * Aligned 1:1 with Rust `crates/os-app/src/config_resolver.rs` and `golden_config_vectors.json`.
  */
 import type {
   CliBackend,
@@ -21,19 +20,85 @@ import type {
 } from '../../contracts/os.ts';
 import type { ThreadSummary } from '../../lib/bridge.ts';
 
-export const EFFORT_LADDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const EFFORT_LADDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 export type EffortLevel = (typeof EFFORT_LADDER)[number];
+
+const READ_ONLY_ROLES = new Set([
+  'auditor',
+  'reviewer',
+  'code_reviewer',
+  'researcher',
+  'qa',
+  'qa_auditor',
+]);
 
 export function normalizeEffortLevel(raw: string | null | undefined): EffortLevel | null {
   if (!raw) return null;
   const cleaned = raw.trim().toLowerCase();
-  if (!cleaned || cleaned === 'none' || cleaned === 'default') return null;
-  if (cleaned === 'minimal') return 'low';
-  if (cleaned === 'ultra') return 'max';
+  if (!cleaned || cleaned === 'default') return null;
+  if (cleaned === 'max' || cleaned === 'ultra') return 'xhigh';
   if ((EFFORT_LADDER as readonly string[]).includes(cleaned)) {
     return cleaned as EffortLevel;
   }
   return null;
+}
+
+export function inferEffortBounds(params: {
+  trackKind?: ExecutionTrack['track'];
+  backend?: CliBackend | null;
+  model?: string | null;
+  maxEffort?: string | null;
+}): { min: EffortLevel; max: EffortLevel } {
+  const lowerModel = params.model?.trim().toLowerCase() ?? '';
+  let minIdx = 0;
+  let maxIdx = 4; // none..high
+
+  if (
+    lowerModel.includes('mini') ||
+    lowerModel.includes('haiku') ||
+    lowerModel.includes('flash-lite') ||
+    lowerModel.includes('nano')
+  ) {
+    minIdx = 0;
+    maxIdx = 3; // none..medium
+  } else if (
+    lowerModel.includes('gpt-5.4') ||
+    lowerModel.includes('o3') ||
+    lowerModel.includes('o4')
+  ) {
+    minIdx = 2;
+    maxIdx = 5; // low..xhigh
+  } else if (
+    lowerModel.includes('gpt-5') ||
+    lowerModel.includes('o1') ||
+    lowerModel.includes('claude-3-7') ||
+    lowerModel.includes('claude-4') ||
+    lowerModel.includes('opus') ||
+    lowerModel.includes('sonnet') ||
+    lowerModel.includes('deepseek-r1') ||
+    lowerModel.includes('gemini-2.5')
+  ) {
+    minIdx = 2;
+    maxIdx = 4; // low..high
+  }
+
+  if (params.backend === 'gemini' || params.backend === 'dsh') {
+    maxIdx = Math.min(maxIdx, 4);
+  }
+
+  const explicit = normalizeEffortLevel(params.maxEffort);
+  if (explicit) {
+    const expIdx = EFFORT_LADDER.indexOf(explicit);
+    if (expIdx >= 0) {
+      maxIdx = expIdx;
+      minIdx = Math.min(minIdx, maxIdx);
+    }
+  }
+
+  return {
+    min: EFFORT_LADDER[minIdx]!,
+    max: EFFORT_LADDER[maxIdx]!,
+  };
 }
 
 export function inferEffortCeiling(params: {
@@ -42,49 +107,85 @@ export function inferEffortCeiling(params: {
   model?: string | null;
   maxEffort?: string | null;
 }): EffortLevel {
-  const explicit = normalizeEffortLevel(params.maxEffort);
-  if (explicit) return explicit;
-  const model = params.model?.toLowerCase() ?? '';
-  if (model.includes('mini') || model.includes('flash') || model.includes('haiku')) {
-    return 'high';
-  }
-  if (params.backend === 'gemini' || params.backend === 'dsh') {
-    return 'high';
-  }
-  return 'max';
+  return inferEffortBounds(params).max;
 }
 
 export interface ClampEffortResult {
   effort: EffortLevel | null;
   clamped: boolean;
-  clampedFrom: EffortLevel | null;
+  clampedFrom: EffortLevel | 'max' | 'ultra' | null;
   clampedTo: EffortLevel | null;
+  notice: string | null;
 }
 
 export function clampEffort(
   requested: string | null | undefined,
-  ceiling: EffortLevel = 'max',
+  ceilingOrBounds: EffortLevel | { min?: EffortLevel; max: EffortLevel } = 'high',
+  modelForNotice?: string | null,
 ): ClampEffortResult {
-  const normalized = normalizeEffortLevel(requested);
-  if (!normalized) {
-    return { effort: null, clamped: false, clampedFrom: null, clampedTo: null };
+  const trimmed = requested?.trim();
+  if (!trimmed) {
+    return { effort: null, clamped: false, clampedFrom: null, clampedTo: null, notice: null };
   }
-  const reqIdx = EFFORT_LADDER.indexOf(normalized);
-  const ceilIdx = EFFORT_LADDER.indexOf(ceiling);
-  if (reqIdx > ceilIdx) {
+  const normReq = trimmed.toLowerCase();
+  if (normReq === 'default') {
+    return { effort: null, clamped: false, clampedFrom: null, clampedTo: null, notice: null };
+  }
+
+  let origIdx: number;
+  if (normReq === 'max' || normReq === 'ultra') {
+    origIdx = EFFORT_LADDER.length;
+  } else {
+    origIdx = EFFORT_LADDER.indexOf(normReq as EffortLevel);
+    if (origIdx < 0) {
+      return { effort: null, clamped: false, clampedFrom: null, clampedTo: null, notice: null };
+    }
+  }
+
+  const minLevel = typeof ceilingOrBounds === 'string' ? 'none' : (ceilingOrBounds.min ?? 'none');
+  const maxLevel = typeof ceilingOrBounds === 'string' ? ceilingOrBounds : ceilingOrBounds.max;
+  const minIdx = Math.max(0, EFFORT_LADDER.indexOf(minLevel));
+  const maxIdx = Math.max(minIdx, EFFORT_LADDER.indexOf(maxLevel));
+
+  const clampedIdx = Math.max(minIdx, Math.min(maxIdx, origIdx));
+  const resolved = EFFORT_LADDER[clampedIdx]!;
+  const clamped = clampedIdx !== origIdx;
+  const clampedFrom = clamped ? (normReq as EffortLevel | 'max' | 'ultra') : null;
+  const clampedTo = clamped ? resolved : null;
+  const notice =
+    clamped && modelForNotice
+      ? `clamped reasoning_effort \`${trimmed}\` -> \`${resolved}\` for model \`${modelForNotice}\``
+      : null;
+
+  return {
+    effort: resolved,
+    clamped,
+    clampedFrom,
+    clampedTo,
+    notice,
+  };
+}
+
+export function clampEffortForModel(
+  requested: string | null | undefined,
+  model: string | null | undefined,
+  backend?: CliBackend | null,
+): ClampEffortResult {
+  if (!requested?.trim()) {
+    return { effort: null, clamped: false, clampedFrom: null, clampedTo: null, notice: null };
+  }
+  if (!model?.trim()) {
+    const norm = normalizeEffortLevel(requested);
     return {
-      effort: ceiling,
-      clamped: true,
-      clampedFrom: normalized,
-      clampedTo: ceiling,
+      effort: norm,
+      clamped: false,
+      clampedFrom: null,
+      clampedTo: null,
+      notice: null,
     };
   }
-  return {
-    effort: normalized,
-    clamped: false,
-    clampedFrom: null,
-    clampedTo: null,
-  };
+  const bounds = inferEffortBounds({ model, backend });
+  return clampEffort(requested, bounds, model);
 }
 
 export function getEndpointModels(endpoint: PoolEndpoint): string[] {
@@ -99,10 +200,26 @@ export function isDialogueEndpoint(endpoint: PoolEndpoint): boolean {
   return endpoint.endpoint_kind.kind !== 'media_driver';
 }
 
-export function isEndpointHealthy(endpoint: PoolEndpoint, nowMs: number = Date.now()): boolean {
+export function isEndpointHealthy(
+  endpoint: PoolEndpoint,
+  nowMs: number = Date.now(),
+  exhaustedPools?: ReadonlySet<string>,
+  blockedAccounts?: ReadonlySet<string>,
+): boolean {
   if (!endpoint.enabled) return false;
+  if (exhaustedPools?.has(endpoint.pool_id)) return false;
   if (endpoint.auth_invalid_at_ms != null) return false;
   if (endpoint.cooldown_until_ms != null && endpoint.cooldown_until_ms > nowMs) return false;
+  if (blockedAccounts && blockedAccounts.size > 0) {
+    if (
+      (endpoint.endpoint_kind.kind === 'cli_oauth' ||
+        endpoint.endpoint_kind.kind === 'cli_driver') &&
+      endpoint.endpoint_kind.account_id &&
+      blockedAccounts.has(endpoint.endpoint_kind.account_id)
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -179,6 +296,7 @@ export interface ResolveRouteParams {
   desiredModel?: string | null;
   explicitPoolId?: string | null;
   fallbackPoolIds?: readonly string[];
+  pinned?: boolean;
   nowMs?: number;
 }
 
@@ -193,7 +311,12 @@ export interface ResolveRouteResult {
 }
 
 function endpointSupportsModel(endpoint: PoolEndpoint, model: string): boolean {
-  return getEndpointModels(endpoint).includes(model);
+  const models = getEndpointModels(endpoint);
+  return models.length === 0 || models.includes(model);
+}
+
+function poolSupportsModel(candidates: readonly PoolEndpoint[], poolId: string, model: string): boolean {
+  return candidates.some((ep) => ep.pool_id === poolId && endpointSupportsModel(ep, model));
 }
 
 export function resolveRoute(params: ResolveRouteParams): ResolveRouteResult {
@@ -227,6 +350,42 @@ export function resolveRoute(params: ResolveRouteParams): ResolveRouteResult {
   }
 
   const compatiblePools = Array.from(new Set(poolCandidates.map((ep) => ep.pool_id)));
+
+  if (params.pinned && params.explicitPoolId?.trim()) {
+    const pinnedPoolId = params.explicitPoolId.trim();
+    if (!compatiblePools.includes(pinnedPoolId)) {
+      return {
+        ok: false,
+        poolId: null,
+        poolChain: [],
+        model: desiredModel,
+        endpoint: null,
+        compatiblePools,
+        error: `锁定的算力池「${pinnedPoolId}」当前不可用或协议不兼容`,
+      };
+    }
+    const pinnedEndpoints = poolCandidates.filter((ep) => ep.pool_id === pinnedPoolId);
+    const selectedEndpoint =
+      (desiredModel
+        ? pinnedEndpoints.find((ep) => endpointSupportsModel(ep, desiredModel))
+        : undefined) ??
+      pinnedEndpoints[0] ??
+      null;
+    const endpointModels = selectedEndpoint ? getEndpointModels(selectedEndpoint) : [];
+    const resolvedModel =
+      desiredModel && (endpointModels.length === 0 || endpointModels.includes(desiredModel))
+        ? desiredModel
+        : endpointModels[0] ?? desiredModel;
+    return {
+      ok: true,
+      poolId: pinnedPoolId,
+      poolChain: [pinnedPoolId],
+      model: resolvedModel,
+      endpoint: selectedEndpoint,
+      compatiblePools,
+    };
+  }
+
   const roleRoute =
     (params.roleId && params.studioId
       ? params.roleRoutes.find((r) => r.role_id === params.roleId && r.studio_id === params.studioId)
@@ -242,8 +401,13 @@ export function resolveRoute(params: ResolveRouteParams): ResolveRouteResult {
     orderedPoolChain.push(trimmed);
   };
 
-  // Layer 1 priority 1: explicit pool_id if protocol-compatible
-  addPool(params.explicitPoolId);
+  // Layer 1 priority 1: explicit pool_id if protocol-compatible AND model-compatible (when desiredModel is given)
+  if (params.explicitPoolId?.trim()) {
+    const explicit = params.explicitPoolId.trim();
+    if (!desiredModel || poolSupportsModel(poolCandidates, explicit, desiredModel)) {
+      addPool(explicit);
+    }
+  }
 
   // Layer 1 priority 2: cross-pool match by selected model
   if (desiredModel) {
@@ -253,6 +417,9 @@ export function resolveRoute(params: ResolveRouteParams): ResolveRouteResult {
       }
     }
   }
+
+  // Re-add explicitPoolId as fallback if it didn't match desiredModel
+  addPool(params.explicitPoolId);
 
   // Layer 1 priority 3: role route primary + fallback chain
   if (roleRoute) {
@@ -308,6 +475,7 @@ export interface BuildExecutionTrackParams {
   fallbackPoolIds?: readonly string[];
   preferredCliBackend?: CliBackend | null;
   maxEffort?: string | null;
+  pinned?: boolean;
   nowMs?: number;
 }
 
@@ -327,6 +495,7 @@ export function buildExecutionTrack(params: BuildExecutionTrackParams): {
     desiredModel: params.model,
     explicitPoolId: params.explicitPoolId,
     fallbackPoolIds: params.fallbackPoolIds,
+    pinned: params.pinned,
     nowMs: params.nowMs,
   });
 
@@ -338,20 +507,21 @@ export function buildExecutionTrack(params: BuildExecutionTrackParams): {
         ? route.endpoint.endpoint_kind.driver_id
         : 'codex');
 
-  const ceiling = inferEffortCeiling({
+  const resolvedModel = route.model ?? params.model ?? null;
+  const bounds = inferEffortBounds({
     trackKind: mode,
     backend: mode === 'external_cli' ? resolvedBackend : params.preferredCliBackend,
-    model: route.model ?? params.model,
+    model: resolvedModel,
     maxEffort: params.maxEffort,
   });
-  const clampedEffort = clampEffort(params.effort, ceiling);
+  const clampedEffort = clampEffort(params.effort, bounds, resolvedModel);
 
   if (mode === 'native' && route.poolId) {
     return {
       track: {
         track: 'native',
         pool_id: route.poolId,
-        model: route.model ?? params.model ?? '',
+        model: resolvedModel ?? '',
         reasoning_effort: clampedEffort.effort,
       },
       route,
@@ -380,6 +550,37 @@ export function buildExecutionTrack(params: BuildExecutionTrackParams): {
       : route.endpoint?.endpoint_kind.kind === 'cli_driver'
         ? route.endpoint.endpoint_kind.driver_id
         : null);
+
+  if (params.pinned && route.poolId && route.endpoint) {
+    if (route.endpoint.endpoint_kind.kind === 'llm_api') {
+      return {
+        track: {
+          track: 'native',
+          pool_id: route.poolId,
+          model: resolvedModel ?? '',
+          reasoning_effort: clampedEffort.effort,
+        },
+        route,
+        clampedEffort,
+      };
+    }
+    if (
+      route.endpoint.endpoint_kind.kind === 'cli_oauth' ||
+      route.endpoint.endpoint_kind.kind === 'cli_driver'
+    ) {
+      return {
+        track: {
+          track: 'external_cli',
+          backend: resolvedBackend,
+          pool_id: route.poolId,
+          model: route.model,
+          reasoning_effort: clampedEffort.effort,
+        },
+        route,
+        clampedEffort,
+      };
+    }
+  }
 
   return {
     track: {
@@ -492,24 +693,256 @@ function wildcardMatch(pattern: string, candidate: string): boolean {
   return new RegExp(`^${parts.join('.*')}$`).test(c);
 }
 
-export interface ResolveConfigCascadeParams {
-  thread?: Pick<ThreadSummary | ThreadRecord, 'role_id' | 'studio_id' | 'combo_hub_id' | 'usage_priority' | 'pinned_pool_id' | 'track'> | null;
-  employee?: EmployeeRecord | null;
+function nonEmptyTrimmed(raw: string | null | undefined): string | null {
+  const t = raw?.trim();
+  return t ? t : null;
+}
+
+function extractTrackMeta(track: ExecutionTrack | null | undefined): {
+  model: string | null;
+  effort: string | null;
+  pools: string[];
+  preferredCli: CliBackend | null;
+} {
+  if (!track) return { model: null, effort: null, pools: [], preferredCli: null };
+  if (track.track === 'native') {
+    return {
+      model: nonEmptyTrimmed(track.model),
+      effort: nonEmptyTrimmed(track.reasoning_effort),
+      pools: nonEmptyTrimmed(track.pool_id) ? [track.pool_id.trim()] : [],
+      preferredCli: null,
+    };
+  }
+  if (track.track === 'external_cli') {
+    return {
+      model: nonEmptyTrimmed(track.model),
+      effort: nonEmptyTrimmed(track.reasoning_effort),
+      pools: nonEmptyTrimmed(track.pool_id) ? [track.pool_id.trim()] : [],
+      preferredCli: track.backend,
+    };
+  }
+  return {
+    model: nonEmptyTrimmed(track.model),
+    effort: nonEmptyTrimmed(track.reasoning_effort),
+    pools: track.pool_chain.map((p) => p.trim()).filter(Boolean),
+    preferredCli: track.preferred_cli_backend ?? null,
+  };
+}
+
+function isEndpointUsableFromInputs(
+  ep: PoolEndpoint,
+  nowMs: number,
+  exhaustedPools: ReadonlySet<string>,
+  blockedAccounts: ReadonlySet<string>,
+  modelHint: string | null,
+): boolean {
+  if (!isEndpointHealthy(ep, nowMs, exhaustedPools, blockedAccounts)) return false;
+  if (!isDialogueEndpoint(ep)) return false;
+  if (modelHint) {
+    const models = getEndpointModels(ep);
+    if (models.length > 0 && !models.includes(modelHint)) return false;
+  }
+  return true;
+}
+
+function firstUsableEndpointInPool(
+  poolId: string,
+  endpoints: readonly PoolEndpoint[],
+  nowMs: number,
+  exhaustedPools: ReadonlySet<string>,
+  blockedAccounts: ReadonlySet<string>,
+  modelHint: string | null,
+): PoolEndpoint | null {
+  if (exhaustedPools.has(poolId)) return null;
+  return (
+    endpoints.find(
+      (ep) =>
+        ep.pool_id === poolId &&
+        isEndpointUsableFromInputs(ep, nowMs, exhaustedPools, blockedAccounts, modelHint),
+    ) ?? null
+  );
+}
+
+function resolveRouteFromInputs(params: {
+  preferredPools: readonly string[];
+  fallbackPools: readonly string[];
+  targetModel: string | null;
+  endpoints: readonly PoolEndpoint[];
+  nowMs: number;
+  exhaustedPools: ReadonlySet<string>;
+  blockedAccounts: ReadonlySet<string>;
+  allowSubstitute: boolean;
+  lockedPinned: boolean;
+}): { poolChain: string[]; substitutedFrom: string | null } {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  let substitutedFrom: string | null = null;
+  const firstPreferred = params.preferredPools.map((p) => p.trim()).find(Boolean) ?? null;
+
+  const candidateIter = params.lockedPinned
+    ? params.preferredPools
+    : [...params.preferredPools, ...params.fallbackPools];
+
+  for (const pool of candidateIter) {
+    const trimmed = pool.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    if (
+      firstUsableEndpointInPool(
+        trimmed,
+        params.endpoints,
+        params.nowMs,
+        params.exhaustedPools,
+        params.blockedAccounts,
+        params.targetModel,
+      )
+    ) {
+      seen.add(trimmed);
+      if (
+        firstPreferred &&
+        ordered.length === 0 &&
+        !params.preferredPools.some((p) => p.trim() === trimmed) &&
+        params.allowSubstitute
+      ) {
+        substitutedFrom = `↪ 替补 ${firstPreferred} -> ${trimmed}`;
+      }
+      ordered.push(trimmed);
+    }
+  }
+
+  if (params.lockedPinned) {
+    if (ordered.length === 0) {
+      for (const pool of params.preferredPools) {
+        const trimmed = pool.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        if (
+          firstUsableEndpointInPool(
+            trimmed,
+            params.endpoints,
+            params.nowMs,
+            params.exhaustedPools,
+            params.blockedAccounts,
+            null,
+          )
+        ) {
+          seen.add(trimmed);
+          ordered.push(trimmed);
+        }
+      }
+    }
+    return { poolChain: ordered, substitutedFrom: null };
+  }
+
+  if (ordered.length === 0 && params.allowSubstitute) {
+    for (const pool of params.fallbackPools) {
+      const trimmed = pool.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      if (
+        firstUsableEndpointInPool(
+          trimmed,
+          params.endpoints,
+          params.nowMs,
+          params.exhaustedPools,
+          params.blockedAccounts,
+          null,
+        )
+      ) {
+        seen.add(trimmed);
+        if (firstPreferred && !substitutedFrom) {
+          substitutedFrom = `↪ 替补 ${firstPreferred} -> ${trimmed}`;
+        }
+        ordered.push(trimmed);
+      }
+    }
+  }
+
+  if (ordered.length === 0 && params.targetModel) {
+    for (const ep of params.endpoints) {
+      if (!ep.enabled || !isDialogueEndpoint(ep) || seen.has(ep.pool_id)) continue;
+      const models = getEndpointModels(ep);
+      if (
+        models.length > 0 &&
+        models.includes(params.targetModel) &&
+        firstUsableEndpointInPool(
+          ep.pool_id,
+          params.endpoints,
+          params.nowMs,
+          params.exhaustedPools,
+          params.blockedAccounts,
+          params.targetModel,
+        )
+      ) {
+        seen.add(ep.pool_id);
+        if (firstPreferred && params.allowSubstitute && !substitutedFrom) {
+          substitutedFrom = `↪ 替补 ${firstPreferred} -> ${ep.pool_id}`;
+        }
+        ordered.push(ep.pool_id);
+      }
+    }
+  }
+
+  if (ordered.length === 0 && params.allowSubstitute) {
+    for (const ep of params.endpoints) {
+      if (
+        ep.enabled &&
+        isDialogueEndpoint(ep) &&
+        !seen.has(ep.pool_id) &&
+        firstUsableEndpointInPool(
+          ep.pool_id,
+          params.endpoints,
+          params.nowMs,
+          params.exhaustedPools,
+          params.blockedAccounts,
+          null,
+        )
+      ) {
+        seen.add(ep.pool_id);
+        if (firstPreferred && !substitutedFrom) {
+          substitutedFrom = `↪ 替补 ${firstPreferred} -> ${ep.pool_id}`;
+        }
+        ordered.push(ep.pool_id);
+      }
+    }
+  }
+
+  return { poolChain: ordered, substitutedFrom };
+}
+
+export interface ResolveConfigCascadeParams<
+  THub extends Pick<
+    ComboHubRecord,
+    'id' | 'primary_track' | 'step_assignments' | 'param_priority'
+  > = ComboHubRecord,
+> {
+  thread?: Pick<
+    ThreadSummary | ThreadRecord,
+    'role_id' | 'studio_id' | 'combo_hub_id' | 'usage_priority' | 'usage_priority_explicit' | 'pinned_pool_id' | 'missing_combo_hub' | 'track'
+  > | null;
+  employee?: (Partial<EmployeeRecord> & Pick<EmployeeRecord, 'id'>) | null;
   methodId?: string | null;
-  comboHubs: readonly ComboHubRecord[];
+  projectMethodId?: string | null;
+  comboHubs: readonly THub[];
   methodComboBindings?: readonly MethodComboBinding[];
   endpoints: readonly PoolEndpoint[];
   roleRoutes: readonly RoleRoute[];
+  globalAutoSubstitute?: boolean;
+  exhaustedPools?: ReadonlySet<string> | readonly string[];
+  blockedAccounts?: ReadonlySet<string> | readonly string[];
   globalExecutionBaseline?: ExecutionBaseline;
   requestedModel?: string | null;
   requestedEffort?: string | null;
   paramPriorityOverride?: ParamPriority;
+  allowSyntheticWithoutEndpoints?: boolean;
   nowMs?: number;
 }
 
-export interface ResolvedCascadeResult {
+export interface ResolvedCascadeResult<
+  THub extends Pick<
+    ComboHubRecord,
+    'id' | 'primary_track' | 'step_assignments' | 'param_priority'
+  > = ComboHubRecord,
+> {
   context: ResolvedConfigContext;
-  activeHub: ComboHubRecord | null;
+  activeHub: THub | null;
   effectiveUsagePriority: UsagePriority;
   effectivePinnedPoolId: string | null;
   effectiveParamPriority: ParamPriority;
@@ -518,163 +951,447 @@ export interface ResolvedCascadeResult {
   substitutedFrom: string | null;
 }
 
-export function resolveConfigCascade(params: ResolveConfigCascadeParams): ResolvedCascadeResult {
+export function resolveConfigCascade<
+  THub extends Pick<
+    ComboHubRecord,
+    'id' | 'primary_track' | 'step_assignments' | 'param_priority'
+  > = ComboHubRecord,
+>(params: ResolveConfigCascadeParams<THub>): ResolvedCascadeResult<THub> {
   const nowMs = params.nowMs ?? Date.now();
   const overridesApplied: string[] = [];
+  const exhaustedSet = new Set(params.exhaustedPools ?? []);
+  const blockedSet = new Set(params.blockedAccounts ?? []);
+  const globalAutoSubstitute = params.globalAutoSubstitute ?? false;
 
-  // Layer 3: Independent per-field scope cascade: Thread > Employee > Method > Global
-  const methodBinding = params.methodId
+  // Layer 1-4 independent per-field scope cascade: Thread > Employee > Method > Global
+  const effectiveMethodId =
+    nonEmptyTrimmed(params.employee?.method_id) ??
+    nonEmptyTrimmed(params.projectMethodId) ??
+    nonEmptyTrimmed(params.methodId);
+  const methodBinding = effectiveMethodId
     ? [...(params.methodComboBindings ?? [])]
-        .filter((b) => b.method_id === params.methodId)
-        .sort((a, b) => Number(b.is_recommended) - Number(a.is_recommended) || a.sort_order - b.sort_order)[0]
+        .filter((b) => b.method_id === effectiveMethodId)
+        .sort(
+          (a, b) =>
+            Number(b.is_recommended) - Number(a.is_recommended) ||
+            a.sort_order - b.sort_order ||
+            a.combo_hub_id.localeCompare(b.combo_hub_id),
+        )[0]
     : undefined;
 
+  const hubCandidates: Array<[ResolvedConfigContext['combo_hub_source'], string]> = [];
+  const threadHubId = nonEmptyTrimmed(params.thread?.combo_hub_id);
+  const employeeHubId = nonEmptyTrimmed(params.employee?.combo_hub_id);
+  const methodHubId = nonEmptyTrimmed(methodBinding?.combo_hub_id);
+  if (threadHubId) hubCandidates.push(['thread', threadHubId]);
+  if (employeeHubId) hubCandidates.push(['employee', employeeHubId]);
+  if (methodHubId) hubCandidates.push(['method', methodHubId]);
+
+  let activeHub: THub | null = null;
   let comboHubSource: ResolvedConfigContext['combo_hub_source'] = 'global';
-  let desiredHubId: string | null = null;
-  if (params.thread?.combo_hub_id) {
-    desiredHubId = params.thread.combo_hub_id;
-    comboHubSource = 'thread';
-  } else if (params.employee?.combo_hub_id) {
-    desiredHubId = params.employee.combo_hub_id;
-    comboHubSource = 'employee';
-  } else if (methodBinding?.combo_hub_id) {
-    desiredHubId = methodBinding.combo_hub_id;
-    comboHubSource = 'method';
-  }
-
   let missingComboHub: string | null = null;
-  let activeHub = desiredHubId ? params.comboHubs.find((h) => h.id === desiredHubId) ?? null : null;
-  if (desiredHubId && !activeHub) {
-    missingComboHub = desiredHubId;
-    const fallbackHubId =
-      (comboHubSource === 'thread' ? params.employee?.combo_hub_id : null) ??
-      methodBinding?.combo_hub_id ??
-      null;
-    activeHub = fallbackHubId ? params.comboHubs.find((h) => h.id === fallbackHubId) ?? null : null;
-    comboHubSource = activeHub
-      ? fallbackHubId === params.employee?.combo_hub_id
-        ? 'employee'
-        : 'method'
-      : 'global';
+  for (const [source, cid] of hubCandidates) {
+    const found = params.comboHubs.find((h) => h.id === cid);
+    if (found) {
+      activeHub = found;
+      comboHubSource = source;
+      break;
+    } else if (!missingComboHub) {
+      missingComboHub = cid;
+    }
+  }
+  if (!missingComboHub) {
+    missingComboHub =
+      nonEmptyTrimmed(params.thread?.missing_combo_hub) ??
+      nonEmptyTrimmed(params.employee?.missing_combo_hub);
   }
 
-  // UsagePriority source resolution
+  // Layer 5 independent `usage_priority` & `pinned_pool_id`: Thread > Employee > Global
+  const empModelHub = params.employee?.model_hub;
+  const threadPinnedCol = nonEmptyTrimmed(params.thread?.pinned_pool_id);
   let usagePrioritySource: ResolvedConfigContext['usage_priority_source'] = 'global';
   let effectiveUsagePriority: UsagePriority = { mode: 'matrix' };
-  if (params.thread?.usage_priority) {
-    effectiveUsagePriority = params.thread.usage_priority;
-    usagePrioritySource = 'thread';
-  } else if (params.employee?.model_hub?.usage_priority) {
-    effectiveUsagePriority = params.employee.model_hub.usage_priority;
+
+  if (params.thread) {
+    const tUsage = params.thread.usage_priority;
+    if (tUsage?.mode === 'pinned' && tUsage.pool_id.trim()) {
+      effectiveUsagePriority = { mode: 'pinned', pool_id: tUsage.pool_id.trim() };
+      usagePrioritySource = 'thread';
+    } else if (threadPinnedCol) {
+      effectiveUsagePriority = { mode: 'pinned', pool_id: threadPinnedCol };
+      usagePrioritySource = 'thread';
+    } else if (tUsage?.mode === 'matrix' && params.thread.usage_priority_explicit === true) {
+      effectiveUsagePriority = { mode: 'matrix' };
+      usagePrioritySource = 'thread';
+    } else if (
+      empModelHub?.usage_priority?.mode === 'pinned' &&
+      empModelHub.usage_priority.pool_id.trim()
+    ) {
+      effectiveUsagePriority = {
+        mode: 'pinned',
+        pool_id: empModelHub.usage_priority.pool_id.trim(),
+      };
+      usagePrioritySource = 'employee';
+    }
+  } else if (
+    empModelHub?.usage_priority?.mode === 'pinned' &&
+    empModelHub.usage_priority.pool_id.trim()
+  ) {
+    effectiveUsagePriority = {
+      mode: 'pinned',
+      pool_id: empModelHub.usage_priority.pool_id.trim(),
+    };
     usagePrioritySource = 'employee';
   }
 
-  // Pinned pool source resolution
   let pinnedAccountSource: ResolvedConfigContext['pinned_account_source'] = 'global';
   let effectivePinnedPoolId: string | null = null;
-  if (params.thread?.pinned_pool_id) {
-    effectivePinnedPoolId = params.thread.pinned_pool_id;
+  if (threadPinnedCol) {
+    effectivePinnedPoolId = threadPinnedCol;
     pinnedAccountSource = 'thread';
-  } else if (effectiveUsagePriority.mode === 'pinned' && effectiveUsagePriority.pool_id) {
+  } else if (effectiveUsagePriority.mode === 'pinned') {
     effectivePinnedPoolId = effectiveUsagePriority.pool_id;
     pinnedAccountSource = usagePrioritySource;
   }
 
+  const roleId = params.thread?.role_id ?? params.employee?.role_id;
+  const studioId: StudioId | undefined = params.thread?.studio_id ?? params.employee?.view_kind;
+
+  // Match slot: activeHub slots take precedence over employee slots (aligned with config_resolver.rs)
+  const empSlots = empModelHub?.step_assignments ?? [];
+  const allSlots: readonly RoleCombinationSlot[] =
+    activeHub && activeHub.step_assignments.length > 0 ? activeHub.step_assignments : empSlots;
+  const roleSlot = roleId ? allSlots.find((s) => s.role_id === roleId) : undefined;
+
+  const hubTrack = activeHub?.primary_track ?? empModelHub?.primary_track ?? null;
   const effectiveParamPriority: ParamPriority =
     params.paramPriorityOverride ??
     activeHub?.param_priority ??
-    params.employee?.model_hub?.param_priority ??
+    empModelHub?.param_priority ??
     'role';
 
-  const roleId = params.thread?.role_id ?? params.employee?.role_id;
-  const studioId: StudioId | undefined =
-    params.thread?.studio_id ??
-    (params.employee?.view_kind === 'video' ? 'video' : params.employee?.view_kind === 'code' ? 'code' : undefined);
+  const isReadOnly =
+    (roleId ? READ_ONLY_ROLES.has(roleId) : false) || Boolean(roleSlot?.lock_model);
 
-  const slots =
-    params.employee?.model_hub?.step_assignments?.length
-      ? params.employee.model_hub.step_assignments
-      : activeHub?.step_assignments ?? [];
-  const roleSlot: RoleCombinationSlot | undefined = roleId
-    ? slots.find((s) => s.role_id === roleId)
-    : slots[0];
+  const panelMeta = extractTrackMeta(hubTrack);
+  const slotModel = nonEmptyTrimmed(roleSlot?.model);
+  const slotEffort = nonEmptyTrimmed(roleSlot?.reasoning_effort);
+  const callModel = nonEmptyTrimmed(params.requestedModel);
+  const callEffort = nonEmptyTrimmed(params.requestedEffort);
 
-  // Layer 2 & 4: Late binding + exclusive_group auto_substitute
-  let substitutedFrom: string | null = null;
-  let explicitPoolId =
-    effectiveUsagePriority.mode === 'pinned' && effectivePinnedPoolId
-      ? effectivePinnedPoolId
-      : roleSlot?.primary_pool_id ?? null;
+  let selectedModel: string | null;
+  let rawEffort: string | null;
+  if (isReadOnly) {
+    overridesApplied.push('read_only_dominance');
+    selectedModel = slotModel ?? panelMeta.model ?? callModel;
+    rawEffort = slotEffort ?? panelMeta.effort ?? callEffort;
+  } else if (effectiveParamPriority === 'panel') {
+    if (panelMeta.model || panelMeta.effort) {
+      overridesApplied.push('param_priority:panel');
+    }
+    selectedModel = panelMeta.model ?? slotModel ?? callModel;
+    rawEffort = panelMeta.effort ?? slotEffort ?? callEffort;
+  } else if (effectiveParamPriority === 'role') {
+    if (slotModel || slotEffort) {
+      overridesApplied.push('param_priority:role');
+    }
+    selectedModel = slotModel ?? callModel ?? panelMeta.model;
+    rawEffort = slotEffort ?? callEffort ?? panelMeta.effort;
+  } else {
+    if (callModel || callEffort) {
+      overridesApplied.push('param_priority:call');
+    }
+    selectedModel = callModel ?? slotModel ?? panelMeta.model;
+    rawEffort = callEffort ?? slotEffort ?? panelMeta.effort;
+  }
 
-  let slotModel = roleSlot?.model ?? activeHub?.primary_track?.model ?? null;
-  if (roleSlot && effectiveUsagePriority.mode === 'matrix') {
-    const primaryHealthy = params.endpoints.some(
-      (ep) => ep.pool_id === roleSlot.primary_pool_id && isDialogueEndpoint(ep) && isEndpointHealthy(ep, nowMs),
-    );
-    if (!primaryHealthy && roleSlot.auto_substitute) {
-      const groupPeers = slots
-        .filter((s) => s.exclusive_group && s.exclusive_group === roleSlot.exclusive_group && s.role_id !== roleSlot.role_id)
-        .sort((a, b) => b.priority - a.priority);
-      const fallbackPoolIds = [
-        ...roleSlot.fallback_pool_ids,
-        ...groupPeers.map((p) => p.primary_pool_id),
-      ];
-      const healthyFallback = fallbackPoolIds.find((poolId) =>
-        params.endpoints.some((ep) => ep.pool_id === poolId && isDialogueEndpoint(ep) && isEndpointHealthy(ep, nowMs)),
-      );
-      if (healthyFallback) {
-        substitutedFrom = `${roleSlot.primary_pool_id}${slotModel ? ` (${slotModel})` : ''}`;
-        explicitPoolId = healthyFallback;
-        const matchedEndpoint = params.endpoints.find(
-          (ep) => ep.pool_id === healthyFallback && isDialogueEndpoint(ep) && isEndpointHealthy(ep, nowMs),
-        );
-        if (matchedEndpoint) {
-          const epModels = getEndpointModels(matchedEndpoint);
-          const patternMatch = epModels.find((m) =>
-            roleSlot.preferred_patterns.some((pat) => wildcardMatch(pat, m)),
-          );
-          slotModel = patternMatch ?? epModels[0] ?? slotModel;
+  const lockedPinned = effectivePinnedPoolId !== null;
+  const preferredPools: string[] = [];
+  const fallbackPools: string[] = [];
+
+  if (effectivePinnedPoolId) {
+    // A-P0-01: Pinned(A) strictly locks routing to pool A and forbids B / fallbacks.
+    preferredPools.push(effectivePinnedPoolId);
+  } else {
+    if (roleSlot) {
+      if (roleSlot.primary_pool_id?.trim()) {
+        preferredPools.push(roleSlot.primary_pool_id.trim());
+      }
+      fallbackPools.push(...(roleSlot.fallback_pool_ids ?? []));
+      if (roleSlot.exclusive_group) {
+        const siblings = allSlots
+          .filter(
+            (other) =>
+              other.role_id !== roleSlot.role_id &&
+              other.exclusive_group === roleSlot.exclusive_group,
+          )
+          .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+        for (const sib of siblings) {
+          if (sib.primary_pool_id?.trim()) {
+            fallbackPools.push(sib.primary_pool_id.trim());
+          }
+          fallbackPools.push(...(sib.fallback_pool_ids ?? []));
         }
-        overridesApplied.push(`auto_substitute:${substitutedFrom}->${healthyFallback}`);
       }
     }
-  }
-
-  // Layer 4: Read-Only Dominance (`lock_model` & `param_priority`)
-  let chosenModel = params.requestedModel ?? slotModel ?? null;
-  if (roleSlot?.lock_model && roleSlot.model) {
-    if (params.requestedModel && params.requestedModel !== roleSlot.model) {
-      overridesApplied.push(`lock_model:${roleSlot.model}`);
+    preferredPools.push(...panelMeta.pools);
+    const roleRoute =
+      (roleId && studioId
+        ? params.roleRoutes.find((r) => r.role_id === roleId && r.studio_id === studioId)
+        : undefined) ??
+      (roleId ? params.roleRoutes.find((r) => r.role_id === roleId) : undefined);
+    if (roleRoute) {
+      if (roleRoute.primary_pool_id.trim()) {
+        preferredPools.push(roleRoute.primary_pool_id.trim());
+      }
+      fallbackPools.push(...roleRoute.fallback_pool_ids);
     }
-    chosenModel = roleSlot.model;
-  } else if (effectiveParamPriority === 'role' && roleSlot?.model && !params.requestedModel) {
-    chosenModel = roleSlot.model;
   }
 
-  const built = buildExecutionTrack({
+  const allowSub = lockedPinned
+    ? false
+    : roleSlot
+      ? roleSlot.auto_substitute || globalAutoSubstitute
+      : globalAutoSubstitute;
+
+  const { poolChain, substitutedFrom } = resolveRouteFromInputs({
+    preferredPools,
+    fallbackPools,
+    targetModel: selectedModel,
     endpoints: params.endpoints,
-    roleRoutes: params.roleRoutes,
-    roleId,
-    studioId,
-    mode:
-      effectiveUsagePriority.mode === 'pinned'
-        ? undefined
-        : activeHub?.primary_track?.track ?? params.thread?.track.track ?? 'adaptive',
-    model: chosenModel,
-    effort: params.requestedEffort ?? roleSlot?.reasoning_effort ?? activeHub?.primary_track?.reasoning_effort ?? 'high',
-    explicitPoolId,
-    fallbackPoolIds: roleSlot?.fallback_pool_ids,
-    preferredCliBackend:
-      activeHub?.primary_track?.track === 'adaptive'
-        ? activeHub.primary_track.preferred_cli_backend
-        : undefined,
     nowMs,
+    exhaustedPools: exhaustedSet,
+    blockedAccounts: blockedSet,
+    allowSubstitute: allowSub,
+    lockedPinned,
   });
 
-  if (built.clampedEffort.clamped && built.clampedEffort.clampedTo) {
-    overridesApplied.push(
-      `clamp_effort:${built.clampedEffort.clampedFrom}->${built.clampedEffort.clampedTo}`,
+  if (poolChain.length === 0) {
+    if (effectivePinnedPoolId) {
+      const existingMeta = extractTrackMeta(params.thread?.track);
+      const model = selectedModel ?? existingMeta.model;
+      const eff = rawEffort ?? existingMeta.effort;
+      const clamped = clampEffortForModel(eff, model);
+      const track: ExecutionTrack =
+        params.thread?.track.track === 'external_cli'
+          ? {
+              track: 'external_cli',
+              backend: params.thread.track.backend,
+              pool_id: effectivePinnedPoolId,
+              model,
+              reasoning_effort: clamped.effort,
+            }
+          : params.thread?.track.track === 'adaptive' && params.thread.track.preferred_cli_backend
+            ? {
+                track: 'external_cli',
+                backend: params.thread.track.preferred_cli_backend,
+                pool_id: effectivePinnedPoolId,
+                model,
+                reasoning_effort: clamped.effort,
+              }
+            : {
+                track: 'native',
+                pool_id: effectivePinnedPoolId,
+                model: model ?? '',
+                reasoning_effort: clamped.effort,
+              };
+      if (clamped.clamped && clamped.clampedTo) {
+        overridesApplied.push(`clamp_effort:${clamped.clampedFrom}->${clamped.clampedTo}`);
+      }
+      return {
+        context: {
+          combo_hub_id: activeHub?.id ?? null,
+          combo_hub_source: comboHubSource,
+          usage_priority_source: usagePrioritySource,
+          pinned_account_source: pinnedAccountSource,
+          missing_combo_hub: missingComboHub,
+          overrides_applied: overridesApplied,
+          substituted_from: null,
+          clamped_effort: clamped.notice ?? (clamped.clamped ? clamped.clampedTo : null),
+        },
+        activeHub,
+        effectiveUsagePriority,
+        effectivePinnedPoolId,
+        effectiveParamPriority,
+        executionBaseline: params.globalExecutionBaseline ?? 'lean',
+        effectiveTrack: track,
+        substitutedFrom: null,
+      };
+    }
+
+    const template = hubTrack ?? params.thread?.track ?? null;
+    if (template && params.allowSyntheticWithoutEndpoints !== false) {
+      const tmplMeta = extractTrackMeta(template);
+      const finalModel = selectedModel ?? tmplMeta.model;
+      const finalEff = rawEffort ?? tmplMeta.effort;
+      const clamped = clampEffortForModel(finalEff, finalModel);
+      if (clamped.clamped && clamped.clampedTo) {
+        overridesApplied.push(`clamp_effort:${clamped.clampedFrom}->${clamped.clampedTo}`);
+      }
+      const effectiveTrack: ExecutionTrack =
+        template.track === 'native'
+          ? {
+              track: 'native',
+              pool_id: template.pool_id,
+              model: finalModel ?? template.model,
+              reasoning_effort: clamped.effort,
+            }
+          : template.track === 'external_cli'
+            ? {
+                track: 'external_cli',
+                backend: template.backend,
+                pool_id: template.pool_id,
+                model: finalModel,
+                reasoning_effort: clamped.effort,
+              }
+            : {
+                track: 'adaptive',
+                pool_chain: template.pool_chain,
+                model: finalModel,
+                reasoning_effort: clamped.effort,
+                ...(template.preferred_cli_backend
+                  ? { preferred_cli_backend: template.preferred_cli_backend }
+                  : {}),
+              };
+      return {
+        context: {
+          combo_hub_id: activeHub?.id ?? null,
+          combo_hub_source: comboHubSource,
+          usage_priority_source: usagePrioritySource,
+          pinned_account_source: pinnedAccountSource,
+          missing_combo_hub: missingComboHub,
+          overrides_applied: overridesApplied,
+          substituted_from: null,
+          clamped_effort: clamped.notice ?? (clamped.clamped ? clamped.clampedTo : null),
+        },
+        activeHub,
+        effectiveUsagePriority,
+        effectivePinnedPoolId,
+        effectiveParamPriority,
+        executionBaseline: params.globalExecutionBaseline ?? 'lean',
+        effectiveTrack,
+        substitutedFrom: null,
+      };
+    }
+
+    const builtFallback = buildExecutionTrack({
+      endpoints: params.endpoints,
+      roleRoutes: params.roleRoutes,
+      roleId,
+      studioId,
+      mode: 'adaptive',
+      model: selectedModel,
+      effort: rawEffort,
+      nowMs,
+    });
+    return {
+      context: {
+        combo_hub_id: activeHub?.id ?? null,
+        combo_hub_source: comboHubSource,
+        usage_priority_source: usagePrioritySource,
+        pinned_account_source: pinnedAccountSource,
+        missing_combo_hub: missingComboHub,
+        overrides_applied: overridesApplied,
+        substituted_from: null,
+        clamped_effort:
+          builtFallback.clampedEffort.notice ??
+          (builtFallback.clampedEffort.clamped ? builtFallback.clampedEffort.clampedTo : null),
+      },
+      activeHub,
+      effectiveUsagePriority,
+      effectivePinnedPoolId,
+      effectiveParamPriority,
+      executionBaseline: params.globalExecutionBaseline ?? 'lean',
+      effectiveTrack: builtFallback.track,
+      substitutedFrom: null,
+    };
+  }
+
+  let firstEp: PoolEndpoint | null = null;
+  for (const pid of poolChain) {
+    firstEp = firstUsableEndpointInPool(
+      pid,
+      params.endpoints,
+      nowMs,
+      exhaustedSet,
+      blockedSet,
+      selectedModel,
     );
+    if (firstEp) break;
+  }
+  if (!firstEp) {
+    for (const pid of poolChain) {
+      firstEp = firstUsableEndpointInPool(
+        pid,
+        params.endpoints,
+        nowMs,
+        exhaustedSet,
+        blockedSet,
+        null,
+      );
+      if (firstEp) break;
+    }
+  }
+
+  const epModels = firstEp ? getEndpointModels(firstEp) : [];
+  let effectiveModel: string | null = null;
+  if (selectedModel) {
+    if (epModels.length === 0 || epModels.includes(selectedModel)) {
+      effectiveModel = selectedModel;
+    } else if (substitutedFrom) {
+      const patMatch = roleSlot
+        ? epModels.find((cand) =>
+            (roleSlot.preferred_patterns ?? []).some((pat) => wildcardMatch(pat, cand)),
+          )
+        : undefined;
+      effectiveModel = patMatch ?? epModels[0] ?? selectedModel;
+    } else {
+      effectiveModel = selectedModel;
+    }
+  } else {
+    effectiveModel = epModels[0] ?? null;
+  }
+
+  const clamped = clampEffortForModel(rawEffort, effectiveModel, panelMeta.preferredCli);
+  if (clamped.clamped && clamped.clampedTo) {
+    overridesApplied.push(`clamp_effort:${clamped.clampedFrom}->${clamped.clampedTo}`);
+  }
+
+  let effectiveTrack: ExecutionTrack;
+  if (poolChain.length > 1) {
+    effectiveTrack = {
+      track: 'adaptive',
+      pool_chain: poolChain,
+      model: effectiveModel,
+      reasoning_effort: clamped.effort,
+      ...(panelMeta.preferredCli ? { preferred_cli_backend: panelMeta.preferredCli } : {}),
+    };
+  } else {
+    const poolId = poolChain[0]!;
+    if (firstEp?.endpoint_kind.kind === 'cli_oauth') {
+      effectiveTrack = {
+        track: 'external_cli',
+        backend: firstEp.endpoint_kind.backend,
+        pool_id: poolId,
+        model: effectiveModel,
+        reasoning_effort: clamped.effort,
+      };
+    } else if (firstEp?.endpoint_kind.kind === 'cli_driver') {
+      effectiveTrack = {
+        track: 'external_cli',
+        backend: firstEp.endpoint_kind.driver_id,
+        pool_id: poolId,
+        model: effectiveModel,
+        reasoning_effort: clamped.effort,
+      };
+    } else {
+      effectiveTrack = {
+        track: 'native',
+        pool_id: poolId,
+        model: effectiveModel ?? '',
+        reasoning_effort: clamped.effort,
+      };
+    }
   }
 
   return {
@@ -686,14 +1403,14 @@ export function resolveConfigCascade(params: ResolveConfigCascadeParams): Resolv
       missing_combo_hub: missingComboHub,
       overrides_applied: overridesApplied,
       substituted_from: substitutedFrom,
-      clamped_effort: built.clampedEffort.clamped ? built.clampedEffort.clampedTo : null,
+      clamped_effort: clamped.notice ?? (clamped.clamped ? clamped.clampedTo : null),
     },
     activeHub,
     effectiveUsagePriority,
     effectivePinnedPoolId,
     effectiveParamPriority,
     executionBaseline: params.globalExecutionBaseline ?? 'lean',
-    effectiveTrack: built.track,
+    effectiveTrack,
     substitutedFrom,
   };
 }

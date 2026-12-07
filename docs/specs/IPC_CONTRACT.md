@@ -1,7 +1,7 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
 > 状态：LOCKED（Phase 0 最终产品架构对齐 · 对应 Constitution v2.1.0）  
-> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0005` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **5 个** SQLite 迁移文件实现 100% 三方对齐。
+> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0006` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **6 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---
 
@@ -11,13 +11,13 @@
 > **UI 边界注记**：前端已破坏性删除特权 `ceo` 空间与全局财务/日报页面，运行时审批、`ambiguous_alert` 与人工确认均在触发员工的视窗/对话流内通过 `list_attention_queue` + `resolve_attention_item` + `os://attention-updated` 行内闭环；后端 `os-governance` / `os-scheduler` 安全闸门与基线命令完整保留零降级。
 
 - **引导、注意力队列与调度（8 条）**：
-  1. `get_bootstrap_state() -> BootstrapState`（已扩展包含 `departments`、`employees`、`combo_hubs`、`method_combo_bindings` 与 `recent_media_jobs`，`#[serde(default)]` 向后兼容）
-  2. `list_attention_queue(include_resolved: Option<bool>) -> Vec<AttentionItem>`
+  1. `get_bootstrap_state() -> BootstrapState`（已扩展包含 `departments`、`employees`、`combo_hubs`、`method_combo_bindings`、`recent_media_jobs`、`studio_descriptors`、`media_driver_descriptors` 与 `cli_presets`，`#[serde(default)]` 向后兼容）
+  2. `list_attention_queue(include_resolved: Option<bool>) -> Vec<AttentionItem>`（`AttentionItem.thread_id: Option<String>` 支持无线程工作区告警）
   3. `resolve_attention_item(id: String, resolution: Value) -> AttentionItem`
   4. `list_dept_tickets() -> Vec<TicketView>`
   5. `evaluate_qa_gate(request: EvaluateQaRequest) -> QaReportView`
   6. `list_ceo_digest() -> Vec<DepartmentDigest>`（后端内部调度摘要保留用于部门统计与兼容性测试，前端不渲染独立 CEO 特权总控页）
-  7. `list_accounts() -> Vec<AccountView>`
+  7. `list_accounts() -> Vec<AccountView>`（`calendar[*].run: Option<PlaybookRun>` 允许未绑定运行实例的排期槽位）
   8. `set_account_circuit_breaker(account_id: String, frozen: bool) -> AccountView`
 - **引擎池、路由策略与角色分工（8 条）**：
   9. `list_pool_endpoints() -> Vec<PoolEndpointView>`
@@ -124,12 +124,13 @@ pub struct PoolEndpointView {
 
 ## 二、Phase 2 净室新增契约（4 组领域能力，20 条 IPC：#34–#53）
 
-> 存储迁移清单（`crates/os-db/migrations/` 共 **5 个**幂等迁移，禁止修改已落盘历史迁移）：
+> 存储迁移清单（`crates/os-db/migrations/` 共 **6 个**幂等迁移，禁止修改已落盘历史迁移）：
 > - `0001_schema.sql`：核心 13+ 张表与基础视图
 > - `0002_seed_defaults.sql`：默认角色档位与内置做法种子
 > - `0003_assets_browser_guardrails.sql`：`global_assets`、`execution_guardrails`、`archived_sop_methods`、`browser_sessions`
 > - `0004_pool_strategies_and_turn_recovery.sql`：`pool_strategies`（持久化的流量池路由策略表）
 > - `0005_departments_and_employees.sql`：`departments`、`employees`、`combo_hubs`、`method_combo_bindings`（N:M 做法 ↔ 组合 Hub）、`threads.combo_hub_id` / `threads.usage_priority_json` / `threads.pinned_pool_id` 列扩展及 `role_profiles` / 初始员工组合种子
+> - `0006_extensible_studios_and_integrity.sql`：放开 `employees.view_kind` 为任意非空工作室 ID、新增 `threads.employee_id` / `threads.usage_priority_explicit`、将 `attention_queue.thread_id` 设为可空并清理历史合成 `'ceo'` 收件箱线程、新增 `config_notices` 持久化缺失 ComboHub 降级告警
 
 ### Group A · 全局资产库（AssetHub）与跨项目复用（5 条：#34–#38）
 
@@ -206,7 +207,7 @@ Tauri Commands（34–38）：
 #[derive(Clone, Debug, Deserialize)]
 pub struct UpsertUnifiedMethodRequest {
     pub id: Option<String>,
-    pub scope: String, // "video" | "code" | "general"
+    pub scope: String, // "general" | <studio_id>（如 "video" | "code" | "research"）
     pub title: String,
     pub summary: Option<String>,
     pub steps_json: serde_json::Value,
@@ -396,12 +397,9 @@ Tauri Commands（54–57）：
 ### Group F · 动态「部门 → 员工 (Bot)」与 N:M「做法 ↔ `ComboHub`」（12 条：#58–#69）
 
 ```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EmployeeViewKind {
-    Code,
-    Video,
-}
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EmployeeViewKind(pub String);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -525,9 +523,11 @@ pub struct EmployeeRecord {
     pub combo_hub_id: Option<String>,
     pub model_hub: ModelCombinationHub,
     pub workspace_id: Option<String>,
-    pub view_kind: EmployeeViewKind, // "code" | "video"
+    pub view_kind: EmployeeViewKind, // 任意已注册 studio_id（如 "code" | "video" | "research"）
     pub status: String,              // "idle" | "running" | "blocked"
     pub sort_order: i32,
+    #[serde(default)]
+    pub missing_combo_hub: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -570,9 +570,15 @@ pub struct ThreadSummary {
     #[serde(default)]
     pub combo_hub_id: Option<String>,
     #[serde(default)]
+    pub employee_id: Option<String>,
+    #[serde(default)]
     pub usage_priority: UsagePriority,
     #[serde(default)]
+    pub usage_priority_explicit: bool,
+    #[serde(default)]
     pub pinned_pool_id: Option<String>,
+    #[serde(default)]
+    pub missing_combo_hub: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -596,6 +602,12 @@ pub struct BootstrapState {
     pub method_combo_bindings: Vec<MethodComboBinding>,
     #[serde(default)]
     pub recent_media_jobs: Vec<MediaJobTelemetry>,
+    #[serde(default)]
+    pub studio_descriptors: Vec<StudioDescriptor>,
+    #[serde(default)]
+    pub media_driver_descriptors: Vec<DriverDescriptor>,
+    #[serde(default)]
+    pub cli_presets: Vec<CliDriverPresetView>,
 }
 
 Tauri Commands（58–69）：

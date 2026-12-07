@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
+import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
 import type { MethodVersion, RolloutAction, UnifiedMethod, VideoProjectEntry } from '../../contracts/os.ts';
 import { detectBridgeMode } from '../../lib/bridge/core.ts';
 import {
@@ -14,7 +16,7 @@ import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { PlaybookSteps } from '../../shell/PlaybookSteps.tsx';
 import { LegacySkillsDrawer } from './LegacySkillsDrawer.tsx';
 import { MethodForm } from './MethodForm.tsx';
-import { methodSummary, newestVersion, scopeLabel, scopeOptions } from './methodFields.ts';
+import { buildScopeOptions, methodSummary, newestVersion, scopeLabel } from './methodFields.ts';
 import '/src/stages/workshop/workshop.css';
 
 export interface WorkshopStageProps {
@@ -32,8 +34,6 @@ const methodFilters = [
   { value: 'pending', label: '待审批' },
 ];
 
-const moduleFilters = [{ value: '', label: '全部模块' }, ...scopeOptions];
-
 function mergeMethods(methods: UnifiedMethod[], changes: MethodChanges, connected: boolean) {
   const merged = new Map(methods.map((method) => [method.id, method]));
   for (const [id, change] of changes) {
@@ -46,6 +46,13 @@ function mergeMethods(methods: UnifiedMethod[], changes: MethodChanges, connecte
 
 export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, onChange }: WorkshopStageProps) {
   const { kernelConnected } = detectBridgeMode();
+  const ops = useOptionalOperationsCatalog();
+  const registeredStudios = useStudioDescriptors();
+  const studioDescriptors = ops?.studioDescriptors;
+  const moduleFilters = useMemo(
+    () => [{ value: '', label: '全部模块' }, ...buildScopeOptions(studioDescriptors, registeredStudios)],
+    [registeredStudios, studioDescriptors],
+  );
   const [changes, setChanges] = useState<MethodChanges>(() => new Map());
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState('');
@@ -254,7 +261,7 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                   <span className="status-chip">待审批</span>
                 )}
               </span>
-              <small>{scopeLabel(method.scope)} · 第 {method.active_version} 版</small>
+              <small>{scopeLabel(method.scope, studioDescriptors)} · 第 {method.active_version} 版</small>
             </button>
           ))}
           {!items.length && <p className="dim">当前筛选下没有做法。</p>}
@@ -290,6 +297,7 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                 key={editor === 'new' ? 'new' : selected?.id}
                 method={editor === 'edit' ? selected : undefined}
                 version={editor === 'edit' ? version : undefined}
+                studioDescriptors={studioDescriptors}
                 busy={busy}
                 onDirtyChange={() => setFormDirty(true)}
                 onSave={save}
@@ -304,7 +312,7 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                 <header className="workshop-heading">
                   <div>
                     <h2>{selected.title}</h2>
-                    <small className="dim">{scopeLabel(selected.scope)} · 第 {selected.active_version} 版生效中</small>
+                    <small className="dim">{scopeLabel(selected.scope, studioDescriptors)} · 第 {selected.active_version} 版生效中</small>
                   </div>
                   <div className="workshop-actions">
                     <button type="button" className="btn-inst" disabled={busy || confirmDelete} onClick={() => {

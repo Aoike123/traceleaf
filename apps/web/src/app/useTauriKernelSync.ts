@@ -8,9 +8,11 @@ import { useEffect, useRef } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
   AttentionItem,
+  CliDriverPreset,
   ComboHubRecord,
   ContextBreakdown,
   DepartmentRecord,
+  DriverDescriptor,
   EmployeeRecord,
   LlmCallTelemetry,
   MediaJobTelemetry,
@@ -19,6 +21,7 @@ import type {
   QuotaCycleSnapshot,
   RoleRoute,
   RoutingStrategy,
+  StudioDescriptor,
   ThreadNode,
   ThreadRecord,
   WorkedStep,
@@ -83,6 +86,9 @@ export interface UseTauriKernelSyncParams {
   setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
   setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
   setRecentMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
+  setStudioDescriptors?: Dispatch<SetStateAction<StudioDescriptor[]>>;
+  setMediaDriverDescriptors?: Dispatch<SetStateAction<DriverDescriptor[]>>;
+  setBootstrapCliPresets?: Dispatch<SetStateAction<CliDriverPreset[] | undefined>>;
   setResolvedApprovals: Dispatch<SetStateAction<Record<string, string>>>;
   setOperationsRevision: Dispatch<SetStateAction<number>>;
   setOpsLog: Dispatch<SetStateAction<string[]>>;
@@ -113,6 +119,9 @@ export function useTauriKernelSync({
   setComboHubs,
   setMethodComboBindings,
   setRecentMediaJobs,
+  setStudioDescriptors,
+  setMediaDriverDescriptors,
+  setBootstrapCliPresets,
   setResolvedApprovals,
   setOperationsRevision,
   setOpsLog,
@@ -195,6 +204,11 @@ export function useTauriKernelSync({
           if (boot.combo_hubs) setComboHubs(boot.combo_hubs);
           if (boot.method_combo_bindings) setMethodComboBindings(boot.method_combo_bindings);
           if (boot.recent_media_jobs) setRecentMediaJobs(boot.recent_media_jobs);
+          if (boot.studio_descriptors) setStudioDescriptors?.(boot.studio_descriptors);
+          if (boot.media_driver_descriptors) {
+            setMediaDriverDescriptors?.(boot.media_driver_descriptors);
+          }
+          if (boot.cli_presets?.length) setBootstrapCliPresets?.(boot.cli_presets);
         })
         .catch((err) => {
           if (!cancelled) {
@@ -562,6 +576,9 @@ export function useTauriKernelSync({
     setComboHubs,
     setMethodComboBindings,
     setRecentMediaJobs,
+    setStudioDescriptors,
+    setMediaDriverDescriptors,
+    setBootstrapCliPresets,
     setResolvedApprovals,
     setOperationsRevision,
     setOpsLog,

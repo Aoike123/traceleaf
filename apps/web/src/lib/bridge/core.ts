@@ -103,8 +103,11 @@ function buildPreviewThreadSummary(
         created_at_ms: existing.created_at_ms,
         updated_at_ms: existing.updated_at_ms,
         combo_hub_id: existing.combo_hub_id ?? null,
+        employee_id: existing.employee_id ?? null,
         usage_priority: existing.usage_priority ?? { mode: 'matrix' },
+        usage_priority_explicit: existing.usage_priority_explicit ?? false,
         pinned_pool_id: existing.pinned_pool_id ?? null,
+        missing_combo_hub: existing.missing_combo_hub ?? null,
       }
     : {
         id: threadId,
@@ -122,8 +125,11 @@ function buildPreviewThreadSummary(
         created_at_ms: now,
         updated_at_ms: now,
         combo_hub_id: null,
+        employee_id: null,
         usage_priority: { mode: 'matrix' },
+        usage_priority_explicit: false,
         pinned_pool_id: null,
+        missing_combo_hub: null,
       };
   return { ...base, ...overrides };
 }
@@ -272,6 +278,7 @@ export function createThread(
     title: spec.title,
     track: spec.track,
     parent_thread_id: spec.parent_thread_id ?? null,
+    employee_id: spec.employee_id ?? null,
   };
   const fallback =
     previewFallback ??
