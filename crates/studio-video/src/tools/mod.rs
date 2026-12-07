@@ -1,5 +1,6 @@
 //! Synchronous Tier-1 tools. The session and the list of project roots come from the host.
 
+pub mod audio;
 mod collation;
 pub mod composition;
 pub mod file_ops;
@@ -20,6 +21,9 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub use audio::{
+    atomic_write_workspace_bytes, inspect_audio_duration, write_voice_synthesis_update,
+};
 pub use composition::{composition_write, validate_composition};
 pub use file_ops::file_ops;
 pub use legacy_importer::{import_legacy_item, scan_legacy_library};
@@ -29,7 +33,7 @@ pub use qa_probe::{
     ProbeCommandOutput, ProbeCommandRunner, QaProbeMetrics, QaProbeOptions, probe_qa_metrics,
 };
 pub use scanner::{WorkspaceScanSummary, list_dir, read_canvas, scan_legacy_home, scan_workspace};
-pub use voice::{edit_voice, timing, validate_voice, voice_hash, voice_update};
+pub use voice::{edit_voice, timing, validate_voice, voice_update};
 
 #[derive(Debug, Error)]
 pub enum ToolError {

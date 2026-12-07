@@ -4,10 +4,14 @@
 import type {
   AttentionItem,
   CodeDiffFile,
+  ComboHubRecord,
   ContextBreakdown,
+  DepartmentRecord,
+  EmployeeRecord,
   FollowupItem,
   LlmCallTelemetry,
   MediaJobTelemetry,
+  MethodComboBinding,
   PoolEndpoint,
   QuotaCycleSnapshot,
   ResourceLease,
@@ -28,6 +32,10 @@ export interface PreviewAppState {
   endpoints: PoolEndpoint[];
   roleRoutes: RoleRoute[];
   poolStrategies: Record<string, RoutingStrategy>;
+  departments: DepartmentRecord[];
+  employees: EmployeeRecord[];
+  comboHubs: ComboHubRecord[];
+  methodComboBindings: MethodComboBinding[];
   autoWakeEnabled: boolean;
   llmCalls: LlmCallTelemetry[];
   mediaJobs: MediaJobTelemetry[];

@@ -2,16 +2,22 @@
  * Tauri Video Studio Adapter: real `studio_call_tool` IPC + lazy thread hydration.
  */
 import type {
+  ExecutionTrack,
   LegacyInventory,
+  MediaJobTelemetry,
+  PoolEndpoint,
   QaGateReport,
   RenderJob,
+  RoleRoute,
   StudioSessionCtx,
-  StudioToolCallResult,
 } from '../../../contracts/os.ts';
 import type {
   CompositionDocument,
   MediaDriverDescriptor,
+  MediaImageGenerateRequest,
+  MediaToolGenerationResult,
   MediaUrlResolution,
+  MediaVideoGenerateRequest,
   RenderQueueStats,
   VideoCanvasDocument,
   VideoExportRequest,
@@ -25,12 +31,14 @@ import type {
   WorkspaceFsOp,
   WorkspaceScanResult,
 } from '../../../contracts/video-studio.ts';
+import { buildExecutionTrack } from '../../../app/hooks/trackResolution.ts';
 import {
   cancelQueuedRender,
   convertFileSrc,
   createThread,
   evaluateQaGate,
   importLegacyAssets,
+  listRecentMediaJobs as fetchRecentMediaJobs,
   scanLegacyAssets,
   studioCallTool,
 } from '../../../lib/bridge.ts';
@@ -44,16 +52,49 @@ import {
   normalizeVoiceDoc,
 } from './videoPortShared.ts';
 
+export interface TauriVideoAdapterOptions {
+  defaultTrack?: ExecutionTrack;
+  getDefaultTrack?: () => ExecutionTrack;
+  endpoints?: readonly PoolEndpoint[];
+  roleRoutes?: readonly RoleRoute[];
+}
+
 export class TauriVideoStudioAdapter implements VideoStudioPort {
   readonly mode = 'tauri' as const;
   readonly capabilities: VideoPortCapabilities = {
     fsCrud: true,
     compositionWrite: true,
-    ttsSynthesis: false,
+    ttsSynthesis: true,
   };
 
   private readonly threadCache = new Map<string, string>();
   private readonly trashIds = new Map<string, string>();
+  private readonly options: TauriVideoAdapterOptions;
+
+  constructor(options: TauriVideoAdapterOptions = {}) {
+    this.options = options;
+  }
+
+  private resolveDefaultTrack(roleId: string): ExecutionTrack {
+    const fromHook = this.options.getDefaultTrack?.();
+    if (fromHook) return fromHook;
+    if (this.options.defaultTrack) return this.options.defaultTrack;
+    if (this.options.endpoints && this.options.endpoints.length > 0) {
+      return buildExecutionTrack({
+        endpoints: this.options.endpoints,
+        roleRoutes: this.options.roleRoutes ?? [],
+        roleId,
+        studioId: 'video',
+        mode: 'adaptive',
+      }).track;
+    }
+    return {
+      track: 'adaptive',
+      pool_chain: [],
+      model: null,
+      reasoning_effort: null,
+    };
+  }
 
   private async ensureSessionCtx(ctx: StudioSessionCtx, write: boolean): Promise<StudioSessionCtx> {
     const roleId = ctx.role_id || 'director';
@@ -77,12 +118,7 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
       studio_id: 'video',
       role_id: roleId,
       title: '视频导演会话',
-      track: {
-        track: 'native',
-        pool_id: 'pool_api_sticky',
-        model: 'gpt-5.4',
-        reasoning_effort: null,
-      },
+      track: this.resolveDefaultTrack(roleId),
     });
     this.threadCache.set(cacheKey, created.thread_id);
     return { ...normalizedCtx, thread_id: created.thread_id };
@@ -432,11 +468,109 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
     };
   }
 
-  async synthesizeVoice(): Promise<{ supported: boolean; message: string }> {
+  async synthesizeVoice(
+    ctx: StudioSessionCtx,
+    path: string,
+    sentenceIds?: string[],
+  ): Promise<{ supported: boolean; message: string; doc?: VoiceDocument }> {
+    const norm = normalizeRelPath(path);
+    const res = await this.callTool<{
+      message?: string;
+      synthesized_count?: number;
+      document?: VoiceDocument;
+      doc?: VoiceDocument;
+    }>(
+      ctx,
+      'vw_synthesize_voice',
+      {
+        path: norm,
+        ...(sentenceIds && sentenceIds.length > 0 ? { sentence_ids: sentenceIds } : {}),
+      },
+      true,
+    );
+    const doc = res.document ?? res.doc;
     return {
-      supported: false,
-      message: '配音合成需通过右侧「助手」派发，或等待媒体驱动直连工具接入',
+      supported: true,
+      message:
+        res.message ??
+        (typeof res.synthesized_count === 'number'
+          ? `已完成 ${res.synthesized_count} 句配音合成`
+          : '已完成逐句配音合成'),
+      ...(doc ? { doc: normalizeVoiceDoc(doc, norm.split('/').pop() ?? '旁白配音') } : {}),
     };
+  }
+
+  async generateImage(
+    ctx: StudioSessionCtx,
+    req: MediaImageGenerateRequest,
+  ): Promise<MediaToolGenerationResult> {
+    const outputRelPath = normalizeRelPath(req.outputRelPath);
+    const res = await this.callTool<Record<string, unknown>>(
+      ctx,
+      'vw_generate_image',
+      {
+        output_rel_path: outputRelPath,
+        prompt: req.prompt,
+        ...(req.poolId ? { pool_id: req.poolId } : {}),
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.aspectRatio ? { aspect_ratio: req.aspectRatio } : {}),
+        ...(req.width !== undefined ? { width: req.width } : {}),
+        ...(req.height !== undefined ? { height: req.height } : {}),
+        ...(req.referencePaths?.length
+          ? { reference_paths: req.referencePaths.map(normalizeRelPath) }
+          : {}),
+        ...(req.extraArgs ?? {}),
+      },
+      true,
+    );
+    return {
+      jobId: typeof res.job_id === 'string' ? res.job_id : undefined,
+      outputRelPath:
+        typeof res.output_rel_path === 'string' ? res.output_rel_path : outputRelPath,
+      status: typeof res.status === 'string' ? res.status : 'completed',
+      message: typeof res.message === 'string' ? res.message : undefined,
+      raw: res,
+    };
+  }
+
+  async generateVideo(
+    ctx: StudioSessionCtx,
+    req: MediaVideoGenerateRequest,
+  ): Promise<MediaToolGenerationResult> {
+    const outputRelPath = normalizeRelPath(req.outputRelPath);
+    const res = await this.callTool<Record<string, unknown>>(
+      ctx,
+      'vw_generate_video',
+      {
+        output_rel_path: outputRelPath,
+        prompt: req.prompt,
+        ...(req.poolId ? { pool_id: req.poolId } : {}),
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.durationSec !== undefined ? { duration_sec: req.durationSec } : {}),
+        ...(req.fps !== undefined ? { fps: req.fps } : {}),
+        ...(req.aspectRatio ? { aspect_ratio: req.aspectRatio } : {}),
+        ...(req.referencePaths?.length
+          ? { reference_paths: req.referencePaths.map(normalizeRelPath) }
+          : {}),
+        ...(req.extraArgs ?? {}),
+      },
+      true,
+    );
+    return {
+      jobId: typeof res.job_id === 'string' ? res.job_id : undefined,
+      outputRelPath:
+        typeof res.output_rel_path === 'string' ? res.output_rel_path : outputRelPath,
+      status: typeof res.status === 'string' ? res.status : 'completed',
+      message: typeof res.message === 'string' ? res.message : undefined,
+      raw: res,
+    };
+  }
+
+  listRecentMediaJobs(
+    workspaceId?: string | null,
+    limit?: number,
+  ): Promise<MediaJobTelemetry[]> {
+    return fetchRecentMediaJobs(workspaceId ?? null, limit ?? null);
   }
 
   async listDrivers(ctx: StudioSessionCtx): Promise<MediaDriverDescriptor[]> {

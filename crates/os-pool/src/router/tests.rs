@@ -1004,3 +1004,115 @@ async fn sticky_eviction_and_failover_keep_affinity_bounded_and_isolated() {
         "sticky map grew past cap: {sticky_len} > {MAX_STICKY_ENTRIES}"
     );
 }
+
+#[tokio::test]
+async fn resolve_adaptive_candidate_excludes_media_prefers_permits_and_falls_back_when_saturated() {
+    let media_only = endpoint("ep_media", "pool_mix", 2);
+    let mut cli_codex = PoolEndpoint {
+        id: "ep_codex".into(),
+        pool_id: "pool_cli".into(),
+        endpoint_kind: EndpointKind::CliOAuth {
+            backend: CliBackend::Codex,
+            isolated_home: std::path::PathBuf::from("/tmp/codex"),
+            account_id: "acc_codex".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: 10,
+        max_concurrency: 1,
+        enabled: true,
+    };
+    cli_codex.max_concurrency = 1;
+    let api_ep = PoolEndpoint {
+        id: "ep_api".into(),
+        pool_id: "pool_api".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiResponses,
+            base_url: "https://api.example.com/v1".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: 10,
+        max_concurrency: 1,
+        enabled: true,
+    };
+    let router = ManagedPoolRouter::new(vec![media_only, cli_codex, api_ep]);
+
+    // MediaDriver in `pool_mix` is never selected as a Dialogue candidate.
+    let chain = vec!["pool_mix".into(), "pool_cli".into(), "pool_api".into()];
+    let empty_excl = std::collections::HashSet::new();
+    let picked = router
+        .resolve_adaptive_candidate(
+            &chain,
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            Some(&CliBackend::Codex),
+            None,
+        )
+        .unwrap();
+    assert_eq!(picked.pool_id, "pool_cli");
+    assert_eq!(picked.endpoint_id, "ep_codex");
+
+    // Hold the sole permit on `pool_cli`, forcing adaptive selection to prefer `pool_api` with free permits.
+    let held_cli = router
+        .acquire(
+            request("pool_cli", RoutingStrategy::StickyPriority),
+            token(),
+        )
+        .await
+        .unwrap();
+    let picked_idle = router
+        .resolve_adaptive_candidate(&chain, None, Some("gpt-5.4"), &empty_excl, None, None)
+        .unwrap();
+    assert_eq!(picked_idle.pool_id, "pool_api");
+    assert_eq!(picked_idle.endpoint_id, "ep_api");
+
+    // Hold `pool_api` too: saturated healthy endpoints still resolve so acquire can wait.
+    let held_api = router
+        .acquire(
+            request("pool_api", RoutingStrategy::StickyPriority),
+            token(),
+        )
+        .await
+        .unwrap();
+    let picked_saturated = router
+        .resolve_adaptive_candidate(&chain, None, Some("gpt-5.4"), &empty_excl, None, None)
+        .unwrap();
+    assert_eq!(picked_saturated.pool_id, "pool_cli");
+    assert_eq!(picked_saturated.endpoint_id, "ep_codex");
+    drop(held_cli);
+    drop(held_api);
+
+    // QuotaGuard exhaustion on `pool_cli` skips directly to `pool_api`.
+    let guards = crate::QuotaGuardRegistry::new();
+    guards.register("pool_cli", "pool_api");
+    guards.mark_exhausted("pool_cli", None, QuotaWindowKind::FiveHour);
+    let picked_guard = router
+        .resolve_adaptive_candidate(
+            &chain,
+            Some(&guards),
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(picked_guard.pool_id, "pool_api");
+    assert_eq!(picked_guard.endpoint_id, "ep_api");
+
+    // Budget predicate rejecting `acc_codex` skips `ep_codex`.
+    guards.get("pool_cli").unwrap().clear();
+    let deny_codex = |acc: &str| acc != "acc_codex";
+    let picked_budget = router
+        .resolve_adaptive_candidate(
+            &chain,
+            Some(&guards),
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            Some(&deny_codex),
+        )
+        .unwrap();
+    assert_eq!(picked_budget.pool_id, "pool_api");
+}

@@ -23,6 +23,13 @@ pub enum ExecutionTrack {
         model: Option<String>,
         reasoning_effort: Option<String>,
     },
+    Adaptive {
+        pool_chain: Vec<String>,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_cli_backend: Option<CliBackend>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +219,25 @@ pub use wire::{CanonicalMessage, CanonicalTranscript};
 
 fn error(message: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Internal(message.to_string())
+}
+
+pub(crate) enum DriverFailure {
+    Rotatable { reason: String, error: RuntimeError },
+    Terminal(RuntimeError),
+}
+
+impl DriverFailure {
+    pub(crate) fn into_runtime_error(self) -> RuntimeError {
+        match self {
+            Self::Rotatable { error, .. } | Self::Terminal(error) => error,
+        }
+    }
+}
+
+impl From<RuntimeError> for DriverFailure {
+    fn from(error: RuntimeError) -> Self {
+        Self::Terminal(error)
+    }
 }
 fn now_ms() -> i64 {
     os_core::time::now_ms()

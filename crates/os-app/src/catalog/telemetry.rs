@@ -1,5 +1,8 @@
-use os_db::{OsDb, rusqlite::Connection};
-use os_telemetry::QuotaCycleSnapshot;
+use os_db::{
+    OsDb,
+    rusqlite::{Connection, params},
+};
+use os_telemetry::{MediaJobTelemetry, QuotaCycleSnapshot};
 
 use crate::{
     MeridianApp,
@@ -113,5 +116,59 @@ impl MeridianApp {
             .await
             .map_err(|e| AppError::Runtime(format!("telemetry query failed: {e}")))?
             .map_err(AppError::from)
+    }
+
+    /// IPC #57: `list_recent_media_jobs`
+    pub async fn list_recent_media_jobs(
+        &self,
+        workspace_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<MediaJobTelemetry>, AppError> {
+        let db = self.db.clone();
+        let ws = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let lim = i64::from(limit.unwrap_or(50).clamp(1, 500));
+        tokio::task::spawn_blocking(move || {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT job_id, workspace_id, studio_id, thread_id, deliverable_id, node_id,
+                            pack, operation, pool_id, endpoint_id, driver_id, model, status,
+                            duration_ms, cost_usd, output_rel_path, created_at_ms, finished_at_ms
+                     FROM telemetry_media_jobs
+                     WHERE ?1 IS NULL OR workspace_id = ?1
+                     ORDER BY created_at_ms DESC, job_id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![ws.as_deref(), lim], |row| {
+                    let duration: Option<i64> = row.get(13)?;
+                    Ok(MediaJobTelemetry {
+                        job_id: row.get(0)?,
+                        workspace_id: row.get(1)?,
+                        studio_id: row.get(2)?,
+                        thread_id: row.get(3)?,
+                        deliverable_id: row.get(4)?,
+                        node_id: row.get(5)?,
+                        pack: row.get(6)?,
+                        operation: row.get(7)?,
+                        pool_id: row.get(8)?,
+                        endpoint_id: row.get(9)?,
+                        driver_id: row.get(10)?,
+                        model: row.get(11)?,
+                        status: row.get(12)?,
+                        duration_ms: duration.map(|d| u64::try_from(d.max(0)).unwrap_or(0)),
+                        cost_usd: row.get(14)?,
+                        output_rel_path: row.get(15)?,
+                        created_at_ms: row.get(16)?,
+                        finished_at_ms: row.get(17)?,
+                    })
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("list recent media jobs failed: {e}")))?
+        .map_err(AppError::from)
     }
 }

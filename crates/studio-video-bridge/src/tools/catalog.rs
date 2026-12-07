@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use crate::protocol::METHOD_STUDIO_CALL_TOOL;
 
 use super::validation::{
-    validate_composition_write, validate_file_ops, validate_list_dir, validate_render,
+    validate_composition_write, validate_file_ops, validate_list_dir, validate_media_gen,
+    validate_render,
 };
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,7 @@ pub(crate) enum ToolKind {
     FileWrite,
     FileOps,
     Import,
+    MediaGen,
     Render,
     Cancel,
 }
@@ -77,6 +79,9 @@ fn boolean() -> Value {
 }
 fn number() -> Value {
     json!({"type":"number"})
+}
+fn object() -> Value {
+    json!({"type":"object"})
 }
 fn line() -> Value {
     json!({"type":"integer","minimum":1})
@@ -284,6 +289,69 @@ const TOOLS: &[Descriptor] = &[
             "useFfprobe": boolean(),
         }),
         [],
+    ),
+    tool!(
+        "vw_generate_image",
+        MediaGen,
+        "Generate an image asset via the configured MediaDriver pool and save it atomically to workspace storage.",
+        json!({
+            "prompt": string(),
+            "output_rel_path": string(),
+            "driver_id": string(),
+            "pool_id": string(),
+            "model": string(),
+            "size": string(),
+            "aspect_ratio": string(),
+            "negative_prompt": string(),
+            "seed": number(),
+            "provider_options": object(),
+        }),
+        ["prompt", "output_rel_path"],
+        validate_media_gen,
+    ),
+    tool!(
+        "vw_generate_video",
+        MediaGen,
+        "Generate a video clip via the configured MediaDriver pool and save it atomically to workspace storage.",
+        json!({
+            "prompt": string(),
+            "output_rel_path": string(),
+            "driver_id": string(),
+            "pool_id": string(),
+            "model": string(),
+            "duration_sec": number(),
+            "duration_seconds": number(),
+            "fps": number(),
+            "resolution": string(),
+            "size": string(),
+            "aspect_ratio": string(),
+            "seed": number(),
+            "source_image_rel_path": string(),
+            "provider_options": object(),
+        }),
+        ["prompt", "output_rel_path"],
+        validate_media_gen,
+    ),
+    tool!(
+        "vw_synthesize_voice",
+        MediaGen,
+        "Synthesize a sentence voice track via managed VoiceTimbreId, measure real duration/SHA-256, and atomically update the target .voice.json.",
+        json!({
+            "path": string(),
+            "sentence_id": string(),
+            "text": string(),
+            "voice_timbre_id": string(),
+            "output_rel_path": string(),
+            "driver_id": string(),
+            "pool_id": string(),
+            "model": string(),
+            "speed": number(),
+            "format": string(),
+            "language": string(),
+            "provider_options": object(),
+        }),
+        ["path", "sentence_id", "text"],
+        validate_media_gen,
     ),
 ];
 

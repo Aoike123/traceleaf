@@ -3,17 +3,21 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use os_pool::ManagedPoolRouter;
 use os_studio_sdk::{
     ConcurrencyMode, PrepareWorkspaceReq, StudioContextBlock, StudioError, StudioManifest,
     StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult, WorkspaceHandle,
 };
+use os_telemetry::TelemetryStore;
 use serde_json::{Value, json};
 use studio_video::tools::{
     path_guard::RegisteredProjectRoots, resolve_safe_workspace_path, validate_composition,
     validate_voice,
 };
+use studio_video_drivers::HttpConfig;
 use tokio::process::Command;
 
+use crate::media_gen::{MediaGenContext, VoiceAssetResolver, execute_media_tool};
 use crate::protocol::{RenderStatusEnvelope, WorkerHealth, WorkspaceScanSummary};
 use crate::render_gate::{RenderGate, RenderGateStats};
 use crate::render_jobs::{MediaJobRecorder, RenderJobs};
@@ -36,6 +40,7 @@ pub struct VideoStudioBridge {
     pub(crate) render_gate: Arc<RenderGate>,
     roots: RegisteredProjectRoots,
     jobs: RenderJobs,
+    media_gen: MediaGenContext,
 }
 
 impl std::fmt::Debug for VideoStudioBridge {
@@ -74,6 +79,7 @@ impl VideoStudioBridge {
             render_gate: gate,
             roots: Default::default(),
             jobs: RenderJobs::new(runner),
+            media_gen: MediaGenContext::default(),
         }
     }
 
@@ -81,6 +87,46 @@ impl VideoStudioBridge {
     pub fn with_media_job_recorder(self, recorder: MediaJobRecorder) -> Self {
         self.jobs.set_recorder(recorder);
         self
+    }
+
+    /// Attaches the unified pool router for `MediaDriver` lease acquisition and fail-closed reporting.
+    pub fn with_pool_router(mut self, router: Arc<ManagedPoolRouter>) -> Self {
+        self.media_gen.pool_router = Some(router);
+        self
+    }
+
+    /// Attaches the telemetry store for persisting media generation job records.
+    pub fn with_telemetry_store(mut self, telemetry: Arc<dyn TelemetryStore>) -> Self {
+        self.media_gen.telemetry = Some(telemetry);
+        self
+    }
+
+    /// Attaches the host resolver translating `VoiceTimbreId` tokens into managed audio samples.
+    pub fn with_voice_resolver(mut self, resolver: Arc<dyn VoiceAssetResolver>) -> Self {
+        self.media_gen.voice_resolver = Some(resolver);
+        self
+    }
+
+    /// Overrides the HTTP configuration used by media generation tools and probes (e.g. local tests).
+    pub fn with_http_config(mut self, http_config: HttpConfig) -> Self {
+        self.media_gen.http_config = http_config;
+        self
+    }
+
+    /// Performs a non-billable HTTP readiness probe against a configured media driver endpoint.
+    pub async fn probe_media_endpoint(
+        &self,
+        driver_id: &str,
+        base_url: Option<&str>,
+        secret: Option<&str>,
+    ) -> Result<(u16, String), StudioError> {
+        crate::media_gen::probe_media_endpoint(
+            driver_id,
+            base_url,
+            secret,
+            &self.media_gen.http_config,
+        )
+        .await
     }
 
     /// Always [`ExecutionMode::Native`].
@@ -252,6 +298,9 @@ impl VideoStudioBridge {
                     .jobs
                     .export(&self.config, &self.render_gate, ctx, &call.arguments)
                     .await;
+            }
+            ToolKind::MediaGen => {
+                return execute_media_tool(ctx, call, &self.media_gen).await;
             }
             ToolKind::Read | ToolKind::FileWrite | ToolKind::FileOps | ToolKind::Import => {
                 return native::local(&self.config.data_dir, &self.roots, kind, ctx, call).await;

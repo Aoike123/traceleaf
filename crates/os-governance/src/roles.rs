@@ -255,25 +255,75 @@ pub fn resolve_role_binding(
     if let Some(patch) = request.run_override {
         apply(patch.clone(), RoleBindingLevel::Run)?;
     }
-    let profile = rows
-        .profiles
-        .into_iter()
-        .find(|p| {
-            settings
-                .profile_id
-                .as_ref()
-                .is_none_or(|id| id == &p.profile_id)
-                && settings
-                    .tier
-                    .as_ref()
-                    .is_none_or(|tier| tier.eq_ignore_ascii_case(&p.tier))
-        })
-        .ok_or_else(|| {
-            OsError::NotFound(format!(
+    let profile = if rows.profiles.is_empty() {
+        let is_employee_role = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM employees WHERE role_id = ?1)",
+                    [role],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .map_err(OsError::from)?;
+        if !is_employee_role {
+            return Err(OsError::NotFound(format!(
                 "no profile for role {role}, profile_id {:?}, tier {:?}",
                 settings.profile_id, settings.tier
-            ))
-        })?;
+            )));
+        }
+        let tier = settings
+            .tier
+            .clone()
+            .unwrap_or_else(|| "balanced".into())
+            .to_ascii_lowercase();
+        let expected_profile_id = format!("{role}:{tier}");
+        if settings
+            .profile_id
+            .as_ref()
+            .is_some_and(|id| id != &expected_profile_id)
+        {
+            return Err(OsError::NotFound(format!(
+                "no profile for role {role}, profile_id {:?}, tier {:?}",
+                settings.profile_id, settings.tier
+            )));
+        }
+        let (model, reasoning_effort, daily_token_cap) = match tier.as_str() {
+            "flagship" => ("gpt-5.4", "high", 1_000_000),
+            "budget" => ("gpt-5.4-mini", "low", 50_000),
+            _ => ("gpt-5.4-mini", "medium", 250_000),
+        };
+        os_db::RoleProfile {
+            profile_id: expected_profile_id,
+            role_id: role.to_owned(),
+            tier,
+            name: format!("{role} / fallback"),
+            pool_endpoint_id: None,
+            model: Some(model.to_owned()),
+            reasoning_effort: Some(reasoning_effort.to_owned()),
+            daily_token_cap: Some(daily_token_cap),
+            created_at: 0,
+            updated_at: 0,
+        }
+    } else {
+        rows.profiles
+            .into_iter()
+            .find(|p| {
+                settings
+                    .profile_id
+                    .as_ref()
+                    .is_none_or(|id| id == &p.profile_id)
+                    && settings
+                        .tier
+                        .as_ref()
+                        .is_none_or(|tier| tier.eq_ignore_ascii_case(&p.tier))
+            })
+            .ok_or_else(|| {
+                OsError::NotFound(format!(
+                    "no profile for role {role}, profile_id {:?}, tier {:?}",
+                    settings.profile_id, settings.tier
+                ))
+            })?
+    };
     Ok(ResolvedRoleBinding {
         role_id: profile.role_id,
         source_level,

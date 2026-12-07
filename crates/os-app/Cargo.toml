@@ -16,6 +16,7 @@ os-runtime = { path = "../os-runtime" }
 os-scheduler = { path = "../os-scheduler" }
 os-studio-sdk = { path = "../os-studio-sdk" }
 os-telemetry = { path = "../os-telemetry" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

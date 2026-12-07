@@ -6,7 +6,10 @@ use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResul
 use serde_json::json;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use tokio::sync::broadcast;
@@ -147,6 +150,7 @@ pub struct ScopedMcpGate {
     allowlist: Option<HashSet<String>>,
     targets: BTreeSet<String>,
     side_effect_committed: bool,
+    write_flag: Option<Arc<AtomicBool>>,
     uncertain_write: bool,
     pub(crate) redactor: crate::redaction::Redactor,
     pending_text: Option<(usize, os_core::RedactionDfa)>,
@@ -185,6 +189,7 @@ impl ScopedMcpGate {
         redactor.add(&config.session_token);
         Ok(Self {
             side_effect_committed: false,
+            write_flag: None,
             redactor,
             pending_text: None,
             completed_calls: HashMap::new(),
@@ -235,6 +240,23 @@ impl ScopedMcpGate {
     }
     pub fn has_writes(&self) -> bool {
         self.side_effect_committed
+            || self
+                .write_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+    pub fn with_write_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        if self.side_effect_committed {
+            flag.store(true, Ordering::Release);
+        }
+        self.write_flag = Some(flag);
+        self
+    }
+    fn mark_write_committed(&mut self) {
+        self.side_effect_committed = true;
+        if let Some(flag) = &self.write_flag {
+            flag.store(true, Ordering::Release);
+        }
     }
     pub(crate) fn mcp_call_id(&mut self, request_id: &serde_json::Value) -> String {
         let key = request_id.to_string();
@@ -333,8 +355,9 @@ impl ScopedMcpGate {
         });
         // The plugin can touch disk on its first poll, even if its result is lost.
         // Delegation spawns a durable child turn that must not be re-dispatched after failure.
-        self.side_effect_committed |=
-            def.is_write || matches!(call.name.as_str(), "os_delegate" | "os_delegate_start");
+        if def.is_write || matches!(call.name.as_str(), "os_delegate" | "os_delegate_start") {
+            self.mark_write_committed();
+        }
         let result =
             crate::native_loop::call_tool_cancellable(&*self.studio, &self.ctx, &call, cancel)
                 .await;
@@ -349,7 +372,9 @@ impl ScopedMcpGate {
             wrote_targets: vec![],
             workspace_released: false,
         });
-        self.side_effect_committed |= !r.wrote_targets.is_empty();
+        if !r.wrote_targets.is_empty() {
+            self.mark_write_committed();
+        }
         self.uncertain_write |= def.is_write && !r.ok && r.wrote_targets.is_empty();
         self.targets.extend(r.wrote_targets.iter().cloned());
         r = self.redactor.result(r);

@@ -43,6 +43,9 @@ fn row_to_role_route_view(
         .map(|t| match t {
             ExecutionTrack::Native { pool_id, .. }
             | ExecutionTrack::ExternalCli { pool_id, .. } => pool_id.clone(),
+            ExecutionTrack::Adaptive { pool_chain, .. } => {
+                pool_chain.first().cloned().unwrap_or_default()
+            }
         })
         .or_else(|| {
             primary_val

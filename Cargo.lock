@@ -2393,6 +2393,7 @@ dependencies = [
  "os-scheduler",
  "os-studio-sdk",
  "os-telemetry",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2",
@@ -3536,13 +3537,16 @@ dependencies = [
  "async-trait",
  "libc",
  "os-core",
+ "os-pool",
  "os-studio-sdk",
+ "os-telemetry",
  "serde",
  "serde_json",
  "studio-video",
  "studio-video-drivers",
  "tokio",
  "tokio-util",
+ "zeroize",
 ]
 
 [[package]]

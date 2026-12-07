@@ -7,7 +7,10 @@ pub mod driver;
 mod dsh;
 mod launch;
 
-pub use launch::{CliIo, CliLaunch, CliLauncher, ProcessCliLauncher, host_auth_env, isolated_env};
+pub use launch::{
+    CliIo, CliLaunch, CliLauncher, ProcessCliLauncher, host_auth_env, isolated_env,
+    verify_probe_home,
+};
 
 use crate::{
     mcp_http::{McpServer, secret},
@@ -21,8 +24,8 @@ use driver::{DriverAction, DriverSessionConfig, DriverState};
 use futures_util::FutureExt;
 use os_governance::LeaseManager;
 use os_pool::{
-    CliBackend, CodexAccountRegistry, EndpointKindFilter, EndpointOutcome, PoolRouter,
-    ResolvedCliDriver,
+    CliBackend, CodexAccountRegistry, EndpointKindFilter, EndpointOutcome, PoolError, PoolRouter,
+    QuotaGuardRegistry, QuotaWindowKind, ResolvedCliDriver,
 };
 use os_studio_sdk::StudioPlugin;
 use os_telemetry::TelemetryStore;
@@ -30,7 +33,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use tokio::sync::Mutex;
@@ -79,15 +85,36 @@ impl Handoff {
 pub struct CliError {
     pub err: RuntimeError,
     pub status: Option<u16>,
+    pub quota_exhausted: bool,
+    pub resets_at_ms: Option<i64>,
+    pub is_spawn_failure: bool,
 }
 
 impl From<RuntimeError> for CliError {
     fn from(err: RuntimeError) -> Self {
-        Self { err, status: None }
+        Self {
+            err,
+            status: None,
+            quota_exhausted: false,
+            resets_at_ms: None,
+            is_spawn_failure: false,
+        }
     }
 }
 
 pub(super) fn upstream(v: &Value) -> CliError {
+    let quota_exhausted = v["codexErrorInfo"] == "usageLimitExceeded"
+        || v["code"] == "quota_exhausted"
+        || v["error"]["code"] == "quota_exhausted";
+    let resets_at_ms = [
+        "/resets_at_ms",
+        "/resetsAtMs",
+        "/resetsAt",
+        "/data/resets_at_ms",
+        "/data/resetsAt",
+    ]
+    .iter()
+    .find_map(|p| v.pointer(p).and_then(Value::as_i64));
     let code = [
         "/data/httpStatusCode",
         "/data/status",
@@ -99,14 +126,17 @@ pub(super) fn upstream(v: &Value) -> CliError {
     .iter()
     .find_map(|p| v.pointer(p).and_then(Value::as_u64))
     .and_then(|n| u16::try_from(n).ok())
-    .or_else(|| (v["codexErrorInfo"] == "usageLimitExceeded").then_some(429));
+    .or_else(|| quota_exhausted.then_some(429));
     CliError {
         status: code,
+        quota_exhausted,
+        resets_at_ms,
+        is_spawn_failure: false,
         err: error(v["message"].as_str().unwrap_or("CLI upstream failure")),
     }
 }
 
-fn default_isolated_home(
+pub fn default_isolated_home(
     data_dir: Option<&std::path::Path>,
     driver_id: &str,
     endpoint_id: &str,
@@ -145,16 +175,21 @@ pub(crate) struct CliRunRequest<'a> {
     pub(crate) drivers: &'a CliDriverRegistry,
     pub(crate) history: &'a mut CanonicalTranscript,
     pub(crate) telemetry: &'a dyn TelemetryStore,
-    pub(crate) backend: &'a CliBackend,
+    pub(crate) backend: Option<&'a CliBackend>,
     pub(crate) pool: &'a str,
     pub(crate) model: Option<&'a str>,
     pub(crate) effort: Option<&'a str>,
     pub(crate) guardrails: TurnGuardrails,
     pub(crate) data_dir: Option<&'a std::path::Path>,
+    pub(crate) preferred_endpoint_id: Option<&'a str>,
+    pub(crate) initial_excluded: Option<&'a HashSet<String>>,
+    pub(crate) has_written: Arc<AtomicBool>,
+    pub(crate) quota_guards: Option<&'a QuotaGuardRegistry>,
+    pub(crate) adaptive_single_pool: bool,
 }
 
 impl CliOrchestrator {
-    pub(crate) async fn run(&self, req: CliRunRequest<'_>) -> Result<(), RuntimeError> {
+    pub(crate) async fn run_classified(&self, req: CliRunRequest<'_>) -> Result<(), DriverFailure> {
         let CliRunRequest {
             turn,
             studio,
@@ -167,29 +202,67 @@ impl CliOrchestrator {
             effort,
             guardrails,
             data_dir,
+            preferred_endpoint_id,
+            initial_excluded,
+            has_written,
+            quota_guards,
+            adaptive_single_pool,
         } = req;
-        let mut excluded = HashSet::new();
+        let mut excluded = initial_excluded.cloned().unwrap_or_default();
         let mut failed = None;
+        let mut first_attempt = true;
         loop {
-            let lease = interruptible(
-                &turn.cancel,
-                self.pool.acquire(
+            let preferred = if first_attempt {
+                preferred_endpoint_id
+            } else {
+                None
+            };
+            first_attempt = false;
+            let acquire_res = tokio::select! {
+                biased;
+                _ = turn.cancel.cancelled() => return Err(DriverFailure::Terminal(error("turn cancelled"))),
+                res = self.pool.acquire_preferred(
                     acquire_request(pool, model, turn, &excluded, false, EndpointKindFilter::Cli),
+                    preferred,
                     turn.cancel.clone(),
-                ),
-            )
-            .await?;
+                ) => res,
+            };
+            let lease = match acquire_res {
+                Ok(lease) => lease,
+                Err(PoolError::NoHealthyEndpoint(msg))
+                    if adaptive_single_pool
+                        && guardrails.auto_substitute
+                        && !has_written.load(Ordering::Acquire) =>
+                {
+                    return Err(DriverFailure::Rotatable {
+                        reason: format!("no healthy CLI endpoint in `{msg}`"),
+                        error: error(PoolError::NoHealthyEndpoint(msg)),
+                    });
+                }
+                Err(err) => return Err(DriverFailure::Terminal(error(err))),
+            };
             let ep = &lease.endpoint;
             if excluded.contains(&ep.id) {
-                return Err(error("router returned excluded endpoint"));
+                return Err(DriverFailure::Terminal(error(
+                    "router returned excluded endpoint",
+                )));
             }
             let Some(resolved) = ep.endpoint_kind.resolve_cli_driver() else {
-                return Err(error("CLI track requires CliDriver or CliOAuth endpoint"));
+                return Err(DriverFailure::Terminal(error(
+                    "CLI track requires CliDriver or CliOAuth endpoint",
+                )));
             };
-            if resolved.driver_id != backend.driver_id() {
+            if !adaptive_single_pool
+                && let Some(expected_backend) = backend
+                && resolved.driver_id != expected_backend.driver_id()
+            {
                 excluded.insert(ep.id.clone());
                 continue;
             }
+            let effective_backend = backend
+                .filter(|_| !adaptive_single_pool)
+                .cloned()
+                .unwrap_or_else(|| CliBackend::from_driver_id(&resolved.driver_id));
             if let Some((from, reason)) = failed.take() {
                 turn.failover(from, ep.id.clone(), reason);
             }
@@ -209,16 +282,19 @@ impl CliOrchestrator {
                 workspace_id: turn.ctx.workspace_id.clone(),
                 max_verify_steer_retries: self.max_verify_steer_retries,
             };
-            let gate = Arc::new(Mutex::new(ScopedMcpGate::new(
-                cfg,
-                turn.ctx.clone(),
-                studio.clone(),
-                self.leases.clone(),
-                turn.allowlist.clone(),
-                turn.events.clone(),
-                turn.id.clone(),
-                self.max_steps,
-            )?));
+            let gate = Arc::new(Mutex::new(
+                ScopedMcpGate::new(
+                    cfg,
+                    turn.ctx.clone(),
+                    studio.clone(),
+                    self.leases.clone(),
+                    turn.allowlist.clone(),
+                    turn.events.clone(),
+                    turn.id.clone(),
+                    self.max_steps,
+                )?
+                .with_write_flag(has_written.clone()),
+            ));
             {
                 let mut g = gate.lock().await;
                 g.redactor = turn.redactor.clone();
@@ -246,7 +322,7 @@ impl CliOrchestrator {
             let launch = CliLaunch {
                 #[cfg(test)]
                 test_client: server.test_client.clone(),
-                backend: backend.clone(),
+                backend: effective_backend,
                 driver: resolved.clone(),
                 home,
                 account_id,
@@ -294,21 +370,68 @@ impl CliOrchestrator {
             let server_closed = server.close().await;
             let mut g = gate.lock().await;
             let released = g.release().await;
-            if let Err(e) = &result
-                && let Some(out) = e.status.and_then(|s| outcome(s, None))
-            {
-                self.pool.report(&ep.id, out);
-                if guardrails.auto_substitute
-                    && !g.has_writes()
-                    && released.is_ok()
-                    && server_closed.is_ok()
-                {
-                    for text in steers {
-                        history.user(turn.redactor.text(&text));
+            let wrote_already = g.has_writes() || has_written.load(Ordering::Acquire);
+            if let Err(e) = &result {
+                let outcome_to_report = if e.quota_exhausted {
+                    Some(EndpointOutcome::QuotaExhausted {
+                        resets_at_ms: e.resets_at_ms,
+                        window: QuotaWindowKind::FiveHour,
+                    })
+                } else if let Some(out) = e.status.and_then(|s| outcome(s, None)) {
+                    Some(out)
+                } else if e.is_spawn_failure && !turn.cancel.is_cancelled() {
+                    Some(EndpointOutcome::ServerError { status: 503 })
+                } else {
+                    None
+                };
+                if let Some(out) = outcome_to_report {
+                    let is_rate_limit_429 = matches!(out, EndpointOutcome::RateLimited { .. });
+                    let is_quota = matches!(out, EndpointOutcome::QuotaExhausted { .. });
+                    self.pool.report(&ep.id, out);
+                    if let Some(guards) = quota_guards {
+                        if is_quota {
+                            guards.mark_exhausted(pool, e.resets_at_ms, QuotaWindowKind::FiveHour);
+                        } else if is_rate_limit_429 {
+                            let mut check_excluded = excluded.clone();
+                            check_excluded.insert(ep.id.clone());
+                            let no_more_in_pool = self
+                                .pool
+                                .resolve_adaptive_candidate(
+                                    &[pool.to_owned()],
+                                    None,
+                                    model,
+                                    &check_excluded,
+                                    None,
+                                    None,
+                                )
+                                .is_err();
+                            if no_more_in_pool {
+                                guards.mark_exhausted(
+                                    pool,
+                                    e.resets_at_ms,
+                                    QuotaWindowKind::Unknown,
+                                );
+                            }
+                        }
                     }
-                    excluded.insert(ep.id.clone());
-                    failed = Some((ep.id.clone(), e.err.to_string()));
-                    continue;
+                    if guardrails.auto_substitute
+                        && !wrote_already
+                        && !turn.cancel.is_cancelled()
+                        && released.is_ok()
+                        && server_closed.is_ok()
+                    {
+                        for text in steers {
+                            history.user(turn.redactor.text(&text));
+                        }
+                        if adaptive_single_pool {
+                            let reason = e.err.to_string();
+                            let err = error(reason.clone());
+                            return Err(DriverFailure::Rotatable { reason, error: err });
+                        }
+                        excluded.insert(ep.id.clone());
+                        failed = Some((ep.id.clone(), e.err.to_string()));
+                        continue;
+                    }
                 }
             }
             for msg in &mut g.transcript.messages {
@@ -317,7 +440,7 @@ impl CliOrchestrator {
             history.messages.append(&mut g.transcript.messages);
             server_closed?;
             released?;
-            result.map_err(|e| e.err)?;
+            result.map_err(|e| DriverFailure::Terminal(e.err))?;
             self.pool.report(
                 &ep.id,
                 EndpointOutcome::Ok {
@@ -355,8 +478,17 @@ async fn session(
     pool: &str,
     endpoint: &str,
 ) -> Result<(), CliError> {
+    let launched = interruptible(&t.cancel, launcher.launch(base_launch))
+        .await
+        .map_err(|err| CliError {
+            err,
+            status: None,
+            quota_exhausted: false,
+            resets_at_ms: None,
+            is_spawn_failure: !t.cancel.is_cancelled(),
+        })?;
     let mut io = SessionIo {
-        raw: interruptible(&t.cancel, launcher.launch(base_launch)).await?,
+        raw: launched,
         cancel: &t.cancel,
     };
     let mut state = DriverState::new();

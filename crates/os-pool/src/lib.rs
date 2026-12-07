@@ -350,7 +350,15 @@ pub struct PoolEndpoint {
 pub enum EndpointKindFilter {
     LlmApi,
     Cli,
+    Dialogue,
     MediaDriver,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdaptiveCandidate {
+    pub pool_id: String,
+    pub endpoint_id: String,
+    pub endpoint_kind: EndpointKind,
 }
 
 #[derive(Clone, Debug)]
@@ -427,6 +435,54 @@ pub trait PoolRouter: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError>;
 
+    async fn acquire_preferred(
+        &self,
+        req: PoolAcquireRequest,
+        _preferred_endpoint_id: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        self.acquire(req, cancel).await
+    }
+
+    fn resolve_adaptive_candidate(
+        &self,
+        pool_chain: &[String],
+        _quota_guards: Option<&QuotaGuardRegistry>,
+        _model: Option<&str>,
+        _exclude_endpoint_ids: &HashSet<String>,
+        _preferred_cli_backend: Option<&CliBackend>,
+        _budget_check: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        Err(PoolError::NoHealthyEndpoint(
+            pool_chain
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "adaptive".into()),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_adaptive_candidate_for_thread(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&dyn Fn(&str) -> bool>,
+        _thread_id: Option<&str>,
+        _require_vision: bool,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        self.resolve_adaptive_candidate(
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+        )
+    }
+
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome);
 }
 
@@ -451,7 +507,9 @@ mod util;
 
 pub use autowake::{AutoWake, AutoWakePhase, AutoWakeSnapshot};
 pub use pool_db::PoolEndpointStore;
-pub use quota::{DEFAULT_QUOTA_PAUSE_MS, PoolSelection, QuotaGuard, QuotaGuardSnapshot};
+pub use quota::{
+    DEFAULT_QUOTA_PAUSE_MS, PoolSelection, QuotaGuard, QuotaGuardRegistry, QuotaGuardSnapshot,
+};
 pub use registry::{
     CodexAccount, CodexAccountRegistry, RateLimitSnapshot, RegistryError, prepare_isolated_home,
 };

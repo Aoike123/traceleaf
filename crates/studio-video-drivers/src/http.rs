@@ -495,6 +495,101 @@ impl HttpClient {
             .await
             .map_err(|_| DriverError::ambiguous("poll deadline reached", Some(id)))?
     }
+
+    /// Performs a non-billable GET health check against `base_url` without leaking credentials.
+    ///
+    /// # Errors
+    /// Returns [`DriverError`] if the URL fails SSRF validation or the probe request fails.
+    pub async fn probe_endpoint(
+        base_url: &str,
+        credentials: Credentials,
+        config: HttpConfig,
+    ) -> Result<(u16, String), DriverError> {
+        let http = Self::new(base_url, credentials, config)?;
+        let request = http
+            .request(Method::GET, http.base.clone(), Auth::Bearer)?
+            .build()
+            .map_err(|_| DriverError::permanent("invalid probe HTTP request"))?;
+        let response = http.client.execute(request).await.map_err(|e| {
+            let msg = http.redact(&e.without_url().to_string());
+            DriverError::Retryable { message: msg }
+        })?;
+        let status = response.status().as_u16();
+        let ok_msg = if response.status().is_success() {
+            format!("HTTP {status} reachable")
+        } else {
+            format!("HTTP {status}")
+        };
+        Ok((status, ok_msg))
+    }
+
+    /// Downloads an asset from a validated remote URL using SSRF protections and bounded size.
+    ///
+    /// # Errors
+    /// Returns [`DriverError`] if `url` is unsafe, exceeds `max_response_bytes`, or fails transfer.
+    pub async fn download_asset_url(
+        url: &str,
+        config: &HttpConfig,
+    ) -> Result<(Option<String>, Vec<u8>), DriverError> {
+        let parsed =
+            Url::parse(url).map_err(|_| DriverError::permanent("invalid asset download URL"))?;
+        let host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']']);
+        let ip = host.parse::<IpAddr>().ok();
+        let loopback =
+            host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|v| v.is_loopback());
+        let private = match ip {
+            Some(IpAddr::V4(v)) => v.is_private(),
+            Some(IpAddr::V6(v)) => v.is_unique_local(),
+            None => host.ends_with(".local") || !host.contains('.'),
+        };
+        if host.is_empty()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+            || !(parsed.scheme() == "https"
+                || parsed.scheme() == "http" && (loopback || config.allow_private_http && private))
+        {
+            return Err(DriverError::permanent(
+                "invalid or insecure asset download URL",
+            ));
+        }
+        let mut builder = Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        if loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|_| DriverError::permanent("could not initialize download HTTP client"))?;
+        let mut response = client
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|_| DriverError::ambiguous("asset download failed", None))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(DriverError::ambiguous(
+                format!("asset download returned HTTP {}", status.as_u16()),
+                None,
+            ));
+        }
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let bytes = read_bounded(&mut response, config.max_response_bytes)
+            .await
+            .map_err(|m| DriverError::ambiguous(m, None))?;
+        Ok((mime, bytes))
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ mod assets;
 mod browser_service;
 mod catalog;
 mod cleanup_service;
+pub mod config_resolver;
 mod delegation;
 pub mod dto;
 pub mod error;
@@ -14,6 +15,7 @@ mod governance;
 mod guardrails_service;
 mod leases;
 mod methods_service;
+mod org_service;
 mod tool_service;
 mod turn_service;
 
@@ -23,14 +25,16 @@ use std::{
     sync::{Arc, Mutex as StdMutex, MutexGuard},
 };
 
+use base64::Engine as _;
 use os_core::{
     CredentialVault,
+    path_guard::assert_within_root,
     time::now_ms,
     vault::{FileCredentialVault, MemoryCredentialVault},
 };
 use os_db::{DbConfig, OsDb};
 use os_governance::{SqliteAttentionQueue, SqliteLeaseManager};
-use os_pool::{CodexAccountRegistry, ManagedPoolRouter};
+use os_pool::{CodexAccountRegistry, ManagedPoolRouter, QuotaGuardRegistry};
 use os_runtime::{
     AgentRuntimeImpl, RuntimeConfig,
     cli_orchestrator::{CliLauncher, CliOrchestrator, ProcessCliLauncher},
@@ -38,7 +42,7 @@ use os_runtime::{
     wire::{ReqwestWireTransport, WireTransport},
 };
 use os_scheduler::SqliteScheduler;
-use os_studio_sdk::{StudioPlugin, StudioRegistry};
+use os_studio_sdk::{StudioError, StudioPlugin, StudioRegistry};
 use os_telemetry::{MediaJobTelemetry, SqliteTelemetryStore};
 use studio_code::{
     CodeStudio,
@@ -47,6 +51,7 @@ use studio_code::{
 };
 use studio_video_bridge::{
     RenderJobRecord, RenderJobStatus, RenderRunner, VideoStudioBridge, VideoWorkerConfig,
+    VoiceAssetResolver, VoiceAssetSample,
 };
 
 use crate::{
@@ -136,6 +141,7 @@ pub struct MeridianApp {
     pub(crate) data_dir: PathBuf,
     pub(crate) vault: Arc<dyn CredentialVault>,
     pub(crate) pool_router: Arc<ManagedPoolRouter>,
+    pub(crate) quota_guards: Arc<QuotaGuardRegistry>,
     pub(crate) accounts: Arc<CodexAccountRegistry>,
     pub(crate) endpoint_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) pending_telemetry: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -245,6 +251,7 @@ impl MeridianApp {
             vault.clone(),
         ));
         pool_router.attach_db(db.clone())?;
+        let quota_guards = Arc::new(QuotaGuardRegistry::new());
         let (accounts, account_errors) = cli_accounts(&endpoints, &data_dir);
         let background_errors = BackgroundErrorStore::default();
         for err in account_errors {
@@ -308,11 +315,21 @@ impl MeridianApp {
             }
         });
 
+        let telemetry: Arc<dyn os_telemetry::TelemetryStore> = Arc::new(AppTelemetry {
+            store: telemetry_store,
+        });
+        let voice_resolver: Arc<dyn VoiceAssetResolver> = Arc::new(AppVoiceAssetResolver {
+            db: db.clone(),
+            data_dir: data_dir.clone(),
+        });
         let video_bridge = match options.render_runner {
             Some(runner) => VideoStudioBridge::with_runner(video_config, runner),
             None => VideoStudioBridge::new(video_config),
         }
-        .with_media_job_recorder(recorder);
+        .with_media_job_recorder(recorder)
+        .with_pool_router(pool_router.clone())
+        .with_telemetry_store(telemetry.clone())
+        .with_voice_resolver(voice_resolver);
         let video_studio = Arc::new(video_bridge);
 
         let worktree_root = options.worktree_root.unwrap_or_else(default_worktree_root);
@@ -344,9 +361,6 @@ impl MeridianApp {
             .cli_launcher
             .unwrap_or_else(|| Arc::new(ProcessCliLauncher));
 
-        let telemetry: Arc<dyn os_telemetry::TelemetryStore> = Arc::new(AppTelemetry {
-            store: telemetry_store,
-        });
         let native = NativeLoopDriver {
             pool: pool_router.clone(),
             transport,
@@ -369,7 +383,12 @@ impl MeridianApp {
             .unwrap_or_else(|| Arc::new(HostChromiumBrowserDriver::default()));
         let config = RuntimeConfig {
             studios: studios.as_map().clone(),
-            delegation_resolver: Some(Arc::new(AppDelegationResolver { db: db.clone() })),
+            delegation_resolver: Some(Arc::new(AppDelegationResolver {
+                db: db.clone(),
+                pool_router: pool_router.clone(),
+                quota_guards: quota_guards.clone(),
+            })),
+            quota_guards: Some(quota_guards.clone()),
             data_dir: Some(data_dir.clone()),
             ..Default::default()
         };
@@ -382,6 +401,7 @@ impl MeridianApp {
             data_dir,
             vault,
             pool_router,
+            quota_guards,
             accounts,
             endpoint_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_telemetry,
@@ -433,6 +453,10 @@ impl MeridianApp {
         &self.pool_router
     }
 
+    pub fn quota_guards(&self) -> &Arc<QuotaGuardRegistry> {
+        &self.quota_guards
+    }
+
     pub fn attention_queue(&self) -> &Arc<SqliteAttentionQueue> {
         &self.attention_queue
     }
@@ -462,3 +486,120 @@ impl MeridianApp {
 
 #[cfg(test)]
 mod tests;
+
+struct AppVoiceAssetResolver {
+    db: OsDb,
+    data_dir: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl VoiceAssetResolver for AppVoiceAssetResolver {
+    async fn resolve_voice_timbre(
+        &self,
+        voice_timbre_id: &str,
+    ) -> Result<VoiceAssetSample, StudioError> {
+        let tid = voice_timbre_id.trim().to_string();
+        if tid.is_empty() {
+            return Err(StudioError::Validation(
+                "voice_timbre_id must not be empty".into(),
+            ));
+        }
+        let db = self.db.clone();
+        let data_dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let row: Option<(Option<String>, String)> = db
+                .with_conn(|conn| {
+                    use os_db::rusqlite::OptionalExtension;
+                    Ok(conn
+                        .query_row(
+                            "SELECT source_rel_path, metadata_json
+                             FROM global_assets
+                             WHERE trashed = 0
+                               AND (id = ?1
+                                 OR json_extract(metadata_json, '$.voice_timbre_id') = ?1
+                                 OR json_extract(metadata_json, '$.voiceId') = ?1)
+                             LIMIT 1",
+                            [&tid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?)
+                })
+                .map_err(|e| StudioError::Message(e.to_string()))?;
+
+            let (source_rel_path, meta_raw) = row.ok_or_else(|| {
+                StudioError::Message(format!("voice timbre `{tid}` not found in global_assets"))
+            })?;
+            let meta: serde_json::Value =
+                serde_json::from_str(&meta_raw).unwrap_or(serde_json::Value::Null);
+            let transcript = meta
+                .get("transcript")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            let preset_id = meta
+                .get("preset_id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+
+            if let Some(rel) = source_rel_path.filter(|s| !s.trim().is_empty()) {
+                let verified = assert_within_root(&data_dir, rel.trim_start_matches(['/', '\\']))
+                    .map_err(|e| StudioError::Validation(e.to_string()))?;
+                let data = std::fs::read(&verified).map_err(|e| {
+                    StudioError::Message(format!(
+                        "failed reading voice sample {}: {e}",
+                        verified.display()
+                    ))
+                })?;
+                let mime = match verified.extension().and_then(|e| e.to_str()) {
+                    Some("mp3") => "audio/mpeg",
+                    Some("ogg") => "audio/ogg",
+                    Some("flac") => "audio/flac",
+                    _ => "audio/wav",
+                }
+                .to_string();
+                return Ok(VoiceAssetSample {
+                    mime,
+                    data,
+                    transcript,
+                    preset_id,
+                });
+            }
+
+            if let Some(b64) = meta
+                .get("sample_base64")
+                .and_then(serde_json::Value::as_str)
+            {
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| {
+                        StudioError::Message(format!("invalid voice sample_base64: {e}"))
+                    })?;
+                let mime = meta
+                    .get("mime")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("audio/wav")
+                    .to_string();
+                return Ok(VoiceAssetSample {
+                    mime,
+                    data,
+                    transcript,
+                    preset_id,
+                });
+            }
+
+            if let Some(preset) = preset_id {
+                return Ok(VoiceAssetSample {
+                    mime: "audio/wav".into(),
+                    data: Vec::new(),
+                    transcript,
+                    preset_id: Some(preset),
+                });
+            }
+
+            Err(StudioError::Message(format!(
+                "voice timbre `{tid}` has neither source_rel_path nor sample_base64"
+            )))
+        })
+        .await
+        .map_err(|e| StudioError::Message(format!("voice resolver join error: {e}")))?
+    }
+}

@@ -2,6 +2,7 @@
 //! The bridge is native + one-shot `remotion-runner.ts`; there is no long-lived
 //! control worker transport.
 
+mod media_gen;
 mod native;
 pub mod plugin;
 pub mod protocol;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub use media_gen::{VoiceAssetResolver, VoiceAssetSample};
 pub use plugin::{ExecutionMode, VideoStudioBridge};
 pub use protocol::{
     CodecError, JsonRpcErrorObject, JsonRpcId, JsonRpcRequest, JsonRpcResponse,

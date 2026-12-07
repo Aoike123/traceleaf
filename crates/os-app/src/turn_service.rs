@@ -8,13 +8,15 @@ use os_runtime::{
 
 use crate::{
     MeridianApp,
-    dto::{SendTurnResult, ThreadHistoryView, ThreadNodeView, ThreadSummary},
+    dto::{SendTurnResult, ThreadHistoryView, ThreadNodeView, ThreadSummary, UsagePriority},
     error::AppError,
 };
 
 pub(super) fn thread_summary_from_db(row: os_db::Thread) -> Result<ThreadSummary, AppError> {
     let track: ExecutionTrack = serde_json::from_str(&row.track_json)
         .map_err(|e| AppError::Runtime(format!("corrupt thread track_json: {e}")))?;
+    let usage_priority: UsagePriority =
+        serde_json::from_str(&row.usage_priority_json).unwrap_or_default();
     Ok(ThreadSummary {
         id: row.id,
         workspace_id: row.workspace_id,
@@ -30,6 +32,9 @@ pub(super) fn thread_summary_from_db(row: os_db::Thread) -> Result<ThreadSummary
         archived: row.archived,
         created_at_ms: row.created_at_ms,
         updated_at_ms: row.updated_at_ms,
+        combo_hub_id: row.combo_hub_id,
+        usage_priority,
+        pinned_pool_id: row.pinned_pool_id,
     })
 }
 
@@ -230,6 +235,52 @@ impl MeridianApp {
 
     pub async fn cancel_turn(&self, thread_id: &str) -> Result<(), AppError> {
         self.runtime.cancel(thread_id).await.map_err(AppError::from)
+    }
+
+    /// IPC #54: `switch_track`
+    pub async fn switch_track(
+        &self,
+        thread_id: &str,
+        track: ExecutionTrack,
+    ) -> Result<ThreadSummary, AppError> {
+        if thread_id.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "thread_id must not be empty".into(),
+            ));
+        }
+        match &track {
+            ExecutionTrack::Native { pool_id, model, .. } => {
+                if pool_id.trim().is_empty() || model.trim().is_empty() {
+                    return Err(AppError::InvalidArgument(
+                        "Native track requires non-empty pool_id and model".into(),
+                    ));
+                }
+            }
+            ExecutionTrack::ExternalCli { pool_id, .. } => {
+                if pool_id.trim().is_empty() {
+                    return Err(AppError::InvalidArgument(
+                        "ExternalCli track requires non-empty pool_id".into(),
+                    ));
+                }
+            }
+            ExecutionTrack::Adaptive { pool_chain, .. } => {
+                if pool_chain.is_empty() || pool_chain.iter().all(|p| p.trim().is_empty()) {
+                    return Err(AppError::InvalidArgument(
+                        "Adaptive track requires at least one non-empty pool_id".into(),
+                    ));
+                }
+            }
+        }
+        self.runtime.switch_track(thread_id, track).await?;
+        let tid = thread_id.to_owned();
+        let db = self.db.clone();
+        let row = tokio::task::spawn_blocking(move || {
+            db.thread(&tid)?
+                .ok_or_else(|| AppError::NotFound(format!("thread `{tid}` not found")))
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("reload thread failed: {e}")))??;
+        thread_summary_from_db(row)
     }
 
     pub async fn list_thread_nodes(&self, thread_id: &str) -> Result<ThreadHistoryView, AppError> {

@@ -5,13 +5,14 @@ use super::{
     sticky_key,
 };
 use crate::{
-    CliAuthMode, EndpointKind, EndpointOutcome, PoolAcquireRequest, PoolError, PoolLease,
-    PoolRouter, RoutingStrategy,
+    AdaptiveCandidate, CliAuthMode, CliBackend, EndpointKind, EndpointKindFilter, EndpointOutcome,
+    PoolAcquireRequest, PoolError, PoolLease, PoolRouter, QuotaGuardRegistry, RoutingStrategy,
     util::{lock, now_ms},
 };
 use async_trait::async_trait;
 use std::{
     cmp::Ordering,
+    collections::HashSet,
     sync::{Arc, atomic::Ordering as AtomicOrdering},
 };
 use tokio::sync::{Semaphore, watch};
@@ -21,6 +22,7 @@ impl ManagedPoolRouter {
     fn select_endpoint(
         &self,
         req: &PoolAcquireRequest,
+        preferred_endpoint_id: Option<&str>,
     ) -> Option<(String, Arc<Semaphore>, watch::Receiver<u32>)> {
         let now = now_ms();
         let mut endpoints = lock(&self.inner.endpoints);
@@ -53,35 +55,46 @@ impl ManagedPoolRouter {
             &with_capacity
         };
 
-        let chosen = match &req.strategy {
-            RoutingStrategy::StickyPriority => {
-                // Prefer the sticky endpoint when it has capacity; if it is saturated and an
-                // idle peer in the same pool has capacity, fail over rather than head-of-line
-                // blocking. If all healthy endpoints are saturated, wait on the sticky endpoint.
-                let sticky_index = req.thread_id.as_deref().and_then(|thread_id| {
-                    let sticky = lock(&self.inner.sticky);
-                    let id = sticky.get(&sticky_key(&req.pool_id, thread_id))?;
-                    capacity_candidates
-                        .iter()
-                        .copied()
-                        .find(|index| endpoints[*index].endpoint.id.as_str() == id.as_str())
-                });
-                match sticky_index {
-                    Some(index) => index,
-                    None => self.choose_weighted(endpoints.as_slice(), capacity_candidates, now),
+        let chosen = if let Some(preferred) = preferred_endpoint_id
+            && let Some(idx) = capacity_candidates
+                .iter()
+                .copied()
+                .find(|index| endpoints[*index].endpoint.id == preferred)
+        {
+            idx
+        } else {
+            match &req.strategy {
+                RoutingStrategy::StickyPriority => {
+                    // Prefer the sticky endpoint when it has capacity; if it is saturated and an
+                    // idle peer in the same pool has capacity, fail over rather than head-of-line
+                    // blocking. If all healthy endpoints are saturated, wait on the sticky endpoint.
+                    let sticky_index = req.thread_id.as_deref().and_then(|thread_id| {
+                        let sticky = lock(&self.inner.sticky);
+                        let id = sticky.get(&sticky_key(&req.pool_id, thread_id))?;
+                        capacity_candidates
+                            .iter()
+                            .copied()
+                            .find(|index| endpoints[*index].endpoint.id.as_str() == id.as_str())
+                    });
+                    match sticky_index {
+                        Some(index) => index,
+                        None => {
+                            self.choose_weighted(endpoints.as_slice(), capacity_candidates, now)
+                        }
+                    }
                 }
-            }
-            RoutingStrategy::MostRemaining => {
-                self.choose_most_remaining(endpoints.as_slice(), capacity_candidates)
-            }
-            RoutingStrategy::ExpiringSoon => {
-                self.choose_expiring_soon(endpoints.as_slice(), capacity_candidates, now)
-            }
-            RoutingStrategy::WeightedRoundRobin => {
-                self.choose_weighted(endpoints.as_slice(), capacity_candidates, now)
-            }
-            RoutingStrategy::LowestLatency => {
-                self.choose_lowest_latency(endpoints.as_slice(), capacity_candidates)
+                RoutingStrategy::MostRemaining => {
+                    self.choose_most_remaining(endpoints.as_slice(), capacity_candidates)
+                }
+                RoutingStrategy::ExpiringSoon => {
+                    self.choose_expiring_soon(endpoints.as_slice(), capacity_candidates, now)
+                }
+                RoutingStrategy::WeightedRoundRobin => {
+                    self.choose_weighted(endpoints.as_slice(), capacity_candidates, now)
+                }
+                RoutingStrategy::LowestLatency => {
+                    self.choose_lowest_latency(endpoints.as_slice(), capacity_candidates)
+                }
             }
         };
 
@@ -207,6 +220,7 @@ impl ManagedPoolRouter {
         mut req: PoolAcquireRequest,
         job_id: Option<&str>,
         strategy_override: Option<RoutingStrategy>,
+        preferred_endpoint_id: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
         if cancel.is_cancelled() {
@@ -228,7 +242,7 @@ impl ManagedPoolRouter {
             }
 
             let Some((endpoint_id, semaphore, mut permits_per_acquire)) =
-                self.select_endpoint(&req)
+                self.select_endpoint(&req, preferred_endpoint_id)
             else {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id));
             };
@@ -321,7 +335,18 @@ impl ManagedPoolRouter {
         req: PoolAcquireRequest,
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
-        self.acquire_inner(req, None, None, cancel).await
+        self.acquire_inner(req, None, None, None, cancel).await
+    }
+
+    /// Acquire while preferring a specific endpoint id when available.
+    pub async fn acquire_preferred(
+        &self,
+        req: PoolAcquireRequest,
+        preferred_endpoint_id: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        self.acquire_inner(req, None, None, preferred_endpoint_id, cancel)
+            .await
     }
 
     /// An explicit override applies only to this lease. Otherwise selection
@@ -332,7 +357,7 @@ impl ManagedPoolRouter {
         strategy_override: Option<RoutingStrategy>,
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
-        self.acquire_inner(req, None, strategy_override, cancel)
+        self.acquire_inner(req, None, strategy_override, None, cancel)
             .await
     }
 
@@ -348,7 +373,7 @@ impl ManagedPoolRouter {
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
         let job_id = job_id.into();
-        self.acquire_inner(req, Some(job_id.as_str()), None, cancel)
+        self.acquire_inner(req, Some(job_id.as_str()), None, None, cancel)
             .await
     }
 
@@ -360,6 +385,214 @@ impl ManagedPoolRouter {
     ) -> Result<PoolLease, PoolError> {
         self.acquire_for_job(req, job_id, cancel).await
     }
+
+    /// Selects a healthy dialogue endpoint (`LlmApi | CliOAuth | CliDriver`) across `pool_chain`.
+    ///
+    /// Prefers non-exhausted pools and endpoints with `available_permits() > 0`, falling back
+    /// to healthy-but-saturated endpoints before failing with [`PoolError::NoHealthyEndpoint`].
+    pub fn resolve_adaptive_candidate(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        self.resolve_adaptive_candidate_for_thread(
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            None,
+            false,
+        )
+    }
+
+    /// Context-aware variant of [`Self::resolve_adaptive_candidate`] honoring sticky thread
+    /// affinity and vision capability requirements.
+    #[expect(clippy::too_many_arguments, reason = "matches adaptive router context")]
+    pub fn resolve_adaptive_candidate_for_thread(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&dyn Fn(&str) -> bool>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        if pool_chain.is_empty() {
+            return Err(PoolError::NoHealthyEndpoint("adaptive".into()));
+        }
+
+        let circuit_broken_accounts = self.circuit_broken_accounts();
+        let effective_pools = expand_pool_chain(pool_chain, quota_guards);
+
+        // Two passes: prefer pools with free semaphore permits first, then saturated healthy pools.
+        for require_free_permit in [true, false] {
+            for pool_id in &effective_pools {
+                if self.has_open_ambiguity(|a| a.pool_id == *pool_id)? {
+                    continue;
+                }
+                let strategy = self.effective_strategy(pool_id);
+                let req = PoolAcquireRequest {
+                    pool_id: pool_id.clone(),
+                    required_kind: Some(EndpointKindFilter::Dialogue),
+                    model: model.map(str::to_owned),
+                    thread_id: thread_id.map(str::to_owned),
+                    require_vision,
+                    strategy,
+                    exclude_endpoint_ids: exclude_endpoint_ids.clone(),
+                };
+                let now = now_ms();
+                let mut endpoints = lock(&self.inner.endpoints);
+                for state in endpoints.iter_mut() {
+                    state.refresh(now);
+                }
+                let mut candidates = endpoints
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, state)| {
+                        state.is_available(&req, now)
+                            && account_budget_ok(
+                                &state.endpoint,
+                                &circuit_broken_accounts,
+                                budget_check,
+                            )
+                            && (!require_free_permit
+                                || state.semaphore.available_permits()
+                                    >= usize::try_from(*state.permits_per_acquire.borrow())
+                                        .unwrap_or(usize::MAX))
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if candidates.is_empty() {
+                    continue;
+                }
+                if let Some(preferred) = preferred_cli_backend {
+                    let matching: Vec<usize> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|idx| {
+                            endpoints[*idx]
+                                .endpoint
+                                .endpoint_kind
+                                .resolve_cli_driver()
+                                .is_some_and(|d| d.driver_id == preferred.driver_id())
+                        })
+                        .collect();
+                    if !matching.is_empty() {
+                        candidates = matching;
+                    }
+                }
+                let chosen = self.choose_candidate_index(
+                    &req,
+                    endpoints.as_slice(),
+                    candidates.as_slice(),
+                    now,
+                );
+                let chosen_ep = &endpoints[chosen].endpoint;
+                return Ok(AdaptiveCandidate {
+                    pool_id: chosen_ep.pool_id.clone(),
+                    endpoint_id: chosen_ep.id.clone(),
+                    endpoint_kind: chosen_ep.endpoint_kind.clone(),
+                });
+            }
+        }
+
+        Err(PoolError::NoHealthyEndpoint(pool_chain[0].clone()))
+    }
+
+    fn choose_candidate_index(
+        &self,
+        req: &PoolAcquireRequest,
+        endpoints: &[EndpointState],
+        candidates: &[usize],
+        now: i64,
+    ) -> usize {
+        match &req.strategy {
+            RoutingStrategy::StickyPriority => {
+                let sticky_index = req.thread_id.as_deref().and_then(|thread_id| {
+                    let sticky = lock(&self.inner.sticky);
+                    let id = sticky.get(&sticky_key(&req.pool_id, thread_id))?;
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|index| endpoints[*index].endpoint.id.as_str() == id.as_str())
+                });
+                sticky_index.unwrap_or_else(|| self.choose_weighted(endpoints, candidates, now))
+            }
+            RoutingStrategy::MostRemaining => self.choose_most_remaining(endpoints, candidates),
+            RoutingStrategy::ExpiringSoon => self.choose_expiring_soon(endpoints, candidates, now),
+            RoutingStrategy::WeightedRoundRobin => self.choose_weighted(endpoints, candidates, now),
+            RoutingStrategy::LowestLatency => self.choose_lowest_latency(endpoints, candidates),
+        }
+    }
+
+    fn circuit_broken_accounts(&self) -> HashSet<String> {
+        let db = lock(&self.inner.strategies).db.clone();
+        let Some(db) = db else {
+            return HashSet::new();
+        };
+        db.with_conn(|conn| {
+            let mut stmt =
+                match conn.prepare("SELECT account_id FROM accounts WHERE circuit_broken = 1") {
+                    Ok(stmt) => stmt,
+                    Err(_) => return Ok(HashSet::new()),
+                };
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+        })
+        .unwrap_or_default()
+    }
+}
+
+fn expand_pool_chain(
+    pool_chain: &[String],
+    quota_guards: Option<&QuotaGuardRegistry>,
+) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(pool_chain.len());
+    let mut seen = HashSet::new();
+    for pool_id in pool_chain {
+        if pool_id.trim().is_empty() {
+            continue;
+        }
+        if let Some(guards) = quota_guards
+            && let Some(guard) = guards.get(pool_id)
+            && let crate::PoolSelection::FallbackApi { pool_id: fb } = guard.select()
+            && fb != *pool_id
+        {
+            if !fb.trim().is_empty() && seen.insert(fb.clone()) {
+                ordered.push(fb);
+            }
+            continue;
+        }
+        if seen.insert(pool_id.clone()) {
+            ordered.push(pool_id.clone());
+        }
+    }
+    ordered
+}
+
+fn account_budget_ok(
+    endpoint: &crate::PoolEndpoint,
+    circuit_broken_accounts: &HashSet<String>,
+    budget_check: Option<&dyn Fn(&str) -> bool>,
+) -> bool {
+    let Some(resolved) = endpoint.endpoint_kind.resolve_cli_driver() else {
+        return true;
+    };
+    let Some(account_id) = resolved.account_id.as_deref() else {
+        return true;
+    };
+    if circuit_broken_accounts.contains(account_id) {
+        return false;
+    }
+    budget_check.is_none_or(|check| check(account_id))
 }
 
 fn expiry_score(endpoint: &EndpointState, now_ms: i64) -> i64 {
@@ -376,7 +609,61 @@ impl PoolRouter for ManagedPoolRouter {
         req: PoolAcquireRequest,
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
-        self.acquire_inner(req, None, None, cancel).await
+        self.acquire_inner(req, None, None, None, cancel).await
+    }
+
+    async fn acquire_preferred(
+        &self,
+        req: PoolAcquireRequest,
+        preferred_endpoint_id: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        self.acquire_inner(req, None, None, preferred_endpoint_id, cancel)
+            .await
+    }
+
+    fn resolve_adaptive_candidate(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        ManagedPoolRouter::resolve_adaptive_candidate(
+            self,
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+        )
+    }
+
+    fn resolve_adaptive_candidate_for_thread(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&dyn Fn(&str) -> bool>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        ManagedPoolRouter::resolve_adaptive_candidate_for_thread(
+            self,
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            thread_id,
+            require_vision,
+        )
     }
 
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome) {

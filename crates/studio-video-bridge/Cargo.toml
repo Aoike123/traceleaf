@@ -7,13 +7,16 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 os-core = { path = "../os-core" }
+os-pool = { path = "../os-pool" }
 os-studio-sdk = { path = "../os-studio-sdk" }
+os-telemetry = { path = "../os-telemetry" }
 serde.workspace = true
 serde_json.workspace = true
 studio-video = { path = "../studio-video" }
 studio-video-drivers = { path = "../studio-video-drivers" }
 tokio.workspace = true
 tokio-util.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

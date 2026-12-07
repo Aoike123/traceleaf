@@ -110,7 +110,8 @@ impl MeridianApp {
             let threads = db.with_conn(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, workspace_id, studio_id, parent_thread_id, role_id, title, active_leaf_id,
-                            track_json, ext_session_id, isolation_ref, status, archived, created_at_ms, updated_at_ms
+                            track_json, ext_session_id, isolation_ref, status, archived, created_at_ms, updated_at_ms,
+                            combo_hub_id, usage_priority_json, pinned_pool_id
                      FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC",
                 )?;
                 let rows = stmt.query_map([], |row| {
@@ -129,6 +130,9 @@ impl MeridianApp {
                         archived: row.get(11)?,
                         created_at_ms: row.get(12)?,
                         updated_at_ms: row.get(13)?,
+                        combo_hub_id: row.get(14)?,
+                        usage_priority_json: row.get(15)?,
+                        pinned_pool_id: row.get(16)?,
                     })
                 })?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -146,6 +150,20 @@ impl MeridianApp {
         let pool_endpoints = self.list_pool_endpoints().await?;
         let role_routes = self.list_role_routes().await?;
         let telemetry = self.get_telemetry_overview(None).await?;
+        let departments = self.list_departments().await?;
+        let employees = self.list_employees(None).await?;
+        let combo_hubs = self.list_combo_hubs().await?;
+        let db = self.db.clone();
+        let method_combo_bindings = tokio::task::spawn_blocking(move || {
+            Ok::<_, AppError>(
+                db.list_method_combo_bindings()?
+                    .into_iter()
+                    .map(crate::org_service::binding_to_dto)
+                    .collect(),
+            )
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("list method combo bindings failed: {e}")))??;
 
         Ok(BootstrapState {
             app_version: self.app_version.clone(),
@@ -157,6 +175,10 @@ impl MeridianApp {
             pool_endpoints,
             role_routes,
             telemetry,
+            departments,
+            employees,
+            combo_hubs,
+            method_combo_bindings,
         })
     }
 

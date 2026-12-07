@@ -1,27 +1,30 @@
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use os_core::{
+    RedactionDfa,
     path_guard::{has_tilde_prefix, paths_overlap, resolve_canonical_or_ancestor},
     time::now_ms,
 };
 use os_db::{
     OsDb,
-    rusqlite::{params, types::Type},
+    rusqlite::{OptionalExtension, params, types::Type},
 };
 use os_pool::{
     CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol, PoolEndpoint,
     PoolEndpointStore, RoutingStrategy, builtin_cli_presets,
 };
-use serde_json::Value;
+use os_runtime::cli_orchestrator::{host_auth_env, isolated_env, verify_probe_home};
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
     MeridianApp,
     delegation::sync_cli_account,
-    dto::{CliDriverPresetView, PoolEndpointView, UpsertPoolEndpointRequest},
+    dto::{CliDriverPresetView, PoolEndpointView, ProbeEndpointResult, UpsertPoolEndpointRequest},
     error::AppError,
 };
 
@@ -207,6 +210,21 @@ fn load_pool_endpoint_views_sync(
                 )
             })?;
             let models = parse_string_vec(config.get("models"));
+            let mut supported_models = parse_string_vec(config.get("supported_models"));
+            if supported_models.is_empty() {
+                supported_models = models.clone();
+            }
+            let preferred_track = config
+                .get("preferred_track")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| {
+                    Some(match kind.as_str() {
+                        "cli_oauth" | "cli_driver" => "cli".to_string(),
+                        "media_driver" => "media".to_string(),
+                        _ => "native".to_string(),
+                    })
+                });
             let weight: i64 = row.get(7)?;
             let max_concurrency: i64 = row.get(8)?;
             let enabled_i: i64 = row.get(9)?;
@@ -232,6 +250,9 @@ fn load_pool_endpoint_views_sync(
                 cooldown_until_ms: row.get(10)?,
                 cooldown_reason: row.get(11)?,
                 auth_invalid_at_ms: row.get(12)?,
+                credential_bound: false,
+                supported_models,
+                preferred_track,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -322,10 +343,19 @@ impl MeridianApp {
     pub async fn list_pool_endpoints(&self) -> Result<Vec<PoolEndpointView>, AppError> {
         let db = self.db.clone();
         let data_dir = self.data_dir.clone();
-        tokio::task::spawn_blocking(move || load_pool_endpoint_views_sync(&db, &data_dir))
-            .await
-            .map_err(|e| AppError::Runtime(format!("list pool endpoints failed: {e}")))?
-            .map_err(AppError::from)
+        let mut views =
+            tokio::task::spawn_blocking(move || load_pool_endpoint_views_sync(&db, &data_dir))
+                .await
+                .map_err(|e| AppError::Runtime(format!("list pool endpoints failed: {e}")))??;
+        for view in &mut views {
+            let cred_ref = view.endpoint.credential_ref.trim();
+            view.credential_bound = if cred_ref.is_empty() {
+                false
+            } else {
+                matches!(self.vault.resolve(cred_ref).await, Ok(Some(_)))
+            };
+        }
+        Ok(views)
     }
 
     pub fn list_pool_strategies(&self) -> Result<HashMap<String, RoutingStrategy>, AppError> {
@@ -466,4 +496,566 @@ impl MeridianApp {
             .find(|view| view.endpoint.id == id)
             .ok_or_else(|| AppError::NotFound(format!("endpoint `{id}` not found")))
     }
+
+    /// IPC #55: `probe_pool_endpoint`
+    pub async fn probe_pool_endpoint(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<ProbeEndpointResult, AppError> {
+        let eid = endpoint_id.trim().to_string();
+        if eid.is_empty() {
+            return Err(AppError::InvalidArgument(
+                "endpoint_id must not be empty".to_string(),
+            ));
+        }
+        let view = self
+            .list_pool_endpoints()
+            .await?
+            .into_iter()
+            .find(|v| v.endpoint.id == eid)
+            .ok_or_else(|| AppError::NotFound(format!("endpoint `{eid}` not found")))?;
+
+        let cred_ref = view.endpoint.credential_ref.trim().to_string();
+        let secret = if cred_ref.is_empty() {
+            None
+        } else {
+            self.vault.resolve(&cred_ref).await?
+        };
+        let mut dfa_secrets = Vec::new();
+        if let Some(ref s) = secret {
+            dfa_secrets.push(s.clone());
+        }
+        let redact = move |raw: &str| {
+            let mut dfa = RedactionDfa::new(dfa_secrets.clone());
+            let head = dfa.push_chunk(raw);
+            let tail = dfa.flush();
+            format!("{head}{tail}")
+        };
+
+        let started = Instant::now();
+        let (ok, status, http_status, detected_models, raw_message, preferred_track) = match &view
+            .endpoint
+            .endpoint_kind
+        {
+            EndpointKind::LlmApi { protocol, base_url } => {
+                let url = build_models_probe_url(protocol, base_url);
+                let secret_val = secret.as_ref().map(|s| s.as_str()).unwrap_or_default();
+                let client = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(8))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|e| AppError::Runtime(format!("http client init failed: {e}")))?;
+
+                let mut req = client.get(&url);
+                if !secret_val.is_empty() {
+                    req = match protocol {
+                        LlmProtocol::AnthropicMessages => req
+                            .header("x-api-key", secret_val)
+                            .header("anthropic-version", "2023-06-01"),
+                        LlmProtocol::GoogleGenerativeAi => req.header("x-goog-api-key", secret_val),
+                        LlmProtocol::OpenaiCompletions | LlmProtocol::OpenaiResponses => {
+                            req.bearer_auth(secret_val)
+                        }
+                    };
+                }
+
+                match req.send().await {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        let body_text = resp.text().await.unwrap_or_default();
+                        if (200..300).contains(&code) {
+                            let models = extract_models_from_json(&body_text);
+                            let msg = if models.is_empty() {
+                                format!("HTTP {code} reachable")
+                            } else {
+                                format!("HTTP {code} reachable ({} models)", models.len())
+                            };
+                            (
+                                true,
+                                "ok".to_string(),
+                                Some(code),
+                                models,
+                                msg,
+                                Some("native".to_string()),
+                            )
+                        } else if matches!(code, 401 | 403) {
+                            (
+                                false,
+                                "auth_error".to_string(),
+                                Some(code),
+                                Vec::new(),
+                                format!("HTTP {code} authentication rejected"),
+                                None,
+                            )
+                        } else {
+                            (
+                                false,
+                                "unreachable".to_string(),
+                                Some(code),
+                                Vec::new(),
+                                format!("HTTP {code} probe failed"),
+                                None,
+                            )
+                        }
+                    }
+                    Err(err) => (
+                        false,
+                        "unreachable".to_string(),
+                        None,
+                        Vec::new(),
+                        err.without_url().to_string(),
+                        None,
+                    ),
+                }
+            }
+            kind @ (EndpointKind::CliOAuth { .. } | EndpointKind::CliDriver { .. }) => {
+                let Some(driver) = kind.resolve_cli_driver() else {
+                    return Err(AppError::Runtime("endpoint missing CLI driver spec".into()));
+                };
+                let Some(bin) = detect_cli_binary(&driver.command) else {
+                    let msg = redact(&format!(
+                        "CLI binary `{}` not found on PATH",
+                        driver.command
+                    ));
+                    return Ok(ProbeEndpointResult {
+                        endpoint_id: eid,
+                        ok: false,
+                        status: "cli_missing".to_string(),
+                        latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                        http_status: None,
+                        detected_models: Vec::new(),
+                        message: msg,
+                    });
+                };
+
+                let mut cmd = tokio::process::Command::new(&bin);
+                cmd.arg("--version").kill_on_drop(true);
+                match driver.auth_mode {
+                    CliAuthMode::HostAuth => {
+                        let env = host_auth_env(&driver.extra_env);
+                        cmd.env_clear().envs(env);
+                    }
+                    CliAuthMode::IsolatedHome | CliAuthMode::ApiKeyIsolated => {
+                        let home_path = driver.isolated_home.clone().unwrap_or_else(|| {
+                            self.data_dir
+                                .join("cli-homes")
+                                .join(crate::delegation::safe_endpoint_dir_segment(&eid))
+                        });
+                        let verified = verify_probe_home(&home_path)?;
+                        let mut env = isolated_env(&verified);
+                        for (k, v) in &driver.extra_env {
+                            env.insert(k.into(), v.into());
+                        }
+                        if let (Some(env_name), Some(sec)) =
+                            (driver.api_key_env.as_deref(), secret.as_ref())
+                        {
+                            env.insert(env_name.into(), sec.as_str().into());
+                        }
+                        cmd.env_clear().envs(env);
+                    }
+                }
+
+                match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+                    Ok(Ok(out)) if out.status.success() => {
+                        let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let msg = if ver.is_empty() {
+                            format!("CLI `{}` ready", driver.driver_id)
+                        } else {
+                            format!("CLI `{}` ready: {ver}", driver.driver_id)
+                        };
+                        (
+                            true,
+                            "ok".to_string(),
+                            None,
+                            view.endpoint.models.clone(),
+                            msg,
+                            Some("cli".to_string()),
+                        )
+                    }
+                    Ok(Ok(out)) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        (
+                            false,
+                            "unreachable".to_string(),
+                            None,
+                            Vec::new(),
+                            format!("CLI probe exited {}: {stderr}", out.status),
+                            None,
+                        )
+                    }
+                    Ok(Err(err)) => (
+                        false,
+                        "cli_missing".to_string(),
+                        None,
+                        Vec::new(),
+                        err.to_string(),
+                        None,
+                    ),
+                    Err(_) => (
+                        false,
+                        "unreachable".to_string(),
+                        None,
+                        Vec::new(),
+                        "CLI version probe timed out".to_string(),
+                        None,
+                    ),
+                }
+            }
+            EndpointKind::MediaDriver {
+                driver_id,
+                base_url,
+            } => {
+                let secret_str = secret.as_ref().map(|s| s.as_str());
+                match self
+                    .video_studio
+                    .probe_media_endpoint(driver_id, base_url.as_deref(), secret_str)
+                    .await
+                {
+                    Ok((code, msg)) => {
+                        let (ok, status) = if (200..300).contains(&code) {
+                            (true, "ok")
+                        } else if matches!(code, 401 | 403) {
+                            (false, "auth_error")
+                        } else {
+                            (false, "unreachable")
+                        };
+                        (
+                            ok,
+                            status.to_string(),
+                            Some(code),
+                            view.endpoint.models.clone(),
+                            msg,
+                            Some("media".to_string()),
+                        )
+                    }
+                    Err(err) => (
+                        false,
+                        "unreachable".to_string(),
+                        None,
+                        Vec::new(),
+                        err.to_string(),
+                        None,
+                    ),
+                }
+            }
+        };
+
+        if !detected_models.is_empty() || preferred_track.is_some() {
+            let db = self.db.clone();
+            let ep_for_cache = eid.clone();
+            let cached_models = detected_models.clone();
+            let cached_track = preferred_track.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                db.write_transaction(|tx| {
+                    let raw: Option<String> = tx
+                        .query_row(
+                            "SELECT config_json FROM pool_endpoints WHERE id = ?1",
+                            [&ep_for_cache],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(cfg_str) = raw {
+                        let mut cfg: Value = serde_json::from_str(&cfg_str).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = cfg.as_object_mut() {
+                            if !cached_models.is_empty() {
+                                obj.insert("supported_models".into(), json!(cached_models));
+                            }
+                            if let Some(track) = cached_track {
+                                obj.insert("preferred_track".into(), json!(track));
+                            }
+                        }
+                        tx.execute(
+                            "UPDATE pool_endpoints SET config_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                            params![cfg.to_string(), now_ms(), &ep_for_cache],
+                        )?;
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        }
+
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+        Ok(ProbeEndpointResult {
+            endpoint_id: eid,
+            ok,
+            status,
+            latency_ms,
+            http_status,
+            detected_models,
+            message: redact(&raw_message),
+        })
+    }
+
+    /// IPC #56: `delete_pool_endpoint`
+    pub async fn delete_pool_endpoint(&self, id: &str) -> Result<(), AppError> {
+        let eid = id.trim().to_string();
+        if eid.is_empty() {
+            return Err(AppError::InvalidArgument(
+                "endpoint id must not be empty".to_string(),
+            ));
+        }
+
+        let _guard = self.endpoint_lock.lock().await;
+        let db = self.db.clone();
+        let eid_q = eid.clone();
+        let orphaned_cred_ref = tokio::task::spawn_blocking(move || {
+            db.write_transaction(|tx| {
+                let row: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT pool_id, credential_ref FROM pool_endpoints WHERE id = ?1",
+                        [&eid_q],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((pool_id, cred_ref)) = row else {
+                    return Ok(None);
+                };
+
+                tx.execute("DELETE FROM pool_endpoints WHERE id = ?1", [&eid_q])?;
+
+                let remaining_in_pool: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pool_endpoints WHERE pool_id = ?1",
+                    [&pool_id],
+                    |r| r.get(0),
+                )?;
+
+                if remaining_in_pool == 0 {
+                    cleanup_orphaned_pool_references_tx(tx, &pool_id)?;
+                }
+
+                let still_referenced: bool = if cred_ref.trim().is_empty() {
+                    true
+                } else {
+                    let cnt: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM pool_endpoints WHERE credential_ref = ?1",
+                        [&cred_ref],
+                        |r| r.get(0),
+                    )?;
+                    cnt > 0
+                };
+
+                Ok(Some((!still_referenced).then_some(cred_ref)))
+            })
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("delete endpoint failed: {e}")))?
+        .map_err(AppError::from)?
+        .ok_or_else(|| AppError::NotFound(format!("endpoint `{eid}` not found")))?;
+
+        self.pool_router.remove_endpoint(&eid);
+        if let Some(cred_ref) = orphaned_cred_ref {
+            let _ = self.vault.unset(&cred_ref).await;
+        }
+        Ok(())
+    }
+}
+
+fn build_models_probe_url(protocol: &LlmProtocol, base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let version = match protocol {
+        LlmProtocol::GoogleGenerativeAi => "v1beta",
+        _ => "v1",
+    };
+    if base.ends_with("/models") {
+        base.to_owned()
+    } else if base.ends_with(&format!("/{version}"))
+        || (*protocol == LlmProtocol::GoogleGenerativeAi && base.ends_with("/v1"))
+        || (matches!(
+            protocol,
+            LlmProtocol::OpenaiCompletions | LlmProtocol::OpenaiResponses
+        ) && base.ends_with("/v4"))
+    {
+        format!("{base}/models")
+    } else {
+        format!("{base}/{version}/models")
+    }
+}
+
+fn extract_models_from_json(body: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str)
+                && !id.trim().is_empty()
+            {
+                out.push(id.trim().to_string());
+            }
+        }
+    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = name.trim();
+                let clean = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+                if !clean.is_empty() {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_pool_from_track_value(val: &mut Value, dead_pool: &str) -> Option<String> {
+    let track_kind = val.get("track")?.as_str()?;
+    match track_kind {
+        "native" | "external_cli" => {
+            if val.get("pool_id").and_then(Value::as_str) == Some(dead_pool) {
+                return None;
+            }
+            val.get("pool_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        }
+        "adaptive" => {
+            if let Some(arr) = val.get_mut("pool_chain").and_then(Value::as_array_mut) {
+                arr.retain(|v| v.as_str() != Some(dead_pool));
+                return arr
+                    .first()
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn cleanup_orphaned_pool_references_tx(
+    tx: &os_db::rusqlite::Transaction<'_>,
+    dead_pool: &str,
+) -> Result<(), os_db::DbError> {
+    let routes: Vec<(String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT role_id, studio_id, primary_track_json, fallback_chain_json FROM role_routes",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (role_id, studio_id, primary_raw, fallback_raw) in routes {
+        let mut fallbacks: Vec<String> = serde_json::from_str(&fallback_raw).unwrap_or_default();
+        fallbacks.retain(|p| p != dead_pool);
+
+        let mut primary_val: Value = serde_json::from_str(&primary_raw).unwrap_or(Value::Null);
+        let mut changed = false;
+
+        let next_primary = if let Some(remaining_pool) =
+            strip_pool_from_track_value(&mut primary_val, dead_pool)
+        {
+            Some(remaining_pool)
+        } else if primary_val.get("pool_id").and_then(Value::as_str) == Some(dead_pool)
+            || primary_val.as_str() == Some(dead_pool)
+            || primary_val.get("track").and_then(Value::as_str) == Some("adaptive")
+        {
+            changed = true;
+            if let Some(promoted) = fallbacks.first().cloned() {
+                fallbacks.remove(0);
+                if let Some(obj) = primary_val.as_object_mut() {
+                    obj.insert("pool_id".into(), json!(promoted));
+                    if obj.get("track").and_then(Value::as_str) == Some("adaptive") {
+                        obj.insert("pool_chain".into(), json!([promoted]));
+                    }
+                } else {
+                    primary_val = json!({ "pool_id": promoted });
+                }
+                Some(promoted)
+            } else {
+                None
+            }
+        } else {
+            primary_val
+                .get("pool_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        };
+
+        if changed
+            || fallbacks.len()
+                != serde_json::from_str::<Vec<String>>(&fallback_raw).map_or(0, |v| v.len())
+        {
+            match next_primary {
+                Some(ref p) if !p.trim().is_empty() => {
+                    tx.execute(
+                        "UPDATE role_routes SET primary_track_json = ?1, fallback_chain_json = ?2, updated_at_ms = ?3
+                         WHERE role_id = ?4 AND studio_id = ?5",
+                        params![
+                            primary_val.to_string(),
+                            serde_json::to_string(&fallbacks).unwrap_or_else(|_| "[]".into()),
+                            now_ms(),
+                            &role_id,
+                            &studio_id
+                        ],
+                    )?;
+                }
+                _ => {
+                    tx.execute(
+                        "DELETE FROM role_routes WHERE role_id = ?1 AND studio_id = ?2",
+                        params![&role_id, &studio_id],
+                    )?;
+                }
+            }
+        }
+    }
+
+    let hubs: Vec<(String, String, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, primary_track_json, step_assignments_json FROM combo_hubs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (hub_id, track_raw, steps_raw) in hubs {
+        let mut track_val: Value = serde_json::from_str(&track_raw).unwrap_or(Value::Null);
+        let mut track_changed = false;
+        if !track_val.is_null() && strip_pool_from_track_value(&mut track_val, dead_pool).is_none()
+        {
+            track_val = Value::Null;
+            track_changed = true;
+        }
+        let mut steps: Vec<Value> = serde_json::from_str(&steps_raw).unwrap_or_default();
+        let mut steps_changed = false;
+        for step in &mut steps {
+            if let Some(arr) = step
+                .get_mut("fallback_pool_ids")
+                .and_then(Value::as_array_mut)
+            {
+                let before = arr.len();
+                arr.retain(|v| v.as_str() != Some(dead_pool));
+                if arr.len() != before {
+                    steps_changed = true;
+                }
+            }
+            if step.get("primary_pool_id").and_then(Value::as_str) == Some(dead_pool) {
+                let next_pool = step
+                    .get_mut("fallback_pool_ids")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|arr| (!arr.is_empty()).then(|| arr.remove(0)));
+                step["primary_pool_id"] = next_pool.unwrap_or_else(|| json!(""));
+                steps_changed = true;
+            }
+        }
+        if track_changed || steps_changed {
+            tx.execute(
+                "UPDATE combo_hubs SET primary_track_json = ?1, step_assignments_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                params![
+                    track_val.to_string(),
+                    serde_json::to_string(&steps).unwrap_or_else(|_| "[]".into()),
+                    now_ms(),
+                    &hub_id
+                ],
+            )?;
+        }
+    }
+
+    Ok(())
 }

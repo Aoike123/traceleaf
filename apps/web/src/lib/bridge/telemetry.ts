@@ -239,7 +239,9 @@ export function buildTauriOverviewFixture(
       ? activeTrack.model
       : activeTrack?.track === 'external_cli'
         ? activeTrack.model ?? activeTrack.backend
-        : null;
+        : activeTrack?.track === 'adaptive'
+          ? activeTrack.model ?? activeTrack.pool_chain[0] ?? '自适应轮转'
+          : null;
   const latestCallModel =
     uniqueCalls.length > 0 ? uniqueCalls[uniqueCalls.length - 1]!.model : null;
 

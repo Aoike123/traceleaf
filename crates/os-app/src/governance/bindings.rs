@@ -113,9 +113,31 @@ fn resolve_sync(db: &OsDb, request: ResolveRoleRequest) -> Result<ResolvedBindin
     } else {
         resolved.source_level
     };
-    let mut profile = db
-        .role_profile(&resolved.profile_id)?
-        .ok_or_else(|| AppError::NotFound(resolved.profile_id.clone()))?;
+    let mut profile = match db.role_profile(&resolved.profile_id)? {
+        Some(p) => p,
+        None => {
+            let has_emp = db
+                .list_employees(None)?
+                .into_iter()
+                .any(|e| e.role_id == request.role_id);
+            if has_emp {
+                os_db::RoleProfile {
+                    profile_id: resolved.profile_id.clone(),
+                    role_id: request.role_id.clone(),
+                    tier: resolved.tier.clone(),
+                    name: request.role_id.clone(),
+                    pool_endpoint_id: resolved.pool_endpoint_id.clone(),
+                    model: resolved.model.clone(),
+                    reasoning_effort: resolved.reasoning_effort.clone(),
+                    daily_token_cap: resolved.daily_token_cap,
+                    created_at: 0,
+                    updated_at: 0,
+                }
+            } else {
+                return Err(AppError::NotFound(resolved.profile_id.clone()));
+            }
+        }
+    };
     profile.model = resolved.model;
     profile.pool_endpoint_id = resolved.pool_endpoint_id;
     profile.reasoning_effort = resolved.reasoning_effort;

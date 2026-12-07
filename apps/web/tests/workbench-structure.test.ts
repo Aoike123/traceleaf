@@ -442,6 +442,52 @@ test('TauriVideoStudioAdapter & TauriCodeStudioAdapter construct valid studio_ca
               ],
             } as T;
           }
+          if (call.name === 'vw_synthesize_voice') {
+            return {
+              ok: true,
+              wrote_targets: [String(call.arguments.path)],
+              workspace_released: false,
+              content: [
+                {
+                  synthesized_count: 1,
+                  message: '已完成 1 句配音合成',
+                  document: {
+                    version: 1,
+                    title: '测试旁白',
+                    voice: null,
+                    sentences: [
+                      {
+                        id: 's_1',
+                        text: '测试句',
+                        state: 'ready',
+                        audio: {
+                          file: 'audio/s_1.wav',
+                          duration: 1.5,
+                          sha256: 'a'.repeat(64),
+                        },
+                      },
+                    ],
+                    audio: null,
+                    updatedAt: '2026-12-07T00:00:00.000Z',
+                  },
+                },
+              ],
+            } as T;
+          }
+          if (call.name === 'vw_generate_image' || call.name === 'vw_generate_video') {
+            return {
+              ok: true,
+              wrote_targets: [String(call.arguments.output_rel_path)],
+              workspace_released: false,
+              content: [
+                {
+                  job_id: `mjob_${call.name}`,
+                  output_rel_path: String(call.arguments.output_rel_path),
+                  status: 'completed',
+                },
+              ],
+            } as T;
+          }
           if (call.name === 'vw_export_render') {
             assert.ok(typeof call.arguments.output_rel_path === 'string' && call.arguments.output_rel_path.length > 0);
             return { ok: true, wrote_targets: [], workspace_released: false, content: [{ ok: true }] } as T;
@@ -519,7 +565,7 @@ test('TauriVideoStudioAdapter & TauriCodeStudioAdapter construct valid studio_ca
       assert.deepEqual(videoAdapter.capabilities, {
         fsCrud: true,
         compositionWrite: true,
-        ttsSynthesis: false,
+        ttsSynthesis: true,
       });
 
       const videoCtx: StudioSessionCtx = {
@@ -575,8 +621,21 @@ test('TauriVideoStudioAdapter & TauriCodeStudioAdapter construct valid studio_ca
         patch: { title: '测试旁白', voice: null, sentences: [{ id: 's_1', text: '测试句' }] },
       });
 
-      const synth = await videoAdapter.synthesizeVoice();
-      assert.equal(synth.supported, false);
+      const synth = await videoAdapter.synthesizeVoice(videoCtx, '配音/旁白.voice.json', ['s_1']);
+      assert.equal(synth.supported, true);
+      assert.equal(synth.doc?.sentences[0]?.state, 'ready');
+
+      const imgRes = await videoAdapter.generateImage(videoCtx, {
+        outputRelPath: 'renders/hero.png',
+        prompt: 'cyberpunk darkroom console',
+      });
+      assert.equal(imgRes.status, 'completed');
+
+      const vidRes = await videoAdapter.generateVideo(videoCtx, {
+        outputRelPath: 'renders/shot1.mp4',
+        prompt: 'camera dolly forward',
+      });
+      assert.equal(vidRes.status, 'completed');
 
       await videoAdapter.enqueueExport(videoCtx, {
         deliverableId: 'spring-launch-60s',
@@ -628,6 +687,9 @@ test('TauriVideoStudioAdapter & TauriCodeStudioAdapter construct valid studio_ca
       'vw_file_ops',
       'vw_file_ops',
       'vw_voice_update',
+      'vw_synthesize_voice',
+      'vw_generate_image',
+      'vw_generate_video',
       'vw_export_render',
       'vw_export_cancel',
       'vw_export_status',
@@ -648,11 +710,14 @@ test('TauriVideoStudioAdapter & TauriCodeStudioAdapter construct valid studio_ca
       'vw_composition_write',
       'vw_file_ops',
       'vw_voice_update',
+      'vw_synthesize_voice',
+      'vw_generate_image',
+      'vw_generate_video',
       'vw_export_render',
       'vw_export_cancel',
     ].includes((c.args?.call as { name: string }).name),
   );
-  assert.equal(writeVideoCalls.length, 10);
+  assert.equal(writeVideoCalls.length, 13);
   assert.ok(
     writeVideoCalls.every(
       (c) => (c.args?.ctx as StudioSessionCtx).thread_id === 'thr_hydrated_video',

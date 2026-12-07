@@ -5,12 +5,15 @@
 import type {
   AttentionItem,
   CliDriverPreset,
+  ExecutionTrack,
+  MediaJobTelemetry,
+  ProbeEndpointResult,
   RoutingStrategy,
   StudioId,
   StudioSessionCtx,
   StudioToolCallResult,
 } from '../../contracts/os.ts';
-import { createPlaybookPreview } from '../preview-data.ts';
+import { createInitialPreviewState, createPlaybookPreview, type PreviewAppState } from '../preview-data.ts';
 import {
   EMPTY_BOOTSTRAP_STATE,
   EMPTY_TELEMETRY_OVERVIEW,
@@ -33,12 +36,96 @@ import {
 } from './types.ts';
 
 let browserSession: ReturnType<typeof createPlaybookPreview> | undefined;
+let previewKernelState: PreviewAppState | undefined;
 
 /**
  * Lazily creates the browser preview state shared across playbooks, MCN, and video tools.
  */
 export function getPreviewSession() {
   return (browserSession ??= createPlaybookPreview());
+}
+
+/**
+ * Lazily creates the mutable browser preview kernel state for threads, pools, org, and media jobs.
+ */
+export function getPreviewKernelState(): PreviewAppState {
+  return (previewKernelState ??= createInitialPreviewState());
+}
+
+function derivePreviewTrack(threadId?: string): ExecutionTrack {
+  const state = getPreviewKernelState();
+  const existing = threadId ? state.threads.find((t) => t.id === threadId) : undefined;
+  if (existing) {
+    return structuredClone(existing.track);
+  }
+  const dialogueEndpoints = state.endpoints.filter(
+    (ep) => ep.enabled && ep.endpoint_kind.kind !== 'media_driver',
+  );
+  const poolChain = Array.from(new Set(dialogueEndpoints.map((ep) => ep.pool_id)));
+  const firstEndpoint = dialogueEndpoints[0];
+  const firstModel =
+    firstEndpoint?.supported_models?.[0] ?? firstEndpoint?.models[0] ?? null;
+  const preferredCli = dialogueEndpoints.find(
+    (ep) => ep.endpoint_kind.kind === 'cli_oauth',
+  );
+  return {
+    track: 'adaptive',
+    pool_chain: poolChain,
+    model: firstModel,
+    reasoning_effort: 'high',
+    ...(preferredCli && preferredCli.endpoint_kind.kind === 'cli_oauth'
+      ? { preferred_cli_backend: preferredCli.endpoint_kind.backend }
+      : {}),
+  };
+}
+
+function buildPreviewThreadSummary(
+  threadId: string,
+  overrides?: Partial<ThreadSummary>,
+): ThreadSummary {
+  const state = getPreviewKernelState();
+  const existing = state.threads.find((t) => t.id === threadId);
+  const now = Date.now();
+  const base: ThreadSummary = existing
+    ? {
+        id: existing.id,
+        workspace_id: existing.workspace_id,
+        studio_id: existing.studio_id,
+        parent_thread_id: existing.parent_thread_id,
+        role_id: existing.role_id,
+        title: existing.title,
+        active_leaf_id: existing.active_leaf_id,
+        track: structuredClone(existing.track),
+        ext_session_id: existing.ext_session_id,
+        isolation_ref: existing.isolation_ref,
+        status: existing.status,
+        archived: existing.archived,
+        created_at_ms: existing.created_at_ms,
+        updated_at_ms: existing.updated_at_ms,
+        combo_hub_id: existing.combo_hub_id ?? null,
+        usage_priority: existing.usage_priority ?? { mode: 'matrix' },
+        pinned_pool_id: existing.pinned_pool_id ?? null,
+      }
+    : {
+        id: threadId,
+        workspace_id: state.workspaces[0]?.id ?? 'preview',
+        studio_id: state.workspaces[0]?.studio_id ?? 'code',
+        parent_thread_id: null,
+        role_id: 'rust_architect',
+        title: threadId,
+        active_leaf_id: null,
+        track: derivePreviewTrack(threadId),
+        ext_session_id: null,
+        isolation_ref: null,
+        status: 'idle',
+        archived: false,
+        created_at_ms: now,
+        updated_at_ms: now,
+        combo_hub_id: null,
+        usage_priority: { mode: 'matrix' },
+        pinned_pool_id: null,
+      };
+  return { ...base, ...overrides };
 }
 
 export function detectBridgeMode(): RuntimeBridgeInfo {
@@ -207,12 +294,7 @@ export function forkThread(
     (() => ({
       thread_id: `thr_fork_${Date.now().toString(36)}`,
       active_leaf_id: fromNodeId || null,
-      track: {
-        track: 'native' as const,
-        pool_id: 'pool_api_sticky',
-        model: 'gpt-5.4',
-        reasoning_effort: 'high',
-      },
+      track: derivePreviewTrack(threadId),
     }));
   return invokeKernel<ThreadHandle>(
     'fork_thread',
@@ -289,12 +371,7 @@ export function sendTurn(
           thread_id: threadId,
           turn_id: turnId,
           parent_node_id: null,
-          track: {
-            track: 'native' as const,
-            pool_id: 'pool_api_sticky',
-            model: 'gpt-5.4',
-            reasoning_effort: null,
-          },
+          track: derivePreviewTrack(threadId),
         },
       };
     });
@@ -312,27 +389,7 @@ export function listThreadNodes(
   const fallback =
     previewFallback ??
     (() => ({
-      thread: {
-        id: threadId,
-        workspace_id: 'preview',
-        studio_id: 'code',
-        parent_thread_id: null,
-        role_id: 'rust_architect',
-        title: threadId,
-        active_leaf_id: null,
-        track: {
-          track: 'native' as const,
-          pool_id: 'pool_api_sticky',
-          model: 'gpt-5.4',
-          reasoning_effort: null,
-        },
-        ext_session_id: null,
-        isolation_ref: null,
-        status: 'idle',
-        archived: false,
-        created_at_ms: Date.now(),
-        updated_at_ms: Date.now(),
-      },
+      thread: buildPreviewThreadSummary(threadId),
       nodes: [],
       branch_leaves: [],
     }));
@@ -346,27 +403,7 @@ export function switchBranch(
 ): Promise<ThreadSummary> {
   const fallback =
     previewFallback ??
-    (() => ({
-      id: threadId,
-      workspace_id: 'preview',
-      studio_id: 'code',
-      parent_thread_id: null,
-      role_id: 'rust_architect',
-      title: threadId,
-      active_leaf_id: leafNodeId,
-      track: {
-        track: 'native' as const,
-        pool_id: 'pool_api_sticky',
-        model: 'gpt-5.4',
-        reasoning_effort: null,
-      },
-      ext_session_id: null,
-      isolation_ref: null,
-      status: 'idle',
-      archived: false,
-      created_at_ms: Date.now(),
-      updated_at_ms: Date.now(),
-    }));
+    (() => buildPreviewThreadSummary(threadId, { active_leaf_id: leafNodeId, updated_at_ms: Date.now() }));
   return invokeKernel<ThreadSummary>('switch_branch', { threadId, leafNodeId }, fallback);
 }
 
@@ -510,17 +547,190 @@ export function togglePoolEndpoint(
 ): Promise<PoolEndpointView> {
   const fallback =
     previewFallback ??
-    (() => ({
-      id,
-      pool_id: 'pool_api_sticky',
-      endpoint_kind: { kind: 'llm_api', protocol: 'openai_completions', base_url: '' },
-      credential_ref: '',
-      models: [],
-      weight: 100,
-      max_concurrency: 1,
-      enabled,
-    }));
+    (() => {
+      const state = getPreviewKernelState();
+      const existing = state.endpoints.find((ep) => ep.id === id);
+      if (existing) {
+        existing.enabled = enabled;
+        return structuredClone(existing);
+      }
+      const fallbackPoolId = state.endpoints[0]?.pool_id ?? '';
+      return {
+        id,
+        pool_id: fallbackPoolId,
+        endpoint_kind: { kind: 'llm_api', protocol: 'openai_completions', base_url: '' },
+        credential_ref: '',
+        models: [],
+        weight: 100,
+        max_concurrency: 1,
+        enabled,
+      };
+    });
   return invokeKernel<PoolEndpointView>('toggle_pool_endpoint', { id, enabled }, fallback);
+}
+
+export function switchTrack(
+  threadId: string,
+  track: ExecutionTrack,
+  previewFallback?: () => ThreadSummary | Promise<ThreadSummary>,
+): Promise<ThreadSummary> {
+  const fallback =
+    previewFallback ??
+    (() => {
+      const state = getPreviewKernelState();
+      const now = Date.now();
+      const existing = state.threads.find((t) => t.id === threadId);
+      if (existing) {
+        existing.track = structuredClone(track);
+        existing.updated_at_ms = now;
+      }
+      return buildPreviewThreadSummary(threadId, {
+        track: structuredClone(track),
+        updated_at_ms: now,
+      });
+    });
+  return invokeKernel<ThreadSummary>('switch_track', { threadId, track }, fallback);
+}
+
+export function probePoolEndpoint(
+  endpointId: string,
+  previewFallback?: () => ProbeEndpointResult | Promise<ProbeEndpointResult>,
+): Promise<ProbeEndpointResult> {
+  const fallback =
+    previewFallback ??
+    (() => {
+      const state = getPreviewKernelState();
+      const ep = state.endpoints.find((item) => item.id === endpointId);
+      if (!ep) {
+        return {
+          endpoint_id: endpointId,
+          ok: false,
+          status: 'unreachable',
+          latency_ms: 0,
+          http_status: null,
+          detected_models: [],
+          message: `未找到端点 ${endpointId}`,
+        };
+      }
+      const models = ep.supported_models?.length ? [...ep.supported_models] : [...ep.models];
+      return {
+        endpoint_id: ep.id,
+        ok: ep.enabled && ep.auth_invalid_at_ms == null,
+        status: ep.auth_invalid_at_ms != null ? 'auth_error' : 'ok',
+        latency_ms: ep.avg_latency_ms ?? 180,
+        http_status: ep.endpoint_kind.kind === 'llm_api' ? 200 : null,
+        detected_models: models,
+        message:
+          ep.endpoint_kind.kind === 'llm_api'
+            ? `预览探测成功：发现 ${models.length} 个模型`
+            : `预览探测成功：${ep.endpoint_kind.kind} 就绪`,
+      };
+    });
+  return invokeKernel<ProbeEndpointResult>('probe_pool_endpoint', { endpointId }, fallback);
+}
+
+export function deletePoolEndpoint(
+  id: string,
+  previewFallback?: () => void | Promise<void>,
+): Promise<void> {
+  const fallback =
+    previewFallback ??
+    (() => {
+      const state = getPreviewKernelState();
+      const target = state.endpoints.find((ep) => ep.id === id);
+      if (!target) return;
+      state.endpoints = state.endpoints.filter((ep) => ep.id !== id);
+      const stillHasPool = state.endpoints.some((ep) => ep.pool_id === target.pool_id);
+      if (!stillHasPool) {
+        state.roleRoutes = state.roleRoutes
+          .map((route) => {
+            const nextFallbacks = route.fallback_pool_ids.filter((p) => p !== target.pool_id);
+            if (route.primary_pool_id !== target.pool_id) {
+              return { ...route, fallback_pool_ids: nextFallbacks };
+            }
+            if (nextFallbacks.length === 0) return null;
+            return {
+              ...route,
+              primary_pool_id: nextFallbacks[0]!,
+              fallback_pool_ids: nextFallbacks.slice(1),
+            };
+          })
+          .filter((r): r is NonNullable<typeof r> => r !== null);
+
+        const pruneTrack = (track: ExecutionTrack | null): ExecutionTrack | null => {
+          if (!track) return null;
+          if (track.track === 'adaptive') {
+            const chain = track.pool_chain.filter((p) => p !== target.pool_id);
+            return chain.length > 0 ? { ...track, pool_chain: chain } : null;
+          }
+          return track.pool_id === target.pool_id ? null : track;
+        };
+
+        state.comboHubs = state.comboHubs.map((hub) => ({
+          ...hub,
+          primary_track: pruneTrack(hub.primary_track),
+          step_assignments: hub.step_assignments
+            .map((slot) => {
+              const nextFallbacks = slot.fallback_pool_ids.filter((p) => p !== target.pool_id);
+              if (slot.primary_pool_id !== target.pool_id) {
+                return { ...slot, fallback_pool_ids: nextFallbacks };
+              }
+              if (nextFallbacks.length === 0) return null;
+              return {
+                ...slot,
+                primary_pool_id: nextFallbacks[0]!,
+                fallback_pool_ids: nextFallbacks.slice(1),
+              };
+            })
+            .filter((s): s is NonNullable<typeof s> => s !== null),
+        }));
+
+        state.employees = state.employees.map((emp) => ({
+          ...emp,
+          model_hub: {
+            ...emp.model_hub,
+            primary_track: pruneTrack(emp.model_hub.primary_track),
+            step_assignments: emp.model_hub.step_assignments
+              .map((slot) => {
+                const nextFallbacks = slot.fallback_pool_ids.filter((p) => p !== target.pool_id);
+                if (slot.primary_pool_id !== target.pool_id) {
+                  return { ...slot, fallback_pool_ids: nextFallbacks };
+                }
+                if (nextFallbacks.length === 0) return null;
+                return {
+                  ...slot,
+                  primary_pool_id: nextFallbacks[0]!,
+                  fallback_pool_ids: nextFallbacks.slice(1),
+                };
+              })
+              .filter((s): s is NonNullable<typeof s> => s !== null),
+          },
+        }));
+      }
+    });
+  return invokeKernel<void>('delete_pool_endpoint', { id }, fallback);
+}
+
+export function listRecentMediaJobs(
+  workspaceId?: string | null,
+  limit?: number | null,
+  previewFallback?: () => MediaJobTelemetry[] | Promise<MediaJobTelemetry[]>,
+): Promise<MediaJobTelemetry[]> {
+  const fallback =
+    previewFallback ??
+    (() => {
+      const state = getPreviewKernelState();
+      const filtered = state.mediaJobs
+        .filter((job) => !workspaceId || job.workspace_id === workspaceId)
+        .sort((a, b) => b.created_at_ms - a.created_at_ms);
+      const sliced = typeof limit === 'number' && limit > 0 ? filtered.slice(0, limit) : filtered;
+      return structuredClone(sliced);
+    });
+  return invokeKernel<MediaJobTelemetry[]>(
+    'list_recent_media_jobs',
+    { workspaceId: workspaceId ?? null, limit: limit ?? null },
+    fallback,
+  );
 }
 
 export function listPoolStrategies(

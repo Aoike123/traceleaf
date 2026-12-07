@@ -118,16 +118,9 @@ impl EndpointState {
 
     pub(super) fn is_available(&self, req: &PoolAcquireRequest, now_ms: i64) -> bool {
         self.is_pool_available(&req.pool_id, now_ms)
-            && req.required_kind.is_none_or(|required| {
-                required
-                    == match &self.endpoint.endpoint_kind {
-                        EndpointKind::LlmApi { .. } => EndpointKindFilter::LlmApi,
-                        EndpointKind::CliDriver { .. } | EndpointKind::CliOAuth { .. } => {
-                            EndpointKindFilter::Cli
-                        }
-                        EndpointKind::MediaDriver { .. } => EndpointKindFilter::MediaDriver,
-                    }
-            })
+            && req
+                .required_kind
+                .is_none_or(|required| kind_matches_filter(&self.endpoint.endpoint_kind, required))
             && !req.exclude_endpoint_ids.contains(&self.endpoint.id)
             && model_matches(&self.endpoint, req.model.as_deref())
             && (!req.require_vision || supports_vision(&self.endpoint))
@@ -149,6 +142,25 @@ impl EndpointState {
             quota_window: self.quota_window,
             in_flight: self.semaphore_capacity.saturating_sub(available),
         }
+    }
+}
+
+pub(super) fn kind_matches_filter(kind: &EndpointKind, required: EndpointKindFilter) -> bool {
+    match required {
+        EndpointKindFilter::LlmApi => matches!(kind, EndpointKind::LlmApi { .. }),
+        EndpointKindFilter::Cli => {
+            matches!(
+                kind,
+                EndpointKind::CliDriver { .. } | EndpointKind::CliOAuth { .. }
+            )
+        }
+        EndpointKindFilter::Dialogue => matches!(
+            kind,
+            EndpointKind::LlmApi { .. }
+                | EndpointKind::CliDriver { .. }
+                | EndpointKind::CliOAuth { .. }
+        ),
+        EndpointKindFilter::MediaDriver => matches!(kind, EndpointKind::MediaDriver { .. }),
     }
 }
 

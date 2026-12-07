@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use os_governance::{AttentionItem, AttentionKind};
-use os_runtime::{CreateThreadSpec, SteerMessage, ThreadHandle, TurnInput};
+use os_runtime::{CreateThreadSpec, ExecutionTrack, SteerMessage, ThreadHandle, TurnInput};
 use os_studio_sdk::{StudioSessionCtx, ToolCall, ToolResult};
 use serde::Deserialize;
 use serde_json::Value;
@@ -13,15 +13,18 @@ use crate::state::AppState;
 
 pub use os_app::dto::{
     AccountView, ApplyAssetResult, BootstrapState, BrowserCaptureResult, BrowserSessionSnapshot,
-    CleanupCandidateView, CliDriverPresetView, CycleDrillView, DepartmentDigest,
-    EVENT_ATTENTION_UPDATED, EVENT_RUNTIME_EVENT, EVENT_RUNTIME_LAGGED, EVENT_TELEMETRY_UPDATED,
-    EvaluateQaRequest, ExecuteCleanupRequest, ExecuteCleanupResult, ExecutionGuardrails,
-    GlobalAssetRecord, ListGlobalAssetsQuery, PlaybookLaunchRequest, PlaybookRun, PoolEndpointView,
-    ProfileTier, ProjectMethodBinding, QaReportView, RenderJobView, ResolveRoleRequest,
-    ResolvedBinding, RoleRouteView, RolloutAction, RoutingStrategy, SendTurnResult,
-    SessionTelemetry, SetRoleRouteRequest, TelemetryOverview, ThreadHistoryView, ThreadNodeView,
-    ThreadSummary, TicketView, UnifiedMethod, UpsertGlobalAssetRequest, UpsertPoolEndpointRequest,
-    UpsertUnifiedMethodRequest, WorkspaceSummary,
+    CleanupCandidateView, CliDriverPresetView, ComboHubRecord, CycleDrillView, DepartmentDigest,
+    DepartmentRecord, EVENT_ATTENTION_UPDATED, EVENT_RUNTIME_EVENT, EVENT_RUNTIME_LAGGED,
+    EVENT_TELEMETRY_UPDATED, EmployeeRecord, EvaluateQaRequest, ExecuteCleanupRequest,
+    ExecuteCleanupResult, ExecutionGuardrails, GlobalAssetRecord, ListGlobalAssetsQuery,
+    MediaJobTelemetry, MethodComboBinding, ModelCombinationHub, PlaybookLaunchRequest, PlaybookRun,
+    PoolEndpointView, ProbeEndpointResult, ProfileTier, ProjectMethodBinding, QaReportView,
+    RenderJobView, ResolveRoleRequest, ResolvedBinding, RoleRouteView, RolloutAction,
+    RoutingStrategy, SendTurnResult, SessionTelemetry, SetRoleRouteRequest, TelemetryOverview,
+    ThreadHistoryView, ThreadNodeView, ThreadSummary, TicketView, UnifiedMethod,
+    UpsertComboHubRequest, UpsertDepartmentRequest, UpsertEmployeeRequest,
+    UpsertGlobalAssetRequest, UpsertPoolEndpointRequest, UpsertUnifiedMethodRequest, UsagePriority,
+    WorkspaceSummary,
 };
 pub use os_app::error::AppError as CommandError;
 
@@ -514,6 +517,165 @@ pub async fn get_quota_cycle_drill(
     cycle_id: String,
 ) -> Result<CycleDrillView, CommandError> {
     state.app.get_quota_cycle_drill(&cycle_id).await
+}
+
+#[tauri::command]
+pub async fn switch_track(
+    state: State<'_, AppState>,
+    thread_id: String,
+    track: ExecutionTrack,
+) -> Result<ThreadSummary, CommandError> {
+    state.app.switch_track(&thread_id, track).await
+}
+
+#[tauri::command]
+pub async fn probe_pool_endpoint(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<ProbeEndpointResult, CommandError> {
+    state.app.probe_pool_endpoint(&endpoint_id).await
+}
+
+#[tauri::command]
+pub async fn delete_pool_endpoint(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), CommandError> {
+    state.app.delete_pool_endpoint(&id).await
+}
+
+#[tauri::command]
+pub async fn list_recent_media_jobs(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<MediaJobTelemetry>, CommandError> {
+    state
+        .app
+        .list_recent_media_jobs(workspace_id.as_deref(), limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_departments(
+    state: State<'_, AppState>,
+) -> Result<Vec<DepartmentRecord>, CommandError> {
+    state.app.list_departments().await
+}
+
+#[tauri::command]
+pub async fn upsert_department(
+    state: State<'_, AppState>,
+    request: UpsertDepartmentRequest,
+) -> Result<DepartmentRecord, CommandError> {
+    state.app.upsert_department(request).await
+}
+
+#[tauri::command]
+pub async fn delete_department(state: State<'_, AppState>, id: String) -> Result<(), CommandError> {
+    state.app.delete_department(&id).await
+}
+
+#[tauri::command]
+pub async fn list_employees(
+    state: State<'_, AppState>,
+    department_id: Option<String>,
+) -> Result<Vec<EmployeeRecord>, CommandError> {
+    state.app.list_employees(department_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn upsert_employee(
+    state: State<'_, AppState>,
+    request: UpsertEmployeeRequest,
+) -> Result<EmployeeRecord, CommandError> {
+    state.app.upsert_employee(request).await
+}
+
+#[tauri::command]
+pub async fn delete_employee(state: State<'_, AppState>, id: String) -> Result<(), CommandError> {
+    state.app.delete_employee(&id).await
+}
+
+#[tauri::command]
+pub async fn set_employee_method_hub(
+    state: State<'_, AppState>,
+    employee_id: String,
+    method_id: Option<String>,
+    combo_hub_id: Option<String>,
+    overrides: Option<ModelCombinationHub>,
+) -> Result<EmployeeRecord, CommandError> {
+    state
+        .app
+        .set_employee_method_hub(
+            &employee_id,
+            method_id.as_deref(),
+            combo_hub_id.as_deref(),
+            overrides,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn list_combo_hubs(
+    state: State<'_, AppState>,
+) -> Result<Vec<ComboHubRecord>, CommandError> {
+    state.app.list_combo_hubs().await
+}
+
+#[tauri::command]
+pub async fn upsert_combo_hub(
+    state: State<'_, AppState>,
+    request: UpsertComboHubRequest,
+) -> Result<ComboHubRecord, CommandError> {
+    state.app.upsert_combo_hub(request).await
+}
+
+#[tauri::command]
+pub async fn delete_combo_hub(state: State<'_, AppState>, id: String) -> Result<(), CommandError> {
+    state.app.delete_combo_hub(&id).await
+}
+
+#[tauri::command]
+pub async fn link_method_combo_hub(
+    state: State<'_, AppState>,
+    method_id: String,
+    combo_hub_id: String,
+    is_recommended: Option<bool>,
+    sort_order: Option<i32>,
+    unlink: Option<bool>,
+) -> Result<Vec<MethodComboBinding>, CommandError> {
+    state
+        .app
+        .link_method_combo_hub(
+            &method_id,
+            &combo_hub_id,
+            is_recommended,
+            sort_order,
+            unlink,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn switch_thread_combo_hub(
+    state: State<'_, AppState>,
+    thread_id: String,
+    combo_hub_id: Option<String>,
+    persist_for_employee_id: Option<String>,
+    usage_priority: Option<UsagePriority>,
+    pinned_pool_id: Option<String>,
+) -> Result<ThreadSummary, CommandError> {
+    state
+        .app
+        .switch_thread_combo_hub(
+            &thread_id,
+            combo_hub_id.as_deref(),
+            persist_for_employee_id.as_deref(),
+            usage_priority,
+            pinned_pool_id.as_deref(),
+        )
+        .await
 }
 
 #[cfg(test)]

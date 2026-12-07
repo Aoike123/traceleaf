@@ -1,0 +1,787 @@
+/**
+ * Pure thread selection, workspace resolution, session context builders,
+ * and streaming/preview message state transitions.
+ * Extracted from `useThreadStreaming.ts` (R4 split).
+ */
+import type {
+  CodeProjectGroup,
+  ComboHubRecord,
+  ExecutionTrack,
+  PoolEndpoint,
+  RoleRoute,
+  StudioId,
+  StudioSessionCtx,
+  ThreadNode,
+  ThreadRecord,
+} from '../../contracts/os.ts';
+import {
+  formatBridgeError,
+  getTelemetryOverview,
+  type RuntimeBridgeInfo,
+  type TelemetryOverview,
+  type ThreadSummary,
+  type WorkspaceSummary,
+} from '../../lib/bridge.ts';
+import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
+import {
+  cancelStudioTurn,
+  createStudioThread,
+  fetchThreadHistory,
+  forkThreadWithTree,
+  historyViewToTurnMessages,
+  resolveThreadLineage,
+  sendStudioTurn,
+  steerStudioTurn,
+  switchThreadBranch,
+} from '../../lib/thread-actions.ts';
+import type { AssistantMessage } from '../../shell/right-rail/formatters.ts';
+import { reconcileTurnAckMessages } from '../kernelMessageMapper.ts';
+import { buildExecutionTrack, resolveConfigCascade } from './trackResolution.ts';
+
+export function resolveCodeWorkspaceId(params: {
+  worktreeLabel: string;
+  codeProjects: CodeProjectGroup[];
+  tauriWorkspaces: WorkspaceSummary[];
+  activeThread?: ThreadSummary | ThreadRecord | null;
+}): string | undefined {
+  const matchedGroup = params.codeProjects.find((g) =>
+    g.worktrees.some((wt) => wt.id === params.worktreeLabel),
+  );
+  if (matchedGroup?.workspaceId) return matchedGroup.workspaceId;
+  if (
+    params.activeThread &&
+    params.activeThread.studio_id === 'code' &&
+    (!params.activeThread.isolation_ref || params.activeThread.isolation_ref === params.worktreeLabel)
+  ) {
+    return params.activeThread.workspace_id;
+  }
+  const codeWorkspaces = params.tauriWorkspaces.filter((w) => w.studio_id === 'code');
+  if (codeWorkspaces.length === 1) return codeWorkspaces[0]!.id;
+  return undefined;
+}
+
+export function selectScopedThread<
+  T extends Pick<ThreadSummary, 'id' | 'studio_id' | 'workspace_id' | 'archived' | 'isolation_ref'>,
+>(
+  list: readonly T[],
+  params: {
+    studioId: StudioId;
+    workspaceId?: string;
+    preferredThreadId?: string | null;
+    isolationRef?: string | null;
+    strictWorkspace?: boolean;
+  },
+): T | null {
+  if (params.strictWorkspace && !params.workspaceId) {
+    return null;
+  }
+  const inScope = (thread: T) =>
+    !thread.archived &&
+    thread.studio_id === params.studioId &&
+    (params.workspaceId === undefined || thread.workspace_id === params.workspaceId);
+
+  const preferred = params.preferredThreadId
+    ? list.find((t) => t.id === params.preferredThreadId && inScope(t))
+    : undefined;
+  if (preferred) return preferred;
+
+  if (params.isolationRef) {
+    const exactIsolation = list.find(
+      (t) => inScope(t) && t.isolation_ref === params.isolationRef,
+    );
+    if (exactIsolation) return exactIsolation;
+    if (params.strictWorkspace) return null;
+  }
+
+  return list.find(inScope) ?? null;
+}
+
+export function buildPreviewTurnPair(params: {
+  threadId: string;
+  studioId: StudioId;
+  roleId: string;
+  title: string;
+  text: string;
+  model: string;
+  effort: string;
+  worktree: string;
+  focusLabel?: string;
+  isolationRef?: string | null;
+  parentLeafId?: string | null;
+  baseTurnSeq: number;
+  nowMs?: number;
+}): {
+  userMsg: ThreadTurnMessage;
+  assistantMsg: ThreadTurnMessage;
+  userNode: ThreadNode;
+  assistantNode: ThreadNode;
+} {
+  const now = params.nowMs ?? Date.now();
+  const userNodeId = `node_u_${now.toString(36)}`;
+  const assistantNodeId = `node_a_${(now + 1).toString(36)}`;
+
+  const userMsg: ThreadTurnMessage = {
+    id: userNodeId,
+    threadId: params.threadId,
+    nodeId: userNodeId,
+    role: 'user',
+    text: params.text,
+    workedSteps: [],
+    focusLabel: params.focusLabel,
+    trackLabel: `${params.model || '自适应'} · ${params.effort}`,
+    createdAtMs: now,
+  };
+
+  const assistantReplyText =
+    params.studioId === 'code'
+      ? `已在隔离副本「${params.isolationRef ?? params.worktree}」登记任务指令（预览模式，连接桌面端内核后将实时执行并流式返回工具结果）。`
+      : `已带入${params.focusLabel ? `「${params.focusLabel}」` : '当前项目'}上下文（预览模式，连接桌面端内核后将驱动实时工具执行）。`;
+
+  const assistantMsg: ThreadTurnMessage = {
+    id: assistantNodeId,
+    threadId: params.threadId,
+    nodeId: assistantNodeId,
+    role: 'assistant',
+    text: assistantReplyText,
+    reasoningText: `上下文检查：studio=${params.studioId}，role=${params.roleId}${params.focusLabel ? `，focus=${params.focusLabel}` : ''}。当前为浏览器预览模式。`,
+    workedSteps: [
+      {
+        id: `ws_${now}`,
+        kind: 'reasoning',
+        title: '上下文装载与路由校验',
+        detail: `${params.model || '自适应'} (${params.effort}) · ${params.focusLabel ?? params.title}`,
+        duration_ms: 48,
+        ok: true,
+      },
+    ],
+    trackLabel: `Preview · ${params.model || '自适应'}`,
+    streaming: false,
+    status: 'completed',
+    createdAtMs: now + 1,
+  };
+
+  const userNode: ThreadNode = {
+    id: userNodeId,
+    thread_id: params.threadId,
+    parent_node_id: params.parentLeafId ?? null,
+    turn_seq: params.baseTurnSeq,
+    kind: 'message',
+    payload: { role: 'user', text: params.text, focus_label: params.focusLabel },
+    created_at_ms: now,
+  };
+
+  const assistantNode: ThreadNode = {
+    id: assistantNodeId,
+    thread_id: params.threadId,
+    parent_node_id: userNodeId,
+    turn_seq: params.baseTurnSeq,
+    kind: 'message',
+    payload: {
+      role: 'assistant',
+      text: assistantReplyText,
+      worked_steps: assistantMsg.workedSteps,
+      track_label: assistantMsg.trackLabel,
+    },
+    created_at_ms: now + 1,
+  };
+
+  return { userMsg, assistantMsg, userNode, assistantNode };
+}
+
+export function applyTurnAckToThreads<
+  T extends Pick<ThreadSummary, 'id' | 'status' | 'active_leaf_id' | 'updated_at_ms'>,
+>(list: readonly T[], threadId: string, userNodeId: string, nowMs: number = Date.now()): T[] {
+  return list.map((t) =>
+    t.id === threadId
+      ? {
+          ...t,
+          status: t.status === 'done' || t.status === 'error' ? t.status : 'running',
+          active_leaf_id: t.active_leaf_id ?? userNodeId,
+          updated_at_ms: nowMs,
+        }
+      : t,
+  );
+}
+
+export function applyThreadLeafUpdate<T extends Pick<ThreadSummary, 'id' | 'active_leaf_id'>>(
+  list: readonly T[],
+  threadId: string,
+  leafNodeId: string,
+): T[] {
+  return list.map((t) => (t.id === threadId ? { ...t, active_leaf_id: leafNodeId } : t));
+}
+
+export function applyThreadStatusUpdate<T extends Pick<ThreadSummary, 'id' | 'status'>>(
+  list: readonly T[],
+  threadId: string,
+  status: ThreadRecord['status'],
+): T[] {
+  return list.map((t) => (t.id === threadId ? { ...t, status } : t));
+}
+
+export function applyCancelToMessages(
+  prev: Record<string, ThreadTurnMessage[]>,
+  threadId: string,
+): Record<string, ThreadTurnMessage[]> {
+  return {
+    ...prev,
+    [threadId]: (prev[threadId] ?? []).map((m) =>
+      m.streaming ? { ...m, streaming: false, status: 'cancelled' } : m,
+    ),
+  };
+}
+
+export function appendSteerMessage(
+  prev: Record<string, ThreadTurnMessage[]>,
+  threadId: string,
+  text: string,
+  nowMs: number = Date.now(),
+): Record<string, ThreadTurnMessage[]> {
+  const id = `steer_${nowMs.toString(36)}`;
+  return {
+    ...prev,
+    [threadId]: [
+      ...(prev[threadId] ?? []),
+      {
+        id,
+        threadId,
+        nodeId: id,
+        role: 'user',
+        text: `[实时引导] ${text}`,
+        workedSteps: [],
+        createdAtMs: nowMs,
+      },
+    ],
+  };
+}
+
+export function buildForkedMessagesPrefix(
+  existingMsgs: readonly ThreadTurnMessage[],
+  forkedThreadId: string,
+  fromNodeId: string,
+): ThreadTurnMessage[] {
+  const cutIdx = existingMsgs.findIndex((m) => m.nodeId === fromNodeId || m.id === fromNodeId);
+  return (cutIdx >= 0 ? existingMsgs.slice(0, cutIdx + 1) : existingMsgs).map((m, idx) => ({
+    ...m,
+    id: `${forkedThreadId}_m${idx + 1}`,
+    threadId: forkedThreadId,
+  }));
+}
+
+export function lineageNodesToTurnMessages(lineage: readonly ThreadNode[]): ThreadTurnMessage[] {
+  return lineage.map((n) => ({
+    id: n.id,
+    threadId: n.thread_id,
+    nodeId: n.id,
+    role: n.payload.role,
+    text: n.payload.text,
+    workedSteps: n.payload.worked_steps ?? [],
+    focusLabel: n.payload.focus_label,
+    trackLabel: n.payload.track_label,
+    costUsd: n.payload.cost_usd,
+    tokensSummary: n.payload.tokens_summary,
+    streaming: false,
+    status: 'completed',
+    createdAtMs: n.created_at_ms,
+  }));
+}
+
+export function buildCodeThreadRecord(params: {
+  threadId: string;
+  ctx: StudioSessionCtx;
+  track: ExecutionTrack;
+  fallbackIsolationRef: string | null;
+  nowMs?: number;
+}): ThreadRecord {
+  const now = params.nowMs ?? Date.now();
+  const reqWt =
+    typeof params.ctx.focus_json?.worktree === 'string' && params.ctx.focus_json.worktree.trim()
+      ? params.ctx.focus_json.worktree
+      : null;
+  return {
+    id: params.threadId,
+    workspace_id: params.ctx.workspace_id,
+    studio_id: 'code',
+    parent_thread_id: null,
+    role_id: params.ctx.role_id,
+    title: `Code · ${params.ctx.workspace_id}`,
+    active_leaf_id: null,
+    track: params.track,
+    ext_session_id: null,
+    isolation_ref: reqWt ?? params.fallbackIsolationRef,
+    status: 'idle',
+    archived: false,
+    created_at_ms: now,
+    updated_at_ms: now,
+  };
+}
+
+export function buildCodeSessionCtx(params: {
+  kernelConnected: boolean;
+  codeProjects: readonly CodeProjectGroup[];
+  tauriWorkspaces: readonly WorkspaceSummary[];
+  worktree: string;
+  codeWorkspaceId?: string;
+  activeCodeThread?: Pick<ThreadSummary, 'id' | 'role_id'> | null;
+}): StudioSessionCtx {
+  const grp = params.codeProjects.find((g) => g.worktrees.some((wt) => wt.id === params.worktree));
+  const wt = grp?.worktrees.find((w) => w.id === params.worktree);
+  return {
+    studio_id: 'code',
+    workspace_id: grp?.workspaceId ?? params.codeWorkspaceId ?? '',
+    root_path:
+      wt?.rootPath ??
+      grp?.rootPath ??
+      params.tauriWorkspaces.find((w) => w.studio_id === 'code')?.root_path ??
+      '',
+    thread_id: params.kernelConnected ? (params.activeCodeThread?.id ?? '') : params.worktree,
+    role_id: params.activeCodeThread?.role_id ?? 'rust_architect',
+    focus_json: { worktree: params.worktree },
+  };
+}
+
+export function buildVideoSessionCtx(params: {
+  activeVideoProject: { workspaceId?: string; rootPath?: string };
+  activeVideoThread?: Pick<ThreadSummary, 'id' | 'role_id'> | null;
+  tauriWorkspaces: readonly WorkspaceSummary[];
+  focusSelection: { kind: string; id: string; label: string } | null;
+}): StudioSessionCtx {
+  return {
+    studio_id: 'video',
+    workspace_id: params.activeVideoProject.workspaceId ?? '',
+    root_path:
+      params.activeVideoProject.rootPath ??
+      params.tauriWorkspaces.find((w) => w.id === params.activeVideoProject.workspaceId)
+        ?.root_path ??
+      '',
+    thread_id: params.activeVideoThread?.id ?? '',
+    role_id: params.activeVideoThread?.role_id ?? 'video_director',
+    focus_json: params.focusSelection
+      ? {
+          kind: params.focusSelection.kind,
+          id: params.focusSelection.id,
+          label: params.focusSelection.label,
+        }
+      : null,
+  };
+}
+
+export function toAssistantMessages(list: readonly ThreadTurnMessage[] | undefined): AssistantMessage[] {
+  if (!list) return [];
+  return list.map(
+    ({
+      id,
+      nodeId,
+      turnId,
+      role,
+      text,
+      reasoningText,
+      workedSteps,
+      focusLabel,
+      trackLabel,
+      costUsd,
+      tokensSummary,
+      streaming,
+      status,
+    }) => ({
+      id,
+      nodeId,
+      turnId,
+      role,
+      text,
+      reasoningText,
+      workedSteps,
+      focusLabel,
+      trackLabel,
+      costUsd,
+      tokensSummary,
+      streaming,
+      status,
+    }),
+  );
+}
+
+export interface DispatchTurnDeps {
+  bridge: RuntimeBridgeInfo;
+  endpoints: readonly PoolEndpoint[];
+  roleRoutes: readonly RoleRoute[];
+  comboHubs: readonly ComboHubRecord[];
+  threads: readonly ThreadRecord[];
+  threadNodes: readonly ThreadNode[];
+  tauriWorkspaces: readonly WorkspaceSummary[];
+  tauriThreadsRef: { current: ThreadSummary[] | null };
+  activeThreadIdRef: { current: string | null };
+  activeVideoProjectId: string;
+  activeVideoProjectIdRef: { current: string };
+  model: string;
+  effort: string;
+  worktree: string;
+  setActiveThreadId: (id: string | null) => void;
+  setThreads: (updater: (prev: ThreadRecord[]) => ThreadRecord[]) => void;
+  setThreadNodes: (updater: (prev: ThreadNode[]) => ThreadNode[]) => void;
+  setMessagesByThread: (
+    updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
+  ) => void;
+  setTauriThreads: (
+    updater: (prev: ThreadSummary[] | null) => ThreadSummary[] | null,
+  ) => void;
+  setTauriTelemetry: (next: TelemetryOverview | null) => void;
+  pushMessage: (target: 'ceo' | 'code', text: string) => void;
+}
+
+export interface DispatchTurnInput {
+  target: 'ceo' | 'code';
+  studioId: StudioId;
+  roleId: string;
+  title: string;
+  text: string;
+  focusJson: Record<string, unknown>;
+  focusLabel?: string;
+  preferredThreadId?: string | null;
+  isolationRef?: string | null;
+  workspaceId?: string;
+}
+
+export async function dispatchStudioTurnAction(
+  p: DispatchTurnDeps,
+  req: DispatchTurnInput,
+): Promise<boolean> {
+  const strictWorkspace = req.studioId === 'code';
+  const inScope = (t: ThreadSummary | ThreadRecord) =>
+    !t.archived &&
+    t.studio_id === req.studioId &&
+    (req.workspaceId === undefined || t.workspace_id === req.workspaceId);
+  const activeAtDispatch = p.activeThreadIdRef.current;
+  const activateThread = (threadId: string) => {
+    if (
+      req.workspaceId !== undefined &&
+      (p.activeVideoProjectIdRef.current !== p.activeVideoProjectId ||
+        p.activeThreadIdRef.current !== activeAtDispatch)
+    ) {
+      return;
+    }
+    p.activeThreadIdRef.current = threadId;
+    p.setActiveThreadId(threadId);
+  };
+  const buildTrack = (roleId: string, studioId: StudioId) =>
+    buildExecutionTrack({
+      endpoints: p.endpoints,
+      roleRoutes: p.roleRoutes,
+      roleId,
+      studioId,
+      mode: 'adaptive',
+      model: p.model,
+      effort: p.effort,
+    }).track;
+
+  if (p.bridge.mode !== 'tauri') {
+    const now = Date.now();
+    if (strictWorkspace && !req.workspaceId) {
+      p.pushMessage(req.target, '派发失败: 请先在左侧选择明确的代码工作区');
+      return false;
+    }
+    const matched = selectScopedThread(p.threads, {
+      studioId: req.studioId,
+      workspaceId: req.workspaceId,
+      preferredThreadId: req.preferredThreadId ?? p.activeThreadIdRef.current,
+      isolationRef: req.isolationRef,
+      strictWorkspace,
+    });
+    let threadId = matched?.id ?? null;
+    if (!threadId) {
+      const wsId = req.workspaceId ?? (req.studioId === 'code' ? 'ws_code_meridian' : 'ws_vid_mv');
+      const created = await createStudioThread({
+        workspace_id: wsId,
+        studio_id: req.studioId,
+        role_id: req.roleId,
+        title: req.title,
+        track: buildTrack(req.roleId, req.studioId),
+      });
+      threadId = created.thread_id;
+      p.setThreads((prev) => [
+        {
+          id: threadId!,
+          workspace_id: wsId,
+          studio_id: req.studioId,
+          parent_thread_id: null,
+          role_id: req.roleId,
+          title: req.title,
+          active_leaf_id: null,
+          track: created.track,
+          ext_session_id: null,
+          isolation_ref: req.isolationRef ?? null,
+          status: 'idle',
+          archived: false,
+          created_at_ms: now,
+          updated_at_ms: now,
+        },
+        ...prev,
+      ]);
+    }
+    activateThread(threadId);
+    const pair = buildPreviewTurnPair({
+      threadId,
+      studioId: req.studioId,
+      roleId: req.roleId,
+      title: req.title,
+      text: req.text,
+      model: p.model,
+      effort: p.effort,
+      worktree: p.worktree,
+      focusLabel: req.focusLabel,
+      isolationRef: req.isolationRef,
+      parentLeafId: p.threads.find((t) => t.id === threadId)?.active_leaf_id ?? null,
+      baseTurnSeq: p.threadNodes.length + 1,
+      nowMs: now,
+    });
+    p.setMessagesByThread((prev) => ({
+      ...prev,
+      [threadId!]: [...(prev[threadId!] ?? []), pair.userMsg, pair.assistantMsg],
+    }));
+    p.setThreadNodes((prev) => [...prev, pair.userNode, pair.assistantNode]);
+    p.setThreads((prev) => applyThreadLeafUpdate(prev, threadId!, pair.assistantNode.id));
+    p.pushMessage(req.target, `已在本地会话 ${threadId} 登记 · ${p.model} · ${req.text}`);
+    return true;
+  }
+
+  try {
+    if (strictWorkspace && !req.workspaceId) {
+      throw new Error('请先选择明确的代码工作区后再派发任务，禁止跨项目回退');
+    }
+    const existing = selectScopedThread(p.tauriThreadsRef.current ?? [], {
+      studioId: req.studioId,
+      workspaceId: req.workspaceId,
+      preferredThreadId: req.preferredThreadId ?? p.activeThreadIdRef.current,
+      isolationRef: req.isolationRef,
+      strictWorkspace,
+    });
+    let threadId = existing?.id ?? null;
+    if (!threadId) {
+      const ws =
+        req.workspaceId === undefined
+          ? p.tauriWorkspaces.find((w) => w.studio_id === req.studioId)
+          : p.tauriWorkspaces.find((w) => w.studio_id === req.studioId && w.id === req.workspaceId);
+      if (!ws) {
+        throw new Error(
+          `未找到 ${req.studioId} 工作区 (${req.workspaceId ?? '未指定'})，请先注册工作区后再派发任务`,
+        );
+      }
+      const cascade = resolveConfigCascade({
+        comboHubs: p.comboHubs,
+        endpoints: p.endpoints,
+        roleRoutes: p.roleRoutes,
+        requestedModel: p.model,
+        requestedEffort: p.effort,
+      });
+      const track =
+        cascade.effectiveTrack.track === 'adaptive' && cascade.effectiveTrack.pool_chain.length > 0
+          ? cascade.effectiveTrack
+          : buildTrack(req.roleId, req.studioId);
+      const handle = await createStudioThread({
+        workspace_id: ws.id,
+        studio_id: req.studioId,
+        role_id: req.roleId,
+        title: req.title,
+        track,
+      });
+      threadId = handle.thread_id;
+      const now = Date.now();
+      const createdSummary: ThreadSummary = {
+        id: handle.thread_id,
+        workspace_id: ws.id,
+        studio_id: req.studioId,
+        parent_thread_id: null,
+        role_id: req.roleId,
+        title: req.title,
+        active_leaf_id: handle.active_leaf_id,
+        track: handle.track,
+        ext_session_id: null,
+        isolation_ref: req.isolationRef ?? null,
+        status: 'idle',
+        archived: false,
+        created_at_ms: now,
+        updated_at_ms: now,
+        combo_hub_id: cascade.context.combo_hub_id,
+        usage_priority: cascade.effectiveUsagePriority,
+        pinned_pool_id: cascade.effectivePinnedPoolId,
+      };
+      p.setTauriThreads((prev) => [createdSummary, ...(prev ?? [])]);
+      p.setThreads((prev) => [{ ...createdSummary, studio_id: req.studioId, status: 'idle' }, ...prev]);
+    } else if (!inScope(existing!)) {
+      throw new Error('目标线程不属于当前选中的工作区');
+    }
+    activateThread(threadId);
+    const res = await sendStudioTurn(threadId, { text: req.text, image_paths: [], focus_json: req.focusJson });
+    p.setMessagesByThread((prev) =>
+      reconcileTurnAckMessages(prev, {
+        threadId: res.thread_id,
+        turnId: res.turn_id,
+        userNodeId: res.user_node_id,
+        userText: req.text,
+        focusLabel: req.focusLabel,
+        trackLabel: `${p.model} · ${p.effort}`,
+      }),
+    );
+    p.setTauriThreads((prev) => (prev ? applyTurnAckToThreads(prev, res.thread_id, res.user_node_id) : prev));
+    p.setThreads((prev) => applyTurnAckToThreads(prev, res.thread_id, res.user_node_id));
+    p.pushMessage(req.target, `已派发至内核线程 ${res.thread_id} (Turn #${res.turn_seq}) · ${p.model} · ${req.text}`);
+    void getTelemetryOverview(res.thread_id).then(p.setTauriTelemetry).catch(() => {});
+    return true;
+  } catch (err) {
+    p.pushMessage(req.target, `派发失败: ${formatBridgeError(err)}`);
+    return false;
+  }
+}
+
+export async function forkThreadAction(
+  p: {
+    bridge: RuntimeBridgeInfo;
+    threads: readonly ThreadRecord[];
+    threadNodes: ThreadNode[];
+    messagesByThreadRef: { current: Record<string, ThreadTurnMessage[]> };
+    activeThreadIdRef: { current: string | null };
+    setActiveThreadId: (id: string | null) => void;
+    setThreads: (updater: (prev: ThreadRecord[]) => ThreadRecord[]) => void;
+    setThreadNodes: (updater: (prev: ThreadNode[]) => ThreadNode[]) => void;
+    setBranchLeavesByThread: (
+      updater: (prev: Record<string, string[]>) => Record<string, string[]>,
+    ) => void;
+    setMessagesByThread: (
+      updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
+    ) => void;
+    setTauriThreads: (updater: (prev: ThreadSummary[] | null) => ThreadSummary[] | null) => void;
+    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  },
+  threadId: string,
+  fromNodeId: string,
+  title?: string,
+): Promise<ThreadRecord | null> {
+  const sourceThread = p.threads.find((t) => t.id === threadId);
+  if (!sourceThread) return null;
+  const logTarget: 'ceo' | 'code' = sourceThread.studio_id === 'code' ? 'code' : 'ceo';
+  try {
+    const result = await forkThreadWithTree({ sourceThread, allNodes: p.threadNodes, fromNodeId, title });
+    const forked = result.forkedThread;
+    if (!forked) return null;
+    const prefix = buildForkedMessagesPrefix(p.messagesByThreadRef.current[threadId] ?? [], forked.id, fromNodeId);
+    p.setThreads((prev) => [forked, ...prev]);
+    if (result.clonedNodes?.length) p.setThreadNodes((prev) => [...prev, ...result.clonedNodes!]);
+    p.setMessagesByThread((prev) => ({ ...prev, [forked.id]: prefix }));
+    if (p.bridge.mode === 'tauri') {
+      p.setTauriThreads((prev) => [{ ...forked, status: forked.status }, ...(prev ?? [])]);
+      void fetchThreadHistory(forked.id)
+        .then((view) => {
+          const { nodes, activeMessages, branchLeaves } = historyViewToTurnMessages(view);
+          p.setBranchLeavesByThread((prev) => ({ ...prev, [forked.id]: branchLeaves }));
+          if (nodes.length > 0) p.setThreadNodes((prev) => [...prev.filter((n) => n.thread_id !== forked.id), ...nodes]);
+          if (activeMessages.length > 0) p.setMessagesByThread((prev) => ({ ...prev, [forked.id]: activeMessages }));
+        })
+        .catch(() => {});
+    }
+    p.activeThreadIdRef.current = forked.id;
+    p.setActiveThreadId(forked.id);
+    p.pushMessage(logTarget, `已分叉新对话分支「${forked.title}」(${forked.id})`);
+    return forked;
+  } catch (err) {
+    p.pushMessage(logTarget, `分叉对话失败: ${formatBridgeError(err)}`);
+    return null;
+  }
+}
+
+export async function switchBranchAction(
+  p: {
+    bridge: RuntimeBridgeInfo;
+    threads: readonly ThreadRecord[];
+    threadNodes: readonly ThreadNode[];
+    setThreads: (updater: (prev: ThreadRecord[]) => ThreadRecord[]) => void;
+    setTauriThreads: (updater: (prev: ThreadSummary[] | null) => ThreadSummary[] | null) => void;
+    setBranchLeavesByThread: (
+      updater: (prev: Record<string, string[]>) => Record<string, string[]>,
+    ) => void;
+    setThreadNodes: (updater: (prev: ThreadNode[]) => ThreadNode[]) => void;
+    setMessagesByThread: (
+      updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
+    ) => void;
+    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  },
+  threadId: string,
+  leafNodeId: string,
+): Promise<void> {
+  const logTarget: 'ceo' | 'code' =
+    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ceo';
+  try {
+    const updated = await switchThreadBranch(threadId, leafNodeId);
+    const leaf = updated.active_leaf_id ?? leafNodeId;
+    p.setThreads((prev) => applyThreadLeafUpdate(prev, threadId, leaf));
+    p.setTauriThreads((prev) => (prev ? applyThreadLeafUpdate(prev, threadId, leaf) : prev));
+    if (p.bridge.mode === 'tauri') {
+      const view = await fetchThreadHistory(threadId);
+      const { nodes, activeMessages, branchLeaves } = historyViewToTurnMessages(view);
+      p.setBranchLeavesByThread((prev) => ({ ...prev, [threadId]: branchLeaves }));
+      p.setThreadNodes((prev) => [...prev.filter((n) => n.thread_id !== threadId), ...nodes]);
+      p.setMessagesByThread((prev) => ({ ...prev, [threadId]: activeMessages }));
+    } else {
+      const lineage = resolveThreadLineage(
+        p.threadNodes.filter((n) => n.thread_id === threadId),
+        leafNodeId,
+      );
+      if (lineage.length > 0) {
+        p.setMessagesByThread((prev) => ({ ...prev, [threadId]: lineageNodesToTurnMessages(lineage) }));
+      }
+    }
+    p.pushMessage(logTarget, `已切换线程 ${threadId} 活跃分支`);
+  } catch (err) {
+    p.pushMessage(logTarget, `切换分支失败: ${formatBridgeError(err)}`);
+  }
+}
+
+export async function steerTurnAction(
+  p: {
+    threads: readonly ThreadRecord[];
+    setMessagesByThread: (
+      updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
+    ) => void;
+    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  },
+  threadId: string,
+  text: string,
+): Promise<boolean> {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const logTarget: 'ceo' | 'code' =
+    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ceo';
+  try {
+    await steerStudioTurn(threadId, { source: 'user', text: trimmed });
+    p.setMessagesByThread((prev) => appendSteerMessage(prev, threadId, trimmed));
+    p.pushMessage(logTarget, `已向线程 ${threadId} 发送实时引导: ${trimmed}`);
+    return true;
+  } catch (err) {
+    p.pushMessage(logTarget, `实时引导失败: ${formatBridgeError(err)}`);
+    return false;
+  }
+}
+
+export async function cancelTurnAction(
+  p: {
+    threads: readonly ThreadRecord[];
+    setThreads: (updater: (prev: ThreadRecord[]) => ThreadRecord[]) => void;
+    setTauriThreads: (updater: (prev: ThreadSummary[] | null) => ThreadSummary[] | null) => void;
+    setMessagesByThread: (
+      updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
+    ) => void;
+    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  },
+  threadId: string,
+): Promise<void> {
+  const logTarget: 'ceo' | 'code' =
+    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ceo';
+  try {
+    await cancelStudioTurn(threadId);
+    p.setThreads((prev) => applyThreadStatusUpdate(prev, threadId, 'idle'));
+    p.setTauriThreads((prev) => (prev ? applyThreadStatusUpdate(prev, threadId, 'idle') : prev));
+    p.setMessagesByThread((prev) => applyCancelToMessages(prev, threadId));
+    p.pushMessage(logTarget, `已请求中断线程 ${threadId} 当前轮次`);
+  } catch (err) {
+    p.pushMessage(logTarget, `中断轮次失败: ${formatBridgeError(err)}`);
+  }
+}

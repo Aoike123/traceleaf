@@ -76,6 +76,21 @@ export interface PoolEndpoint {
   auth_invalid_at_ms?: number | null;
   active_permits?: number;
   avg_latency_ms?: number;
+  credential_bound?: boolean;
+  supported_models?: string[];
+  preferred_track?: string | null;
+}
+
+export type ProbeEndpointStatus = 'ok' | 'auth_error' | 'unreachable' | 'cli_missing' | 'info';
+
+export interface ProbeEndpointResult {
+  endpoint_id: string;
+  ok: boolean;
+  status: ProbeEndpointStatus | (string & {});
+  latency_ms: number;
+  http_status: number | null;
+  detected_models: string[];
+  message: string;
 }
 
 export interface RoleRoute {
@@ -98,7 +113,134 @@ export type ExecutionTrack =
       pool_id: string;
       model: string | null;
       reasoning_effort: string | null;
+    }
+  | {
+      track: 'adaptive';
+      pool_chain: string[];
+      model: string | null;
+      reasoning_effort: string | null;
+      preferred_cli_backend?: CliBackend | null;
+      /** @deprecated Compatibility alias until Step 3A-1 updates LivePane/useDerivedTelemetry; use `pool_chain[0]`. */
+      pool_id?: string;
     };
+
+export type EmployeeViewKind = 'code' | 'video';
+export type ParamPriority = 'panel' | 'role' | 'call';
+export type ExecutionBaseline = 'lean' | 'risk_tested' | 'custom';
+
+export type UsagePriority =
+  | { mode: 'matrix' }
+  | { mode: 'pinned'; pool_id: string };
+
+export interface RoleCombinationSlot {
+  role_id: string;
+  label: string;
+  primary_pool_id: string;
+  fallback_pool_ids: string[];
+  model: string | null;
+  reasoning_effort: string | null;
+  tier: string | null;
+  exclusive_group: string | null;
+  priority: number;
+  auto_substitute: boolean;
+  preferred_patterns: string[];
+  lock_model: boolean;
+}
+
+export interface ModelCombinationHub {
+  primary_track: ExecutionTrack | null;
+  step_assignments: RoleCombinationSlot[];
+  param_priority: ParamPriority;
+  usage_priority: UsagePriority;
+}
+
+export interface ComboHubRecord {
+  id: string;
+  name: string;
+  description: string;
+  primary_track: ExecutionTrack | null;
+  step_assignments: RoleCombinationSlot[];
+  param_priority: ParamPriority;
+  is_builtin: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UpsertComboHubRequest {
+  id?: string | null;
+  name: string;
+  description?: string;
+  primary_track?: ExecutionTrack | null;
+  step_assignments?: RoleCombinationSlot[];
+  param_priority?: ParamPriority;
+}
+
+export interface MethodComboBinding {
+  method_id: string;
+  combo_hub_id: string;
+  is_recommended: boolean;
+  sort_order: number;
+}
+
+export interface ResolvedConfigContext {
+  combo_hub_id: string | null;
+  combo_hub_source: 'thread' | 'employee' | 'method' | 'global' | (string & {});
+  usage_priority_source: 'thread' | 'employee' | 'method' | 'global' | (string & {});
+  pinned_account_source: 'thread' | 'employee' | 'method' | 'global' | (string & {});
+  missing_combo_hub: string | null;
+  overrides_applied: string[];
+  substituted_from: string | null;
+  clamped_effort: string | null;
+}
+
+export interface DepartmentRecord {
+  id: string;
+  name: string;
+  description: string;
+  sort_order: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UpsertDepartmentRequest {
+  id?: string | null;
+  name: string;
+  description?: string;
+  sort_order?: number | null;
+}
+
+export interface EmployeeRecord {
+  id: string;
+  department_id: string;
+  name: string;
+  persona_prompt: string;
+  avatar_kind: string;
+  role_id: string;
+  method_id: string | null;
+  combo_hub_id: string | null;
+  model_hub: ModelCombinationHub;
+  workspace_id: string | null;
+  view_kind: EmployeeViewKind;
+  status: 'idle' | 'running' | 'blocked' | (string & {});
+  sort_order: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UpsertEmployeeRequest {
+  id?: string | null;
+  department_id: string;
+  name: string;
+  persona_prompt?: string;
+  avatar_kind?: string;
+  role_id: string;
+  method_id?: string | null;
+  combo_hub_id?: string | null;
+  model_hub?: ModelCombinationHub | null;
+  workspace_id?: string | null;
+  view_kind: EmployeeViewKind;
+  sort_order?: number | null;
+}
 
 export interface WorkspaceRecord {
   id: string;
@@ -125,6 +267,9 @@ export interface ThreadRecord {
   archived: boolean;
   created_at_ms: number;
   updated_at_ms: number;
+  combo_hub_id?: string | null;
+  usage_priority?: UsagePriority;
+  pinned_pool_id?: string | null;
 }
 
 export interface WorkedStep {
@@ -184,7 +329,7 @@ export interface LlmCallTelemetry {
   deliverable_id: string | null;
   workflow_phase: string | null;
   purpose: CallPurpose;
-  track_kind: 'native' | 'external_cli';
+  track_kind: 'native' | 'external_cli' | 'adaptive';
   pool_id: string;
   endpoint_id: string;
   model: string;
@@ -483,8 +628,9 @@ export interface RenderJob {
 
 /* ---------- Cross-Studio Session, Space & Tool Call Contracts ---------- */
 
+/** @deprecated Legacy 8-space union; `'ceo'` member will be removed in Step 3A-1. */
 export type SpaceId =
-  | 'ceo'
+  | /** @deprecated */ 'ceo'
   | 'video'
   | 'code'
   | 'assets'
@@ -635,6 +781,7 @@ export interface DockLineSeed {
   detail: string[];
 }
 
+/** @deprecated Legacy CEO view-model retained until Step 3A-1 removes `stages/ceo/*`. */
 export interface CeoViewData {
   subtitle: string;
   approvals: ApprovalCardSeed[];

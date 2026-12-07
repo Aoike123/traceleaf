@@ -2,20 +2,18 @@ use std::{path::Path, sync::Arc};
 
 use os_core::{OsError, time::now_ms};
 use os_db::{AttentionItem as DbAttentionItem, OsDb};
-use os_governance::{AttentionItem, RoleRoute, SqliteRoleRouteTable, check_account_budget};
+use os_governance::AttentionItem;
 use os_pool::{
-    CodexAccountRegistry, EndpointKind, PoolEndpoint, PoolEndpointStore, ResolvedCliDriver,
+    CodexAccountRegistry, ManagedPoolRouter, PoolEndpoint, QuotaGuardRegistry, ResolvedCliDriver,
 };
-use os_runtime::{
-    DelegationResolveReq, DelegationResolver, DelegationTarget, ExecutionTrack, RuntimeError,
-};
+use os_runtime::{DelegationResolveReq, DelegationResolver, DelegationTarget, RuntimeError};
 use os_studio_sdk::StudioError;
 use os_telemetry::{
     LlmCallTelemetry, MediaJobTelemetry, QuotaWindow, SqliteTelemetryStore, TelemetryStore,
 };
 use studio_code::attention::AttentionPort;
 
-use crate::error::AppError;
+use crate::{config_resolver::resolve_delegation_plan, error::AppError};
 
 pub(crate) fn safe_endpoint_dir_segment(raw: &str) -> String {
     let safe: String = raw
@@ -86,56 +84,31 @@ pub(crate) fn cli_accounts(
 
 pub(crate) struct AppDelegationResolver {
     pub(crate) db: OsDb,
+    pub(crate) pool_router: Arc<ManagedPoolRouter>,
+    pub(crate) quota_guards: Arc<QuotaGuardRegistry>,
 }
 
 #[async_trait::async_trait]
 impl DelegationResolver for AppDelegationResolver {
     async fn resolve(&self, req: &DelegationResolveReq) -> Result<DelegationTarget, RuntimeError> {
         let db = self.db.clone();
+        let pool_router = self.pool_router.clone();
+        let quota_guards = self.quota_guards.clone();
         let req_clone = req.clone();
-        tokio::task::spawn_blocking(move || resolve_delegation_sync(&db, &req_clone))
-            .await
-            .map_err(|e| RuntimeError::Internal(format!("delegation task failed: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            resolve_delegation_sync(&db, &pool_router, &quota_guards, &req_clone)
+        })
+        .await
+        .map_err(|e| RuntimeError::Internal(format!("delegation task failed: {e}")))?
     }
 }
 
 fn resolve_delegation_sync(
     db: &OsDb,
+    pool_router: &ManagedPoolRouter,
+    quota_guards: &QuotaGuardRegistry,
     req: &DelegationResolveReq,
 ) -> Result<DelegationTarget, RuntimeError> {
-    let table = SqliteRoleRouteTable::new(db.clone());
-    let pool_id = if let Some(pool) = &req.pool_id {
-        pool.clone()
-    } else if let Some(RoleRoute {
-        primary_pool_id, ..
-    }) = table
-        .get(&req.role_id, &req.studio_id)
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?
-    {
-        primary_pool_id
-    } else {
-        "api".into()
-    };
-
-    let endpoint = PoolEndpointStore::load_pool(db, &pool_id)
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?
-        .into_iter()
-        .find(|e| e.enabled)
-        .ok_or_else(|| {
-            RuntimeError::Internal(format!("no enabled endpoint in pool `{pool_id}`"))
-        })?;
-
-    if let Some(ResolvedCliDriver {
-        account_id: Some(account_id),
-        ..
-    }) = endpoint.endpoint_kind.resolve_cli_driver()
-    {
-        match check_account_budget(db, &account_id) {
-            Ok(()) | Err(OsError::NotFound(_)) => {}
-            Err(e) => return Err(RuntimeError::Internal(e.to_string())),
-        }
-    }
-
     let workspace = db
         .workspace(&req.workspace_id)
         .map_err(|e| RuntimeError::Internal(e.to_string()))?
@@ -148,40 +121,13 @@ fn resolve_delegation_sync(
         ));
     }
 
-    let track = match endpoint.endpoint_kind {
-        EndpointKind::LlmApi { .. } => ExecutionTrack::Native {
-            pool_id,
-            model: req
-                .model
-                .clone()
-                .or_else(|| endpoint.models.first().cloned())
-                .unwrap_or_else(|| "gpt-5.4".into()),
-            reasoning_effort: req.reasoning_effort.clone(),
-        },
-        EndpointKind::CliOAuth { backend, .. } => ExecutionTrack::ExternalCli {
-            backend,
-            pool_id,
-            model: req.model.clone(),
-            reasoning_effort: req.reasoning_effort.clone(),
-        },
-        EndpointKind::CliDriver { driver_id, .. } => ExecutionTrack::ExternalCli {
-            backend: os_pool::CliBackend::from_driver_id(&driver_id),
-            pool_id,
-            model: req.model.clone(),
-            reasoning_effort: req.reasoning_effort.clone(),
-        },
-        EndpointKind::MediaDriver { .. } => {
-            return Err(RuntimeError::Internal(
-                "delegation requires an LLM or CLI endpoint".into(),
-            ));
-        }
-    };
+    let plan = resolve_delegation_plan(db, Some(pool_router), Some(quota_guards), req)?;
 
     Ok(DelegationTarget {
         studio_id: req.studio_id.clone(),
         workspace_id: req.workspace_id.clone(),
         role_id: req.role_id.clone(),
-        track,
+        track: plan.track,
     })
 }
 

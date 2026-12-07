@@ -1,4 +1,5 @@
 use super::*;
+use crate::VoiceAssetSample;
 use crate::runner::RenderRunner;
 use async_trait::async_trait;
 use std::{
@@ -462,4 +463,433 @@ fn debug_impl_reports_render_limit() {
     let bridge = VideoStudioBridge::new(config(9));
     let text = format!("{bridge:?}");
     assert!(text.contains("render_limit: 2"));
+}
+
+#[derive(Default)]
+struct MockTelemetryStore {
+    media_jobs: Mutex<Vec<os_telemetry::MediaJobTelemetry>>,
+}
+
+#[async_trait]
+impl os_telemetry::TelemetryStore for MockTelemetryStore {
+    async fn record_llm_call(
+        &self,
+        _call: os_telemetry::LlmCallTelemetry,
+    ) -> Result<(), os_core::OsError> {
+        Ok(())
+    }
+
+    async fn record_media_job(
+        &self,
+        job: os_telemetry::MediaJobTelemetry,
+    ) -> Result<(), os_core::OsError> {
+        let mut jobs = self.media_jobs.lock().unwrap();
+        if let Some(existing) = jobs.iter_mut().find(|item| item.job_id == job.job_id) {
+            *existing = job;
+        } else {
+            jobs.push(job);
+        }
+        Ok(())
+    }
+
+    async fn record_quota_observation(
+        &self,
+        _window: os_telemetry::QuotaWindow,
+        _observed_at_ms: i64,
+    ) -> Result<(), os_core::OsError> {
+        Ok(())
+    }
+}
+
+struct MockVoiceResolver {
+    sample: VoiceAssetSample,
+}
+
+#[async_trait]
+impl VoiceAssetResolver for MockVoiceResolver {
+    async fn resolve_voice_timbre(
+        &self,
+        _voice_timbre_id: &str,
+    ) -> Result<VoiceAssetSample, StudioError> {
+        Ok(self.sample.clone())
+    }
+}
+
+fn minimal_pcm_wav(sample_rate: u32, num_samples: u32) -> Vec<u8> {
+    let data_bytes = num_samples * 2;
+    let riff_size = 36 + data_bytes;
+    let byte_rate = sample_rate * 2;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.resize(44 + data_bytes as usize, 0);
+    out
+}
+
+async fn spawn_http_double<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+    F: Fn(&str, &str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let mut total = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    let text = String::from_utf8_lossy(&buf[..total]);
+                    if let Some(hdr_end) = text.find("\r\n\r\n") {
+                        let content_len = text[..hdr_end]
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf[..total]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let (status, content_type, body) = handler(method, path);
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
+                let resp_hdr = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp_hdr.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), task)
+}
+
+#[tokio::test]
+async fn vw_generate_image_downloads_url_atomically_and_records_telemetry() {
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_clone = base_holder.clone();
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
+    let png_for_server = png_bytes.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        if path.ends_with("/images/generations") {
+            let base = base_holder_clone.lock().unwrap().clone();
+            let payload = json!({
+                "id": "img_1",
+                "data": [{ "url": format!("{base}/assets/hero.png") }]
+            });
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&payload).unwrap(),
+            );
+        }
+        if path == "/assets/hero.png" {
+            return (200, "image/png", png_for_server.clone());
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-media-img".into(),
+            pool_id: "pool_media_image".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred-media".into(),
+            models: vec!["gpt-image-1".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]));
+    let telemetry = Arc::new(MockTelemetryStore::default());
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(telemetry.clone())
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_private_http: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let res = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "img-1".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "sunlit harbor",
+                    "output_rel_path": "assets/hero.png",
+                    "model": "gpt-image-1"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.ok);
+    assert_eq!(res.wrote_targets, vec!["assets/hero.png"]);
+    assert_eq!(fs::read(root.join("assets/hero.png")).unwrap(), png_bytes);
+
+    let jobs = telemetry.media_jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].pack, "generation");
+    assert_eq!(jobs[0].status, "completed");
+    assert_eq!(jobs[0].thread_id.as_deref(), Some("thr-1"));
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn vw_synthesize_voice_uses_managed_timbre_real_wav_duration_and_atomic_voice_json() {
+    let wav = minimal_pcm_wav(16_000, 4_000); // exact 0.25s
+    let wav_for_server = wav.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        if path.ends_with("/audio/speech") {
+            return (200, "audio/wav", wav_for_server.clone());
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-media-voice".into(),
+            pool_id: "pool_media_voice".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred-voice".into(),
+            models: vec!["gpt-4o-mini-tts".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]));
+    let telemetry = Arc::new(MockTelemetryStore::default());
+    let resolver = Arc::new(MockVoiceResolver {
+        sample: VoiceAssetSample {
+            mime: "audio/wav".into(),
+            data: minimal_pcm_wav(16_000, 1_600),
+            transcript: Some("reference line".into()),
+            preset_id: None,
+        },
+    });
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(telemetry.clone())
+        .with_voice_resolver(resolver)
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_private_http: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let timbre = format!("m_{}", "a".repeat(32));
+    let voice_doc = json!({
+        "version": 1,
+        "title": "Narration",
+        "voice": timbre,
+        "sentences": [
+            { "id": "s1", "text": "Line one.", "state": "empty" },
+            { "id": "s2", "text": "Line two.", "state": "empty" }
+        ],
+        "audio": Value::Null,
+        "updatedAt": "2026-12-07T00:00:00Z"
+    });
+    fs::write(
+        root.join("narration.voice.json"),
+        serde_json::to_string_pretty(&voice_doc).unwrap(),
+    )
+    .unwrap();
+
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let res1 = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-1".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "narration.voice.json",
+                    "sentence_id": "s1",
+                    "text": "Line one.",
+                    "format": "wav"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res1.ok, "{:?}", res1.content);
+    assert_eq!(res1.content[0]["duration_sec"], json!(0.25));
+
+    let res2 = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-2".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "narration.voice.json",
+                    "sentence_id": "s2",
+                    "text": "Line two.",
+                    "format": "wav"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res2.ok, "{:?}", res2.content);
+
+    let updated: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("narration.voice.json")).unwrap())
+            .unwrap();
+    let f1 = updated["sentences"][0]["audio"]["file"].as_str().unwrap();
+    let f2 = updated["sentences"][1]["audio"]["file"].as_str().unwrap();
+    assert_ne!(f1, f2);
+    assert_eq!(updated["sentences"][0]["state"], json!("ready"));
+    assert_eq!(updated["sentences"][1]["state"], json!("ready"));
+    assert_eq!(updated["sentences"][0]["audio"]["duration"], json!(0.25));
+
+    let jobs = telemetry.media_jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(
+        jobs.iter()
+            .all(|j| j.pack == "voice" && j.status == "completed")
+    );
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn vw_generate_image_fails_closed_on_ambiguous_download_bound_to_thread() {
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_clone = base_holder.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        if path.ends_with("/images/generations") {
+            let base = base_holder_clone.lock().unwrap().clone();
+            let payload = json!({
+                "id": "img_ambig",
+                "data": [{ "url": format!("{base}/assets/broken.png") }]
+            });
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&payload).unwrap(),
+            );
+        }
+        (500, "text/plain", b"upstream error".to_vec())
+    })
+    .await;
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-media-ambig".into(),
+            pool_id: "pool_media_ambig".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred-media".into(),
+            models: vec!["gpt-image-1".into()],
+            weight: 100,
+            max_concurrency: 1,
+            enabled: true,
+        },
+    ]));
+    let telemetry = Arc::new(MockTelemetryStore::default());
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(telemetry.clone())
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_private_http: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let res = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "img-ambig".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "ambiguous",
+                    "output_rel_path": "assets/ambig.png",
+                    "model": "gpt-image-1"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!res.ok);
+    let err = res.content[0]["error"].as_str().unwrap_or_default();
+    assert!(err.contains("500") || err.contains("download"), "{err}");
+    assert!(router.is_pool_fail_closed("pool_media_ambig"));
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    let jobs = telemetry.media_jobs.lock().unwrap();
+    assert_eq!(jobs[0].status, "ambiguous");
+    assert_eq!(jobs[0].thread_id.as_deref(), Some("thr-1"));
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
 }

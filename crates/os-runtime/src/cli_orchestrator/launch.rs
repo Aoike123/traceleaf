@@ -73,30 +73,7 @@ impl CliLaunch {
     pub(super) fn verified_home(&self) -> Result<Option<PathBuf>, RuntimeError> {
         match self.driver.auth_mode {
             CliAuthMode::HostAuth => Ok(None),
-            CliAuthMode::ApiKeyIsolated => {
-                if !self.home.is_absolute()
-                    || self
-                        .home
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                {
-                    return Err(error(
-                        "CLI isolated home must be absolute and traversal-free",
-                    ));
-                }
-                std::fs::create_dir_all(&self.home).map_err(error)?;
-                let home = resolve_real_root(&self.home).map_err(error)?;
-                if home.parent().is_none()
-                    || ["HOME", "USERPROFILE"]
-                        .iter()
-                        .filter_map(std::env::var_os)
-                        .filter_map(|p| resolve_real_root(Path::new(&p)).ok())
-                        .any(|p| p == home)
-                {
-                    return Err(error("CLI API-key home cannot be the host HOME"));
-                }
-                Ok(Some(home))
-            }
+            CliAuthMode::ApiKeyIsolated => verify_probe_home(&self.home).map(Some),
             CliAuthMode::IsolatedHome => {
                 if !self.home.is_absolute()
                     || self
@@ -135,6 +112,34 @@ impl CliLaunch {
             }
         }
     }
+}
+
+/// Validates and creates an isolated CLI home directory for probing or API-key execution.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if `home` is relative, contains `..`, or matches host `HOME`/`USERPROFILE`.
+pub fn verify_probe_home(home: &Path) -> Result<PathBuf, RuntimeError> {
+    if !home.is_absolute()
+        || home
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(error(
+            "CLI isolated home must be absolute and traversal-free",
+        ));
+    }
+    std::fs::create_dir_all(home).map_err(error)?;
+    let resolved = resolve_real_root(home).map_err(error)?;
+    if resolved.parent().is_none()
+        || ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|p| resolve_real_root(Path::new(&p)).ok())
+            .any(|p| p == resolved)
+    {
+        return Err(error("CLI isolated home cannot be the host HOME"));
+    }
+    Ok(resolved)
 }
 
 fn copy_base_env(env: &mut BTreeMap<OsString, OsString>) {

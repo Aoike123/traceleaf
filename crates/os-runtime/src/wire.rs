@@ -78,6 +78,11 @@ pub enum WireError {
         status: u16,
         retry_after_ms: Option<u64>,
     },
+    #[error("upstream quota exhausted")]
+    QuotaExhausted {
+        resets_at_ms: Option<i64>,
+        window: os_pool::QuotaWindowKind,
+    },
     #[error("{0}")]
     Protocol(String),
 }

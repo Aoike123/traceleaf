@@ -9,6 +9,7 @@ mod governance;
 mod json;
 mod ledger;
 mod mcn;
+mod org;
 mod playbooks;
 mod threads;
 pub use json::{row_optional_valid_json, row_valid_json, validate_json, validate_optional_json};
@@ -33,6 +34,8 @@ pub const ASSETS_BROWSER_GUARDRAILS_SQL: &str =
     include_str!("../migrations/0003_assets_browser_guardrails.sql");
 pub const POOL_STRATEGIES_AND_TURN_RECOVERY_SQL: &str =
     include_str!("../migrations/0004_pool_strategies_and_turn_recovery.sql");
+pub const DEPARTMENTS_AND_EMPLOYEES_SQL: &str =
+    include_str!("../migrations/0005_departments_and_employees.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -46,6 +49,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         4,
         "0004_pool_strategies_and_turn_recovery.sql",
         POOL_STRATEGIES_AND_TURN_RECOVERY_SQL,
+    ),
+    (
+        5,
+        "0005_departments_and_employees.sql",
+        DEPARTMENTS_AND_EMPLOYEES_SQL,
     ),
 ];
 

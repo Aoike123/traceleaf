@@ -5,6 +5,7 @@
 //! fallback until `resets_at_ms`, then automatically recovers to the primary
 //! pool without an explicit operator action.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -222,6 +223,92 @@ impl QuotaGuard {
             exhaustions: state.exhaustions,
             window: state.window,
         }
+    }
+}
+
+/// Thread-safe registry of [`QuotaGuard`] instances keyed by `primary_pool_id`.
+#[derive(Clone, Default)]
+pub struct QuotaGuardRegistry {
+    guards: Arc<Mutex<HashMap<String, QuotaGuard>>>,
+}
+
+impl fmt::Debug for QuotaGuardRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guards = lock(&self.guards);
+        f.debug_struct("QuotaGuardRegistry")
+            .field("count", &guards.len())
+            .finish()
+    }
+}
+
+impl QuotaGuardRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &self,
+        primary_pool_id: impl Into<String>,
+        fallback_pool_id: impl Into<String>,
+    ) -> QuotaGuard {
+        let primary = primary_pool_id.into();
+        let fallback = fallback_pool_id.into();
+        let mut guards = lock(&self.guards);
+        if let Some(existing) = guards.get(&primary)
+            && existing.fallback_pool_id() == fallback
+        {
+            return existing.clone();
+        }
+        let guard = QuotaGuard::new(primary.clone(), fallback);
+        guards.insert(primary, guard.clone());
+        guard
+    }
+
+    pub fn get(&self, primary_pool_id: &str) -> Option<QuotaGuard> {
+        lock(&self.guards).get(primary_pool_id).cloned()
+    }
+
+    pub fn get_or_register(
+        &self,
+        primary_pool_id: &str,
+        fallback_pool_id: Option<&str>,
+    ) -> Option<QuotaGuard> {
+        let mut guards = lock(&self.guards);
+        if let Some(existing) = guards.get(primary_pool_id) {
+            return Some(existing.clone());
+        }
+        let fallback = fallback_pool_id.filter(|fb| !fb.trim().is_empty())?;
+        let guard = QuotaGuard::new(primary_pool_id.to_owned(), fallback.to_owned());
+        guards.insert(primary_pool_id.to_owned(), guard.clone());
+        Some(guard)
+    }
+
+    pub fn select_pool(&self, primary_pool_id: &str) -> Option<PoolSelection> {
+        self.get(primary_pool_id).map(|guard| guard.select())
+    }
+
+    pub fn mark_exhausted(
+        &self,
+        primary_pool_id: &str,
+        resets_at_ms: Option<i64>,
+        window: QuotaWindowKind,
+    ) -> Option<PoolSelection> {
+        self.get(primary_pool_id)
+            .map(|guard| guard.mark_exhausted(resets_at_ms, window))
+    }
+
+    pub fn observe_outcome(
+        &self,
+        primary_pool_id: &str,
+        outcome: &EndpointOutcome,
+    ) -> Option<PoolSelection> {
+        self.get(primary_pool_id)
+            .map(|guard| guard.observe_outcome(outcome))
+    }
+
+    pub fn snapshots(&self) -> Vec<QuotaGuardSnapshot> {
+        let guards = lock(&self.guards);
+        guards.values().map(QuotaGuard::snapshot).collect()
     }
 }
 

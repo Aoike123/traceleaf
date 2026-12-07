@@ -235,6 +235,22 @@ pub fn run() {
             commands::list_cleanup_candidates,
             commands::execute_session_cleanup,
             commands::get_quota_cycle_drill,
+            commands::switch_track,
+            commands::probe_pool_endpoint,
+            commands::delete_pool_endpoint,
+            commands::list_recent_media_jobs,
+            commands::list_departments,
+            commands::upsert_department,
+            commands::delete_department,
+            commands::list_employees,
+            commands::upsert_employee,
+            commands::delete_employee,
+            commands::set_employee_method_hub,
+            commands::list_combo_hubs,
+            commands::upsert_combo_hub,
+            commands::delete_combo_hub,
+            commands::link_method_combo_hub,
+            commands::switch_thread_combo_hub,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Meridian desktop shell")

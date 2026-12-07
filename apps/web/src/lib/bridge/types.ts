@@ -5,20 +5,44 @@
 import type {
   ApprovalCardFixture,
   AttentionKind,
+  ComboHubRecord,
   ContextBreakdown,
+  DepartmentRecord,
+  EmployeeRecord,
   EndpointKind,
   ExecutionTrack,
   HistoryFixture,
   HistoryPeriodId,
   LlmCallTelemetry,
+  MediaJobTelemetry,
+  MethodComboBinding,
   OverviewFixture,
   PoolEndpoint,
   QuotaCycleSnapshot,
   RoleRoute,
   StudioId,
+  UsagePriority,
 } from '../../contracts/os.ts';
 
-export type { CliDriverPreset } from '../../contracts/os.ts';
+export type {
+  CliDriverPreset,
+  ComboHubRecord,
+  DepartmentRecord,
+  EmployeeRecord,
+  EmployeeViewKind,
+  ExecutionBaseline,
+  MediaJobTelemetry,
+  MethodComboBinding,
+  ModelCombinationHub,
+  ParamPriority,
+  ProbeEndpointResult,
+  ResolvedConfigContext,
+  RoleCombinationSlot,
+  UpsertComboHubRequest,
+  UpsertDepartmentRequest,
+  UpsertEmployeeRequest,
+  UsagePriority,
+} from '../../contracts/os.ts';
 
 declare global {
   interface Window {
@@ -75,6 +99,9 @@ export interface ThreadSummary {
   archived: boolean;
   created_at_ms: number;
   updated_at_ms: number;
+  combo_hub_id?: string | null;
+  usage_priority?: UsagePriority;
+  pinned_pool_id?: string | null;
 }
 
 export type PoolEndpointView = PoolEndpoint;
@@ -272,6 +299,11 @@ export interface BootstrapState {
   pool_endpoints: PoolEndpointView[];
   role_routes: RoleRouteView[];
   telemetry: TelemetryOverview;
+  departments?: DepartmentRecord[];
+  employees?: EmployeeRecord[];
+  combo_hubs?: ComboHubRecord[];
+  method_combo_bindings?: MethodComboBinding[];
+  recent_media_jobs?: MediaJobTelemetry[];
 }
 
 export interface CeoApprovalCard extends ApprovalCardFixture {
@@ -324,4 +356,9 @@ export const EMPTY_BOOTSTRAP_STATE: BootstrapState = {
   pool_endpoints: [],
   role_routes: [],
   telemetry: EMPTY_TELEMETRY_OVERVIEW,
+  departments: [],
+  employees: [],
+  combo_hubs: [],
+  method_combo_bindings: [],
+  recent_media_jobs: [],
 };

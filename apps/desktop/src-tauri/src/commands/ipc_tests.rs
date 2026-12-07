@@ -74,6 +74,22 @@ impl Ipc {
                 super::list_cleanup_candidates,
                 super::execute_session_cleanup,
                 super::get_quota_cycle_drill,
+                super::switch_track,
+                super::probe_pool_endpoint,
+                super::delete_pool_endpoint,
+                super::list_recent_media_jobs,
+                super::list_departments,
+                super::upsert_department,
+                super::delete_department,
+                super::list_employees,
+                super::upsert_employee,
+                super::delete_employee,
+                super::set_employee_method_hub,
+                super::list_combo_hubs,
+                super::upsert_combo_hub,
+                super::delete_combo_hub,
+                super::link_method_combo_hub,
+                super::switch_thread_combo_hub,
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -1213,6 +1229,183 @@ fn remaining_ipc_commands_cover_bootstrap_attention_assets_methods_guardrails_br
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn ipc_54_through_69_org_combo_hub_track_and_media_jobs_roundtrip() {
+    let state = AppState::in_memory().unwrap();
+    let ipc = Ipc::new(state.clone());
+
+    let boot = ipc.call("get_bootstrap_state", json!({})).unwrap();
+    assert!(!boot["departments"].as_array().unwrap().is_empty());
+    assert!(!boot["employees"].as_array().unwrap().is_empty());
+    assert!(!boot["combo_hubs"].as_array().unwrap().is_empty());
+
+    let dept = ipc
+        .call(
+            "upsert_department",
+            json!({ "request": { "name": "IPC Dept", "description": "test" } }),
+        )
+        .unwrap();
+    let dept_id = dept["id"].as_str().unwrap().to_string();
+
+    let hub = ipc
+        .call(
+            "upsert_combo_hub",
+            json!({
+                "request": {
+                    "name": "IPC Custom Hub",
+                    "description": "adaptive hub",
+                    "primary_track": {
+                        "track": "adaptive",
+                        "pool_chain": ["api"],
+                        "model": "gpt-5.4"
+                    },
+                    "param_priority": "role"
+                }
+            }),
+        )
+        .unwrap();
+    let hub_id = hub["id"].as_str().unwrap().to_string();
+
+    let emp = ipc
+        .call(
+            "upsert_employee",
+            json!({
+                "request": {
+                    "department_id": dept_id,
+                    "name": "IPC Bot",
+                    "role_id": "ipc_custom_role",
+                    "combo_hub_id": hub_id,
+                    "view_kind": "code"
+                }
+            }),
+        )
+        .unwrap();
+    let emp_id = emp["id"].as_str().unwrap().to_string();
+
+    let linked = ipc
+        .call(
+            "link_method_combo_hub",
+            json!({
+                "methodId": VIDEO,
+                "comboHubId": hub_id,
+                "isRecommended": true,
+                "sortOrder": 1
+            }),
+        )
+        .unwrap();
+    assert!(
+        linked
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["method_id"] == VIDEO && b["combo_hub_id"] == hub_id)
+    );
+
+    let updated_emp = ipc
+        .call(
+            "set_employee_method_hub",
+            json!({
+                "employeeId": emp_id,
+                "methodId": VIDEO,
+                "comboHubId": hub_id
+            }),
+        )
+        .unwrap();
+    assert_eq!(updated_emp["method_id"], VIDEO);
+
+    let root = std::env::temp_dir().join(format!("meridian-ipc-54-69-{}", uuid::Uuid::new_v4()));
+    let ws_root = root.join("ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws_id = ipc
+        .call(
+            "register_workspace",
+            json!({ "studioId": "code", "rootPath": ws_root.to_str().unwrap() }),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tid = ipc
+        .call(
+            "create_thread",
+            json!({
+                "spec": {
+                    "workspace_id": ws_id,
+                    "studio_id": "code",
+                    "role_id": "ipc_custom_role",
+                    "title": "Hot switch",
+                    "track": {
+                        "track": "native",
+                        "pool_id": "api",
+                        "model": "gpt-5.4"
+                    }
+                }
+            }),
+        )
+        .unwrap()["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let switched = ipc
+        .call(
+            "switch_thread_combo_hub",
+            json!({
+                "threadId": tid,
+                "comboHubId": hub_id,
+                "persistForEmployeeId": emp_id,
+                "usagePriority": { "mode": "pinned", "pool_id": "api" },
+                "pinnedPoolId": "api"
+            }),
+        )
+        .unwrap();
+    assert_eq!(switched["combo_hub_id"], hub_id);
+    assert_eq!(switched["track"]["track"], "adaptive");
+
+    let switched_track = ipc
+        .call(
+            "switch_track",
+            json!({
+                "threadId": tid,
+                "track": { "track": "native", "pool_id": "api", "model": "gpt-5.4" }
+            }),
+        )
+        .unwrap();
+    assert_eq!(switched_track["track"]["track"], "native");
+
+    let jobs = ipc
+        .call(
+            "list_recent_media_jobs",
+            json!({ "workspaceId": ws_id, "limit": 10 }),
+        )
+        .unwrap();
+    assert!(jobs.as_array().unwrap().is_empty());
+
+    let builtin_hub_id = boot["combo_hubs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["is_builtin"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        ipc.call("delete_combo_hub", json!({ "id": builtin_hub_id }))
+            .unwrap_err()["code"],
+        "invalid_argument"
+    );
+
+    ipc.call("delete_combo_hub", json!({ "id": hub_id }))
+        .unwrap();
+    ipc.call("delete_employee", json!({ "id": emp_id }))
+        .unwrap();
+    ipc.call("delete_department", json!({ "id": dept_id }))
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn ipc_tests_register_every_tauri_command_from_lib_rs() {
     fn extract_commands(src: &str, prefix: &str) -> std::collections::BTreeSet<String> {
@@ -1241,10 +1434,10 @@ fn ipc_tests_register_every_tauri_command_from_lib_rs() {
 
     let prod = extract_commands(include_str!("../lib.rs"), "commands::");
     let tested = extract_commands(include_str!("ipc_tests.rs"), "super::");
-    assert_eq!(prod.len(), 53, "expected 53 production commands in lib.rs");
+    assert_eq!(prod.len(), 69, "expected 69 production commands in lib.rs");
     assert_eq!(
         tested, prod,
-        "ipc_tests.rs must register 53/53 commands from lib.rs"
+        "ipc_tests.rs must register 69/69 commands from lib.rs"
     );
 }
 

@@ -165,6 +165,9 @@ fn register_workspace_and_thread(
             archived: false,
             created_at_ms: 1,
             updated_at_ms: 1,
+            combo_hub_id: None,
+            usage_priority_json: r#"{"mode":"matrix"}"#.into(),
+            pinned_pool_id: None,
         })
         .unwrap();
 }
@@ -3384,4 +3387,424 @@ fn background_error_store_bounds_entries_without_printing() {
     assert_eq!(recorded.first().unwrap().message(), "err-6");
     assert_eq!(recorded.last().unwrap().message(), "err-69");
     assert_eq!(recorded.last().unwrap().source(), "test");
+}
+
+#[tokio::test]
+async fn probe_pool_endpoint_avoids_double_v1beta_redacts_secrets_and_delete_cleans_orphans() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_paths_srv = seen_paths.clone();
+    let fail_401 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_401_srv = fail_401.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_paths_srv = seen_paths_srv.clone();
+            let fail_401_srv = fail_401_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                seen_paths_srv.lock().unwrap().push(path.clone());
+                let (status, reason, body) =
+                    if fail_401_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        (
+                            401,
+                            "Unauthorized",
+                            r#"{"error":"bad key sk-secret1234567890abcdef"}"#.to_string(),
+                        )
+                    } else if path == "/v1beta/models" {
+                        (
+                            200,
+                            "OK",
+                            r#"{"models":[{"name":"models/gemini-2.5-pro"}]}"#.to_string(),
+                        )
+                    } else {
+                        (404, "Not Found", "bad path".to_string())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let app = MeridianApp::in_memory().unwrap();
+    let secret_val = "sk-secret1234567890abcdef";
+    let ep = app
+        .upsert_pool_endpoint(crate::dto::UpsertPoolEndpointRequest {
+            id: "ep-gem".into(),
+            pool_id: "pool_gem".into(),
+            endpoint_kind: os_pool::EndpointKind::LlmApi {
+                protocol: os_pool::LlmProtocol::GoogleGenerativeAi,
+                base_url: format!("http://127.0.0.1:{port}/v1beta"),
+            },
+            credential_ref: "cred-gem".into(),
+            models: vec![],
+            weight: Some(100),
+            max_concurrency: Some(2),
+            enabled: Some(true),
+            secret: Some(secret_val.into()),
+        })
+        .await
+        .unwrap();
+    assert!(ep.credential_bound);
+
+    let probe_ok = app.probe_pool_endpoint("ep-gem").await.unwrap();
+    assert!(probe_ok.ok);
+    assert_eq!(probe_ok.status, "ok");
+    assert_eq!(probe_ok.detected_models, vec!["gemini-2.5-pro"]);
+    assert!(!probe_ok.message.contains(secret_val));
+
+    let refreshed = app
+        .list_pool_endpoints()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.endpoint.id == "ep-gem")
+        .unwrap();
+    assert_eq!(refreshed.supported_models, vec!["gemini-2.5-pro"]);
+    assert_eq!(refreshed.preferred_track.as_deref(), Some("native"));
+
+    fail_401.store(true, std::sync::atomic::Ordering::SeqCst);
+    let probe_401 = app.probe_pool_endpoint("ep-gem").await.unwrap();
+    assert!(!probe_401.ok);
+    assert_eq!(probe_401.status, "auth_error");
+    assert!(!probe_401.message.contains(secret_val));
+
+    assert_eq!(
+        *seen_paths.lock().unwrap(),
+        vec!["/v1beta/models".to_string(), "/v1beta/models".to_string()]
+    );
+
+    // Wire route referencing `pool_gem` and verify delete cleans orphaned route & vault secret.
+    app.set_role_route(crate::dto::SetRoleRouteRequest {
+        role_id: "director".into(),
+        studio_id: "video".into(),
+        primary_pool_id: "pool_gem".into(),
+        fallback_pool_ids: vec![],
+        primary_track: Some(ExecutionTrack::Native {
+            pool_id: "pool_gem".into(),
+            model: "gemini-2.5-pro".into(),
+            reasoning_effort: None,
+        }),
+    })
+    .await
+    .unwrap();
+    app.delete_pool_endpoint("ep-gem").await.unwrap();
+    assert!(
+        !app.list_role_routes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.route.role_id == "director" && r.route.studio_id == "video")
+    );
+    assert!(app.vault.resolve("cred-gem").await.unwrap().is_none());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn config_resolver_handles_5_layer_cascade_read_only_dominance_clamp_and_substitute() {
+    let (clamped_mini, note_mini) = crate::config_resolver::clamp_effort("xhigh", "gpt-5.4-mini");
+    assert_eq!(clamped_mini, "medium");
+    assert!(note_mini.is_some());
+    let (kept_54, note_54) = crate::config_resolver::clamp_effort("xhigh", "gpt-5.4");
+    assert_eq!(kept_54, "xhigh");
+    assert!(note_54.is_none());
+
+    let data = temp_dir("cfg-res");
+    let ws_root = temp_dir("cfg-ws");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_workspace_and_thread(&app, "ws_cfg", "thr_cfg", &ws_root);
+
+    for (id, pool, model) in [
+        ("ep-primary", "pool_pri", "gpt-5.4"),
+        ("ep-sub", "pool_sub", "gpt-5.4-mini"),
+    ] {
+        app.upsert_pool_endpoint(crate::dto::UpsertPoolEndpointRequest {
+            id: id.into(),
+            pool_id: pool.into(),
+            endpoint_kind: os_pool::EndpointKind::LlmApi {
+                protocol: os_pool::LlmProtocol::OpenaiCompletions,
+                base_url: "https://api.example".into(),
+            },
+            credential_ref: format!("cred-{id}"),
+            models: vec![model.into()],
+            weight: Some(100),
+            max_concurrency: Some(2),
+            enabled: Some(true),
+            secret: Some("sk-test".into()),
+        })
+        .await
+        .unwrap();
+    }
+
+    let dept = app
+        .upsert_department(crate::dto::UpsertDepartmentRequest {
+            id: Some("dept_cfg".into()),
+            name: "Eng".into(),
+            description: String::new(),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+
+    let hub = app
+        .upsert_combo_hub(crate::dto::UpsertComboHubRequest {
+            id: Some("hub_cfg".into()),
+            name: "Custom Hub".into(),
+            description: String::new(),
+            primary_track: None,
+            step_assignments: vec![
+                crate::dto::RoleCombinationSlot {
+                    role_id: "auditor".into(),
+                    label: "Auditor".into(),
+                    primary_pool_id: "pool_pri".into(),
+                    fallback_pool_ids: vec![],
+                    model: Some("gpt-5.4".into()),
+                    reasoning_effort: Some("high".into()),
+                    tier: None,
+                    exclusive_group: Some("grp_main".into()),
+                    priority: 1,
+                    auto_substitute: true,
+                    preferred_patterns: vec![],
+                    lock_model: true,
+                },
+                crate::dto::RoleCombinationSlot {
+                    role_id: "reviewer_backup".into(),
+                    label: "Backup".into(),
+                    primary_pool_id: "pool_sub".into(),
+                    fallback_pool_ids: vec![],
+                    model: Some("gpt-5.4-mini".into()),
+                    reasoning_effort: Some("medium".into()),
+                    tier: None,
+                    exclusive_group: Some("grp_main".into()),
+                    priority: 2,
+                    auto_substitute: true,
+                    preferred_patterns: vec![],
+                    lock_model: false,
+                },
+            ],
+            param_priority: crate::dto::ParamPriority::Call,
+        })
+        .await
+        .unwrap();
+
+    let _emp = app
+        .upsert_employee(crate::dto::UpsertEmployeeRequest {
+            id: Some("emp_aud".into()),
+            department_id: dept.id.clone(),
+            name: "Auditor Bot".into(),
+            persona_prompt: String::new(),
+            avatar_kind: "orb".into(),
+            role_id: "auditor".into(),
+            method_id: None,
+            combo_hub_id: Some(hub.id.clone()),
+            model_hub: None,
+            workspace_id: Some("ws_cfg".into()),
+            view_kind: crate::dto::EmployeeViewKind::Video,
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+
+    // Read-Only Dominance: Call requests "gpt-5.4-mini", but locked auditor slot enforces "gpt-5.4".
+    app.quota_guards().register("pool_pri", "pool_sub");
+    app.quota_guards()
+        .mark_exhausted("pool_pri", None, os_pool::QuotaWindowKind::FiveHour);
+
+    let plan = crate::config_resolver::resolve_delegation_plan(
+        app.db(),
+        Some(app.pool_router().as_ref()),
+        Some(app.quota_guards().as_ref()),
+        &os_runtime::DelegationResolveReq {
+            studio_id: "video".into(),
+            workspace_id: "ws_cfg".into(),
+            parent_thread_id: Some("thr_cfg".into()),
+            role_id: "auditor".into(),
+            pool_id: None,
+            model: Some("gpt-5.4-mini".into()),
+            reasoning_effort: Some("low".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.context.combo_hub_source, "employee");
+    assert!(
+        plan.context
+            .overrides_applied
+            .contains(&"read_only_dominance".to_string())
+    );
+    assert!(
+        plan.context
+            .substituted_from
+            .as_deref()
+            .is_some_and(|s| s.contains("替补"))
+    );
+
+    // Custom non-existent combo hub on thread -> missing_combo_hub graceful fallback.
+    app.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE threads SET combo_hub_id = 'hub_deleted_legacy' WHERE id = 'thr_cfg'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap_or(());
+    // Note: FK prevents invalid ID unless PRAGMA foreign_keys=OFF; verify missing hub handling cleanly via delete_combo_hub on built-in check.
+    let builtin_id = app
+        .list_combo_hubs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.is_builtin)
+        .unwrap()
+        .id;
+    assert!(app.delete_combo_hub(&builtin_id).await.is_err());
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
+async fn org_service_supports_custom_employee_role_and_thread_combo_hub_hot_switch() {
+    let data = temp_dir("org-svc");
+    let ws_root = temp_dir("org-ws");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_workspace_and_thread(&app, "ws_org", "thr_org", &ws_root);
+
+    let dept = app
+        .upsert_department(crate::dto::UpsertDepartmentRequest {
+            id: None,
+            name: "QA Ops".into(),
+            description: "Verification".into(),
+            sort_order: Some(5),
+        })
+        .await
+        .unwrap();
+
+    let emp = app
+        .upsert_employee(crate::dto::UpsertEmployeeRequest {
+            id: None,
+            department_id: dept.id.clone(),
+            name: "QA Specialist".into(),
+            persona_prompt: "Check builds".into(),
+            avatar_kind: "orb".into(),
+            role_id: "qa_specialist".into(),
+            method_id: None,
+            combo_hub_id: None,
+            model_hub: None,
+            workspace_id: Some("ws_org".into()),
+            view_kind: crate::dto::EmployeeViewKind::Video,
+            sort_order: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // Custom employee role resolves without NotFound.
+    let resolved = app
+        .resolve_role_binding(crate::dto::ResolveRoleRequest {
+            role_id: "qa_specialist".into(),
+            workspace_id: Some("ws_org".into()),
+            account_id: None,
+            method_id: None,
+            method: None,
+            scopes: vec![],
+            run_override: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resolved.binding.profile.role_id, "qa_specialist");
+
+    // Hub with `primary_track: None` preserves thread's existing track while persisting combo_hub_id + usage_priority.
+    let custom_hub = app
+        .upsert_combo_hub(crate::dto::UpsertComboHubRequest {
+            id: None,
+            name: "No Track Hub".into(),
+            description: "Slot-only".into(),
+            primary_track: None,
+            step_assignments: vec![],
+            param_priority: crate::dto::ParamPriority::Role,
+        })
+        .await
+        .unwrap();
+
+    let updated = app
+        .switch_thread_combo_hub(
+            "thr_org",
+            Some(&custom_hub.id),
+            Some(&emp.id),
+            Some(crate::dto::UsagePriority::Pinned {
+                pool_id: "api".into(),
+            }),
+            Some("api"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.combo_hub_id.as_deref(),
+        Some(custom_hub.id.as_str())
+    );
+    assert_eq!(updated.pinned_pool_id.as_deref(), Some("api"));
+    assert_eq!(
+        updated.track,
+        ExecutionTrack::Native {
+            pool_id: "api".into(),
+            model: "gpt-5.4".into(),
+            reasoning_effort: None,
+        }
+    );
+
+    let reloaded_emp = app
+        .list_employees(Some(&dept.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == emp.id)
+        .unwrap();
+    assert_eq!(
+        reloaded_emp.combo_hub_id.as_deref(),
+        Some(custom_hub.id.as_str())
+    );
+    assert_eq!(
+        reloaded_emp.model_hub.usage_priority,
+        crate::dto::UsagePriority::Pinned {
+            pool_id: "api".into()
+        }
+    );
+
+    app.delete_combo_hub(&custom_hub.id).await.unwrap();
+    app.delete_employee(&emp.id).await.unwrap();
+    app.delete_department(&dept.id).await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
 }

@@ -41,6 +41,19 @@ pub fn lease_keys(tool: &str, args: &Value) -> Vec<String> {
             }
             keys
         }
+        Some(ToolKind::MediaGen) => {
+            let mut keys = Vec::new();
+            if let Some(path) = arg_str_opt(args, "path") {
+                keys.push(format!("video:file:{path}"));
+            }
+            if let Some(out) = arg_str_opt(args, "output_rel_path") {
+                let key = format!("video:file:{out}");
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            keys
+        }
         Some(ToolKind::Render) => match arg_str_opt(args, "output_rel_path") {
             Some(path) => vec![format!("video:export:{path}")],
             None => Vec::new(),

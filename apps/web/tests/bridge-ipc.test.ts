@@ -11,21 +11,37 @@ import {
   buildTauriOverviewFixture,
   convertFileSrc,
   createThread,
+  deleteComboHub,
+  deleteDepartment,
+  deleteEmployee,
+  deletePoolEndpoint,
   deriveTauriCostMetrics,
   detectBridgeMode,
   fetchBootstrapState,
   forkThread,
   getTelemetryOverview,
+  linkMethodComboHub,
   listCliDriverPresets,
+  listComboHubs,
+  listDepartments,
+  listEmployees,
   listPoolStrategies,
+  listRecentMediaJobs,
   mapAttentionToApprovalCards,
+  probePoolEndpoint,
   resolveAttentionItem,
   sendTurn,
+  setEmployeeMethodHub,
   setPoolStrategy,
   setRoleRoute,
   studioCallTool,
   subscribeKernelEvent,
+  switchThreadComboHub,
+  switchTrack,
   togglePoolEndpoint,
+  upsertComboHub,
+  upsertDepartment,
+  upsertEmployee,
   upsertPoolEndpoint,
   listRenderJobs,
   enqueueRender,
@@ -944,8 +960,8 @@ test('forkThread, studioCallTool, convertFileSrc, secret forwarding, pool strate
   });
 });
 
-test('IPC_CONTRACT 3-way parity: bridge covers all 53 Tauri commands and 4 os://* runtime events', () => {
-  const EXPECTED_COMMANDS_53 = [
+test('IPC_CONTRACT 3-way parity: bridge covers all 69 Tauri commands and 4 os://* runtime events', () => {
+  const EXPECTED_COMMANDS_69 = [
     // Core & Governance (33)
     'get_bootstrap_state',
     'list_attention_queue',
@@ -1004,10 +1020,28 @@ test('IPC_CONTRACT 3-way parity: bridge covers all 53 Tauri commands and 4 os://
     'list_cleanup_candidates',
     'execute_session_cleanup',
     'get_quota_cycle_drill',
+    // Group E: Track Switch, Endpoint Probe/Delete & Media Jobs (4: #54-#57)
+    'switch_track',
+    'probe_pool_endpoint',
+    'delete_pool_endpoint',
+    'list_recent_media_jobs',
+    // Group F: Dynamic Departments, Employees & N:M ComboHubs (12: #58-#69)
+    'list_departments',
+    'upsert_department',
+    'delete_department',
+    'list_employees',
+    'upsert_employee',
+    'delete_employee',
+    'set_employee_method_hub',
+    'list_combo_hubs',
+    'upsert_combo_hub',
+    'delete_combo_hub',
+    'link_method_combo_hub',
+    'switch_thread_combo_hub',
   ] as const;
 
-  assert.equal(EXPECTED_COMMANDS_53.length, 53);
-  assert.equal(new Set(EXPECTED_COMMANDS_53).size, 53);
+  assert.equal(EXPECTED_COMMANDS_69.length, 69);
+  assert.equal(new Set(EXPECTED_COMMANDS_69).size, 69);
 
   const testsDir = path.dirname(fileURLToPath(import.meta.url));
   const srcRoot = path.resolve(testsDir, '..', 'src');
@@ -1018,7 +1052,7 @@ test('IPC_CONTRACT 3-way parity: bridge covers all 53 Tauri commands and 4 os://
     .map((file) => fs.readFileSync(path.join(bridgeDir, file), 'utf8'))
     .join('\n');
 
-  for (const cmd of EXPECTED_COMMANDS_53) {
+  for (const cmd of EXPECTED_COMMANDS_69) {
     assert.ok(
       bridgeSource.includes(`'${cmd}'`),
       `bridge/ must invoke registered IPC command '${cmd}'`,
@@ -1045,4 +1079,180 @@ test('IPC_CONTRACT 3-way parity: bridge covers all 53 Tauri commands and 4 os://
       `useTauriKernelSync.ts must subscribe to '${eventName}'`,
     );
   }
+});
+
+test('Commands #54-#69: preview fallbacks & Tauri IPC forwarding for Adaptive track, probes, org & ComboHubs', async () => {
+  // Preview mode checks
+  const depts = await listDepartments();
+  assert.ok(depts.length >= 2);
+  assert.equal(depts.some((d) => d.id === 'ceo'), false);
+
+  const createdDept = await upsertDepartment({ name: '测试部门', description: 'QA' });
+  assert.equal(createdDept.name, '测试部门');
+
+  const createdEmp = await upsertEmployee({
+    department_id: createdDept.id,
+    name: '测试专员',
+    role_id: 'custom_qa',
+    view_kind: 'code',
+  });
+  assert.equal(createdEmp.department_id, createdDept.id);
+  const deptEmployees = await listEmployees(createdDept.id);
+  assert.equal(deptEmployees.some((e) => e.id === createdEmp.id), true);
+
+  const customHub = await upsertComboHub({
+    name: '自定义组合',
+    primary_track: {
+      track: 'adaptive',
+      pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
+      model: 'gpt-6.2-astra',
+      reasoning_effort: 'high',
+    },
+  });
+  const linked = await linkMethodComboHub('code-crud-feature-v1', customHub.id, {
+    isRecommended: true,
+    sortOrder: 2,
+  });
+  assert.ok(linked.some((b) => b.combo_hub_id === customHub.id));
+
+  const updatedEmp = await setEmployeeMethodHub(
+    createdEmp.id,
+    'code-crud-feature-v1',
+    customHub.id,
+  );
+  assert.equal(updatedEmp.combo_hub_id, customHub.id);
+
+  // Built-in ComboHub deletion must reject
+  const allHubs = await listComboHubs();
+  const builtinHub = allHubs.find((h) => h.is_builtin);
+  assert.ok(builtinHub);
+  await assert.rejects(() => deleteComboHub(builtinHub.id), /不可删除/);
+
+  const switchedHubThread = await switchThreadComboHub(
+    'thr_code_wt1',
+    customHub.id,
+    createdEmp.id,
+    { mode: 'pinned', pool_id: 'pool_codex_oauth' },
+    'pool_codex_oauth',
+  );
+  assert.equal(switchedHubThread.combo_hub_id, customHub.id);
+  assert.deepEqual(switchedHubThread.usage_priority, { mode: 'pinned', pool_id: 'pool_codex_oauth' });
+  assert.equal(switchedHubThread.pinned_pool_id, 'pool_codex_oauth');
+
+  const switchedTrackThread = await switchTrack('thr_code_wt1', {
+    track: 'adaptive',
+    pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
+    model: 'gpt-6.2-sol',
+    reasoning_effort: 'high',
+  });
+  assert.equal(switchedTrackThread.track.track, 'adaptive');
+
+  const probe = await probePoolEndpoint('ep_openai_primary');
+  assert.equal(probe.endpoint_id, 'ep_openai_primary');
+  assert.ok(probe.detected_models.length > 0);
+
+  const mediaJobs = await listRecentMediaJobs('ws_vid_mv', 5);
+  assert.ok(mediaJobs.length >= 1);
+
+  await deleteComboHub(customHub.id);
+  await deleteEmployee(createdEmp.id);
+  await deleteDepartment(createdDept.id);
+  await deletePoolEndpoint('ep_nonexistent');
+
+  // Tauri mode IPC forwarding checks
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockTauriInternals(
+    {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        calls.push({ cmd, args });
+        if (cmd === 'switch_track') {
+          return {
+            id: String(args?.threadId),
+            workspace_id: 'ws_1',
+            studio_id: 'code',
+            parent_thread_id: null,
+            role_id: 'rust_architect',
+            title: 'Code',
+            active_leaf_id: null,
+            track: args?.track,
+            ext_session_id: null,
+            isolation_ref: null,
+            status: 'idle',
+            archived: false,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+          } as T;
+        }
+        if (cmd === 'probe_pool_endpoint') {
+          return {
+            endpoint_id: String(args?.endpointId),
+            ok: true,
+            status: 'ok',
+            latency_ms: 42,
+            http_status: 200,
+            detected_models: ['gpt-5.4'],
+            message: 'ok',
+          } as T;
+        }
+        if (cmd === 'delete_pool_endpoint') return undefined as T;
+        if (cmd === 'list_recent_media_jobs') return [] as T;
+        if (cmd === 'switch_thread_combo_hub') {
+          return {
+            id: String(args?.threadId),
+            workspace_id: 'ws_1',
+            studio_id: 'code',
+            parent_thread_id: null,
+            role_id: 'rust_architect',
+            title: 'Code',
+            active_leaf_id: null,
+            track: { track: 'adaptive', pool_chain: ['p1'], model: 'm1', reasoning_effort: 'high' },
+            ext_session_id: null,
+            isolation_ref: null,
+            status: 'idle',
+            archived: false,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            combo_hub_id: args?.comboHubId,
+            usage_priority: args?.usagePriority ?? { mode: 'matrix' },
+            pinned_pool_id: args?.pinnedPoolId ?? null,
+          } as T;
+        }
+        throw new Error(`unexpected command: ${cmd}`);
+      },
+    },
+    async () => {
+      const tr = await switchTrack('thr_t1', {
+        track: 'adaptive',
+        pool_chain: ['p_a', 'p_b'],
+        model: 'm_1',
+        reasoning_effort: 'high',
+      });
+      assert.equal(tr.track.track, 'adaptive');
+      const pr = await probePoolEndpoint('ep_1');
+      assert.equal(pr.ok, true);
+      await deletePoolEndpoint('ep_1');
+      const mj = await listRecentMediaJobs('ws_1', 10);
+      assert.deepEqual(mj, []);
+      const sw = await switchThreadComboHub('thr_t1', 'hub_1', 'emp_1', { mode: 'matrix' }, null);
+      assert.equal(sw.combo_hub_id, 'hub_1');
+    },
+  );
+
+  assert.deepEqual(
+    calls.map((c) => c.cmd),
+    [
+      'switch_track',
+      'probe_pool_endpoint',
+      'delete_pool_endpoint',
+      'list_recent_media_jobs',
+      'switch_thread_combo_hub',
+    ],
+  );
+  assert.deepEqual(calls[4]?.args, {
+    threadId: 'thr_t1',
+    comboHubId: 'hub_1',
+    persistForEmployeeId: 'emp_1',
+    usagePriority: { mode: 'matrix' },
+    pinnedPoolId: null,
+  });
 });

@@ -10,9 +10,12 @@ import type {
   CodeWorktreeAction,
   CodeWorktreeStatus,
   ExecutionTrack,
+  PoolEndpoint,
+  RoleRoute,
   StudioSessionCtx,
   StudioToolCallResult,
 } from '../../../contracts/os.ts';
+import { buildExecutionTrack } from '../../../app/hooks/trackResolution.ts';
 import { createThread, studioCallTool } from '../../../lib/bridge.ts';
 import {
   loadCodeWorkspacesSeed,
@@ -102,7 +105,34 @@ function asStringArray(value: unknown): string[] {
 export interface TauriCodeAdapterOptions {
   defaultTrack?: ExecutionTrack;
   getDefaultTrack?: () => ExecutionTrack;
+  endpoints?: readonly PoolEndpoint[];
+  roleRoutes?: readonly RoleRoute[];
   onThreadCreated?: (threadId: string, ctx: StudioSessionCtx) => void;
+}
+
+export function resolveDefaultCodeTrack(
+  options: TauriCodeAdapterOptions,
+  roleId = 'rust_architect',
+): ExecutionTrack {
+  const fromHook = options.getDefaultTrack?.();
+  if (fromHook) return fromHook;
+  if (options.defaultTrack) return options.defaultTrack;
+  if (options.endpoints && options.endpoints.length > 0) {
+    return buildExecutionTrack({
+      endpoints: options.endpoints,
+      roleRoutes: options.roleRoutes ?? [],
+      roleId,
+      studioId: 'code',
+      mode: 'adaptive',
+      effort: 'high',
+    }).track;
+  }
+  return {
+    track: 'adaptive',
+    pool_chain: [],
+    model: null,
+    reasoning_effort: 'high',
+  };
 }
 
 export class TauriCodeStudioAdapter implements CodeStudioPort {
@@ -128,14 +158,10 @@ export class TauriCodeStudioAdapter implements CodeStudioPort {
     const scopeKey = `${ctx.workspace_id}:${ctx.role_id}:${ctx.root_path}`;
     let pending = this.pendingThreads.get(scopeKey);
     if (!pending) {
-      const track: ExecutionTrack =
-        this.options.getDefaultTrack?.() ??
-        this.options.defaultTrack ?? {
-          track: 'native',
-          pool_id: 'pool_api_sticky',
-          model: 'gpt-5.4',
-          reasoning_effort: 'high',
-        };
+      const track: ExecutionTrack = resolveDefaultCodeTrack(
+        this.options,
+        ctx.role_id || 'rust_architect',
+      );
       pending = createThread({
         workspace_id: ctx.workspace_id,
         studio_id: 'code',

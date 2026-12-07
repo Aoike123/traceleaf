@@ -69,6 +69,9 @@ export function createWorkspacesAndThreads(nowMs: number): {
         archived: false,
         created_at_ms: nowMs - 6 * HOUR,
         updated_at_ms: nowMs - 4 * 60_000,
+        combo_hub_id: 'hub_video_director',
+        usage_priority: { mode: 'matrix' },
+        pinned_pool_id: null,
       },
       {
         id: 'thr_vid_sub_voice',
@@ -85,6 +88,9 @@ export function createWorkspacesAndThreads(nowMs: number): {
         archived: false,
         created_at_ms: nowMs - 2 * HOUR,
         updated_at_ms: nowMs - 60_000,
+        combo_hub_id: 'hub_voice_studio',
+        usage_priority: { mode: 'matrix' },
+        pinned_pool_id: null,
       },
       {
         id: 'thr_code_wt1',
@@ -101,6 +107,9 @@ export function createWorkspacesAndThreads(nowMs: number): {
         archived: false,
         created_at_ms: nowMs - 4 * HOUR,
         updated_at_ms: nowMs - 9 * 60_000,
+        combo_hub_id: 'hub_code_adaptive',
+        usage_priority: { mode: 'matrix' },
+        pinned_pool_id: null,
       },
       {
         id: 'thr_code_wt2',
@@ -117,6 +126,9 @@ export function createWorkspacesAndThreads(nowMs: number): {
         archived: false,
         created_at_ms: nowMs - 90 * 60_000,
         updated_at_ms: nowMs - 15 * 60_000,
+        combo_hub_id: 'hub_code_adaptive',
+        usage_priority: { mode: 'matrix' },
+        pinned_pool_id: null,
       },
     ],
     nodes: [
@@ -287,6 +299,9 @@ export function createPoolEndpointsAndRoutes(): {
         enabled: true,
         active_permits: 2,
         avg_latency_ms: 410,
+        credential_bound: true,
+        supported_models: ['gpt-5.4', 'gpt-5.4-mini'],
+        preferred_track: 'native',
       },
       {
         id: 'ep_anthropic_backup',
@@ -299,6 +314,9 @@ export function createPoolEndpointsAndRoutes(): {
         enabled: true,
         active_permits: 1,
         avg_latency_ms: 520,
+        credential_bound: true,
+        supported_models: ['claude-sonnet-4.6', 'claude-opus-4.6'],
+        preferred_track: 'native',
       },
       {
         id: 'ep_gemini_direct',
@@ -311,6 +329,9 @@ export function createPoolEndpointsAndRoutes(): {
         enabled: true,
         active_permits: 0,
         avg_latency_ms: 330,
+        credential_bound: true,
+        supported_models: ['gemini-3-pro', 'gemini-3-flash'],
+        preferred_track: 'native',
       },
       {
         id: 'ep_codex_acct_1',
@@ -323,6 +344,9 @@ export function createPoolEndpointsAndRoutes(): {
         enabled: true,
         active_permits: 1,
         avg_latency_ms: 590,
+        credential_bound: true,
+        supported_models: ['gpt-6.2-astra', 'gpt-6.2-sol'],
+        preferred_track: 'external_cli',
       },
       {
         id: 'ep_codex_acct_2',
@@ -335,6 +359,9 @@ export function createPoolEndpointsAndRoutes(): {
         enabled: true,
         active_permits: 0,
         avg_latency_ms: 620,
+        credential_bound: true,
+        supported_models: ['gpt-6.2-astra', 'gpt-6.2-sol'],
+        preferred_track: 'external_cli',
       },
       {
         id: 'ep_media_ark',
@@ -347,6 +374,9 @@ export function createPoolEndpointsAndRoutes(): {
         enabled: true,
         active_permits: 0,
         avg_latency_ms: 1450,
+        credential_bound: true,
+        supported_models: ['doubao-seedance-1.5', 'doubao-seedream-3.0'],
+        preferred_track: null,
       },
       {
         id: 'ep_media_minimax',
@@ -359,6 +389,9 @@ export function createPoolEndpointsAndRoutes(): {
         enabled: true,
         active_permits: 1,
         avg_latency_ms: 780,
+        credential_bound: true,
+        supported_models: ['speech-02-hd', 'video-01'],
+        preferred_track: null,
       },
     ],
     roleRoutes: [

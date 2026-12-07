@@ -654,6 +654,7 @@ async fn disabling_auto_substitute_stops_both_tracks_at_the_first_rate_limit() {
     assert_eq!(f.cli.launches.load(Ordering::SeqCst), 1);
 }
 
+mod adaptive_failover;
 mod cli_sessions;
 mod delegation;
 mod native_turns;

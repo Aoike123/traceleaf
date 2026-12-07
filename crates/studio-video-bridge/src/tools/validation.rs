@@ -141,3 +141,36 @@ pub(super) fn validate_render(args: &Value) -> Result<(), String> {
     export_format(args)?;
     Ok(())
 }
+
+pub(super) fn validate_media_gen(args: &Value) -> Result<(), String> {
+    for key in ["duration_sec", "duration_seconds", "fps", "speed"] {
+        if let Some(v) = args.get(key)
+            && !v.as_f64().is_some_and(|n| n > 0.0 && n.is_finite())
+        {
+            return Err(format!("expected positive number for `{key}`"));
+        }
+    }
+    if let Some(opts) = args.get("provider_options") {
+        let obj = opts
+            .as_object()
+            .ok_or_else(|| "expected object for `provider_options`".to_string())?;
+        for forbidden in [
+            "voice_id",
+            "speaker_id",
+            "audio_url",
+            "voice",
+            "speaker",
+            "reference_audio",
+            "ref_audio_url",
+            "voice_sample",
+            "audio_prompt",
+        ] {
+            if obj.contains_key(forbidden) {
+                return Err(format!(
+                    "`provider_options.{forbidden}` is forbidden; use `voice_timbre_id`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}

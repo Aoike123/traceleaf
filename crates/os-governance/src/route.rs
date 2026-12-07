@@ -24,7 +24,8 @@ ON CONFLICT(role_id, studio_id) DO UPDATE SET
         WHEN COALESCE(
             json_extract(role_routes.primary_track_json, '$.pool_id'),
             json_extract(role_routes.primary_track_json, '$.primary_pool_id'),
-            json_extract(role_routes.primary_track_json, '$.track_id')
+            json_extract(role_routes.primary_track_json, '$.track_id'),
+            json_extract(role_routes.primary_track_json, '$.pool_chain[0]')
         ) = ?3
         THEN role_routes.primary_track_json
         ELSE excluded.primary_track_json
@@ -63,15 +64,27 @@ impl SqliteRoleRouteTable {
         primary_track_json: Option<&Value>,
     ) -> Result<(), OsError> {
         validate_route(route)?;
-        if let Some(track) = primary_track_json
-            && track
+        if let Some(track) = primary_track_json {
+            let has_pool_id = track
                 .get("pool_id")
                 .and_then(Value::as_str)
-                .is_none_or(|id| id.trim().is_empty())
-        {
-            return Err(OsError::InvalidArgument(
-                "primary track must contain a non-empty pool_id".into(),
-            ));
+                .is_some_and(|id| !id.trim().is_empty());
+            let has_adaptive_chain = track
+                .get("track")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "adaptive")
+                && track
+                    .get("pool_chain")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty());
+            if !has_pool_id && !has_adaptive_chain {
+                return Err(OsError::InvalidArgument(
+                    "primary track must contain a non-empty pool_id or adaptive pool_chain[0]"
+                        .into(),
+                ));
+            }
         }
         let fallback_chain_json = serde_json::to_string(&route.fallback_pool_ids)
             .map_err(|error| OsError::InvalidArgument(format!("ROLE_ROUTE_FALLBACK: {error}")))?;
@@ -285,6 +298,12 @@ fn parse_primary_track(raw: &str) -> Result<String, OsError> {
             .or_else(|| map.get("primary_pool_id"))
             .or_else(|| map.get("track_id"))
             .and_then(Value::as_str)
+            .or_else(|| {
+                map.get("pool_chain")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+            })
             .map(str::to_string)
             .ok_or_else(|| {
                 OsError::Storage(format!(

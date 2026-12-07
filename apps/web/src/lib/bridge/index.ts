@@ -6,6 +6,7 @@ export {
   cancelTurn,
   convertFileSrc,
   createThread,
+  deletePoolEndpoint,
   detectBridgeMode,
   fetchBootstrapState,
   forkThread,
@@ -16,8 +17,10 @@ export {
   listCliDriverPresets,
   listPoolEndpoints,
   listPoolStrategies,
+  listRecentMediaJobs,
   listRoleRoutes,
   listThreadNodes,
+  probePoolEndpoint,
   registerWorkspace,
   resolveAttentionItem,
   sendTurn,
@@ -27,10 +30,25 @@ export {
   studioCallTool,
   subscribeKernelEvent,
   switchBranch,
+  switchTrack,
   togglePoolEndpoint,
   upsertPoolEndpoint,
   type StudioToolCallInput,
 } from './core.ts';
+export {
+  deleteComboHub,
+  deleteDepartment,
+  deleteEmployee,
+  linkMethodComboHub,
+  listComboHubs,
+  listDepartments,
+  listEmployees,
+  setEmployeeMethodHub,
+  switchThreadComboHub,
+  upsertComboHub,
+  upsertDepartment,
+  upsertEmployee,
+} from './org.ts';
 export * from './playbooks.ts';
 export * from './platform.ts';
 export * from './video.ts';

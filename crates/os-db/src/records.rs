@@ -84,6 +84,9 @@ record! {
     archived: bool,
     created_at_ms: i64,
     updated_at_ms: i64,
+    combo_hub_id: Option<String>,
+    usage_priority_json: String,
+    pinned_pool_id: Option<String>,
 }
 
 record! {
@@ -383,4 +386,65 @@ record! {
     instruction: Option<String>,
     scope_json: Option<String>,
     run_override_json: Option<String>,
+}
+
+record! {
+    Department, departments,
+    id: String,
+    name: String,
+    description: String,
+    sort_order: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+record! {
+    ComboHub, combo_hubs,
+    id: String,
+    name: String,
+    description: String,
+    primary_track_json: String,
+    step_assignments_json: String,
+    param_priority: String,
+    is_builtin: bool,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+record! {
+    Employee, employees,
+    id: String,
+    department_id: String,
+    name: String,
+    persona_prompt: String,
+    avatar_kind: String,
+    role_id: String,
+    method_id: Option<String>,
+    combo_hub_id: Option<String>,
+    model_hub_json: String,
+    workspace_id: Option<String>,
+    view_kind: String,
+    status: String,
+    sort_order: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MethodComboBindingRow {
+    pub method_id: String,
+    pub combo_hub_id: String,
+    pub is_recommended: bool,
+    pub sort_order: i64,
+}
+
+impl MethodComboBindingRow {
+    pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            method_id: row.get("method_id")?,
+            combo_hub_id: row.get("combo_hub_id")?,
+            is_recommended: row.get("is_recommended")?,
+            sort_order: row.get("sort_order")?,
+        })
+    }
 }

@@ -1,6 +1,7 @@
 //! Runtime configuration for studios, workspaces, CLI drivers, and delegation.
 
 use crate::{DelegationPolicy, DelegationResolver, cli_orchestrator};
+use os_pool::QuotaGuardRegistry;
 use os_studio_sdk::StudioPlugin;
 use std::{
     collections::{HashMap, HashSet},
@@ -26,6 +27,8 @@ pub struct RuntimeConfig {
     pub delegation_resolver: Option<Arc<dyn DelegationResolver>>,
     /// Depth and role-allowlist policy enforced on delegation calls.
     pub delegation_policy: DelegationPolicy,
+    /// Optional registry of pool-level quota guards for subscription -> fallback rotation.
+    pub quota_guards: Option<Arc<QuotaGuardRegistry>>,
     /// Base system prompt prepended to every turn's context sections.
     pub system_prompt: String,
     /// Skills SOP section injected into every turn's context.

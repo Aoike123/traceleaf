@@ -214,7 +214,7 @@ fn valid_date(raw: &str) -> bool {
     iso_date(raw) || legacy_date(raw)
 }
 
-fn now_iso() -> String {
+pub(super) fn now_iso() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

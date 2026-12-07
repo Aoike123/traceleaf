@@ -5,6 +5,7 @@
  */
 import type {
   LegacyInventory,
+  MediaJobTelemetry,
   MethodVersion,
   PlaybookRun,
   QaGateReport,
@@ -439,6 +440,38 @@ export interface VideoExportRequest {
   waivedStaleNodeIds?: string[];
 }
 
+export interface MediaImageGenerateRequest {
+  outputRelPath: string;
+  prompt: string;
+  poolId?: string;
+  model?: string;
+  aspectRatio?: string;
+  width?: number;
+  height?: number;
+  referencePaths?: string[];
+  extraArgs?: Record<string, unknown>;
+}
+
+export interface MediaVideoGenerateRequest {
+  outputRelPath: string;
+  prompt: string;
+  poolId?: string;
+  model?: string;
+  durationSec?: number;
+  fps?: number;
+  aspectRatio?: string;
+  referencePaths?: string[];
+  extraArgs?: Record<string, unknown>;
+}
+
+export interface MediaToolGenerationResult {
+  jobId?: string;
+  outputRelPath: string;
+  status: MediaJobTelemetry['status'] | (string & {});
+  message?: string;
+  raw?: Record<string, unknown>;
+}
+
 export interface VideoPortCapabilities {
   fsCrud: boolean;
   compositionWrite: boolean;
@@ -489,6 +522,18 @@ export interface VideoStudioPort {
     path: string,
     sentenceIds?: string[],
   ): Promise<{ supported: boolean; message: string; doc?: VoiceDocument }>;
+  generateImage?(
+    ctx: StudioSessionCtx,
+    req: MediaImageGenerateRequest,
+  ): Promise<MediaToolGenerationResult>;
+  generateVideo?(
+    ctx: StudioSessionCtx,
+    req: MediaVideoGenerateRequest,
+  ): Promise<MediaToolGenerationResult>;
+  listRecentMediaJobs?(
+    workspaceId?: string | null,
+    limit?: number,
+  ): Promise<MediaJobTelemetry[]>;
 
   mutateTree?(ctx: StudioSessionCtx, op: WorkspaceFsOp): Promise<void>;
 

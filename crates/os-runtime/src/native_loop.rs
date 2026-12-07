@@ -4,14 +4,17 @@ use crate::scoped_mcp::WriteLeases;
 use crate::{runtime::Turn, wire::*, *};
 use futures_util::FutureExt;
 use os_pool::{
-    EndpointKind, EndpointKindFilter, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolRouter,
-    RoutingStrategy,
+    EndpointKind, EndpointKindFilter, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolError,
+    PoolRouter, QuotaGuardRegistry, QuotaWindowKind, RoutingStrategy,
 };
 use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult};
 use os_telemetry::TelemetryStore;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -40,6 +43,9 @@ pub(crate) fn acquire_request(
 }
 pub(crate) fn outcome(status: u16, retry_after_ms: Option<u64>) -> Option<EndpointOutcome> {
     match status {
+        401 | 403 => Some(EndpointOutcome::AuthInvalid {
+            reason: format!("HTTP {status}"),
+        }),
         429 => Some(EndpointOutcome::RateLimited { retry_after_ms }),
         500..=599 => Some(EndpointOutcome::ServerError { status }),
         _ => None,
@@ -104,6 +110,11 @@ pub(crate) struct NativeRunRequest<'a> {
     pub(crate) model: &'a str,
     pub(crate) effort: Option<&'a str>,
     pub(crate) auto_substitute: bool,
+    pub(crate) preferred_endpoint_id: Option<&'a str>,
+    pub(crate) initial_excluded: Option<&'a HashSet<String>>,
+    pub(crate) has_written: Arc<AtomicBool>,
+    pub(crate) quota_guards: Option<&'a QuotaGuardRegistry>,
+    pub(crate) adaptive_single_pool: bool,
 }
 
 impl NativeLoopDriver {
@@ -159,7 +170,10 @@ impl NativeLoopDriver {
         }
     }
 
-    pub(crate) async fn run(&self, req: NativeRunRequest<'_>) -> Result<(), RuntimeError> {
+    pub(crate) async fn run_classified(
+        &self,
+        req: NativeRunRequest<'_>,
+    ) -> Result<(), DriverFailure> {
         let NativeRunRequest {
             turn,
             studio,
@@ -169,6 +183,11 @@ impl NativeLoopDriver {
             model,
             effort,
             auto_substitute,
+            preferred_endpoint_id,
+            initial_excluded,
+            has_written,
+            quota_guards,
+            adaptive_single_pool,
         } = req;
         let mut pinned_endpoint_id: Option<String> = None;
         // Tool results and text steers cannot introduce new user images during this turn.
@@ -176,6 +195,7 @@ impl NativeLoopDriver {
             .messages
             .iter()
             .any(|m| matches!(m,CanonicalMessage::User{images,..} if !images.is_empty()));
+        let mut first_attempt = true;
         for step in 0..self.max_steps {
             turn.drain_steers(history);
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
@@ -184,33 +204,62 @@ impl NativeLoopDriver {
                 .into_iter()
                 .filter(|d| turn.allowed(&d.name))
                 .collect();
-            let mut excluded = HashSet::new();
+            let mut excluded = initial_excluded.cloned().unwrap_or_default();
             let mut failed = None;
             let (endpoint_id, output) = loop {
-                let lease = interruptible(
-                    &turn.cancel,
-                    self.pool.acquire(
+                let model_filter = (!model.trim().is_empty()).then_some(model);
+                let preferred = if first_attempt {
+                    preferred_endpoint_id
+                } else {
+                    None
+                };
+                first_attempt = false;
+                let acquire_res = tokio::select! {
+                    biased;
+                    _ = turn.cancel.cancelled() => return Err(DriverFailure::Terminal(error("turn cancelled"))),
+                    res = self.pool.acquire_preferred(
                         acquire_request(
                             pool_id,
-                            Some(model),
+                            model_filter,
                             turn,
                             &excluded,
                             vision,
                             EndpointKindFilter::LlmApi,
                         ),
+                        preferred,
                         turn.cancel.clone(),
-                    ),
-                )
-                .await?;
+                    ) => res,
+                };
+                let lease = match acquire_res {
+                    Ok(lease) => lease,
+                    Err(PoolError::NoHealthyEndpoint(msg))
+                        if adaptive_single_pool
+                            && auto_substitute
+                            && !has_written.load(Ordering::Acquire)
+                            && pinned_endpoint_id.is_none() =>
+                    {
+                        return Err(DriverFailure::Rotatable {
+                            reason: format!("no healthy endpoint in `{msg}`"),
+                            error: error(PoolError::NoHealthyEndpoint(msg)),
+                        });
+                    }
+                    Err(err) => return Err(DriverFailure::Terminal(error(err))),
+                };
                 let ep = &lease.endpoint;
                 if pinned_endpoint_id.as_ref().is_some_and(|id| id != &ep.id) {
-                    return Err(error("cannot change endpoint during a pinned turn"));
+                    return Err(DriverFailure::Terminal(error(
+                        "cannot change endpoint during a pinned turn",
+                    )));
                 }
                 if excluded.contains(&ep.id) {
-                    return Err(error("router returned excluded endpoint"));
+                    return Err(DriverFailure::Terminal(error(
+                        "router returned excluded endpoint",
+                    )));
                 }
                 let EndpointKind::LlmApi { protocol, base_url } = &ep.endpoint_kind else {
-                    return Err(error("native track requires an API endpoint"));
+                    return Err(DriverFailure::Terminal(error(
+                        "native track requires an API endpoint",
+                    )));
                 };
                 if let Some((from, reason)) = failed.take() {
                     turn.failover(from, ep.id.clone(), reason);
@@ -221,13 +270,21 @@ impl NativeLoopDriver {
                         turn.redactor.message(message);
                     }
                 }
+                let effective_model = if model.trim().is_empty() {
+                    ep.models
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "gpt-5.4".into())
+                } else {
+                    model.to_owned()
+                };
                 let sections = turn.sections(&block.guide, &block.state);
                 let system = turn.redactor.text(&sections.transform_context());
                 let req = build_request(
                     protocol,
                     base_url,
                     lease.secret.as_ref().map(|s| s.as_str()),
-                    model,
+                    &effective_model,
                     effort,
                     &system,
                     history,
@@ -235,7 +292,7 @@ impl NativeLoopDriver {
                 )?;
                 let (context, exact) = self.estimator.estimate(&RequestContext {
                     protocol,
-                    model,
+                    model: &effective_model,
                     request: &req.body,
                     sections: &sections,
                 });
@@ -252,7 +309,8 @@ impl NativeLoopDriver {
                 if let Some(u) = &stream.usage {
                     // Each attempted endpoint can independently report billable usage.
                     let key = format!("{}:{}:{step}:{endpoint_id}", turn.ctx.thread_id, turn.id);
-                    let mut call = turn.usage_call(key, "native", pool_id, &endpoint_id, model, u);
+                    let mut call =
+                        turn.usage_call(key, "native", pool_id, &endpoint_id, &effective_model, u);
                     call.context = Some(context);
                     call.ttft_ms = stream.first.map(|d| d.as_millis() as u64);
                     call.stream_duration_ms = stream.duration.map(|d| d.as_millis() as u64);
@@ -263,6 +321,8 @@ impl NativeLoopDriver {
                     call.created_at_ms -= start.elapsed().as_millis() as i64;
                     turn.record_usage(&*self.telemetry, call).await?;
                 }
+                let wrote_already =
+                    has_written.load(Ordering::Acquire) || pinned_endpoint_id.is_some();
                 match stream.output {
                     Ok(output) => {
                         self.pool.report(
@@ -273,31 +333,109 @@ impl NativeLoopDriver {
                         );
                         break (endpoint_id, output);
                     }
+                    Err(WireError::QuotaExhausted {
+                        resets_at_ms,
+                        window,
+                    }) => {
+                        self.pool.report(
+                            &endpoint_id,
+                            EndpointOutcome::QuotaExhausted {
+                                resets_at_ms,
+                                window,
+                            },
+                        );
+                        if let Some(guards) = quota_guards {
+                            guards.mark_exhausted(pool_id, resets_at_ms, window);
+                        }
+                        if !auto_substitute {
+                            return Err(DriverFailure::Terminal(error(
+                                "quota exhausted: automatic substitution disabled",
+                            )));
+                        }
+                        if wrote_already {
+                            return Err(DriverFailure::Terminal(error(
+                                "quota exhausted after studio write; endpoint pinned",
+                            )));
+                        }
+                        if adaptive_single_pool {
+                            return Err(DriverFailure::Rotatable {
+                                reason: "quota exhausted".into(),
+                                error: error("upstream quota exhausted"),
+                            });
+                        }
+                        excluded.insert(endpoint_id.clone());
+                        failed = Some((endpoint_id, "quota exhausted".into()));
+                    }
                     Err(WireError::Http {
                         status,
                         retry_after_ms,
                     }) => {
                         let Some(endpoint_outcome) = outcome(status, retry_after_ms) else {
-                            return Err(error(WireError::Http {
+                            return Err(DriverFailure::Terminal(error(WireError::Http {
                                 status,
                                 retry_after_ms,
-                            }));
+                            })));
                         };
                         self.pool.report(&endpoint_id, endpoint_outcome);
                         if !auto_substitute {
-                            return Err(error(format!(
+                            return Err(DriverFailure::Terminal(error(format!(
                                 "HTTP {status}: automatic substitution disabled"
-                            )));
+                            ))));
                         }
-                        if pinned_endpoint_id.is_some() {
-                            return Err(error(format!(
+                        if wrote_already {
+                            return Err(DriverFailure::Terminal(error(format!(
                                 "HTTP {status} after studio write; endpoint pinned"
-                            )));
+                            ))));
                         }
                         excluded.insert(endpoint_id.clone());
+                        if status == 429
+                            && let Some(guards) = quota_guards
+                        {
+                            let mut check_excluded = excluded.clone();
+                            check_excluded.insert(endpoint_id.clone());
+                            let no_more_in_pool = self
+                                .pool
+                                .resolve_adaptive_candidate(
+                                    &[pool_id.to_owned()],
+                                    None,
+                                    Some(&effective_model),
+                                    &check_excluded,
+                                    None,
+                                    None,
+                                )
+                                .is_err();
+                            if no_more_in_pool {
+                                let resets = retry_after_ms.map(|ms| {
+                                    now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))
+                                });
+                                guards.mark_exhausted(pool_id, resets, QuotaWindowKind::Unknown);
+                            }
+                        }
+                        if adaptive_single_pool {
+                            return Err(DriverFailure::Rotatable {
+                                reason: format!("HTTP {status}"),
+                                error: error(WireError::Http {
+                                    status,
+                                    retry_after_ms,
+                                }),
+                            });
+                        }
                         failed = Some((endpoint_id, format!("HTTP {status}")));
                     }
-                    Err(e) => return Err(error(e)),
+                    Err(WireError::Protocol(msg)) => {
+                        let is_pre_stream = stream.first.is_none();
+                        if !turn.cancel.is_cancelled() && is_pre_stream && !wrote_already {
+                            self.pool
+                                .report(&endpoint_id, EndpointOutcome::ServerError { status: 502 });
+                            if auto_substitute && adaptive_single_pool {
+                                return Err(DriverFailure::Rotatable {
+                                    reason: msg.clone(),
+                                    error: error(WireError::Protocol(msg)),
+                                });
+                            }
+                        }
+                        return Err(DriverFailure::Terminal(error(WireError::Protocol(msg))));
+                    }
                 }
             };
             let StreamOutput {
@@ -315,14 +453,23 @@ impl NativeLoopDriver {
             history.messages.push(assistant);
             let had_tools = !calls.is_empty();
             let mut leases = WriteLeases::new(lease_manager.clone(), &turn.ctx);
-            let batch = run_tools(turn, studio, &mut leases, history, &tools, calls).await;
+            let batch = run_tools(
+                turn,
+                studio,
+                &mut leases,
+                history,
+                &tools,
+                calls,
+                &has_written,
+            )
+            .await;
             leases.release().await?;
             let wrote = batch?;
             if leases.lost_lease.is_cancelled() {
-                return Err(error("studio lease expired"));
+                return Err(DriverFailure::Terminal(error("studio lease expired")));
             }
             if turn.cancel.is_cancelled() {
-                return Err(error("turn cancelled"));
+                return Err(DriverFailure::Terminal(error("turn cancelled")));
             }
             if !had_tools && !turn.drain_steers(history) {
                 return Ok(());
@@ -331,7 +478,7 @@ impl NativeLoopDriver {
                 pinned_endpoint_id = Some(endpoint_id);
             }
         }
-        Err(error("native step limit reached"))
+        Err(DriverFailure::Terminal(error("native step limit reached")))
     }
 }
 
@@ -342,6 +489,7 @@ async fn run_tools(
     history: &mut CanonicalTranscript,
     tools: &[ToolDef],
     calls: Vec<ToolCall>,
+    has_written: &Arc<AtomicBool>,
 ) -> Result<bool, RuntimeError> {
     if calls.is_empty() {
         return Ok(false);
@@ -365,6 +513,7 @@ async fn run_tools(
                 definitions.get(call.name.as_str()).copied(),
                 &call,
                 &mut wrote,
+                has_written,
             );
             std::panic::AssertUnwindSafe(invoke)
                 .catch_unwind()
@@ -387,7 +536,10 @@ async fn run_tools(
             ..Default::default()
         });
         turn.tool_finished(&call, &r, begin);
-        wrote |= !r.wrote_targets.is_empty();
+        if !r.wrote_targets.is_empty() {
+            wrote = true;
+            has_written.store(true, Ordering::Release);
+        }
         history.messages.push(CanonicalMessage::Tool {
             call: turn.redactor.call(&call),
             result: turn.redactor.result(r),
@@ -407,6 +559,7 @@ async fn invoke_tool(
     definition: Option<&ToolDef>,
     call: &ToolCall,
     wrote: &mut bool,
+    has_written: &Arc<AtomicBool>,
 ) -> Result<ToolResult, RuntimeError> {
     if turn.cancel.is_cancelled() {
         return Err(error("turn cancelled"));
@@ -415,6 +568,7 @@ async fn invoke_tool(
     if !def.is_write {
         if matches!(call.name.as_str(), "os_delegate" | "os_delegate_start") {
             *wrote = true;
+            has_written.store(true, Ordering::Release);
         }
         return call_tool_cancellable(studio, &turn.ctx, call, &turn.cancel).await;
     }
@@ -429,5 +583,6 @@ async fn invoke_tool(
         return Err(error("turn cancelled"));
     }
     *wrote = true;
+    has_written.store(true, Ordering::Release);
     call_tool_cancellable(studio, &turn.ctx, call, &turn.cancel).await
 }
