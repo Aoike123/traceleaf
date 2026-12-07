@@ -407,6 +407,11 @@ export function OrgSwitchDrawer() {
               )}
 
               <div className="org-emp-grid">
+                {members.length === 0 && (
+                  <div className="all-clear-line">
+                    <span>该部门暂无数字员工，点击右上角「新建员工」为其配置默认做法与模型组合。</span>
+                  </div>
+                )}
                 {members.map((emp) => {
                   const isActive = wb.activeEmployee?.id === emp.id;
                   const hubLabel = emp.combo_hub_id ? hubNameById.get(emp.combo_hub_id) : null;

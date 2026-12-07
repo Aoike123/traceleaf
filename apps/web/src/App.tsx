@@ -83,11 +83,15 @@ function WorkbenchShell() {
           lang={wb.lang}
           compact={wb.leftCompact}
           activeOverlay={wb.activeOverlay}
+          activeDepartment={wb.activeDepartment}
           activeEmployee={wb.activeEmployee}
           pendingCount={wb.derived.pendingCount}
           kernelConnected={wb.bridge.kernelConnected}
+          bridgeStatus={wb.bridgeStatus}
+          bridgeError={wb.bridgeError}
           onSelectOverlay={wb.setActiveOverlay}
           onToggleCompact={() => wb.setLeftCompact((v) => !v)}
+          onExpandProjectTree={() => wb.setLeftCompact(false)}
           leftSlot={wb.activeOverlay ? null : slots.leftSlot}
         />
 
@@ -107,7 +111,13 @@ function WorkbenchShell() {
       <PendingAttentionDrawer />
 
       <span className="sr-only" aria-live="polite">
-        {wb.bridge.kernelConnected ? 'Tauri 内核已连接' : '预览模式'}
+        {wb.bridgeStatus === 'connected'
+          ? 'Tauri 内核已连接'
+          : wb.bridgeStatus === 'connecting'
+            ? '正在连接 Tauri 内核'
+            : wb.bridgeStatus === 'error'
+              ? `Tauri 内核连接失败：${wb.bridgeError ?? ''}`
+              : '预览模式'}
       </span>
     </div>
   );

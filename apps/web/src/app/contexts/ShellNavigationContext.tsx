@@ -22,6 +22,7 @@ import type {
   RightTabId,
   SpaceId,
   StudioId,
+  UsagePriority,
 } from '../../contracts/os.ts';
 import { getExecutionGuardrails, updateExecutionGuardrails } from '../../lib/bridge/platform.ts';
 import { parseExecutionBaseline, serializeExecutionBaseline } from '../../lib/execution-baseline.ts';
@@ -101,6 +102,10 @@ export interface ShellNavigationContextValue {
   setPreferredTrackMode: Dispatch<
     SetStateAction<{ mode: ExecutionTrack['track']; backend?: CliBackend | null } | null>
   >;
+  pendingComboHubId: string | null;
+  setPendingComboHubId: Dispatch<SetStateAction<string | null>>;
+  pendingUsagePriority: UsagePriority | null;
+  setPendingUsagePriority: Dispatch<SetStateAction<UsagePriority | null>>;
   executionBaseline: ExecutionBaseline;
   setExecutionBaseline: Dispatch<SetStateAction<ExecutionBaseline>>;
   executionBaselineCustomNote: string;
@@ -150,6 +155,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     mode: ExecutionTrack['track'];
     backend?: CliBackend | null;
   } | null>(null);
+  const [pendingComboHubId, setPendingComboHubId] = useState<string | null>(null);
+  const [pendingUsagePriority, setPendingUsagePriority] = useState<UsagePriority | null>(null);
   const [executionBaseline, setExecutionBaselineState] =
     useState<ExecutionBaseline>('risk_tested');
   const [executionBaselineCustomNote, setExecutionBaselineCustomNote] = useState('');
@@ -483,6 +490,10 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setEffort,
       preferredTrackMode,
       setPreferredTrackMode,
+      pendingComboHubId,
+      setPendingComboHubId,
+      pendingUsagePriority,
+      setPendingUsagePriority,
       executionBaseline,
       setExecutionBaseline,
       executionBaselineCustomNote,
@@ -524,6 +535,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       model,
       effort,
       preferredTrackMode,
+      pendingComboHubId,
+      pendingUsagePriority,
       executionBaseline,
       setExecutionBaseline,
       executionBaselineCustomNote,

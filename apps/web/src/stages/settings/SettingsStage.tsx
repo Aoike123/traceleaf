@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import type { Locale } from '../../lib/i18n.ts';
-import { detectBridgeMode } from '../../lib/bridge.ts';
+import { detectBridgeMode, type BridgeStatus } from '../../lib/bridge.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { NavForwardIcon } from '../../shell/Icons.tsx';
 import {
@@ -15,6 +15,8 @@ export interface SettingsStageProps {
   videoAutoCompact: boolean;
   cacheBytes: number;
   kernelConnected: boolean;
+  bridgeStatus?: BridgeStatus;
+  bridgeError?: string;
   onChangeLang: (lang: Locale) => void;
   onToggleLeftCompact: (next: boolean) => void;
   onToggleRightCollapsed: (next: boolean) => void;
@@ -87,6 +89,8 @@ export function SettingsStage({
   videoAutoCompact,
   cacheBytes,
   kernelConnected,
+  bridgeStatus,
+  bridgeError,
   onChangeLang,
   onToggleLeftCompact,
   onToggleRightCollapsed,
@@ -98,6 +102,8 @@ export function SettingsStage({
   const [defaultFps, setDefaultFps] = useState<string>(() => readLocalPref(FPS_KEY, '24'));
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bridgeMode = detectBridgeMode();
+  const effectiveStatus: BridgeStatus =
+    bridgeStatus ?? (kernelConnected ? 'connected' : 'preview');
 
   const handleScroll = () => {
     const container = scrollRef.current;
@@ -224,14 +230,37 @@ export function SettingsStage({
               <div className="settings-group">
                 <div className="ops-line">
                   <span>运行环境</span>
-                  <span className="status-chip">
-                    <span className={`sdot ${kernelConnected ? 'is-ok' : 'is-warn'}`} aria-hidden="true" />
-                    {kernelConnected ? '桌面内核已连接' : '浏览器预览模式'}
+                  <span className="status-chip" title={bridgeError}>
+                    <span
+                      className={`sdot ${
+                        effectiveStatus === 'connected'
+                          ? 'is-ok'
+                          : effectiveStatus === 'error'
+                            ? 'is-crit'
+                            : 'is-warn'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {effectiveStatus === 'connected'
+                      ? '桌面内核已连接'
+                      : effectiveStatus === 'connecting'
+                        ? '正在连接桌面内核…'
+                        : effectiveStatus === 'error'
+                          ? '桌面内核连接失败'
+                          : '浏览器预览模式'}
                   </span>
                 </div>
                 <div className="ops-line">
                   <span>桥接模式</span>
-                  <span className="dim">{bridgeMode.mode === 'tauri' ? 'Tauri 原生通道' : 'Mock 离线沙盒'}</span>
+                  <span className="dim">
+                    {bridgeMode.mode === 'tauri'
+                      ? effectiveStatus === 'connected'
+                        ? 'Tauri 原生通道（已握手）'
+                        : effectiveStatus === 'error'
+                          ? `Tauri 原生通道（初始化异常：${bridgeError ?? '未知'}）`
+                          : 'Tauri 原生通道（等待握手）'
+                      : '[模拟预览] 离线沙盒'}
+                  </span>
                 </div>
                 <button type="button" className="ops-line" onClick={onOpenRightHistory}>
                   <span>本地临时缓存 <span className="dim num">{cacheBytes} MB</span></span>

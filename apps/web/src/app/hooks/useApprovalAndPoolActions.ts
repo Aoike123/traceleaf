@@ -325,7 +325,7 @@ export function useApprovalAndPoolActions({
 
   const handleSwitchThreadComboHub = async (
     threadId: string,
-    comboHubId: string,
+    comboHubId: string | null,
     persistForEmployeeId?: string | null,
     usagePriority?: UsagePriority | null,
     pinnedPoolId?: string | null,
@@ -343,9 +343,12 @@ export function useApprovalAndPoolActions({
           t.id === threadId
             ? {
                 ...t,
+                track: updated.track,
                 combo_hub_id: updated.combo_hub_id,
                 usage_priority: updated.usage_priority,
+                usage_priority_explicit: updated.usage_priority_explicit,
                 pinned_pool_id: updated.pinned_pool_id,
+                missing_combo_hub: updated.missing_combo_hub ?? null,
               }
             : t,
         ),
@@ -356,7 +359,16 @@ export function useApprovalAndPoolActions({
       if (persistForEmployeeId) {
         setEmployees((prev) =>
           prev.map((e) =>
-            e.id === persistForEmployeeId ? { ...e, combo_hub_id: comboHubId } : e,
+            e.id === persistForEmployeeId
+              ? {
+                  ...e,
+                  combo_hub_id: comboHubId,
+                  missing_combo_hub: null,
+                  ...(usagePriority
+                    ? { model_hub: { ...e.model_hub, usage_priority: usagePriority } }
+                    : {}),
+                }
+              : e,
           ),
         );
       }

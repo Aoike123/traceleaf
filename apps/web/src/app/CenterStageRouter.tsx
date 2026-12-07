@@ -106,6 +106,7 @@ export function CenterStageRouter() {
                 strategies={ops.poolStrategies}
                 cliPresets={ops.cliPresets}
                 mediaDriverDescriptors={ops.mediaDriverDescriptors}
+                bridgeStatus={ops.bridgeStatus}
                 onToggleEndpoint={actions.handleToggleEndpoint}
                 onDeleteEndpoint={actions.handleDeleteEndpoint}
                 onProbeEndpoint={actions.handleProbeEndpoint}
@@ -123,6 +124,8 @@ export function CenterStageRouter() {
                 videoAutoCompact={nav.videoAutoCompact}
                 cacheBytes={derived.cacheBytes}
                 kernelConnected={ops.bridge.kernelConnected}
+                bridgeStatus={ops.bridgeStatus}
+                bridgeError={ops.bridgeError}
                 onChangeLang={nav.setLang}
                 onToggleLeftCompact={nav.setLeftCompact}
                 onToggleRightCollapsed={nav.setRightCollapsed}

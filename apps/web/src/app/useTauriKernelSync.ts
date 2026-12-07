@@ -33,6 +33,7 @@ import {
   listPoolStrategies,
   listRecentMediaJobs,
   subscribeKernelEvent,
+  type BridgeStatus,
   type RuntimeBridgeInfo,
   type RuntimeEvent,
   type TelemetryOverview,
@@ -91,6 +92,8 @@ export interface UseTauriKernelSyncParams {
   setBootstrapCliPresets?: Dispatch<SetStateAction<CliDriverPreset[] | undefined>>;
   setResolvedApprovals: Dispatch<SetStateAction<Record<string, string>>>;
   setOperationsRevision: Dispatch<SetStateAction<number>>;
+  setBridgeStatus?: Dispatch<SetStateAction<BridgeStatus>>;
+  setBridgeError?: Dispatch<SetStateAction<string | undefined>>;
   setOpsLog: Dispatch<SetStateAction<string[]>>;
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }
@@ -124,6 +127,8 @@ export function useTauriKernelSync({
   setBootstrapCliPresets,
   setResolvedApprovals,
   setOperationsRevision,
+  setBridgeStatus,
+  setBridgeError,
   setOpsLog,
   setCodeLog,
 }: UseTauriKernelSyncParams) {
@@ -158,14 +163,22 @@ export function useTauriKernelSync({
   }, [activeThreadId, bridge.mode, setBranchLeavesByThread, setMessagesByThread, setThreadNodes]);
 
   useEffect(() => {
-    if (bridge.mode !== 'tauri') return;
+    if (bridge.mode !== 'tauri') {
+      setBridgeStatus?.('preview');
+      setBridgeError?.(undefined);
+      return;
+    }
 
     let cancelled = false;
+    setBridgeStatus?.('connecting');
+    setBridgeError?.(undefined);
 
     const hydrateBootstrap = () =>
       Promise.all([fetchBootstrapState(), listPoolStrategies().catch(() => ({}))])
         .then(([boot, strategies]) => {
           if (cancelled) return;
+          setBridgeStatus?.('connected');
+          setBridgeError?.(undefined);
           setTauriTelemetry(boot.telemetry);
           setTauriThreads(boot.threads);
           setThreads(boot.threads.map(toThreadRecord));
@@ -212,10 +225,13 @@ export function useTauriKernelSync({
         })
         .catch((err) => {
           if (!cancelled) {
+            const msg = formatBridgeError(err);
+            setBridgeStatus?.('error');
+            setBridgeError?.(msg);
             const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
             setOpsLog((prev) => [
               ...prev,
-              `${stamp} · Tauri 初始化拉取失败: ${formatBridgeError(err)}`,
+              `${stamp} · Tauri 初始化拉取失败: ${msg}`,
             ]);
           }
         });
@@ -581,6 +597,8 @@ export function useTauriKernelSync({
     setBootstrapCliPresets,
     setResolvedApprovals,
     setOperationsRevision,
+    setBridgeStatus,
+    setBridgeError,
     setOpsLog,
     setCodeLog,
   ]);

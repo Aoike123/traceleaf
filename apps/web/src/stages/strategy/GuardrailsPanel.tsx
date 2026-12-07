@@ -115,7 +115,7 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
   return (
     <div className="detail-stream-col">
       <div className="stage-toolbar">
-        <span className="gate-caption">修改后立即全局生效</span>
+        <span className="gate-caption">全局默认护栏（单会话可通过编辑器局部覆盖）</span>
         <div className="inline-form">
           {saving && <span className="dim" role="status">正在保存…</span>}
           {saveStatus === 'saved' && !saving && (
@@ -219,7 +219,7 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
                       <span className="dim" style={{ fontSize: 12 }}>自定义基线说明</span>
                       <button
                         type="button"
-                        className="quiet-btn"
+                        className="btn-ghost is-compact"
                         disabled={saving || !(customBaselineDraft ?? parsedBaseline.customNote)}
                         onClick={() => {
                           setCustomBaselineDraft(null);

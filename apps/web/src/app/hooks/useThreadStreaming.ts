@@ -16,6 +16,7 @@ import type {
   StudioSessionCtx,
   ThreadNode,
   ThreadRecord,
+  UsagePriority,
 } from '../../contracts/os.ts';
 import type { VideoFocusSelection } from '../../contracts/video-studio.ts';
 import {
@@ -70,6 +71,9 @@ export interface UseThreadStreamingParams {
   methodComboBindings?: MethodComboBinding[];
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
+  pendingComboHubId?: string | null;
+  pendingUsagePriority?: UsagePriority | null;
+  onClearPendingThreadOverrides?: () => void;
   executionBaseline?: ExecutionBaseline;
   threads: ThreadRecord[];
   setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;

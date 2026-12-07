@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -13,6 +14,7 @@ import type {
   ContextBreakdown,
   DepartmentRecord,
   EmployeeRecord,
+  ExecutionTrack,
   LlmCallTelemetry,
   PlaybookLaunchRequest,
   ProfileTierId,
@@ -84,6 +86,7 @@ export interface KernelSessionContextValue {
   availableModels: string[];
   activeThread: ThreadRecord | null;
   activeCascade: ResolvedCascadeResult;
+  inheritedCascade: ResolvedCascadeResult;
   codeMessages: ThreadTurnMessage[];
   codeSessionCtx: StudioSessionCtx;
   videoSessionCtx: StudioSessionCtx;
@@ -206,6 +209,8 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setBootstrapCliPresets: ops.setBootstrapCliPresets,
     setResolvedApprovals: ops.setResolvedApprovals,
     setOperationsRevision: ops.refreshOperations,
+    setBridgeStatus: ops.setBridgeStatus,
+    setBridgeError: ops.setBridgeError,
     setOpsLog: ops.setOpsLog,
     setCodeLog: ops.setCodeLog,
   });
@@ -217,10 +222,23 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const clearPendingThreadOverrides = useCallback(() => {
+    nav.setPendingComboHubId(null);
+    nav.setPendingUsagePriority(null);
+  }, [nav]);
+
+  useEffect(() => {
+    nav.setPendingComboHubId(null);
+    nav.setPendingUsagePriority(null);
+  }, [activeEmployee?.id, nav.setPendingComboHubId, nav.setPendingUsagePriority]);
+
   const baseActions = useWorkbenchActions({
     ...ops,
     activeEmployee,
     preferredTrackMode: nav.preferredTrackMode,
+    pendingComboHubId: nav.pendingComboHubId,
+    pendingUsagePriority: nav.pendingUsagePriority,
+    onClearPendingThreadOverrides: clearPendingThreadOverrides,
     executionBaseline: nav.executionBaseline,
     threads,
     setThreads,
@@ -281,10 +299,59 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     return nav.space === 'video' ? derived.activeVideoThread : derived.activeCodeThread;
   }, [activeThreadId, derived.activeCodeThread, derived.activeVideoThread, nav.space, threads]);
 
+  const cascadeThreadInput = useMemo(() => {
+    if (activeThread) return activeThread;
+    if (nav.pendingComboHubId || nav.pendingUsagePriority) {
+      return {
+        role_id: activeEmployee?.role_id ?? 'rust_architect',
+        studio_id: activeEmployee?.view_kind ?? nav.lastStudio,
+        combo_hub_id: nav.pendingComboHubId,
+        usage_priority: nav.pendingUsagePriority ?? undefined,
+        usage_priority_explicit: Boolean(nav.pendingUsagePriority),
+        pinned_pool_id:
+          nav.pendingUsagePriority?.mode === 'pinned'
+            ? nav.pendingUsagePriority.pool_id
+            : null,
+        track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null } as ExecutionTrack,
+      };
+    }
+    return null;
+  }, [
+    activeEmployee?.role_id,
+    activeEmployee?.view_kind,
+    activeThread,
+    nav.lastStudio,
+    nav.pendingComboHubId,
+    nav.pendingUsagePriority,
+  ]);
+
+  const inheritedCascade = useMemo<ResolvedCascadeResult>(
+    () =>
+      resolveConfigCascade({
+        thread: null,
+        employee: activeEmployee,
+        methodId: activeEmployee?.method_id ?? derived.currentRun?.method_id ?? null,
+        comboHubs: ops.comboHubs,
+        methodComboBindings: ops.methodComboBindings,
+        endpoints: ops.endpoints,
+        roleRoutes: ops.roleRoutes,
+        globalExecutionBaseline: nav.executionBaseline,
+      }),
+    [
+      activeEmployee,
+      derived.currentRun?.method_id,
+      nav.executionBaseline,
+      ops.comboHubs,
+      ops.endpoints,
+      ops.methodComboBindings,
+      ops.roleRoutes,
+    ],
+  );
+
   const activeCascade = useMemo<ResolvedCascadeResult>(
     () =>
       resolveConfigCascade({
-        thread: activeThread,
+        thread: cascadeThreadInput,
         employee: activeEmployee,
         methodId: activeEmployee?.method_id ?? derived.currentRun?.method_id ?? null,
         comboHubs: ops.comboHubs,
@@ -297,7 +364,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
       }),
     [
       activeEmployee,
-      activeThread,
+      cascadeThreadInput,
       derived.currentRun?.method_id,
       nav.effort,
       nav.executionBaseline,
@@ -379,9 +446,10 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     availableModels,
     activeThread,
     activeCascade,
+    inheritedCascade,
     actions: baseActions,
     derived,
-  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, selectEmployee, tauriThreads, threads, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
+  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, inheritedCascade, selectEmployee, tauriThreads, threads, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
 
   return <KernelSessionContext.Provider value={value}>{children}</KernelSessionContext.Provider>;
 }

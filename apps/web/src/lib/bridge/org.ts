@@ -424,6 +424,20 @@ export function switchThreadComboHub(
               };
       } else if (hub?.primary_track) {
         thread.track = structuredClone(hub.primary_track);
+      } else if (cleanHubId === null) {
+        const ownerEmp =
+          emp ??
+          (thread.employee_id
+            ? state.employees.find((e) => e.id === thread.employee_id)
+            : undefined);
+        const inheritedHub = ownerEmp?.combo_hub_id
+          ? state.comboHubs.find((h) => h.id === ownerEmp.combo_hub_id)
+          : undefined;
+        if (inheritedHub?.primary_track) {
+          thread.track = structuredClone(inheritedHub.primary_track);
+        } else if (ownerEmp?.model_hub?.primary_track) {
+          thread.track = structuredClone(ownerEmp.model_hub.primary_track);
+        }
       }
       thread.updated_at_ms = now;
 

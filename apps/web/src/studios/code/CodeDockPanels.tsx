@@ -122,7 +122,7 @@ export function CodeDockPanels({
               </button>
               <button
                 type="button"
-                className="btn-xs"
+                className="btn-inst is-compact"
                 disabled={worktreeBusy}
                 onClick={onMergeCheck}
               >
@@ -180,7 +180,7 @@ export function CodeDockPanels({
                       <>
                         <button
                           type="button"
-                          className="btn-danger"
+                          className="btn-danger is-compact"
                           disabled={reverted || isBusy}
                           onClick={() => {
                             setConfirmRevertPath(null);
@@ -200,7 +200,7 @@ export function CodeDockPanels({
                     ) : (
                       <button
                         type="button"
-                        className="btn-xs"
+                        className="btn-ghost is-compact"
                         disabled={reverted || isBusy}
                         onClick={() => setConfirmRevertPath(diff.file_path)}
                       >
@@ -298,7 +298,7 @@ export function CodeDockPanels({
               <div className="error-banner" role="alert" style={{ marginBottom: 6 }}>
                 <span>{ptyError}</span>
                 {lastPty && (
-                  <button type="button" className="btn-xs" onClick={() => onRunShell(lastPty.command)}>
+                  <button type="button" className="btn-inst is-compact" onClick={() => onRunShell(lastPty.command)}>
                     重试上一命令
                   </button>
                 )}
@@ -324,7 +324,7 @@ export function CodeDockPanels({
               />
               <button
                 type="submit"
-                className="btn-xs"
+                className="btn-ink is-compact"
                 disabled={ptyRunning || !ptyInput.trim()}
               >
                 {ptyRunning ? '执行中…' : '运行命令'}

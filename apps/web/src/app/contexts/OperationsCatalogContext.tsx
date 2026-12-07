@@ -40,11 +40,13 @@ import type {
 } from '../../contracts/os.ts';
 import {
   detectBridgeMode,
+  detectBridgeStatus,
   listAccounts,
   listAttentionQueue,
   listCliDriverPresets,
   listRoleProfiles,
   listUnifiedMethods,
+  type BridgeStatus,
   type RuntimeBridgeInfo,
   type WorkspaceSummary,
 } from '../../lib/bridge.ts';
@@ -61,6 +63,10 @@ import { useBridgeQuery } from '../../lib/use-playbooks.ts';
 
 export interface OperationsCatalogContextValue {
   bridge: RuntimeBridgeInfo;
+  bridgeStatus: BridgeStatus;
+  setBridgeStatus: Dispatch<SetStateAction<BridgeStatus>>;
+  bridgeError?: string;
+  setBridgeError: Dispatch<SetStateAction<string | undefined>>;
   operationsRevision: number;
   refreshOperations: () => void;
 
@@ -143,6 +149,10 @@ const OperationsCatalogContext = createContext<OperationsCatalogContextValue | n
 
 export function OperationsCatalogProvider({ children }: { children: ReactNode }) {
   const bridge = useMemo(() => detectBridgeMode(), []);
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>(() =>
+    detectBridgeStatus(bridge.mode),
+  );
+  const [bridgeError, setBridgeError] = useState<string | undefined>(undefined);
   const [operationsRevision, setOperationsRevision] = useState(0);
   const refreshOperations = useCallback(() => setOperationsRevision((n) => n + 1), []);
 
@@ -203,6 +213,10 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   const value = useMemo<OperationsCatalogContextValue>(
     () => ({
       bridge,
+      bridgeStatus,
+      setBridgeStatus,
+      bridgeError,
+      setBridgeError,
       operationsRevision,
       refreshOperations,
       methodsData,
@@ -276,6 +290,8 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
     }),
     [
       bridge,
+      bridgeStatus,
+      bridgeError,
       operationsRevision,
       refreshOperations,
       methodsData,

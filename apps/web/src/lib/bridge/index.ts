@@ -8,6 +8,7 @@ export {
   createThread,
   deletePoolEndpoint,
   detectBridgeMode,
+  detectBridgeStatus,
   fetchBootstrapState,
   forkThread,
   formatBridgeError,

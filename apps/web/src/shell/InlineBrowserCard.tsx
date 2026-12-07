@@ -13,9 +13,22 @@ import {
   type BrowserSessionSnapshot,
 } from '../lib/bridge/platform.ts';
 import { CursorIcon, GlobeIcon } from './Icons.tsx';
+import {
+  isLiveBrowserSessionVisible,
+  resolveBrowserTriggerAction,
+  type BrowserOpenDecision,
+} from './shellTelemetryHelpers.ts';
+
+export {
+  isLiveBrowserSessionVisible,
+  resolveBrowserTriggerAction,
+  type BrowserOpenDecision,
+};
 
 export interface InlineBrowserCardProps {
   session: BrowserSessionSnapshot | null;
+  inspectOpen?: boolean;
+  onInspectSession?: () => void;
   onTakeover?: () => void;
   onResume?: () => void;
   onNavigate?: (url: string) => void;
@@ -33,17 +46,6 @@ const MODE_LABEL: Record<BrowserMode, string> = {
   human_takeover: '人工接管',
   paused_handoff: '等待接管',
 };
-
-export function isLiveBrowserSessionVisible(
-  session: BrowserSessionSnapshot | null,
-  running = false,
-): session is BrowserSessionSnapshot {
-  return Boolean(
-    session?.visible &&
-      (running || session.mode !== 'agent' || session.loading || session.pending_approval ||
-        (session.url && session.url !== 'about:blank')),
-  );
-}
 
 function BrowserApproval({
   approval,
@@ -69,11 +71,11 @@ function BrowserApproval({
         <span className="dim num">已等待 {Math.floor(seconds / 60)}分{seconds % 60}秒</span>
       </div>
       <div className="approval-card-acts">
-        <button type="button" className="btn-danger" disabled={disabled || !onResolve}
+        <button type="button" className="btn-danger is-compact" disabled={disabled || !onResolve}
           onClick={() => onResolve?.(approval.approval_id, false)}>
           拒绝
         </button>
-        <button type="button" className="btn-ink" disabled={disabled || !onResolve}
+        <button type="button" className="btn-ink is-compact" disabled={disabled || !onResolve}
           onClick={() => onResolve?.(approval.approval_id, true)}>
           允许
         </button>
@@ -131,12 +133,81 @@ function BrowserFrame({ session }: { session: BrowserSessionSnapshot }) {
 }
 
 export function InlineBrowserCard(props: InlineBrowserCardProps) {
-  if (!isLiveBrowserSessionVisible(props.session, props.running)) return null;
-  return <ActiveBrowserCard key={props.session.session_id} {...props} session={props.session} />;
+  if (isLiveBrowserSessionVisible(props.session, props.running)) {
+    return <ActiveBrowserCard key={props.session.session_id} {...props} session={props.session} />;
+  }
+  if (!props.inspectOpen) return null;
+  return <InspectBrowserEmptyCard {...props} />;
+}
+
+function InspectBrowserEmptyCard({
+  id,
+  session,
+  busy = false,
+  notice,
+  onInspectSession,
+  onTakeover,
+  onCollapse,
+}: InlineBrowserCardProps) {
+  return (
+    <section
+      id={id}
+      className="stream-browser-anchor"
+      data-sticky="false"
+      data-mode="inspect"
+      data-testid="inline-browser-card"
+      aria-label="查看浏览器会话"
+    >
+      <div className="browser-anchor-head">
+        <span className="ellipsis">流内浏览器会话</span>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <span className="status-chip">
+            {session ? MODE_LABEL[session.mode] : '暂无活跃会话'}
+          </span>
+          <button type="button" className="btn-ghost is-compact" onClick={onCollapse} disabled={!onCollapse}>
+            收起
+          </button>
+        </div>
+      </div>
+      <div className="browser-inspect-empty">
+        <p className="dim">
+          当前仅查看浏览器会话状态，未触发接管。如需手动打开网页或介入操作，请明确点击「人工接管」。
+        </p>
+        <div className="action-row">
+          <button
+            type="button"
+            className="btn-ghost is-compact"
+            onClick={onInspectSession}
+            disabled={busy || !onInspectSession}
+          >
+            {busy ? '读取中…' : '查看会话'}
+          </button>
+          <button
+            type="button"
+            className="btn-ink is-compact"
+            onClick={onTakeover}
+            disabled={busy || !onTakeover}
+          >
+            人工接管
+          </button>
+        </div>
+      </div>
+      {notice && (
+        <div
+          className="browser-approval-strip"
+          role={notice.error ? 'alert' : 'status'}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span className="ellipsis">{notice.text}</span>
+        </div>
+      )}
+    </section>
+  );
 }
 
 function ActiveBrowserCard({
   session,
+  onInspectSession,
   onTakeover,
   onResume,
   onNavigate,
@@ -169,7 +240,18 @@ function ActiveBrowserCard({
           <span className={`status-chip${session.mode === 'paused_handoff' ? ' is-draft' : ''}`}>
             {MODE_LABEL[session.mode]}
           </span>
-          <button type="button" className="btn-ghost" onClick={onCollapse} disabled={!onCollapse}>
+          {onInspectSession && (
+            <button
+              type="button"
+              className="btn-ghost is-compact"
+              onClick={onInspectSession}
+              disabled={busy}
+              title="仅刷新当前浏览器会话状态"
+            >
+              查看会话
+            </button>
+          )}
+          <button type="button" className="btn-ghost is-compact" onClick={onCollapse} disabled={!onCollapse}>
             收起
           </button>
         </div>
@@ -192,15 +274,15 @@ function ActiveBrowserCard({
           disabled={busy || Boolean(approval) || !onNavigate}
         />
         {session.mode === 'human_takeover' ? (
-          <button type="button" className="btn-ink" onClick={onResume} disabled={busy || !onResume || Boolean(approval)}>
+          <button type="button" className="btn-ink is-compact" onClick={onResume} disabled={busy || !onResume || Boolean(approval)}>
             交还助手继续
           </button>
         ) : (
-          <button type="button" className="btn-inst" onClick={onTakeover} disabled={busy || !onTakeover}>
-            停止并接管
+          <button type="button" className="btn-inst is-compact" onClick={onTakeover} disabled={busy || !onTakeover}>
+            人工接管
           </button>
         )}
-        <button type="button" className="btn-inst" onClick={onCaptureToThread} disabled={busy || !onCaptureToThread}>
+        <button type="button" className="btn-inst is-compact" onClick={onCaptureToThread} disabled={busy || !onCaptureToThread}>
           截图回传对话
         </button>
       </form>
@@ -214,9 +296,9 @@ function ActiveBrowserCard({
           style={{ justifyContent: 'space-between' }}
         >
           <span className="ellipsis">{notice.text}</span>
-          {notice.error && onTakeover && (
-            <button type="button" className="btn-xs" onClick={onTakeover} disabled={busy}>
-              重连会话
+          {notice.error && onInspectSession && (
+            <button type="button" className="btn-ghost is-compact" onClick={onInspectSession} disabled={busy}>
+              刷新会话
             </button>
           )}
         </div>
@@ -227,12 +309,19 @@ function ActiveBrowserCard({
 
 interface BrowserState {
   session: BrowserSessionSnapshot | null;
+  inspectOpen: boolean;
   collapsed: { sessionId: string; approvalId?: string } | null;
   busy: boolean;
   notice: InlineBrowserCardProps['notice'];
 }
 
-const IDLE_BROWSER: BrowserState = { session: null, collapsed: null, busy: false, notice: null };
+const IDLE_BROWSER: BrowserState = {
+  session: null,
+  inspectOpen: false,
+  collapsed: null,
+  busy: false,
+  notice: null,
+};
 
 function isBrowserCaptureResult(
   value: BrowserSessionSnapshot | BrowserCaptureResult | string,
@@ -298,7 +387,7 @@ export function useInlineBrowser(
   };
 
   const perform = async (
-    action: (id: string) => Promise<BrowserSessionSnapshot | BrowserCaptureResult | string>,
+    action: (id: string) => Promise<BrowserSessionSnapshot | BrowserCaptureResult | string | null>,
     open = false,
   ) => {
     const scope = scopeRef.current;
@@ -309,7 +398,9 @@ export function useInlineBrowser(
     try {
       const result = await action(scope.threadId);
       if (scopeRef.current !== scope) return;
-      if (typeof result === 'string') {
+      if (result === null) {
+        update(open ? { session: null, inspectOpen: true, collapsed: null } : { session: null });
+      } else if (typeof result === 'string') {
         update({ notice: { error: false, text: result.startsWith('已') ? result : '截图已回传到当前对话' } });
       } else if (isBrowserCaptureResult(result)) {
         options?.onCaptureAttached?.(result);
@@ -320,7 +411,7 @@ export function useInlineBrowser(
           },
         });
       } else {
-        update(open ? { session: result, collapsed: null } : { session: result });
+        update(open ? { session: result, inspectOpen: true, collapsed: null } : { session: result });
       }
     } catch (error) {
       if (scopeRef.current === scope) {
@@ -335,19 +426,27 @@ export function useInlineBrowser(
 
   const session = current.session;
   const approvalId = session?.pending_approval?.approval_id;
-  const expanded = isLiveBrowserSessionVisible(session, running) &&
+  const liveVisible = isLiveBrowserSessionVisible(session, running);
+  const liveExpanded = liveVisible &&
     (current.collapsed?.sessionId !== session.session_id ||
       (approvalId !== undefined && approvalId !== current.collapsed.approvalId));
+  const expanded = liveExpanded || (!liveVisible && current.inspectOpen);
   useEffect(() => {
     if (!expanded || current.busy || !focusAfterOpen.current) return;
     focusAfterOpen.current = false;
     const card = document.getElementById(browserId);
-    card?.querySelector<HTMLElement>('input:not(:disabled), .browser-approval-strip button:not(:disabled)')?.focus();
+    card?.querySelector<HTMLElement>('input:not(:disabled), .browser-approval-strip button:not(:disabled), .browser-inspect-empty button:not(:disabled)')?.focus();
   }, [browserId, current.busy, expanded]);
 
   const collapse = () => {
-    if (session) update({ collapsed: { sessionId: session.session_id, approvalId } });
+    update({
+      inspectOpen: false,
+      ...(session ? { collapsed: { sessionId: session.session_id, approvalId } } : {}),
+    });
     triggerRef.current?.focus();
+  };
+  const inspectSession = () => {
+    void perform((id) => getBrowserSession(id), true);
   };
   const navigate = (value: string) => {
     const url = /^(https?:\/\/|about:blank$)/i.test(value) ? value : `https://${value}`;
@@ -365,12 +464,14 @@ export function useInlineBrowser(
     card: (
       <InlineBrowserCard
         id={browserId}
-        session={expanded ? session : null}
+        session={liveExpanded ? session : null}
+        inspectOpen={!liveVisible && current.inspectOpen}
         busy={current.busy}
         running={running}
         notice={current.notice}
         onCollapse={collapse}
-        onTakeover={() => void perform(browserTakeover)}
+        onInspectSession={inspectSession}
+        onTakeover={() => void perform((id) => browserTakeover(id), true)}
         onResume={() => void perform(browserResume)}
         onNavigate={navigate}
         onCaptureToThread={() => void perform(browserCaptureToThread)}
@@ -384,26 +485,23 @@ export function useInlineBrowser(
         className={`quick-trigger${expanded ? ' is-open' : ''}`}
         aria-expanded={expanded}
         aria-controls={expanded ? browserId : undefined}
-        aria-label={expanded ? '收起流内浏览器' : '打开流内浏览器'}
-        title={threadId ? '流内浏览器' : '开始对话后可打开浏览器'}
+        aria-label={expanded ? '收起流内浏览器' : '查看浏览器会话'}
+        title={threadId ? '查看浏览器会话（不会自动触发接管）' : '开始对话后可查看浏览器会话'}
         disabled={!threadId || current.busy}
         onClick={() => {
-          if (expanded) {
+          if (resolveBrowserTriggerAction(expanded) === 'collapse') {
             collapse();
             return;
           }
           focusAfterOpen.current = true;
-          if (isLiveBrowserSessionVisible(session, running)) {
-            update({ collapsed: null });
+          if (liveVisible) {
+            update({ collapsed: null, inspectOpen: true });
             return;
           }
-          void perform(async (id) => {
-            const latest = await getBrowserSession(id);
-            return isLiveBrowserSessionVisible(latest, running) ? latest : browserTakeover(id);
-          }, true);
+          inspectSession();
         }}
       >
-        <GlobeIcon /> 浏览器
+        <GlobeIcon /> {expanded ? '收起会话' : '查看会话'}
       </button>
     ),
     notice: !expanded && current.notice?.error ? <span role="alert">{current.notice.text}</span> : null,

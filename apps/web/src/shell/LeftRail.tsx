@@ -4,29 +4,39 @@
  *    `做法与模型组合 Hub`, `引擎接入`, `偏好设置`), separated by a `1px` hairline divider.
  * 2. Dynamic `{leftSlot}` registered by the active `code` or `video` studio
  *    (renders ZERO blank gutter when `leftSlot` is `null` or undefined).
+ * 3. Compact mode retains a clean, accessible project-tree expand trigger when `leftSlot != null`.
  */
 import type { ReactNode } from 'react';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
-import type { EmployeeRecord, PluginOverlayId } from '../contracts/os.ts';
+import type { DepartmentRecord, EmployeeRecord, PluginOverlayId } from '../contracts/os.ts';
+import type { BridgeStatus } from '../lib/bridge.ts';
 import { t, type Locale } from '../lib/i18n.ts';
 import {
   BotIcon,
   EngineIcon,
+  FolderIcon,
   HubIcon,
   LibraryIcon,
   PanelLeftIcon,
   SettingsIcon,
 } from './Icons.tsx';
+import { describeBridgeStatus } from './shellTelemetryHelpers.ts';
+
+export { describeBridgeStatus };
 
 export interface LeftRailProps {
   lang: Locale;
   compact: boolean;
   activeOverlay: PluginOverlayId | null;
+  activeDepartment?: DepartmentRecord | null;
   activeEmployee?: EmployeeRecord | null;
   pendingCount: number;
   kernelConnected?: boolean;
+  bridgeStatus?: BridgeStatus;
+  bridgeError?: string;
   onSelectOverlay: (overlay: PluginOverlayId | null) => void;
   onToggleCompact: () => void;
+  onExpandProjectTree?: () => void;
   leftSlot?: ReactNode;
 }
 
@@ -49,33 +59,52 @@ export function LeftRail({
   lang,
   compact,
   activeOverlay,
+  activeDepartment,
   activeEmployee,
   pendingCount,
   kernelConnected = false,
+  bridgeStatus,
+  bridgeError,
   onSelectOverlay,
   onToggleCompact,
+  onExpandProjectTree,
   leftSlot,
 }: LeftRailProps) {
+  const effectiveStatus: BridgeStatus =
+    bridgeStatus ?? (kernelConnected ? 'connected' : 'preview');
+  const statusInfo = describeBridgeStatus(effectiveStatus, bridgeError);
+  const employeeMeta = activeEmployee
+    ? activeDepartment?.name
+      ? `${activeDepartment.name} · ${activeEmployee.name}`
+      : activeEmployee.name
+    : undefined;
+
   return (
     <aside className={`left-rail ${compact ? 'is-rail-compact' : ''}`} aria-label="主导航">
       <nav className="left-plugin-stack" aria-label="全局插件栏">
         {LEFT_PLUGIN_STACK.map((plugin) => {
           const label = lang === 'zh' ? plugin.labelZh : plugin.labelEn;
           const isActive = activeOverlay === plugin.id;
+          const orgTooltip =
+            plugin.id === 'org' && employeeMeta
+              ? `${label}（当前：${employeeMeta}）`
+              : compact
+                ? label
+                : plugin.descriptionZh;
           return (
             <button
               key={plugin.id}
               type="button"
               className={`nav-item left-plugin-btn ${isActive ? 'is-active' : ''}`}
               aria-pressed={isActive}
-              aria-label={compact ? label : undefined}
-              title={compact ? label : plugin.descriptionZh}
+              aria-label={compact ? orgTooltip : undefined}
+              title={orgTooltip}
               onClick={() => onSelectOverlay(isActive ? null : plugin.id)}
             >
               {pluginIcon(plugin.id)}
               <span className="nav-lbl ellipsis">{label}</span>
-              {plugin.id === 'org' && activeEmployee && !compact && (
-                <span className="nav-meta ellipsis">{activeEmployee.name}</span>
+              {plugin.id === 'org' && employeeMeta && !compact && (
+                <span className="nav-meta ellipsis">{employeeMeta}</span>
               )}
               {plugin.id === 'org' && pendingCount > 0 && (
                 <span className="nav-badge num" aria-label={`${pendingCount} 项待确认`}>
@@ -86,6 +115,20 @@ export function LeftRail({
           );
         })}
       </nav>
+
+      {compact && leftSlot != null && (
+        <div className="left-compact-tree-wrap">
+          <button
+            type="button"
+            className="left-compact-tree-btn"
+            aria-label="展开项目目录"
+            title="展开项目目录"
+            onClick={onExpandProjectTree ?? onToggleCompact}
+          >
+            <FolderIcon size={15} />
+          </button>
+        </div>
+      )}
 
       {leftSlot != null && (
         <>
@@ -100,9 +143,9 @@ export function LeftRail({
           style={{ justifyContent: compact ? 'center' : 'space-between', alignItems: 'center' }}
         >
           {!compact && (
-            <span className="left-foot-status">
-              <span className={`sdot ${kernelConnected ? 'is-ok' : 'is-idle'}`} aria-hidden="true" />
-              <span>{kernelConnected ? '内核已连接' : '预览模式'}</span>
+            <span className="left-foot-status" title={statusInfo.title}>
+              <span className={`sdot ${statusInfo.dotClass}`} aria-hidden="true" />
+              <span>{statusInfo.label}</span>
             </span>
           )}
           <button

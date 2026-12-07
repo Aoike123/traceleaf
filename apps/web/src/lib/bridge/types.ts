@@ -64,6 +64,8 @@ declare global {
   }
 }
 
+export type BridgeStatus = 'connecting' | 'connected' | 'preview' | 'error';
+
 export interface RuntimeBridgeInfo {
   kernelConnected: boolean;
   mode: 'tauri' | 'preview';

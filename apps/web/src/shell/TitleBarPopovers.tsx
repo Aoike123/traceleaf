@@ -1,13 +1,15 @@
 /**
  * Dual Floating Popovers anchored in the 40px TitleBar (replacing fixed RightTelemetryRail):
- * 1. `OverviewTitleTrigger`: Center-right floating `Overview` pill & downward summary card
- *    (rendered ONLY when Subagents, Review +/-, Files, Terminal, Background Tasks, or Artifacts exist).
+ * 1. `OverviewTitleTrigger`: Center-right floating `工作区活动` pill & downward summary card
+ *    (deduplicated by task/thread ID, with stable empty state).
  * 2. `AgyLensTitleCapsule`: Top-right floating `agy-lens` micro-capsule (`tok/s · ctx% · $`)
- *    expanding downward into the 4-tab floating popover (`实时 | 概览 | 额度 | 历史与清理`).
+ *    expanding downward into the 4-tab floating popover (`实时 | 成本与额度 | 额度 | 历史与清理`).
  */
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
-import type { WorkspaceOverviewSummary } from '../app/WorkspaceViewRegistry.tsx';
+import type {
+  WorkspaceOverviewSummary,
+} from '../app/WorkspaceViewRegistry.tsx';
 import { useWorkbench } from '../app/WorkbenchContext.tsx';
 import type { RightTabId } from '../contracts/os.ts';
 import { t } from '../lib/i18n.ts';
@@ -17,6 +19,12 @@ import { LivePane } from './right-rail/LivePane.tsx';
 import { OverviewPane } from './right-rail/OverviewPane.tsx';
 import { QuotaPane } from './right-rail/QuotaPane.tsx';
 import { RunAttribution } from './right-rail/RunAttributionBar.tsx';
+import {
+  deduplicateWorkspaceActivity,
+  type DeduplicatedWorkspaceActivity,
+} from './shellTelemetryHelpers.ts';
+
+export { deduplicateWorkspaceActivity, type DeduplicatedWorkspaceActivity };
 
 const LENS_TABS: Array<{
   id: RightTabId;
@@ -36,7 +44,7 @@ const CATEGORY_LABELS: Record<
   review: '代码变更',
   file: '活跃文件',
   terminal: '终端会话',
-  task: '后台任务',
+  task: '活跃任务',
   artifact: '生成产物',
 };
 
@@ -82,22 +90,16 @@ export function OverviewTitleTrigger({
   const dialogId = useId();
   const presence = usePopoverPresence(wb.overviewPopoverOpen, 150);
 
-  const reviewTotal =
-    (summary?.reviewStats?.additions ?? 0) + (summary?.reviewStats?.deletions ?? 0);
-  const subagents = (summary?.subagentsCount ?? 0) + wb.derived.parallelCount;
-  const files = summary?.filesCount ?? 0;
-  const terminals = summary?.terminalCount ?? 0;
-  const tasks = summary?.tasksCount ?? 0;
-  const artifacts = summary?.artifactsCount ?? 0;
-
-  const hasContent =
-    subagents > 0 ||
-    reviewTotal > 0 ||
-    files > 0 ||
-    terminals > 0 ||
-    tasks > 0 ||
-    artifacts > 0 ||
-    (summary?.items?.length ?? 0) > 0;
+  const activity = useMemo(
+    () =>
+      deduplicateWorkspaceActivity({
+        summary,
+        runningTasks: wb.derived.runningTasks,
+        runningTaskIds: wb.runningTaskIds,
+      }),
+    [summary, wb.derived.runningTasks, wb.runningTaskIds],
+  );
+  const activeCount = activity.taskCount + activity.subagentsCount;
 
   const closeAndRestoreFocus = useCallback(() => {
     wb.setOverviewPopoverOpen(false);
@@ -120,7 +122,7 @@ export function OverviewTitleTrigger({
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [wb, wb.overviewPopoverOpen]);
 
-  if (!hasContent) return null;
+  if (!activity.hasContent && !wb.overviewPopoverOpen) return null;
 
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
@@ -135,17 +137,17 @@ export function OverviewTitleTrigger({
           wb.setLensPopoverOpen(false);
           wb.setOverviewPopoverOpen((v) => !v);
         }}
-        title="工作区实时总览"
+        title="工作区活动"
       >
-        {subagents > 0 && <span className="ring-pulse" aria-hidden="true" />}
-        <span>Overview</span>
-        {reviewTotal > 0 && summary?.reviewStats && (
+        {activeCount > 0 && <span className="ring-pulse" aria-hidden="true" />}
+        <span>工作区活动</span>
+        {activity.reviewTotal > 0 && (
           <span className="tb-overview-diff">
-            <span className="add">+{summary.reviewStats.additions}</span>{' '}
-            <span className="del">-{summary.reviewStats.deletions}</span>
+            <span className="add">+{activity.reviewAdditions}</span>{' '}
+            <span className="del">-{activity.reviewDeletions}</span>
           </span>
         )}
-        {subagents > 0 && <span className="dim">· {subagents}</span>}
+        {activeCount > 0 && <span className="dim">· {activeCount}</span>}
         <ChevronIcon size={10} />
       </button>
 
@@ -156,18 +158,18 @@ export function OverviewTitleTrigger({
           data-state={presence.state}
           aria-hidden={presence.state === 'closing' ? true : undefined}
           role="dialog"
-          aria-label="当前工作区实时总览"
+          aria-label="工作区活动"
         >
           <div className="tb-popover-head">
-            <strong>工作区实时总览</strong>
+            <strong>工作区活动</strong>
             <div className="tb-popover-head-right">
               <span className="tb-popover-meta num">
-                {subagents} 并行 · {files} 文件 · {artifacts} 产物
+                {activeCount} 活跃 · {activity.filesCount} 文件 · {activity.artifactsCount} 产物
               </span>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="关闭工作区总览"
+                aria-label="关闭工作区活动"
                 title="关闭"
                 onClick={closeAndRestoreFocus}
               >
@@ -176,51 +178,58 @@ export function OverviewTitleTrigger({
             </div>
           </div>
 
-          <div className="tb-overview-stats">
-            {subagents > 0 && (
-              <div className="tb-ov-stat">
-                <span>子任务</span>
-                <strong className="num">{subagents}</strong>
-              </div>
-            )}
-            {summary?.reviewStats && reviewTotal > 0 && (
-              <div className="tb-ov-stat">
-                <span>代码评审</span>
-                <strong className="num">
-                  <span className="add">+{summary.reviewStats.additions}</span>{' '}
-                  <span className="del">-{summary.reviewStats.deletions}</span>
-                </strong>
-              </div>
-            )}
-            {files > 0 && (
-              <div className="tb-ov-stat">
-                <span>活跃文件</span>
-                <strong className="num">{files}</strong>
-              </div>
-            )}
-            {terminals > 0 && (
-              <div className="tb-ov-stat">
-                <span>终端</span>
-                <strong className="num">{terminals}</strong>
-              </div>
-            )}
-            {tasks > 0 && (
-              <div className="tb-ov-stat">
-                <span>后台任务</span>
-                <strong className="num">{tasks}</strong>
-              </div>
-            )}
-            {artifacts > 0 && (
-              <div className="tb-ov-stat">
-                <span>产物</span>
-                <strong className="num">{artifacts}</strong>
-              </div>
-            )}
-          </div>
+          {(activity.taskCount > 0 ||
+            activity.subagentsCount > 0 ||
+            activity.reviewTotal > 0 ||
+            activity.filesCount > 0 ||
+            activity.terminalCount > 0 ||
+            activity.artifactsCount > 0) && (
+            <div className="tb-overview-stats">
+              {activity.taskCount > 0 && (
+                <div className="tb-ov-stat">
+                  <span>活跃任务</span>
+                  <strong className="num">{activity.taskCount}</strong>
+                </div>
+              )}
+              {activity.subagentsCount > 0 && (
+                <div className="tb-ov-stat">
+                  <span>子任务</span>
+                  <strong className="num">{activity.subagentsCount}</strong>
+                </div>
+              )}
+              {activity.reviewTotal > 0 && (
+                <div className="tb-ov-stat">
+                  <span>代码评审</span>
+                  <strong className="num">
+                    <span className="add">+{activity.reviewAdditions}</span>{' '}
+                    <span className="del">-{activity.reviewDeletions}</span>
+                  </strong>
+                </div>
+              )}
+              {activity.filesCount > 0 && (
+                <div className="tb-ov-stat">
+                  <span>活跃文件</span>
+                  <strong className="num">{activity.filesCount}</strong>
+                </div>
+              )}
+              {activity.terminalCount > 0 && (
+                <div className="tb-ov-stat">
+                  <span>终端</span>
+                  <strong className="num">{activity.terminalCount}</strong>
+                </div>
+              )}
+              {activity.artifactsCount > 0 && (
+                <div className="tb-ov-stat">
+                  <span>产物</span>
+                  <strong className="num">{activity.artifactsCount}</strong>
+                </div>
+              )}
+            </div>
+          )}
 
-          {summary?.items && summary.items.length > 0 && (
+          {activity.items.length > 0 ? (
             <div className="tb-overview-list">
-              {summary.items.map((item) => (
+              {activity.items.map((item) => (
                 <div className="tb-overview-row" key={item.id}>
                   <span className="tb-ov-tag">{CATEGORY_LABELS[item.category]}</span>
                   <div className="tb-ov-main ellipsis">
@@ -241,6 +250,11 @@ export function OverviewTitleTrigger({
                   )}
                 </div>
               ))}
+            </div>
+          ) : (
+            <div className="tb-overview-empty">
+              <span>当前工作区暂无活跃任务或变更明细</span>
+              <span className="dim">当有进行中的任务、代码改动或终端会话时，会按任务去重汇总在此。</span>
             </div>
           )}
         </div>

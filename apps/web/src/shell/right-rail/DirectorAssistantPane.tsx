@@ -386,6 +386,7 @@ export function AssistantPane({
         <Composer
           draftKey={`video-assistant:${projectLabel}`}
           threadId={activeThread?.id ?? null}
+          narrowRail
           writeToolLocked={activeThread?.status === 'blocked'}
           placeholder={
             isThreadRunning && onSteerTurn

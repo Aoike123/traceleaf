@@ -608,23 +608,27 @@ export class ExternalSeedCodeAdapter implements CodeStudioPort {
     const trimmed = command.trim();
     const status = await this.getWorktreeStatus(ctx);
     let stdout = '';
+    let stderr = '';
+    let exitCode = 0;
+
     if (trimmed === 'git status' || trimmed === 'git status --short') {
       stdout =
         status.dirty_files > 0
-          ? `On branch ${status.branch}\n${status.dirty_files} modified file(s) in isolated worktree`
-          : `On branch ${status.branch}\nnothing to commit, working tree clean`;
+          ? `[模拟预览] On branch ${status.branch}\n${status.dirty_files} modified file(s) in isolated worktree`
+          : `[模拟预览] On branch ${status.branch}\nnothing to commit, working tree clean`;
     } else if (trimmed === 'pwd') {
-      stdout = status.root_path || ctx.root_path;
+      stdout = `[模拟预览] ${status.root_path || ctx.root_path}`;
     } else if (trimmed.startsWith('echo ')) {
-      stdout = trimmed.slice(5);
+      stdout = `[模拟预览] ${trimmed.slice(5)}`;
     } else {
-      stdout = `[预览模式执行记录] $ ${trimmed}\n工作目录: ${status.root_path || ctx.root_path} · 分支: ${status.branch}`;
+      exitCode = 127;
+      stderr = `[模拟预览] 浏览器预览模式未连接桌面内核终端，暂不支持执行命令: ${trimmed}（仅模拟 git status / pwd / echo）`;
     }
     return {
       command: trimmed,
-      exit_code: 0,
+      exit_code: exitCode,
       stdout,
-      stderr: '',
+      stderr,
       pty_allocated: false,
       duration_ms: Math.max(12, Math.round(performance.now() - started + 18)),
     };

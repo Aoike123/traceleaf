@@ -115,7 +115,7 @@ export function CodeLaunchBar({
                   />
                   <button
                     type="button"
-                    className="btn-xs"
+                    className="btn-ink is-compact"
                     disabled={launching || !firstBinding}
                     onClick={() => void onLaunch(method.title)}
                   >
@@ -130,7 +130,7 @@ export function CodeLaunchBar({
               <div className="error-banner" role="alert">
                 <span>{errText}</span>
                 {method && (
-                  <button type="button" className="btn-xs" onClick={() => void onLaunch(method.title)}>
+                  <button type="button" className="btn-inst is-compact" onClick={() => void onLaunch(method.title)}>
                     重试启动
                   </button>
                 )}

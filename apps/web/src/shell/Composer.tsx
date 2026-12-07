@@ -5,15 +5,41 @@
  * - `[ 组合配置 Hub ▾ ]` thread ComboHub + `'matrix'`/`'pinned'` + "设为该员工默认" + substitute badge
  * - `[ 主控引擎 · 模型 ▾ ]` live `switchTrack` across `自适应轮转 / API / Codex / DSH / Gemini / ACP`
  *   + dynamic `supported_models` + write-tool retry-lock indicator
- * - `[ 强度 / 模式 ▾ ]` `EFFORT_LADDER` (`low..max`) + `execution_baseline`
+ * - `[ 强度 / 模式 ▾ ]` `EFFORT_LADDER` + secondary `execution_baseline`
+ *
+ * Step C-2 enhancements:
+ * - Explicit source badges (`会话热覆盖` / `员工默认` / `做法推荐` / `全局`) + `恢复继承`
+ * - Pending preview badge on uncreated threads
+ * - React Portal + viewport collision flip/clamp positioning (never clipped in narrow rails)
+ * - Rollback + inline error message on IPC failure
  */
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import {
   EFFORT_LADDER,
   resolveComposerTrackSwitch,
   type ComposerTrackModeId,
 } from '../app/hooks/trackResolution.ts';
+import {
+  computeComposerPopoverPosition,
+  deriveComposerPillMeta,
+  formatCascadeSourceLabel,
+  inferActiveTrackMode,
+  type CascadeSourceKind,
+  type ComposerPillMeta,
+  type ComputedPopoverPosition,
+  type PopoverAnchorRect,
+} from './composerMeta.ts';
 import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
 import type {
   CliBackend,
@@ -58,6 +84,7 @@ export interface ComposerProps {
   browserTrigger?: ReactNode;
   writeToolLocked?: boolean;
   threadId?: string | null;
+  narrowRail?: boolean;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onRetryQueueHead?: () => void;
@@ -66,6 +93,17 @@ export interface ComposerProps {
 }
 
 type QuickPopoverId = 'hub' | 'track' | 'effort' | null;
+
+export {
+  computeComposerPopoverPosition,
+  deriveComposerPillMeta,
+  formatCascadeSourceLabel,
+  inferActiveTrackMode,
+  type CascadeSourceKind,
+  type ComposerPillMeta,
+  type ComputedPopoverPosition,
+  type PopoverAnchorRect,
+};
 
 const TRACK_MODES: Array<{
   id: 'adaptive' | 'native' | 'codex' | 'dsh' | 'gemini' | 'acp';
@@ -78,17 +116,6 @@ const TRACK_MODES: Array<{
   { id: 'gemini', label: 'Gemini' },
   { id: 'acp', label: 'ACP 代理' },
 ];
-
-function inferActiveTrackMode(
-  track: ExecutionTrack | undefined,
-): 'adaptive' | 'native' | 'codex' | 'dsh' | 'gemini' | 'acp' {
-  if (!track || track.track === 'adaptive') return 'adaptive';
-  if (track.track === 'native') return 'native';
-  if (track.backend === 'dsh') return 'dsh';
-  if (track.backend === 'gemini') return 'gemini';
-  if (track.backend === 'acp') return 'acp';
-  return 'codex';
-}
 
 export function Composer({
   placeholder,
@@ -104,6 +131,7 @@ export function Composer({
   browserTrigger,
   writeToolLocked = false,
   threadId: threadIdProp,
+  narrowRail = false,
   onAddQueue,
   onRemoveQueue,
   onRetryQueueHead,
@@ -127,9 +155,11 @@ export function Composer({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const [trackError, setTrackError] = useState('');
+  const [popoverPos, setPopoverPos] = useState<ComputedPopoverPosition | null>(null);
   const inFlight = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const hubBtnRef = useRef<HTMLButtonElement | null>(null);
   const trackBtnRef = useRef<HTMLButtonElement | null>(null);
   const effortBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -142,11 +172,12 @@ export function Composer({
   const thread = useMemo(
     () =>
       threadIdProp
-        ? wb?.threads.find((t) => t.id === threadIdProp) ?? wb?.activeThread ?? null
+        ? wb?.threads.find((t) => t.id === threadIdProp) ?? null
         : wb?.activeThread ?? null,
     [threadIdProp, wb?.activeThread, wb?.threads],
   );
-  const cascade = wb?.activeCascade;
+  const cascade = wb?.activeCascade ?? null;
+  const inheritedCascade = wb?.inheritedCascade ?? cascade;
   const comboHubs = wb?.comboHubs ?? [];
   const endpoints = wb?.endpoints ?? [];
   const modelOptions = useMemo(() => {
@@ -160,6 +191,78 @@ export function Composer({
     () => (effortOptionsProp && effortOptionsProp.length > 0 ? effortOptionsProp : [...EFFORT_LADDER]),
     [effortOptionsProp],
   );
+
+  const pillMeta = useMemo(
+    () =>
+      deriveComposerPillMeta({
+        thread,
+        activeCascade: cascade,
+        inheritedCascade,
+        model,
+        effort,
+        preferredTrackMode: wb?.preferredTrackMode ?? null,
+        pendingComboHubId: wb?.pendingComboHubId ?? null,
+        pendingUsagePriority: wb?.pendingUsagePriority ?? null,
+      }),
+    [
+      cascade,
+      effort,
+      inheritedCascade,
+      model,
+      thread,
+      wb?.pendingComboHubId,
+      wb?.pendingUsagePriority,
+      wb?.preferredTrackMode,
+    ],
+  );
+
+  const getAnchorButton = useCallback((id: QuickPopoverId) => {
+    if (id === 'hub') return hubBtnRef.current;
+    if (id === 'track') return trackBtnRef.current;
+    if (id === 'effort') return effortBtnRef.current;
+    return null;
+  }, []);
+
+  const updatePopoverPosition = useCallback(() => {
+    if (!renderedPopover || typeof window === 'undefined') return;
+    const anchorEl = getAnchorButton(renderedPopover);
+    if (!anchorEl) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const measuredH = popoverRef.current?.offsetHeight ?? 260;
+    const desiredW = Math.min(320, window.innerWidth - 24);
+    const nextPos = computeComposerPopoverPosition(
+      {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height,
+      },
+      { width: desiredW, height: Math.max(160, measuredH) },
+      { width: window.innerWidth, height: window.innerHeight },
+    );
+    setPopoverPos(nextPos);
+  }, [getAnchorButton, renderedPopover]);
+
+  useLayoutEffect(() => {
+    if (!renderedPopover) {
+      setPopoverPos(null);
+      return;
+    }
+    updatePopoverPosition();
+  }, [renderedPopover, trackError, openPopover, updatePopoverPosition]);
+
+  useEffect(() => {
+    if (!renderedPopover || typeof window === 'undefined') return;
+    const onReposition = () => updatePopoverPosition();
+    window.addEventListener('resize', onReposition);
+    window.addEventListener('scroll', onReposition, true);
+    return () => {
+      window.removeEventListener('resize', onReposition);
+      window.removeEventListener('scroll', onReposition, true);
+    };
+  }, [renderedPopover, updatePopoverPosition]);
 
   useEffect(() => {
     const reduced =
@@ -198,9 +301,12 @@ export function Composer({
   useEffect(() => {
     if (!openPopover) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (barRef.current && e.target instanceof Node && !barRef.current.contains(e.target)) {
-        setOpenPopover(null);
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (barRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
       }
+      setOpenPopover(null);
     };
     window.addEventListener('pointerdown', onPointerDown);
     return () => window.removeEventListener('pointerdown', onPointerDown);
@@ -285,9 +391,7 @@ export function Composer({
     TRACK_MODES.find((m) => m.id === activeMode)?.label ?? '自适应轮转';
   const effectiveModelLabel =
     model ||
-    (cascade?.effectiveTrack.track === 'native'
-      ? cascade.effectiveTrack.model
-      : cascade?.effectiveTrack.model) ||
+    cascade?.effectiveTrack.model ||
     modelOptions[0] ||
     '自动匹配';
   const usagePriority: UsagePriority = cascade?.effectiveUsagePriority ?? { mode: 'matrix' };
@@ -303,14 +407,23 @@ export function Composer({
   }, [endpoints]);
 
   const handleSelectComboHub = async (
-    hubId: string,
+    hubId: string | null,
     nextPriority: UsagePriority = usagePriority,
     pinnedPoolId?: string | null,
-  ) => {
+  ): Promise<boolean> => {
     setTrackError('');
     const targetThreadId = thread?.id;
     const persistEmpId =
       persistEmployeeDefault && wb?.activeEmployee ? wb.activeEmployee.id : null;
+    const prevPendingHub = wb?.pendingComboHubId ?? null;
+    const prevPendingUsage = wb?.pendingUsagePriority ?? null;
+
+    if (!targetThreadId && !persistEmpId) {
+      wb?.setPendingComboHubId(hubId);
+      wb?.setPendingUsagePriority(nextPriority);
+      return true;
+    }
+
     try {
       if (targetThreadId && wb?.actions.handleSwitchThreadComboHub) {
         await wb.actions.handleSwitchThreadComboHub(
@@ -327,20 +440,57 @@ export function Composer({
           hubId,
         );
       }
+      return true;
     } catch (err) {
+      wb?.setPendingComboHubId(prevPendingHub);
+      wb?.setPendingUsagePriority(prevPendingUsage);
       setTrackError(formatBridgeError(err));
+      return false;
+    }
+  };
+
+  const handleRevertComboHub = async (): Promise<boolean> => {
+    setTrackError('');
+    const prevPendingHub = wb?.pendingComboHubId ?? null;
+    const prevPendingUsage = wb?.pendingUsagePriority ?? null;
+    if (!thread?.id) {
+      wb?.setPendingComboHubId(null);
+      wb?.setPendingUsagePriority(null);
+      return true;
+    }
+    if (!wb?.actions.handleSwitchThreadComboHub) return false;
+    const fallbackEmpPriority =
+      wb.activeEmployee?.model_hub?.usage_priority ?? { mode: 'matrix' as const };
+    try {
+      await wb.actions.handleSwitchThreadComboHub(
+        thread.id,
+        null,
+        null,
+        cascade?.context.usage_priority_source === 'thread' ? fallbackEmpPriority : null,
+        null,
+      );
+      return true;
+    } catch (err) {
+      wb.setPendingComboHubId(prevPendingHub);
+      wb.setPendingUsagePriority(prevPendingUsage);
+      setTrackError(formatBridgeError(err));
+      return false;
     }
   };
 
   const handleSwitchTrackMode = async (
     nextMode: ComposerTrackModeId,
     nextModel: string = effectiveModelLabel,
-  ) => {
+  ): Promise<boolean> => {
     setTrackError('');
     if (!wb) {
       if (nextModel && nextModel !== '自动匹配') onChangeModel(nextModel);
-      return;
+      return true;
     }
+    const prevModel = model;
+    const prevEffort = effort;
+    const prevPreferred = wb.preferredTrackMode;
+
     const roleId =
       thread?.role_id ??
       wb.activeEmployee?.role_id ??
@@ -363,7 +513,7 @@ export function Composer({
 
     if (!resolved.ok) {
       setTrackError(resolved.error);
-      return;
+      return false;
     }
 
     const chosenModel =
@@ -388,21 +538,55 @@ export function Composer({
     );
 
     if (!thread?.id || !wb.actions.handleSwitchTrack) {
-      return;
+      return true;
     }
     try {
       await wb.actions.handleSwitchTrack(thread.id, resolved.track);
+      return true;
     } catch (err) {
+      onChangeModel(prevModel);
+      onChangeEffort(prevEffort);
+      wb.setPreferredTrackMode(prevPreferred);
       setTrackError(formatBridgeError(err));
+      return false;
     }
   };
 
-  const handleSelectEffort = async (nextEffort: string) => {
+  const handleRevertTrackMode = async (): Promise<boolean> => {
+    setTrackError('');
+    if (!wb) return false;
+    const prevModel = model;
+    const prevEffort = effort;
+    const prevPreferred = wb.preferredTrackMode;
+
+    wb.setPreferredTrackMode(null);
+    onChangeModel(pillMeta.track.inheritedModel ?? '');
+    onChangeEffort(pillMeta.effort.inheritedEffort);
+
+    if (!thread?.id || !wb.actions.handleSwitchTrack || !inheritedCascade) {
+      return true;
+    }
+    try {
+      await wb.actions.handleSwitchTrack(thread.id, inheritedCascade.effectiveTrack);
+      return true;
+    } catch (err) {
+      onChangeModel(prevModel);
+      onChangeEffort(prevEffort);
+      wb.setPreferredTrackMode(prevPreferred);
+      setTrackError(formatBridgeError(err));
+      return false;
+    }
+  };
+
+  const handleSelectEffort = async (nextEffort: string): Promise<boolean> => {
     setTrackError('');
     if (!wb) {
       onChangeEffort(nextEffort);
-      return;
+      return true;
     }
+    const prevEffort = effort;
+    const prevPreferred = wb.preferredTrackMode;
+
     const roleId =
       thread?.role_id ??
       wb.activeEmployee?.role_id ??
@@ -424,11 +608,12 @@ export function Composer({
     });
 
     if (!resolved.ok) {
-      onChangeEffort(nextEffort);
       if (thread?.id) {
         setTrackError(resolved.error);
+        return false;
       }
-      return;
+      onChangeEffort(nextEffort);
+      return true;
     }
 
     onChangeEffort(resolved.clampedEffort.effort ?? nextEffort);
@@ -441,17 +626,428 @@ export function Composer({
     );
 
     if (!thread?.id || !wb.actions.handleSwitchTrack) {
-      return;
+      return true;
     }
     try {
       await wb.actions.handleSwitchTrack(thread.id, resolved.track);
+      return true;
     } catch (err) {
+      onChangeEffort(prevEffort);
+      wb.setPreferredTrackMode(prevPreferred);
       setTrackError(formatBridgeError(err));
+      return false;
     }
   };
 
+  const handleRevertEffort = async (): Promise<boolean> => {
+    setTrackError('');
+    const targetEffort = pillMeta.effort.inheritedEffort;
+    const prevEffort = effort;
+    onChangeEffort(targetEffort);
+    if (!thread?.id || !wb?.actions.handleSwitchTrack) {
+      return true;
+    }
+    try {
+      const nextTrack: ExecutionTrack = {
+        ...thread.track,
+        reasoning_effort: targetEffort,
+      };
+      await wb.actions.handleSwitchTrack(thread.id, nextTrack);
+      return true;
+    } catch (err) {
+      onChangeEffort(prevEffort);
+      setTrackError(formatBridgeError(err));
+      return false;
+    }
+  };
+
+  const renderPopoverContent = () => {
+    if (!renderedPopover) return null;
+
+    if (renderedPopover === 'hub') {
+      return (
+        <div
+          ref={popoverRef}
+          id={hubPopoverId}
+          className="composer-popover is-portaled"
+          data-state={closingPopover === 'hub' ? 'closing' : 'open'}
+          aria-hidden={closingPopover === 'hub' ? true : undefined}
+          role="dialog"
+          aria-label="组合配置快速切换"
+          style={
+            popoverPos
+              ? {
+                  left: popoverPos.left,
+                  top: popoverPos.top,
+                  width: popoverPos.width,
+                  maxHeight: popoverPos.maxHeight,
+                  transformOrigin: popoverPos.transformOrigin,
+                }
+              : undefined
+          }
+        >
+          <div className="composer-popover-head">
+            <div className="composer-popover-title-row">
+              <strong>组合配置 Hub</strong>
+              <span className="composer-source-badge" data-source={pillMeta.hub.source}>
+                {pillMeta.hub.sourceLabel}
+              </span>
+              {pillMeta.isPendingNewThread && (
+                <span className="composer-pending-badge">待建预览</span>
+              )}
+            </div>
+            <div className="action-row" style={{ flex: 'none' }}>
+              {pillMeta.hub.canRevert && (
+                <button
+                  type="button"
+                  className="btn-ghost is-compact composer-revert-btn"
+                  onClick={() => {
+                    void handleRevertComboHub().then((ok) => {
+                      if (ok) setOpenPopover(null);
+                    });
+                  }}
+                >
+                  恢复继承
+                </button>
+              )}
+            </div>
+          </div>
+
+          <label className="composer-check">
+            <input
+              type="checkbox"
+              checked={persistEmployeeDefault}
+              onChange={(e) => setPersistEmployeeDefault(e.target.checked)}
+            />
+            <span>设为该员工默认</span>
+          </label>
+
+          {trackError && (
+            <div role="alert" className="composer-popover-error">
+              {trackError}
+            </div>
+          )}
+
+          {cascade?.context.missing_combo_hub && (
+            <div className="composer-notice">
+              原组合配置已不存在，当前已安全回退
+            </div>
+          )}
+
+          <div className="composer-popover-list">
+            {comboHubs.length === 0 ? (
+              <div className="composer-popover-empty">
+                暂无组合配置，请在左侧“做法与模型组合 Hub”创建
+              </div>
+            ) : (
+              comboHubs.map((hub) => {
+                const selected = activeHub?.id === hub.id;
+                return (
+                  <button
+                    key={hub.id}
+                    type="button"
+                    className={`composer-popover-item ${selected ? 'is-active' : ''}`}
+                    onClick={() => {
+                      void handleSelectComboHub(hub.id).then((ok) => {
+                        if (ok) setOpenPopover(null);
+                      });
+                    }}
+                  >
+                    <span className="ellipsis">{hub.name}</span>
+                    {selected && <span className="dim">当前</span>}
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="composer-popover-sec">
+            <span className="composer-popover-sec-label">调度方式</span>
+            <div className="seg-pills">
+              <button
+                type="button"
+                className="btn-inst is-compact"
+                aria-pressed={usagePriority.mode === 'matrix'}
+                onClick={() => {
+                  if (activeHub) {
+                    void handleSelectComboHub(activeHub.id, { mode: 'matrix' }, null);
+                  }
+                }}
+              >
+                智能矩阵轮转
+              </button>
+              <button
+                type="button"
+                className="btn-inst is-compact"
+                aria-pressed={usagePriority.mode === 'pinned'}
+                onClick={() => {
+                  const firstPool = dialoguePools[0];
+                  if (activeHub && firstPool) {
+                    void handleSelectComboHub(
+                      activeHub.id,
+                      { mode: 'pinned', pool_id: firstPool },
+                      firstPool,
+                    );
+                  }
+                }}
+              >
+                指定算力池
+              </button>
+            </div>
+            {usagePriority.mode === 'pinned' && dialoguePools.length > 0 && activeHub && (
+              <div className="seg-pills" style={{ marginTop: 6 }}>
+                {dialoguePools.map((poolId) => (
+                  <button
+                    key={poolId}
+                    type="button"
+                    className="btn-ghost is-compact"
+                    aria-pressed={usagePriority.pool_id === poolId}
+                    onClick={() =>
+                      void handleSelectComboHub(
+                        activeHub.id,
+                        { mode: 'pinned', pool_id: poolId },
+                        poolId,
+                      )
+                    }
+                  >
+                    {humanizePoolId(poolId)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (renderedPopover === 'track' && !boundRouteLabel) {
+      return (
+        <div
+          ref={popoverRef}
+          id={trackPopoverId}
+          className="composer-popover is-portaled"
+          data-state={closingPopover === 'track' ? 'closing' : 'open'}
+          aria-hidden={closingPopover === 'track' ? true : undefined}
+          role="dialog"
+          aria-label="主控引擎与模型"
+          style={
+            popoverPos
+              ? {
+                  left: popoverPos.left,
+                  top: popoverPos.top,
+                  width: popoverPos.width,
+                  maxHeight: popoverPos.maxHeight,
+                  transformOrigin: popoverPos.transformOrigin,
+                }
+              : undefined
+          }
+        >
+          <div className="composer-popover-head">
+            <div className="composer-popover-title-row">
+              <strong>主控引擎与模型</strong>
+              <span className="composer-source-badge" data-source={pillMeta.track.source}>
+                {pillMeta.track.sourceLabel}
+              </span>
+              {pillMeta.isPendingNewThread && (
+                <span className="composer-pending-badge">待建预览</span>
+              )}
+            </div>
+            <div className="action-row" style={{ flex: 'none' }}>
+              {writeToolLocked && (
+                <span className="attribution-pill">写工具锁：仅允许重跑</span>
+              )}
+              {pillMeta.track.canRevert && !writeToolLocked && (
+                <button
+                  type="button"
+                  className="btn-ghost is-compact composer-revert-btn"
+                  onClick={() => {
+                    void handleRevertTrackMode().then((ok) => {
+                      if (ok) setOpenPopover(null);
+                    });
+                  }}
+                >
+                  恢复继承
+                </button>
+              )}
+            </div>
+          </div>
+
+          {trackError && (
+            <div role="alert" className="composer-popover-error">
+              {trackError}
+            </div>
+          )}
+
+          <div className="composer-popover-sec">
+            <span className="composer-popover-sec-label">执行轨道</span>
+            <div className="seg-pills">
+              {TRACK_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  disabled={writeToolLocked && m.id !== activeMode}
+                  className="btn-inst is-compact"
+                  aria-pressed={activeMode === m.id}
+                  onClick={() => void handleSwitchTrackMode(m.id, effectiveModelLabel)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="composer-popover-list">
+            {modelOptions.length === 0 ? (
+              <div className="composer-popover-empty">
+                尚未探测到可用模型，请在“引擎接入”添加服务
+              </div>
+            ) : (
+              modelOptions.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`composer-popover-item ${effectiveModelLabel === m ? 'is-active' : ''}`}
+                  onClick={() => {
+                    void handleSwitchTrackMode(activeMode, m).then((ok) => {
+                      if (ok) setOpenPopover(null);
+                    });
+                  }}
+                >
+                  <span className="mono ellipsis">{m}</span>
+                  {effectiveModelLabel === m && <span className="dim">当前</span>}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (renderedPopover === 'effort') {
+      return (
+        <div
+          ref={popoverRef}
+          id={effortPopoverId}
+          className="composer-popover is-portaled"
+          data-state={closingPopover === 'effort' ? 'closing' : 'open'}
+          aria-hidden={closingPopover === 'effort' ? true : undefined}
+          role="dialog"
+          aria-label="思考强度与执行基线"
+          style={
+            popoverPos
+              ? {
+                  left: popoverPos.left,
+                  top: popoverPos.top,
+                  width: popoverPos.width,
+                  maxHeight: popoverPos.maxHeight,
+                  transformOrigin: popoverPos.transformOrigin,
+                }
+              : undefined
+          }
+        >
+          <div className="composer-popover-head">
+            <div className="composer-popover-title-row">
+              <strong>思考强度</strong>
+              <span className="composer-source-badge" data-source={pillMeta.effort.source}>
+                {pillMeta.effort.sourceLabel}
+              </span>
+              {pillMeta.isPendingNewThread && (
+                <span className="composer-pending-badge">待建预览</span>
+              )}
+            </div>
+            <div className="action-row" style={{ flex: 'none' }}>
+              {cascade?.context.clamped_effort && (
+                <span className="attribution-pill">已按上限钳位</span>
+              )}
+              {pillMeta.effort.canRevert && (
+                <button
+                  type="button"
+                  className="btn-ghost is-compact composer-revert-btn"
+                  onClick={() => {
+                    void handleRevertEffort().then((ok) => {
+                      if (ok) setOpenPopover(null);
+                    });
+                  }}
+                >
+                  恢复继承
+                </button>
+              )}
+            </div>
+          </div>
+
+          {trackError && (
+            <div role="alert" className="composer-popover-error">
+              {trackError}
+            </div>
+          )}
+
+          <div className="seg-pills">
+            {effortOptions.map((lv) => (
+              <button
+                key={lv}
+                type="button"
+                className="btn-inst is-compact"
+                aria-pressed={effort === lv}
+                onClick={() => {
+                  void handleSelectEffort(lv);
+                }}
+              >
+                {humanizeEffort(lv)}
+              </button>
+            ))}
+          </div>
+
+          {wb && (
+            narrowRail ? (
+              <details className="composer-advanced-sec">
+                <summary className="composer-advanced-summary">
+                  <ChevronIcon className="chev" size={10} />
+                  <span>高级设置 · 执行基线（{humanizeExecutionBaseline(wb.executionBaseline)}）</span>
+                </summary>
+                <div className="seg-pills" style={{ marginTop: 6 }}>
+                  {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
+                    <button
+                      key={modeId}
+                      type="button"
+                      className="btn-inst is-compact"
+                      aria-pressed={wb.executionBaseline === modeId}
+                      onClick={() => wb.setExecutionBaseline(modeId)}
+                    >
+                      {humanizeExecutionBaseline(modeId)}
+                    </button>
+                  ))}
+                </div>
+              </details>
+            ) : (
+              <div className="composer-popover-sec" style={{ marginTop: 4 }}>
+                <span className="composer-popover-sec-label">执行基线</span>
+                <div className="seg-pills">
+                  {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
+                    <button
+                      key={modeId}
+                      type="button"
+                      className="btn-inst is-compact"
+                      aria-pressed={wb.executionBaseline === modeId}
+                      onClick={() => wb.setExecutionBaseline(modeId)}
+                    >
+                      {humanizeExecutionBaseline(modeId)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )
+          )}
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  const portalTarget = typeof document !== 'undefined' ? document.body : null;
+
   return (
-    <div className="composer" ref={barRef}>
+    <div className={`composer ${narrowRail ? 'is-narrow-rail' : ''}`} ref={barRef}>
       {queue.length > 0 && (
         <div className="composer-queue">
           <div className="composer-queue-banner">
@@ -593,12 +1189,18 @@ export function Composer({
               aria-expanded={openPopover === 'hub'}
               aria-controls={renderedPopover === 'hub' ? hubPopoverId : undefined}
               onClick={() => setOpenPopover((p) => (p === 'hub' ? null : 'hub'))}
-              title="切换当前对话组合配置"
+              title={`切换当前对话组合配置（${pillMeta.hub.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`}
             >
               <HubIcon size={12} />
               <span className="ellipsis composer-caps-hub">
                 {activeHub?.name ?? '默认组合'}
               </span>
+              <span className="composer-source-badge" data-source={pillMeta.hub.source}>
+                {pillMeta.hub.sourceLabel}
+              </span>
+              {pillMeta.isPendingNewThread && (
+                <span className="composer-pending-badge">待建预览</span>
+              )}
               {cascade?.substitutedFrom && (
                 <span className="attribution-pill">↪ 替补</span>
               )}
@@ -607,115 +1209,6 @@ export function Composer({
               )}
               <ChevronIcon size={10} />
             </button>
-
-            {renderedPopover === 'hub' && (
-              <div
-                id={hubPopoverId}
-                className="composer-popover"
-                data-state={closingPopover === 'hub' ? 'closing' : 'open'}
-                aria-hidden={closingPopover === 'hub' ? true : undefined}
-                role="dialog"
-                aria-label="组合配置快速切换"
-              >
-                <div className="composer-popover-head">
-                  <strong>组合配置 Hub</strong>
-                  <label className="composer-check">
-                    <input
-                      type="checkbox"
-                      checked={persistEmployeeDefault}
-                      onChange={(e) => setPersistEmployeeDefault(e.target.checked)}
-                    />
-                    <span>设为该员工默认</span>
-                  </label>
-                </div>
-
-                {cascade?.context.missing_combo_hub && (
-                  <div className="composer-notice">
-                    原组合配置已不存在，当前已安全回退
-                  </div>
-                )}
-
-                <div className="composer-popover-list">
-                  {comboHubs.length === 0 ? (
-                    <div className="composer-popover-empty">
-                      暂无组合配置，请在左侧“做法与模型组合 Hub”创建
-                    </div>
-                  ) : (
-                    comboHubs.map((hub) => {
-                      const selected = activeHub?.id === hub.id;
-                      return (
-                        <button
-                          key={hub.id}
-                          type="button"
-                          className={`composer-popover-item ${selected ? 'is-active' : ''}`}
-                          onClick={() => {
-                            void handleSelectComboHub(hub.id);
-                            setOpenPopover(null);
-                          }}
-                        >
-                          <span className="ellipsis">{hub.name}</span>
-                          {selected && <span className="dim">当前</span>}
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-
-                <div className="composer-popover-sec">
-                  <span className="composer-popover-sec-label">调度方式</span>
-                  <div className="seg-pills">
-                    <button
-                      type="button"
-                      className="btn-inst is-compact"
-                      aria-pressed={usagePriority.mode === 'matrix'}
-                      onClick={() => {
-                        if (activeHub) void handleSelectComboHub(activeHub.id, { mode: 'matrix' }, null);
-                      }}
-                    >
-                      智能矩阵轮转
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-inst is-compact"
-                      aria-pressed={usagePriority.mode === 'pinned'}
-                      onClick={() => {
-                        const firstPool = dialoguePools[0];
-                        if (activeHub && firstPool) {
-                          void handleSelectComboHub(
-                            activeHub.id,
-                            { mode: 'pinned', pool_id: firstPool },
-                            firstPool,
-                          );
-                        }
-                      }}
-                    >
-                      指定算力池
-                    </button>
-                  </div>
-                  {usagePriority.mode === 'pinned' && dialoguePools.length > 0 && activeHub && (
-                    <div className="seg-pills" style={{ marginTop: 6 }}>
-                      {dialoguePools.map((poolId) => (
-                        <button
-                          key={poolId}
-                          type="button"
-                          className="btn-ghost is-compact"
-                          aria-pressed={usagePriority.pool_id === poolId}
-                          onClick={() =>
-                            void handleSelectComboHub(
-                              activeHub.id,
-                              { mode: 'pinned', pool_id: poolId },
-                              poolId,
-                            )
-                          }
-                        >
-                          {humanizePoolId(poolId)}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
           </div>
 
           {/* Capsule 2: Main Engine / Track & Model quick-switch */}
@@ -730,10 +1223,13 @@ export function Composer({
                 aria-expanded={openPopover === 'track'}
                 aria-controls={renderedPopover === 'track' ? trackPopoverId : undefined}
                 onClick={() => setOpenPopover((p) => (p === 'track' ? null : 'track'))}
-                title="切换主控引擎与模型"
+                title={`切换主控引擎与模型（${pillMeta.track.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`}
               >
                 <span className="ellipsis composer-caps-track">
                   {activeModeLabel} · {effectiveModelLabel}
+                </span>
+                <span className="composer-source-badge" data-source={pillMeta.track.source}>
+                  {pillMeta.track.sourceLabel}
                 </span>
                 {writeToolLocked && (
                   <span className="attribution-pill" title="已执行写入工具，本轮失败仅允许同轨重跑">
@@ -742,65 +1238,6 @@ export function Composer({
                 )}
                 <ChevronIcon size={10} />
               </button>
-            )}
-
-            {renderedPopover === 'track' && !boundRouteLabel && (
-              <div
-                id={trackPopoverId}
-                className="composer-popover"
-                data-state={closingPopover === 'track' ? 'closing' : 'open'}
-                aria-hidden={closingPopover === 'track' ? true : undefined}
-                role="dialog"
-                aria-label="主控引擎与模型"
-              >
-                <div className="composer-popover-head">
-                  <strong>主控引擎与模型</strong>
-                  {writeToolLocked && (
-                    <span className="attribution-pill">写工具锁：仅允许重跑</span>
-                  )}
-                </div>
-
-                <div className="composer-popover-sec">
-                  <span className="composer-popover-sec-label">执行轨道</span>
-                  <div className="seg-pills">
-                    {TRACK_MODES.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        disabled={writeToolLocked && m.id !== activeMode}
-                        className="btn-inst is-compact"
-                        aria-pressed={activeMode === m.id}
-                        onClick={() => void handleSwitchTrackMode(m.id, effectiveModelLabel)}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="composer-popover-list">
-                  {modelOptions.length === 0 ? (
-                    <div className="composer-popover-empty">
-                      尚未探测到可用模型，请在“引擎接入”添加服务
-                    </div>
-                  ) : (
-                    modelOptions.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`composer-popover-item ${effectiveModelLabel === m ? 'is-active' : ''}`}
-                        onClick={() => {
-                          void handleSwitchTrackMode(activeMode, m);
-                          setOpenPopover(null);
-                        }}
-                      >
-                        <span className="mono ellipsis">{m}</span>
-                        {effectiveModelLabel === m && <span className="dim">当前</span>}
-                      </button>
-                    ))
-                  )}
-                </div>
-              </div>
             )}
           </div>
 
@@ -813,63 +1250,18 @@ export function Composer({
               aria-expanded={openPopover === 'effort'}
               aria-controls={renderedPopover === 'effort' ? effortPopoverId : undefined}
               onClick={() => setOpenPopover((p) => (p === 'effort' ? null : 'effort'))}
-              title="调整思考强度与执行基线"
+              title={`调整思考强度（${pillMeta.effort.sourceLabel}）`}
             >
               <span>
-                {humanizeEffort(effort)} · {humanizeExecutionBaseline(wb?.executionBaseline ?? 'risk_tested')}
+                {narrowRail
+                  ? humanizeEffort(effort)
+                  : `${humanizeEffort(effort)} · ${humanizeExecutionBaseline(wb?.executionBaseline ?? 'risk_tested')}`}
+              </span>
+              <span className="composer-source-badge" data-source={pillMeta.effort.source}>
+                {pillMeta.effort.sourceLabel}
               </span>
               <ChevronIcon size={10} />
             </button>
-
-            {renderedPopover === 'effort' && (
-              <div
-                id={effortPopoverId}
-                className="composer-popover"
-                data-state={closingPopover === 'effort' ? 'closing' : 'open'}
-                aria-hidden={closingPopover === 'effort' ? true : undefined}
-                role="dialog"
-                aria-label="思考强度与执行基线"
-              >
-                <div className="composer-popover-head">
-                  <strong>思考强度</strong>
-                  {cascade?.context.clamped_effort && (
-                    <span className="attribution-pill">已按上限钳位</span>
-                  )}
-                </div>
-                <div className="seg-pills">
-                  {effortOptions.map((lv) => (
-                    <button
-                      key={lv}
-                      type="button"
-                      className="btn-inst is-compact"
-                      aria-pressed={effort === lv}
-                      onClick={() => void handleSelectEffort(lv)}
-                    >
-                      {humanizeEffort(lv)}
-                    </button>
-                  ))}
-                </div>
-
-                {wb && (
-                  <div className="composer-popover-sec" style={{ marginTop: 8 }}>
-                    <span className="composer-popover-sec-label">执行基线</span>
-                    <div className="seg-pills">
-                      {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
-                        <button
-                          key={modeId}
-                          type="button"
-                          className="btn-inst is-compact"
-                          aria-pressed={wb.executionBaseline === modeId}
-                          onClick={() => wb.setExecutionBaseline(modeId)}
-                        >
-                          {humanizeExecutionBaseline(modeId)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
           </div>
 
           {browserTrigger}
@@ -889,6 +1281,8 @@ export function Composer({
           </button>
         </div>
       </div>
+
+      {portalTarget && renderedPopover ? createPortal(renderPopoverContent(), portalTarget) : null}
     </div>
   );
 }

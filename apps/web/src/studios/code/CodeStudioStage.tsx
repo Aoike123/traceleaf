@@ -23,7 +23,7 @@ import { versionForLaunch } from '../../lib/playbook-resolver.ts';
 import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import { useStepBindings } from '../../lib/use-playbooks.ts';
 import type { ComposerQueueItem } from '../../shell/Composer.tsx';
-import { BotIcon, ChevronIcon, PlusIcon } from '../../shell/Icons.tsx';
+import { ChevronIcon, PlusIcon } from '../../shell/Icons.tsx';
 import { InlineAttentionCards } from '../../shell/InlineAttentionCards.tsx';
 import { useInlineBrowser } from '../../shell/InlineBrowserCard.tsx';
 import { filterScopedPendingAttentions } from '../../lib/bridge/attention-cards.ts';
@@ -197,24 +197,6 @@ export function CodeStudioStage({
     );
     return (
       <div className="code-left-slot">
-        {curWb.activeEmployee && (
-          <button
-            type="button"
-            className="left-emp-card"
-            onClick={() => wbRef.current?.setActiveOverlay('org')}
-            title="切换部门或数字员工"
-          >
-            <BotIcon size={13} />
-            <div className="left-emp-meta ellipsis">
-              <span className="left-emp-dept">
-                {curWb.activeDepartment?.name ?? '研发部'}
-              </span>
-              <strong className="ellipsis">{curWb.activeEmployee.name}</strong>
-            </div>
-            <span className="left-emp-action">切换</span>
-          </button>
-        )}
-
         <div className="left-sec-head">
           <span className="left-sec-label">代码分支与会话</span>
           <button
@@ -384,16 +366,27 @@ export function CodeStudioStage({
     ],
   );
 
-  // Register Center-Right TitleBar `Overview` Popover summary
+  // Register Center-Right TitleBar `工作区活动` Popover summary (deduplicated by task/thread ID)
   const overviewSummary = useMemo(
     () => ({
-      subagentsCount: isRunning ? 1 : 0,
+      subagentsCount: 0,
       reviewStats: { additions: wt.totals.add, deletions: wt.totals.del },
       filesCount: wt.diffs.length,
       terminalCount: wt.ptyOpen ? 1 : 0,
       tasksCount: isRunning ? 1 : 0,
+      activeTaskIds: isRunning && activeThread?.id ? [activeThread.id] : [],
       artifactsCount: 0,
       items: [
+        ...(isRunning && activeThread?.id
+          ? [
+              {
+                id: `task:${activeThread.id}`,
+                category: 'task' as const,
+                title: activeThread.title || `${branchLabel} 对话任务`,
+                meta: '运行中',
+              },
+            ]
+          : []),
         ...wt.diffs.slice(0, 4).map((d) => ({
           id: `diff:${d.file_path}`,
           category: 'review' as const,
@@ -414,7 +407,17 @@ export function CodeStudioStage({
           : []),
       ],
     }),
-    [branchLabel, isRunning, wt.diffs, wt.ptyOpen, wt.ptyRunning, wt.totals.add, wt.totals.del],
+    [
+      activeThread?.id,
+      activeThread?.title,
+      branchLabel,
+      isRunning,
+      wt.diffs,
+      wt.ptyOpen,
+      wt.ptyRunning,
+      wt.totals.add,
+      wt.totals.del,
+    ],
   );
 
   const slots = useMemo(

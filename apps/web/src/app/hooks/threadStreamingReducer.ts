@@ -16,6 +16,7 @@ import type {
   StudioSessionCtx,
   ThreadNode,
   ThreadRecord,
+  UsagePriority,
 } from '../../contracts/os.ts';
 import {
   formatBridgeError,
@@ -562,6 +563,9 @@ export interface DispatchTurnDeps {
   projectMethodId?: string | null;
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
+  pendingComboHubId?: string | null;
+  pendingUsagePriority?: UsagePriority | null;
+  onClearPendingThreadOverrides?: () => void;
   threads: readonly ThreadRecord[];
   threadNodes: readonly ThreadNode[];
   tauriWorkspaces: readonly WorkspaceSummary[];
@@ -597,11 +601,20 @@ export function resolveInitialThreadTrack(params: {
   model: string;
   effort: string;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
+  pendingComboHubId?: string | null;
+  pendingUsagePriority?: UsagePriority | null;
 }) {
   const cascade = resolveConfigCascade({
     thread: {
       role_id: params.roleId,
       studio_id: params.studioId,
+      combo_hub_id: params.pendingComboHubId ?? null,
+      usage_priority: params.pendingUsagePriority ?? undefined,
+      usage_priority_explicit: Boolean(params.pendingUsagePriority),
+      pinned_pool_id:
+        params.pendingUsagePriority?.mode === 'pinned'
+          ? params.pendingUsagePriority.pool_id
+          : null,
       track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
     },
     employee: params.activeEmployee ?? null,
@@ -698,6 +711,8 @@ export async function dispatchStudioTurnAction(
       model: p.model,
       effort: p.effort,
       preferredTrackMode: p.preferredTrackMode,
+      pendingComboHubId: p.pendingComboHubId,
+      pendingUsagePriority: p.pendingUsagePriority,
     });
 
   if (p.bridge.mode !== 'tauri') {
@@ -747,10 +762,12 @@ export async function dispatchStudioTurnAction(
           employee_id: p.activeEmployee?.id ?? null,
           combo_hub_id: initial.cascade.context.combo_hub_id,
           usage_priority: initial.cascade.effectiveUsagePriority,
+          usage_priority_explicit: initial.cascade.context.usage_priority_source === 'thread',
           pinned_pool_id: initial.cascade.effectivePinnedPoolId,
         },
         ...prev,
       ]);
+      p.onClearPendingThreadOverrides?.();
     }
     activateThread(threadId);
     const pair = buildPreviewTurnPair({
@@ -837,6 +854,7 @@ export async function dispatchStudioTurnAction(
       };
       p.setTauriThreads((prev) => [createdSummary, ...(prev ?? [])]);
       p.setThreads((prev) => [{ ...createdSummary, studio_id: req.studioId, status: 'idle' }, ...prev]);
+      p.onClearPendingThreadOverrides?.();
     } else if (!inScope(existing!)) {
       throw new Error('目标线程不属于当前选中的工作区');
     }

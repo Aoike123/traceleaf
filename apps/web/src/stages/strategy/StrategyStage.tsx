@@ -307,6 +307,11 @@ export function StrategyStage({
           )}
 
           <div className="combo-hub-list">
+            {wb.comboHubs.length === 0 && (
+              <div className="all-clear-line">
+                <span>尚未创建模型组合 Hub，可点击右上角「新建组合 Hub」快速配置。</span>
+              </div>
+            )}
             {wb.comboHubs.map((hub) => {
               const linkedMethods = bindingsByHub.get(hub.id) ?? [];
               const linkedMethodIds = new Set(linkedMethods.map((m) => m.methodId));

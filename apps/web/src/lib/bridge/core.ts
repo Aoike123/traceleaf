@@ -18,6 +18,7 @@ import {
   EMPTY_BOOTSTRAP_STATE,
   EMPTY_TELEMETRY_OVERVIEW,
   type BootstrapState,
+  type BridgeStatus,
   type CreateThreadSpec,
   type KernelEventName,
   type PoolEndpointView,
@@ -142,6 +143,12 @@ export function detectBridgeMode(): RuntimeBridgeInfo {
     kernelConnected: hasTauri,
     mode: hasTauri ? 'tauri' : 'preview',
   };
+}
+
+export function detectBridgeStatus(
+  mode: RuntimeBridgeInfo['mode'] = detectBridgeMode().mode,
+): BridgeStatus {
+  return mode === 'tauri' ? 'connecting' : 'preview';
 }
 
 export function convertFileSrc(filePath: string, protocol?: string): string | null {
@@ -616,7 +623,7 @@ export function probePoolEndpoint(
           latency_ms: 0,
           http_status: null,
           detected_models: [],
-          message: `未找到端点 ${endpointId}`,
+          message: `[模拟预览] 未找到端点 ${endpointId}`,
         };
       }
       const models = ep.supported_models?.length ? [...ep.supported_models] : [...ep.models];
@@ -629,8 +636,8 @@ export function probePoolEndpoint(
         detected_models: models,
         message:
           ep.endpoint_kind.kind === 'llm_api'
-            ? `预览探测成功：发现 ${models.length} 个模型`
-            : `预览探测成功：${ep.endpoint_kind.kind} 就绪`,
+            ? `[模拟预览] 本地样例探测：列举 ${models.length} 个样例模型（未连接真实内核）`
+            : `[模拟预览] 本地样例状态：${ep.endpoint_kind.kind}（未连接真实内核）`,
       };
     });
   return invokeKernel<ProbeEndpointResult>('probe_pool_endpoint', { endpointId }, fallback);

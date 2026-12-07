@@ -1,6 +1,6 @@
 /**
  * Single 40px Meridian TitleBar: breadcrumb on left, contextual Video Canvas/Director
- * switcher in center when activeSpace === 'video', and center-right `Overview` +
+ * switcher in center when activeSpace === 'video', and center-right `工作区活动` +
  * far-right `agy-lens` floating popover triggers on the right.
  */
 import type { ReactNode } from 'react';

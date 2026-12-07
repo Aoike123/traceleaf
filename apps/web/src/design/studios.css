@@ -30,7 +30,7 @@
   padding: 4px 2px;
   border-radius: var(--r-ctrl);
   font-size: 13px;
-  line-height: 20px;
+  line-height: 1.62;
   color: var(--fg);
 }
 .stream-msg-text {
@@ -318,7 +318,9 @@
   gap: 6px;
   padding: 10px 12px;
   border-radius: var(--r-ctrl);
+  border: 1px solid var(--line-soft);
   background: var(--surface-card);
+  box-shadow: var(--rim-top);
 }
 .code-git-row,
 .code-git-probe-msg {

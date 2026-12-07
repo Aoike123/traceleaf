@@ -260,13 +260,19 @@ export function useDerivedTelemetry({
     [threads],
   );
 
-  const parallelCount = useMemo(
-    () =>
-      bridge.mode === 'tauri'
-        ? visibleTauriThreads.filter((t) => t.status === 'running').length
-        : runningTaskIds.length,
-    [bridge.mode, visibleTauriThreads, runningTaskIds],
-  );
+  const parallelCount = useMemo(() => {
+    const ids = new Set<string>();
+    const sourceThreads = bridge.mode === 'tauri' ? visibleTauriThreads : visibleThreads;
+    for (const thread of sourceThreads) {
+      if (thread.status === 'running') ids.add(thread.id);
+    }
+    if (bridge.mode !== 'tauri') {
+      for (const taskId of runningTaskIds) {
+        if (taskId) ids.add(taskId);
+      }
+    }
+    return ids.size;
+  }, [bridge.mode, visibleTauriThreads, visibleThreads, runningTaskIds]);
 
   const activeTauriThread = useMemo(() => {
     if (bridge.mode !== 'tauri' || visibleTauriThreads.length === 0) return null;

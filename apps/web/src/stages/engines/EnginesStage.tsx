@@ -13,11 +13,14 @@ import type {
   RoutingStrategy,
 } from '../../contracts/os.ts';
 import {
+  detectBridgeStatus,
   formatBridgeError,
   probePoolEndpoint,
+  type BridgeStatus,
   type ProbeEndpointResult,
   type UpsertPoolEndpointRequest,
 } from '../../lib/bridge.ts';
+import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
 import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
 import { PlusIcon } from '../../shell/Icons.tsx';
 import { AddServiceDrawer } from './AddServiceDrawer.tsx';
@@ -29,6 +32,7 @@ export interface EnginesStageProps {
   strategies: Record<string, RoutingStrategy>;
   cliPresets?: CliDriverPreset[];
   mediaDriverDescriptors?: DriverDescriptor[];
+  bridgeStatus?: BridgeStatus;
   onToggleEndpoint: (id: string) => void;
   onDeleteEndpoint?: (id: string) => Promise<void> | void;
   onProbeEndpoint?: (id: string) => Promise<ProbeEndpointResult>;
@@ -54,6 +58,7 @@ export function EnginesStage({
   strategies,
   cliPresets,
   mediaDriverDescriptors,
+  bridgeStatus: bridgeStatusProp,
   onToggleEndpoint,
   onDeleteEndpoint,
   onProbeEndpoint,
@@ -61,6 +66,9 @@ export function EnginesStage({
   onAddEndpoint,
   onAddCliEndpoint,
 }: EnginesStageProps) {
+  const wb = useOptionalWorkbench();
+  const effectiveBridgeStatus: BridgeStatus = bridgeStatusProp ?? wb?.bridgeStatus ?? detectBridgeStatus();
+  const isPreviewMode = effectiveBridgeStatus === 'preview';
   const [tab, setTab] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
   const [editingEndpoint, setEditingEndpoint] = useState<PoolEndpoint | null>(null);
@@ -151,7 +159,10 @@ export function EnginesStage({
   const handleProbe = async (ep: PoolEndpoint) => {
     setProbeById((prev) => ({
       ...prev,
-      [ep.id]: { status: 'testing', message: '正在执行内核连通探测…' },
+      [ep.id]: {
+        status: 'testing',
+        message: isPreviewMode ? '[模拟预览] 正在执行预演探测…' : '正在执行内核连通探测…',
+      },
     }));
 
     try {
@@ -162,17 +173,24 @@ export function EnginesStage({
         result.detected_models.length > 0
           ? ` · 探测到 ${result.detected_models.length} 个模型`
           : '';
+      const rawMessage =
+        isPreviewMode && !result.message.includes('[模拟预览]')
+          ? `[模拟预览] ${result.message}`
+          : result.message;
       setProbeById((prev) => ({
         ...prev,
         [ep.id]: {
           status: result.ok ? 'ok' : result.status === 'info' ? 'info' : 'error',
-          message: `${result.message}${result.latency_ms > 0 ? ` (${result.latency_ms} ms)` : ''}${modelNote}`,
+          message: `${rawMessage}${result.latency_ms > 0 ? ` (${result.latency_ms} ms)` : ''}${modelNote}`,
         },
       }));
     } catch (err) {
       setProbeById((prev) => ({
         ...prev,
-        [ep.id]: { status: 'error', message: `探测失败: ${formatBridgeError(err)}` },
+        [ep.id]: {
+          status: 'error',
+          message: `${isPreviewMode ? '[模拟预览] ' : ''}探测失败: ${formatBridgeError(err)}`,
+        },
       }));
     }
   };
@@ -255,6 +273,14 @@ export function EnginesStage({
               ))}
             </div>
             <div className="inline-form">
+              {isPreviewMode && (
+                <span
+                  className="status-chip is-draft"
+                  title="当前运行在浏览器预览模式，端点探测结果仅作界面预演"
+                >
+                  [模拟预览]
+                </span>
+              )}
               <span className="status-chip num">
                 {enabledCount}/{dialogueEndpoints.length} 启用中
                 {coolingCount > 0 ? ` · ${coolingCount} 冷却中` : ''}

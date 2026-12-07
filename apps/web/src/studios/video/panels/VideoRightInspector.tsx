@@ -313,6 +313,11 @@ export function VideoRightInspector({
                 />
               </div>
               <div className="video-asset-picker-list">
+                {filteredAssets.length === 0 && (
+                  <p className="dim" style={{ fontSize: 12, paddingBlock: 6 }}>
+                    {assetQuery.trim() ? '未找到匹配的全局资产' : '全局资产库暂无可用资产'}
+                  </p>
+                )}
                 {filteredAssets.slice(0, 8).map((a) => (
                   <div key={a.id} className="video-asset-pick-row">
                     <div className="ellipsis" style={{ flex: 1 }}>

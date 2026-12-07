@@ -19,6 +19,7 @@ import type {
   StudioId,
   ThreadNode,
   ThreadRecord,
+  UsagePriority,
 } from '../contracts/os.ts';
 import {
   formatBridgeError,
@@ -51,6 +52,9 @@ export interface UseWorkbenchActionsParams {
   methodComboBindings?: MethodComboBinding[];
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
+  pendingComboHubId?: string | null;
+  pendingUsagePriority?: UsagePriority | null;
+  onClearPendingThreadOverrides?: () => void;
   executionBaseline?: ExecutionBaseline;
   setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
   setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;

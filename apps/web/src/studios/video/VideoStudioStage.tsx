@@ -19,7 +19,6 @@ import type {
   VideoStudioStageProps,
   WorkspaceFileEntry,
 } from '../../contracts/video-studio.ts';
-import { BotIcon } from '../../shell/Icons.tsx';
 import { InfiniteCanvas } from './canvas/InfiniteCanvas.tsx';
 import { OpticalCueStrip } from './components/OpticalCueStrip.tsx';
 import { DirectorStage } from './director/DirectorStage.tsx';
@@ -265,26 +264,8 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   // Register Left Slot: `null` when hidden/collapsed -> renders ZERO blank gutter in LeftRail
   const leftSlot = useMemo(() => {
     if (drawerCollapsed) return null;
-    const curWb = wbRef.current;
     return (
       <div className="video-left-slot">
-        {curWb?.activeEmployee && (
-          <button
-            type="button"
-            className="left-emp-card"
-            onClick={() => wbRef.current?.setActiveOverlay('org')}
-            title="切换部门或数字员工"
-          >
-            <BotIcon size={13} />
-            <div className="left-emp-meta ellipsis">
-              <span className="left-emp-dept">
-                {curWb.activeDepartment?.name ?? '视频部'}
-              </span>
-              <strong className="ellipsis">{curWb.activeEmployee.name}</strong>
-            </div>
-            <span className="left-emp-action">切换</span>
-          </button>
-        )}
         <WorkspaceFileTree
           collapsed={false}
           onToggleCollapse={() => setDrawerCollapsed(true)}
@@ -374,13 +355,27 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     ws.staleNodes.length,
   ]);
 
-  // Register Center-Right TitleBar `Overview` summary
+  // Register Center-Right TitleBar `工作区活动` summary (deduplicated by thread ID)
+  const activeVideoThread = wb?.derived.activeVideoThread;
+  const videoRunning = activeVideoThread?.status === 'running';
   const overviewSummary = useMemo(
     () => ({
-      subagentsCount: wb?.derived.activeVideoThread?.status === 'running' ? 1 : 0,
+      subagentsCount: 0,
       filesCount: ws.workspaceFiles.length,
+      tasksCount: videoRunning ? 1 : 0,
+      activeTaskIds: videoRunning && activeVideoThread?.id ? [activeVideoThread.id] : [],
       artifactsCount: ws.staleNodes.length + (wb?.recentMediaJobs.length ?? 0),
       items: [
+        ...(videoRunning && activeVideoThread?.id
+          ? [
+              {
+                id: `task:${activeVideoThread.id}`,
+                category: 'task' as const,
+                title: activeVideoThread.title || '视频导演任务',
+                meta: '运行中',
+              },
+            ]
+          : []),
         ...ws.staleNodes.slice(0, 3).map((node) => ({
           id: `stale:${node.nodeId}`,
           category: 'artifact' as const,
@@ -394,7 +389,15 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
         })),
       ],
     }),
-    [onChangeMode, wb?.derived.activeVideoThread?.status, wb?.recentMediaJobs.length, ws.staleNodes, ws.workspaceFiles.length],
+    [
+      activeVideoThread?.id,
+      activeVideoThread?.title,
+      onChangeMode,
+      videoRunning,
+      wb?.recentMediaJobs.length,
+      ws.staleNodes,
+      ws.workspaceFiles.length,
+    ],
   );
 
   const slots = useMemo(

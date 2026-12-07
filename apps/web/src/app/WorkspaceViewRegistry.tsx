@@ -34,6 +34,7 @@ export interface OverviewSummaryItem {
 }
 
 export interface WorkspaceOverviewSummary {
+  activeTaskIds?: readonly string[];
   subagentsCount?: number;
   reviewStats?: { additions: number; deletions: number } | null;
   filesCount?: number;
