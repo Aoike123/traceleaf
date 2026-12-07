@@ -309,3 +309,73 @@ async fn a_rejected_assistant_write_reports_only_the_committed_failure() {
     );
     assert!(f.rt.thread_snapshot(&tid).unwrap().active_turn_id.is_none());
 }
+
+#[tokio::test]
+async fn switch_branch_updates_db_and_refreshes_cached_transcript() {
+    let f = Fixture::new(vec![Ok(chat("first")), Ok(chat("branch-a"))], false);
+    let tid = f.thread(native()).await;
+    let mut rx = f.rt.subscribe();
+
+    let t1 = f.rt.send_turn(&tid, input("turn 1")).await.unwrap();
+    let (leaf_1, status_1) = finish(&mut rx, &t1).await;
+    assert_eq!(status_1, TurnFinishStatus::Completed);
+
+    let t2 = f.rt.send_turn(&tid, input("turn 2")).await.unwrap();
+    let (leaf_2, status_2) = finish(&mut rx, &t2).await;
+    assert_eq!(status_2, TurnFinishStatus::Completed);
+
+    // Confirm cached transcript has both turns before switching.
+    assert_eq!(f.rt.transcript(&tid).unwrap().messages.len(), 4);
+
+    // Create a sibling branch manually under leaf_1 so we can switch between leaves.
+    let alt = os_db::ThreadNode {
+        id: "alt-leaf".into(),
+        thread_id: tid.clone(),
+        parent_node_id: Some(leaf_1.clone()),
+        turn_seq: 2,
+        kind: "message".into(),
+        payload_json: json!({"role":"assistant","text":"branch-b"}).to_string(),
+        created_at_ms: now_ms(),
+    };
+    f.db.insert_thread_node(&alt).unwrap();
+    let other_tid = f.thread(native()).await;
+    let other_node = os_db::ThreadNode {
+        id: "other-node".into(),
+        thread_id: other_tid,
+        parent_node_id: None,
+        turn_seq: 1,
+        kind: "message".into(),
+        payload_json: json!({"role":"assistant","text":"foreign"}).to_string(),
+        created_at_ms: now_ms(),
+    };
+    f.db.insert_thread_node(&other_node).unwrap();
+
+    // Cross-thread switch must fail and leave active_leaf_id untouched.
+    assert!(f.rt.switch_branch(&tid, "other-node").await.is_err());
+
+    let switched = f.rt.switch_branch(&tid, &leaf_1).await.unwrap();
+    assert_eq!(switched.active_leaf_id.as_deref(), Some(leaf_1.as_str()));
+    assert_eq!(
+        f.db.thread(&tid).unwrap().unwrap().active_leaf_id.as_deref(),
+        Some(leaf_1.as_str())
+    );
+    let transcript = f.rt.transcript(&tid).unwrap();
+    assert_eq!(transcript.messages.len(), 2);
+    assert!(matches!(
+        &transcript.messages[1],
+        CanonicalMessage::Assistant { text, .. } if text == "first"
+    ));
+
+    let back_to_2 = f.rt.switch_branch(&tid, &leaf_2).await.unwrap();
+    assert_eq!(back_to_2.active_leaf_id.as_deref(), Some(leaf_2.as_str()));
+    assert_eq!(f.rt.transcript(&tid).unwrap().messages.len(), 4);
+
+    let to_alt = f.rt.switch_branch(&tid, "alt-leaf").await.unwrap();
+    assert_eq!(to_alt.active_leaf_id.as_deref(), Some("alt-leaf"));
+    let alt_transcript = f.rt.transcript(&tid).unwrap();
+    assert_eq!(alt_transcript.messages.len(), 3);
+    assert!(matches!(
+        &alt_transcript.messages[2],
+        CanonicalMessage::Assistant { text, .. } if text == "branch-b"
+    ));
+}

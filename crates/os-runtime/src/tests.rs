@@ -618,6 +618,28 @@ async fn finish(
     .expect("turn completion")
 }
 
+#[tokio::test]
+async fn disabling_auto_substitute_stops_both_tracks_at_the_first_rate_limit() {
+    let f = Fixture::new(vec![Err(429), Ok(chat("fallback"))], true);
+    *f.cli.mcp_call.lock().unwrap() = None;
+    f.db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE execution_guardrails SET auto_substitute=0 WHERE id=1",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut events = f.rt.subscribe();
+    for track in [native(), cli()] {
+        let thread = f.thread(track).await;
+        let turn = f.rt.send_turn(&thread, input("limited")).await.unwrap();
+        assert_eq!(finish(&mut events, &turn).await.1, TurnFinishStatus::Failed);
+    }
+    assert_eq!(f.transport.requests.lock().unwrap().len(), 1);
+    assert_eq!(f.cli.launches.load(Ordering::SeqCst), 1);
+}
+
 mod cli_sessions;
 mod delegation;
 mod native_turns;

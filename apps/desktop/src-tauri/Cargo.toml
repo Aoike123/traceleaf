@@ -21,7 +21,7 @@ os-studio-sdk = { path = "../../../crates/os-studio-sdk" }
 serde.workspace = true
 serde_json.workspace = true
 studio-video-bridge = { path = "../../../crates/studio-video-bridge" }
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 tokio.workspace = true
 
 [dev-dependencies]

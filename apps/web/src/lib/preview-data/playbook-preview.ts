@@ -130,22 +130,22 @@ export function createPlaybookPreview() {
     return item;
   }
 
-  enqueueAttention('att_publish', 'video', 'AI 大事 · 发布前终审', {
+  enqueueAttention('att_publish', 'video', '「AI 大事 · 主成片」已就绪，等待确认发布时间', {
     gate: 'publish',
     project_id: 'ai-brief-main',
-    reason: '成片已送审，等待 CEO 确认发布排期。',
+    reason: '成片已通过质量检查，批准后将按排期自动准备发布。',
   });
-  enqueueAttention('att_budget', 'video', 'AI 日更号 · 日预算触线', {
+  enqueueAttention('att_budget', 'video', '「AI 日更号」今日花费已达上限（$6.00）', {
     gate: 'budget',
     account_id: 'account-daily',
     daily_cap_usd: 8,
-    reason: '今日已用 $6.00 / $6.00。申请将日上限调整到 $8.00 后恢复派单。',
+    reason: '已自动暂停该账号的新任务，避免超支。是否将今日上限提高到 $8.00 并恢复运行？',
   });
 
   function requestChange(id: string, action: RolloutAction, version: number) {
     const method = methods.find((m) => m.id === id);
-    if (!method?.versions.some((v) => v.version === version)) throw new Error('找不到做法版本');
-    if (method.pending_change) throw new Error('已有待审批的版本变更');
+    if (!method?.versions.some((v) => v.version === version)) throw new Error('找不到流程版本');
+    if (method.pending_change) throw new Error('已有待审批的流程变更');
     if (
       action === 'canary'
         ? method.canary || version <= method.active_version
@@ -153,13 +153,13 @@ export function createPlaybookPreview() {
     ) {
       throw new Error('当前版本不能执行此操作');
     }
-    const description = action === 'canary' ? '灰度试行 3 次' : '回滚';
+    const description = action === 'canary' ? '试运行 3 次' : '回退版本';
     const from = method.versions.find(
       (v) => v.version === (method.canary?.version ?? method.active_version),
     );
     const to = method.versions.find((v) => v.version === version)!;
     method.pending_change = { action, version };
-    return enqueueAttention(nextId('sop'), method.scope, `${method.title} · ${description} v${version}`, {
+    return enqueueAttention(nextId('sop'), method.scope, `工作流程更新：${method.title}（${description} v${version}）`, {
       gate: 'sop',
       method_id: id,
       version,
@@ -167,7 +167,10 @@ export function createPlaybookPreview() {
       diff: diffMethodVersions(from, to)
         .map((d) => `${d.label} · ${d.before ?? '无'} → ${d.after ?? '移除'}`)
         .join('\n'),
-      reason: `当前正式版本 v${method.active_version}，申请${description}至 v${version}。已启动的任务继续使用原版本。`,
+      reason:
+        action === 'canary'
+          ? `当前使用第 ${method.active_version} 版流程。是否先用新版流程试运行 3 次？正在进行中的任务不受影响。`
+          : `当前使用第 ${method.active_version} 版流程，确认回退到第 ${version} 版？正在进行中的任务不受影响。`,
     });
   }
   requestChange(code.id, 'canary', 2);

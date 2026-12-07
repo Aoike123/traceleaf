@@ -1,6 +1,8 @@
 //! Synchronous Tier-1 tools. The session and the list of project roots come from the host.
 
 mod collation;
+pub mod composition;
+pub mod file_ops;
 pub mod hash;
 mod json_order;
 pub mod legacy_importer;
@@ -18,13 +20,15 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub use composition::{composition_write, validate_composition};
+pub use file_ops::file_ops;
 pub use legacy_importer::{import_legacy_item, scan_legacy_library};
 pub use node_io::{node_read, node_write};
 pub use path_guard::{is_within_normalized, resolve_canonical_path, resolve_safe_workspace_path};
 pub use qa_probe::{
     ProbeCommandOutput, ProbeCommandRunner, QaProbeMetrics, QaProbeOptions, probe_qa_metrics,
 };
-pub use scanner::{WorkspaceScanSummary, read_canvas, scan_legacy_home, scan_workspace};
+pub use scanner::{WorkspaceScanSummary, list_dir, read_canvas, scan_legacy_home, scan_workspace};
 pub use voice::{edit_voice, timing, validate_voice, voice_hash, voice_update};
 
 #[derive(Debug, Error)]
@@ -138,18 +142,24 @@ pub fn dispatch_local_tool(
     let mut wrote_targets = Vec::new();
     let payload = match tool_name {
         "vw_workspace_scan" => json!({"scan": scan_workspace(root)?}),
+        "vw_list_dir" => list_dir(root, args)?,
         "vw_canvas_read" => json!({"snapshot": read_canvas(root)?}),
         "vw_legacy_scan" => {
             json!({"legacy": scan_legacy_home(args["home_dir"].as_str().map(Path::new))?})
         }
         "vw_node_read" => node_read(root, args)?,
-        "vw_node_write" | "vw_voice_update" => {
-            let result = if tool_name == "vw_node_write" {
-                node_write(root, args)?
-            } else {
-                voice_update(root, args)?
+        "vw_node_write" | "vw_voice_update" | "vw_composition_write" => {
+            let result = match tool_name {
+                "vw_node_write" => node_write(root, args)?,
+                "vw_voice_update" => voice_update(root, args)?,
+                _ => composition_write(root, args)?,
             };
             wrote_targets.push(string_arg(&result, "path")?.into());
+            result
+        }
+        "vw_file_ops" => {
+            let (result, targets) = file_ops(data_dir, registered_roots, ctx, args)?;
+            wrote_targets.extend(targets);
             result
         }
         "vw_scan_legacy_library" => serde_json::to_value(scan_legacy_library(

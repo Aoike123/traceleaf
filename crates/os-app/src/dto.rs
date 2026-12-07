@@ -8,7 +8,7 @@ use os_scheduler::{
     VideoQaMetrics,
 };
 use os_studio_sdk::StudioManifest;
-use os_telemetry::QuotaCycleSnapshot;
+use os_telemetry::{CycleDrill, QuotaCycleSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -43,6 +43,24 @@ pub struct ThreadSummary {
     pub archived: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadNodeView {
+    pub id: String,
+    pub thread_id: String,
+    pub parent_node_id: Option<String>,
+    pub turn_seq: i64,
+    pub kind: String,
+    pub payload_json: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadHistoryView {
+    pub thread: ThreadSummary,
+    pub nodes: Vec<ThreadNodeView>,
+    pub branch_leaves: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -391,3 +409,232 @@ pub struct QaReportView {
 }
 
 pub fn _assert_attention_item_used(_: Option<AttentionItem>) {}
+
+pub type CycleDrillView = CycleDrill;
+
+/* ---------- Phase 2 Clean-Room Contracts: AssetHub / Guardrails / Browser / Cleanup ---------- */
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalAssetCategory {
+    Template,
+    Voice,
+    Media,
+}
+
+impl GlobalAssetCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Template => "template",
+            Self::Voice => "voice",
+            Self::Media => "media",
+        }
+    }
+
+    pub fn from_str_checked(raw: &str) -> Option<Self> {
+        match raw {
+            "template" => Some(Self::Template),
+            "voice" => Some(Self::Voice),
+            "media" => Some(Self::Media),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GlobalAssetRecord {
+    pub id: String,
+    pub category: GlobalAssetCategory,
+    pub pack: String,
+    pub title: String,
+    pub summary: String,
+    pub source_rel_path: Option<String>,
+    pub preview_url: Option<String>,
+    pub tags: Vec<String>,
+    pub duration_sec: Option<f64>,
+    pub metadata_json: Value,
+    pub trashed: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ListGlobalAssetsQuery {
+    pub category: Option<GlobalAssetCategory>,
+    pub search: Option<String>,
+    pub include_trashed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpsertGlobalAssetRequest {
+    pub id: Option<String>,
+    pub category: GlobalAssetCategory,
+    pub pack: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    pub source_rel_path: Option<String>,
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub duration_sec: Option<f64>,
+    pub metadata_json: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApplyAssetResult {
+    pub asset_id: String,
+    pub workspace_id: String,
+    pub target_rel_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpsertUnifiedMethodRequest {
+    pub id: Option<String>,
+    pub scope: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub steps_json: Value,
+    pub gates_json: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectMethodBinding {
+    pub workspace_id: String,
+    pub method_id: Option<String>,
+    pub method_version: Option<i64>,
+    pub active_phase: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserPolicy {
+    OnDemand,
+    Always,
+    Off,
+}
+
+impl BrowserPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnDemand => "on_demand",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_str_checked(raw: &str) -> Option<Self> {
+        match raw {
+            "on_demand" => Some(Self::OnDemand),
+            "always" => Some(Self::Always),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+pub use os_runtime::SubagentPolicy;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecutionGuardrails {
+    pub browser_policy: BrowserPolicy,
+    pub subagent_policy: SubagentPolicy,
+    pub timeout_seconds: u32,
+    pub codex_network_access: bool,
+    pub auto_substitute: bool,
+    pub execution_baseline: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMode {
+    Agent,
+    HumanTakeover,
+    PausedHandoff,
+}
+
+impl BrowserMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::HumanTakeover => "human_takeover",
+            Self::PausedHandoff => "paused_handoff",
+        }
+    }
+
+    pub fn from_str_checked(raw: &str) -> Option<Self> {
+        match raw {
+            "agent" => Some(Self::Agent),
+            "human_takeover" => Some(Self::HumanTakeover),
+            "paused_handoff" => Some(Self::PausedHandoff),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserCursorState {
+    pub x: f64,
+    pub y: f64,
+    pub action: String,
+    pub label: String,
+    pub thinking: bool,
+    pub ts_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserPendingApproval {
+    pub approval_id: String,
+    pub reason: String,
+    pub target_url: String,
+    pub waited_ms: i64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserSessionSnapshot {
+    pub session_id: String,
+    pub thread_id: String,
+    pub mode: BrowserMode,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    pub visible: bool,
+    pub interactive: bool,
+    pub handoff_reason: Option<String>,
+    pub frame_data_url: Option<String>,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub cursor: Option<BrowserCursorState>,
+    pub pending_approval: Option<BrowserPendingApproval>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CleanupCandidateView {
+    pub thread_id: String,
+    pub workspace_id: String,
+    pub studio_id: String,
+    pub title: String,
+    pub status: String,
+    pub updated_at_ms: i64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ExecuteCleanupRequest {
+    pub thread_ids: Vec<String>,
+    pub preserve_ledger: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ExecuteCleanupResult {
+    pub deleted_threads: usize,
+    pub preserved_ledger: bool,
+    pub skipped_active_ids: Vec<String>,
+}

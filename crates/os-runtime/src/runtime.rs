@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -81,6 +81,8 @@ pub(crate) struct Turn {
     pub parent: Option<String>,
     pub events: broadcast::Sender<RuntimeEvent>,
     pub cancel: CancellationToken,
+    // A user cancellation can drain an already dispatched write up to the turn deadline.
+    pub deadline_expired: CancellationToken,
     pub steers: mpsc::Receiver<SteerMessage>,
     pub allowlist: Option<HashSet<String>>,
     pub system_prompt: String,
@@ -387,7 +389,7 @@ impl AgentRuntimeImpl {
                  VALUES (?1,?2,?3,?1,?4,?4) ON CONFLICT(id) DO NOTHING",
                 (&spec.workspace_id, &spec.studio_id, root.to_string_lossy().as_ref(), at))?;
             tx.execute("INSERT INTO threads(id,workspace_id,studio_id,parent_thread_id,role_id,title,track_json,status,created_at_ms,updated_at_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'active',?8,?8)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'idle',?8,?8)",
                 (&tid,&spec.workspace_id,&spec.studio_id,&spec.parent_thread_id,&spec.role_id,&spec.title,&track_json,at))?;
             tx.commit()?;
             Ok(())
@@ -400,7 +402,8 @@ impl AgentRuntimeImpl {
         debug_assert_eq!(t.nodes[user_node_index].id, job.user_node_id);
         let Job { id, input, .. } = job;
         let (tx, rx) = mpsc::channel(64);
-        let cancel = CancellationToken::new();
+        let deadline_expired = CancellationToken::new();
+        let cancel = deadline_expired.child_token();
         t.active = Some(Active {
             turn_id: id.clone(),
             cancel: cancel.clone(),
@@ -436,6 +439,7 @@ impl AgentRuntimeImpl {
             parent: spec.parent_thread_id.clone(),
             events: self.inner.events.clone(),
             cancel,
+            deadline_expired,
             steers: rx,
             allowlist,
             system_prompt: cfg.system_prompt.clone(),
@@ -491,6 +495,35 @@ impl AgentRuntimeImpl {
         history: &mut CanonicalTranscript,
         depth: u8,
     ) -> Result<(), RuntimeError> {
+        // Queued turns, late steers and delegated turns each read the settings when they start.
+        let guardrails = TurnGuardrails::load(&self.inner.db).await.map_err(error)?;
+        let timeout = Duration::from_secs(guardrails.timeout_seconds.into());
+        let deadline_expired = turn.deadline_expired.clone();
+        let execution = self.run_turn(turn, input, track, history, depth, guardrails);
+        tokio::pin!(execution);
+        match tokio::time::timeout(timeout, &mut execution).await {
+            Ok(result) => result,
+            Err(_) => {
+                deadline_expired.cancel();
+                // Let drivers interrupt the child process and release outstanding tool leases.
+                let _ = tokio::time::timeout(Duration::from_secs(1), execution).await;
+                Err(error(format!(
+                    "turn timed out after {} seconds",
+                    guardrails.timeout_seconds
+                )))
+            }
+        }
+    }
+
+    async fn run_turn(
+        &self,
+        turn: &mut Turn,
+        input: TurnInput,
+        track: &ExecutionTrack,
+        history: &mut CanonicalTranscript,
+        depth: u8,
+        guardrails: TurnGuardrails,
+    ) -> Result<(), RuntimeError> {
         let cfg = &self.inner.config;
         let base = cfg
             .studios
@@ -511,9 +544,14 @@ impl AgentRuntimeImpl {
         }
         let studio: Arc<dyn StudioPlugin> = match &cfg.delegation_resolver {
             Some(resolver)
-                if depth < cfg.delegation_policy.max_depth
+                if guardrails.subagent_policy != SubagentPolicy::Off
+                    && depth < cfg.delegation_policy.max_depth
                     && cfg.delegation_policy.role_allowed(&turn.ctx.role_id) =>
             {
+                if guardrails.subagent_policy == SubagentPolicy::Always {
+                    turn.subagents
+                        .push_str("\nUse the available delegation tools for this turn.");
+                }
                 Arc::new(crate::delegation::OrchestratedStudioPlugin::new(
                     base.clone(),
                     self.weak(),
@@ -522,7 +560,12 @@ impl AgentRuntimeImpl {
                     depth,
                 ))
             }
-            _ => base.clone(),
+            _ => {
+                if guardrails.subagent_policy == SubagentPolicy::Off {
+                    turn.subagents.clear();
+                }
+                base.clone()
+            }
         };
         if let Some(binding) = &turn.workspace {
             let defs =
@@ -555,6 +598,7 @@ impl AgentRuntimeImpl {
                         pool_id,
                         model,
                         reasoning_effort.as_deref(),
+                        guardrails.auto_substitute,
                     )
                     .await
             }
@@ -576,6 +620,7 @@ impl AgentRuntimeImpl {
                         pool_id,
                         model.as_deref(),
                         reasoning_effort.as_deref(),
+                        guardrails,
                     )
                     .await
             }
@@ -622,7 +667,7 @@ impl AgentRuntimeImpl {
             let next = self
                 .with_thread(&tid, |t| {
                     t.active = None;
-                    let status = if turn.cancel.is_cancelled() {
+                    let status = if turn.cancel.is_cancelled() && !turn.deadline_expired.is_cancelled() {
                         TurnFinishStatus::Cancelled
                     } else if result.is_err() {
                         TurnFinishStatus::Failed
@@ -716,6 +761,30 @@ impl AgentRuntime for AgentRuntimeImpl {
             Ok(ThreadHandle {
                 thread_id: child.id,
                 active_leaf_id: child.active_leaf_id,
+                track: t.spec.track.clone(),
+            })
+        })
+    }
+    async fn switch_branch(
+        &self,
+        tid: &str,
+        leaf_node_id: &str,
+    ) -> Result<ThreadHandle, RuntimeError> {
+        self.with_thread(tid, |t| {
+            if t.active.is_some() || !t.queue.is_empty() {
+                return Err(error("cannot switch branch while turn is active or queued"));
+            }
+            let updated = self
+                .inner
+                .db
+                .switch_branch(tid, leaf_node_id)
+                .map_err(error)?;
+            let workspace = t.workspace.take();
+            *t = persistence::hydrate(&self.inner.db, tid)?;
+            t.workspace = workspace;
+            Ok(ThreadHandle {
+                thread_id: updated.id,
+                active_leaf_id: updated.active_leaf_id,
                 track: t.spec.track.clone(),
             })
         })

@@ -1004,6 +1004,7 @@ async fn live_agy_acp_initialize_handshake() {
         session_token: "live-smoke-token".into(),
         api_secret: None,
         resume_session_id: None,
+        guardrails: TurnGuardrails::load(&os_db::OsDb::open_in_memory().unwrap()).await.unwrap(),
     };
     let mut io = crate::cli_orchestrator::ProcessCliLauncher.launch(&launch).await.unwrap();
     io.send(json!({
@@ -1058,4 +1059,107 @@ async fn live_agy_acp_initialize_handshake() {
         "unexpected session/new response: {sess_resp}"
     );
     let _ = server.close().await;
+}
+
+struct VerifySteerContinueMock {
+    frames: Arc<Mutex<Vec<Value>>>,
+    steer_sent: Arc<tokio::sync::Notify>,
+}
+
+struct VerifySteerContinueIo {
+    queue: VecDeque<Value>,
+    frames: Arc<Mutex<Vec<Value>>>,
+    steer_sent: Arc<tokio::sync::Notify>,
+    pending_recv: bool,
+}
+
+#[async_trait]
+impl CliLauncher for VerifySteerContinueMock {
+    async fn launch(&self, _c: &CliLaunch) -> Result<Box<dyn CliIo>, RuntimeError> {
+        Ok(Box::new(VerifySteerContinueIo {
+            queue: VecDeque::new(),
+            frames: self.frames.clone(),
+            steer_sent: self.steer_sent.clone(),
+            pending_recv: false,
+        }))
+    }
+}
+
+#[async_trait]
+impl CliIo for VerifySteerContinueIo {
+    async fn send(&mut self, f: Value) -> Result<(), RuntimeError> {
+        self.frames.lock().unwrap().push(f.clone());
+        let id = &f["id"];
+        match f["method"].as_str().unwrap_or("") {
+            "initialized" => {}
+            "initialize" => self.queue.push_back(json!({"id": id, "result": {}})),
+            "thread/start" => self
+                .queue
+                .push_back(json!({"id": id, "result": {"thread": {"id": "session"}}})),
+            "turn/start" => {
+                self.queue
+                    .push_back(json!({"id": id, "result": {"turn": {"id": "turn-active-1"}}}));
+                self.queue.push_back(json!({
+                    "method": "turn/completed",
+                    "params": {"turn": {"id": "turn-active-1", "status": "completed"}}
+                }));
+            }
+            "turn/steer" => {
+                // Codex accepts verify steer and continues inside the existing turn without a new turn/started.
+                self.queue
+                    .push_back(json!({"id": id, "result": {"turnId": "turn-active-1"}}));
+                self.pending_recv = true;
+                self.steer_sent.notify_waiters();
+            }
+            "turn/interrupt" => {}
+            other => panic!("unexpected frame {other}: {f}"),
+        }
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Value, RuntimeError> {
+        if let Some(frame) = self.queue.pop_front() {
+            return Ok(frame);
+        }
+        if self.pending_recv {
+            std::future::pending::<()>().await;
+        }
+        Err(error("verify steer mock exhausted"))
+    }
+}
+
+#[tokio::test]
+async fn codex_verify_steer_preserves_turn_id_for_subsequent_interrupt() {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let steer_sent = Arc::new(tokio::sync::Notify::new());
+    let launcher = Arc::new(VerifySteerContinueMock {
+        frames: frames.clone(),
+        steer_sent: steer_sent.clone(),
+    });
+    let f = Fixture::configured(vec![], false, |_, cli_orch, _| {
+        cli_orch.launcher = launcher;
+    });
+    f.studio.fail_verify.store(1, Ordering::SeqCst);
+
+    let tid = f.thread(cli()).await;
+    let mut rx = f.rt.subscribe();
+    let notified = steer_sent.notified();
+    let turn = f.rt.send_turn(&tid, input("edit")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), notified)
+        .await
+        .expect("verify steer sent");
+
+    // Yield once so VerifyReply { ok: true } is processed before cancel fires.
+    tokio::task::yield_now().await;
+    f.rt.cancel(&tid).await.unwrap();
+    let (_, status) = finish(&mut rx, &turn).await;
+    assert_eq!(status, TurnFinishStatus::Cancelled);
+
+    let sent = frames.lock().unwrap();
+    let interrupt = sent
+        .iter()
+        .find(|m| m["method"] == "turn/interrupt")
+        .expect("expected turn/interrupt frame");
+    assert_eq!(interrupt["params"]["threadId"], "session");
+    assert_eq!(interrupt["params"]["turnId"], "turn-active-1");
 }

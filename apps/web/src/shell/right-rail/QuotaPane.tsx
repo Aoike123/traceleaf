@@ -1,142 +1,246 @@
 /**
- * Quota telemetry pane: 20-dot pool meters, AutoWake toggles, cycle bar drill-down,
- * and static context injection budget.
+ * Quota telemetry pane: 20-dot pool meters, AutoWake toggles, cycle bar drill-down
+ * with the kernel cycle ledger (`get_quota_cycle_drill`), and static context
+ * injection budget. Owns its own local selection/drill UI state.
  */
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { getQuotaCycleDrill, type CycleDrillView } from '../../lib/bridge.ts';
+import { humanizePoolId } from '../../lib/humanize.ts';
 import { allocateQuotaDots } from '../../lib/telemetry-math.ts';
-import type { CycleRangeId, QuotaFixture } from '../../lib/workspace-fixtures.ts';
+import type { CycleRangeId, QuotaTelemetryModel } from '../../lib/telemetry-models.ts';
 import { BackArrowIcon } from '../Icons.tsx';
 import { formatCompact, quotaRampColor } from './formatters.ts';
 
 export interface QuotaPaneProps {
-  fixture: QuotaFixture;
-  accountId: string;
-  autoWake: Record<string, boolean>;
-  cycleRange: CycleRangeId;
-  drillColumnId: string | null;
-  ctxExpanded: boolean;
-  onSelectAccount: (id: string) => void;
-  onToggleWake: (poolId: string) => void;
-  onChangeRange: (range: CycleRangeId) => void;
-  onDrill: (columnId: string | null) => void;
-  onToggleCtx: () => void;
+  data: QuotaTelemetryModel;
 }
 
-export function QuotaPane({
-  fixture,
-  accountId,
-  autoWake,
-  cycleRange,
-  drillColumnId,
-  ctxExpanded,
-  onSelectAccount,
-  onToggleWake,
-  onChangeRange,
-  onDrill,
-  onToggleCtx,
-}: QuotaPaneProps) {
+type CycleSegmentKind = CycleDrillView['segments'][number]['kind'];
+
+const SEGMENT_KIND_LABELS: Record<CycleSegmentKind, string> = {
+  normal: '常规',
+  surge: '尖峰',
+  slow: '缓升',
+  external: '外部调用',
+  unvalued: '未计价',
+  idle: '空档',
+};
+
+const SEGMENT_KIND_COLORS: Record<CycleSegmentKind, string> = {
+  normal: 'var(--t-tool)',
+  surge: 'var(--crit)',
+  slow: 'var(--q-medium)',
+  external: 'var(--t-agent)',
+  unvalued: 'var(--t-system)',
+  idle: 'var(--cell-empty)',
+};
+
+function segmentLabel(kind: CycleSegmentKind): string {
+  return SEGMENT_KIND_LABELS[kind] ?? '分段';
+}
+
+function segmentColor(kind: CycleSegmentKind): string {
+  return SEGMENT_KIND_COLORS[kind] ?? 'var(--t-system)';
+}
+
+function formatCycleDay(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '未记录';
+  return new Date(ms).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+}
+
+function formatWindowKind(kind: string): string {
+  if (kind === 'five_hour') return '5 小时周期';
+  if (kind === 'weekly' || kind === 'week') return '每周周期';
+  return kind || '周期';
+}
+
+function formatCycleSpan(cycle: CycleDrillView): string {
+  const start = cycle.cycle_start_ms ? formatCycleDay(cycle.cycle_start_ms) : '';
+  const end = formatCycleDay(cycle.resets_at_ms);
+  return start ? `${start} – ${end}` : end;
+}
+
+export function QuotaPane({ data }: QuotaPaneProps) {
+  const [accountId, setAccountId] = useState(data.accounts[0]?.id ?? '');
+  const [autoWake, setAutoWake] = useState<Record<string, boolean>>({});
+  const [cycleRange, setCycleRange] = useState<CycleRangeId>('month');
+  const [drillColumnId, setDrillColumnId] = useState<string | null>(null);
+  const [cycleDrill, setCycleDrill] = useState<CycleDrillView | null>(null);
+  const [cycleDrillLoading, setCycleDrillLoading] = useState(false);
+  const [cycleDrillError, setCycleDrillError] = useState<string | null>(null);
+  const drillRequestRef = useRef(0);
+  const [ctxExpanded, setCtxExpanded] = useState(false);
+
   const accountById = useMemo(
-    () => new Map(fixture.accounts.map((a) => [a.id, a])),
-    [fixture.accounts],
+    () => new Map(data.accounts.map((a) => [a.id, a])),
+    [data.accounts],
   );
-  const account = accountById.get(accountId) ?? fixture.accounts[0];
-  const range = fixture.ranges[cycleRange];
+  const account = accountById.get(accountId) ?? data.accounts[0];
+  const range = data.ranges[cycleRange];
   const drill = drillColumnId ? range.drills[drillColumnId] ?? null : null;
+  const drillColumn = range.columns.find((column) => column.id === drillColumnId);
+  const chartColumns = range.columns.length > 10
+    ? { gridTemplateColumns: `repeat(${range.columns.length}, minmax(24px, 1fr))` }
+    : undefined;
+  const cycleDrillView =
+    cycleDrill && cycleDrill.cycle_id === drillColumnId ? cycleDrill : null;
+
+  useEffect(() => {
+    if (!drillColumnId) {
+      setCycleDrill(null);
+      setCycleDrillError(null);
+      setCycleDrillLoading(false);
+      return;
+    }
+    const requestId = drillRequestRef.current + 1;
+    drillRequestRef.current = requestId;
+    setCycleDrill(null);
+    setCycleDrillLoading(true);
+    setCycleDrillError(null);
+    getQuotaCycleDrill(drillColumnId)
+      .then((result) => {
+        if (drillRequestRef.current !== requestId) return;
+        setCycleDrill(result);
+      })
+      .catch(() => {
+        if (drillRequestRef.current !== requestId) return;
+        setCycleDrillError('周期账本读取失败');
+      })
+      .finally(() => {
+        if (drillRequestRef.current !== requestId) return;
+        setCycleDrillLoading(false);
+      });
+    return () => {
+      drillRequestRef.current += 1;
+    };
+  }, [drillColumnId]);
+
+  const cycleModelLabel = useMemo(() => {
+    if (!cycleDrillView) return '';
+    const owner = data.accounts.find((a) =>
+      a.pools.some((pool) => pool.id === cycleDrillView.pool_id),
+    );
+    const pool = owner?.pools.find((candidate) => candidate.id === cycleDrillView.pool_id);
+    return [owner?.label, pool?.label ?? humanizePoolId(cycleDrillView.pool_id)]
+      .filter(Boolean)
+      .join(' · ');
+  }, [cycleDrillView, data.accounts]);
+
+  const cycleSegmentTotals = useMemo(() => {
+    if (!cycleDrillView) return { tokens: 0, costUsd: 0 };
+    return cycleDrillView.segments.reduce(
+      (acc, segment) => ({
+        tokens: acc.tokens + Math.max(0, segment.used_delta),
+        costUsd: acc.costUsd + Math.max(0, segment.cost_usd),
+      }),
+      { tokens: 0, costUsd: 0 },
+    );
+  }, [cycleDrillView]);
 
   return (
     <>
       <section className="lens-sec is-first">
-        <div className="scheme-pills">
-          {fixture.accounts.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              className="scheme-pill"
-              aria-selected={a.id === account.id}
-              onClick={() => onSelectAccount(a.id)}
-            >
-              <span className={`sdot is-${a.dot}`} aria-hidden="true" />
-              {a.label}
-            </button>
-          ))}
-        </div>
-        <div className="dim" style={{ fontSize: 11, marginBottom: 8 }}>
-          {account.plan}
-        </div>
-
-        {account.pools.map((pool, poolIdx) => (
-          <div
-            key={pool.id}
-            style={
-              poolIdx === 0
-                ? undefined
-                : { marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--line)' }
-            }
-          >
-            <div className="pool-head">
-              <span className="pool-label">{pool.label}</span>
-              <button
-                type="button"
-                className="wake-toggle"
-                onClick={() => onToggleWake(pool.id)}
-                aria-pressed={!!autoWake[pool.id]}
-              >
-                自动唤醒
-                <span
-                  className="switch-track"
-                  role="switch"
-                  aria-checked={!!autoWake[pool.id]}
-                  aria-label={`${pool.label} 自动唤醒`}
-                />
-              </button>
-            </div>
-            {pool.limits.map((limit) => {
-              const lit = allocateQuotaDots(limit.remainingFraction, 20);
-              const color = quotaRampColor(limit.remainingFraction);
-              return (
-                <div className="limit" key={limit.id}>
-                  <div className="limit-head">
-                    <span>{limit.label}</span>
-                    <span className="num">{limit.resetsIn}</span>
-                  </div>
-                  <div className="limit-body">
-                    <div className="meter" role="img" aria-label={limit.label}>
-                      {Array.from({ length: 20 }, (_, i) => (
-                        <i key={i} style={i < lit ? { background: color } : undefined} />
-                      ))}
-                    </div>
-                    <div
-                      className="limit-pct num"
-                      style={
-                        limit.remainingFraction < 0.5 ? { color: 'var(--warn)' } : undefined
-                      }
-                    >
-                      {Math.round(limit.remainingFraction * 100)}%
-                      <span className="lbl">剩余</span>
-                    </div>
-                  </div>
-                  {limit.spentUsd != null && (
-                    <div className="wbudget-val num">
-                      <span>本周期已花 ${limit.spentUsd.toFixed(2)}</span>
-                      <span>
-                        满额约 ${limit.fullValueUsd?.toFixed(2)}{' '}
-                        <span className={`wdelta ${limit.deltaTone ?? 'ok'}`}>
-                          {limit.deltaPct! > 0 ? '+' : ''}
-                          {limit.deltaPct}%
-                        </span>
-                      </span>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+        {!account ? (
+          <div className="dim" style={{ fontSize: 12, padding: '8px 0' }}>
+            暂无账号额度周期采样
           </div>
-        ))}
+        ) : (
+          <>
+            <div className="scheme-pills">
+              {data.accounts.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  className="scheme-pill"
+                  aria-selected={a.id === account.id}
+                  onClick={() => setAccountId(a.id)}
+                >
+                  <span className={`sdot is-${a.dot}`} aria-hidden="true" />
+                  {a.label}
+                </button>
+              ))}
+            </div>
+            <div className="dim" style={{ fontSize: 11, marginBottom: 8 }}>
+              {account.plan}
+            </div>
+
+            {account.pools.map((pool, poolIdx) => (
+              <div
+                key={pool.id}
+                style={
+                  poolIdx === 0
+                    ? undefined
+                    : { marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--line)' }
+                }
+              >
+                <div className="pool-head">
+                  <span className="pool-label">{pool.label}</span>
+                  <button
+                    type="button"
+                    className="wake-toggle"
+                    onClick={() =>
+                      setAutoWake((prev) => ({ ...prev, [pool.id]: !prev[pool.id] }))
+                    }
+                    aria-pressed={!!autoWake[pool.id]}
+                  >
+                    自动唤醒
+                    <span
+                      className="switch-track"
+                      role="switch"
+                      aria-checked={!!autoWake[pool.id]}
+                      aria-label={`${pool.label} 自动唤醒`}
+                    />
+                  </button>
+                </div>
+                {pool.limits.map((limit) => {
+                  const lit = allocateQuotaDots(limit.remainingFraction, 20);
+                  const color = quotaRampColor(limit.remainingFraction);
+                  return (
+                    <div className="limit" key={limit.id}>
+                      <div className="limit-head">
+                        <span>{limit.label}</span>
+                        <span className="num">{limit.resetsIn}</span>
+                      </div>
+                      <div className="limit-body">
+                        <div className="meter" role="img" aria-label={limit.label}>
+                          {Array.from({ length: 20 }, (_, i) => (
+                            <i key={i} style={i < lit ? { background: color } : undefined} />
+                          ))}
+                        </div>
+                        <div
+                          className="limit-pct num"
+                          style={
+                            limit.remainingFraction < 0.5 ? { color: 'var(--warn)' } : undefined
+                          }
+                        >
+                          {Math.round(limit.remainingFraction * 100)}%
+                          <span className="lbl">剩余</span>
+                        </div>
+                      </div>
+                      {limit.spentUsd != null && (
+                        <div className="wbudget-val num">
+                          <span>本周期已花 ${limit.spentUsd.toFixed(2)}</span>
+                          <span>
+                            满额约 ${limit.fullValueUsd?.toFixed(2)}{' '}
+                            <span className={`wdelta ${limit.deltaTone ?? 'ok'}`}>
+                              {(limit.deltaPct ?? 0) > 0 ? '+' : ''}
+                              {limit.deltaPct ?? 0}%
+                            </span>
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </>
+        )}
       </section>
 
       <section className="lens-sec">
         <div className="lens-h2">
-          <span style={{ color: 'var(--fg)', fontWeight: 500 }}>历史周期估值</span>
+          <span style={{ color: 'var(--fg)', fontWeight: 500 }}>每周花费趋势</span>
           <div className="period-bar">
             {(
               [
@@ -150,7 +254,10 @@ export function QuotaPane({
                 type="button"
                 className="pill"
                 aria-selected={cycleRange === id}
-                onClick={() => onChangeRange(id)}
+                onClick={() => {
+                  setCycleRange(id);
+                  setDrillColumnId(null);
+                }}
               >
                 {label}
               </button>
@@ -168,10 +275,10 @@ export function QuotaPane({
           </span>
         </div>
 
-        {!drill ? (
+        {!drillColumn ? (
           <div>
-            <div className="cy-chart">
-              <div className="cy-x">
+            <div className="cy-chart" style={chartColumns ? { overflowX: 'auto' } : undefined}>
+              <div className="cy-x" style={chartColumns}>
                 {range.columns.map((col) => (
                   <span key={col.id} style={{ textAlign: 'center' }}>
                     {col.label ?? ''}
@@ -179,11 +286,11 @@ export function QuotaPane({
                 ))}
               </div>
               <div className="cy-y">
-                {fixture.yAxis.map((t) => (
-                  <span key={t}>{t}</span>
+                {data.yAxis.map((t, i) => (
+                  <span key={`${t}-${i}`}>{t}</span>
                 ))}
               </div>
-              <div className="cy-cols">
+              <div className="cy-cols" style={chartColumns}>
                 {range.columns.map((col) =>
                   col.clickable ? (
                     <button
@@ -191,7 +298,7 @@ export function QuotaPane({
                       className="cbar"
                       key={col.id}
                       title={`点击查看 ${col.label} 段级下钻`}
-                      onClick={() => onDrill(col.id)}
+                      onClick={() => setDrillColumnId(col.id)}
                     >
                       {col.cells.map((c, i) => (
                         <i className="cell" key={i} style={c ? { background: c } : undefined} />
@@ -214,46 +321,136 @@ export function QuotaPane({
           </div>
         ) : (
           <div className="cy-drill">
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                marginTop: 6,
-                fontSize: 11,
-              }}
-            >
+            <div className="cy-drill-head">
               <button
                 type="button"
                 className="btn-xs"
                 style={{ height: 20, padding: '0 7px' }}
-                onClick={() => onDrill(null)}
+                onClick={() => setDrillColumnId(null)}
               >
                 <BackArrowIcon />
-                <span>返回 · {drill.dateLabel} 分段</span>
+                <span>
+                  返回 · {cycleDrillView ? formatCycleSpan(cycleDrillView) : drill?.dateLabel ?? drillColumn.label}
+                </span>
               </button>
               <span className="dim num">
-                均值 ${drill.meanUsd.toFixed(2)} · 基线 ${drill.baselineUsd.toFixed(2)}
+                {cycleDrillLoading
+                  ? '读取周期账本…'
+                  : cycleDrillView
+                    ? '段级计费账本'
+                    : drill ? '本地采样估值' : ''}
               </span>
             </div>
-            <div className="seg-plot">
-              <div className="seg-ref" />
-              {drill.segments.map((seg) => (
-                <div
-                  key={seg.id}
-                  className={`seg-bar ${seg.surge ? 'is-surge' : ''}`}
-                  style={{ height: `${seg.heightPx}px` }}
-                />
-              ))}
-            </div>
-            <div className="seg-foot num">
-              <span>
-                {drill.window} · 尖峰 {drill.surgeFactor}
-              </span>
-              <span>
-                已花 ${drill.spentUsd.toFixed(2)} · 用量 {drill.usagePct}%
-              </span>
-            </div>
+
+            {cycleDrillError && (
+              <div className="lbl" role="alert" style={{ color: 'var(--crit)' }}>
+                {cycleDrillError}
+              </div>
+            )}
+
+            {cycleDrillView ? (
+              <>
+                <div className="cy-drill-meta">
+                  <span className="ellipsis" title={cycleModelLabel}>
+                    模型 · {cycleModelLabel || humanizePoolId(cycleDrillView.pool_id)}
+                  </span>
+                  <span className="num">{formatWindowKind(cycleDrillView.window_kind)}</span>
+                </div>
+                <div className="cy-drill-stats num">
+                  <div>
+                    <span className="lbl">周期花费</span>
+                    <strong>${cycleDrillView.spent_usd.toFixed(2)}</strong>
+                  </div>
+                  <div>
+                    <span className="lbl">已用量</span>
+                    <strong>{Math.round(cycleDrillView.usage_fraction * 100)}%</strong>
+                  </div>
+                  <div>
+                    <span className="lbl">峰值用量</span>
+                    <strong>{Math.round(cycleDrillView.peak_used_fraction * 100)}%</strong>
+                  </div>
+                  <div>
+                    <span className="lbl">分段 Token</span>
+                    <strong>{formatCompact(cycleSegmentTotals.tokens)}</strong>
+                  </div>
+                  <div>
+                    <span className="lbl">分段费用</span>
+                    <strong>${cycleSegmentTotals.costUsd.toFixed(2)}</strong>
+                  </div>
+                  <div>
+                    <span className="lbl">基线 / 均值</span>
+                    <strong>
+                      ${cycleDrillView.baseline_usd.toFixed(2)} / $
+                      {cycleDrillView.mean_usd.toFixed(2)}
+                    </strong>
+                  </div>
+                </div>
+                <div className="seg-plot" role="img" aria-label="周期分段用量柱图">
+                  <div className="seg-ref" />
+                  {cycleDrillView.segments.map((segment) => (
+                    <div
+                      key={segment.id}
+                      className={`seg-bar ${segment.surge ? 'is-surge' : ''}`}
+                      style={{
+                        height: `${Math.max(2, Math.min(66, segment.height_px))}px`,
+                        background: segmentColor(segment.kind),
+                      }}
+                      title={`${segmentLabel(segment.kind)} · ${formatCompact(
+                        segment.used_delta,
+                      )} tok · $${segment.cost_usd.toFixed(2)}`}
+                    />
+                  ))}
+                </div>
+                <ul className="cy-seg-list">
+                  {cycleDrillView.segments.map((segment) => (
+                    <li className="cy-seg-row" key={segment.id}>
+                      <i
+                        className="cy-seg-mark"
+                        style={{ background: segmentColor(segment.kind) }}
+                        aria-hidden="true"
+                      />
+                      <span>{segmentLabel(segment.kind)}</span>
+                      <span className="num">{formatCompact(segment.used_delta)} tok</span>
+                      <span className="num">${segment.cost_usd.toFixed(2)}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="seg-foot num">
+                  <span>
+                    {formatWindowKind(cycleDrillView.window_kind)} · 尖峰 ×
+                    {cycleDrillView.surge_factor.toFixed(2)}
+                  </span>
+                  <span className="ellipsis" title={cycleDrillView.endpoint_id}>
+                    端点 {cycleDrillView.endpoint_id || '未记录'}
+                  </span>
+                </div>
+              </>
+            ) : drill ? (
+              <>
+                <div className="seg-plot">
+                  <div className="seg-ref" />
+                  {drill.segments.map((seg) => (
+                    <div
+                      key={seg.id}
+                      className={`seg-bar ${seg.surge ? 'is-surge' : ''}`}
+                      style={{ height: `${seg.heightPx}px` }}
+                    />
+                  ))}
+                </div>
+                <div className="seg-foot num">
+                  <span>
+                    {drill.window} · 尖峰 {drill.surgeFactor}
+                  </span>
+                  <span>
+                    已花 ${drill.spentUsd.toFixed(2)} · 用量 {drill.usagePct}%
+                  </span>
+                </div>
+              </>
+            ) : !cycleDrillLoading && !cycleDrillError ? (
+              <div className="dim" style={{ fontSize: 11.5, padding: '6px 0' }}>
+                未获取到该周期的段级账本
+              </div>
+            ) : null}
           </div>
         )}
 
@@ -262,23 +459,23 @@ export function QuotaPane({
             <div>
               <div className="lbl">已用 / 总可用</div>
               <div style={{ fontSize: 12, fontWeight: 600 }}>
-                {fixture.summary.usedPct}%{' '}
+                {data.summary.usedPct}%{' '}
                 <span className="dim" style={{ fontWeight: 400 }}>
-                  / {fixture.summary.totalPct}%
+                  / {data.summary.totalPct}%
                 </span>
               </div>
             </div>
             <div>
               <div className="lbl">本周期剩余</div>
-              <div style={{ fontSize: 12, fontWeight: 600 }}>{fixture.summary.remainingPct}%</div>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>{data.summary.remainingPct}%</div>
             </div>
             <div>
               <div className="lbl">往期未用</div>
-              <div style={{ fontSize: 12, fontWeight: 600 }}>{fixture.summary.pastUnusedPct}%</div>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>{data.summary.pastUnusedPct}%</div>
             </div>
           </div>
           <div className="cy-q-bar">
-            {fixture.summary.barSegments.map((s, i) => (
+            {data.summary.barSegments.map((s, i) => (
               <span key={i} style={{ width: `${s.widthPct}%`, background: s.color }} />
             ))}
           </div>
@@ -287,40 +484,40 @@ export function QuotaPane({
 
       <section className="lens-sec">
         <div className="lens-h2">
-          <span style={{ color: 'var(--fg)', fontWeight: 500 }}>静态注入预算</span>
+          <span style={{ color: 'var(--fg)', fontWeight: 500 }}>固定上下文占用</span>
           <span className="num">Codex</span>
         </div>
         <div className="ctx-card">
           <button
             type="button"
             className="ctx-card-summary"
-            onClick={onToggleCtx}
+            onClick={() => setCtxExpanded((v) => !v)}
             aria-expanded={ctxExpanded}
           >
             <span className="num" style={{ fontSize: 15, fontWeight: 600 }}>
-              {formatCompact(fixture.staticBudget.tokens)}{' '}
+              {formatCompact(data.staticBudget.tokens)}{' '}
               <span className="dim" style={{ fontSize: 11, fontWeight: 400 }}>
                 tok 已注入
               </span>
             </span>
             <span className="dim num" style={{ fontSize: 11 }}>
-              {fixture.staticBudget.tools}
+              {data.staticBudget.tools}
             </span>
           </button>
           <div className="ctx-bar">
-            {fixture.staticBudget.segments.map((s, i) => (
+            {data.staticBudget.segments.map((s, i) => (
               <span key={i} style={{ width: `${s.widthPct}%`, background: s.color }} />
             ))}
           </div>
-          {ctxExpanded && (
+          {ctxExpanded && data.staticBudget.tokens > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              {fixture.staticBudget.breakdown.map((b) => (
+              {data.staticBudget.breakdown.map((b) => (
                 <div className="tok-row" key={b.label} style={{ height: 20 }}>
                   <i className="mark sq" style={{ background: b.color }} />
                   <span>{b.label}</span>
                   <span className="tok num">{formatCompact(b.tokens)}</span>
                   <span className="p num">
-                    {((b.tokens / fixture.staticBudget.tokens) * 100).toFixed(0)}%
+                    {((b.tokens / data.staticBudget.tokens) * 100).toFixed(0)}%
                   </span>
                 </div>
               ))}

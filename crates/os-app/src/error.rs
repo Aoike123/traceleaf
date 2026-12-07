@@ -67,6 +67,7 @@ impl From<os_runtime::RuntimeError> for AppError {
             os_runtime::RuntimeError::ThreadNotFound(id) => {
                 Self::NotFound(format!("thread `{id}` not found"))
             }
+            os_runtime::RuntimeError::Conflict(message) => Self::Conflict(message),
             os_runtime::RuntimeError::Internal(message) => Self::Runtime(message),
         }
     }

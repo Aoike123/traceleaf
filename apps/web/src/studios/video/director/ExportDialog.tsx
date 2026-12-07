@@ -1,0 +1,464 @@
+/**
+ * Embedded export sheet:
+ * Pre-flight checks (voice readiness, unresolved annotations, `stale_nodes_blocking`),
+ * export parameters, queue status, and cancel (`cancelQueuedRender` vs `vw_export_cancel`).
+ */
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import type { RenderJob, StudioSessionCtx } from '../../../contracts/os.ts';
+import type {
+  CompositionDocument,
+  RenderQueueStats,
+  VideoStudioPort,
+} from '../../../contracts/video-studio.ts';
+import {
+  VIDEO_ASPECT_PRESETS,
+  VIDEO_EXPORT_FORMATS,
+  VIDEO_FPS_PRESETS,
+} from '../../../lib/studio-options.ts';
+import { formatTimecode } from '../components/OpticalCueStrip.tsx';
+import { DarkroomSelect } from '../../../shell/DarkroomSelect.tsx';
+import { CloseIcon } from '../../../shell/Icons.tsx';
+import type { StaleNodeNotice } from '../state/useVideoWorkspace.ts';
+import { ProductImpactDialog } from './ProductImpactDialog.tsx';
+
+export interface ExportDialogProps {
+  open: boolean;
+  frozen: boolean;
+  projectId: string;
+  projectLabel: string;
+  compositionPath: string;
+  compositionDoc: CompositionDocument | null;
+  port: VideoStudioPort;
+  ctx: StudioSessionCtx;
+  onFlushCompositionSaves: () => Promise<void>;
+  staleNodes: StaleNodeNotice[];
+  unresolvedComments: number;
+  voicePaths: string[];
+  onResolveStaleNodes: (nodeIds: string[], action: 'keep_current' | 'waive') => void;
+  onInspectVoice?: (voicePath: string) => void;
+  onLocateNode?: (nodeId: string) => void;
+  onClose: () => void;
+}
+
+export function ExportDialog({
+  open,
+  frozen,
+  projectId,
+  projectLabel,
+  compositionPath,
+  compositionDoc,
+  port,
+  ctx,
+  onFlushCompositionSaves,
+  staleNodes,
+  unresolvedComments,
+  voicePaths,
+  onResolveStaleNodes,
+  onInspectVoice,
+  onLocateNode,
+  onClose,
+}: ExportDialogProps) {
+  const [aspectId, setAspectId] = useState('1080p');
+  const [fps, setFps] = useState('30');
+  const [format, setFormat] = useState<'mp4' | 'mov' | 'webm'>('mp4');
+  const [outputRelPath, setOutputRelPath] = useState(`exports/${projectId}.mp4`);
+
+  const [jobs, setJobs] = useState<RenderJob[]>([]);
+  const [stats, setStats] = useState<RenderQueueStats>({
+    limit: 2,
+    active: 0,
+    queued: 0,
+    completed: 0,
+  });
+  const [voiceIssues, setVoiceIssues] = useState<Array<{ path: string; unreadyCount: number }>>([]);
+  const [waivers, setWaivers] = useState<Record<string, string>>({});
+  const [impactOpen, setImpactOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const titleId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      if (impactOpen) setImpactOpen(false);
+      else onClose();
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [open, impactOpen, onClose]);
+
+  useEffect(() => {
+    setOutputRelPath(`exports/${projectId}.${format}`);
+  }, [projectId, format]);
+
+  const refreshQueue = useCallback(async () => {
+    try {
+      const res = await port.getExportStatus(ctx);
+      setJobs(res.jobs);
+      setStats(res.stats);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [port, ctx]);
+
+  useEffect(() => {
+    if (!open) return;
+    setError('');
+    void refreshQueue();
+    const timer = window.setInterval(() => {
+      void refreshQueue();
+    }, 1200);
+
+    let alive = true;
+    void Promise.all(
+      voicePaths.map(async (vp) => {
+        try {
+          const { doc } = await port.readVoice(ctx, vp);
+          const unready = doc.sentences.filter(
+            (s) => s.text.trim().length > 0 && s.state !== 'ready',
+          ).length;
+          return { path: vp, unreadyCount: unready };
+        } catch {
+          return { path: vp, unreadyCount: 0 };
+        }
+      }),
+    ).then((list) => {
+      if (alive) setVoiceIssues(list.filter((x) => x.unreadyCount > 0));
+    });
+
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [open, refreshQueue, voicePaths, port, ctx]);
+
+  const preset = useMemo(
+    () => VIDEO_ASPECT_PRESETS.find((p) => p.id === aspectId) ?? VIDEO_ASPECT_PRESETS[0],
+    [aspectId],
+  );
+
+  const isWaived = (node: StaleNodeNotice) => waivers[node.nodeId] === node.reason;
+  const pendingStale = staleNodes.filter((node) => !isWaived(node));
+  const waivedNodes = staleNodes.filter(isWaived).map((node) => node.nodeId);
+  const staleBlocking = pendingStale.length > 0;
+
+  const startExport = async () => {
+    if (frozen) return;
+    if (staleBlocking) {
+      setImpactOpen(true);
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await onFlushCompositionSaves();
+      const safeOut = outputRelPath.trim() || `exports/${projectId}.${format}`;
+      await port.enqueueExport(ctx, {
+        compositionPath: compositionPath || 'main.composition.json',
+        deliverableId: projectId,
+        outputRelPath: safeOut,
+        width: preset.width,
+        height: preset.height,
+        fps: Number(fps) || 30,
+        format,
+        waivedStaleNodeIds: waivedNodes.length ? waivedNodes : undefined,
+      });
+      await refreshQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelJob = async (job: RenderJob) => {
+    setBusy(true);
+    setError('');
+    try {
+      const nextJobs = await port.cancelExport(ctx, job.id, job.state);
+      setJobs(nextJobs);
+      await refreshQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!open) return null;
+
+  return (
+    <aside
+      className="vw-right-sheet"
+      aria-labelledby={titleId}
+      style={{ flex: '0 0 min(360px, 42%)', minWidth: 0, padding: 0, gap: 0, borderLeft: '1px solid var(--vw-line)' }}
+    >
+      <header className="vw-portal-dialog-head">
+        <div className="ellipsis">
+          <strong id={titleId}>导出成片</strong>
+          <small style={{ display: 'block', color: 'var(--vw-text-3)' }}>{projectLabel}</small>
+        </div>
+        <button type="button" className="vw-iconbtn" aria-label="关闭导出抽屉" onClick={onClose}>
+          <CloseIcon />
+        </button>
+      </header>
+      <div className="vw-portal-dialog-body" style={{ padding: 12, scrollbarGutter: 'stable' }}>
+        {error && (
+          <div
+            role="alert"
+            style={{
+              padding: '10px 12px',
+              borderRadius: 'var(--vw-r)',
+              border: '1px solid rgba(242, 125, 117, 0.42)',
+              background: 'var(--vw-err-weak)',
+              color: 'var(--vw-err)',
+              fontSize: 12.5,
+            }}
+          >
+            {error}
+          </div>
+        )}
+
+        {/* Pre-Flight Checks */}
+        <section
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: 12,
+            borderRadius: 'var(--vw-r-lg)',
+            border: '1px solid var(--vw-line)',
+            background: 'var(--vw-card)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: 12.5 }}>导出前检查清单</strong>
+            <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
+              时长 {formatTimecode(compositionDoc?.duration ?? 0, Number(fps) || 30)}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+            <span>旁白配音就绪状态</span>
+            {voiceIssues.length > 0 ? (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span className="vw-badge is-warn">
+                  {voiceIssues.reduce((s, x) => s + x.unreadyCount, 0)} 句待合成
+                </span>
+                {onInspectVoice && (
+                  <button
+                    type="button"
+                    className="vw-btn vw-btn-ghost"
+                    style={{ height: 22 }}
+                    onClick={() => {
+                      onInspectVoice(voiceIssues[0].path);
+                      onClose();
+                    }}
+                  >
+                    去合成
+                  </button>
+                )}
+              </div>
+            ) : (
+              <span className="vw-badge is-ok">已就绪</span>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+            <span>未处理审片批注</span>
+            {unresolvedComments > 0 ? (
+              <span className="vw-badge is-warn">{unresolvedComments} 条待确认</span>
+            ) : (
+              <span className="vw-badge is-ok">全部已处理</span>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+            <span>上游素材新鲜度</span>
+            {staleBlocking ? (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span className="vw-badge is-warn">{pendingStale.length} 项待核对</span>
+                <button
+                  type="button"
+                  className="vw-btn vw-btn-primary"
+                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                  onClick={() => setImpactOpen(true)}
+                >
+                  立即核对
+                </button>
+              </div>
+            ) : (
+              <span className="vw-badge is-ok">
+                {waivedNodes.length ? '已忽略并放行' : '一致'}
+              </span>
+            )}
+          </div>
+        </section>
+
+        {impactOpen && (
+          <ProductImpactDialog
+            open
+            staleNodes={pendingStale}
+            onLocateNode={(id) => {
+              onLocateNode?.(id);
+              onClose();
+            }}
+            onConfirmDecision={(decision, nodeIds) => {
+              if (decision === 'keep_current') onResolveStaleNodes(nodeIds, decision);
+              else setWaivers((current) => ({
+                ...current,
+                ...Object.fromEntries(
+                  pendingStale.filter((node) => nodeIds.includes(node.nodeId)).map((node) => [node.nodeId, node.reason]),
+                ),
+              }));
+              if (nodeIds.length === pendingStale.length) setImpactOpen(false);
+            }}
+            onClose={() => setImpactOpen(false)}
+          />
+        )}
+
+        <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 128px), 1fr))', gap: 10 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
+            <span style={{ color: 'var(--vw-text-2)' }}>画幅与分辨率</span>
+            <DarkroomSelect
+              ariaLabel="选择导出分辨率"
+              value={aspectId}
+              options={VIDEO_ASPECT_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
+              onChange={setAspectId}
+            />
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
+            <span style={{ color: 'var(--vw-text-2)' }}>导出帧率</span>
+            <DarkroomSelect
+              ariaLabel="选择导出帧率"
+              value={fps}
+              options={VIDEO_FPS_PRESETS.map((n) => ({ value: String(n), label: `${n} fps` }))}
+              onChange={setFps}
+            />
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
+            <span style={{ color: 'var(--vw-text-2)' }}>封装格式</span>
+            <DarkroomSelect
+              ariaLabel="选择导出格式"
+              value={format}
+              options={VIDEO_EXPORT_FORMATS.map((f) => ({ value: f.id, label: f.label }))}
+              onChange={(val) => setFormat(val as 'mp4' | 'mov' | 'webm')}
+            />
+          </div>
+
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, gridColumn: '1 / -1' }}>
+            <span style={{ color: 'var(--vw-text-2)' }}>输出相对路径</span>
+            <input
+              type="text"
+              className="vw-input vw-mono"
+              style={{ fontSize: 12 }}
+              value={outputRelPath}
+              onChange={(e) => setOutputRelPath(e.target.value)}
+            />
+          </label>
+        </section>
+
+        {/* Render Queue */}
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: 12.5 }}>渲染队列</strong>
+            <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
+              运行中 {stats.active}/{stats.limit} · 排队 {stats.queued}
+            </span>
+          </div>
+
+          {jobs.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--vw-text-3)', padding: '8px 0' }}>
+              暂无导出任务，点击下方「开始导出成片」即可入队压制。
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {jobs.map((job) => {
+                const cancellable = job.state === 'queued' || job.state === 'running';
+                return (
+                  <div
+                    key={job.id}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 'var(--vw-r)',
+                      border: '1px solid var(--vw-line)',
+                      background: 'var(--vw-card)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                      <span className="vw-mono" style={{ fontSize: 12, color: 'var(--vw-text)' }}>
+                        {job.output_rel_path || job.project_id}
+                      </span>
+                      <span style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
+                        {job.stage || job.state}
+                        {job.progress !== undefined ? ` · ${Math.round(job.progress * 100)}%` : ''}
+                      </span>
+                    </div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span
+                        className={`vw-badge ${
+                          job.state === 'completed'
+                            ? 'is-ok'
+                            : job.state === 'failed'
+                              ? 'is-err'
+                              : job.state === 'running'
+                                ? 'is-warn'
+                                : ''
+                        }`}
+                      >
+                        {job.state === 'completed'
+                          ? '已完成'
+                          : job.state === 'running'
+                            ? '压制中'
+                            : job.state === 'queued'
+                              ? '排队中'
+                              : job.state === 'cancelled'
+                                ? '已取消'
+                                : '失败'}
+                      </span>
+                      {cancellable && (
+                        <button
+                          type="button"
+                          className="vw-btn vw-btn-danger"
+                          style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                          disabled={busy}
+                          onClick={() => void handleCancelJob(job)}
+                        >
+                          取消
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+      <footer className="vw-portal-dialog-foot">
+        <button
+          type="button"
+          className="vw-btn vw-btn-final"
+          disabled={busy || frozen}
+          onClick={() => void startExport()}
+        >
+          {frozen
+            ? '账号已暂停'
+            : staleBlocking
+              ? '先核对上游变更'
+              : busy
+                ? '正在提交导出…'
+                : '开始导出成片'}
+        </button>
+      </footer>
+    </aside>
+  );
+}

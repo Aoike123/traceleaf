@@ -1,155 +1,125 @@
-/* Meridian · agy-monochrome design tokens
- * Frozen decision: 单色克制收束（Codex 极简调）× agy-hub × agy-lens × video-workbench D65 optical darkroom.
- *
- * Chrome stays strictly monochrome; colour is reserved for quantitative dot matrices,
- * 6px semantic micro-dots and the D65 video canvas accents.
- * Both polarities are *calibrated* (never a mechanical inversion):
- *   - dark (default)      -> --surface #0f1012
- *   - daylight            -> [data-theme="light"] --surface #ffffff
+/* Meridian · Unified D65 Optical Darkroom Design Tokens (Dark-Only)
+ * Calibrated neutral obsidian ladder × Tungsten Amber (#E59A38) primary focus
+ * × Film Cyan (#38A39D) × Signal Vermilion (#E0483E)
+ * Telemetry quantitative dot grammar (--t-*, --q-*) strictly reserved for right-rail telemetry charts.
  */
 
 :root,
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  /* ---- Chrome: neutral charcoal plate (three columns share one base) ---- */
-  --surface: #0f1012;
-  --surface-left: #0f1012;
-  --surface-center: #0f1012;
-  --surface-right: #0f1012;
-  --fg: #eaecef;
-  --dim: #8f959e;
-  --line: rgba(255, 255, 255, 0.08);
-  --raise: rgba(255, 255, 255, 0.045);
-  --raise-strong: rgba(255, 255, 255, 0.085);
+  /* ---- D65 Six-Layer Obsidian Surface Ladder ---- */
+  --surface-monitor: #0a0b0e;
+  --surface: #0b0c0e;
+  --surface-left: #121417;
+  --surface-center: #0b0c0e;
+  --surface-right: #121417;
+  --surface-panel: #121417;
+  --surface-strip: #16191f;
+  --surface-card: #181b20;
+  --surface-raise: #20242b;
+
+  /* ---- Ink & Rules ---- */
+  --fg: #eceeeb;
+  --dim: #b0b8c4;
+  --muted: #8e97a6;
+  --disabled: #6e7785;
+  --line: rgba(255, 255, 255, 0.09);
+  --line-soft: rgba(255, 255, 255, 0.06);
+  --raise: rgba(255, 255, 255, 0.05);
+  --raise-strong: rgba(255, 255, 255, 0.09);
   --empty: color-mix(in srgb, var(--dim) 24%, transparent);
   --cell-empty: rgba(255, 255, 255, 0.05);
+  --rim-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --rim-float: inset 0 1px 0 rgba(255, 255, 255, 0.09);
 
-  --chrome-accent: #ededef;
-  --nav-active-bg: rgba(255, 255, 255, 0.08);
-  --nav-active-border: rgba(255, 255, 255, 0.14);
-  --send-bg: #ededef;
-  --send-fg: #111215;
-  --pulse-color: #d6dae0;
+  /* ---- Single Primary Signal Accent: Tungsten Amber ---- */
+  --accent: #e59a38;
+  --accent-bright: #f5c378;
+  --accent-fg: #120e08;
+  --accent-weak: rgba(229, 154, 56, 0.14);
+  --chrome-accent: #e59a38;
+  --nav-active-bg: rgba(229, 154, 56, 0.12);
+  --nav-active-border: rgba(229, 154, 56, 0.34);
 
-  --btn-border: color-mix(in srgb, var(--fg) 15%, transparent);
-  --btn-bg: color-mix(in srgb, var(--fg) 5.5%, transparent);
-  --btn-bg-hover: color-mix(in srgb, var(--fg) 11%, transparent);
-  --btn-pri-bg: rgba(255, 255, 255, 0.10);
-  --btn-pri-border: rgba(255, 255, 255, 0.24);
-  --btn-pri-fg: #f3f4f6;
+  /* ---- Four-Tier Button Tokens ---- */
+  --cta-final-bg: linear-gradient(180deg, #f0ad4e 0%, #e09128 100%);
+  --cta-final-bg-h: linear-gradient(180deg, #f5b962 0%, #e89b32 100%);
+  --cta-final-fg: #120e08;
+  --ink-bg: #252831;
+  --ink-hover: #2d313c;
+  --ink-fg: #eef0f4;
+  --ink-bd: rgba(255, 255, 255, 0.16);
+  --send-bg: #252831;
+  --send-fg: #eef0f4;
+  --btn-border: rgba(255, 255, 255, 0.12);
+  --btn-bg: #181b20;
+  --btn-bg-hover: #20242b;
+  --btn-pri-bg: #252831;
+  --btn-pri-border: rgba(255, 255, 255, 0.2);
+  --btn-pri-fg: #eef0f4;
+  --pulse-color: #e59a38;
 
-  /* ---- Luminous agy-lens quantitative data grammar ---- */
-  --c-system: #9aa0a6;
-  --c-user: #a8c7fa;
-  --c-agent: #4c8df6;
-  --c-tool: #f9ab00;
-  --c-custom: #c58af9;
-  --c-sysmsg: #f28b82;
-  --accent: #4c8df6;
+  /* ---- Semantic Signals ---- */
+  --ok: #38a39d;
+  --ok-soft: #9fcbc8;
+  --ok-weak: rgba(56, 163, 157, 0.14);
+  --warn: #e59a38;
+  --warn-weak: rgba(229, 154, 56, 0.14);
+  --crit: #e0483e;
+  --crit-weak: rgba(224, 72, 62, 0.15);
 
-  /* Quota health ramp (20-dot meters) */
+  /* ---- Agy-Lens Quantitative Telemetry Palette (Telemetry Charts ONLY) ---- */
+  --t-system: #9aa0a6;
+  --t-user: #a8c7fa;
+  --t-agent: #4c8df6;
+  --t-tool: #f9ab00;
+  --t-custom: #c58af9;
+  --t-sysmsg: #f28b82;
+  --c-system: var(--t-system);
+  --c-user: var(--t-user);
+  --c-agent: var(--t-agent);
+  --c-tool: var(--t-tool);
+  --c-custom: var(--t-custom);
+  --c-sysmsg: var(--t-sysmsg);
+
   --q-high: #38c27c;
   --q-medium: #f9ab00;
   --q-low: #f58434;
   --q-critical: #f25f5c;
 
-  /* Semantic text / 6px micro-dots */
-  --ok: color-mix(in srgb, #2fa36b 84%, #e3e3e3);
-  --warn: color-mix(in srgb, #d99100 84%, #e3e3e3);
-  --crit: color-mix(in srgb, #e5484d 86%, #e3e3e3);
-
-  /* ---- video-workbench D65 optical darkroom constants ---- */
-  --vw-monitor: #0a0b0e;
-  --amber-vw: #e59a38;
-  --cyan-vw: #38a39d;
-  --vw-shell-bg: #0d0e11;
-  --vw-topbar-bg: #14161a;
-  --vw-drawer-bg: #131519;
-  --vw-node-bg: #14161b;
-  --vw-float-bg: #191c22;
-  --vw-line: rgba(255, 255, 255, 0.09);
-  --vw-line-soft: rgba(255, 255, 255, 0.08);
-  --vw-fg: #e4e7ec;
-  --vw-fg-2: #cfd5de;
-  --vw-dim: #9aa0a6;
-  --vw-dim-2: #7e8590;
-  --vw-dim-3: #8b93a0;
-}
-
-/* Calibrated daylight polarity — never a mechanical inversion. */
-:root[data-theme='light'] {
-  color-scheme: light;
-
-  --surface: #ffffff;
-  --surface-left: #f7f8f9;
-  --surface-center: #ffffff;
-  --surface-right: #ffffff;
-  --fg: #1f1f1f;
-  --dim: #5f6368;
-  --line: color-mix(in srgb, var(--fg) 12%, transparent);
-  --raise: color-mix(in srgb, var(--fg) 4%, transparent);
-  --raise-strong: color-mix(in srgb, var(--fg) 8.5%, transparent);
-  --empty: color-mix(in srgb, var(--dim) 26%, transparent);
-  --cell-empty: color-mix(in srgb, var(--fg) 5%, transparent);
-
-  --chrome-accent: #1f1f1f;
-  --nav-active-bg: rgba(0, 0, 0, 0.06);
-  --nav-active-border: rgba(0, 0, 0, 0.14);
-  --send-bg: #1f1f1f;
-  --send-fg: #ffffff;
-  --pulse-color: #3c4043;
-
-  --btn-border: color-mix(in srgb, var(--fg) 18%, transparent);
-  --btn-bg: color-mix(in srgb, var(--fg) 4.5%, transparent);
-  --btn-bg-hover: color-mix(in srgb, var(--fg) 9%, transparent);
-  --btn-pri-bg: rgba(0, 0, 0, 0.06);
-  --btn-pri-border: rgba(0, 0, 0, 0.22);
-  --btn-pri-fg: #1f1f1f;
-
-  --c-agent: #1a73e8;
-  --c-tool: #b06000;
-  --accent: #1a73e8;
-
-  --ok: color-mix(in srgb, #137333 92%, var(--fg));
-  --warn: color-mix(in srgb, #b06000 92%, var(--fg));
-  --crit: color-mix(in srgb, #c5221f 92%, var(--fg));
-
-  /* Video monitor horizon stays constant #0A0B0E in daylight too, so the
-   * surround never tints the picture frame or its 12px isolation ring.
-   * The darkroom chrome around the canvas stays dark as well — only the
-   * app chrome switches polarity. */
-  --vw-monitor: #0a0b0e;
-  --vw-shell-bg: #0d0e11;
-  --vw-topbar-bg: #14161a;
-  --vw-drawer-bg: #131519;
-  --vw-node-bg: #14161b;
-  --vw-float-bg: #191c22;
-  --vw-line: rgba(255, 255, 255, 0.09);
-  --vw-line-soft: rgba(255, 255, 255, 0.08);
-  --vw-fg: #e4e7ec;
-  --vw-fg-2: #cfd5de;
-  --vw-dim: #9aa0a6;
-  --vw-dim-2: #7e8590;
-  --vw-dim-3: #8b93a0;
-}
-
-:root {
+  /* ---- Typography & 4px Concentric Radii ---- */
   --sans: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui,
     -apple-system, sans-serif;
   --mono: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, Consolas, monospace;
 
-  --fs-hero: 28px;
-  --fs-title: 15px;
+  --fs-hero: 24px;
+  --fs-title: 16px;
+  --fs-panel: 14px;
   --fs-body: 13.5px;
   --fs-ui: 13px;
   --fs-sub: 12px;
   --fs-micro: 11px;
 
-  --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --btn-radius: 999px;
+  --r-hair: 2px;
+  --r-sm: 4px;
+  --r-seg: 6px;
+  --r-ctrl: 8px;
+  --r-card: 12px;
+  --r-modal: 16px;
+  --r-composer: 20px;
+  --btn-radius: 8px;
 
-  --left-w: 232px;
+  /* ---- Physics & Timing ---- */
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-lens: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 130ms;
+  --dur-out: 150ms;
+  --dur-in: 220ms;
+
+  /* ---- Shell Geometry ---- */
+  --titlebar-h: 40px;
+  --left-w: 220px;
   --right-w: 360px;
   --center-max: 760px;
   --center-gap: 12px;

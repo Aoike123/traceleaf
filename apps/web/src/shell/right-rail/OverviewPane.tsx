@@ -6,54 +6,47 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ContextBreakdown } from '../../contracts/os.ts';
 import type { TauriOverviewFixture } from '../../lib/bridge.ts';
 import { allocateContextDots } from '../../lib/telemetry-math.ts';
-import type { OverviewFixture, TokenRowFixture } from '../../lib/workspace-fixtures.ts';
+import type { OverviewTelemetryModel, TokenRowModel } from '../../lib/telemetry-models.ts';
 import { CheckIcon, ChevronIcon, CopyIcon } from '../Icons.tsx';
-import { DOT_COLOR_BY_KEY, DOT_DISPLAY_ORDER, formatCompact } from './formatters.ts';
+import {
+  DOT_COLOR_BY_KEY,
+  DOT_DISPLAY_ORDER,
+  DOT_LABEL_BY_KEY,
+  formatCompact,
+} from './formatters.ts';
 
 export interface OverviewPaneProps {
-  fixture: OverviewFixture | TauriOverviewFixture;
+  data: OverviewTelemetryModel | TauriOverviewFixture;
   isTauriMode?: boolean;
 }
 
 const TOKEN_GROUPS = [0, 1, 2] as const;
 
-export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
+export function OverviewPane({ data, isTauriMode }: OverviewPaneProps) {
   const [copied, setCopied] = useState(false);
   const [copyNote, setCopyNote] = useState<string | null>(null);
   const copyTimer = useRef<number | null>(null);
 
   const explicitBreakdown =
-    'contextBreakdown' in fixture ? fixture.contextBreakdown : undefined;
+    'contextBreakdown' in data ? data.contextBreakdown : undefined;
 
   const breakdown: ContextBreakdown = useMemo(() => {
     if (explicitBreakdown) return explicitBreakdown;
-    if (isTauriMode) {
-      return {
-        context_window: fixture.contextWindow,
-        total_tokens: fixture.usedTokens,
-        system_prompt: 0,
-        studio_guide: 0,
-        studio_state: 0,
-        tools_schema: 0,
-        skills_sop: 0,
-        subagents: 0,
-        chat_history: 0,
-        tool_results: 0,
-      };
-    }
+    const rowTokens = (id: string) =>
+      data.tokenRows.find((r) => r.id === id)?.tokens ?? 0;
     return {
-      context_window: fixture.contextWindow,
-      total_tokens: fixture.usedTokens,
-      system_prompt: 2_400,
+      context_window: data.contextWindow,
+      total_tokens: data.usedTokens,
+      system_prompt: rowTokens('system'),
       studio_guide: 0,
       studio_state: 0,
-      tools_schema: 2_800,
-      skills_sop: 9_200,
-      subagents: 40_200,
-      chat_history: 14_300,
-      tool_results: 75_200,
+      tools_schema: rowTokens('systool'),
+      skills_sop: rowTokens('custom'),
+      subagents: rowTokens('agent'),
+      chat_history: rowTokens('user'),
+      tool_results: rowTokens('tool'),
     };
-  }, [explicitBreakdown, isTauriMode, fixture.contextWindow, fixture.usedTokens]);
+  }, [explicitBreakdown, data.contextWindow, data.usedTokens, data.tokenRows]);
 
   // 100-dot matrix always sums strictly to 100 via allocateContextDots.
   const dotSegments = useMemo(() => allocateContextDots(breakdown, 100), [breakdown]);
@@ -71,20 +64,34 @@ export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
     return ordered;
   }, [dotSegments]);
 
+  // Compact 5-color legend directly beside the 100-dot matrix (FEEL_SPEC §4.2).
+  const dotLegend = useMemo(
+    () =>
+      dotSegments
+        .filter((segment) => segment.key !== 'free' && segment.dots > 0)
+        .map((segment) => ({
+          key: segment.key,
+          dots: segment.dots,
+          color: DOT_COLOR_BY_KEY[segment.key] ?? 'var(--empty)',
+          label: DOT_LABEL_BY_KEY[segment.key] ?? segment.label,
+        })),
+    [dotSegments],
+  );
+
   const tokenRowsByGroup = useMemo(() => {
-    const groups: Record<0 | 1 | 2, TokenRowFixture[]> = { 0: [], 1: [], 2: [] };
-    for (const row of fixture.tokenRows) {
+    const groups: Record<0 | 1 | 2, TokenRowModel[]> = { 0: [], 1: [], 2: [] };
+    for (const row of data.tokenRows) {
       groups[row.group].push(row);
     }
     return groups;
-  }, [fixture.tokenRows]);
+  }, [data.tokenRows]);
 
   const usedPct =
-    fixture.contextWindow > 0 ? (fixture.usedTokens / fixture.contextWindow) * 100 : 0;
+    data.contextWindow > 0 ? (data.usedTokens / data.contextWindow) * 100 : 0;
 
   const handleCopy = async () => {
-    const text = `${fixture.modelLabel} · ${formatCompact(fixture.usedTokens)} / ${formatCompact(
-      fixture.contextWindow,
+    const text = `${data.modelLabel} · ${formatCompact(data.usedTokens)} / ${formatCompact(
+      data.contextWindow,
     )} tokens (${usedPct.toFixed(1)}%)`;
     let ok = true;
     try {
@@ -125,7 +132,7 @@ export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
         <div className="top-model">
           <span className="model-name">
             <span className="live-dot" aria-hidden="true" />
-            <span>{fixture.modelLabel}</span>
+            <span>{data.modelLabel}</span>
           </span>
           <button
             type="button"
@@ -143,12 +150,12 @@ export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
           </div>
         )}
         <div className="usage-row">
-          <span className="big num">{formatCompact(fixture.usedTokens)}</span>
-          <span className="of num">/ {formatCompact(fixture.contextWindow)} tokens</span>
+          <span className="big num">{formatCompact(data.usedTokens)}</span>
+          <span className="of num">/ {formatCompact(data.contextWindow)} tokens</span>
           <span className="pct num">{usedPct.toFixed(1)}%</span>
         </div>
         <div className="budget-line num">
-          请求预算 {formatCompact(fixture.requestBudget)}，已用 {fixture.budgetUsedPct}%
+          请求预算 {formatCompact(data.requestBudget)}，已用 {data.budgetUsedPct}%
         </div>
         <div className="dot-grid-100" role="img" aria-label="上下文 100 点矩阵">
           {dots.map((dot, i) => (
@@ -159,59 +166,72 @@ export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
             />
           ))}
         </div>
+        {dotLegend.length > 0 && (
+          <div className="legend-row dot-legend" aria-label="上下文点阵图例">
+            {dotLegend.map((item) => (
+              <span key={item.key}>
+                <i
+                  className={`legend-swatch ${item.key === 'chat_history' ? 'is-dot' : ''}`}
+                  style={{ background: item.color }}
+                />
+                {item.label} {item.dots}
+              </span>
+            ))}
+          </div>
+        )}
       </section>
 
       <section className="lens-sec">
         <div className="lens-h2">
-          <span>输出速度</span>
-          <span className="num">{fixture.callCount} 次调用</span>
+          <span>生成速度</span>
+          <span className="num">{data.callCount} 次调用</span>
         </div>
         <div className="speed-head">
           <div>
-            <div className="lbl">流式速度</div>
+            <div className="lbl">实时速度</div>
             <div className="fig num">
-              {fixture.streamTokPerSec.toFixed(1)}
-              <span className="unit">tok/s</span>
+              {data.streamTokPerSec.toFixed(1)}
+              <span className="unit">字/秒</span>
             </div>
-            <div className="lbl num">均值 {fixture.avgTokPerSec.toFixed(1)} tok/s</div>
+            <div className="lbl num">均值 {data.avgTokPerSec.toFixed(1)} tok/s</div>
           </div>
           <div className="trend">
             <div className="bars" aria-hidden="true">
-              {fixture.trend.map((h, i) => (
+              {data.trend.map((h, i) => (
                 <i
                   key={i}
-                  className={`sbar ${i === fixture.trend.length - 1 ? 'last' : ''}`}
+                  className={`sbar ${i === data.trend.length - 1 ? 'last' : ''}`}
                   style={{ height: `${h}px` }}
                 />
               ))}
             </div>
-            <div className="lbl mono">中位数 {fixture.medianTokPerSec} tok/s</div>
+            <div className="lbl mono">中位数 {data.medianTokPerSec} tok/s</div>
           </div>
         </div>
         <div className="stats-3">
           <div>
-            <div className="lbl">端到端</div>
+            <div className="lbl">综合速度</div>
             <div className="v num">
-              {fixture.endToEndTokPerSec.toFixed(1)}
+              {data.endToEndTokPerSec.toFixed(1)}
               <span className="unit">tok/s</span>
             </div>
           </div>
           <div>
-            <div className="lbl">首字延迟</div>
-            <div className="v num">{fixture.ttftSec.toFixed(2)}s</div>
+            <div className="lbl">首字响应</div>
+            <div className="v num">{data.ttftSec.toFixed(2)}s</div>
           </div>
           <div>
-            <div className="lbl">缓存命中</div>
-            <div className="v num">{fixture.cacheHitPct}%</div>
+            <div className="lbl">缓存省流</div>
+            <div className="v num">{data.cacheHitPct}%</div>
           </div>
         </div>
         <div className="spd-list">
-          {isTauriMode && fixture.modelSpeeds.length === 0 && (
+          {isTauriMode && data.modelSpeeds.length === 0 && (
             <div className="dim" style={{ fontSize: 11, padding: '6px 0' }}>
               暂无实时流式采样
             </div>
           )}
-          {fixture.modelSpeeds.map((m) => (
+          {data.modelSpeeds.map((m) => (
             <details className="spd-item" key={m.id}>
               <summary className="spd-sum">
                 <ChevronIcon />
@@ -224,10 +244,10 @@ export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
                 </span>
               </summary>
               <div className="spd-detail num">
-                正文 Output {m.outputTokens.toLocaleString()} ·{' '}
+                回复正文 {m.outputTokens.toLocaleString()} ·{' '}
                 {m.reasoningTokens == null
-                  ? '无独立思考令牌'
-                  : `思考 Reasoning ${m.reasoningTokens.toLocaleString()}`}
+                  ? '无额外思考'
+                  : `深度思考 ${m.reasoningTokens.toLocaleString()}`}
               </div>
             </details>
           ))}
@@ -236,37 +256,35 @@ export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
 
       <section className="lens-sec">
         <div className="lens-h2">
-          <span>本会话累计</span>
-          <span className="num">{fixture.callCount} 次调用</span>
+          <span>本次对话花费</span>
+          <span className="num">{data.callCount} 次调用</span>
         </div>
         <div className="session-head">
           <div>
             <div className="fig num">
-              {formatCompact(fixture.sessionTokens)}
+              {formatCompact(data.sessionTokens)}
               <span className="unit">tokens</span>
             </div>
             <div className="lbl">不含缓存读取</div>
           </div>
           <div className="session-right">
-            <div className="session-cost num">${fixture.sessionCostUsd.toFixed(2)}</div>
-            <div className="lbl num">≈ 周额度 {fixture.weeklyQuotaPct}%</div>
+            <div className="session-cost num">${data.sessionCostUsd.toFixed(2)}</div>
+            <div className="lbl num">≈ 周额度 {data.weeklyQuotaPct}%</div>
           </div>
         </div>
         <div className="stats-3">
           <div>
             <div className="lbl">输入</div>
-            <div className="v num">{formatCompact(fixture.inputTokens)}</div>
+            <div className="v num">{formatCompact(data.inputTokens)}</div>
           </div>
           <div>
-            <div className="lbl">输出（正文/思考）</div>
-            <div className="v num">
-              {formatCompact(fixture.outputTokens)}{' '}
-              <span className="dim">/ {formatCompact(fixture.reasoningTokens)}</span>
-            </div>
+            <div className="lbl">输出正文</div>
+            <div className="v num">{formatCompact(data.outputTokens)}</div>
+            <div className="lbl num">思考 {formatCompact(data.reasoningTokens)}</div>
           </div>
           <div>
             <div className="lbl">缓存读取</div>
-            <div className="v num">{formatCompact(fixture.cacheReadTokens)}</div>
+            <div className="v num">{formatCompact(data.cacheReadTokens)}</div>
           </div>
         </div>
       </section>
@@ -276,7 +294,7 @@ export function OverviewPane({ fixture, isTauriMode }: OverviewPaneProps) {
           <span>Token 用量</span>
           <span className="num">{usedPct.toFixed(1)}%</span>
         </div>
-        {isTauriMode && fixture.tokenRows.length === 0 && (
+        {data.tokenRows.length === 0 && (
           <div className="dim" style={{ fontSize: 11, padding: '4px 0' }}>
             暂无上下文采样
           </div>

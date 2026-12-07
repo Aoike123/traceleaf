@@ -1,0 +1,221 @@
+{
+  "project": {
+    "id": "ai-brief-main",
+    "label": "AI 大事 · 主成片",
+    "meta": "00:18",
+    "pulsing": false,
+    "subtitle": "已归档草稿",
+    "durationSec": 18,
+    "workspaceId": "ws_vid_brief",
+    "rootPath": "D:\\Output Project\\ai-brief-main",
+    "shots": [
+      { "node_id": "n_brief_hero", "start_sec": 0, "duration_sec": 8 },
+      { "node_id": "n_brief_comp", "start_sec": 8, "duration_sec": 10 }
+    ]
+  },
+  "workspace": {
+    "id": "ws_vid_brief",
+    "rootPath": "D:\\Output Project\\ai-brief-main",
+    "displayName": "ai-brief-main"
+  },
+  "files": [
+    { "path": "main.composition.json", "name": "main.composition.json", "dir": false, "kind": "composition", "sizeBytes": 1840 },
+    { "path": "文稿", "name": "文稿", "dir": true },
+    { "path": "文稿/周报大纲.md", "name": "周报大纲.md", "dir": false, "kind": "md", "sizeBytes": 540 },
+    { "path": "配音", "name": "配音", "dir": true },
+    { "path": "配音/AI周报旁白.voice.json", "name": "AI周报旁白.voice.json", "dir": false, "kind": "voice", "sizeBytes": 1240 },
+    { "path": "素材", "name": "素材", "dir": true },
+    { "path": "素材/快讯封面.svg", "name": "快讯封面.svg", "dir": false, "kind": "image", "sizeBytes": 9200 }
+  ],
+  "canvas": {
+    "version": 1,
+    "projectId": "ai-brief-main",
+    "title": "AI 大事 · 主成片",
+    "rootComposition": "main.composition.json",
+    "viewport": { "x": 80, "y": 60, "k": 1.0 },
+    "nodes": [
+      {
+        "id": "n_brief_hero",
+        "kind": "image",
+        "asset": "素材/快讯封面.svg",
+        "label": "快讯主视觉",
+        "x": 90,
+        "y": 110,
+        "w": 220,
+        "h": 148,
+        "role": "reference",
+        "referenceStatus": "confirmed",
+        "groupId": "grp_brief",
+        "summary": "1920×1080 · 胶片青资讯主视觉"
+      },
+      {
+        "id": "n_brief_script",
+        "kind": "md",
+        "asset": "文稿/周报大纲.md",
+        "label": "周报大纲",
+        "x": 90,
+        "y": 310,
+        "w": 232,
+        "h": 148,
+        "role": "source",
+        "groupId": "grp_brief",
+        "wordCount": 186,
+        "summary": "186 字 · 本周 3 条核心动态",
+        "editable": true
+      },
+      {
+        "id": "n_brief_voice",
+        "kind": "voice",
+        "asset": "配音/AI周报旁白.voice.json",
+        "label": "周报旁白",
+        "x": 380,
+        "y": 310,
+        "w": 248,
+        "h": 148,
+        "role": "source",
+        "durationSec": 11.4,
+        "summary": "2 句旁白 · 清亮解说女声",
+        "editable": true
+      },
+      {
+        "id": "n_brief_comp",
+        "kind": "composition",
+        "asset": "main.composition.json",
+        "label": "主成片",
+        "x": 400,
+        "y": 110,
+        "w": 264,
+        "h": 168,
+        "role": "product",
+        "freshness": "fresh",
+        "durationSec": 18,
+        "summary": "18.0s · 30 fps · 已达标"
+      }
+    ],
+    "groups": [
+      {
+        "id": "grp_brief",
+        "label": "周报素材组",
+        "members": ["n_brief_hero", "n_brief_script"],
+        "color": "#38A39D",
+        "state": "passed"
+      }
+    ],
+    "edges": [
+      { "id": "eb_1", "from": "n_brief_hero", "to": "n_brief_comp", "kind": "reference", "note": "主视觉版式", "provenance": "manual" },
+      { "id": "eb_2", "from": "n_brief_script", "to": "n_brief_voice", "kind": "derive", "note": "生成 2 句旁白", "provenance": "manual" },
+      { "id": "eb_3", "from": "n_brief_voice", "to": "n_brief_comp", "kind": "depend", "note": "主解说音轨", "provenance": "manual" }
+    ],
+    "comments": [],
+    "references": [
+      { "node": "n_brief_hero", "status": "confirmed", "category": "视觉基调", "purpose": "资讯卡片栅格与色调" }
+    ],
+    "productSources": {
+      "n_brief_comp": {
+        "productNodeId": "n_brief_comp",
+        "compositionPath": "main.composition.json",
+        "sourceNodeIds": ["n_brief_script", "n_brief_voice", "n_brief_hero"],
+        "freshness": "fresh",
+        "staleReasons": []
+      }
+    },
+    "updatedAt": "2026-12-06T18:20:00.000Z"
+  },
+  "compositions": {
+    "main.composition.json": {
+      "version": 1,
+      "id": "comp_ai_brief",
+      "name": "AI 大事 · 周报成片",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "duration": 18,
+      "sources": {
+        "src_cover": { "kind": "image", "path": "素材/快讯封面.svg", "width": 1920, "height": 1080 },
+        "src_voice": { "kind": "voice", "path": "配音/AI周报旁白.voice.json" },
+        "src_title": { "kind": "text", "text": "本周 AI 工程化三大突破" }
+      },
+      "tracks": [
+        { "id": "trk_v1", "label": "主画面 V1", "kind": "video", "color": "#38A39D", "order": 1 },
+        { "id": "trk_t1", "label": "标题字幕", "kind": "overlay", "color": "#E59A38", "order": 2 },
+        { "id": "trk_voice", "label": "解说配音 A1", "kind": "voice", "color": "#9FCBC8", "order": 3 }
+      ],
+      "layers": [
+        {
+          "id": "lyr_brief_bg",
+          "name": "快讯背景主视觉",
+          "trackId": "trk_v1",
+          "time": { "start": 0, "duration": 18 },
+          "transform": { "x": 0, "y": 0, "scaleX": 1, "scaleY": 1, "opacity": 1 },
+          "source": "src_cover"
+        },
+        {
+          "id": "lyr_brief_title",
+          "name": "主标题卡片",
+          "trackId": "trk_t1",
+          "time": { "start": 0.4, "duration": 17.2 },
+          "transform": { "x": 0, "y": -20, "scaleX": 1, "scaleY": 1, "opacity": 1 },
+          "transitionIn": { "kind": "fade", "duration": 0.3 },
+          "source": "src_title"
+        },
+        {
+          "id": "lyr_brief_voice",
+          "name": "周报双句解说",
+          "trackId": "trk_voice",
+          "time": { "start": 0.8, "duration": 11.4 },
+          "audio": { "volume": 1, "muted": false },
+          "source": "src_voice"
+        }
+      ]
+    }
+  },
+  "voiceDocs": {
+    "配音/AI周报旁白.voice.json": {
+      "version": 1,
+      "title": "AI 周报旁白",
+      "voice": "m_b2c3d4e5f60718293a4b5c6d7e8f0202",
+      "sentences": [
+        {
+          "id": "bs_01",
+          "text": "本周工作台完成了多分支会话树与工作区隔离重构。",
+          "voice": "m_b2c3d4e5f60718293a4b5c6d7e8f0202",
+          "gapAfter": 0.2,
+          "state": "ready",
+          "audio": {
+            "file": "audio/bs_01.wav",
+            "duration": 5.4,
+            "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "sampleRate": 48000
+          }
+        },
+        {
+          "id": "bs_02",
+          "text": "视频制作模块全面接入统一工具调用通道，支持实时预检。",
+          "voice": "m_b2c3d4e5f60718293a4b5c6d7e8f0202",
+          "gapAfter": 0.2,
+          "state": "ready",
+          "audio": {
+            "file": "audio/bs_02.wav",
+            "duration": 5.8,
+            "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+            "sampleRate": 48000
+          }
+        }
+      ],
+      "audio": null,
+      "updatedAt": "2026-12-06T18:10:00.000Z"
+    }
+  },
+  "textFiles": {
+    "文稿/周报大纲.md": "# AI 大事周报大纲\n\n1. 多分支会话树与 Git Worktree 隔离正式对齐。\n2. D65 暗房视频工作台原生重构完成。\n3. 全链路遥测分离推理与输出令牌。"
+  },
+  "mediaPreviews": {
+    "素材/快讯封面.svg": {
+      "kind": "image",
+      "title": "快讯主视觉",
+      "subtitle": "1920×1080 · 胶片青资讯版式",
+      "accent": "#38A39D",
+      "svgMarkup": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1280 720'><rect width='1280' height='720' fill='#0A0B0E'/><rect x='72' y='72' width='1136' height='576' rx='16' fill='#121417' stroke='#38A39D' stroke-opacity='0.45' stroke-width='2'/><text x='120' y='320' fill='#ECEEEB' font-family='sans-serif' font-size='44' font-weight='600'>AI WEEKLY BRIEF</text><text x='120' y='380' fill='#9FCBC8' font-family='monospace' font-size='20'>18.0S · 30FPS · STUDIO EDITION</text></svg>"
+    }
+  }
+}

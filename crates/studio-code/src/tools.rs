@@ -132,10 +132,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "code_revert".into(),
-            description: "Restore one literal workspace file to HEAD, or remove it if untracked.".into(),
+            description: "Restore one literal workspace file to its base revision (or optional base_ref), or remove it if untracked.".into(),
             parameters_schema: json!({
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "base_ref": {"type": "string", "description": "Optional Git ref to revert against (defaults to worktree base revision)."}
+                },
                 "required": ["path"],
                 "additionalProperties": false
             }),
@@ -144,13 +147,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "code_worktree".into(),
-            description: "Inspect, create, merge-probe or release the isolated Git worktree of this thread.".into(),
+            description: "Inspect, create, merge-probe, merge or release the isolated Git worktree of this thread.".into(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "prepare", "release", "merge_check", "list"],
+                        "enum": ["status", "prepare", "release", "merge_check", "merge", "list"],
                         "default": "status"
                     },
                     "target_branch": { "type": "string" }

@@ -8,7 +8,12 @@ dist/
 out/
 release/
 coverage/
+test-results/
+playwright-report/
 *.tsbuildinfo
+
+# Parallel remediation worktrees
+.worktrees/
 
 # Local configuration and credentials
 .env

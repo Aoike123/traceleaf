@@ -1,24 +1,19 @@
 /**
- * Right telemetry rail shell: switches between Overview, Quota, History, Live,
- * and Video-only Assistant/Inspector panes while preserving agy-monochrome chrome.
+ * Right Telemetry & Video Creation Rail:
+ * - On non-video spaces: pure 4-tab telemetry (`实时 | 概览 | 额度 | 历史`).
+ * - On video space: default 2-tab creation mode (`属性 | 助手`) + 40px edge-docked
+ *   mode strip (`属性` / `助手` / `遥测` 1-click switch), never rendering 6 cramped tabs.
  */
-import type { TauriHistoryFixture, TauriOverviewFixture } from '../lib/bridge.ts';
-import type {
-  CycleRangeId,
-  HistoryFixture,
-  HistoryPeriodId,
-  HistoryViewId,
-  LiveScopeId,
-  LiveSourceId,
-  OverviewFixture,
-  QuotaFixture,
-  RightTabId,
-  SpaceId,
-  VideoCanvasNode,
-  WorkspaceFixtures,
-} from '../lib/workspace-fixtures.ts';
-import type { ComposerQueueItem } from './Composer.tsx';
-import { RefreshIcon } from './Icons.tsx';
+import { useWorkbench } from '../app/WorkbenchContext.tsx';
+import type { RightTabId } from '../contracts/os.ts';
+import { t } from '../lib/i18n.ts';
+import { ASSISTANT_SUGGESTION_TEMPLATES } from '../lib/studio-options.ts';
+import {
+  AssistantIcon,
+  PropsIcon,
+  RefreshIcon,
+  TelemetryIcon,
+} from './Icons.tsx';
 import { formatCompact, type AssistantMessage } from './right-rail/formatters.ts';
 import { HistoryPane } from './right-rail/HistoryPane.tsx';
 import { LivePane } from './right-rail/LivePane.tsx';
@@ -28,186 +23,251 @@ import {
   AssistantPane,
   InspectorPane,
   RunAttribution,
-  type RunAttributionProps,
 } from './right-rail/VideoInspectorPanes.tsx';
 
 export { formatCompact, type AssistantMessage };
 
-export interface RightTelemetryRailProps extends RunAttributionProps {
-  fixture: WorkspaceFixtures;
-  activeTab: RightTabId;
-  isVideo: boolean;
-  isTauriMode?: boolean;
-  lang: 'en' | 'zh';
-  overview: OverviewFixture | TauriOverviewFixture;
-  history?: HistoryFixture | TauriHistoryFixture;
-  quota: QuotaFixture;
-  quotaAccountId: string;
-  autoWake: Record<string, boolean>;
-  cycleRange: CycleRangeId;
-  drillColumnId: string | null;
-  ctxExpanded: boolean;
-  historyView: HistoryViewId;
-  historyPeriod: HistoryPeriodId;
-  priceSynced: boolean;
-  liveScope: LiveScopeId;
-  liveSource: LiveSourceId;
-  liveSearch: string;
-  stoppedSessionIds: string[];
-  confirmStopId: string | null;
-  focusedVideoNode: VideoCanvasNode;
-  inspectorParams: Record<string, string>;
-  assistantMessages: AssistantMessage[];
-  assistantQueue: ComposerQueueItem[];
-  onSelectTab: (tab: RightTabId) => void;
-  onToggleLang: (lang: 'en' | 'zh') => void;
-  onRefresh: () => void;
-  onSelectAccount: (id: string) => void;
-  onToggleWake: (poolId: string) => void;
-  onChangeCycleRange: (r: CycleRangeId) => void;
-  onDrill: (columnId: string | null) => void;
-  onToggleCtx: () => void;
-  onChangeHistoryView: (v: HistoryViewId) => void;
-  onChangeHistoryPeriod: (p: HistoryPeriodId) => void;
-  onSyncPrice: () => void;
-  onChangeLiveScope: (s: LiveScopeId) => void;
-  onChangeLiveSource: (s: LiveSourceId) => void;
-  onChangeLiveSearch: (v: string) => void;
-  onAskStop: (id: string | null) => void;
-  onConfirmStop: (id: string) => void;
-  onOpenSpace: (space: SpaceId) => void;
-  onDirectRun: () => void;
-  onAssistantSend: (text: string) => void;
-  onAssistantSuggestion: (text: string) => void;
-  onRemoveAssistantQueue: (id: string) => void;
-  onChangeInspectorParam: (key: string, value: string) => void;
-}
-
-const BASE_TABS: Array<{ id: RightTabId; label: string }> = [
-  { id: 'live', label: '实时' },
-  { id: 'overview', label: '概览' },
-  { id: 'quota', label: '额度' },
-  { id: 'history', label: '历史' },
+const TELEMETRY_TABS: Array<{ id: RightTabId; key: 'rtab.live' | 'rtab.overview' | 'rtab.quota' | 'rtab.history' }> = [
+  { id: 'live', key: 'rtab.live' },
+  { id: 'overview', key: 'rtab.overview' },
+  { id: 'quota', key: 'rtab.quota' },
+  { id: 'history', key: 'rtab.history' },
 ];
 
-const VIDEO_TABS: Array<{ id: RightTabId; label: string }> = [
-  { id: 'assistant', label: '助手' },
-  { id: 'inspector', label: '属性' },
+const VIDEO_CREATION_TABS: Array<{ id: RightTabId; key: 'rtab.inspector' | 'rtab.assistant' }> = [
+  { id: 'inspector', key: 'rtab.inspector' },
+  { id: 'assistant', key: 'rtab.assistant' },
 ];
 
-export function RightTelemetryRail(props: RightTelemetryRailProps) {
-  const { fixture, activeTab, isVideo, lang, onSelectTab, onToggleLang, onRefresh } = props;
-  const tabs = isVideo ? [...VIDEO_TABS, ...BASE_TABS] : BASE_TABS;
+export function RightTelemetryRail() {
+  const wb = useWorkbench();
+  const isVideo = wb.space === 'video';
+  const showTelemetryInVideo = isVideo && wb.videoRightMode === 'telemetry';
+  const tabs = isVideo && !showTelemetryInVideo ? VIDEO_CREATION_TABS : TELEMETRY_TABS;
+  const isTauriMode = wb.bridge.mode === 'tauri';
+
+  const handleStripClick = (targetMode: 'creation' | 'telemetry', targetTab: RightTabId) => {
+    const isSame =
+      !wb.rightCollapsed &&
+      wb.videoRightMode === targetMode &&
+      (targetMode === 'telemetry' || wb.rtab === targetTab);
+    if (isSame) {
+      wb.setRightCollapsed(true);
+      return;
+    }
+    wb.setVideoRightMode(targetMode);
+    wb.setRtab(targetTab);
+    wb.setRightCollapsed(false);
+  };
 
   return (
-    <aside className="right-rail" aria-label="遥测右栏">
-      <header className="bar">
-        <nav className="tabs" role="tablist">
-          {tabs.map((t) => (
+    <aside className="right-rail" aria-label={isVideo ? '属性与助手栏' : '遥测右栏'}>
+      <div className="right-rail-main" hidden={isVideo && wb.rightCollapsed}>
+        <header className="bar">
+          <nav className="tabs" role="tablist">
+            {tabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                className="tab"
+                aria-selected={wb.rtab === tab.id}
+                onClick={() => wb.setRtab(tab.id)}
+              >
+                {t(wb.lang, tab.key)}
+              </button>
+            ))}
+          </nav>
+          <div className="bar-actions">
+            {showTelemetryInVideo && (
+              <button
+                type="button"
+                className="btn-xs"
+                style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                onClick={() => {
+                  wb.setVideoRightMode('creation');
+                  wb.setRtab('inspector');
+                }}
+                title="返回属性/助手创作面板"
+              >
+                创作
+              </button>
+            )}
             <button
-              key={t.id}
               type="button"
-              role="tab"
-              className="tab"
-              aria-selected={activeTab === t.id}
-              onClick={() => onSelectTab(t.id)}
+              className="icon-btn"
+              title={t(wb.lang, 'rtab.refresh')}
+              aria-label={t(wb.lang, 'rtab.refresh')}
+              onClick={wb.refreshTelemetry}
             >
-              {t.label}
+              <RefreshIcon />
             </button>
-          ))}
-        </nav>
-        <div className="bar-actions">
+            <div className="lang-pill">
+              <button
+                type="button"
+                aria-pressed={wb.lang === 'en'}
+                onClick={() => wb.setLang('en')}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                aria-pressed={wb.lang === 'zh'}
+                onClick={() => wb.setLang('zh')}
+              >
+                中
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div className="pane" hidden={wb.rtab !== 'overview'}>
+          <OverviewPane data={wb.derived.overviewMetrics} isTauriMode={isTauriMode} />
+        </div>
+
+        <div className="pane" hidden={wb.rtab !== 'quota'}>
+          <QuotaPane data={wb.derived.quotaMetrics} />
+        </div>
+
+        <div className="pane" hidden={wb.rtab !== 'history'}>
+          <HistoryPane
+            data={wb.derived.historyMetrics}
+            isTauriMode={isTauriMode}
+            cleanupItems={wb.cleanupItems}
+            cleanedIds={wb.cleanedIds}
+            onClean={(ids) =>
+              wb.setCleanedIds((prev) => Array.from(new Set([...prev, ...ids])))
+            }
+            onCleanAll={() =>
+              wb.setCleanedIds(wb.cleanupItems.map((item) => item.id))
+            }
+          />
+        </div>
+
+        <div className="pane" hidden={wb.rtab !== 'live'}>
+          <RunAttribution
+            key={wb.derived.currentRun?.id ?? (wb.lastStudio === 'code' ? wb.worktree : wb.derived.activeVideoProject.label)}
+            playbookRun={wb.derived.currentRun}
+            methodTitle={wb.derived.currentMethod?.title}
+            stepTitle={wb.derived.currentStep?.title}
+            binding={wb.derived.currentBinding}
+            contextLabel={
+              wb.lastStudio === 'code' ? wb.worktree : wb.derived.activeVideoProject.label
+            }
+            freeModel={wb.model}
+            bindingError={
+              wb.methodsData.length === 0
+                ? wb.catalogError
+                : wb.playbookError
+            }
+            onChangeRunTier={wb.changeRunTier}
+          />
+          <LivePane
+            sessions={wb.liveSessions}
+            threads={wb.threads}
+            branchLeavesByThread={wb.branchLeavesByThread}
+            isTauriMode={isTauriMode}
+            tauriThreads={wb.tauriThreads}
+            activeThreadId={wb.activeThreadId}
+            onOpenSpace={wb.selectSpace}
+            onSelectThread={(threadId, space) => wb.selectThread(threadId, space)}
+            onForkThread={(threadId, fromNodeId, title) => {
+              void wb.forkThread(threadId, fromNodeId, title);
+            }}
+            onSwitchBranch={(threadId, leafNodeId) => {
+              void wb.switchBranch(threadId, leafNodeId);
+            }}
+            onCancelTurn={(threadId) => {
+              void wb.cancelTurn(threadId);
+            }}
+          />
+        </div>
+
+        <div className="pane is-flex" hidden={wb.rtab !== 'assistant'}>
+          <AssistantPane
+            selection={wb.videoFocusSelection}
+            projectLabel={wb.derived.activeVideoProject.label}
+            activeThread={wb.derived.activeVideoThread}
+            workflow={wb.videoWorkflow}
+            suggestions={ASSISTANT_SUGGESTION_TEMPLATES}
+            messages={wb.assistantMessages}
+            queue={wb.assistantQueue}
+            onSend={(text) => wb.handleAssistantSend(text)}
+            onSteerTurn={
+              wb.derived.activeVideoThread
+                ? (text) => wb.steerTurn(wb.derived.activeVideoThread!.id, text)
+                : undefined
+            }
+            onCancelTurn={
+              wb.derived.activeVideoThread
+                ? () => wb.cancelTurn(wb.derived.activeVideoThread!.id)
+                : undefined
+            }
+            onForkThread={
+              wb.derived.activeVideoThread
+                ? async (fromNodeId, title) => {
+                    await wb.forkThread(wb.derived.activeVideoThread!.id, fromNodeId, title);
+                  }
+                : undefined
+            }
+            onApprovePhaseGate={wb.approveVideoPhaseGate}
+            onClearFocus={() => wb.setVideoFocusSelection(null)}
+            onSuggestion={(text) =>
+              wb.setAssistantQueue((prev) => [...prev, { id: `aq_${Date.now()}`, text }])
+            }
+            onRemoveQueue={(id) =>
+              wb.setAssistantQueue((prev) => prev.filter((q) => q.id !== id))
+            }
+            onClearMessages={() => wb.clearAssistantMessages()}
+            onOpenSpace={wb.selectSpace}
+          />
+        </div>
+
+        <div className="pane" hidden={wb.rtab !== 'inspector'}>
+          <InspectorPane
+            selection={wb.videoFocusSelection}
+            projectLabel={wb.derived.activeVideoProject.label}
+            params={wb.inspectorParams}
+            onChangeParam={wb.setInspectorParam}
+            onPatchSelection={wb.patchVideoInspector}
+          />
+        </div>
+      </div>
+
+      {isVideo && (
+        <div className="right-rail-strip" role="toolbar" aria-label="右栏模式">
           <button
             type="button"
-            className="icon-btn"
-            title="刷新遥测"
-            aria-label="刷新遥测"
-            onClick={onRefresh}
+            className="right-rail-strip-btn"
+            aria-pressed={!wb.rightCollapsed && wb.videoRightMode === 'creation' && wb.rtab === 'inspector'}
+            onClick={() => handleStripClick('creation', 'inspector')}
+            title={t(wb.lang, 'rtab.inspector')}
+            aria-label={t(wb.lang, 'rtab.inspector')}
           >
-            <RefreshIcon />
+            <PropsIcon />
           </button>
-          <div className="lang-pill">
-            <button type="button" aria-pressed={lang === 'en'} onClick={() => onToggleLang('en')}>
-              EN
-            </button>
-            <button type="button" aria-pressed={lang === 'zh'} onClick={() => onToggleLang('zh')}>
-              中
-            </button>
-          </div>
+          <button
+            type="button"
+            className="right-rail-strip-btn"
+            aria-pressed={!wb.rightCollapsed && wb.videoRightMode === 'creation' && wb.rtab === 'assistant'}
+            onClick={() => handleStripClick('creation', 'assistant')}
+            title={t(wb.lang, 'rtab.assistant')}
+            aria-label={t(wb.lang, 'rtab.assistant')}
+          >
+            <AssistantIcon />
+          </button>
+          <button
+            type="button"
+            className="right-rail-strip-btn"
+            aria-pressed={!wb.rightCollapsed && wb.videoRightMode === 'telemetry'}
+            onClick={() => handleStripClick('telemetry', 'overview')}
+            title={t(wb.lang, 'rtab.telemetry')}
+            aria-label={t(wb.lang, 'rtab.telemetry')}
+          >
+            <TelemetryIcon />
+          </button>
         </div>
-      </header>
-
-      <div className="pane" hidden={activeTab !== 'overview'}>
-        <OverviewPane fixture={props.overview} isTauriMode={props.isTauriMode} />
-      </div>
-
-      <div className="pane" hidden={activeTab !== 'quota'}>
-        <QuotaPane
-          fixture={props.quota}
-          accountId={props.quotaAccountId}
-          autoWake={props.autoWake}
-          cycleRange={props.cycleRange}
-          drillColumnId={props.drillColumnId}
-          ctxExpanded={props.ctxExpanded}
-          onSelectAccount={props.onSelectAccount}
-          onToggleWake={props.onToggleWake}
-          onChangeRange={props.onChangeCycleRange}
-          onDrill={props.onDrill}
-          onToggleCtx={props.onToggleCtx}
-        />
-      </div>
-
-      <div className="pane" hidden={activeTab !== 'history'}>
-        <HistoryPane
-          fixture={props.history ?? fixture.history}
-          isTauriMode={props.isTauriMode}
-          view={props.historyView}
-          period={props.historyPeriod}
-          priceSynced={props.priceSynced}
-          onChangeView={props.onChangeHistoryView}
-          onChangePeriod={props.onChangeHistoryPeriod}
-          onSyncPrice={props.onSyncPrice}
-        />
-      </div>
-
-      <div className="pane" hidden={activeTab !== 'live'}>
-        <RunAttribution key={props.playbookRun?.id ?? props.contextLabel} {...props} />
-        <LivePane
-          sessions={fixture.live}
-          scope={props.liveScope}
-          source={props.liveSource}
-          search={props.liveSearch}
-          stoppedIds={props.stoppedSessionIds}
-          confirmStopId={props.confirmStopId}
-          onChangeScope={props.onChangeLiveScope}
-          onChangeSource={props.onChangeLiveSource}
-          onChangeSearch={props.onChangeLiveSearch}
-          onAskStop={props.onAskStop}
-          onConfirmStop={props.onConfirmStop}
-          onOpenSpace={props.onOpenSpace}
-          onDirectRun={props.onDirectRun}
-        />
-      </div>
-
-      <div className="pane is-flex" hidden={activeTab !== 'assistant'}>
-        <AssistantPane
-          node={props.focusedVideoNode}
-          suggestions={fixture.assistantSuggestions}
-          messages={props.assistantMessages}
-          queue={props.assistantQueue}
-          onSend={props.onAssistantSend}
-          onSuggestion={props.onAssistantSuggestion}
-          onRemoveQueue={props.onRemoveAssistantQueue}
-        />
-      </div>
-
-      <div className="pane" hidden={activeTab !== 'inspector'}>
-        <InspectorPane
-          node={props.focusedVideoNode}
-          params={props.inspectorParams}
-          onChangeParam={props.onChangeInspectorParam}
-        />
-      </div>
+      )}
     </aside>
   );
 }

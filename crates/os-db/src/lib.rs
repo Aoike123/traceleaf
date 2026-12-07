@@ -26,10 +26,17 @@ use tokio::sync::Notify;
 
 pub const SCHEMA_SQL: &str = include_str!("../migrations/0001_schema.sql");
 pub const SEED_DEFAULTS_SQL: &str = include_str!("../migrations/0002_seed_defaults.sql");
+pub const ASSETS_BROWSER_GUARDRAILS_SQL: &str =
+    include_str!("../migrations/0003_assets_browser_guardrails.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
     (2, "0002_seed_defaults.sql", SEED_DEFAULTS_SQL),
+    (
+        3,
+        "0003_assets_browser_guardrails.sql",
+        ASSETS_BROWSER_GUARDRAILS_SQL,
+    ),
 ];
 
 #[derive(Debug, Error)]

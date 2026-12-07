@@ -134,6 +134,7 @@ impl CliOrchestrator {
         pool: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        guardrails: TurnGuardrails,
     ) -> Result<(), RuntimeError> {
         let mut excluded = HashSet::new();
         let mut failed = None;
@@ -227,6 +228,7 @@ impl CliOrchestrator {
                 session_token: token,
                 api_secret: lease.secret.clone(),
                 resume_session_id: None,
+                guardrails,
             };
             let start = Instant::now();
             let mut steers = vec![];
@@ -266,7 +268,11 @@ impl CliOrchestrator {
             if let Err(e) = &result {
                 if let Some(out) = e.status.and_then(|s| outcome(s, None)) {
                     self.pool.report(&ep.id, out);
-                    if !g.has_writes() && released.is_ok() && server_closed.is_ok() {
+                    if guardrails.auto_substitute
+                        && !g.has_writes()
+                        && released.is_ok()
+                        && server_closed.is_ok()
+                    {
                         for text in steers {
                             history.user(turn.redactor.text(&text));
                         }
@@ -438,6 +444,7 @@ async fn session(
                     if let Some((_, s)) = verifying.take()
                         && !ok
                     {
+                        state.turn_id.clear();
                         let pid = state.alloc_id();
                         state.prompt_id = pid;
                         io.send(driver.prompt_frame(pid, &state.session_id, &s, &[], effort))
@@ -480,7 +487,6 @@ async fn session(
                         {
                             io.send(frame).await?;
                             verifying = Some((req_id, s));
-                            state.turn_id.clear();
                             continue;
                         }
                         pending.push(s);
@@ -493,20 +499,9 @@ async fn session(
                     let next_text = std::mem::take(&mut pending).join("\n");
                     if driver.single_shot() {
                         let relaunch = CliLaunch {
-                            #[cfg(test)]
-                            test_client: base_launch.test_client.clone(),
-                            backend: base_launch.backend.clone(),
-                            driver: base_launch.driver.clone(),
-                            home: base_launch.home.clone(),
-                            account_id: base_launch.account_id.clone(),
-                            accounts: base_launch.accounts.clone(),
-                            cwd: base_launch.cwd.clone(),
-                            model: base_launch.model.clone(),
-                            gate_url: base_launch.gate_url.clone(),
-                            session_token: base_launch.session_token.clone(),
-                            api_secret: base_launch.api_secret.clone(),
                             resume_session_id: (!state.session_id.is_empty())
                                 .then(|| state.session_id.clone()),
+                            ..base_launch.clone()
                         };
                         io.raw = interruptible(&t.cancel, launcher.launch(&relaunch)).await?;
                     }

@@ -7,11 +7,11 @@ export type SpaceId =
   | 'ceo'
   | 'code'
   | 'video'
-  | 'browser'
-  | 'roles'
+  | 'assets'
+  | 'workshop'
+  | 'strategy'
   | 'engines'
-  | 'settings'
-  | 'cleanup';
+  | 'settings';
 
 export type RightTabId = 'assistant' | 'inspector' | 'live' | 'overview' | 'quota' | 'history';
 

@@ -1,6 +1,6 @@
 //! Isolated / host-auth CLI environments, scoped policy files and child process lifetime.
 
-use crate::{RuntimeError, error, id};
+use crate::{RuntimeError, SubagentPolicy, TurnGuardrails, error, id};
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use os_core::path_guard::{
@@ -12,18 +12,19 @@ use os_pool::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    process::{ChildStdin, Command},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStderr, ChildStdin, Command},
 };
 use zeroize::Zeroizing;
 
+#[derive(Clone)]
 pub struct CliLaunch {
     #[cfg(test)]
     pub(crate) test_client: crate::mcp_http::TestClient,
@@ -38,9 +39,36 @@ pub struct CliLaunch {
     pub session_token: String,
     pub api_secret: Option<Zeroizing<String>>,
     pub resume_session_id: Option<String>,
+    pub guardrails: TurnGuardrails,
 }
 
 impl CliLaunch {
+    pub fn codex_args(&self) -> Vec<String> {
+        let mut args = self.driver.args.clone();
+        if args.is_empty() {
+            args.push("app-server".into());
+        }
+        args.extend_from_slice(&self.driver.sandbox_args);
+        let mut config = |value: &str| args.extend(["-c".to_owned(), value.to_owned()]);
+        config("sandbox_mode=\"read-only\"");
+        config("approval_policy=\"never\"");
+        if !self.guardrails.codex_network_access {
+            config("sandbox_workspace_write.network_access=false");
+            config("web_search=\"disabled\"");
+        }
+        match self.guardrails.subagent_policy {
+            SubagentPolicy::Auto => {}
+            SubagentPolicy::Always => config("features.multi_agent=true"),
+            SubagentPolicy::Off => config("features.multi_agent=false"),
+        }
+        config(&format!(
+            "mcp_servers={{studio={{url={},bearer_token_env_var=\"MERIDIAN_STUDIO_TOKEN\",tool_timeout_sec={}}}}}",
+            json!(self.gate_url),
+            self.guardrails.timeout_seconds,
+        ));
+        args
+    }
+
     /// Validate or prepare the execution home directory according to `auth_mode`.
     pub(super) fn verified_home(&self) -> Result<Option<PathBuf>, RuntimeError> {
         match self.driver.auth_mode {
@@ -207,10 +235,114 @@ impl Drop for PolicyFile {
     }
 }
 
+const STDERR_TAIL_BYTES: usize = 4096;
+
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl StderrTail {
+    fn new() -> Self {
+        Self {
+            bytes: VecDeque::with_capacity(STDERR_TAIL_BYTES),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= STDERR_TAIL_BYTES {
+            if !self.bytes.is_empty() || chunk.len() > STDERR_TAIL_BYTES {
+                self.truncated = true;
+            }
+            self.bytes.clear();
+            self.bytes.extend(&chunk[chunk.len() - STDERR_TAIL_BYTES..]);
+            return;
+        }
+        let overflow = (self.bytes.len() + chunk.len()).saturating_sub(STDERR_TAIL_BYTES);
+        if overflow > 0 {
+            self.truncated = true;
+            self.bytes.drain(..overflow);
+        }
+        self.bytes.extend(chunk);
+    }
+
+    fn format_tail(&self) -> Option<String> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        let mut slice: Vec<u8> = self.bytes.iter().copied().collect();
+        if self.truncated {
+            let first_valid = slice
+                .iter()
+                .position(|&b| (b & 0b1100_0000) != 0b1000_0000)
+                .unwrap_or(slice.len());
+            slice.drain(..first_valid);
+        }
+        let text = String::from_utf8_lossy(&slice);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(if self.truncated {
+            format!("...{trimmed}")
+        } else {
+            trimmed.to_owned()
+        })
+    }
+}
+
+struct StderrCapture {
+    tail: Arc<std::sync::Mutex<StderrTail>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StderrCapture {
+    async fn finish_tail(&mut self) -> Option<String> {
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+        }
+        self.tail.lock().ok().and_then(|guard| guard.format_tail())
+    }
+}
+
+impl Drop for StderrCapture {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn spawn_stderr_tail(mut stderr: ChildStderr) -> StderrCapture {
+    let tail = Arc::new(std::sync::Mutex::new(StderrTail::new()));
+    let tail_bg = tail.clone();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut guard) = tail_bg.lock() {
+                guard.push(&buf[..n]);
+            }
+        }
+    });
+    StderrCapture {
+        tail,
+        task: Some(task),
+    }
+}
+
 struct ProcessIo {
     _child: AsyncProcessTree,
     stdin: Option<ChildStdin>,
     stdout: stream::BoxStream<'static, std::io::Result<String>>,
+    stderr: Option<StderrCapture>,
     _policy: Option<PolicyFile>,
     close_stdin_after_send: bool,
 }
@@ -248,12 +380,20 @@ impl CliIo for ProcessIo {
     }
 
     async fn recv(&mut self) -> Result<Value, RuntimeError> {
-        let line = self
-            .stdout
-            .try_next()
-            .await
-            .map_err(error)?
-            .ok_or_else(|| error("CLI closed stdout"))?;
+        let line = match self.stdout.try_next().await {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                let stderr = match self.stderr.as_mut() {
+                    Some(capture) => capture.finish_tail().await,
+                    None => None,
+                };
+                return Err(match stderr {
+                    Some(detail) => error(format!("CLI closed stdout (stderr: {detail})")),
+                    None => error("CLI closed stdout"),
+                });
+            }
+            Err(err) => return Err(error(err)),
+        };
         serde_json::from_str(&line).map_err(error)
     }
 }
@@ -358,23 +498,7 @@ impl CliLauncher for ProcessCliLauncher {
 
         match driver.protocol {
             CliProtocol::CodexAppServer => {
-                if driver.args.is_empty() {
-                    cmd.arg("app-server");
-                } else {
-                    cmd.args(&driver.args);
-                }
-                cmd.args(&driver.sandbox_args)
-                    .args([
-                        "-c",
-                        "sandbox_mode=\"read-only\"",
-                        "-c",
-                        "approval_policy=\"never\"",
-                    ])
-                    .arg("-c")
-                    .arg(format!(
-                        "mcp_servers={{studio={{url={},bearer_token_env_var=\"MERIDIAN_STUDIO_TOKEN\",tool_timeout_sec=86400}}}}",
-                        json!(c.gate_url)
-                    ));
+                cmd.args(c.codex_args());
             }
             CliProtocol::Acp => {
                 cmd.args(&driver.args).args(&driver.sandbox_args);
@@ -454,12 +578,14 @@ priority = 999
             .current_dir(&c.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = AsyncProcessTree::spawn(&mut cmd).await.map_err(error)?;
         let stdout = child.child_mut().stdout.take().ok_or_else(|| error("CLI stdout unavailable"))?;
+        let stderr = child.child_mut().stderr.take().map(spawn_stderr_tail);
         Ok(Box::new(ProcessIo {
             stdin: child.child_mut().stdin.take(),
             stdout: stdout_lines(BufReader::new(stdout)),
+            stderr,
             _child: child,
             _policy: policy,
             close_stdin_after_send,
@@ -483,5 +609,46 @@ mod tests {
             lines.try_next().await.unwrap().as_deref(),
             Some("first frame")
         );
+    }
+
+    #[test]
+    fn stderr_tail_caps_at_4kib_and_keeps_latest_bytes() {
+        let mut tail = StderrTail::new();
+        tail.push(&vec![b'a'; 3000]);
+        tail.push(&vec![b'b'; 3000]);
+        let formatted = tail.format_tail().unwrap();
+        assert!(formatted.starts_with("..."));
+        assert_eq!(formatted.len(), 3 + STDERR_TAIL_BYTES);
+        assert!(formatted.ends_with(&"b".repeat(3000)));
+    }
+
+    #[tokio::test]
+    async fn process_io_includes_stderr_on_premature_stdout_eof() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/C", "echo cli-fatal-error 1>&2"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo cli-fatal-error >&2"]);
+            c
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = AsyncProcessTree::spawn(&mut cmd).await.unwrap();
+        let stdout = child.child_mut().stdout.take().unwrap();
+        let stderr = child.child_mut().stderr.take().map(spawn_stderr_tail);
+        let mut io = ProcessIo {
+            stdin: child.child_mut().stdin.take(),
+            stdout: stdout_lines(BufReader::new(stdout)),
+            stderr,
+            _child: child,
+            _policy: None,
+            close_stdin_after_send: false,
+        };
+        let err = io.recv().await.unwrap_err().to_string();
+        assert!(err.contains("CLI closed stdout"), "unexpected err: {err}");
+        assert!(err.contains("cli-fatal-error"), "missing stderr in: {err}");
     }
 }

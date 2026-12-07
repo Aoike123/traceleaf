@@ -1,286 +1,375 @@
 /**
- * Video Studio stage shell: top bar, mode switch (canvas/director/library/method),
- * Remotion queue polling, and playhead sync. Intentionally omits any bottom composer.
+ * Native Meridian Video Studio Stage (`D65 Optical Darkroom`):
+ * Implements locked `VideoStudioStageProps` from `../../contracts/video-studio.ts`.
+ * Renders the optical cue strip, workspace drawer, canvas and director stage.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { StudioSessionCtx } from '../../contracts/os.ts';
 import type {
-  MethodVersion,
-  PlaybookRun,
-  RenderJob,
-  ResolvedRoleBinding,
-  ResourceLease,
-  UnifiedMethod,
-} from '../../contracts/os.ts';
-import { cancelQueuedRender, enqueueRender, listRenderJobs } from '../../lib/bridge.ts';
-import { useBridgeAction, useBridgeQuery } from '../../lib/use-playbooks.ts';
-import { formatTimecode } from '../../lib/telemetry-math.ts';
-import type {
-  VideoCanvasNode,
-  VideoFixture,
-  VideoProjectEntry,
-} from '../../lib/workspace-fixtures.ts';
-import { ExportIcon } from '../../shell/Icons.tsx';
-import { VideoCanvasPane, type VideoModeTab } from './VideoCanvasPane.tsx';
-import { VideoDirectorPane } from './VideoDirectorPane.tsx';
-import { VideoLibraryPane, VideoMethodPane } from './VideoLibraryAndMethodPanes.tsx';
+  CanvasNode,
+  VideoStudioStageProps,
+  WorkspaceFileEntry,
+} from '../../contracts/video-studio.ts';
+import { InfiniteCanvas } from './canvas/InfiniteCanvas.tsx';
+import { OpticalCueStrip } from './components/OpticalCueStrip.tsx';
+import { DirectorStage } from './director/DirectorStage.tsx';
+import { ExportDialog } from './director/ExportDialog.tsx';
+import { NodeDocumentModal, type NodeDocumentEditorHandle } from './editors/NodeDocumentModal.tsx';
+import { VoiceStudioEditor } from './editors/VoiceStudioEditor.tsx';
+import { WorkspaceFileTree } from './panels/WorkspaceFileTree.tsx';
+import { createVideoStudioPort, inferVideoNodeKind } from './ports/videoStudioPort.ts';
+import { useVideoWorkspace } from './state/useVideoWorkspace.ts';
 
-export type { VideoModeTab };
+const noop = () => {};
 
-export interface VideoStudioStageProps {
-  fixture: VideoFixture;
-  project: VideoProjectEntry;
-  mode: VideoModeTab;
-  focusedNodeId: string;
-  zoomPct: number;
-  drawerCollapsed: boolean;
-  frozen: boolean;
-  run?: PlaybookRun;
-  method?: UnifiedMethod;
-  version?: MethodVersion;
-  bindings?: Record<string, ResolvedRoleBinding>;
-  playbookError?: string;
-  leases: ResourceLease[];
-  onChangeMode: (mode: VideoModeTab) => void;
-  onFocusNode: (node: VideoCanvasNode) => void;
-  onChangeZoom: (pct: number) => void;
-  onToggleDrawer: () => void;
-}
+export type { VideoModeTab, VideoStudioStageProps } from '../../contracts/video-studio.ts';
 
-export function VideoStudioStage({
-  fixture,
-  project,
-  mode,
-  focusedNodeId,
-  zoomPct,
-  drawerCollapsed,
-  frozen,
-  run,
-  method,
-  version,
-  bindings,
-  playbookError,
-  leases,
-  onChangeMode,
-  onFocusNode,
-  onChangeZoom,
-  onToggleDrawer,
-}: VideoStudioStageProps) {
-  const [activeAssetId, setActiveAssetId] = useState<string | null>(null);
-  const [usedOnly, setUsedOnly] = useState(false);
-  const [playhead, setPlayhead] = useState(Math.min(fixture.playheadSec, project.durationSec));
-  const [playing, setPlaying] = useState(false);
-  const [revision, setRevision] = useState(0);
+export function VideoStudioStage(props: VideoStudioStageProps) {
+  const {
+    project,
+    mode,
+    frozen,
+    kernelConnected = false,
+    workspaceContext,
+    activeThreadId,
+    focusedSelection = null,
+    pendingInspectorPatch = null,
+    onChangeMode,
+    onFocusSelection = noop,
+    onClearPendingInspectorPatch = noop,
+  } = props;
 
-  const workspaceId = run?.workspace_id ?? project.id;
-  const readQueue = useCallback(() => listRenderJobs(workspaceId), [workspaceId]);
-  const queue = useBridgeQuery(readQueue, revision);
-  const action = useBridgeAction();
-
-  const jobs = queue.data?.jobs ?? [];
-  const renderLimit = queue.data?.limit ?? 0;
-
-  const { renderActive, renderQueued, projectJobs } = useMemo(() => {
-    let active = 0;
-    let queued = 0;
-    const filtered: RenderJob[] = [];
-    for (const j of jobs) {
-      if (j.state === 'running') active += 1;
-      else if (j.state === 'queued') queued += 1;
-      if (j.project_id === project.id) filtered.push(j);
-    }
-    return { renderActive: active, renderQueued: queued, projectJobs: filtered };
-  }, [jobs, project.id]);
-
-  const exportBlocked = renderActive >= renderLimit;
-  const exportProject = () =>
-    action.run(async () => {
-      await enqueueRender(project.id, workspaceId);
-      setRevision((n) => n + 1);
-      onChangeMode('director');
-    });
-
-  useEffect(() => {
-    if (!renderActive && !renderQueued) return;
-    const timer = window.setTimeout(() => setRevision((n) => n + 1), 1000);
-    return () => window.clearTimeout(timer);
-  }, [queue.data, renderActive, renderQueued]);
-
-  useEffect(() => {
-    if (!playing || mode !== 'director') return;
-    const timer = window.setInterval(
-      () => setPlayhead((s) => Math.min(s + 0.25, project.durationSec)),
-      250,
-    );
-    return () => window.clearInterval(timer);
-  }, [playing, mode, project.durationSec]);
-
-  useEffect(() => {
-    if (playhead >= project.durationSec || mode !== 'director') setPlaying(false);
-  }, [mode, playhead, project.durationSec]);
-
-  const { nodeById, nodeByLabel } = useMemo(() => {
-    const byId = new Map<string, VideoCanvasNode>();
-    const byLabel = new Map<string, VideoCanvasNode>();
-    for (const n of fixture.nodes) {
-      byId.set(n.id, n);
-      byLabel.set(n.label, n);
-    }
-    return { nodeById: byId, nodeByLabel: byLabel };
-  }, [fixture.nodes]);
-
-  const leaseByKey = useMemo(
-    () => new Map(leases.map((l) => [l.lease_key, l])),
-    [leases],
+  const editorCtx = useMemo<StudioSessionCtx>(
+    () => ({
+      studio_id: 'video',
+      workspace_id: workspaceContext?.workspace_id || project.workspaceId || project.id,
+      root_path: workspaceContext?.root_path || project.rootPath || '',
+      thread_id: workspaceContext?.thread_id || activeThreadId || '',
+      role_id: workspaceContext?.role_id || 'director',
+      focus_json: null,
+    }),
+    [
+      workspaceContext?.workspace_id,
+      workspaceContext?.root_path,
+      workspaceContext?.thread_id,
+      workspaceContext?.role_id,
+      project.workspaceId,
+      project.id,
+      project.rootPath,
+      activeThreadId,
+    ],
+  );
+  const sessionCtx = useMemo(
+    () => ({ ...editorCtx, focus_json: workspaceContext?.focus_json ?? null }),
+    [editorCtx, workspaceContext?.focus_json],
   );
 
-  const focusedNode = nodeById.get(focusedNodeId) ?? fixture.nodes[0];
-  const shot =
-    project.shots.find((s) => playhead < s.start_sec + s.duration_sec) ?? project.shots.at(-1);
-  const monitorShot = shot ? nodeById.get(shot.node_id) : undefined;
+  const hasWorkspace = Boolean(workspaceContext?.workspace_id || project.workspaceId);
+  const port = useMemo(
+    () => createVideoStudioPort(kernelConnected && hasWorkspace, hasWorkspace),
+    [kernelConnected, hasWorkspace],
+  );
 
-  const seek = (value: number) => {
-    setPlayhead(value);
-    const at =
-      project.shots.find((s) => value < s.start_sec + s.duration_sec) ?? project.shots.at(-1);
-    const node = at ? nodeById.get(at.node_id) : undefined;
-    if (node) onFocusNode(node);
-  };
+  const ws = useVideoWorkspace({
+    port,
+    ctx: sessionCtx,
+    focusedSelection,
+    pendingInspectorPatch,
+    onFocusSelection,
+    onClearPendingInspectorPatch,
+  });
+
+  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  const [playheadSec, setPlayheadSec] = useState(0);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [voiceModalPath, setVoiceModalPath] = useState<string | null>(null);
+  const [docModalNode, setDocModalNode] = useState<CanvasNode | null>(null);
+  const documentEditor = useRef<NodeDocumentEditorHandle>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      const target = e.target instanceof Element ? e.target : null;
+      const typing = target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
+      if (
+        e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat &&
+        (e.code === 'Backslash' || e.key === '|' || e.key === '\\') && !typing
+      ) {
+        e.preventDefault();
+        setDrawerCollapsed((collapsed) => !collapsed);
+        return;
+      }
+      if (e.key !== 'Escape') return;
+      if (exportOpen || typing) return;
+      if (ws.selectedNodeIds.length > 0 || ws.selectedLayerId || focusedSelection) {
+        ws.selectNodes([]);
+        ws.selectLayer(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [exportOpen, ws, focusedSelection]);
+
+  const rootCompPath = ws.canvas?.rootComposition || 'main.composition.json';
+  const rootCompDoc = ws.compositions[rootCompPath] ?? null;
+
+  const voicePaths = useMemo(() => {
+    const paths = new Set<string>();
+    for (const n of ws.canvas?.nodes ?? []) {
+      if (n.kind === 'voice' && n.asset) paths.add(n.asset);
+    }
+    for (const f of ws.workspaceFiles) {
+      if (!f.dir && f.kind === 'voice') paths.add(f.path);
+    }
+    return Array.from(paths);
+  }, [ws.canvas?.nodes, ws.workspaceFiles]);
+
+  const openEditor = useCallback(async (node: CanvasNode) => {
+    if (docModalNode?.asset === node.asset) return;
+    if (documentEditor.current && !(await documentEditor.current.saveChanges())) return;
+    setDocModalNode(node.kind === 'voice' ? null : node);
+    setVoiceModalPath(node.kind === 'voice' ? node.asset : null);
+  }, [docModalNode?.asset]);
+
+  const handleOpenNode = useCallback(
+    (node: CanvasNode) => {
+      if (node.kind === 'composition') {
+        onChangeMode('director');
+        return;
+      }
+      void openEditor(node);
+    },
+    [onChangeMode, openEditor],
+  );
+
+  const handleOpenFileEntry = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      const kind = entry.kind ?? inferVideoNodeKind(entry.path);
+      if (kind === 'composition') {
+        onChangeMode('director');
+        return;
+      }
+      const existing = ws.canvas?.nodes.find((n) => n.asset === entry.path);
+      void openEditor(
+        existing ?? {
+          id: `preview_${entry.path}`,
+          kind,
+          asset: entry.path,
+          label: entry.name,
+          x: 0,
+          y: 0,
+          w: 220,
+          h: 140,
+        },
+      );
+    },
+    [onChangeMode, openEditor, ws.canvas?.nodes],
+  );
+
+  const selectedAsset = useMemo(() => {
+    if (ws.selectedNodeIds.length !== 1 || !ws.canvas) return null;
+    return ws.canvas.nodes.find((n) => n.id === ws.selectedNodeIds[0])?.asset ?? null;
+  }, [ws.selectedNodeIds, ws.canvas]);
+
+  const actualDurationSec = rootCompDoc?.duration ?? project.durationSec;
+  const fps = rootCompDoc?.fps ?? 30;
+  const dirtyMsg = Object.values(ws.dirtyCompositions).some(Boolean)
+    ? ws.compositionNotice || '存在未落盘的剪辑暂存'
+    : null;
+
+  useEffect(() => {
+    const onOpenExport = () => setExportOpen((open) => !open);
+    window.addEventListener('vw:open-export', onOpenExport);
+    return () => window.removeEventListener('vw:open-export', onOpenExport);
+  }, []);
 
   return (
-    <section className="space-view">
-      <div className="vw-shell">
-        <header className="vw-topbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#eef1f5' }}>{project.label}</span>
-            <span style={{ fontSize: 11, color: '#7e8590' }}>{project.subtitle}</span>
-          </div>
+    <section className="space-view" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div className="vw-root">
+        {/* 26px Optical Cue Strip (top mode switcher now lives in the unified 40px TitleBar) */}
+        <OpticalCueStrip
+          mode={mode}
+          playheadSec={playheadSec}
+          durationSec={actualDurationSec}
+          targetDurationSec={project.durationSec}
+          fps={fps}
+          focusedSelection={focusedSelection}
+          dirtyMessage={dirtyMsg}
+          statusText={ws.error || undefined}
+          onClearSelection={() => {
+            ws.selectNodes([]);
+            ws.selectLayer(null);
+          }}
+        />
 
-          <div className="vw-mode-tabs" role="tablist">
-            {(
-              [
-                ['canvas', '画布'],
-                ['director', '导演台'],
-                ['library', '片库'],
-                ['method', '做法'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                className={`vw-mode-tab ${mode === id ? 'is-active' : ''}`}
-                aria-selected={mode === id}
-                onClick={() => onChangeMode(id)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className="num" style={{ fontSize: 11.5, color: '#aeb6c2' }}>
-              成片 {formatTimecode(playhead)} / {formatTimecode(project.durationSec)}
-            </span>
-            <button
-              type="button"
-              className="vw-export-btn"
-              disabled={action.busy || frozen || !queue.data}
-              onClick={exportProject}
-              title={
-                exportBlocked
-                  ? `渲染信号量已满 ${renderActive}/${renderLimit}，点击进入排队`
-                  : '导出成片'
-              }
-            >
-              <ExportIcon />
-              <span>
-                {frozen
-                  ? '账号已熔断'
-                  : exportBlocked
-                    ? `排队导出 · ${renderQueued}`
-                    : `导出成片 · ${renderActive}/${renderLimit}`}
-              </span>
-            </button>
-          </div>
-        </header>
-
-        {(action.error || queue.error) && (
-          <p className="vw-notice" role="alert">
-            {action.error || queue.error}
-          </p>
-        )}
-
-        <div className="vw-body">
-          {mode === 'canvas' && (
-            <VideoCanvasPane
-              fixture={fixture}
-              project={project}
-              focusedNode={focusedNode}
-              nodeById={nodeById}
-              leaseByKey={leaseByKey}
-              activeAssetId={activeAssetId}
-              drawerCollapsed={drawerCollapsed}
-              zoomPct={zoomPct}
-              playhead={playhead}
-              activeShotNodeId={shot?.node_id}
-              onSelectAsset={setActiveAssetId}
-              onToggleDrawer={onToggleDrawer}
-              onFocusNode={onFocusNode}
-              onChangeMode={onChangeMode}
-              onChangeZoom={onChangeZoom}
-              onSeek={seek}
+        {/* Workspace Body (NO duplicate bottom composer) */}
+        <div className="vw-work">
+          {(mode === 'canvas' || mode === 'director') && (
+            <WorkspaceFileTree
+              collapsed={drawerCollapsed}
+              onToggleCollapse={() => setDrawerCollapsed((c) => !c)}
+              files={ws.workspaceFiles}
+              usedCounts={ws.usedAssetCounts}
+              selectedAsset={selectedAsset}
+              fsCrudEnabled={port.capabilities.fsCrud}
+              onResolveStockedAudio={async (entry) => {
+                let path = entry.path;
+                if (entry.kind === 'voice') {
+                  const { doc } = await port.readVoice(editorCtx, path);
+                  const audio = doc.sentences.find((sentence) => sentence.audio?.file)?.audio;
+                  if (!audio && port.mode === 'tauri') return null;
+                  if (audio) path = audio.file;
+                }
+                const media = await port.resolveMediaUrl(editorCtx, path);
+                return media.ok ? media.url : null;
+              }}
+              onSelectFile={(entry) => {
+                const hit = ws.canvas?.nodes.find((n) => n.asset === entry.path);
+                if (hit) {
+                  ws.selectNodes([hit.id]);
+                }
+              }}
+              onOpenFile={handleOpenFileEntry}
+              onPlaceOnCanvas={(entry) => {
+                ws.addNodeToCanvas({
+                  asset: entry.path,
+                  label: entry.name,
+                  kind: entry.kind,
+                });
+                onChangeMode('canvas');
+              }}
+              onMutateFs={ws.runFsOp}
             />
+          )}
+
+          {mode === 'canvas' && (
+            ws.loading && !ws.canvas ? (
+              <div
+                className="vw-figstage"
+                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+              >
+                <span style={{ color: 'var(--vw-text-3)' }}>正在载入无限画布…</span>
+              </div>
+            ) : ws.canvas ? (
+              <InfiniteCanvas
+                doc={ws.canvas}
+                port={port}
+                ctx={sessionCtx}
+                selectedNodeIds={ws.selectedNodeIds}
+                selectedEdgeId={ws.selectedEdgeId}
+                undoCount={ws.undoCount}
+                redoCount={ws.redoCount}
+                toast={ws.toast}
+                onSelectNodes={ws.selectNodes}
+                onSelectEdge={ws.setSelectedEdgeId}
+                onViewportChange={ws.updateViewport}
+                onMoveNodes={ws.moveNodes}
+                onResizeNode={ws.resizeNode}
+                onDropAsset={(payload) => ws.addNodeToCanvas(payload)}
+                onOpenNode={handleOpenNode}
+                onDeleteSelected={() => ws.deleteSelectedNodes()}
+                onAddEdge={ws.addEdge}
+                onUpdateEdge={ws.updateEdge}
+                onRemoveEdge={ws.removeEdge}
+                onToggleGroupCollapse={ws.toggleGroupCollapse}
+                onRenameGroup={ws.renameGroup}
+                onCreateGroup={() => ws.createGroupFromSelection()}
+                onAddComment={(input) => ws.addComment(input)}
+                onReplyComment={ws.replyComment}
+                onToggleResolveComment={ws.toggleResolveComment}
+                onResolveStale={ws.resolveStaleNode}
+                onUndo={ws.undo}
+                onRedo={ws.redo}
+              />
+            ) : (
+              <div
+                className="vw-figstage"
+                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+              >
+                <span role="alert" style={{ color: 'var(--vw-err)' }}>
+                  {ws.error || '未能载入画布文档'}
+                </span>
+              </div>
+            )
           )}
 
           {mode === 'director' && (
-            <VideoDirectorPane
-              project={project}
-              monitorShot={monitorShot}
-              playhead={playhead}
-              playing={playing}
-              renderActive={renderActive}
-              renderLimit={renderLimit}
-              renderQueued={renderQueued}
-              projectJobs={projectJobs}
-              busy={action.busy}
-              onTogglePlay={() => {
-                if (playhead >= project.durationSec) setPlayhead(0);
-                setPlaying(!playing);
-              }}
-              onCancelJob={(jobId) =>
-                action.run(async () => {
-                  await cancelQueuedRender(jobId);
-                  setRevision((n) => n + 1);
+            <DirectorStage
+              rootCompositionPath={rootCompPath}
+              compositions={ws.compositions}
+              port={port}
+              ctx={sessionCtx}
+              comments={ws.canvas?.comments ?? []}
+              selectedLayerId={ws.selectedLayerId}
+              playheadSec={playheadSec}
+              onPlayheadChange={setPlayheadSec}
+              onSelectLayer={ws.selectLayer}
+              onLoadComposition={ws.loadCompositionDoc}
+              onSaveComposition={ws.saveCompositionDoc}
+              onAddFrameComment={(timeSec, text) =>
+                ws.addComment({
+                  targetId: ws.canvas?.nodes.find((n) => n.kind === 'composition')?.id ?? 'root',
+                  text,
+                  timeSec,
                 })
               }
+              onReturnToCanvas={() => onChangeMode('canvas')}
             />
           )}
-
-          {mode === 'library' && (
-            <VideoLibraryPane
-              fixture={fixture}
-              nodeByLabel={nodeByLabel}
-              usedOnly={usedOnly}
-              onToggleUsedOnly={setUsedOnly}
-              onInspectAssetNode={(assetId, node) => {
-                setActiveAssetId(assetId);
-                onFocusNode(node);
-                onChangeMode('canvas');
-              }}
-            />
-          )}
-
-          {mode === 'method' && (
-            <VideoMethodPane
+          {exportOpen && (
+            <ExportDialog
+              open
+              frozen={frozen}
               projectId={project.id}
-              run={run}
-              method={method}
-              version={version}
-              bindings={bindings}
-              playbookError={playbookError}
+              projectLabel={project.label}
+              compositionPath={rootCompPath}
+              compositionDoc={rootCompDoc}
+              port={port}
+              ctx={editorCtx}
+              onFlushCompositionSaves={ws.flushPendingCompositionSaves}
+              staleNodes={ws.staleNodes}
+              unresolvedComments={ws.unresolvedCommentCount}
+              voicePaths={voicePaths}
+              onResolveStaleNodes={(nodeIds, action) => {
+                for (const id of nodeIds) ws.resolveStaleNode(id, action);
+              }}
+              onInspectVoice={(path) => handleOpenFileEntry({
+                path, name: path.split('/').pop() || path, kind: 'voice', dir: false,
+              })}
+              onLocateNode={(nodeId) => {
+                onChangeMode('canvas');
+                ws.selectNodes([nodeId]);
+              }}
+              onClose={() => setExportOpen(false)}
             />
           )}
         </div>
+
+        {voiceModalPath && (
+          <VoiceStudioEditor
+            key={voiceModalPath}
+            open
+            voicePath={voiceModalPath}
+            port={port}
+            ctx={editorCtx}
+            rootCompositionPath={rootCompPath}
+            rootComposition={rootCompDoc}
+            onSaveComposition={ws.saveCompositionDoc}
+            onClose={() => setVoiceModalPath(null)}
+          />
+        )}
+        {docModalNode && (
+          <NodeDocumentModal
+            key={docModalNode.asset}
+            ref={documentEditor}
+            open
+            node={docModalNode}
+            port={port}
+            ctx={editorCtx}
+            onSaved={(path) => ws.showToast(`已保存：${path}`)}
+            onClose={() => setDocModalNode(null)}
+          />
+        )}
       </div>
     </section>
   );

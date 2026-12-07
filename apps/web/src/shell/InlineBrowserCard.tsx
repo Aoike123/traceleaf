@@ -1,0 +1,375 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import {
+  browserCaptureToThread,
+  browserNavigate,
+  browserResume,
+  browserTakeover,
+  getBrowserSession,
+  resolveBrowserApproval,
+  type BrowserMode,
+  type BrowserPendingApproval,
+  type BrowserSessionSnapshot,
+} from '../lib/bridge/platform.ts';
+import { CursorIcon, GlobeIcon } from './Icons.tsx';
+
+export interface InlineBrowserCardProps {
+  session: BrowserSessionSnapshot | null;
+  onTakeover?: () => void;
+  onResume?: () => void;
+  onNavigate?: (url: string) => void;
+  onCaptureToThread?: () => void;
+  onResolveApproval?: (approvalId: string, allow: boolean) => void;
+  onCollapse?: () => void;
+  id?: string;
+  busy?: boolean;
+  running?: boolean;
+  notice?: { text: string; error: boolean } | null;
+}
+
+const MODE_LABEL: Record<BrowserMode, string> = {
+  agent: '助手操作',
+  human_takeover: '人工接管',
+  paused_handoff: '等待接管',
+};
+
+export function isLiveBrowserSessionVisible(
+  session: BrowserSessionSnapshot | null,
+  running = false,
+): session is BrowserSessionSnapshot {
+  return Boolean(
+    session?.visible &&
+      (running || session.mode !== 'agent' || session.loading || session.pending_approval ||
+        (session.url && session.url !== 'about:blank')),
+  );
+}
+
+function BrowserApproval({
+  approval,
+  disabled,
+  onResolve,
+}: {
+  approval: BrowserPendingApproval;
+  disabled: boolean;
+  onResolve?: InlineBrowserCardProps['onResolveApproval'];
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.floor(Math.max(0, approval.waited_ms, now - approval.created_at_ms) / 1000);
+
+  return (
+    <div className="browser-approval-strip" style={{ flexWrap: 'wrap' }}>
+      <div style={{ flex: '1 1 160px', minWidth: 0 }}>
+        <div>{approval.reason}</div>
+        {approval.target_url && <div className="dim ellipsis" title={approval.target_url}>{approval.target_url}</div>}
+        <span className="dim num">已等待 {Math.floor(seconds / 60)}分{seconds % 60}秒</span>
+      </div>
+      <div className="approval-card-acts">
+        <button type="button" className="btn-danger" disabled={disabled || !onResolve}
+          onClick={() => onResolve?.(approval.approval_id, false)}>
+          拒绝
+        </button>
+        <button type="button" className="btn-ink" disabled={disabled || !onResolve}
+          onClick={() => onResolve?.(approval.approval_id, true)}>
+          允许
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function BrowserFrame({ session }: { session: BrowserSessionSnapshot }) {
+  const { cursor, frame_width: width, frame_height: height } = session;
+  const ratio = width > 0 && height > 0 ? width / height : 16 / 10;
+  const cursorInPixels = cursor && (cursor.x > 1 || cursor.y > 1);
+  const cursorLeft = cursor ? cursor.x / (cursorInPixels ? width || 1 : 1) : 0;
+  const cursorTop = cursor ? cursor.y / (cursorInPixels ? height || 1 : 1) : 0;
+
+  return (
+    <div className="browser-viewport" aria-busy={session.loading}>
+      {session.frame_data_url ? (
+        <div style={{ position: 'relative', width: `min(100%, min(42vh, 360px) * ${ratio})`, aspectRatio: ratio }}>
+          <img
+            className="browser-live-frame"
+            src={session.frame_data_url}
+            alt={session.title || '当前网页画面'}
+          />
+          {session.mode === 'agent' && cursor && (
+            <div
+              className="browser-live-cursor"
+              aria-hidden="true"
+              style={{ left: `${Math.min(1, Math.max(0, cursorLeft)) * 100}%`, top: `${Math.min(1, Math.max(0, cursorTop)) * 100}%` }}
+            >
+              {cursor.action === 'click' && (
+                <span
+                  key={cursor.ts_ms}
+                  style={{
+                    position: 'absolute',
+                    left: 4,
+                    top: 3,
+                    width: 10,
+                    height: 10,
+                    border: '1px solid var(--accent)',
+                    borderRadius: '50%',
+                    animation: 'inline-browser-click var(--dur-in) var(--ease) both',
+                  }}
+                />
+              )}
+              <CursorIcon />
+              <span className="browser-cursor-pill">{cursor.label || (cursor.thinking ? '助手正在思考' : '助手')}</span>
+            </div>
+          )}
+        </div>
+      ) : (
+        <span className="dim" style={{ fontSize: 12 }}>
+          {session.loading ? '正在加载网页画面…' : '等待网页画面'}
+        </span>
+      )}
+    </div>
+  );
+}
+
+export function InlineBrowserCard(props: InlineBrowserCardProps) {
+  if (!isLiveBrowserSessionVisible(props.session, props.running)) return null;
+  return <ActiveBrowserCard key={props.session.session_id} {...props} session={props.session} />;
+}
+
+function ActiveBrowserCard({
+  session,
+  onTakeover,
+  onResume,
+  onNavigate,
+  onCaptureToThread,
+  onResolveApproval,
+  onCollapse,
+  id,
+  busy = false,
+  running = true,
+  notice,
+}: InlineBrowserCardProps & { session: BrowserSessionSnapshot }) {
+  const [urlDraft, setUrlDraft] = useState<string | null>(null);
+  const url = urlDraft ?? (session.url === 'about:blank' ? '' : session.url);
+  useEffect(() => setUrlDraft(null), [session.url]);
+  const approval = session.pending_approval;
+  const isSticky = running || session.loading || session.mode !== 'agent' || Boolean(approval);
+
+  return (
+    <section
+      id={id}
+      className={`stream-browser-anchor${isSticky ? ' is-sticky' : ''}`}
+      data-testid="inline-browser-card"
+      aria-label="流内浏览器协作"
+    >
+      <style>{`@keyframes inline-browser-click {
+        from { transform: scale(.6); opacity: 1; }
+        to { transform: scale(2); opacity: 0; }
+      }`}</style>
+      <div className="browser-anchor-head">
+        <span className="ellipsis" title={session.url}>{session.title || '流内浏览器'}</span>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <span className={`status-chip${session.mode === 'paused_handoff' ? ' is-draft' : ''}`}>
+            {MODE_LABEL[session.mode]}
+          </span>
+          <button type="button" className="btn-ghost" onClick={onCollapse} disabled={!onCollapse}>
+            收起
+          </button>
+        </div>
+      </div>
+      <form
+        className="browser-toolbar"
+        style={{ height: 'auto', minHeight: 34, flexWrap: 'wrap', paddingBlock: 3 }}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (url.trim() && !busy && !approval) onNavigate?.(url.trim());
+        }}
+      >
+        <input
+          className="browser-url-input"
+          style={{ minWidth: 'min(100%, 144px)' }}
+          aria-label="网页地址"
+          placeholder="输入网页地址，按 Enter 前往"
+          value={url}
+          onChange={(event) => setUrlDraft(event.target.value)}
+          disabled={busy || Boolean(approval) || !onNavigate}
+        />
+        {session.mode === 'human_takeover' ? (
+          <button type="button" className="btn-ink" onClick={onResume} disabled={busy || !onResume || Boolean(approval)}>
+            交还助手继续
+          </button>
+        ) : (
+          <button type="button" className="btn-inst" onClick={onTakeover} disabled={busy || !onTakeover}>
+            停止并接管
+          </button>
+        )}
+        <button type="button" className="btn-inst" onClick={onCaptureToThread} disabled={busy || !onCaptureToThread}>
+          截图回传对话
+        </button>
+      </form>
+      {session.handoff_reason && <div className="browser-handoff-banner">{session.handoff_reason}</div>}
+      <BrowserFrame session={session} />
+      {approval && <BrowserApproval key={approval.approval_id} approval={approval} disabled={busy} onResolve={onResolveApproval} />}
+      {notice && <div className="browser-approval-strip" role={notice.error ? 'alert' : 'status'}>{notice.text}</div>}
+    </section>
+  );
+}
+
+interface BrowserState {
+  session: BrowserSessionSnapshot | null;
+  collapsed: { sessionId: string; approvalId?: string } | null;
+  busy: boolean;
+  notice: InlineBrowserCardProps['notice'];
+}
+
+const IDLE_BROWSER: BrowserState = { session: null, collapsed: null, busy: false, notice: null };
+
+export function useInlineBrowser(threadId?: string | null, running = false) {
+  const browserId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const focusAfterOpen = useRef(false);
+  const [state, setState] = useState<{ threadId: string; value: BrowserState }>();
+  const current = state?.threadId === threadId ? state?.value ?? IDLE_BROWSER : IDLE_BROWSER;
+  const scopeRef = useRef<{ threadId: string; pending: boolean; revision: number } | null>(null);
+
+  useEffect(() => {
+    setState(undefined);
+    focusAfterOpen.current = false;
+    if (!threadId) return;
+    const scope = { threadId, pending: false, revision: 0 };
+    scopeRef.current = scope;
+    let timer: number;
+    const refresh = async () => {
+      if (!scope.pending) {
+        const revision = scope.revision;
+        try {
+          const session = await getBrowserSession(threadId);
+          if (scopeRef.current === scope && scope.revision === revision) {
+            setState((prev) => {
+              const value = prev?.threadId === threadId ? prev.value : IDLE_BROWSER;
+              if (value.session === session) return prev;
+              return { threadId, value: { ...value, session } };
+            });
+          }
+        } catch {
+          // Keep the latest snapshot during transient sync errors. Actions surface their own errors.
+        }
+      }
+      if (scopeRef.current === scope) timer = window.setTimeout(refresh, 1000);
+    };
+    void refresh();
+    return () => {
+      scopeRef.current = null;
+      window.clearTimeout(timer);
+    };
+  }, [threadId]);
+
+  const update = (patch: Partial<BrowserState>) => {
+    if (!threadId) return;
+    setState((prev) => ({
+      threadId,
+      value: { ...(prev?.threadId === threadId ? prev.value : IDLE_BROWSER), ...patch },
+    }));
+  };
+
+  const perform = async (action: (id: string) => Promise<BrowserSessionSnapshot | string>, open = false) => {
+    const scope = scopeRef.current;
+    if (!scope || scope.threadId !== threadId || scope.pending) return;
+    scope.pending = true;
+    scope.revision += 1;
+    update({ busy: true, notice: null });
+    try {
+      const result = await action(scope.threadId);
+      if (scopeRef.current !== scope) return;
+      if (typeof result === 'string') {
+        update({ notice: { error: false, text: result.startsWith('已') ? result : '截图已回传到当前对话' } });
+      } else {
+        update(open ? { session: result, collapsed: null } : { session: result });
+      }
+    } catch (error) {
+      if (scopeRef.current === scope) {
+        if (open) focusAfterOpen.current = false;
+        update({ notice: { error: true, text: error instanceof Error ? error.message : String(error) } });
+      }
+    } finally {
+      scope.pending = false;
+      if (scopeRef.current === scope) update({ busy: false });
+    }
+  };
+
+  const session = current.session;
+  const approvalId = session?.pending_approval?.approval_id;
+  const expanded = isLiveBrowserSessionVisible(session, running) &&
+    (current.collapsed?.sessionId !== session.session_id ||
+      (approvalId !== undefined && approvalId !== current.collapsed.approvalId));
+  useEffect(() => {
+    if (!expanded || current.busy || !focusAfterOpen.current) return;
+    focusAfterOpen.current = false;
+    const card = document.getElementById(browserId);
+    card?.querySelector<HTMLElement>('input:not(:disabled), .browser-approval-strip button:not(:disabled)')?.focus();
+  }, [browserId, current.busy, expanded]);
+
+  const collapse = () => {
+    if (session) update({ collapsed: { sessionId: session.session_id, approvalId } });
+    triggerRef.current?.focus();
+  };
+  const navigate = (value: string) => {
+    const url = /^(https?:\/\/|about:blank$)/i.test(value) ? value : `https://${value}`;
+    try {
+      new URL(url);
+    } catch {
+      update({ notice: { error: true, text: '请输入有效的 HTTP 或 HTTPS 网页地址' } });
+      return;
+    }
+    void perform((id) => browserNavigate(id, url));
+  };
+
+  return {
+    expanded,
+    card: (
+      <InlineBrowserCard
+        id={browserId}
+        session={expanded ? session : null}
+        busy={current.busy}
+        running={running}
+        notice={current.notice}
+        onCollapse={collapse}
+        onTakeover={() => void perform(browserTakeover)}
+        onResume={() => void perform(browserResume)}
+        onNavigate={navigate}
+        onCaptureToThread={() => void perform(browserCaptureToThread)}
+        onResolveApproval={(approvalId, allow) => void perform((id) => resolveBrowserApproval(id, approvalId, allow))}
+      />
+    ),
+    trigger: (
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`quick-trigger${expanded ? ' is-open' : ''}`}
+        aria-expanded={expanded}
+        aria-controls={expanded ? browserId : undefined}
+        aria-label={expanded ? '收起流内浏览器' : '打开流内浏览器'}
+        title={threadId ? '流内浏览器' : '开始对话后可打开浏览器'}
+        disabled={!threadId || current.busy}
+        onClick={() => {
+          if (expanded) {
+            collapse();
+            return;
+          }
+          focusAfterOpen.current = true;
+          if (isLiveBrowserSessionVisible(session, running)) {
+            update({ collapsed: null });
+            return;
+          }
+          void perform(async (id) => {
+            const latest = await getBrowserSession(id);
+            return isLiveBrowserSessionVisible(latest, running) ? latest : browserTakeover(id);
+          }, true);
+        }}
+      >
+        <GlobeIcon /> 浏览器
+      </button>
+    ),
+    notice: !expanded && current.notice?.error ? <span role="alert">{current.notice.text}</span> : null,
+  };
+}

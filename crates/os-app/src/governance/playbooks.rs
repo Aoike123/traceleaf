@@ -122,7 +122,18 @@ fn catalog_views(
     id: Option<&str>,
     pending: Vec<AttentionItem>,
 ) -> Result<Vec<UnifiedMethod>, AppError> {
+    let archived: std::collections::HashSet<String> = app.db.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT method_id FROM archived_sop_methods")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids.into_iter().collect())
+    })?;
     let catalog = app.db.sop_catalog(id)?;
+    let catalog: Vec<_> = catalog
+        .into_iter()
+        .filter(|(head, _)| !archived.contains(&head.id))
+        .collect();
     let candidates: Vec<_> = catalog
         .iter()
         .flat_map(|(head, versions)| {
@@ -164,9 +175,7 @@ fn method_view(
     let mut versions = Vec::with_capacity(snapshots.len());
     let mut canary = None;
     for snapshot in snapshots {
-        let body = stored_json(&snapshot.definition_json)?;
-        let gates = body.get("gates").cloned().unwrap_or_else(|| json!([]));
-        versions.push(method_version(snapshot.version_num, body, gates)?);
+        versions.push(snapshot_version(snapshot.version_num, &snapshot.definition_json)?);
         if let Some(remaining) = remaining.remove(&(snapshot.method_id, snapshot.version_num)) {
             canary = Some(CanaryView {
                 version: snapshot.version_num,
@@ -191,6 +200,12 @@ fn method_view(
         canary,
         pending_change,
     })
+}
+
+fn snapshot_version(version: i64, raw: &str) -> Result<Value, AppError> {
+    let body = stored_json(raw)?;
+    let gates = body.get("gates").cloned().unwrap_or_else(|| json!([]));
+    method_version(version, body, gates)
 }
 
 fn method_by_id(app: &MeridianApp, id: &str) -> Result<UnifiedMethod, AppError> {
@@ -266,6 +281,83 @@ fn seed_run_from_calendar_if_missing(db: &OsDb, run_id: &str) -> Result<(), AppE
 }
 
 impl MeridianApp {
+    pub(crate) async fn publish_workshop_revision(
+        &self,
+        id: String,
+        scope: String,
+        title: String,
+        mut body: Value,
+    ) -> Result<UnifiedMethod, AppError> {
+        let saved = self.db.write_async(move |tx| {
+            let latest: Option<i64> = tx.query_row(
+                "SELECT MAX(v) FROM (SELECT version AS v FROM sop_methods WHERE id = ?1
+                     UNION ALL SELECT version_num FROM sop_method_versions WHERE method_id = ?1)",
+                [&id], |r| r.get(0),
+            )?;
+            let next = latest.unwrap_or(0).checked_add(1)
+                .ok_or_else(|| os_db::DbError::Conflict(format!("SOP {id} version exhausted")))?;
+            body["version"] = json!(next);
+            let definition = body.to_string();
+            let now = now_ms();
+            let head = params![id, scope, title, next, definition, body["gates"].to_string(), now];
+            if latest.is_none() {
+                tx.execute(
+                    "INSERT INTO sop_methods (id, studio_id, title, version, method_json, gates_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", head,
+                )?;
+            } else {
+                // A legacy head can predate the immutable version history.
+                tx.execute(
+                    "INSERT INTO sop_method_versions (version_id, method_id, version_num, definition_json,
+                          changelog, canary_state, created_by, created_at)
+                     SELECT id || ':v' || version, id, version,
+                          json_set(CASE WHEN json_type(method_json) = 'object' THEN method_json
+                                        ELSE json_object('template', json(method_json)) END,
+                                   '$.id', id, '$.scope', studio_id, '$.title', title,
+                                   '$.version', version, '$.gates', json(gates_json)),
+                          'Imported existing SOP', 'active', 'migration', updated_at_ms
+                     FROM sop_methods s WHERE id = ?1 AND NOT EXISTS (
+                         SELECT 1 FROM sop_method_versions WHERE method_id = s.id AND version_num = s.version)",
+                    [&id],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO sop_method_versions (version_id, method_id, version_num, definition_json,
+                      changelog, canary_state, created_by, created_at)
+                 VALUES (?1 || ':v' || ?2, ?1, ?2, ?3, 'Saved via Workshop', 'active', 'creator', ?4)",
+                params![id, next, definition, now],
+            )?;
+            if latest.is_some() {
+                tx.execute(
+                    "UPDATE sop_methods SET studio_id=?2, title=?3, version=?4, method_json=?5,
+                         gates_json=?6, updated_at_ms=?7 WHERE id=?1", head,
+                )?;
+            }
+            tx.execute("DELETE FROM archived_sop_methods WHERE method_id = ?1", [&id])?;
+
+            let mut history = tx.prepare(
+                "SELECT version_num, definition_json FROM sop_method_versions WHERE method_id=?1 ORDER BY version_num",
+            )?;
+            let versions = history.query_map([&id], |r| {
+                snapshot_version(r.get(0)?, &r.get::<_, String>(1)?).map_err(|e| {
+                    os_db::rusqlite::Error::FromSqlConversionFailure(1, os_db::rusqlite::types::Type::Text, Box::new(e))
+                })
+            })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let pending: Option<(String, i64)> = tx.query_row(
+                "SELECT payload_json ->> 'action', payload_json ->> 'version' FROM attention_queue
+                 WHERE status='pending' AND payload_json ->> 'gate'='sop' AND payload_json ->> 'method_id'=?1
+                   AND payload_json ->> 'action' IN ('canary','rollback') AND json_type(payload_json,'$.version')='integer'
+                 ORDER BY priority DESC, created_at_ms LIMIT 1", [&id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            Ok(UnifiedMethod {
+                id, scope, title, active_version: next, versions, canary: None,
+                pending_change: pending.map(|(action, version)| json!({ "action": action, "version": version })),
+            })
+        }).await?;
+        Ok(saved)
+    }
+
     pub async fn list_role_profiles(&self) -> Result<Vec<ProfileTier>, AppError> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<ProfileTier>, AppError> {
@@ -329,7 +421,7 @@ impl MeridianApp {
                 .db
                 .workspace(&request.workspace_id)?
                 .ok_or_else(|| AppError::NotFound(format!("workspace {}", request.workspace_id)))?;
-            if method.scope != workspace.studio_id {
+            if method.scope != "general" && method.scope != workspace.studio_id {
                 return Err(AppError::InvalidArgument(
                     "method and workspace studios differ".into(),
                 ));
@@ -377,7 +469,8 @@ impl MeridianApp {
                     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
                     let head_version: Option<i64> = tx
                         .query_row(
-                            "SELECT version FROM sop_methods WHERE id = ?1",
+                            "SELECT version FROM sop_methods WHERE id = ?1
+                             AND NOT EXISTS (SELECT 1 FROM archived_sop_methods WHERE method_id = ?1)",
                             [&method.id],
                             |r| r.get(0),
                         )
@@ -549,13 +642,13 @@ impl MeridianApp {
                 let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
                 let thread = tx
                     .query_row(
-                        "SELECT id, workspace_id FROM threads WHERE studio_id=?1
+                        "SELECT id, workspace_id, studio_id FROM threads WHERE (studio_id=?1 OR ?1='general')
                          AND archived=0 ORDER BY updated_at_ms DESC, id LIMIT 1",
                         [&method.scope],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                     )
                     .optional()?;
-                let Some((thread, workspace)) = thread else {
+                let Some((thread, workspace, studio)) = thread else {
                     return Ok(Err(AppError::NotFound(format!(
                         "no open {} thread for approval",
                         method.scope
@@ -567,12 +660,13 @@ impl MeridianApp {
                          (id,studio_id,workspace_id,thread_id,kind,priority,summary,payload_json,status,created_at_ms)
                          SELECT ?1,?2,?3,?4,'approval',8,?5,?6,'pending',?7
                          WHERE EXISTS(SELECT 1 FROM sop_methods WHERE id=?8 AND version=?9)
+                           AND NOT EXISTS (SELECT 1 FROM archived_sop_methods WHERE method_id = ?8)
                            AND NOT EXISTS(SELECT 1 FROM attention_queue WHERE status='pending'
                              AND json_extract(payload_json,'$.gate')='sop' AND json_extract(payload_json,'$.method_id')=?8)
                          RETURNING *",
                         params![
                             Uuid::new_v4().to_string(),
-                            method.scope,
+                            studio,
                             workspace,
                             thread,
                             summary,

@@ -1,4 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { humanizeEffort, humanizeRoute } from '../lib/humanize.ts';
+import { DarkroomSelect } from './DarkroomSelect.tsx';
 import { CloseIcon, PlusIcon, SendArrowIcon } from './Icons.tsx';
 
 export interface ComposerQueueItem {
@@ -18,14 +20,13 @@ export interface ComposerProps {
   onSend: (text: string) => void | Promise<boolean>;
   sendDisabled?: boolean;
   boundRouteLabel?: string;
+  browserTrigger?: ReactNode;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onChangeModel: (value: string) => void;
   onChangeEffort: (value: string) => void;
   onChangeRoute: (value: string) => void;
 }
-
-type OpenMenu = 'model' | 'effort' | 'route' | null;
 
 export function Composer({
   placeholder,
@@ -37,7 +38,9 @@ export function Composer({
   effortOptions,
   routeOptions,
   onSend,
-  sendDisabled, boundRouteLabel,
+  sendDisabled,
+  boundRouteLabel,
+  browserTrigger,
   onAddQueue,
   onRemoveQueue,
   onChangeModel,
@@ -47,18 +50,31 @@ export function Composer({
   const [text, setText] = useState('');
   const [queueDraft, setQueueDraft] = useState('');
   const [queueOpen, setQueueOpen] = useState(false);
-  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState('');
   const inFlight = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+  }, [text]);
 
   const submit = async () => {
     const trimmed = text.trim();
     if (!trimmed || sendDisabled || inFlight.current) return;
     inFlight.current = true;
     setSending(true);
+    setSendError('');
     try {
       const accepted = await onSend(trimmed);
-      if (accepted !== false) setText((draft) => draft.trim() === trimmed ? '' : draft);
+      if (accepted !== false) {
+        setText((draft) => (draft.trim() === trimmed ? '' : draft));
+      }
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : String(error));
     } finally {
       inFlight.current = false;
       setSending(false);
@@ -72,17 +88,18 @@ export function Composer({
     setQueueDraft('');
   };
 
-  const toggleMenu = (menu: Exclude<OpenMenu, null>) =>
-    setOpenMenu((prev) => (prev === menu ? null : menu));
-
   return (
     <div className="composer">
+      <style>{`
+        .composer .dk-select-btn { min-width: 0; height: 24px; max-width: 160px; }
+        .composer .dk-select-menu { top: auto; bottom: calc(100% + 4px); }
+      `}</style>
       {queue.length > 0 && (
         <div className="composer-queue">
           {queue.map((item) => (
             <div className="composer-queue-row" key={item.id}>
               <span className="dim" style={{ fontSize: 10.5 }}>
-                排队
+                待办
               </span>
               <span className="ellipsis" style={{ flex: 1 }}>
                 {item.text}
@@ -91,8 +108,8 @@ export function Composer({
                 type="button"
                 className="dim"
                 onClick={() => onRemoveQueue(item.id)}
-                title="移出队列"
-                aria-label="移出队列"
+                title="移出待办"
+                aria-label="移出待办"
               >
                 <CloseIcon />
               </button>
@@ -109,89 +126,37 @@ export function Composer({
           <input
             type="text"
             value={queueDraft}
-            placeholder="加入 Followup 队列…"
+            placeholder="添加到下一步待办…"
             onChange={(e) => setQueueDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 submitQueue();
               }
             }}
           />
           <button type="button" className="btn-xs" style={{ height: 21 }} onClick={submitQueue}>
-            排队
+            加入
           </button>
         </div>
       )}
 
       <textarea
+        ref={textareaRef}
         className="composer-input"
         rows={1}
         value={text}
         placeholder={placeholder}
+        aria-label={placeholder}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.shiftKey) {
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
-            submit();
+            void submit();
           }
         }}
       />
-
-      {!boundRouteLabel && openMenu === 'model' && (
-        <div className="composer-menu">
-          {modelOptions.map((opt) => (
-            <button
-              key={opt}
-              type="button"
-              className="composer-menu-opt"
-              aria-selected={opt === model}
-              onClick={() => {
-                onChangeModel(opt);
-                setOpenMenu(null);
-              }}
-            >
-              {opt}
-            </button>
-          ))}
-        </div>
-      )}
-      {openMenu === 'effort' && (
-        <div className="composer-menu">
-          {effortOptions.map((opt) => (
-            <button
-              key={opt}
-              type="button"
-              className="composer-menu-opt"
-              aria-selected={opt === effort}
-              onClick={() => {
-                onChangeEffort(opt);
-                setOpenMenu(null);
-              }}
-            >
-              {opt}
-            </button>
-          ))}
-        </div>
-      )}
-      {!boundRouteLabel && openMenu === 'route' && (
-        <div className="composer-menu">
-          {routeOptions.map((opt) => (
-            <button
-              key={opt}
-              type="button"
-              className="composer-menu-opt"
-              aria-selected={opt === route}
-              onClick={() => {
-                onChangeRoute(opt);
-                setOpenMenu(null);
-              }}
-            >
-              {opt}
-            </button>
-          ))}
-        </div>
-      )}
+      {sendError && <span role="alert" className="gate-caption" style={{ paddingInline: 14 }}>{sendError}</span>}
 
       <div className="composer-bar">
         <div className="composer-tools">
@@ -199,50 +164,55 @@ export function Composer({
             type="button"
             className={`quick-trigger ${queueOpen ? 'is-open' : ''}`}
             onClick={() => setQueueOpen((v) => !v)}
-            title="加入 Followup 队列"
-            aria-label="加入 Followup 队列"
+            title="添加到下一步待办"
+            aria-label="添加到下一步待办"
             aria-expanded={queueOpen}
           >
             <PlusIcon />
           </button>
-          {boundRouteLabel ? <span className="attribution-pill">{boundRouteLabel}</span> : <button
-            type="button"
-            className={`quick-trigger ${openMenu === 'model' ? 'is-open' : ''}`}
-            onClick={() => toggleMenu('model')}
-            aria-expanded={openMenu === 'model'}
-          >
-            <span className="dim">模型</span>
-            <span>{model}</span>
-          </button>}
+          {boundRouteLabel ? (
+            <span className="attribution-pill">{boundRouteLabel}</span>
+          ) : (
+            <DarkroomSelect
+              ariaLabel="模型"
+              value={model}
+              placeholder={model}
+              options={modelOptions.map((value) => ({ value, label: value }))}
+              onChange={onChangeModel}
+            />
+          )}
+          <DarkroomSelect
+            ariaLabel="思考深度"
+            value={effort}
+            placeholder={humanizeEffort(effort)}
+            options={effortOptions.map((value) => ({ value, label: humanizeEffort(value) }))}
+            onChange={onChangeEffort}
+          />
+          {!boundRouteLabel && (
+            <DarkroomSelect
+              ariaLabel="任务分配"
+              value={route}
+              placeholder={humanizeRoute(route)}
+              options={routeOptions.map((value) => ({ value, label: humanizeRoute(value) }))}
+              onChange={onChangeRoute}
+            />
+          )}
+          {browserTrigger}
+        </div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <span className="composer-hint">Enter 发送</span>
           <button
             type="button"
-            className={`quick-trigger ${openMenu === 'effort' ? 'is-open' : ''}`}
-            onClick={() => toggleMenu('effort')}
-            aria-expanded={openMenu === 'effort'}
+            className="btn-ink composer-send"
+            style={{ padding: 0 }}
+            onClick={() => void submit()}
+            title="发送"
+            aria-label="发送"
+            disabled={!text.trim() || sendDisabled || sending}
           >
-            <span className="dim">思考</span>
-            <span>{effort}</span>
+            <SendArrowIcon />
           </button>
-          {!boundRouteLabel && <button
-            type="button"
-            className={`quick-trigger ${openMenu === 'route' ? 'is-open' : ''}`}
-            onClick={() => toggleMenu('route')}
-            aria-expanded={openMenu === 'route'}
-          >
-            <span className="dim">路由</span>
-            <span>{route}</span>
-          </button>}
         </div>
-        <button
-          type="button"
-          className="composer-send"
-          onClick={submit}
-          title="发送"
-          aria-label="发送"
-          disabled={!text.trim() || sendDisabled || sending}
-        >
-          <SendArrowIcon />
-        </button>
       </div>
     </div>
   );

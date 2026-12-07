@@ -92,7 +92,7 @@ pub(super) fn compute_size(path: &Path, meta: &Metadata) -> Result<u64, TrashErr
     Ok(total)
 }
 
-fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

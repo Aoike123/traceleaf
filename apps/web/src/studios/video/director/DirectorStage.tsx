@@ -1,0 +1,445 @@
+/**
+ * Director Stage:
+ * Unites Sub-Composition Breadcrumb Drill-down, Pure `#0A0B0E` 16:9 `MonitorViewport`,
+ * Synchronized `DirectorAudioMixer`, Resizable `MultiTrackTimeline`, and Keyboard Shortcuts.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { StudioSessionCtx } from '../../../contracts/os.ts';
+import type {
+  CanvasComment,
+  CompositionDocument,
+  CompositionLayer,
+  VideoNodeKind,
+  VideoStudioPort,
+} from '../../../contracts/video-studio.ts';
+import { DirectorAudioMixer } from './audioMixer.ts';
+import { MonitorViewport, type SubtitleCuePreview } from './MonitorViewport.tsx';
+import { MultiTrackTimeline } from './MultiTrackTimeline.tsx';
+
+export interface DirectorStageProps {
+  rootCompositionPath: string;
+  compositions: Record<string, CompositionDocument>;
+  port: VideoStudioPort;
+  ctx: StudioSessionCtx;
+  comments: CanvasComment[];
+  selectedLayerId: string | null;
+  playheadSec: number;
+  onPlayheadChange: (sec: number) => void;
+  onSelectLayer: (layer: CompositionLayer | null, doc?: CompositionDocument) => void;
+  onLoadComposition: (path: string) => Promise<CompositionDocument | null>;
+  onSaveComposition: (path: string, doc: CompositionDocument) => Promise<unknown>;
+  onAddFrameComment: (timeSec: number, text: string) => void;
+  onReturnToCanvas: () => void;
+}
+
+function parseSrtCues(raw: string): SubtitleCuePreview[] {
+  const blocks = raw.replace(/\r\n/g, '\n').trim().split(/\n{2,}/);
+  const cues: SubtitleCuePreview[] = [];
+  const parseTs = (ts: string) => {
+    const m = ts.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
+    if (!m) return 0;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
+  };
+  for (const blk of blocks) {
+    const lines = blk.split('\n').filter(Boolean);
+    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
+    if (arrowIdx < 0) continue;
+    const [a, b] = lines[arrowIdx].split('-->');
+    const text = lines.slice(arrowIdx + 1).join('\n').trim();
+    if (text) cues.push({ start: parseTs(a), end: parseTs(b), text });
+  }
+  return cues;
+}
+
+export function DirectorStage({
+  rootCompositionPath,
+  compositions,
+  port,
+  ctx,
+  comments,
+  selectedLayerId,
+  playheadSec,
+  onPlayheadChange,
+  onSelectLayer,
+  onLoadComposition,
+  onSaveComposition,
+  onAddFrameComment,
+  onReturnToCanvas,
+}: DirectorStageProps) {
+  const [compStack, setCompStack] = useState<Array<{ path: string; label: string }>>([
+    { path: rootCompositionPath, label: '主成片' },
+  ]);
+  const [playing, setPlaying] = useState(false);
+  const [rate, setRate] = useState(1);
+  const [loop, setLoop] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(0.85);
+  const [safeGuide, setSafeGuide] = useState(true);
+  const [timelineHeight, setTimelineHeight] = useState(236);
+
+  const [resolvedMedia, setResolvedMedia] = useState<Record<string, string>>({});
+  const [subtitleCues, setSubtitleCues] = useState<Record<string, SubtitleCuePreview[]>>({});
+  const mixerRef = useRef<DirectorAudioMixer | null>(null);
+
+  useEffect(() => {
+    setCompStack([{ path: rootCompositionPath, label: '主成片' }]);
+  }, [rootCompositionPath]);
+
+  const activeEntry = compStack[compStack.length - 1] ?? {
+    path: rootCompositionPath,
+    label: '主成片',
+  };
+  const activeDoc = compositions[activeEntry.path] ?? null;
+
+  /* Load active composition + referenced sub-compositions, media URLs, and subtitles */
+  useEffect(() => {
+    let alive = true;
+    void onLoadComposition(activeEntry.path).then((doc) => {
+      if (!alive || !doc) return;
+      for (const src of Object.values(doc.sources)) {
+        if (src.kind === 'composition') {
+          void onLoadComposition(src.path);
+        } else if (src.kind === 'image' || src.kind === 'video' || src.kind === 'audio') {
+          if (!resolvedMedia[src.path]) {
+            void port.resolveMediaUrl(ctx, src.path).then((res) => {
+              if (alive && res.ok) {
+                setResolvedMedia((prev) => ({ ...prev, [src.path]: res.url }));
+              }
+            });
+          }
+        } else if (src.kind === 'voice') {
+          void port
+            .readVoice(ctx, src.path)
+            .then(({ doc: vdoc }) => {
+              const firstFile = vdoc.sentences.find((s) => s.audio?.file)?.audio?.file;
+              if (firstFile && !resolvedMedia[src.path]) {
+                return port.resolveMediaUrl(ctx, firstFile).then((res) => {
+                  if (alive && res.ok) {
+                    setResolvedMedia((prev) => ({ ...prev, [src.path]: res.url }));
+                  }
+                });
+              }
+              return undefined;
+            })
+            .catch(() => {});
+        } else if (src.kind === 'subtitle' && !subtitleCues[src.path]) {
+          void port
+            .readFile(ctx, src.path)
+            .then((res) => {
+              if (alive) {
+                setSubtitleCues((prev) => ({ ...prev, [src.path]: parseSrtCues(res.text) }));
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeEntry.path, onLoadComposition, port, ctx]);
+
+  /* Playback RAF loop */
+  const playheadRef = useRef(playheadSec);
+  playheadRef.current = playheadSec;
+
+  useEffect(() => {
+    if (!playing || !activeDoc) return;
+    let last = performance.now();
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const dt = ((now - last) / 1000) * rate;
+      last = now;
+      let next = playheadRef.current + dt;
+      if (next >= activeDoc.duration) {
+        if (loop) {
+          next = 0;
+        } else {
+          next = activeDoc.duration;
+          setPlaying(false);
+        }
+      }
+      onPlayheadChange(next);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [playing, rate, loop, activeDoc?.duration, onPlayheadChange]);
+
+  /* Audio mixer sync */
+  useEffect(() => {
+    if (!mixerRef.current) {
+      mixerRef.current = new DirectorAudioMixer();
+    }
+    if (!activeDoc) return;
+    mixerRef.current.sync(activeDoc, playheadSec, playing, rate, muted, volume, resolvedMedia);
+  }, [activeDoc, playheadSec, playing, rate, muted, volume, resolvedMedia]);
+
+  useEffect(() => {
+    return () => {
+      mixerRef.current?.dispose();
+    };
+  }, []);
+
+  const mutateActiveDoc = useCallback(
+    (updater: (doc: CompositionDocument) => CompositionDocument) => {
+      if (!activeDoc) return;
+      const next = updater(activeDoc);
+      void onSaveComposition(activeEntry.path, next);
+    },
+    [activeDoc, activeEntry.path, onSaveComposition],
+  );
+
+  const handleSplitLayer = useCallback(
+    (layerId: string, atSec: number) => {
+      mutateActiveDoc((doc) => {
+        const target = doc.layers.find((l) => l.id === layerId);
+        if (!target) return doc;
+        const localCut = atSec - target.time.start;
+        if (localCut <= 0.25 || localCut >= target.time.duration - 0.25) return doc;
+
+        const firstHalf: CompositionLayer = {
+          ...target,
+          time: { ...target.time, duration: Number(localCut.toFixed(2)) },
+        };
+        const secondHalf: CompositionLayer = {
+          ...structuredClone(target),
+          id: `${target.id}_split_${Date.now().toString(36)}`,
+          name: `${target.name}（续）`,
+          time: {
+            ...target.time,
+            start: Number(atSec.toFixed(2)),
+            duration: Number((target.time.duration - localCut).toFixed(2)),
+            in: Number(((target.time.in ?? 0) + localCut).toFixed(2)),
+          },
+        };
+        return {
+          ...doc,
+          layers: doc.layers.flatMap((l) => (l.id === layerId ? [firstHalf, secondHalf] : [l])),
+        };
+      });
+    },
+    [mutateActiveDoc],
+  );
+
+  const handleDeleteLayer = useCallback(
+    (layerId: string) => {
+      mutateActiveDoc((doc) => ({
+        ...doc,
+        layers: doc.layers.filter((l) => l.id !== layerId),
+      }));
+      onSelectLayer(null);
+    },
+    [mutateActiveDoc, onSelectLayer],
+  );
+
+  /* Keyboard shortcuts: Space, J/K/L, ArrowLeft/Right, S, Delete */
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        e.defaultPrevented || target?.closest?.('.vw-floating-editor, .vw-right-sheet') ||
+        (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable))
+      ) {
+        return;
+      }
+      if (!activeDoc) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setPlaying((p) => !p);
+      } else if (e.key.toLowerCase() === 'k') {
+        setPlaying(false);
+      } else if (e.key.toLowerCase() === 'l') {
+        setRate((r) => (playing ? Math.min(2, r + 0.5) : 1));
+        setPlaying(true);
+      } else if (e.key.toLowerCase() === 'j') {
+        setPlaying(false);
+        onPlayheadChange(Math.max(0, playheadRef.current - 1));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        onPlayheadChange(Math.max(0, playheadRef.current - 1 / Math.max(1, activeDoc.fps)));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        onPlayheadChange(
+          Math.min(activeDoc.duration, playheadRef.current + 1 / Math.max(1, activeDoc.fps)),
+        );
+      } else if (e.key.toLowerCase() === 's' && selectedLayerId) {
+        e.preventDefault();
+        handleSplitLayer(selectedLayerId, playheadRef.current);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedLayerId) {
+        e.preventDefault();
+        handleDeleteLayer(selectedLayerId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeDoc, playing, selectedLayerId, onPlayheadChange, handleSplitLayer, handleDeleteLayer]);
+
+  if (!activeDoc) {
+    return (
+      <div className="vw-director" style={{ alignItems: 'center', justifyContent: 'center' }}>
+        <span style={{ color: 'var(--vw-text-3)' }}>正在读取合成工程时间线…</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="vw-director">
+      {/* Director Sub-Composition Breadcrumb Header */}
+      <div className="vw-dir-vhead">
+        <div className="vw-dir-breadcrumb">
+          <button type="button" className="vw-btn vw-btn-ghost" onClick={onReturnToCanvas}>
+            ← 返回画布
+          </button>
+          <span aria-hidden="true" style={{ color: 'var(--vw-line)' }}>
+            |
+          </span>
+          {compStack.map((item, idx) => (
+            <span key={item.path} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {idx > 0 && <span style={{ color: 'var(--vw-text-3)' }}>/</span>}
+              <button
+                type="button"
+                className="vw-btn vw-btn-ghost"
+                style={{
+                  color: idx === compStack.length - 1 ? 'var(--vw-sel-2)' : 'var(--vw-text-2)',
+                  fontWeight: idx === compStack.length - 1 ? 600 : 400,
+                }}
+                onClick={() => {
+                  setCompStack((prev) => prev.slice(0, idx + 1));
+                  onPlayheadChange(0);
+                }}
+              >
+                {item.label}
+              </button>
+            </span>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {compStack.length > 1 && (
+            <button
+              type="button"
+              className="vw-btn"
+              style={{ height: 24, fontSize: 11 }}
+              onClick={() => {
+                setCompStack((prev) => prev.slice(0, -1));
+                onPlayheadChange(0);
+              }}
+            >
+              返回上级合成
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 16:9 Monitor + Transport */}
+      <MonitorViewport
+        doc={activeDoc}
+        subCompositions={compositions}
+        resolvedMedia={resolvedMedia}
+        subtitleCues={subtitleCues}
+        comments={comments}
+        t={playheadSec}
+        playing={playing}
+        rate={rate}
+        loop={loop}
+        muted={muted}
+        volume={volume}
+        safeGuide={safeGuide}
+        selectedLayerId={selectedLayerId}
+        onSeek={onPlayheadChange}
+        onTogglePlay={() => setPlaying((p) => !p)}
+        onSetRate={setRate}
+        onToggleLoop={() => setLoop((l) => !l)}
+        onToggleMute={() => setMuted((m) => !m)}
+        onChangeVolume={(v) => {
+          setVolume(v);
+          if (v > 0 && muted) setMuted(false);
+        }}
+        onToggleSafeGuide={() => setSafeGuide((s) => !s)}
+        onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
+        onUpdateLayerTransform={(layerId, patch) => {
+          mutateActiveDoc((doc) => ({
+            ...doc,
+            layers: doc.layers.map((l) =>
+              l.id === layerId
+                ? { ...l, transform: { ...(l.transform ?? {}), ...patch } }
+                : l,
+            ),
+          }));
+        }}
+        onAddFrameComment={onAddFrameComment}
+      />
+
+      {/* Multi-Track Timeline */}
+      <MultiTrackTimeline
+        doc={activeDoc}
+        t={playheadSec}
+        selectedLayerId={selectedLayerId}
+        heightPx={timelineHeight}
+        onResizeHeight={setTimelineHeight}
+        onSeek={onPlayheadChange}
+        onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
+        onUpdateLayerTime={(layerId, time) => {
+          mutateActiveDoc((doc) => ({
+            ...doc,
+            layers: doc.layers.map((l) =>
+              l.id === layerId ? { ...l, time: { ...l.time, ...time } } : l,
+            ),
+          }));
+        }}
+        onSplitLayer={handleSplitLayer}
+        onDeleteLayer={handleDeleteLayer}
+        onToggleTrackFlag={(trackId, flag) => {
+          mutateActiveDoc((doc) => ({
+            ...doc,
+            tracks: doc.tracks.map((tr) =>
+              tr.id === trackId ? { ...tr, [flag]: !tr[flag] } : tr,
+            ),
+          }));
+        }}
+        onOpenSubComposition={(path, label) => {
+          setPlaying(false);
+          onPlayheadChange(0);
+          setCompStack((prev) => [...prev, { path, label }]);
+        }}
+        onDropAssetToTrack={(
+          trackId,
+          atSec,
+          payload: { asset: string; label: string; kind?: VideoNodeKind },
+        ) => {
+          const srcKey = `src_${Date.now().toString(36)}`;
+          const srcKind =
+            payload.kind === 'video' || payload.kind === 'audio' || payload.kind === 'image'
+              ? payload.kind
+              : payload.kind === 'voice'
+                ? 'voice'
+                : payload.kind === 'subtitle'
+                  ? 'subtitle'
+                  : payload.kind === 'composition'
+                    ? 'composition'
+                    : 'image';
+          mutateActiveDoc((doc) => ({
+            ...doc,
+            sources: {
+              ...doc.sources,
+              [srcKey]: { kind: srcKind, path: payload.asset } as CompositionDocument['sources'][string],
+            },
+            layers: [
+              ...doc.layers,
+              {
+                id: `lyr_${Date.now().toString(36)}`,
+                name: payload.label,
+                trackId,
+                time: { start: atSec, duration: 6, in: 0, rate: 1 },
+                transform: { x: 0, y: 0, scaleX: 1, scaleY: 1, opacity: 1 },
+                source: srcKey,
+              },
+            ],
+          }));
+        }}
+      />
+    </div>
+  );
+}

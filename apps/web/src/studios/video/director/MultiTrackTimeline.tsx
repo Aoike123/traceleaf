@@ -1,0 +1,514 @@
+/**
+ * Multi-Track Timeline (`164px–640px` resizable split):
+ * - Zoomable `MM:SS` ruler & Signal Vermilion `#E0483E` playhead needle + snap guides
+ * - Track mute/hide/lock
+ * - Clip drag-move, left/right trim handles, split (`S`), delete (`Delete`)
+ * - Sub-composition drill-down (`单独打开这一组`) & drag-drop asset placement
+ */
+import {
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type PointerEvent,
+} from 'react';
+import type {
+  CompositionDocument,
+  CompositionLayer,
+  CompositionTrack,
+  VideoNodeKind,
+} from '../../../contracts/video-studio.ts';
+import { formatTimecode } from '../components/OpticalCueStrip.tsx';
+
+export interface MultiTrackTimelineProps {
+  doc: CompositionDocument;
+  t: number;
+  selectedLayerId: string | null;
+  heightPx: number;
+  onResizeHeight: (nextPx: number) => void;
+  onSeek: (sec: number) => void;
+  onSelectLayer: (layer: CompositionLayer | null) => void;
+  onUpdateLayerTime: (layerId: string, time: { start: number; duration: number; in?: number }) => void;
+  onSplitLayer: (layerId: string, atSec: number) => void;
+  onDeleteLayer: (layerId: string) => void;
+  onToggleTrackFlag: (trackId: string, flag: 'muted' | 'hidden' | 'locked') => void;
+  onOpenSubComposition: (compPath: string, label: string) => void;
+  onDropAssetToTrack: (
+    trackId: string,
+    atSec: number,
+    payload: { asset: string; label: string; kind?: VideoNodeKind },
+  ) => void;
+}
+
+export function MultiTrackTimeline({
+  doc,
+  t,
+  selectedLayerId,
+  heightPx,
+  onResizeHeight,
+  onSeek,
+  onSelectLayer,
+  onUpdateLayerTime,
+  onSplitLayer,
+  onDeleteLayer,
+  onToggleTrackFlag,
+  onOpenSubComposition,
+  onDropAssetToTrack,
+}: MultiTrackTimelineProps) {
+  const [pxPerSec, setPxPerSec] = useState(26);
+  const [snapSec, setSnapSec] = useState<number | null>(null);
+  const tracksScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const sortedTracks = useMemo(
+    () => [...doc.tracks].sort((a, b) => a.order - b.order),
+    [doc.tracks],
+  );
+
+  const totalSec = Math.max(doc.duration, 10);
+  const timelineWidth = Math.max(760, Math.ceil((totalSec + 4) * pxPerSec));
+
+  const majorStep = pxPerSec >= 40 ? 2 : pxPerSec >= 20 ? 5 : 10;
+  const ticks = useMemo(() => {
+    const out: Array<{ sec: number; major: boolean }> = [];
+    for (let s = 0; s <= totalSec + 2; s += 1) {
+      out.push({ sec: s, major: s % majorStep === 0 });
+    }
+    return out;
+  }, [totalSec, majorStep]);
+
+  const selectedLayer = useMemo(
+    () => doc.layers.find((l) => l.id === selectedLayerId) ?? null,
+    [doc.layers, selectedLayerId],
+  );
+  const selectedSource = selectedLayer?.source ? doc.sources[selectedLayer.source] : undefined;
+
+  /* Split divider resize (164px - 640px) */
+  const handleSplitDown = (e: PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const origH = heightPx;
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const next = Math.max(164, Math.min(640, origH - (ev.clientY - startY)));
+      onResizeHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  /* Ruler click/drag scrub */
+  const handleRulerDown = (e: PointerEvent<HTMLDivElement>) => {
+    const scrub = (clientX: number) => {
+      const el = tracksScrollRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const x = clientX - rect.left + el.scrollLeft;
+      onSeek(Math.max(0, Math.min(doc.duration, x / pxPerSec)));
+    };
+    scrub(e.clientX);
+    const onMove = (ev: globalThis.PointerEvent) => scrub(ev.clientX);
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  /* Clip drag move with snap to playhead & neighboring edges */
+  const handleClipPointerDown = (
+    e: PointerEvent<HTMLDivElement>,
+    layer: CompositionLayer,
+    track?: CompositionTrack,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    onSelectLayer(layer);
+    if (track?.locked || layer.locked) return;
+
+    const startX = e.clientX;
+    const origStart = layer.time.start;
+    const snapTargets = [0, t];
+    for (const other of doc.layers) {
+      if (other.id !== layer.id) {
+        snapTargets.push(other.time.start, other.time.start + other.time.duration);
+      }
+    }
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      let nextStart = Math.max(0, origStart + (ev.clientX - startX) / pxPerSec);
+      let snapped: number | null = null;
+      const thresholdSec = 8 / pxPerSec;
+      for (const target of snapTargets) {
+        if (Math.abs(nextStart - target) < thresholdSec) {
+          nextStart = target;
+          snapped = target;
+          break;
+        }
+        if (Math.abs(nextStart + layer.time.duration - target) < thresholdSec) {
+          nextStart = Math.max(0, target - layer.time.duration);
+          snapped = target;
+          break;
+        }
+      }
+      setSnapSec(snapped);
+      onUpdateLayerTime(layer.id, {
+        start: Number(nextStart.toFixed(2)),
+        duration: layer.time.duration,
+        in: layer.time.in,
+      });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setSnapSec(null);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  /* Trim left or right edge */
+  const handleTrimDown = (
+    e: PointerEvent<HTMLDivElement>,
+    layer: CompositionLayer,
+    side: 'left' | 'right',
+    track?: CompositionTrack,
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (track?.locked || layer.locked) return;
+    const startX = e.clientX;
+    const origStart = layer.time.start;
+    const origDur = layer.time.duration;
+    const origIn = layer.time.in ?? 0;
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const dt = (ev.clientX - startX) / pxPerSec;
+      if (side === 'right') {
+        onUpdateLayerTime(layer.id, {
+          start: origStart,
+          duration: Number(Math.max(0.3, origDur + dt).toFixed(2)),
+          in: origIn,
+        });
+      } else {
+        const clampedDt = Math.max(-origStart, Math.min(origDur - 0.3, dt));
+        onUpdateLayerTime(layer.id, {
+          start: Number((origStart + clampedDt).toFixed(2)),
+          duration: Number((origDur - clampedDt).toFixed(2)),
+          in: Number(Math.max(0, origIn + clampedDt).toFixed(2)),
+        });
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const handleTrackDrop = (e: DragEvent<HTMLDivElement>, trackId: string) => {
+    e.preventDefault();
+    const raw = e.dataTransfer.getData('application/x-meridian-asset');
+    if (!raw || !tracksScrollRef.current) return;
+    try {
+      const parsed = JSON.parse(raw) as { asset: string; label: string; kind?: VideoNodeKind };
+      const rect = tracksScrollRef.current.getBoundingClientRect();
+      const x = e.clientX - rect.left + tracksScrollRef.current.scrollLeft;
+      const atSec = Math.max(0, Number((x / pxPerSec).toFixed(2)));
+      onDropAssetToTrack(trackId, atSec, parsed);
+    } catch {
+      // ignore invalid drag payload
+    }
+  };
+
+  return (
+    <>
+      <div className="vw-dir-tlbar">
+        <div
+          className="vw-dir-tlresize"
+          title="拖拽调整时间线区域高度"
+          onPointerDown={handleSplitDown}
+        />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button
+            type="button"
+            className="vw-btn vw-btn-ghost"
+            disabled={!selectedLayer}
+            title="在当前红线位置分割选中片段"
+            onClick={() => selectedLayer && onSplitLayer(selectedLayer.id, t)}
+          >
+            分割片段
+          </button>
+          <button
+            type="button"
+            className="vw-btn vw-btn-ghost"
+            disabled={!selectedLayer}
+            title="删除选中片段"
+            onClick={() => selectedLayer && onDeleteLayer(selectedLayer.id)}
+          >
+            删除片段
+          </button>
+          {selectedLayer && selectedSource?.kind === 'composition' && (
+            <button
+              type="button"
+              className="vw-btn vw-btn-primary"
+              style={{ height: 24, fontSize: 11 }}
+              onClick={() => onOpenSubComposition(selectedSource.path, selectedLayer.name)}
+            >
+              单独打开这一组
+            </button>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>时间轴缩放</span>
+          <input
+            type="range"
+            min={10}
+            max={80}
+            step={2}
+            value={pxPerSec}
+            aria-label="时间轴缩放比例"
+            style={{ width: 92 }}
+            onChange={(e) => setPxPerSec(Number(e.target.value))}
+          />
+          <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-2)', width: 38 }}>
+            {pxPerSec}px
+          </span>
+        </div>
+      </div>
+
+      <div className="vw-dir-tl" style={{ height: heightPx }}>
+        {/* Left Track Headers */}
+        <div className="vw-dir-heads">
+          <div className="vw-dir-corner">
+            <span>轨道（{sortedTracks.length}）</span>
+            <span className="vw-mono">{doc.layers.length} 片段</span>
+          </div>
+          {sortedTracks.map((track) => (
+            <div key={track.id} className="vw-dir-th">
+              <span
+                className="vw-dir-th-bar"
+                style={{ background: track.color ?? 'var(--vw-text-3)' }}
+              />
+              <span
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  fontSize: 12,
+                  color: track.hidden ? 'var(--vw-text-3)' : 'var(--vw-text)',
+                }}
+              >
+                {track.label}
+              </span>
+              <button
+                type="button"
+                className={`vw-btn vw-btn-ghost${track.muted ? ' is-active' : ''}`}
+                style={{
+                  height: 20,
+                  padding: '0 4px',
+                  fontSize: 10,
+                  color: track.muted ? 'var(--vw-err)' : undefined,
+                }}
+                title="轨道静音"
+                onClick={() => onToggleTrackFlag(track.id, 'muted')}
+              >
+                静
+              </button>
+              <button
+                type="button"
+                className={`vw-btn vw-btn-ghost${track.hidden ? ' is-active' : ''}`}
+                style={{
+                  height: 20,
+                  padding: '0 4px',
+                  fontSize: 10,
+                  color: track.hidden ? 'var(--vw-warn)' : undefined,
+                }}
+                title="隐藏轨道画面"
+                onClick={() => onToggleTrackFlag(track.id, 'hidden')}
+              >
+                隐
+              </button>
+              <button
+                type="button"
+                className={`vw-btn vw-btn-ghost${track.locked ? ' is-active' : ''}`}
+                style={{
+                  height: 20,
+                  padding: '0 4px',
+                  fontSize: 10,
+                  color: track.locked ? 'var(--vw-sel-2)' : undefined,
+                }}
+                title="锁定轨道防止误拖"
+                onClick={() => onToggleTrackFlag(track.id, 'locked')}
+              >
+                锁
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {/* Right Scrollable Lanes */}
+        <div ref={tracksScrollRef} className="vw-dir-tracks" onClick={() => onSelectLayer(null)}>
+          <div style={{ position: 'relative', width: timelineWidth, minHeight: '100%' }}>
+            {/* Timecode Ruler */}
+            <div className="vw-dir-ruler" onPointerDown={handleRulerDown}>
+              {ticks.map((tick) => (
+                <div
+                  key={tick.sec}
+                  className={`vw-dir-tick${tick.major ? ' is-major' : ''}`}
+                  style={{ left: tick.sec * pxPerSec }}
+                >
+                  {tick.major && <b>{formatTimecode(tick.sec, doc.fps, 'ruler')}</b>}
+                </div>
+              ))}
+            </div>
+
+            {/* Track Lanes & Clips */}
+            {sortedTracks.map((track) => {
+              const laneLayers = doc.layers.filter((l) => l.trackId === track.id);
+              return (
+                <div
+                  key={track.id}
+                  className={`vw-dir-track${track.locked ? ' is-locked' : ''}${track.hidden || track.muted ? ' is-off' : ''}`}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes('application/x-meridian-asset')) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onDrop={(e) => handleTrackDrop(e, track.id)}
+                >
+                  {laneLayers.map((layer) => {
+                    const src = layer.source ? doc.sources[layer.source] : undefined;
+                    const kindClass =
+                      src?.kind === 'voice'
+                        ? ' is-voice'
+                        : src?.kind === 'audio'
+                          ? ' is-audio'
+                          : src?.kind === 'composition'
+                            ? ' is-subcomp'
+                            : '';
+                    const isSel = layer.id === selectedLayerId;
+                    const left = layer.time.start * pxPerSec;
+                    const width = Math.max(22, layer.time.duration * pxPerSec);
+
+                    return (
+                      <div
+                        key={layer.id}
+                        className={`vw-dir-clip${kindClass}${isSel ? ' is-sel' : ''}`}
+                        style={{ left, width }}
+                        title={`${layer.name} (${layer.time.start.toFixed(1)}s - ${(layer.time.start + layer.time.duration).toFixed(1)}s)`}
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => handleClipPointerDown(e, layer, track)}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          if (src?.kind === 'composition') {
+                            onOpenSubComposition(src.path, layer.name);
+                          }
+                        }}
+                      >
+                        {(src?.kind === 'voice' || src?.kind === 'audio') && (
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              position: 'absolute',
+                              inset: '4px 6px',
+                              display: 'flex',
+                              alignItems: 'flex-end',
+                              gap: 2,
+                              opacity: 0.24,
+                              pointerEvents: 'none',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            {Array.from({ length: Math.min(36, Math.max(6, Math.floor(width / 6))) }).map(
+                              (_, bi) => (
+                                <span
+                                  key={bi}
+                                  style={{
+                                    flex: '0 0 3px',
+                                    height: `${28 + ((bi * 19 + layer.id.charCodeAt(0)) % 68)}%`,
+                                    borderRadius: 1,
+                                    background: 'var(--vw-ok)',
+                                  }}
+                                />
+                              ),
+                            )}
+                          </div>
+                        )}
+                        {(src?.kind === 'video' || src?.kind === 'image' || src?.kind === 'composition') && (
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              backgroundImage:
+                                'repeating-linear-gradient(90deg, transparent 0 22px, rgba(255,255,255,0.06) 22px 23px)',
+                              pointerEvents: 'none',
+                            }}
+                          />
+                        )}
+                        <div
+                          className="vw-dir-clip-trim is-l"
+                          onPointerDown={(e) => handleTrimDown(e, layer, 'left', track)}
+                        />
+                        <div
+                          style={{
+                            position: 'relative',
+                            zIndex: 1,
+                            flex: 1,
+                            minWidth: 0,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 6,
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              color: 'var(--vw-text)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {layer.name}
+                          </span>
+                          {width > 76 && (
+                            <span className="vw-mono" style={{ fontSize: 10, color: 'var(--vw-text-3)' }}>
+                              {layer.time.duration.toFixed(1)}s
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className="vw-dir-clip-trim is-r"
+                          onPointerDown={(e) => handleTrimDown(e, layer, 'right', track)}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
+
+            {/* Snap Alignment Guide */}
+            {snapSec !== null && (
+              <div className="vw-dir-snap" style={{ left: snapSec * pxPerSec }} />
+            )}
+
+            {/* Signal Vermilion Playhead Needle */}
+            <div className="vw-dir-ph" style={{ left: t * pxPerSec }} />
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}

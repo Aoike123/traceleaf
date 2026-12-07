@@ -1,8 +1,10 @@
 use super::collation::sort_names;
 use super::hash::Sha256;
+use super::node_io::node_type;
 use super::path_guard::{
     absolute, hidden, is_link, lstat, no_symlinks, resolve_safe_workspace_path, workspace_root,
 };
+use super::storage::millis;
 use super::{Result, ToolError};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -159,4 +161,140 @@ pub fn scan_legacy_home(home: Option<&Path>) -> Result<LegacyHomeScan> {
         method_files: list(&methods),
         home_dir,
     })
+}
+
+/// Lists workspace files and directories cleanly under `root_path` without the 40-file cap,
+/// preserving hidden metadata (`.meridian`/`.vw`) and symlink/junction safety.
+pub fn list_dir(root: &Path, args: &Value) -> Result<Value> {
+    let real_root = workspace_root(root)?;
+    let (start_dir, base_rel) = match args.get("path") {
+        None | Some(Value::Null) => (real_root.clone(), String::new()),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ToolError::Invalid("expected string for path".into()))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+                (real_root.clone(), String::new())
+            } else {
+                let resolved = resolve_safe_workspace_path(&real_root, trimmed)?;
+                if lstat(&resolved.abs_path)?.is_none() {
+                    return Err(ToolError::Invalid(format!(
+                        "directory not found: {}",
+                        resolved.rel_path
+                    )));
+                }
+                if !plain_dir(&resolved.abs_path) {
+                    return Err(ToolError::Invalid(format!(
+                        "path is not a safe directory: {}",
+                        resolved.rel_path
+                    )));
+                }
+                (resolved.abs_path, resolved.rel_path)
+            }
+        }
+    };
+
+    let recursive = match args.get("recursive") {
+        None | Some(Value::Null) => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| ToolError::Invalid("expected boolean for recursive".into()))?,
+    };
+    let max_entries = match args.get("max_entries") {
+        None | Some(Value::Null) => 20_000usize,
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .map(|n| (n as usize).min(50_000))
+            .ok_or_else(|| ToolError::Invalid("expected positive integer for max_entries".into()))?,
+    };
+    let max_depth = if recursive { 16usize } else { 0usize };
+
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        if !plain_dir(dir) {
+            return vec![];
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return vec![];
+        };
+        let mut names: Vec<_> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        sort_names(&mut names);
+        names
+    }
+
+    let initial_names = sorted_names(&start_dir);
+    let mut stack = vec![(start_dir, initial_names.into_iter())];
+    let mut entries = Vec::new();
+    let mut file_count = 0usize;
+    let mut dir_count = 0usize;
+    let mut truncated = false;
+
+    while let Some((parent, names)) = stack.last_mut() {
+        let Some(name) = names.next() else {
+            stack.pop();
+            continue;
+        };
+        if entries.len() >= max_entries {
+            truncated = true;
+            break;
+        }
+        let path = parent.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        if is_link(&meta)
+            || hidden(&name)
+            || (is_dir && matches!(name.as_str(), ".git" | "node_modules" | ".next" | "dist" | "target"))
+        {
+            continue;
+        }
+        let Ok(rel_os) = path.strip_prefix(&real_root) else {
+            continue;
+        };
+        let rel_path = rel_os.to_string_lossy().replace('\\', "/");
+        let mtime_ms = meta.modified().ok().map(millis);
+
+        if is_dir {
+            if !plain_dir(&path) {
+                continue;
+            }
+            dir_count += 1;
+            entries.push(json!({
+                "path": rel_path,
+                "name": name,
+                "dir": true,
+                "mtimeMs": mtime_ms,
+            }));
+            if stack.len() <= max_depth {
+                let children = sorted_names(&path);
+                stack.push((path, children.into_iter()));
+            }
+        } else if meta.is_file() {
+            file_count += 1;
+            let (kind, _editable) = node_type(&rel_path);
+            entries.push(json!({
+                "path": rel_path,
+                "name": name,
+                "dir": false,
+                "kind": kind,
+                "sizeBytes": meta.len(),
+                "mtimeMs": mtime_ms,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "root_path": real_root,
+        "base_path": base_rel,
+        "total_entries": entries.len(),
+        "total_files": file_count,
+        "total_dirs": dir_count,
+        "truncated": truncated,
+        "entries": entries,
+    }))
 }

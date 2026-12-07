@@ -1,50 +1,69 @@
-import { useMemo } from 'react';
+/**
+ * Left Navigation Rail: 4-group, 7-entry global navigation
+ * (`总览` · 视频项目 · 代码项目 · `片库`/`做法库` · `分工与策略`/`引擎与模型`/`偏好设置`),
+ * inline quick-creation, and 48px compact toggle.
+ */
+import { useMemo, useState } from 'react';
+import {
+  CONFIG_NAV_SPACES,
+  LIBRARY_NAV_SPACES,
+  PRIMARY_NAV_SPACES,
+  SPACE_REGISTRY,
+} from '../app/spaces.ts';
+import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
 import type {
   CodeProjectGroup,
-  LeftRailFixture,
   SpaceId,
+  ThreadRecord,
   VideoProjectEntry,
-} from '../lib/workspace-fixtures.ts';
+} from '../contracts/os.ts';
+import { t, type Locale } from '../lib/i18n.ts';
 import {
   ChevronIcon,
   ClapperIcon,
   EngineIcon,
   FolderIcon,
-  GlobeIcon,
   InboxIcon,
+  LibraryIcon,
   MatrixIcon,
   PanelLeftIcon,
   PlayFrameIcon,
   PlusIcon,
   SettingsIcon,
-  TrashIcon,
+  WorkshopIcon,
 } from './Icons.tsx';
 
 export interface LeftRailProps {
-  fixture: LeftRailFixture;
+  lang: Locale;
   activeSpace: SpaceId;
   activeWorktreeId: string | null;
   activeVideoProjectId: string;
+  videoProjects: VideoProjectEntry[];
+  codeProjects: CodeProjectGroup[];
   compact: boolean;
   expandedProjectIds: string[];
-  cacheBytes: number;
   pendingCount: number;
   onSelectSpace: (space: SpaceId) => void;
   onSelectWorktree: (worktreeId: string, space: SpaceId) => void;
   onSelectVideoProject: (project: VideoProjectEntry) => void;
   onToggleProject: (projectId: string) => void;
   onToggleCompact: () => void;
-  onNewVideoProject: () => void;
-  onNewWorktree: () => void;
+  onCreateVideoProject: (title: string) => void;
+  onCreateWorktree: (name: string) => void;
+  threads?: ThreadRecord[];
+  activeThreadId?: string | null;
+  onSelectThread?: (threadId: string, space: SpaceId) => void;
 }
 
 function navIcon(space: SpaceId) {
   switch (space) {
     case 'ceo':
       return <InboxIcon />;
-    case 'browser':
-      return <GlobeIcon />;
-    case 'roles':
+    case 'assets':
+      return <LibraryIcon />;
+    case 'workshop':
+      return <WorkshopIcon />;
+    case 'strategy':
       return <MatrixIcon />;
     case 'engines':
       return <EngineIcon />;
@@ -53,9 +72,8 @@ function navIcon(space: SpaceId) {
     case 'video':
       return <PlayFrameIcon />;
     case 'code':
-      return <FolderIcon />;
     default:
-      return <TrashIcon />;
+      return <FolderIcon />;
   }
 }
 
@@ -67,68 +85,118 @@ function worktreeStatusDot(status: CodeProjectGroup['worktrees'][number]['status
 }
 
 export function LeftRail({
-  fixture,
+  lang,
   activeSpace,
   activeWorktreeId,
   activeVideoProjectId,
+  videoProjects,
+  codeProjects,
   compact,
   expandedProjectIds,
-  cacheBytes,
   pendingCount,
   onSelectSpace,
   onSelectWorktree,
   onSelectVideoProject,
   onToggleProject,
   onToggleCompact,
-  onNewVideoProject,
-  onNewWorktree,
+  onCreateVideoProject,
+  onCreateWorktree,
+  threads: threadsProp,
+  activeThreadId: activeThreadIdProp,
+  onSelectThread: onSelectThreadProp,
 }: LeftRailProps) {
+  const wb = useOptionalWorkbench();
+  const threads = threadsProp ?? wb?.threads ?? [];
+  const branchLeavesByThread = wb?.branchLeavesByThread;
+  const activeThreadId = activeThreadIdProp ?? wb?.activeThreadId ?? null;
+  const onSelectThread = onSelectThreadProp ?? wb?.selectThread;
+  const forkedThreads = useMemo(
+    () => threads.filter((th) => !th.archived && Boolean(th.parent_thread_id)),
+    [threads],
+  );
   const expandedSet = useMemo(() => new Set(expandedProjectIds), [expandedProjectIds]);
+  const [creatingKind, setCreatingKind] = useState<'video' | 'code' | null>(null);
+  const [draftName, setDraftName] = useState('');
+
+  const submitCreate = () => {
+    const trimmed = draftName.trim();
+    if (!trimmed) {
+      setCreatingKind(null);
+      return;
+    }
+    if (creatingKind === 'video') onCreateVideoProject(trimmed);
+    else if (creatingKind === 'code') onCreateWorktree(trimmed);
+    setDraftName('');
+    setCreatingKind(null);
+  };
+
+  const renderSpaceButton = (spaceId: SpaceId) => {
+    const meta = SPACE_REGISTRY[spaceId];
+    const label = t(lang, meta.navKey);
+    return (
+      <button
+        key={spaceId}
+        type="button"
+        className={`nav-item ${activeSpace === spaceId ? 'is-active' : ''}`}
+        onClick={() => onSelectSpace(spaceId)}
+        title={label}
+        aria-label={label}
+        aria-current={activeSpace === spaceId ? 'page' : undefined}
+      >
+        {navIcon(spaceId)}
+        <span className="nav-lbl ellipsis">{label}</span>
+        {spaceId === 'ceo' && pendingCount > 0 && (
+          <span className="nav-meta num">{pendingCount}</span>
+        )}
+      </button>
+    );
+  };
 
   return (
-    <aside className={`left-rail ${compact ? 'is-rail-compact' : ''}`} aria-label="公司导航">
+    <aside className={`left-rail ${compact ? 'is-rail-compact' : ''}`} aria-label="主导航">
       <div className="left-scroll">
-        {/* Top nav */}
+        {/* Group 1: Command (`总览`) */}
         <div>
-          {fixture.topNav.map((entry) => (
-            <button
-              key={entry.space}
-              type="button"
-              className={`nav-item ${activeSpace === entry.space ? 'is-active' : ''}`}
-              onClick={() => onSelectSpace(entry.space)}
-              title={entry.label}
-              aria-label={entry.label}
-              aria-current={activeSpace === entry.space ? 'page' : undefined}
-            >
-              {navIcon(entry.space)}
-              <span className="nav-lbl ellipsis">{entry.label}</span>
-              {entry.badge.kind === 'count' && (
-                <span className="nav-meta num">{pendingCount}</span>
-              )}
-              {entry.badge.kind === 'dot' && (
-                <span className="nav-meta">
-                  <span className={`sdot is-${entry.badge.dot ?? 'warn'}`} aria-hidden="true" />
-                </span>
-              )}
-            </button>
-          ))}
+          {PRIMARY_NAV_SPACES.map(renderSpaceButton)}
         </div>
 
-        {/* 视频生产 — flat clickable project entries, zero orphaned indented child rows */}
+        {/* Group 2: Video Projects */}
         <div>
           <div className="left-sec-head">
-            <span className="left-sec-label">视频生产</span>
+            <span className="left-sec-label">{t(lang, 'rail.videoProjects')}</span>
             <button
               type="button"
               className="left-plus-btn"
-              title="新建视频项目"
-              aria-label="新建视频项目"
-              onClick={onNewVideoProject}
+              title={t(lang, 'rail.newVideo')}
+              aria-label={t(lang, 'rail.newVideo')}
+              aria-expanded={creatingKind === 'video'}
+              onClick={() => {
+                setDraftName('');
+                setCreatingKind((prev) => (prev === 'video' ? null : 'video'));
+              }}
             >
               <PlusIcon />
             </button>
           </div>
-          {fixture.videoProjects.map((project) => (
+          {creatingKind === 'video' && (
+            <div className="rail-inline-create">
+              <input
+                autoFocus
+                value={draftName}
+                placeholder={t(lang, 'rail.videoPlaceholder')}
+                onChange={(e) => setDraftName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    submitCreate();
+                  } else if (e.key === 'Escape') {
+                    setCreatingKind(null);
+                  }
+                }}
+              />
+            </div>
+          )}
+          {videoProjects.map((project) => (
             <button
               key={project.id}
               type="button"
@@ -136,102 +204,199 @@ export function LeftRail({
                 activeSpace === 'video' && activeVideoProjectId === project.id ? 'is-active' : ''
               }`}
               onClick={() => onSelectVideoProject(project)}
-              title={`${project.label}（点击进入 D65 画布并自动收拢左栏）`}
+              title={`${project.label}（进入 D65 画布）`}
             >
               {project.id === 'ai-brief-main' ? <ClapperIcon /> : <PlayFrameIcon />}
               <span className="nav-lbl ellipsis">{project.label}</span>
-              {project.pulsing && <span className="ring-pulse project-run-dot" aria-hidden="true" />}
+              {project.pulsing && (
+                <span className="ring-pulse project-run-dot" aria-hidden="true" />
+              )}
             </button>
           ))}
+          {forkedThreads
+            .filter((th) => th.studio_id === 'video')
+            .map((th) => (
+              <button
+                key={th.id}
+                type="button"
+                className={`wt-row ${
+                  activeSpace === 'video' && activeThreadId === th.id ? 'is-active' : ''
+                }`}
+                style={{ paddingLeft: 22 }}
+                onClick={() => onSelectThread?.(th.id, 'video')}
+                title={`${th.title}（${t(lang, 'rail.forkBranch')}）`}
+              >
+                <span
+                  className={`sdot ${th.status === 'running' ? 'is-ok' : 'is-warn'}`}
+                  aria-hidden="true"
+                />
+                <span className="ellipsis" style={{ flex: 1 }}>
+                  {th.title}
+                </span>
+                <span className="wt-stat">{t(lang, 'rail.forkBranch')}</span>
+              </button>
+            ))}
         </div>
 
-        {/* 代码开发 — explicit agy-hub run-tree collapsible project folders */}
+        {/* Group 3: Code Projects & Worktrees */}
         <div>
           <div className="left-sec-head">
-            <span className="left-sec-label">代码开发</span>
+            <span className="left-sec-label">{t(lang, 'rail.codeProjects')}</span>
             <button
               type="button"
               className="left-plus-btn"
-              title="新建 Worktree"
-              aria-label="新建 Worktree"
-              onClick={onNewWorktree}
+              title={t(lang, 'rail.newWorktree')}
+              aria-label={t(lang, 'rail.newWorktree')}
+              aria-expanded={creatingKind === 'code'}
+              onClick={() => {
+                setDraftName('');
+                setCreatingKind((prev) => (prev === 'code' ? null : 'code'));
+              }}
             >
               <PlusIcon />
             </button>
           </div>
-
-          {fixture.codeProjects.map((group) => {
+          {creatingKind === 'code' && (
+            <div className="rail-inline-create">
+              <input
+                autoFocus
+                value={draftName}
+                placeholder={t(lang, 'rail.worktreePlaceholder')}
+                onChange={(e) => setDraftName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    submitCreate();
+                  } else if (e.key === 'Escape') {
+                    setCreatingKind(null);
+                  }
+                }}
+              />
+            </div>
+          )}
+          {codeProjects.map((group) => {
             const expanded = expandedSet.has(group.id);
             return (
-              <div className="project-group" key={group.id}>
+              <div key={group.id}>
                 <button
                   type="button"
-                  className="project-group-head"
+                  className="proj-folder-btn"
                   aria-expanded={expanded}
                   onClick={() => onToggleProject(group.id)}
                   title={group.label}
                 >
-                  <ChevronIcon />
-                  <span style={{ color: 'var(--dim)', display: 'inline-flex' }}>
-                    <FolderIcon />
-                  </span>
-                  <span className="ellipsis nav-lbl" style={{ flex: 1 }}>
-                    {group.label}
-                  </span>
+                  <ChevronIcon
+                    size={11}
+                    className={`proj-caret ${expanded ? 'is-open' : ''}`}
+                  />
+                  <FolderIcon />
+                  <span className="nav-lbl ellipsis">{group.label}</span>
                   <span className="nav-meta num">{group.count}</span>
                 </button>
-                <div className="project-group-body" hidden={!expanded}>
-                  {group.worktrees.map((wt) => (
-                    <button
-                      key={wt.id}
-                      type="button"
-                      className={`wt-row ${activeWorktreeId === wt.id ? 'is-active' : ''}`}
-                      onClick={() => onSelectWorktree(wt.id, wt.space)}
-                      title={wt.label}
-                    >
-                      {worktreeStatusDot(wt.status)}
-                      <span className="ellipsis" style={{ flex: 1 }}>
-                        {wt.label}
-                      </span>
-                      <span className="wt-stat">
-                        {wt.additions != null && wt.deletions != null ? (
-                          <>
-                            <span className="add">+{wt.additions}</span>{' '}
-                            <span className="del">-{wt.deletions}</span>
-                          </>
-                        ) : (
-                          wt.stat
+
+                <div className={`proj-children ${expanded ? '' : 'is-collapsed'}`}>
+                  {group.worktrees.map((wt) => {
+                    const active = activeSpace === 'code' && activeWorktreeId === wt.id;
+                    const linkedThread = threads.find(
+                      (th) =>
+                        !th.archived &&
+                        th.studio_id === 'code' &&
+                        (th.isolation_ref === wt.id || th.id === wt.id),
+                    );
+                    const hasForks =
+                      Boolean(linkedThread?.parent_thread_id) ||
+                      (linkedThread && (branchLeavesByThread?.[linkedThread.id]?.length ?? 0) > 1);
+                    return (
+                      <button
+                        key={wt.id}
+                        type="button"
+                        className={`wt-row ${active ? 'is-active' : ''}`}
+                        onClick={() => onSelectWorktree(wt.id, wt.space)}
+                        title={wt.branch ? `${wt.label} · ${wt.branch}` : wt.label}
+                      >
+                        {worktreeStatusDot(wt.status)}
+                        <span className="ellipsis" style={{ flex: 1 }}>
+                          {wt.label}
+                        </span>
+                        {hasForks && (
+                          <span className="attribution-pill" style={{ flex: 'none' }}>
+                            {t(lang, 'rail.forkBranch')}
+                          </span>
                         )}
-                      </span>
-                    </button>
-                  ))}
+                        <span className="wt-stat">
+                          {wt.additions != null && wt.deletions != null ? (
+                            <>
+                              <span className="add">+{wt.additions}</span>{' '}
+                              <span className="del">-{wt.deletions}</span>
+                            </>
+                          ) : (
+                            wt.stat
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             );
           })}
+          {forkedThreads
+            .filter(
+              (th) =>
+                th.studio_id === 'code' &&
+                !codeProjects.some((g) =>
+                  g.worktrees.some((wt) => wt.id === th.id || wt.id === th.isolation_ref),
+                ),
+            )
+            .map((th) => (
+              <button
+                key={th.id}
+                type="button"
+                className={`wt-row ${
+                  activeSpace === 'code' && activeThreadId === th.id ? 'is-active' : ''
+                }`}
+                onClick={() => onSelectThread?.(th.id, 'code')}
+                title={`${th.title}（${t(lang, 'rail.forkBranch')}）`}
+              >
+                <span
+                  className={`sdot ${th.status === 'running' ? 'is-ok' : 'is-warn'}`}
+                  aria-hidden="true"
+                />
+                <span className="ellipsis" style={{ flex: 1 }}>
+                  {th.title}
+                </span>
+                <span className="wt-stat">{t(lang, 'rail.forkBranch')}</span>
+              </button>
+            ))}
+        </div>
+
+        {/* Group 4: Cross-project Libraries (`片库`, `做法库`) */}
+        <div>
+          <div className="left-sec-head">
+            <span className="left-sec-label">{t(lang, 'rail.libraries')}</span>
+          </div>
+          {LIBRARY_NAV_SPACES.map(renderSpaceButton)}
         </div>
       </div>
 
+      {/* Footer: Machine Config (`分工与策略`, `引擎与模型`, `偏好设置`) + compact toggle */}
       <div className="left-foot">
-        <button
-          type="button"
-          className={`nav-item left-foot-nav ${activeSpace === 'cleanup' ? 'is-active' : ''}`}
-          onClick={() => onSelectSpace('cleanup')}
-          title="清理与缓存"
-        >
-          <TrashIcon />
-          <span className="nav-lbl ellipsis">清理与缓存</span>
-          <span className="nav-meta num">{cacheBytes} MB</span>
-        </button>
-        <button
-          type="button"
-          className="tb-icon-btn"
-          onClick={onToggleCompact}
-          title="展开 / 收拢左栏"
-          aria-label="展开或收拢左栏"
-        >
-          <PanelLeftIcon />
-        </button>
+        <div className="left-foot-row">
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {CONFIG_NAV_SPACES.map(renderSpaceButton)}
+          </div>
+        </div>
+        <div className="left-foot-row" style={{ justifyContent: compact ? 'center' : 'flex-end' }}>
+          <button
+            type="button"
+            className="tb-icon-btn"
+            onClick={onToggleCompact}
+            title={t(lang, 'rail.toggleCompact')}
+            aria-label={t(lang, 'rail.toggleCompact')}
+          >
+            <PanelLeftIcon />
+          </button>
+        </div>
       </div>
     </aside>
   );

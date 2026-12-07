@@ -473,4 +473,197 @@ export interface RenderJob {
   project_id: string;
   state: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
   cancellable?: boolean;
+  deliverable_id?: string;
+  output_rel_path?: string | null;
+  progress?: number;
+  stage?: string;
+  error?: string | null;
+}
+
+/* ---------- Cross-Studio Session, Space & Tool Call Contracts ---------- */
+
+export type SpaceId =
+  | 'ceo'
+  | 'video'
+  | 'code'
+  | 'assets'
+  | 'workshop'
+  | 'strategy'
+  | 'engines'
+  | 'settings';
+
+export type RightTabId = 'assistant' | 'inspector' | 'live' | 'overview' | 'quota' | 'history';
+
+export interface StudioSessionCtx {
+  studio_id: StudioId;
+  workspace_id: string;
+  root_path: string;
+  thread_id: string;
+  role_id: string;
+  focus_json?: Record<string, unknown> | null;
+}
+
+export interface StudioToolCallRequest {
+  studioId: StudioId;
+  ctx: StudioSessionCtx;
+  call: {
+    call_id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+  };
+}
+
+export interface StudioToolCallResult<T = unknown> {
+  ok: boolean;
+  content: T[];
+  wrote_targets: string[];
+  workspace_released: boolean;
+}
+
+/* ---------- Studio Catalog & Code Worktree Contracts ---------- */
+
+export interface VideoProjectEntry {
+  id: string;
+  label: string;
+  meta: string;
+  pulsing: boolean;
+  subtitle: string;
+  durationSec: number;
+  workspaceId?: string;
+  rootPath?: string;
+  shots: { node_id: string; start_sec: number; duration_sec: number }[];
+}
+
+export interface WorktreeEntry {
+  id: string;
+  label: string;
+  space: SpaceId;
+  status: 'running' | 'review' | 'merged' | 'idle';
+  stat: string;
+  branch?: string;
+  rootPath?: string;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface CodeProjectGroup {
+  id: string;
+  label: string;
+  count: number;
+  defaultExpanded: boolean;
+  workspaceId?: string;
+  rootPath?: string;
+  worktrees: WorktreeEntry[];
+}
+
+export type CodeWorktreeAction = 'status' | 'prepare' | 'release' | 'merge_check' | 'list';
+
+export interface CodeWorktreeStatus {
+  worktree_id: string;
+  branch: string;
+  root_path: string;
+  prepared: boolean;
+  dirty_files: number;
+  merge_ready?: boolean;
+  merge_summary?: string;
+  conflicts?: string[];
+}
+
+export interface CodeShellResult {
+  command: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  pty_allocated: boolean;
+  duration_ms: number;
+}
+
+/* ---------- External Seed View-Model Contracts ---------- */
+
+export interface NavBadge {
+  kind: 'count' | 'dot' | 'none';
+  count?: number;
+  dot?: 'ok' | 'warn' | 'crit' | 'idle';
+}
+
+export interface TopNavEntry {
+  space: SpaceId;
+  label: string;
+  badge: NavBadge;
+}
+
+export interface ApprovalCardSeed {
+  id: string;
+  title: string;
+  waitedLabel: string;
+  department: string;
+  reason: string;
+  command: string;
+  primaryLabel: string;
+  primarySpace: SpaceId;
+  secondaryLabel: string;
+}
+
+export interface BrowserHandoffSeed {
+  sessionLabel: string;
+  url: string;
+  bannerText: string;
+  pageTitle: string;
+  pageDetail: string;
+  cursorLabel: string;
+  metrics: Array<{ label: string; value: string; tone?: 'ok' }>;
+  confirmTitle: string;
+  confirmDetail: string;
+}
+
+export interface RunningTaskSeed {
+  id: string;
+  title: string;
+  subtitle: string;
+  space: SpaceId;
+  elapsed: string;
+  costUsd: number;
+  state: 'running' | 'review';
+  source: 'codex' | 'dsh' | 'team';
+}
+
+export interface DockLineSeed {
+  id: string;
+  label: string;
+  meta: string;
+  detail: string[];
+}
+
+export interface CeoViewData {
+  subtitle: string;
+  approvals: ApprovalCardSeed[];
+  browser: BrowserHandoffSeed;
+  running: RunningTaskSeed[];
+  dock: DockLineSeed[];
+  queueSeed: string;
+}
+
+export interface RoleViewData {
+  id: string;
+  roleId: string;
+  dot: 'ok' | 'warn' | 'crit' | 'idle';
+  title: string;
+  subtitle: string;
+}
+
+export interface CleanupItemViewData {
+  id: string;
+  title: string;
+  detail: string;
+  bytesMb: number;
+}
+
+export interface LiveSessionViewData {
+  id: string;
+  title: string;
+  subtitle: string;
+  space: SpaceId;
+  source: 'codex' | 'dsh' | 'team';
+  elapsed: string;
+  status: 'running' | 'review';
 }

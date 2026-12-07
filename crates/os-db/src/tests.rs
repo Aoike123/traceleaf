@@ -133,7 +133,7 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 25);
+    assert_eq!(table_count, 29);
     Ok(())
 }
 
@@ -151,7 +151,7 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     let config = DbConfig::file(temp.0.join("db.sqlite"));
     let db = OsDb::open(&config)?;
     let applied = migrations(&db)?;
-    assert_eq!(applied.len(), 2);
+    assert_eq!(applied.len(), 3);
     assert_eq!(
         (applied[0].0, applied[0].1.as_str()),
         (1, "0001_schema.sql")
@@ -159,6 +159,10 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     assert_eq!(
         (applied[1].0, applied[1].1.as_str()),
         (2, "0002_seed_defaults.sql")
+    );
+    assert_eq!(
+        (applied[2].0, applied[2].1.as_str()),
+        (3, "0003_assets_browser_guardrails.sql")
     );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
     assert!(db.role_profile("writer:budget")?.is_some());
@@ -216,6 +220,48 @@ fn forks_copy_only_the_selected_prefix_and_survive_parent_deletion() -> Result<(
     db.with_conn(|c| Ok(c.execute("DELETE FROM threads WHERE id='a'", [])?))?;
     assert!(db.thread("fork")?.unwrap().parent_thread_id.is_none());
     assert_eq!(db.trace_ancestry(&leaf)?, copied);
+    Ok(())
+}
+
+#[test]
+fn list_thread_nodes_and_switch_branch_enforce_order_and_thread_ownership() -> Result<(), DbError> {
+    let db = database()?;
+    let root = node("root", None, 1);
+    let left = node("left", Some("root"), 2);
+    let right = node("right", Some("root"), 2);
+    let tip = node("tip", Some("right"), 3);
+    for n in [&root, &right, &tip, &left] {
+        db.insert_thread_node(n)?;
+    }
+
+    let mut other = node("other-node", None, 1);
+    other.thread_id = "b".into();
+    db.insert_thread_node(&other)?;
+
+    assert_eq!(
+        db.list_thread_nodes("a")?,
+        vec![root.clone(), left.clone(), right.clone(), tip.clone()]
+    );
+    assert!(db.list_thread_nodes("missing")?.is_empty());
+
+    assert_eq!(db.thread("a")?.unwrap().active_leaf_id.as_deref(), Some("left"));
+
+    let switched = db.switch_branch("a", "tip")?;
+    assert_eq!(switched.active_leaf_id.as_deref(), Some("tip"));
+    assert_eq!(db.thread("a")?.unwrap().active_leaf_id.as_deref(), Some("tip"));
+
+    let switched_root = db.switch_branch("a", "root")?;
+    assert_eq!(switched_root.active_leaf_id.as_deref(), Some("root"));
+
+    // Cross-thread node and missing node / missing thread must fail without mutating active_leaf_id.
+    assert!(db.switch_branch("a", "other-node").is_err());
+    assert!(db.switch_branch("a", "does-not-exist").is_err());
+    assert!(db.switch_branch("missing-thread", "root").is_err());
+    assert_eq!(db.thread("a")?.unwrap().active_leaf_id.as_deref(), Some("root"));
+    assert_eq!(
+        db.thread("b")?.unwrap().active_leaf_id.as_deref(),
+        Some("other-node")
+    );
     Ok(())
 }
 

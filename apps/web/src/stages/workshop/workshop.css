@@ -1,0 +1,153 @@
+.workshop-topbar {
+  position: relative;
+  z-index: 2;
+}
+
+.workshop-topbar .workshop-actions {
+  flex-wrap: nowrap;
+}
+
+.workshop-topbar input {
+  width: clamp(92px, 15vw, 216px);
+}
+
+.workshop-index,
+.workshop-legacy-drawer {
+  scrollbar-gutter: stable;
+}
+
+.workshop-columns {
+  position: relative;
+  container-type: inline-size;
+}
+
+.workshop-heading,
+.workshop-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.workshop-heading {
+  justify-content: space-between;
+}
+
+.workshop-reader-section,
+.workshop-method-form,
+.workshop-fields,
+.workshop-field {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+
+.workshop-fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.workshop-fields > .btn-inst {
+  justify-self: start;
+}
+
+.workshop-field {
+  gap: 4px;
+}
+
+.workshop-form-row,
+.workshop-reader-section {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.workshop-form-row legend {
+  padding: 0 6px 0 0;
+  color: var(--dim);
+}
+
+.workshop-shell input:not([type='checkbox']),
+.workshop-shell textarea {
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctrl);
+  background: var(--surface-card);
+}
+
+.workshop-shell textarea {
+  resize: vertical;
+}
+
+.workshop-summary {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.workshop-reader-col p,
+.workshop-legacy-drawer p {
+  margin: 0;
+}
+
+.workshop-gates li,
+.workshop-legacy-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.workshop-gates li + li,
+.workshop-legacy-item {
+  border-top: 1px solid var(--line);
+}
+
+.workshop-legacy-drawer {
+  flex: 0 0 min(320px, 44%);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding: 16px;
+  border-left: 1px solid var(--line);
+  background: var(--surface-panel);
+  overflow-y: auto;
+}
+
+.workshop-error {
+  color: var(--crit);
+  overflow-wrap: anywhere;
+}
+
+.workshop-status {
+  color: var(--ok-soft);
+}
+
+@container (max-width: 860px) {
+  .workshop-legacy-drawer {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(320px, 68%);
+    z-index: 1;
+  }
+}
+
+@media (max-width: 1000px) {
+  .workshop-topbar {
+    padding-inline: 10px;
+    gap: 6px;
+  }
+
+  .workshop-topbar .workshop-actions {
+    gap: 4px;
+  }
+
+  .workshop-topbar .dk-select-btn {
+    min-width: 0;
+  }
+}

@@ -15,10 +15,14 @@ import {
   type RuntimeBridgeInfo,
   type SendTurnResult,
   type SetRoleRouteRequest,
+  type SteerMessage,
   type TelemetryOverview,
   type ThreadHandle,
+  type ThreadHistoryView,
+  type ThreadSummary,
   type TurnInput,
   type UpsertPoolEndpointRequest,
+  type WorkspaceSummary,
 } from './types.ts';
 
 let browserSession: ReturnType<typeof createPlaybookPreview> | undefined;
@@ -154,6 +158,117 @@ export function sendTurn(
     { threadId, input: normalizedInput },
     fallback,
   );
+}
+
+export function listThreadNodes(
+  threadId: string,
+  previewFallback?: () => ThreadHistoryView | Promise<ThreadHistoryView>,
+): Promise<ThreadHistoryView> {
+  const fallback =
+    previewFallback ??
+    (() => ({
+      thread: {
+        id: threadId,
+        workspace_id: 'preview',
+        studio_id: 'code',
+        parent_thread_id: null,
+        role_id: 'rust_architect',
+        title: threadId,
+        active_leaf_id: null,
+        track: {
+          track: 'native' as const,
+          pool_id: 'pool_api_sticky',
+          model: 'gpt-5.4',
+          reasoning_effort: null,
+        },
+        ext_session_id: null,
+        isolation_ref: null,
+        status: 'idle',
+        archived: false,
+        created_at_ms: Date.now(),
+        updated_at_ms: Date.now(),
+      },
+      nodes: [],
+      branch_leaves: [],
+    }));
+  return invokeKernel<ThreadHistoryView>('list_thread_nodes', { threadId }, fallback);
+}
+
+export function switchBranch(
+  threadId: string,
+  leafNodeId: string,
+  previewFallback?: () => ThreadSummary | Promise<ThreadSummary>,
+): Promise<ThreadSummary> {
+  const fallback =
+    previewFallback ??
+    (() => ({
+      id: threadId,
+      workspace_id: 'preview',
+      studio_id: 'code',
+      parent_thread_id: null,
+      role_id: 'rust_architect',
+      title: threadId,
+      active_leaf_id: leafNodeId,
+      track: {
+        track: 'native' as const,
+        pool_id: 'pool_api_sticky',
+        model: 'gpt-5.4',
+        reasoning_effort: null,
+      },
+      ext_session_id: null,
+      isolation_ref: null,
+      status: 'idle',
+      archived: false,
+      created_at_ms: Date.now(),
+      updated_at_ms: Date.now(),
+    }));
+  return invokeKernel<ThreadSummary>('switch_branch', { threadId, leafNodeId }, fallback);
+}
+
+export function registerWorkspace(
+  studioId: string,
+  rootPath: string,
+  displayName?: string,
+  previewFallback?: () => WorkspaceSummary | Promise<WorkspaceSummary>,
+): Promise<WorkspaceSummary> {
+  const now = Date.now();
+  const fallback =
+    previewFallback ??
+    (() => ({
+      id: `ws_${studioId}_${now.toString(36)}`,
+      studio_id: studioId,
+      root_path: rootPath,
+      display_name: displayName?.trim() || rootPath.split(/[\\/]/).filter(Boolean).pop() || rootPath,
+      fingerprint: null,
+      created_at_ms: now,
+      last_opened_ms: now,
+    }));
+  return invokeKernel<WorkspaceSummary>(
+    'register_workspace',
+    {
+      studioId,
+      rootPath,
+      displayName: displayName?.trim() ? displayName.trim() : null,
+    },
+    fallback,
+  );
+}
+
+export function steerTurn(
+  threadId: string,
+  message: SteerMessage | string,
+  previewFallback: () => void | Promise<void> = () => {},
+): Promise<void> {
+  const normalized: SteerMessage =
+    typeof message === 'string' ? { source: 'user', text: message } : message;
+  return invokeKernel<void>('steer_turn', { threadId, message: normalized }, previewFallback);
+}
+
+export function cancelTurn(
+  threadId: string,
+  previewFallback: () => void | Promise<void> = () => {},
+): Promise<void> {
+  return invokeKernel<void>('cancel_turn', { threadId }, previewFallback);
 }
 
 const DEFAULT_CLI_DRIVER_PRESETS: readonly CliDriverPreset[] = [

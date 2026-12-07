@@ -7,12 +7,14 @@ import type {
   ResolveRoleRequest, RoleOverrideSpec, RoleProfile, Sandbox, UnifiedMethod,
 } from '../contracts/os.ts';
 
+import { humanizePhase, humanizePoolId, humanizeRoleId, humanizeSandbox, humanizeTier } from './humanize.ts';
+
 export const TIER_NAMES: Record<ProfileTierId, string> = {
   flagship: 'Flagship', balanced: 'Balanced', budget: 'Budget',
 };
 export const SOURCE_NAMES: Record<BindingSource, string> = {
-  global: '继承自全局', workspace: '继承自工作区', account: '继承自账号',
-  method: '做法覆盖', run: '本任务覆盖',
+  global: '默认全局设置', workspace: '当前项目设置', account: '当前账号设置',
+  method: '当前流程专属设置', run: '本次任务临时调整',
 };
 
 const roles: { id: string; responsibility: string; sandbox: Sandbox; engine: 'text' | 'code' | 'media' | 'voice' }[] = [
@@ -141,24 +143,24 @@ const videoV2: MethodVersion = {
 const codeV1: MethodVersion = {
   version: 1,
   steps: [
-    { id: 'design', title: '设计数据契约', owner_role: 'director', expected_outputs: ['design'] },
-    { id: 'implement', title: '实现 CRUD', owner_role: 'coder', expected_outputs: ['implementation'] },
-    { id: 'test', title: '补齐单测', owner_role: 'coder', expected_outputs: ['tests'] },
-    { id: 'review', title: '审查变更', owner_role: 'reviewer', expected_outputs: ['review'] },
+    { id: 'design', title: '梳理接口设计', owner_role: 'director', expected_outputs: ['设计文档'] },
+    { id: 'implement', title: '实现核心功能', owner_role: 'coder', expected_outputs: ['功能代码'] },
+    { id: 'test', title: '补充测试验证', owner_role: 'coder', expected_outputs: ['测试结果'] },
+    { id: 'review', title: '审查代码变更', owner_role: 'reviewer', expected_outputs: ['审查意见'] },
   ],
-  gates: [{ after_step: 'review', programmatic_checks: ['typecheck', 'tests', 'no_p0_p1'], human_confirm: true }],
+  gates: [{ after_step: 'review', programmatic_checks: ['类型检查', '单元测试', '无高危缺陷'], human_confirm: true }],
   role_overrides: [],
 };
 
 export const BUILTIN_METHODS: readonly UnifiedMethod[] = [
   {
-    id: 'mcn-short-video-v1', title: 'MCN 短视频', scope: 'video', active_version: 2, canary: null, pending_change: null,
+    id: 'mcn-short-video-v1', title: '短视频制作流程', scope: 'video', active_version: 2, canary: null, pending_change: null,
     versions: [videoV1, videoV2, { ...videoV2, version: 3, role_overrides: [{ role_id: 'writer', tier_id: 'flagship' }] }],
   },
   {
-    id: 'code-crud-feature-v1', title: '标准 CRUD 功能', scope: 'code', active_version: 1, canary: null, pending_change: null,
+    id: 'code-crud-feature-v1', title: '常规功能开发', scope: 'code', active_version: 1, canary: null, pending_change: null,
     versions: [codeV1, { ...codeV1, version: 2, role_overrides: [{ role_id: 'coder', tier_id: 'budget' }], gates: [
-      { after_step: 'test', programmatic_checks: ['覆盖新增分支'], human_confirm: false }, ...codeV1.gates,
+      { after_step: 'test', programmatic_checks: ['覆盖新增逻辑'], human_confirm: false }, ...codeV1.gates,
     ] }],
   },
 ];
@@ -170,15 +172,18 @@ export function versionForLaunch(method: UnifiedMethod) {
 export function diffMethodVersions(before: MethodVersion | undefined, after: MethodVersion) {
   function lines(version?: MethodVersion) {
     const result = new Map<string, string>();
-    version?.steps.forEach((s, i) => result.set(`步骤 ${s.id}`, `${i + 1}. ${s.title} · ${s.owner_role} → ${s.expected_outputs.join('、')}`));
+    version?.steps.forEach((s, i) => result.set(`步骤 ${i + 1}`, `${s.title} · ${humanizeRoleId(s.owner_role)} → ${s.expected_outputs.join('、')}`));
     version?.gates.forEach((g) => {
-      const label = `门禁 ${g.after_step}`;
-      const checks = [...g.programmatic_checks, g.human_confirm ? '人工确认' : '程序放行'].join(' · ');
+      const label = `门禁 ${humanizePhase(g.after_step)}`;
+      const checks = [...g.programmatic_checks, g.human_confirm ? '需人工确认' : '自动通过'].join(' · ');
       result.set(label, [result.get(label), checks].filter(Boolean).join(' / '));
     });
-    version?.role_overrides.forEach((o) => result.set(`职责 ${o.role_id}`, [
-      o.tier_id && TIER_NAMES[o.tier_id], o.pool_id, o.model, o.sandbox,
-      o.require_human_confirm === undefined ? '' : o.require_human_confirm ? '人工确认' : '程序放行',
+    version?.role_overrides.forEach((o) => result.set(`人员配置 · ${humanizeRoleId(o.role_id)}`, [
+      o.tier_id && humanizeTier(o.tier_id),
+      o.pool_id && humanizePoolId(o.pool_id),
+      o.model,
+      o.sandbox && humanizeSandbox(o.sandbox),
+      o.require_human_confirm === undefined ? '' : o.require_human_confirm ? '需人工确认' : '自动通过',
     ].filter(Boolean).join(' · ')));
     return result;
   }

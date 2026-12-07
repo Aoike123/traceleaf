@@ -80,12 +80,47 @@ impl OsDb {
         })
     }
 
+    pub fn list_thread_nodes(&self, thread_id: &str) -> Result<Vec<ThreadNode>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM thread_nodes WHERE thread_id=?1 ORDER BY turn_seq, created_at_ms, id",
+            )?;
+            Ok(stmt
+                .query_map([thread_id], ThreadNode::read)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn list_branch_leaves(&self, thread_id: &str) -> Result<Vec<ThreadNode>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT n.* FROM thread_nodes n WHERE n.thread_id=?1
                 AND NOT EXISTS (SELECT 1 FROM thread_nodes c WHERE c.thread_id=n.thread_id AND c.parent_node_id=n.id)
                 ORDER BY n.turn_seq, n.created_at_ms, n.id")?;
             Ok(stmt.query_map([thread_id], ThreadNode::read)?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Move `threads.active_leaf_id` to an existing node in `thread_id` with valid ancestry.
+    pub fn switch_branch(&self, thread_id: &str, leaf_node_id: &str) -> Result<Thread, DbError> {
+        self.write_transaction(|tx| {
+            let _ = tx.query_row(
+                "SELECT * FROM threads WHERE id=?1",
+                [thread_id],
+                Thread::read,
+            )?;
+            let chain = ancestry(tx, leaf_node_id)?;
+            if chain.first().is_none_or(|n| n.thread_id != thread_id) {
+                return Err(invalid_tree("leaf node belongs to another thread"));
+            }
+            tx.execute(
+                "UPDATE threads SET active_leaf_id=?1 WHERE id=?2",
+                params![leaf_node_id, thread_id],
+            )?;
+            Ok(tx.query_row(
+                "SELECT * FROM threads WHERE id=?1",
+                [thread_id],
+                Thread::read,
+            )?)
         })
     }
 

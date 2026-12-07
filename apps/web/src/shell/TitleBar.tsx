@@ -1,30 +1,53 @@
-import { MoonIcon, PanelRightIcon, SunIcon } from './Icons.tsx';
+/**
+ * Single 40px Meridian TitleBar: breadcrumb on left, contextual Video Canvas/Director
+ * switcher in center when activeSpace === 'video', and global actions on right.
+ */
+import type { SpaceId } from '../contracts/os.ts';
+import type { VideoModeTab } from '../contracts/video-studio.ts';
+import { t, type Locale } from '../lib/i18n.ts';
+import { ExportIcon, PanelRightIcon, ZoomIcon } from './Icons.tsx';
 
 export interface TitleBarProps {
   crumbRoot: string;
   crumbCurrent: string;
+  activeSpace: SpaceId;
+  videoMode: VideoModeTab;
+  onChangeVideoMode: (mode: VideoModeTab) => void;
+  videoFrozen?: boolean;
+  onOpenVideoExport?: () => void;
   parallelCount: number;
   pendingCount: number;
   costUsd: number;
-  theme: 'dark' | 'light';
+  lang: Locale;
   rightCollapsed: boolean;
-  onToggleTheme: () => void;
   onToggleRight: () => void;
   onOpenInbox: () => void;
+  onOpenLive: () => void;
+  onOpenOverview: () => void;
+  onOpenPalette: () => void;
 }
 
 export function TitleBar({
   crumbRoot,
   crumbCurrent,
+  activeSpace,
+  videoMode,
+  onChangeVideoMode,
+  videoFrozen = false,
+  onOpenVideoExport,
   parallelCount,
   pendingCount,
   costUsd,
-  theme,
+  lang,
   rightCollapsed,
-  onToggleTheme,
   onToggleRight,
   onOpenInbox,
+  onOpenLive,
+  onOpenOverview,
+  onOpenPalette,
 }: TitleBarProps) {
+  const isVideo = activeSpace === 'video';
+
   return (
     <header className="titlebar">
       <div className="tb-left">
@@ -36,38 +59,99 @@ export function TitleBar({
         </div>
       </div>
 
+      {isVideo && (
+        <div className="tb-center">
+          <div className="tb-video-seg" role="tablist" aria-label="视频工作台视图">
+            {(
+              [
+                ['canvas', t(lang, 'video.modeCanvas')],
+                ['director', t(lang, 'video.modeDirector')],
+              ] as ReadonlyArray<readonly [VideoModeTab, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={videoMode === id}
+                className="tb-video-seg-btn"
+                onClick={() => onChangeVideoMode(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {onOpenVideoExport && (
+            <button
+              type="button"
+              className="btn-final"
+              style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+              disabled={videoFrozen}
+              onClick={onOpenVideoExport}
+              title={videoFrozen ? '账号已暂停' : '打开成片导出队列'}
+            >
+              <ExportIcon size={12} />
+              <span>{videoFrozen ? '账号已暂停' : '导出成片'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="tb-right">
-        <span className="tb-chip num" title="当前并发执行中的任务">
+        <button
+          type="button"
+          className="tb-chip is-clickable"
+          onClick={onOpenPalette}
+          title={`${t(lang, 'titlebar.quickJump')} (Ctrl+K)`}
+        >
+          <ZoomIcon size={11} />
+          <span>{t(lang, 'titlebar.quickJump')}</span>
+          <span className="tb-kbd">⌘K</span>
+        </button>
+
+        <button
+          type="button"
+          className="tb-chip num is-clickable"
+          onClick={onOpenLive}
+          title={t(lang, 'titlebar.openLive')}
+        >
           <span className="ring-pulse" aria-hidden="true" />
-          {parallelCount} 路并行
-        </span>
+          <span>
+            {parallelCount} {t(lang, 'titlebar.parallel')}
+          </span>
+        </button>
+
         <button
           type="button"
           className="tb-chip num is-clickable"
           onClick={onOpenInbox}
-          title="打开 CEO 收件箱"
+          title={t(lang, 'titlebar.openInbox')}
         >
-          <span className={`sdot ${pendingCount > 0 ? 'is-warn' : 'is-ok'}`} aria-hidden="true" />
-          待审 {pendingCount}
+          <span
+            className={`sdot ${pendingCount > 0 ? 'is-warn' : 'is-ok'}`}
+            aria-hidden="true"
+          />
+          <span>
+            {t(lang, 'titlebar.pending')} {pendingCount}
+          </span>
         </button>
-        <span className="tb-chip num" title="实时累计消耗">
-          ${costUsd.toFixed(2)}
-        </span>
+
         <button
           type="button"
-          className="tb-icon-btn"
-          onClick={onToggleTheme}
-          title="切换日光 / 暗色模式"
-          aria-label="切换明暗"
+          className="tb-chip num is-clickable"
+          onClick={onOpenOverview}
+          title={t(lang, 'titlebar.openOverview')}
         >
-          {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+          <span>
+            {t(lang, 'titlebar.cost')} ${costUsd.toFixed(2)}
+          </span>
         </button>
+
         <button
           type="button"
           className="tb-icon-btn"
           onClick={onToggleRight}
-          title="折叠 / 展开右侧紧凑栏"
-          aria-label="折叠或展开右侧栏"
+          title={t(lang, 'titlebar.toggleRight')}
+          aria-label={t(lang, 'titlebar.toggleRight')}
           aria-pressed={!rightCollapsed}
         >
           <PanelRightIcon />

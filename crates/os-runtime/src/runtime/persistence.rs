@@ -1,7 +1,7 @@
 use super::*;
 use os_db::{
     DbError,
-    rusqlite::{Transaction, params},
+    rusqlite::{Transaction, TransactionBehavior, params},
 };
 use serde_json::json;
 
@@ -114,12 +114,18 @@ fn insert_message(
     payload: &str,
     at: i64,
 ) -> Result<(), DbError> {
-    tx.execute(
+    let changed = tx.execute(
         "INSERT INTO thread_nodes
              (id, thread_id, parent_node_id, turn_seq, kind, payload_json, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, 'message', ?5, ?6)",
+         SELECT ?1, id, ?3, ?4, 'message', ?5, ?6 FROM threads
+         WHERE id=?2 AND archived=0",
         params![id, tid, parent, seq, payload, at],
     )?;
+    if changed != 1 {
+        return Err(DbError::Conflict(format!(
+            "thread `{tid}` was archived or deleted"
+        )));
+    }
     Ok(())
 }
 
@@ -134,11 +140,13 @@ fn select_leaf(
 ) -> Result<(), DbError> {
     let changed = tx.execute(
         "UPDATE threads SET active_leaf_id=?1, status=?2, updated_at_ms=max(updated_at_ms,?3)
-        WHERE id=?4 AND active_leaf_id IS ?5",
+        WHERE id=?4 AND archived=0 AND active_leaf_id IS ?5",
         params![leaf, status, at, tid, previous],
     )?;
     if changed != 1 {
-        return Err(DbError::Conflict("thread leaf changed during turn".into()));
+        return Err(DbError::Conflict(format!(
+            "thread `{tid}` was archived or its leaf changed during turn"
+        )));
     }
     Ok(())
 }
@@ -152,7 +160,7 @@ pub(super) fn admit(
 ) -> Result<(), RuntimeError> {
     let payload = user_payload(job, redactor);
     db.with_conn(|conn| {
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let seq = tx.query_row(
             "SELECT COALESCE(MAX(turn_seq),0)+1 FROM thread_nodes WHERE thread_id=?1",
             [tid],
@@ -163,7 +171,10 @@ pub(super) fn admit(
         select_leaf(&tx, tid, parent, &job.user_node_id, "running", at)?;
         Ok(tx.commit()?)
     })
-    .map_err(error)
+    .map_err(|err| match err {
+        DbError::Conflict(message) => RuntimeError::Conflict(message),
+        other => error(other),
+    })
 }
 
 pub(super) struct FinishedTurn {
@@ -207,7 +218,7 @@ impl FinishedTurn {
         .to_string();
         let late_payload = late.map(|job| (job, user_payload(job, &turn.redactor)));
         db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let at = now_ms();
             let seq: i64 = tx.query_row(
                 "UPDATE thread_nodes

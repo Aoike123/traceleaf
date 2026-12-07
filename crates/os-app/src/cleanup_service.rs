@@ -1,0 +1,203 @@
+use std::collections::HashSet;
+
+use os_core::time::now_ms;
+use os_db::rusqlite::{OptionalExtension, params};
+use os_telemetry::{CycleDrill, QuotaCycle, QuotaObservation};
+
+use crate::{
+    MeridianApp,
+    dto::{CleanupCandidateView, ExecuteCleanupRequest, ExecuteCleanupResult},
+    error::AppError,
+};
+
+const ACTIVE_THREAD: &str = "t.status IN ('running', 'blocked')
+    OR EXISTS (SELECT 1 FROM attention_queue a WHERE a.thread_id = t.id AND a.status = 'pending')
+    OR EXISTS (SELECT 1 FROM browser_sessions b WHERE b.thread_id = t.id AND b.mode = 'human_takeover')";
+
+impl MeridianApp {
+    pub async fn list_cleanup_candidates(&self) -> Result<Vec<CleanupCandidateView>, AppError> {
+        let rows = self
+            .db
+            .run(|conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT
+                        t.id,
+                        t.workspace_id,
+                        t.studio_id,
+                        t.title,
+                        t.status,
+                        t.updated_at_ms,
+                        COALESCE(SUM(c.input_tokens + c.output_tokens + c.cache_read_tokens), 0) AS total_tokens,
+                        COALESCE(SUM(c.cost_usd), 0.0) + COALESCE(m.cost_usd, 0.0) AS cost_usd,
+                        ({ACTIVE_THREAD}) AS is_active
+                     FROM threads t
+                     LEFT JOIN telemetry_llm_calls c ON c.thread_id = t.id
+                     LEFT JOIN (SELECT thread_id, SUM(cost_usd) AS cost_usd
+                                FROM telemetry_media_jobs GROUP BY thread_id) m ON m.thread_id = t.id
+                     WHERE t.archived = 0
+                     GROUP BY t.id
+                     ORDER BY t.updated_at_ms DESC",
+                ))?;
+                let candidates = stmt
+                    .query_map([], |r| {
+                        let status: String = r.get(4)?;
+                        Ok(CleanupCandidateView {
+                            thread_id: r.get(0)?,
+                            workspace_id: r.get(1)?,
+                            studio_id: r.get(2)?,
+                            title: r.get(3)?,
+                            is_active: r.get("is_active")?,
+                            status,
+                            updated_at_ms: r.get(5)?,
+                            total_tokens: u64::try_from(r.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                            cost_usd: r.get(7)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(candidates)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn execute_session_cleanup(
+        &self,
+        request: ExecuteCleanupRequest,
+    ) -> Result<ExecuteCleanupResult, AppError> {
+        let now = now_ms();
+        let preserve_ledger = request.preserve_ledger;
+        let ids = request.thread_ids;
+
+        let result = self
+            .db
+            .write_async(move |tx| {
+                let mut deleted = 0_usize;
+                let mut skipped_active_ids = Vec::new();
+                let mut seen = HashSet::new();
+                let mut eligibility = tx.prepare(&format!(
+                    "SELECT ({ACTIVE_THREAD}) FROM threads t WHERE t.id = ?1 AND t.archived = 0"
+                ))?;
+                for tid in ids {
+                    if !seen.insert(tid.clone()) {
+                        continue;
+                    }
+                    let Some(active) = eligibility.query_row([&tid], |r| r.get::<_, bool>(0)).optional()? else {
+                        continue;
+                    };
+                    if active {
+                        skipped_active_ids.push(tid);
+                        continue;
+                    }
+                    if preserve_ledger {
+                        // Preserve telemetry_llm_calls billing ledger (which cascades on thread delete)
+                        // by archiving the thread and deleting conversation nodes only.
+                        tx.execute("DELETE FROM thread_nodes WHERE thread_id = ?1", [&tid])?;
+                        tx.execute("DELETE FROM browser_sessions WHERE thread_id = ?1", [&tid])?;
+                        tx.execute(
+                            "UPDATE threads SET archived = 1, active_leaf_id = NULL, updated_at_ms = ?2
+                             WHERE id = ?1",
+                            params![tid, now],
+                        )?;
+                    } else {
+                        tx.execute("DELETE FROM telemetry_media_jobs WHERE thread_id = ?1", [&tid])?;
+                        tx.execute("DELETE FROM threads WHERE id = ?1", [&tid])?;
+                    }
+                    deleted += 1;
+                }
+                Ok(ExecuteCleanupResult {
+                    deleted_threads: deleted,
+                    preserved_ledger: preserve_ledger,
+                    skipped_active_ids,
+                })
+            })
+            .await?;
+
+        Ok(result)
+    }
+
+    pub async fn get_quota_cycle_drill(&self, cycle_id: &str) -> Result<CycleDrill, AppError> {
+        let cid = cycle_id.trim().to_owned();
+        if cid.is_empty() {
+            return Err(AppError::InvalidArgument("cycle_id 不能为空".into()));
+        }
+
+        let cycle = self
+            .db
+            .run(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let head = tx
+                    .query_row(
+                        "SELECT id, pool_id, endpoint_id, window_kind, cycle_start_ms, resets_at_ms,
+                                ended_at_ms, peak_used_fraction, external_used_fraction, implied_value_usd, frozen,
+                                calibration_json
+                         FROM quota_cycles WHERE id = ?1",
+                        [&cid],
+                        |r| {
+                            Ok((QuotaCycle {
+                                id: r.get(0)?,
+                                pool_id: r.get(1)?,
+                                endpoint_id: r.get(2)?,
+                                window_kind: r.get(3)?,
+                                cycle_start_ms: r.get(4)?,
+                                resets_at_ms: r.get(5)?,
+                                ended_at_ms: r.get(6)?,
+                                peak_used_fraction: r.get(7)?,
+                                external_used_fraction: r.get(8)?,
+                                implied_value_usd: r.get(9)?,
+                                frozen: r.get::<_, i64>(10)? != 0,
+                                observations: Vec::new(),
+                            }, r.get::<_, Option<String>>(11)?))
+                        },
+                    )
+                    .optional()?;
+                let Some((mut cycle, calibration)) = head else {
+                    return Ok(None);
+                };
+                let mut stmt = tx.prepare(
+                    "WITH observations AS (
+                        SELECT observed_at_ms, used_fraction, is_saturated,
+                               LAG(observed_at_ms) OVER (ORDER BY observed_at_ms) AS previous_ms
+                        FROM quota_observations WHERE cycle_id = ?1
+                     ), weights AS (
+                        SELECT key AS model, json_extract(value, '$.multiplier') AS multiplier
+                        FROM json_each(COALESCE(json_extract(?6, '$.weights_json.models'), json_extract(?6, '$.models')))
+                     )
+                     SELECT o.observed_at_ms, o.used_fraction, o.is_saturated,
+                            COUNT(c.id), COALESCE(SUM(c.cost_usd), 0.0),
+                            COALESCE(SUM(c.cost_usd * COALESCE(w.multiplier, 1.0)), 0.0)
+                     FROM observations o
+                     LEFT JOIN telemetry_llm_calls c ON c.pool_id = ?2 AND c.endpoint_id = ?3
+                         AND c.created_at_ms BETWEEN COALESCE(o.previous_ms, ?4, o.observed_at_ms) AND MIN(o.observed_at_ms, ?5)
+                         AND (?4 IS NULL OR c.created_at_ms >= ?4)
+                         AND (o.previous_ms IS NULL OR c.created_at_ms > o.previous_ms)
+                     LEFT JOIN weights w ON w.model = c.model
+                     GROUP BY o.observed_at_ms ORDER BY o.observed_at_ms",
+                )?;
+                // CycleDrill differences cumulative observations. Assign each call to one interval
+                // (previous, current] before accumulating both the billed and model-weighted costs.
+                let (mut calls, mut cost_usd, mut calibrated_cost_usd) = (0, 0.0, 0.0);
+                cycle.observations = stmt
+                    .query_map(params![cid, cycle.pool_id, cycle.endpoint_id, cycle.cycle_start_ms,
+                        cycle.ended_at_ms.unwrap_or(cycle.resets_at_ms).min(cycle.resets_at_ms), calibration], |r| {
+                        calls += r.get::<_, u64>(3)?;
+                        cost_usd += r.get::<_, f64>(4)?;
+                        calibrated_cost_usd += r.get::<_, f64>(5)?;
+                        Ok(QuotaObservation {
+                            observed_at_ms: r.get(0)?,
+                            used_fraction: r.get(1)?,
+                            is_saturated: r.get::<_, i64>(2)? != 0,
+                            calls,
+                            cost_usd,
+                            calibrated_cost_usd,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some(cycle))
+            })
+            .await?;
+
+        let cycle = cycle.ok_or_else(|| AppError::NotFound(format!("quota cycle `{cycle_id}`")))?;
+        let baseline = cycle.implied_value_usd.unwrap_or(20.0);
+        Ok(CycleDrill::from_cycle(&cycle, baseline))
+    }
+}

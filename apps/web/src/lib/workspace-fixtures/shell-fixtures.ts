@@ -17,9 +17,11 @@ export function createLeftRailFixture(): LeftRailFixture {
   return {
     topNav: [
       { space: 'ceo', label: '总览', badge: { kind: 'count' } },
-      { space: 'roles', label: '组织与做法', badge: { kind: 'none' } },
-      { space: 'engines', label: '模型池', badge: { kind: 'none' } },
-      { space: 'settings', label: '设置', badge: { kind: 'none' } },
+      { space: 'assets', label: '片库', badge: { kind: 'none' } },
+      { space: 'workshop', label: '做法库', badge: { kind: 'none' } },
+      { space: 'strategy', label: '分工与策略', badge: { kind: 'none' } },
+      { space: 'engines', label: '引擎与模型', badge: { kind: 'none' } },
+      { space: 'settings', label: '偏好设置', badge: { kind: 'none' } },
     ],
     videoProjects: [
       {
@@ -96,41 +98,41 @@ export function createLeftRailFixture(): LeftRailFixture {
 
 export function createCeoFixture(): CeoFixture {
   return {
-    subtitle: '跨部门阻塞核对、并发队列与全局派发',
+    subtitle: '需要你拍板的事项、进行中的任务与全局派活',
     approvals: [
       {
         id: 'att_broll_03',
-        title: 'B-Roll 镜头 03 生成状态未明',
-        waitedLabel: '已等待 2m · 视频生产',
-        department: '视频生产',
+        title: '「春季发布会 60s」分镜 03 生成结果未确认',
+        waitedLabel: '2 分钟前 · 视频制作',
+        department: '视频制作',
         reason:
-          '已触发 fail-closed 停止自动重试，防止供应商双倍扣费，需人工核对后放行。',
+          '视频生成服务未返回明确结果，已暂停自动重试以防重复扣费。请先去服务商后台确认是否扣费成功。',
         command: 'driver: veo-3  ·  project: 春季发布会 60s  ·  job: j_039a  ·  state: ambiguous',
-        primaryLabel: '核对供应商状态',
+        primaryLabel: '我已人工核对，确认已完成',
         primarySpace: 'video',
-        secondaryLabel: '已人工核对，确认作废',
+        secondaryLabel: '我已人工核对，确认未生效作废',
       },
     ],
     browser: {
-      sessionLabel: 'sess_openai_usage_01',
+      sessionLabel: 'OpenAI 账号用量同步',
       url: 'https://platform.openai.com/usage',
-      bannerText: 'platform.openai.com/usage 等待人工登录确认',
-      pageTitle: 'OpenAI Platform · Organization Billing & Usage',
-      pageDetail: '本月账单：$42.18 / $120.00 · 会话需要手动完成二次验证并确认额度同步',
-      cursorLabel: '等待人工接管',
+      bannerText: '需要你手动登录或完成二次验证',
+      pageTitle: 'OpenAI 账单与额度页面',
+      pageDetail: '本月已用 $42.18 / 上限 $120.00 · 完成后点右侧按钮即可同步最新额度',
+      cursorLabel: '等待你接管操作',
       metrics: [
-        { label: '本月累计消费', value: '$42.18' },
-        { label: '硬预算上限', value: '$120.00' },
-        { label: '5h 速率池状态', value: '健康 · 65% 剩余', tone: 'ok' },
+        { label: '本月累计花费', value: '$42.18' },
+        { label: '本月预算上限', value: '$120.00' },
+        { label: '当前速率状态', value: '正常 · 剩余 65%', tone: 'ok' },
       ],
-      confirmTitle: '二次验证已完成？请点击同步最新官网额度表',
-      confirmDetail: 'Meridian 仅读取本地展示页用量，不截留或缓存明文 Cookie。',
+      confirmTitle: '已经登录并验证好了吗？点击右侧同步最新官方额度',
+      confirmDetail: '仅读取页面显示的额度数字，不会保存你的登录密码或 Cookie。',
     },
     running: [
       {
         id: 'run_voice',
-        title: '配音 · 开场解说 3 句',
-        subtitle: '视频生产 · 春季发布会 60s · tts-edge · 第 2 句合成中',
+        title: '正在合成开场配音（3 句）',
+        subtitle: '视频制作 · 春季发布会 60s · 正在生成第 2 句旁白',
         space: 'video',
         elapsed: '00:18',
         costUsd: 0.05,
@@ -139,8 +141,8 @@ export function createCeoFixture(): CeoFixture {
       },
       {
         id: 'run_ospool',
-        title: 'os-pool 粘性信号量与租约续期',
-        subtitle: '代码开发 · wt-os-pool · Codex · gpt-6.2-astra · 3 轮 · +70 -6',
+        title: '优化并发池路由与账号粘性策略',
+        subtitle: '代码项目 · wt-os-pool · 已修改 70 行 · 等待验证',
         space: 'code',
         elapsed: '01:42',
         costUsd: 0.14,
@@ -149,8 +151,8 @@ export function createCeoFixture(): CeoFixture {
       },
       {
         id: 'run_loocv',
-        title: '周期权重校准与 LOOCV 校验',
-        subtitle: '代码开发 · wt-loocv · Codex · gpt-6.2-sol · 待审 Diff',
+        title: '校准额度估算模型准确度',
+        subtitle: '代码项目 · wt-loocv · 已完成，等你确认合并',
         space: 'code',
         elapsed: '00:54',
         costUsd: 0.08,
@@ -161,27 +163,27 @@ export function createCeoFixture(): CeoFixture {
     dock: [
       {
         id: 'dock_subagents',
-        label: '子员工 3 · 视频配音 / Codex astra / Codex sol',
-        meta: '2 运行中 · 1 待审',
+        label: '正在协作的助手 3 位 · 配音助手 / 代码开发 / 代码审查',
+        meta: '2 工作中 · 1 待确认',
         detail: [
-          'voice_actor · 视频配音 · 持租约 video:node:voice_intro',
-          'rust_architect · Codex astra · worktree wt-os-pool',
-          'code_reviewer · Codex sol · worktree wt-loocv · 待审',
+          '配音助手 · 正在编辑「春季发布会 60s」开场旁白',
+          '代码开发 · 正在 wt-os-pool 分支编写信号量策略',
+          '代码审查 · 已完成 wt-loocv 分支检查，等待你确认合并',
         ],
       },
       {
         id: 'dock_files',
-        label: '变更文件 4 · crates/os-pool / os-telemetry',
+        label: '本次涉及修改的文件 4 个',
         meta: '+101 -10',
         detail: [
           'crates/os-pool/src/router.rs  +42 -6',
           'crates/os-pool/tests/sticky.rs  +28 -0',
           'crates/os-telemetry/src/calibration.rs  +31 -4',
-          'crates/os-telemetry/src/lib.rs  +0 -0（仅读取）',
+          'crates/os-telemetry/src/lib.rs  +0 -0（仅查看）',
         ],
       },
     ],
-    queueSeed: '以上 3 项完成后汇总今日各池花费并刷新周期估值',
+    queueSeed: '以上 3 项完成后，汇总今天各个引擎的总花费',
   };
 }
 
@@ -253,7 +255,7 @@ export function createCodeFixture(): CodeFixture {
       { id: 'w3', text: 'RUN  cargo test -p os-pool -- sticky_lease  (12 passed, 0 failed)', tone: 'ok' },
     ],
     pty: {
-      label: 'PTY 终端 · powershell · D:\\Code\\Agent\\Meridian\\.worktrees\\wt-os-pool',
+      label: '命令运行记录 · powershell · D:\\Code\\Agent\\Meridian\\.worktrees\\wt-os-pool',
       status: 'cargo test — exit 0',
       lines: [
         '$ cargo test -p os-pool -- sticky_lease',
@@ -280,42 +282,42 @@ export function createSystemFixtures(): {
         id: 'role_main',
         roleId: 'video_director',
         dot: 'ok',
-        title: 'main-daily · 全栈日常主力与实机验收',
-        subtitle: 'Antigravity 主控 · 需求拆解、界面交互与跨模块合流',
+        title: '日常统筹助手',
+        subtitle: '负责拆解需求、协调界面修改与最终效果验收',
       },
       {
         id: 'role_hardfix',
         roleId: 'rust_architect',
         dot: 'warn',
-        title: 'hard-fix · 跨模块疑难与并发状态机',
-        subtitle: 'codex @ codex-native (gpt-6.2-astra · max) · workspace-write',
+        title: '疑难问题攻坚',
+        subtitle: '专攻跨模块复杂故障、并发锁与底层状态问题（可改代码）',
       },
       {
         id: 'role_review',
         roleId: 'code_reviewer',
         dot: 'idle',
-        title: 'code-review · 核心 Diff 终审与深度审计',
-        subtitle: 'codex @ codex-native (gpt-6.2-sol · max) · read-only',
+        title: '代码终审与安全排查',
+        subtitle: '在合并前检查重大改动，排查安全与并发隐患（只读检查）',
       },
       {
         id: 'role_research',
         roleId: 'voice_actor',
         dot: 'idle',
-        title: 'research-dsh · 大仓只读扫库与链路追踪',
-        subtitle: 'dsh @ workbuddy-dkqo (deepseek-v4.1-flash · max) · read-only',
+        title: '大项目快速调研',
+        subtitle: '快速扫读全仓代码、定位调用关系与分析报错日志（只读检查）',
       },
     ],
     cleanup: [
       {
         id: 'cl_worktrees',
-        title: '已合入 Worktree 隔离副本 (3 项)',
-        detail: '512 MB · crates 临时构建产物',
+        title: '已合并的临时开发副本（3 项）',
+        detail: '512 MB · 历史编译与打包缓存',
         bytesMb: 512,
       },
       {
         id: 'cl_frames',
-        title: '浏览器截屏临时帧缓存',
-        detail: '242 MB · 7 天前已过期帧',
+        title: '浏览器协助产生的临时截图',
+        detail: '242 MB · 7 天前的过期画面缓存',
         bytesMb: 242,
       },
     ],

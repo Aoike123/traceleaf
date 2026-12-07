@@ -126,6 +126,7 @@ impl NativeLoopDriver {
         pool_id: &str,
         model: &str,
         effort: Option<&str>,
+        auto_substitute: bool,
     ) -> Result<(), RuntimeError> {
         let mut pinned_endpoint_id: Option<String> = None;
         // Tool results and text steers cannot introduce new user images during this turn.
@@ -161,7 +162,7 @@ impl NativeLoopDriver {
                 .await?;
                 let ep = &lease.endpoint;
                 if pinned_endpoint_id.as_ref().is_some_and(|id| id != &ep.id) {
-                    return Err(error("cannot change endpoint after a studio write"));
+                    return Err(error("cannot change endpoint during a pinned turn"));
                 }
                 if excluded.contains(&ep.id) {
                     return Err(error("router returned excluded endpoint"));
@@ -236,6 +237,9 @@ impl NativeLoopDriver {
                     }) if outcome(status, retry_after_ms).is_some() => {
                         self.pool
                             .report(&endpoint_id, outcome(status, retry_after_ms).unwrap());
+                        if !auto_substitute {
+                            return Err(error(format!("HTTP {status}: automatic substitution disabled")));
+                        }
                         if pinned_endpoint_id.is_some() {
                             return Err(error(format!(
                                 "HTTP {status} after studio write; endpoint pinned"
@@ -274,7 +278,7 @@ impl NativeLoopDriver {
             if !had_tools && !turn.drain_steers(history) {
                 return Ok(());
             }
-            if wrote {
+            if wrote || !auto_substitute {
                 pinned_endpoint_id = Some(endpoint_id);
             }
         }
@@ -374,8 +378,5 @@ async fn invoke_tool(
         return Err(error("turn cancelled"));
     }
     *wrote = true;
-    studio
-        .call_tool(&turn.ctx, call.clone())
-        .await
-        .map_err(error)
+    interruptible(&turn.deadline_expired, studio.call_tool(&turn.ctx, call.clone())).await
 }

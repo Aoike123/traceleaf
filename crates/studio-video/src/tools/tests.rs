@@ -611,5 +611,216 @@ fn windows_sharing_retry_rechecks_before_rename() {
     assert_eq!(fs::read(dest).unwrap(), b"after");
 }
 
+#[test]
+fn composition_write_validates_path_schema_and_cas_guards() {
+    let t = Tree::new();
+    let ctx = t.ctx();
+    let call = |args| dispatch_local_tool(&t.path("data"), &[], &ctx, "vw_composition_write", &args);
+
+    // Reject non-.composition.json paths and traversal/hidden dirs
+    for bad_path in ["main.json", ".composition.json", "../out.composition.json", ".meridian/a.composition.json"] {
+        assert!(
+            call(json!({
+                "path": bad_path,
+                "composition": {"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 10, "layers": []}
+            }))
+            .is_err(),
+            "{bad_path}"
+        );
+    }
+
+    // Reject invalid schemas (missing version, non-finite/non-positive dimensions, missing tracks/layers)
+    for bad_doc in [
+        json!("not-an-object"),
+        json!({"version": 2, "width": 1920, "height": 1080, "fps": 30, "duration": 10, "layers": []}),
+        json!({"version": 1, "width": 0, "height": 1080, "fps": 30, "duration": 10, "layers": []}),
+        json!({"version": 1, "width": 1920, "height": -1, "fps": 30, "duration": 10, "layers": []}),
+        json!({"version": 1, "width": 1920, "height": 1080, "fps": 0, "duration": 10, "layers": []}),
+        json!({"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 0, "layers": []}),
+        json!({"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 10}),
+        json!({"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 10, "layers": "bad"}),
+        json!({"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 10, "tracks": [123]}),
+        json!({"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 10, "layers": [], "sources": []}),
+    ] {
+        assert!(
+            call(json!({"path": "main.composition.json", "composition": bad_doc})).is_err(),
+            "{bad_doc}"
+        );
+    }
+
+    // Reject both or neither text/composition
+    assert!(call(json!({"path": "main.composition.json"})).is_err());
+    assert!(
+        call(json!({
+            "path": "main.composition.json",
+            "text": "{}",
+            "composition": {}
+        }))
+        .is_err()
+    );
+
+    // Valid UI-style composition object (with tracks + layers)
+    let valid = json!({
+        "version": 1,
+        "id": "comp_main",
+        "name": "Main",
+        "width": 1920,
+        "height": 1080,
+        "fps": 30,
+        "duration": 15.5,
+        "sources": {},
+        "tracks": [{"id": "t1", "label": "V1", "kind": "video", "order": 1}],
+        "layers": []
+    });
+    let created = call(json!({"path": "main.composition.json", "composition": valid})).unwrap();
+    assert!(created.ok);
+    assert_eq!(created.wrote_targets, ["main.composition.json"]);
+    assert_eq!(created.content[0]["created"], true);
+    assert_eq!(created.content[0]["node_type"], "composition");
+
+    // vw_node_write must continue rejecting raw .composition.json
+    assert!(node_write(&ctx.root_path, &json!({"path": "main.composition.json", "text": "{}"})).is_err());
+
+    // CAS guards: stale hash/mtime/revision must fail closed with Conflict; valid CAS succeeds via `text`
+    let err = call(json!({
+        "path": "main.composition.json",
+        "expected_hash": "0000000000000000000000000000000000000000",
+        "composition": valid
+    }))
+    .unwrap_err();
+    assert!(matches!(err, ToolError::Conflict(_)));
+
+    let mut next_doc = valid.clone();
+    next_doc["duration"] = json!(20.0);
+    let updated = call(json!({
+        "path": "main.composition.json",
+        "expected_hash": created.content[0]["hash"],
+        "revision": created.content[0]["revision"],
+        "base_mtime": created.content[0]["mtime"],
+        "text": format!("\u{feff}{}", next_doc)
+    }))
+    .unwrap();
+    assert_eq!(updated.content[0]["document"]["duration"], json!(20.0));
+}
+
+#[test]
+fn list_dir_returns_full_tree_without_40_file_cap_and_filters_hidden_roots() {
+    let t = Tree::new();
+    let ctx = t.ctx();
+    for i in 0..55 {
+        t.write(&format!("project/clips/c{i:02}.mp4"), "clip");
+    }
+    t.write("project/canvas.json", "{}");
+    t.write("project/.meridian/secret.json", "hidden");
+    t.write("project/.vw/secret.json", "hidden");
+    t.write("project/node_modules/pkg/index.js", "skip");
+
+    let out = dispatch_local_tool(&t.path("data"), &[], &ctx, "vw_list_dir", &json!({})).unwrap();
+    assert!(out.ok);
+    let payload = &out.content[0];
+    assert_eq!(payload["total_files"], 56);
+    assert_eq!(payload["total_dirs"], 1);
+    assert_eq!(payload["truncated"], false);
+    let entries = payload["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 57);
+    assert!(entries.iter().any(|e| e["path"] == "clips" && e["dir"] == true));
+    assert!(entries.iter().any(|e| e["path"] == "clips/c54.mp4" && e["kind"] == "video"));
+    assert!(!entries.iter().any(|e| e["path"].as_str().unwrap().contains(".meridian")));
+    assert!(!entries.iter().any(|e| e["path"].as_str().unwrap().contains(".vw")));
+    assert!(!entries.iter().any(|e| e["path"].as_str().unwrap().contains("node_modules")));
+
+    // Non-recursive listing of root returns only direct children
+    let shallow = dispatch_local_tool(
+        &t.path("data"),
+        &[],
+        &ctx,
+        "vw_list_dir",
+        &json!({"recursive": false}),
+    )
+    .unwrap();
+    assert_eq!(shallow.content[0]["total_entries"], 2);
+
+    // Unsafe paths are rejected
+    for bad in ["../other", ".meridian", ".vw"] {
+        assert!(
+            dispatch_local_tool(
+                &t.path("data"),
+                &[],
+                &ctx,
+                "vw_list_dir",
+                &json!({"path": bad}),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn file_ops_mkdir_rename_move_delete_and_restore_work_safely_with_trash() {
+    let t = Tree::new();
+    let ctx = t.ctx();
+    let data = t.path("data");
+    let call = |args| dispatch_local_tool(&data, &[], &ctx, "vw_file_ops", &args);
+
+    let mk = call(json!({"action": "mkdir", "path": "assets/raw"})).unwrap();
+    assert_eq!(mk.content[0]["created"], true);
+    assert!(ctx.root_path.join("assets/raw").is_dir());
+    let mk_again = call(json!({"action": "mkdir", "path": "assets/raw"})).unwrap();
+    assert_eq!(mk_again.content[0]["created"], false);
+
+    t.write("project/assets/raw/take1.txt", "hello");
+    t.write("project/assets/raw/existing.txt", "keep");
+
+    // Rename refuses overwrite of existing target
+    let conflict = call(json!({
+        "action": "rename",
+        "path": "assets/raw/take1.txt",
+        "target_path": "assets/raw/existing.txt"
+    }))
+    .unwrap_err();
+    assert!(matches!(conflict, ToolError::Conflict(_)));
+
+    let renamed = call(json!({
+        "action": "rename",
+        "path": "assets/raw/take1.txt",
+        "target_path": "assets/raw/take1_final.txt"
+    }))
+    .unwrap();
+    assert_eq!(renamed.wrote_targets, ["assets/raw/take1.txt", "assets/raw/take1_final.txt"]);
+    assert!(!ctx.root_path.join("assets/raw/take1.txt").exists());
+    assert_eq!(fs::read_to_string(ctx.root_path.join("assets/raw/take1_final.txt")).unwrap(), "hello");
+
+    let moved = call(json!({
+        "action": "move",
+        "path": "assets/raw/take1_final.txt",
+        "target_path": "shots/take1_final.txt"
+    }))
+    .unwrap();
+    assert_eq!(moved.content[0]["target_path"], "shots/take1_final.txt");
+    assert!(ctx.root_path.join("shots/take1_final.txt").is_file());
+
+    // Soft-delete via ManagedTrashStore (nothing hidden created inside project_root)
+    let deleted = call(json!({"action": "delete", "path": "shots/take1_final.txt"})).unwrap();
+    let trash_id = deleted.content[0]["trash_id"].as_str().unwrap().to_string();
+    assert!(!ctx.root_path.join("shots/take1_final.txt").exists());
+    assert!(!ctx.root_path.join(".meridian").exists());
+    assert!(!ctx.root_path.join(".vw").exists());
+
+    // Restore by trash_id
+    let restored = call(json!({"action": "restore", "trash_id": trash_id})).unwrap();
+    assert_eq!(restored.content[0]["path"], "shots/take1_final.txt");
+    assert_eq!(fs::read_to_string(ctx.root_path.join("shots/take1_final.txt")).unwrap(), "hello");
+
+    // Delete and restore by path
+    call(json!({"action": "delete", "path": "shots/take1_final.txt"})).unwrap();
+    let restored_by_path = call(json!({"action": "restore", "path": "shots/take1_final.txt"})).unwrap();
+    assert_eq!(restored_by_path.content[0]["path"], "shots/take1_final.txt");
+    assert_eq!(fs::read_to_string(ctx.root_path.join("shots/take1_final.txt")).unwrap(), "hello");
+
+    // Traversal is rejected
+    assert!(call(json!({"action": "mkdir", "path": "../escape"})).is_err());
+    assert!(call(json!({"action": "delete", "path": "../escape"})).is_err());
+}
+
 mod imports;
 mod media_probe;

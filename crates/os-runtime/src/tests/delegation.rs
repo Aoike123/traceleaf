@@ -2,6 +2,48 @@ use super::*;
 use crate::delegation::{DELEGATION_TOOL_NAMES, OrchestratedStudioPlugin};
 use std::collections::HashMap;
 
+#[tokio::test]
+async fn updated_subagent_policy_changes_the_tools_offered_to_the_next_turn() {
+    let f = Fixture::configured(
+        vec![Ok(chat("first")), Ok(chat("second"))],
+        false,
+        |cfg, _, _| {
+            cfg.delegation_resolver = Some(Arc::new(StaticResolver {
+                default_track: native(),
+                by_pool: HashMap::new(),
+            }));
+            cfg.delegation_policy.enabled_roles.insert("editor".into());
+        },
+    );
+    let thread = f.thread(native()).await;
+    let mut events = f.rt.subscribe();
+    for policy in ["always", "off"] {
+        f.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE execution_guardrails SET subagent_policy=?1 WHERE id=1",
+                [policy],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let turn = f.rt.send_turn(&thread, input("work")).await.unwrap();
+        assert_eq!(
+            finish(&mut events, &turn).await.1,
+            TurnFinishStatus::Completed
+        );
+    }
+    let requests = f.transport.requests.lock().unwrap();
+    let has_delegate = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "os_delegate_start")
+    };
+    assert!(has_delegate(&requests[0].1));
+    assert!(!has_delegate(&requests[1].1));
+}
+
 async fn finish_turn(
     rx: &mut broadcast::Receiver<RuntimeEvent>,
     target_turn_id: &str,

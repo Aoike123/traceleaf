@@ -11,7 +11,7 @@ use std::path::Path;
 const READ_LIMIT: u64 = 4 * 1024 * 1024;
 
 // Built-in node packs, in descending match priority. The file pack claims "*".
-fn node_type(path: &str) -> (&'static str, bool) {
+pub(super) fn node_type(path: &str) -> (&'static str, bool) {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     if name.ends_with(".composition.json") {
         return ("composition", false);
@@ -221,6 +221,17 @@ pub(super) fn edit_file(
     if args.get("text").is_some_and(|v| !v.is_string()) {
         return Err(ToolError::Invalid("expected string for text".into()));
     }
+    publish_guarded_file(root, args, voice, edit)
+}
+
+pub(super) fn publish_guarded_file(
+    root: &Path,
+    args: &Value,
+    allow_sha256_revision: bool,
+    edit: impl FnOnce(&WorkspacePath, Option<&str>) -> Result<(String, Value)>,
+) -> Result<Value> {
+    let raw = string_arg(args, "path")?;
+    let initial = resolve_safe_workspace_path(root, raw)?;
     let guards = Guards::parse(args)?;
     let check = |candidate: &Path| {
         let now = resolve_safe_workspace_path(root, raw)?;
@@ -240,7 +251,7 @@ pub(super) fn edit_file(
     with_target_lock(&initial.abs_path, || {
         check(&initial.abs_path)?;
         let current = snapshot(&initial.abs_path, None)?;
-        guards.check(current.as_ref(), voice, &initial.rel_path)?;
+        guards.check(current.as_ref(), allow_sha256_revision, &initial.rel_path)?;
         if current.is_none() && args["create_if_missing"] == false {
             return Err(ToolError::Invalid(format!(
                 "file not found: {}",
@@ -257,7 +268,7 @@ pub(super) fn edit_file(
                 if guards.present() {
                     guards.check(
                         snapshot(&initial.abs_path, None)?.as_ref(),
-                        voice,
+                        allow_sha256_revision,
                         &initial.rel_path,
                     )?;
                 }

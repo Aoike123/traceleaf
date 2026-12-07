@@ -6,7 +6,32 @@ use os_runtime::{
     TurnInput,
 };
 
-use crate::{MeridianApp, dto::SendTurnResult, error::AppError};
+use crate::{
+    MeridianApp,
+    dto::{SendTurnResult, ThreadHistoryView, ThreadNodeView, ThreadSummary},
+    error::AppError,
+};
+
+fn thread_summary_from_db(row: os_db::Thread) -> Result<ThreadSummary, AppError> {
+    let track: ExecutionTrack = serde_json::from_str(&row.track_json)
+        .map_err(|e| AppError::Runtime(format!("corrupt thread track_json: {e}")))?;
+    Ok(ThreadSummary {
+        id: row.id,
+        workspace_id: row.workspace_id,
+        studio_id: row.studio_id,
+        parent_thread_id: row.parent_thread_id,
+        role_id: row.role_id,
+        title: row.title,
+        active_leaf_id: row.active_leaf_id,
+        track,
+        ext_session_id: row.ext_session_id,
+        isolation_ref: row.isolation_ref,
+        status: row.status,
+        archived: row.archived,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    })
+}
 
 pub(crate) async fn registered_root(
     db: &OsDb,
@@ -49,15 +74,7 @@ impl MeridianApp {
             ));
         }
         registered_root(&self.db, &spec.workspace_id, &spec.studio_id).await?;
-        let handle = self.runtime.create_thread(spec).await?;
-        let tid = handle.thread_id.clone();
-        self.db
-            .run(move |conn| {
-                conn.execute("UPDATE threads SET status='idle' WHERE id=?1", [&tid])?;
-                Ok(())
-            })
-            .await?;
-        Ok(handle)
+        Ok(self.runtime.create_thread(spec).await?)
     }
 
     pub async fn fork_thread(
@@ -93,9 +110,16 @@ impl MeridianApp {
 
         let handle = self.runtime.fork_thread(&tid, from_node_id, title).await?;
         let child_id = handle.thread_id.clone();
+        let fork_leaf = handle.active_leaf_id.clone();
         self.db
-            .run(move |conn| {
-                conn.execute("UPDATE threads SET status='idle' WHERE id=?1", [&child_id])?;
+            .write_async(move |tx| {
+                let changed = tx.execute(
+                    "UPDATE threads SET status='idle' WHERE id=?1 AND archived=0 AND active_leaf_id IS ?2",
+                    (&child_id, fork_leaf),
+                )?;
+                if changed != 1 {
+                    return Err(os_db::DbError::Conflict(format!("forked thread `{child_id}` changed")));
+                }
                 Ok(())
             })
             .await?;
@@ -206,5 +230,101 @@ impl MeridianApp {
 
     pub async fn cancel_turn(&self, thread_id: &str) -> Result<(), AppError> {
         self.runtime.cancel(thread_id).await.map_err(AppError::from)
+    }
+
+    pub async fn list_thread_nodes(&self, thread_id: &str) -> Result<ThreadHistoryView, AppError> {
+        if thread_id.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "thread_id must not be empty".into(),
+            ));
+        }
+        let tid = thread_id.to_owned();
+        let db = self.db.clone();
+        let (thread_row, nodes, leaves) = tokio::task::spawn_blocking(move || {
+            let thread = db.thread(&tid)?;
+            let nodes = db.list_thread_nodes(&tid)?;
+            let leaves = db.list_branch_leaves(&tid)?;
+            Ok::<_, os_db::DbError>((thread, nodes, leaves))
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("list thread nodes failed: {e}")))??;
+
+        let thread = thread_row
+            .ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))?;
+        Ok(ThreadHistoryView {
+            thread: thread_summary_from_db(thread)?,
+            nodes: nodes
+                .into_iter()
+                .map(|n| ThreadNodeView {
+                    id: n.id,
+                    thread_id: n.thread_id,
+                    parent_node_id: n.parent_node_id,
+                    turn_seq: n.turn_seq,
+                    kind: n.kind,
+                    payload_json: n.payload_json,
+                    created_at_ms: n.created_at_ms,
+                })
+                .collect(),
+            branch_leaves: leaves.into_iter().map(|l| l.id).collect(),
+        })
+    }
+
+    pub async fn switch_branch(
+        &self,
+        thread_id: &str,
+        leaf_node_id: &str,
+    ) -> Result<ThreadSummary, AppError> {
+        if thread_id.trim().is_empty() || leaf_node_id.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "thread_id and leaf_node_id must not be empty".into(),
+            ));
+        }
+
+        let tid = thread_id.to_owned();
+        let node_id = leaf_node_id.to_owned();
+        let (thread_row, node_thread) = self
+            .db
+            .run(move |conn| {
+                let thread = conn
+                    .query_row(
+                        "SELECT archived FROM threads WHERE id = ?1",
+                        [&tid],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()
+                    .map_err(os_db::DbError::from)?;
+                let node_thread = conn
+                    .query_row(
+                        "SELECT thread_id FROM thread_nodes WHERE id = ?1",
+                        [&node_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(os_db::DbError::from)?;
+                Ok((thread, node_thread))
+            })
+            .await?;
+
+        let archived = thread_row
+            .ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))?;
+        if archived {
+            return Err(AppError::InvalidArgument(format!(
+                "thread `{thread_id}` is archived"
+            )));
+        }
+        if node_thread.as_deref() != Some(thread_id) {
+            return Err(AppError::NotFound(format!(
+                "node `{leaf_node_id}` not found in thread `{thread_id}`"
+            )));
+        }
+
+        self.runtime.switch_branch(thread_id, leaf_node_id).await?;
+        let tid = thread_id.to_owned();
+        let db = self.db.clone();
+        let updated = tokio::task::spawn_blocking(move || db.thread(&tid))
+            .await
+            .map_err(|e| AppError::Runtime(format!("load thread failed: {e}")))??
+            .ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))?;
+        thread_summary_from_db(updated)
     }
 }

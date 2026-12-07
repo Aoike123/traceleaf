@@ -56,14 +56,20 @@ async fn all_local_operations_work_with_a_missing_node_executable() {
     for (name, args) in [
         ("vw_drivers_list", json!({})),
         ("vw_workspace_scan", json!({})),
+        ("vw_list_dir", json!({})),
         ("vw_canvas_read", json!({})),
         ("vw_legacy_scan", json!({"home_dir":legacy})),
         ("vw_node_write", json!({"path":"notes.md","text":"Native"})),
         ("vw_node_read", json!({"path":"notes.md"})),
         (
+            "vw_composition_write",
+            json!({"path":"main.composition.json","composition":{"version":1,"id":"main","name":"Main","width":1920,"height":1080,"fps":30,"duration":10,"tracks":[{"id":"v1","label":"V1","kind":"video","order":1}],"layers":[]}}),
+        ),
+        (
             "vw_voice_update",
             json!({"path":"speech.voice.json","patch":{"sentences":[{"id":"s","text":"Hello"}]}}),
         ),
+        ("vw_file_ops", json!({"action":"mkdir","path":"shots"})),
         ("vw_scan_legacy_library", json!({"legacy_root_dir":legacy})),
         (
             "vw_import_legacy_item",
@@ -76,6 +82,12 @@ async fn all_local_operations_work_with_a_missing_node_executable() {
     ] {
         success(&b, &ctx, name, args).await;
     }
+    let deleted = success(&b, &ctx, "vw_file_ops", json!({"action":"delete","path":"notes.md"})).await;
+    let trash_id = deleted["content"][0]["trash_id"].as_str().unwrap().to_string();
+    assert!(!ctx.root_path.join("notes.md").exists());
+    let restored = success(&b, &ctx, "vw_file_ops", json!({"action":"restore","trash_id":trash_id})).await;
+    assert_eq!(restored["content"][0]["path"], "notes.md");
+    assert!(ctx.root_path.join("notes.md").is_file());
     let status = success(&b, &ctx, "vw_export_status", json!({"job_id":"missing"})).await;
     assert_eq!(status["content"][0].get("job"), Some(&Value::Null));
     assert!(b.queue_status(None).await.unwrap().jobs.unwrap().is_empty());

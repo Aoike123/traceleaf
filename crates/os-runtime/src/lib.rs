@@ -148,6 +148,8 @@ pub struct ScopedMcpGateConfig {
 pub enum RuntimeError {
     #[error("thread not found: {0}")]
     ThreadNotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("runtime error: {0}")]
     Internal(String),
 }
@@ -160,6 +162,11 @@ pub trait AgentRuntime: Send + Sync {
         thread_id: &str,
         from_node_id: &str,
         title: Option<String>,
+    ) -> Result<ThreadHandle, RuntimeError>;
+    async fn switch_branch(
+        &self,
+        thread_id: &str,
+        leaf_node_id: &str,
     ) -> Result<ThreadHandle, RuntimeError>;
     async fn send_turn(&self, thread_id: &str, input: TurnInput) -> Result<String, RuntimeError>;
     async fn steer(&self, thread_id: &str, message: SteerMessage) -> Result<(), RuntimeError>;
@@ -176,6 +183,7 @@ pub trait AgentRuntime: Send + Sync {
 pub mod cli_orchestrator;
 mod context;
 pub mod delegation;
+mod guardrails;
 mod mcp_http;
 pub mod native_loop;
 mod redaction;
@@ -184,6 +192,7 @@ pub mod scoped_mcp;
 mod sse;
 pub mod wire;
 pub use delegation::{DelegationPolicy, DelegationResolveReq, DelegationResolver, DelegationTarget};
+pub use guardrails::{SubagentPolicy, TurnGuardrails};
 pub use runtime::{AgentRuntimeImpl, RuntimeConfig};
 pub use wire::{CanonicalMessage, CanonicalTranscript};
 

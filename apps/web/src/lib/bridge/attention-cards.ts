@@ -3,6 +3,7 @@
  * Exit Gate #5: `ambiguous_alert` cards never expose retry or pool-switching labels.
  */
 import type { AttentionItem } from '../../contracts/os.ts';
+import { humanizePhase } from '../humanize.ts';
 import type { SpaceId } from '../workspace-fixtures.ts';
 import type { CeoApprovalCard } from './types.ts';
 
@@ -80,7 +81,7 @@ export function mapAttentionToApprovalCards(
     if (item.kind === 'ambiguous_alert') {
       const detail =
         readPayloadString(payload, ['action', 'detail', 'reason']) ??
-        '已触发 fail-closed 熔断：严禁自动执行或切换算力池，请先在供应商控制台人工核对账单与任务状态后再确认处置。';
+        '生成服务未返回明确结果，已暂停自动重试以防重复扣费。请先去服务商后台人工核对账单与任务状态后再确认。';
       cards.push({
         id: item.id,
         kind: item.kind,
@@ -89,7 +90,7 @@ export function mapAttentionToApprovalCards(
         department,
         reason: detail,
         command,
-        primaryLabel: '确认已人工核对（已完成）',
+        primaryLabel: '我已人工核对，确认已完成',
         primaryDecision: '已人工核对供应商状态并确认完成',
         primaryResolution: {
           approved: true,
@@ -98,7 +99,7 @@ export function mapAttentionToApprovalCards(
         },
         primarySpace: space,
         spaceLabel,
-        secondaryLabel: '确认已人工核对（未生效作废）',
+        secondaryLabel: '我已人工核对，确认未生效作废',
         secondaryDecision: '已人工核对未生效并确认作废',
         secondaryResolution: {
           approved: false,
@@ -111,9 +112,9 @@ export function mapAttentionToApprovalCards(
 
     if (payload.gate === 'sop' || payload.gate === 'publish' || payload.gate === 'budget') {
       const labels = {
-        sop: payload.action === 'rollback' ? '批准回滚' : '批准灰度',
+        sop: payload.action === 'rollback' ? '批准回退' : '批准试运行',
         publish: '批准发布排期',
-        budget: '批准预算调整',
+        budget: '批准提高上限',
       };
       const label = labels[payload.gate];
       cards.push({
@@ -131,8 +132,8 @@ export function mapAttentionToApprovalCards(
         secondaryLabel: '退回申请',
         secondaryDecision: '已退回申请',
         secondaryResolution: { approved: false },
-        primarySpace: payload.gate === 'sop' ? 'roles' : space,
-        spaceLabel: payload.gate === 'sop' ? '查看组织与做法' : spaceLabel,
+        primarySpace: payload.gate === 'sop' ? 'workshop' : space,
+        spaceLabel: payload.gate === 'sop' ? '查看做法与门禁' : spaceLabel,
       });
       continue;
     }
@@ -143,7 +144,7 @@ export function mapAttentionToApprovalCards(
       const reason =
         readPayloadString(payload, ['reason', 'detail']) ??
         (fromPhase && toPhase
-          ? `阶段门禁待 CEO 确认放行：${fromPhase} → ${toPhase}`
+          ? `当前「${humanizePhase(fromPhase)}」已完成，确认后将进入「${humanizePhase(toPhase)}」。`
           : item.summary);
       cards.push({
         id: item.id,
@@ -153,12 +154,12 @@ export function mapAttentionToApprovalCards(
         department,
         reason,
         command,
-        primaryLabel: '批准推进阶段',
-        primaryDecision: '已批准阶段门禁放行',
+        primaryLabel: '确认进入下一阶段',
+        primaryDecision: '已批准进入下一阶段',
         primaryResolution: { approved: true, decision: 'approve_phase_gate' },
         primarySpace: space,
         spaceLabel,
-        secondaryLabel: '退回修改',
+        secondaryLabel: '退回继续修改',
         secondaryDecision: '已退回当前阶段继续修订',
         secondaryResolution: { approved: false, decision: 'reject_phase_gate' },
       });
@@ -170,7 +171,7 @@ export function mapAttentionToApprovalCards(
       const reason =
         readPayloadString(payload, ['reason', 'detail']) ??
         (worktree
-          ? `Worktree ${worktree} 存在合流冲突或人工审阅请求，需确认后继续。`
+          ? `分支「${worktree}」的代码改动已准备就绪，确认无误后即可合并。`
           : item.summary);
       cards.push({
         id: item.id,
@@ -180,13 +181,13 @@ export function mapAttentionToApprovalCards(
         department,
         reason,
         command,
-        primaryLabel: '确认已审阅并放行',
-        primaryDecision: '已审阅代码并批准合流',
+        primaryLabel: '确认改动并合并',
+        primaryDecision: '已确认改动并批准合并',
         primaryResolution: { approved: true, decision: 'approve_merge' },
         primarySpace: space,
         spaceLabel,
-        secondaryLabel: '暂缓合流',
-        secondaryDecision: '已标记暂缓合流待修改',
+        secondaryLabel: '暂缓合并',
+        secondaryDecision: '已标记暂缓合并待修改',
         secondaryResolution: { approved: false, decision: 'defer_merge' },
       });
       continue;

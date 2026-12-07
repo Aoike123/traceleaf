@@ -1,0 +1,349 @@
+/**
+ * Declarative D65 Optical Darkroom Overlay Portal, Dialog, Popover, and Select.
+ * Custom declarative portal components only; adheres to 6-layer `--vw-z-*` stacking.
+ */
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
+import { createPortal } from 'react-dom';
+import { CheckIcon, ChevronIcon, CloseIcon } from '../../../shell/Icons.tsx';
+
+function getOrCreateOverlayRoot(): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  let root = document.getElementById('vw-overlay-portal-root');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'vw-overlay-portal-root';
+    root.className = 'vw-overlay-root';
+    document.body.appendChild(root);
+  }
+  return root;
+}
+
+export function OverlayPortal({ children }: { children: ReactNode }) {
+  const [mountNode, setMountNode] = useState<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    setMountNode(getOrCreateOverlayRoot());
+  }, []);
+
+  if (!mountNode) return null;
+  return createPortal(children, mountNode);
+}
+
+export interface PortalDialogProps {
+  open: boolean;
+  title: string;
+  subtitle?: string;
+  wide?: boolean;
+  busy?: boolean;
+  onClose: () => void;
+  footer?: ReactNode;
+  children: ReactNode;
+}
+
+export function PortalDialog({
+  open,
+  title,
+  subtitle,
+  wide = false,
+  busy = false,
+  onClose,
+  footer,
+  children,
+}: PortalDialogProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const scrimMouseDownRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    const timer = window.setTimeout(() => {
+      dialogRef.current?.focus();
+    }, 0);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown, true);
+      prevFocus?.focus?.();
+    };
+  }, [open, busy, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <OverlayPortal>
+      <div
+        className="vw-modal-scrim"
+        onMouseDown={(e) => {
+          scrimMouseDownRef.current = e.target === e.currentTarget;
+        }}
+        onClick={(e) => {
+          if (scrimMouseDownRef.current && e.target === e.currentTarget && !busy) {
+            onClose();
+          }
+          scrimMouseDownRef.current = false;
+        }}
+      >
+        <div
+          ref={dialogRef}
+          className={`vw-portal-dialog${wide ? ' is-wide' : ''}`}
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+          tabIndex={-1}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <header className="vw-portal-dialog-head">
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, minWidth: 0 }}>
+              <h2
+                style={{
+                  margin: 0,
+                  fontSize: 'var(--vw-fs-1)',
+                  lineHeight: 'var(--vw-lh-1)',
+                  fontWeight: 500,
+                  color: 'var(--vw-text)',
+                }}
+              >
+                {title}
+              </h2>
+              {subtitle && (
+                <span className="vw-topbar-sub" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {subtitle}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="vw-iconbtn"
+              disabled={busy}
+              aria-label="关闭弹窗"
+              onClick={onClose}
+            >
+              <CloseIcon size={14} />
+            </button>
+          </header>
+          <div className="vw-portal-dialog-body">{children}</div>
+          {footer && <footer className="vw-portal-dialog-foot">{footer}</footer>}
+        </div>
+      </div>
+    </OverlayPortal>
+  );
+}
+
+export interface PortalSelectOption<T extends string = string> {
+  value: T;
+  label: string;
+  hint?: string;
+}
+
+export interface PortalSelectProps<T extends string = string> {
+  value: T;
+  options: ReadonlyArray<PortalSelectOption<T>>;
+  onChange: (value: T) => void;
+  ariaLabel: string;
+  disabled?: boolean;
+  style?: CSSProperties;
+}
+
+export function PortalSelect<T extends string = string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  disabled = false,
+  style,
+}: PortalSelectProps<T>) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; width: number }>({
+    top: 0,
+    left: 0,
+    width: 160,
+  });
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    const menuH = Math.min(260, options.length * 30 + 10);
+    const fitsBelow = rect.bottom + menuH + 8 < window.innerHeight;
+    setPos({
+      top: fitsBelow ? rect.bottom + 4 : Math.max(8, rect.top - menuH - 4),
+      left: Math.min(rect.left, Math.max(8, window.innerWidth - Math.max(rect.width, 180) - 8)),
+      width: Math.max(rect.width, 160),
+    });
+  }, [open, options.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        menuRef.current?.contains(target) ||
+        triggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [open]);
+
+  const active = options.find((o) => o.value === value) ?? options[0];
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="vw-select-trigger"
+        disabled={disabled}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        style={style}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {active?.label ?? value}
+        </span>
+        <span style={{ display: 'inline-flex', transform: 'rotate(90deg)', color: 'var(--vw-text-3)' }}>
+          <ChevronIcon size={11} />
+        </span>
+      </button>
+      {open && (
+        <OverlayPortal>
+          <div
+            ref={menuRef}
+            className="vw-pop"
+            role="listbox"
+            aria-label={ariaLabel}
+            style={{
+              top: pos.top,
+              left: pos.left,
+              minWidth: pos.width,
+              maxHeight: 260,
+              overflowY: 'auto',
+            }}
+          >
+            {options.map((opt) => {
+              const selected = opt.value === value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  className={`vw-menu-item${selected ? ' is-selected' : ''}`}
+                  onClick={() => {
+                    onChange(opt.value);
+                    setOpen(false);
+                    triggerRef.current?.focus();
+                  }}
+                >
+                  <span style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {opt.label}
+                    </span>
+                    {opt.hint && (
+                      <span style={{ fontSize: 'var(--vw-fs-4)', color: 'var(--vw-text-3)' }}>
+                        {opt.hint}
+                      </span>
+                    )}
+                  </span>
+                  {selected && <CheckIcon size={12} />}
+                </button>
+              );
+            })}
+          </div>
+        </OverlayPortal>
+      )}
+    </>
+  );
+}
+
+export interface PortalPopoverProps {
+  open: boolean;
+  anchor: { x: number; y: number } | null;
+  onClose: () => void;
+  width?: number;
+  children: ReactNode;
+}
+
+export function PortalPopover({
+  open,
+  anchor,
+  onClose,
+  width = 240,
+  children,
+}: PortalPopoverProps) {
+  const popRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (popRef.current?.contains(e.target as Node)) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [open, onClose]);
+
+  if (!open || !anchor) return null;
+
+  const left =
+    typeof window !== 'undefined'
+      ? Math.max(8, Math.min(anchor.x, window.innerWidth - width - 12))
+      : anchor.x;
+  const top =
+    typeof window !== 'undefined'
+      ? Math.max(8, Math.min(anchor.y, window.innerHeight - 280))
+      : anchor.y;
+
+  return (
+    <OverlayPortal>
+      <div
+        ref={popRef}
+        className="vw-pop"
+        style={{ left, top, minWidth: width, maxWidth: Math.max(width, 320) }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {children}
+      </div>
+    </OverlayPortal>
+  );
+}

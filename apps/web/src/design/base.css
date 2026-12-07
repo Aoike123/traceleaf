@@ -1,0 +1,377 @@
+/* Meridian · Base reset, typography, 4px scrollbars, 4-tier D65 buttons & shared controls */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: var(--fs-ui);
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+}
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  transition:
+    color var(--dur-fast) var(--ease),
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+h2,
+h3 {
+  margin: 0;
+  font-weight: 500;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+.dim {
+  color: var(--dim);
+}
+.mono {
+  font-family: var(--mono);
+}
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(158, 167, 181, 0.28);
+  border-radius: var(--r-hair);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(158, 167, 181, 0.48);
+}
+:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* ---------- Status Dots ---------- */
+.sdot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.sdot.is-ok {
+  background: var(--ok);
+}
+.sdot.is-warn {
+  background: var(--warn);
+}
+.sdot.is-crit {
+  background: var(--crit);
+}
+.sdot.is-idle {
+  background: var(--muted);
+}
+.ring-pulse {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--pulse-color) 45%, transparent);
+  position: relative;
+}
+.ring-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  background: var(--pulse-color);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ---------- Four-Tier D65 Button Hierarchy ---------- */
+/* Tier 1: Final Export ONLY (Satin Tungsten Amber) */
+.btn-cta-final {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: var(--cta-final-bg);
+  color: var(--cta-final-fg);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.btn-cta-final:hover:not(:disabled) {
+  background: var(--cta-final-bg-h);
+}
+
+/* Tier 2: Anodized Obsidian Graphite Keycap Primary Confirm */
+.btn-ink,
+.btn-accent-xs {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--ink-bd);
+  background: var(--ink-bg);
+  color: var(--ink-fg);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn-ink:hover:not(:disabled),
+.btn-accent-xs:hover:not(:disabled) {
+  background: var(--ink-hover);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+/* Tier 3: Secondary Hairline Instrument Button */
+.btn-inst,
+.btn-xs {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn-inst:hover:not(:disabled),
+.btn-xs:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.22);
+  background: var(--surface-raise);
+  color: var(--fg);
+}
+.btn-inst[aria-pressed='true'],
+.btn-xs[aria-pressed='true'],
+.btn-inst.is-active {
+  background: var(--accent-weak);
+  border-color: var(--nav-active-border);
+  color: var(--accent-bright);
+}
+
+/* Tier 4: Quiet Ghost & Restrained Destructive */
+.btn-ghost,
+.quiet-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-seg);
+  font-size: 11.5px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.btn-ghost:hover:not(:disabled),
+.quiet-btn:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--raise);
+}
+
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--crit-weak);
+  border-color: color-mix(in srgb, var(--crit) 45%, transparent);
+  color: #f27d75;
+}
+
+.icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-seg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dim);
+}
+.icon-btn:hover {
+  color: var(--fg);
+  background: var(--raise);
+}
+.pill {
+  padding: 3px 9px;
+  border-radius: var(--r-seg);
+  font-size: 11.5px;
+  color: var(--dim);
+  border: 1px solid transparent;
+}
+.pill:hover {
+  color: var(--fg);
+  background: var(--raise);
+}
+.pill[aria-selected='true'],
+.pill[aria-pressed='true'] {
+  color: var(--accent-bright);
+  font-weight: 500;
+  background: var(--accent-weak);
+  border-color: rgba(229, 154, 56, 0.28);
+}
+.seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctrl);
+  background: var(--surface-panel);
+}
+.seg.is-2col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.seg.is-3col {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.seg.is-4col {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.seg-btn {
+  padding: 4px 6px;
+  border-radius: var(--r-seg);
+  font-size: 11.5px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.seg-btn:hover {
+  color: var(--fg);
+}
+.seg-btn[aria-selected='true'] {
+  color: var(--fg);
+  font-weight: 500;
+  background: var(--surface-raise);
+  box-shadow: var(--rim-top);
+}
+
+/* ---------- Custom Darkroom Checkbox & Switch ---------- */
+.chk-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--dim);
+}
+.chk-box-ind {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--r-sm);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: var(--surface-card);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.chk-box[aria-checked='true'] .chk-box-ind {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* ---------- Motion preference ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .ring-pulse::after {
+    animation: none;
+    opacity: 0.9;
+    transform: none;
+  }
+}

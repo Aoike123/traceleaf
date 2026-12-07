@@ -1,29 +1,40 @@
 //! Thin Tauri IPC wrappers delegating to [`os_app::MeridianApp`].
 
 use os_governance::{AttentionItem, AttentionKind};
-use os_runtime::{CreateThreadSpec, ThreadHandle, TurnInput};
+use os_runtime::{CreateThreadSpec, SteerMessage, ThreadHandle, TurnInput};
 use os_studio_sdk::{StudioSessionCtx, ToolCall, ToolResult};
 use serde::Deserialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::state::AppState;
 
 pub use os_app::dto::{
-    AccountView, BootstrapState, CliDriverPresetView, DepartmentDigest,
-    EVENT_ATTENTION_UPDATED, EVENT_RUNTIME_EVENT, EVENT_TELEMETRY_UPDATED, EvaluateQaRequest,
-    PlaybookLaunchRequest, PlaybookRun, PoolEndpointView, ProfileTier, QaReportView,
-    RenderJobView, ResolveRoleRequest, ResolvedBinding, RoleRouteView, RolloutAction,
-    SendTurnResult, SessionTelemetry, SetRoleRouteRequest, TelemetryOverview, ThreadSummary,
-    TicketView, UnifiedMethod, UpsertPoolEndpointRequest, WorkspaceSummary,
+    AccountView, ApplyAssetResult, BootstrapState, BrowserSessionSnapshot, CleanupCandidateView,
+    CliDriverPresetView, CycleDrillView, DepartmentDigest, EVENT_ATTENTION_UPDATED,
+    EVENT_RUNTIME_EVENT, EVENT_TELEMETRY_UPDATED, EvaluateQaRequest, ExecuteCleanupRequest,
+    ExecuteCleanupResult, ExecutionGuardrails, GlobalAssetRecord, ListGlobalAssetsQuery,
+    PlaybookLaunchRequest, PlaybookRun, PoolEndpointView, ProfileTier, ProjectMethodBinding,
+    QaReportView, RenderJobView, ResolveRoleRequest, ResolvedBinding, RoleRouteView,
+    RolloutAction, SendTurnResult, SessionTelemetry, SetRoleRouteRequest, TelemetryOverview,
+    ThreadHistoryView, ThreadNodeView, ThreadSummary, TicketView, UnifiedMethod,
+    UpsertGlobalAssetRequest, UpsertPoolEndpointRequest, UpsertUnifiedMethodRequest,
+    WorkspaceSummary,
 };
 pub use os_app::error::AppError as CommandError;
 
 #[tauri::command]
-pub async fn get_bootstrap_state(
+pub async fn get_bootstrap_state<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<BootstrapState, CommandError> {
-    state.app.get_bootstrap_state().await
+    let bootstrap = state.app.get_bootstrap_state().await?;
+    for workspace in &bootstrap.workspaces {
+        if let Ok(root) = workspace.canonical_root() {
+            allow_workspace_assets(&app, &root)?;
+        }
+    }
+    Ok(bootstrap)
 }
 
 #[tauri::command]
@@ -135,6 +146,65 @@ pub async fn send_turn(
     input: TurnInput,
 ) -> Result<SendTurnResult, CommandError> {
     state.app.send_turn(&thread_id, input).await
+}
+
+#[tauri::command]
+pub async fn steer_turn(
+    state: State<'_, AppState>,
+    thread_id: String,
+    message: SteerMessage,
+) -> Result<(), CommandError> {
+    state.app.steer_turn(&thread_id, message).await
+}
+
+#[tauri::command]
+pub async fn cancel_turn(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), CommandError> {
+    state.app.cancel_turn(&thread_id).await
+}
+
+#[tauri::command]
+pub async fn list_thread_nodes(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<ThreadHistoryView, CommandError> {
+    state.app.list_thread_nodes(&thread_id).await
+}
+
+#[tauri::command]
+pub async fn switch_branch(
+    state: State<'_, AppState>,
+    thread_id: String,
+    leaf_node_id: String,
+) -> Result<ThreadSummary, CommandError> {
+    state.app.switch_branch(&thread_id, &leaf_node_id).await
+}
+
+fn allow_workspace_assets<R: Runtime>(
+    app: &AppHandle<R>,
+    root: &std::path::Path,
+) -> Result<(), CommandError> {
+    app.asset_protocol_scope()
+        .allow_directory(root, true)
+        .map_err(|err| CommandError::Runtime(format!("allow workspace assets: {err}")))
+}
+
+#[tauri::command]
+pub async fn register_workspace<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    studio_id: String,
+    root_path: String,
+    display_name: Option<String>,
+) -> Result<WorkspaceSummary, CommandError> {
+    let workspace = state
+        .app
+        .register_workspace(&studio_id, &root_path, display_name)
+        .await?;
+    allow_workspace_assets(&app, &workspace.canonical_root()?)?;
+    Ok(workspace)
 }
 
 #[tauri::command]
@@ -254,8 +324,240 @@ pub async fn list_ceo_digest(
     state.app.list_ceo_digest().await
 }
 
+#[tauri::command]
+pub async fn list_global_assets(
+    state: State<'_, AppState>,
+    query: Option<ListGlobalAssetsQuery>,
+) -> Result<Vec<GlobalAssetRecord>, CommandError> {
+    state.app.list_global_assets(query).await
+}
+
+#[tauri::command]
+pub async fn upsert_global_asset(
+    state: State<'_, AppState>,
+    request: UpsertGlobalAssetRequest,
+) -> Result<GlobalAssetRecord, CommandError> {
+    state.app.upsert_global_asset(request).await
+}
+
+#[tauri::command]
+pub async fn trash_global_asset(
+    state: State<'_, AppState>,
+    asset_id: String,
+    permanent: Option<bool>,
+) -> Result<(), CommandError> {
+    state.app.trash_global_asset(&asset_id, permanent).await
+}
+
+#[tauri::command]
+pub async fn restore_global_asset(
+    state: State<'_, AppState>,
+    asset_id: String,
+) -> Result<GlobalAssetRecord, CommandError> {
+    state.app.restore_global_asset(&asset_id).await
+}
+
+#[tauri::command]
+pub async fn apply_asset_to_project(
+    state: State<'_, AppState>,
+    asset_id: String,
+    workspace_id: String,
+) -> Result<ApplyAssetResult, CommandError> {
+    state
+        .app
+        .apply_asset_to_project(&asset_id, &workspace_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn upsert_unified_method(
+    state: State<'_, AppState>,
+    request: UpsertUnifiedMethodRequest,
+) -> Result<UnifiedMethod, CommandError> {
+    state.app.upsert_unified_method(request).await
+}
+
+#[tauri::command]
+pub async fn delete_unified_method(
+    state: State<'_, AppState>,
+    method_id: String,
+) -> Result<(), CommandError> {
+    state.app.delete_unified_method(&method_id).await
+}
+
+#[tauri::command]
+pub async fn get_project_method_binding(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> Result<ProjectMethodBinding, CommandError> {
+    state.app.get_project_method_binding(&workspace_id).await
+}
+
+#[tauri::command]
+pub async fn bind_project_method(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    method_id: Option<String>,
+) -> Result<ProjectMethodBinding, CommandError> {
+    state
+        .app
+        .bind_project_method(&workspace_id, method_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn get_execution_guardrails(
+    state: State<'_, AppState>,
+) -> Result<ExecutionGuardrails, CommandError> {
+    state.app.get_execution_guardrails().await
+}
+
+#[tauri::command]
+pub async fn update_execution_guardrails(
+    state: State<'_, AppState>,
+    guardrails: ExecutionGuardrails,
+) -> Result<ExecutionGuardrails, CommandError> {
+    state.app.update_execution_guardrails(guardrails).await
+}
+
+#[tauri::command]
+pub async fn get_browser_session(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<Option<BrowserSessionSnapshot>, CommandError> {
+    state.app.get_browser_session(&thread_id).await
+}
+
+#[tauri::command]
+pub async fn browser_navigate(
+    state: State<'_, AppState>,
+    thread_id: String,
+    url: String,
+) -> Result<BrowserSessionSnapshot, CommandError> {
+    state.app.browser_navigate(&thread_id, &url).await
+}
+
+#[tauri::command]
+pub async fn browser_takeover(
+    state: State<'_, AppState>,
+    thread_id: String,
+    reason: Option<String>,
+) -> Result<BrowserSessionSnapshot, CommandError> {
+    state.app.browser_takeover(&thread_id, reason).await
+}
+
+#[tauri::command]
+pub async fn browser_resume(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<BrowserSessionSnapshot, CommandError> {
+    state.app.browser_resume(&thread_id).await
+}
+
+#[tauri::command]
+pub async fn browser_capture_to_thread(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<String, CommandError> {
+    state.app.browser_capture_to_thread(&thread_id).await
+}
+
+#[tauri::command]
+pub async fn resolve_browser_approval(
+    state: State<'_, AppState>,
+    thread_id: String,
+    approval_id: String,
+    allow: bool,
+) -> Result<BrowserSessionSnapshot, CommandError> {
+    state
+        .app
+        .resolve_browser_approval(&thread_id, &approval_id, allow)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_cleanup_candidates(
+    state: State<'_, AppState>,
+) -> Result<Vec<CleanupCandidateView>, CommandError> {
+    state.app.list_cleanup_candidates().await
+}
+
+#[tauri::command]
+pub async fn execute_session_cleanup(
+    state: State<'_, AppState>,
+    request: ExecuteCleanupRequest,
+) -> Result<ExecuteCleanupResult, CommandError> {
+    state.app.execute_session_cleanup(request).await
+}
+
+#[tauri::command]
+pub async fn get_quota_cycle_drill(
+    state: State<'_, AppState>,
+    cycle_id: String,
+) -> Result<CycleDrillView, CommandError> {
+    state.app.get_quota_cycle_drill(&cycle_id).await
+}
+
 #[cfg(test)]
 mod ipc_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn asset_protocol_allows_only_registered_workspace_roots_beyond_the_configured_scope() {
+    use tauri::test::mock_app;
+
+    let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    assert_eq!(
+        config["app"]["security"]["assetProtocol"]["scope"],
+        serde_json::json!(["$APPDATA/**", "$LOCALDATA/**"])
+    );
+    let dir = std::env::temp_dir().join(format!("meridian-asset-scope-{}", uuid::Uuid::new_v4()));
+    let root = dir.join("project");
+    let media = root.join("nested").join("clip.mp4");
+    let sibling = dir.join("clip.mp4");
+    std::fs::create_dir_all(media.parent().unwrap()).unwrap();
+    std::fs::write(&media, []).unwrap();
+    std::fs::write(&sibling, []).unwrap();
+
+    let state = AppState::in_memory().unwrap();
+    let app = mock_app();
+    app.manage(state.clone());
+    let scope = app.asset_protocol_scope();
+    assert!(!scope.is_allowed(&media));
+    assert!(
+        register_workspace(
+            app.handle().clone(),
+            app.state(),
+            "unknown".into(),
+            dir.to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert!(!scope.is_allowed(&sibling));
+    register_workspace(
+        app.handle().clone(),
+        app.state(),
+        "video".into(),
+        root.to_string_lossy().into_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(scope.is_allowed(&media));
+    assert!(!scope.is_allowed(&sibling));
+
+    let reopened = mock_app();
+    reopened.manage(state);
+    assert!(!reopened.asset_protocol_scope().is_allowed(&media));
+    get_bootstrap_state(reopened.handle().clone(), reopened.state())
+        .await
+        .unwrap();
+    assert!(reopened.asset_protocol_scope().is_allowed(&media));
+    assert!(!reopened.asset_protocol_scope().is_allowed(&sibling));
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 #[cfg(test)]
 mod tests;

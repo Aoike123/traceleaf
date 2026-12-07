@@ -6,15 +6,18 @@ use serde_json::{Value, json};
 use crate::protocol::{METHOD_STUDIO_CALL_TOOL, WorkerSessionCtx, WorkerToolCall};
 
 /// Tool names in the worker's disclosure order.
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 16] = [
     "vw_drivers_list",
     "vw_workspace_scan",
+    "vw_list_dir",
     "vw_canvas_read",
     "vw_legacy_scan",
     "vw_export_status",
     "vw_node_read",
     "vw_node_write",
+    "vw_composition_write",
     "vw_voice_update",
+    "vw_file_ops",
     "vw_export_render",
     "vw_export_cancel",
     "vw_scan_legacy_library",
@@ -22,9 +25,11 @@ pub const TOOL_NAMES: [&str; 13] = [
     "vw_probe_qa_metrics",
 ];
 
-pub const WRITE_TOOLS: [&str; 5] = [
+pub const WRITE_TOOLS: [&str; 7] = [
     "vw_node_write",
+    "vw_composition_write",
     "vw_voice_update",
+    "vw_file_ops",
     "vw_export_render",
     "vw_export_cancel",
     "vw_import_legacy_item",
@@ -73,6 +78,16 @@ pub fn tool_defs() -> Vec<ToolDef> {
             &[],
         ),
         definition(
+            "vw_list_dir",
+            "List workspace files and directories without the 40-file sample cap.",
+            json!({
+                "path": string,
+                "recursive": boolean,
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 50000}
+            }),
+            &[],
+        ),
+        definition(
             "vw_canvas_read",
             "Read the workspace canvas.json.",
             json!({}),
@@ -107,6 +122,20 @@ pub fn tool_defs() -> Vec<ToolDef> {
             &["path"],
         ),
         definition(
+            "vw_composition_write",
+            "Validate and atomically write a .composition.json timeline document.",
+            json!({
+                "path": string,
+                "text": string,
+                "composition": {"type": "object"},
+                "expected_hash": string,
+                "revision": string,
+                "base_mtime": {"type": "number"},
+                "create_if_missing": {"type": "boolean"}
+            }),
+            &["path"],
+        ),
+        definition(
             "vw_voice_update",
             "Update a voice script with optional revision checking.",
             json!({
@@ -124,6 +153,18 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 }, text_patch]}
             }),
             &["path"],
+        ),
+        definition(
+            "vw_file_ops",
+            "Create directories, rename, move, soft-delete, or restore workspace entries via ManagedTrashStore.",
+            json!({
+                "action": {"type": "string", "enum": ["mkdir", "rename", "move", "delete", "restore"]},
+                "path": string,
+                "target_path": string,
+                "trash_id": string,
+                "overwrite": boolean
+            }),
+            &["action"],
         ),
         definition(
             "vw_export_render",
@@ -250,10 +291,30 @@ pub fn lease_keys(tool: &str, args: &Value) -> Vec<String> {
         return vec![format!("video:node:{node}")];
     }
     match tool {
-        "vw_node_write" | "vw_voice_update" => match arg_str_opt(args, "path") {
-            Some(path) => vec![format!("video:file:{path}")],
-            None => Vec::new(),
-        },
+        "vw_node_write" | "vw_voice_update" | "vw_composition_write" => {
+            match arg_str_opt(args, "path") {
+                Some(path) => vec![format!("video:file:{path}")],
+                None => Vec::new(),
+            }
+        }
+        "vw_file_ops" => {
+            let mut keys = Vec::new();
+            if let Some(path) = arg_str_opt(args, "path") {
+                keys.push(format!("video:file:{path}"));
+            }
+            if let Some(target_path) = arg_str_opt(args, "target_path") {
+                let key = format!("video:file:{target_path}");
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            if keys.is_empty()
+                && let Some(trash_id) = arg_str_opt(args, "trash_id")
+            {
+                keys.push(format!("video:trash:{trash_id}"));
+            }
+            keys
+        }
         "vw_export_render" => match arg_str_opt(args, "output_rel_path") {
             Some(path) => vec![format!("video:export:{path}")],
             None => Vec::new(),
@@ -303,6 +364,41 @@ pub(crate) fn validate_call(tool: &str, args: &Value) -> Result<(), String> {
     match tool {
         "vw_node_read" | "vw_node_write" | "vw_voice_update" => {
             arg_str(args, "path")?;
+        }
+        "vw_composition_write" => {
+            arg_str(args, "path")?;
+            if args.get("text").is_some() == args.get("composition").is_some() {
+                return Err("provide exactly one of `text` and `composition`".into());
+            }
+        }
+        "vw_list_dir" => {
+            if let Some(path) = args.get("path")
+                && !path.is_null()
+                && !path.is_string()
+            {
+                return Err("expected string for `path`".into());
+            }
+        }
+        "vw_file_ops" => {
+            let action = arg_str(args, "action")?;
+            match action.as_str() {
+                "mkdir" | "delete" => {
+                    arg_str(args, "path")?;
+                }
+                "rename" | "move" => {
+                    arg_str(args, "path")?;
+                    arg_str(args, "target_path")?;
+                }
+                "restore" => {
+                    if arg_str_opt(args, "trash_id").is_none() && arg_str_opt(args, "path").is_none()
+                    {
+                        return Err("expected `trash_id` or `path` for restore".into());
+                    }
+                }
+                _ => {
+                    return Err(format!("unsupported vw_file_ops action: {action}"));
+                }
+            }
         }
         "vw_export_render" => {
             arg_str(args, "output_rel_path")?;
@@ -366,10 +462,22 @@ mod tests {
             ["video:file:b.voice.json"]
         );
         assert_eq!(
+            lease_keys("vw_composition_write", &json!({"path":"main.composition.json"})),
+            ["video:file:main.composition.json"]
+        );
+        assert_eq!(
+            lease_keys(
+                "vw_file_ops",
+                &json!({"action":"move","path":"a.txt","target_path":"b.txt"})
+            ),
+            ["video:file:a.txt", "video:file:b.txt"]
+        );
+        assert_eq!(
             lease_keys("vw_export_render", &json!({"output_rel_path":"out.mp4"})),
             ["video:export:out.mp4"]
         );
         assert!(lease_keys("vw_node_read", &json!({"path":"a.txt"})).is_empty());
+        assert!(lease_keys("vw_list_dir", &json!({})).is_empty());
     }
 
     #[test]
@@ -379,6 +487,7 @@ mod tests {
         for (name, args) in [
             ("vw_drivers_list", json!({})),
             ("vw_workspace_scan", json!({})),
+            ("vw_list_dir", json!({"recursive": true})),
             ("vw_canvas_read", json!({})),
             ("vw_legacy_scan", json!({"home_dir":"old"})),
             ("vw_export_status", json!({"job_id":"j1"})),
@@ -393,8 +502,20 @@ mod tests {
                 "expected_hash":"abc","base_mtime":7}),
             ),
             (
+                "vw_composition_write",
+                json!({"path":"main.composition.json","composition":{"version":1,"width":1920,"height":1080,"fps":30,"duration":10,"layers":[]}}),
+            ),
+            (
                 "vw_voice_update",
                 json!({"path":"a.voice.json","revision":"r","patch":{"voice":null}}),
+            ),
+            (
+                "vw_file_ops",
+                json!({"action":"mkdir","path":"clips"}),
+            ),
+            (
+                "vw_file_ops",
+                json!({"action":"restore","trash_id":"t_00000000000000000000000000000001"}),
             ),
             (
                 "vw_export_render",
@@ -408,6 +529,9 @@ mod tests {
             );
         }
         assert!(tool_params("vw_node_read", &ctx, &json!({})).is_err());
+        assert!(tool_params("vw_composition_write", &ctx, &json!({"path":"a.composition.json"})).is_err());
+        assert!(tool_params("vw_file_ops", &ctx, &json!({"action":"rename","path":"a.txt"})).is_err());
+        assert!(tool_params("vw_file_ops", &ctx, &json!({"action":"restore"})).is_err());
         assert!(tool_params("vw_render_export", &ctx, &json!({})).is_err());
     }
 }

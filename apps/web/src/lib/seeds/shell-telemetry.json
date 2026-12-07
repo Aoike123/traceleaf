@@ -1,0 +1,980 @@
+{
+  "leftRail": {
+    "topNav": [
+      { "space": "ceo", "label": "总览", "badge": { "kind": "count" } },
+      { "space": "roles", "label": "组织与做法", "badge": { "kind": "none" } },
+      { "space": "engines", "label": "模型池", "badge": { "kind": "none" } },
+      { "space": "settings", "label": "设置", "badge": { "kind": "none" } }
+    ],
+    "cacheLabel": "754 MB",
+    "cacheBytes": 754
+  },
+  "ceo": {
+    "subtitle": "需要你拍板的事项、进行中的任务与全局派活",
+    "approvals": [
+      {
+        "id": "att_broll_03",
+        "title": "「春季发布会 60s」分镜 03 生成结果未确认",
+        "waitedLabel": "2 分钟前 · 视频制作",
+        "department": "视频制作",
+        "reason": "视频生成服务未返回明确结果，已暂停自动重试以防重复扣费。请先去服务商后台确认是否扣费成功。",
+        "command": "driver: ark  ·  project: 春季发布会 60s  ·  job: job_ark_ambiguous  ·  state: ambiguous",
+        "primaryLabel": "我已人工核对，确认已完成",
+        "primarySpace": "video",
+        "secondaryLabel": "我已人工核对，确认未生效作废"
+      }
+    ],
+    "browser": {
+      "sessionLabel": "OpenAI 账号用量同步",
+      "url": "https://platform.openai.com/usage",
+      "bannerText": "需要你手动登录或完成二次验证",
+      "pageTitle": "OpenAI 账单与额度页面",
+      "pageDetail": "本月已用 $42.18 / 上限 $120.00 · 完成后点右侧按钮即可同步最新额度",
+      "cursorLabel": "等待你接管操作",
+      "metrics": [
+        { "label": "本月累计花费", "value": "$42.18" },
+        { "label": "本月预算上限", "value": "$120.00" },
+        { "label": "当前速率状态", "value": "正常 · 剩余 65%", "tone": "ok" }
+      ],
+      "confirmTitle": "已经登录并验证好了吗？点击右侧同步最新官方额度",
+      "confirmDetail": "仅读取页面显示的额度数字，不会保存你的登录密码或 Cookie。"
+    },
+    "running": [
+      {
+        "id": "run_voice",
+        "title": "正在合成开场配音（3 句）",
+        "subtitle": "视频制作 · 春季发布会 60s · 正在生成第 2 句旁白",
+        "space": "video",
+        "elapsed": "00:18",
+        "costUsd": 0.05,
+        "state": "running",
+        "source": "team"
+      },
+      {
+        "id": "run_ospool",
+        "title": "优化并发池路由与账号粘性策略",
+        "subtitle": "代码项目 · wt-os-pool · 已修改 70 行 · 等待验证",
+        "space": "code",
+        "elapsed": "01:42",
+        "costUsd": 0.14,
+        "state": "running",
+        "source": "codex"
+      },
+      {
+        "id": "run_loocv",
+        "title": "校准额度估算模型准确度",
+        "subtitle": "代码项目 · wt-loocv · 已完成，等你确认合并",
+        "space": "code",
+        "elapsed": "00:54",
+        "costUsd": 0.08,
+        "state": "review",
+        "source": "codex"
+      }
+    ],
+    "dock": [
+      {
+        "id": "dock_subagents",
+        "label": "正在协作的助手 3 位 · 配音助手 / 代码开发 / 代码审查",
+        "meta": "2 工作中 · 1 待确认",
+        "detail": [
+          "配音助手 · 正在编辑「春季发布会 60s」开场旁白",
+          "代码开发 · 正在 wt-os-pool 分支编写信号量策略",
+          "代码审查 · 已完成 wt-loocv 分支检查，等待你确认合并"
+        ]
+      },
+      {
+        "id": "dock_files",
+        "label": "本次涉及修改的文件 4 个",
+        "meta": "+101 -10",
+        "detail": [
+          "crates/os-pool/src/router.rs  +42 -6",
+          "crates/os-pool/tests/sticky.rs  +28 -0",
+          "crates/os-telemetry/src/calibration.rs  +31 -4",
+          "crates/os-telemetry/src/lib.rs  +0 -0（仅查看）"
+        ]
+      }
+    ],
+    "queueSeed": "以上 3 项完成后，汇总今天各个引擎的总花费"
+  },
+  "overview": {
+    "modelLabel": "Claude Opus 4.6 (Thinking)",
+    "contextWindow": 1000000,
+    "usedTokens": 144100,
+    "requestBudget": 256000,
+    "budgetUsedPct": 56.3,
+    "callCount": 12,
+    "streamTokPerSec": 116.7,
+    "avgTokPerSec": 122.4,
+    "medianTokPerSec": 116,
+    "endToEndTokPerSec": 68.9,
+    "ttftSec": 2.7,
+    "cacheHitPct": 95,
+    "trend": [14, 26, 12, 24, 30, 18, 20, 24],
+    "sessionTokens": 131700,
+    "sessionCostUsd": 1.28,
+    "weeklyQuotaPct": 14,
+    "inputTokens": 123500,
+    "outputTokens": 3400,
+    "reasoningTokens": 4800,
+    "cacheReadTokens": 1600000,
+    "tokenRows": [
+      { "id": "user", "label": "用户消息", "tokens": 14300, "share": 1.4, "color": "var(--c-user)", "shape": "dot", "group": 0 },
+      { "id": "agent", "label": "智能体回复", "tokens": 40200, "share": 4.0, "color": "var(--c-agent)", "shape": "dot", "group": 0 },
+      { "id": "tool", "label": "工具调用", "tokens": 75200, "share": 7.5, "color": "var(--c-tool)", "shape": "dot", "group": 0 },
+      { "id": "system", "label": "系统提示词", "tokens": 2400, "share": 0.2, "color": "var(--c-system)", "shape": "square", "group": 1 },
+      { "id": "systool", "label": "系统工具", "tokens": 2800, "share": 0.3, "color": "var(--c-system)", "shape": "square", "group": 1 },
+      { "id": "custom", "label": "规则与技能", "tokens": 9200, "share": 0.9, "color": "var(--c-custom)", "shape": "square", "group": 1 },
+      { "id": "free", "label": "剩余空间", "tokens": 855900, "share": 85.6, "color": "transparent", "shape": "ring", "group": 2 }
+    ],
+    "modelSpeeds": [
+      {
+        "id": "ms_opus",
+        "model": "Claude Opus 4.6 (Thinking)",
+        "tokPerSec": 114.9,
+        "ttftSec": 2.41,
+        "calls": 9,
+        "outputTokens": 2410,
+        "reasoningTokens": 4820
+      },
+      {
+        "id": "ms_flash",
+        "model": "Gemini 3 Flash",
+        "tokPerSec": 200.0,
+        "ttftSec": 1.0,
+        "calls": 3,
+        "outputTokens": 945,
+        "reasoningTokens": null
+      }
+    ]
+  },
+  "quota": {
+    "accounts": [
+      {
+        "id": "acct_codex_alpha",
+        "label": "Codex alpha",
+        "dot": "ok",
+        "plan": "Pro · 自动刷新",
+        "pools": [
+          {
+            "id": "pool_gemini",
+            "label": "Gemini 模型",
+            "limits": [
+              {
+                "id": "lim_gem_wk",
+                "label": "每周限额 · 已用 20%",
+                "usedPct": 20,
+                "resetsIn": "5天3小时后重置",
+                "remainingFraction": 0.8,
+                "spentUsd": 0.89,
+                "fullValueUsd": 4.44,
+                "deltaPct": -32.2,
+                "deltaTone": "crit"
+              },
+              {
+                "id": "lim_gem_5h",
+                "label": "5 小时限额 · 已用 85%",
+                "usedPct": 85,
+                "resetsIn": "1小时17分后重置",
+                "remainingFraction": 0.15
+              }
+            ]
+          },
+          {
+            "id": "pool_claude_codex",
+            "label": "Claude / Codex 池",
+            "limits": [
+              {
+                "id": "lim_cc_wk",
+                "label": "每周限额 · 已用 59%",
+                "usedPct": 59,
+                "resetsIn": "4天11小时后重置",
+                "remainingFraction": 0.41,
+                "spentUsd": 5.21,
+                "fullValueUsd": 8.84,
+                "deltaPct": 1,
+                "deltaTone": "ok"
+              },
+              {
+                "id": "lim_cc_5h",
+                "label": "5 小时限额 · 已用 28%",
+                "usedPct": 28,
+                "resetsIn": "3小时41分后重置",
+                "remainingFraction": 0.72
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "acct_codex_beta",
+        "label": "Codex beta",
+        "dot": "ok",
+        "plan": "Pro · 自动刷新",
+        "pools": [
+          {
+            "id": "pool_beta_codex",
+            "label": "Codex 备账号池",
+            "limits": [
+              {
+                "id": "lim_beta_wk",
+                "label": "每周限额 · 已用 12%",
+                "usedPct": 12,
+                "resetsIn": "6天2小时后重置",
+                "remainingFraction": 0.88,
+                "spentUsd": 1.04,
+                "fullValueUsd": 8.4,
+                "deltaPct": 4.2,
+                "deltaTone": "ok"
+              },
+              {
+                "id": "lim_beta_5h",
+                "label": "5 小时限额 · 已用 8%",
+                "usedPct": 8,
+                "resetsIn": "4小时5分后重置",
+                "remainingFraction": 0.92
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "yAxis": ["$14", "$7", "0"],
+    "ranges": {
+      "month": {
+        "peakUsd": 13.94,
+        "currentUsd": 8.84,
+        "deltaPct": -32.2,
+        "deltaTone": "crit",
+        "columns": [
+          { "id": "c0", "label": null, "clickable": false, "cells": [null, null, null] },
+          { "id": "c1", "label": null, "clickable": false, "cells": [null, null, null] },
+          { "id": "c2", "label": null, "clickable": false, "cells": [null, null, null] },
+          { "id": "c3", "label": null, "clickable": false, "cells": [null, null, null] },
+          { "id": "c4", "label": null, "clickable": false, "cells": [null, null, null] },
+          { "id": "c5", "label": null, "clickable": false, "cells": [null, null, null] },
+          { "id": "c6", "label": "11/7", "clickable": true, "cells": [null, "color-mix(in srgb, var(--accent) 55%, transparent)", "color-mix(in srgb, var(--accent) 45%, transparent)"] },
+          { "id": "c7", "label": "11/14", "clickable": true, "cells": [null, "color-mix(in srgb, var(--ok) 30%, transparent)", "color-mix(in srgb, var(--accent) 32%, transparent)"] },
+          { "id": "c8", "label": "11/18", "clickable": true, "cells": ["#e06c6a", "#4c8df6", "#5b97f8"] },
+          { "id": "c9", "label": "11/25", "clickable": true, "cells": [null, "color-mix(in srgb, var(--accent) 78%, transparent)", "color-mix(in srgb, var(--accent) 78%, transparent)"] }
+        ],
+        "drills": {
+          "c6": {
+            "columnId": "c6",
+            "dateLabel": "11/7",
+            "window": "11/7 09:20–11:05",
+            "meanUsd": 5.12,
+            "baselineUsd": 4.44,
+            "surgeFactor": "×1.1",
+            "spentUsd": 1.14,
+            "usagePct": 16,
+            "segments": [
+              { "id": "s1", "heightPx": 22, "surge": false },
+              { "id": "s2", "heightPx": 30, "surge": false },
+              { "id": "s3", "heightPx": 26, "surge": false },
+              { "id": "s4", "heightPx": 34, "surge": false },
+              { "id": "s5", "heightPx": 20, "surge": false },
+              { "id": "s6", "heightPx": 18, "surge": false }
+            ]
+          },
+          "c8": {
+            "columnId": "c8",
+            "dateLabel": "11/18",
+            "window": "11/18 14:10–16:40",
+            "meanUsd": 6.55,
+            "baselineUsd": 4.44,
+            "surgeFactor": "×1.6",
+            "spentUsd": 1.82,
+            "usagePct": 24,
+            "segments": [
+              { "id": "s1", "heightPx": 28, "surge": false },
+              { "id": "s2", "heightPx": 40, "surge": false },
+              { "id": "s3", "heightPx": 64, "surge": true },
+              { "id": "s4", "heightPx": 36, "surge": false },
+              { "id": "s5", "heightPx": 44, "surge": false },
+              { "id": "s6", "heightPx": 22, "surge": false }
+            ]
+          }
+        }
+      },
+      "quarter": {
+        "peakUsd": 15.2,
+        "currentUsd": 11.36,
+        "deltaPct": -25.3,
+        "deltaTone": "crit",
+        "columns": [
+          { "id": "q0", "label": null, "clickable": false, "cells": [null, null, null] },
+          { "id": "q6", "label": "11/7", "clickable": true, "cells": [null, "color-mix(in srgb, var(--accent) 55%, transparent)", "color-mix(in srgb, var(--accent) 45%, transparent)"] },
+          { "id": "q8", "label": "11/18", "clickable": true, "cells": ["#e06c6a", "#4c8df6", "#5b97f8"] }
+        ],
+        "drills": {}
+      },
+      "all": {
+        "peakUsd": 18.6,
+        "currentUsd": 14.02,
+        "deltaPct": -24.6,
+        "deltaTone": "crit",
+        "columns": [
+          { "id": "a6", "label": "11/7", "clickable": true, "cells": [null, "color-mix(in srgb, var(--accent) 55%, transparent)", "color-mix(in srgb, var(--accent) 45%, transparent)"] },
+          { "id": "a8", "label": "11/18", "clickable": true, "cells": ["#e06c6a", "#4c8df6", "#5b97f8"] }
+        ],
+        "drills": {}
+      }
+    },
+    "summary": {
+      "usedPct": 226,
+      "totalPct": 400,
+      "remainingPct": 80,
+      "pastUnusedPct": 94,
+      "barSegments": [
+        { "widthPct": 56, "color": "var(--accent)" },
+        { "widthPct": 20, "color": "color-mix(in srgb, var(--accent) 30%, transparent)" }
+      ]
+    },
+    "staticBudget": {
+      "tokens": 14800,
+      "tools": "工具 18/34 · 浏览器 按需",
+      "segments": [
+        { "widthPct": 28, "color": "#4c8bf5" },
+        { "widthPct": 34, "color": "#38c27c" },
+        { "widthPct": 22, "color": "#6ea8fe" },
+        { "widthPct": 16, "color": "#b48ef8" }
+      ],
+      "breakdown": [
+        { "label": "系统提示词", "tokens": 4100, "color": "#4c8bf5" },
+        { "label": "工作室指南", "tokens": 5000, "color": "#38c27c" },
+        { "label": "工具 Schema", "tokens": 3300, "color": "#6ea8fe" },
+        { "label": "规则与技能", "tokens": 2400, "color": "#b48ef8" }
+      ]
+    }
+  },
+  "history": {
+    "periods": {
+      "today": {
+        "tokens": 412000,
+        "conversations": 6,
+        "inputTokens": 238000,
+        "outputTokens": 110000,
+        "reasoningTokens": 64000,
+        "cacheReadTokens": 2900000,
+        "calls": 96,
+        "costUsd": 4.12,
+        "weeklyQuotaPct": 31,
+        "poolQuota": [
+          { "label": "Gemini", "pct": 31 },
+          { "label": "Claude/GPT", "pct": 28 }
+        ],
+        "activeDays": 1
+      },
+      "7d": {
+        "tokens": 1640000,
+        "conversations": 19,
+        "inputTokens": 950000,
+        "outputTokens": 412000,
+        "reasoningTokens": 278000,
+        "cacheReadTokens": 11200000,
+        "calls": 318,
+        "costUsd": 15.84,
+        "weeklyQuotaPct": 118,
+        "poolQuota": [
+          { "label": "Gemini", "pct": 118 },
+          { "label": "Claude/GPT", "pct": 109 }
+        ],
+        "activeDays": 7
+      },
+      "30d": {
+        "tokens": 5200000,
+        "conversations": 68,
+        "inputTokens": 3000000,
+        "outputTokens": 1400000,
+        "reasoningTokens": 800000,
+        "cacheReadTokens": 34500000,
+        "calls": 1182,
+        "costUsd": 50.67,
+        "weeklyQuotaPct": 377,
+        "poolQuota": [
+          { "label": "Gemini", "pct": 377 },
+          { "label": "Claude/GPT", "pct": 347 }
+        ],
+        "activeDays": 26
+      },
+      "all": {
+        "tokens": 18900000,
+        "conversations": 214,
+        "inputTokens": 10900000,
+        "outputTokens": 5100000,
+        "reasoningTokens": 2900000,
+        "cacheReadTokens": 126400000,
+        "calls": 4311,
+        "costUsd": 187.4,
+        "weeklyQuotaPct": 377,
+        "poolQuota": [
+          { "label": "Gemini", "pct": 377 },
+          { "label": "Claude/GPT", "pct": 347 }
+        ],
+        "activeDays": 142
+      }
+    },
+    "heat": {
+      "weekdays": ["日", "一", "二", "三", "四", "五", "六"],
+      "weeks": ["10/29", "11/1", "11/8", "11/15", "11/22"],
+      "levels": [
+        [-1, -1, -1, -1, 3, 2, 2],
+        [4, 1, 2, 4, 3, 4, 2],
+        [2, 2, 3, 4, 3, 2, 4],
+        [1, 2, 2, 4, 3, 3, 2],
+        [1, 2, 2, 1, 3, 4, -1]
+      ]
+    },
+    "models": [
+      {
+        "id": "hm_opus",
+        "model": "Claude Opus 4.6 (Thinking)",
+        "tokens": 1800000,
+        "weeklyQuotaPct": 296,
+        "costUsd": 30.65,
+        "inputPct": 40,
+        "cachePct": 45,
+        "outputPct": 9,
+        "reasoningPct": 6
+      },
+      {
+        "id": "hm_gpro",
+        "model": "Gemini 3 Pro (High)",
+        "tokens": 1500000,
+        "weeklyQuotaPct": 320,
+        "costUsd": 11.89,
+        "inputPct": 32,
+        "cachePct": 58,
+        "outputPct": 7,
+        "reasoningPct": 3
+      },
+      {
+        "id": "hm_gflash",
+        "model": "Gemini 3 Flash",
+        "tokens": 1100000,
+        "weeklyQuotaPct": 56.2,
+        "costUsd": 2.01,
+        "inputPct": 28,
+        "cachePct": 60,
+        "outputPct": 12,
+        "reasoningPct": 0
+      }
+    ],
+    "sessionList": [
+      { "id": "hs_1", "title": "os-pool 粘性信号量与租约续期", "meta": "代码开发 · wt-os-pool · Codex", "tokens": 482000, "costUsd": 6.12 },
+      { "id": "hs_2", "title": "春季发布会 60s · 主成片混剪", "meta": "视频生产 · 画布 + 配音", "tokens": 356000, "costUsd": 4.38 },
+      { "id": "hs_3", "title": "周期权重校准与 LOOCV 校验", "meta": "代码开发 · wt-loocv · 待审", "tokens": 271000, "costUsd": 3.05 },
+      { "id": "hs_4", "title": "浏览器接管 · 额度同步", "meta": "CEO 部门 · paused_handoff", "tokens": 94000, "costUsd": 0.82 }
+    ]
+  },
+  "live": [
+    {
+      "id": "lv_ospool",
+      "title": "os-pool 粘性信号量",
+      "subtitle": "Codex · gpt-6.2-astra · 3 轮",
+      "space": "code",
+      "source": "codex",
+      "elapsed": "01:42",
+      "status": "running"
+    },
+    {
+      "id": "lv_voice",
+      "title": "配音 · 开场解说 3 句",
+      "subtitle": "speech-02-hd · 春季发布会 60s",
+      "space": "video",
+      "source": "team",
+      "elapsed": "00:18",
+      "status": "running"
+    },
+    {
+      "id": "lv_loocv",
+      "title": "周期权重校准与 LOOCV",
+      "subtitle": "Codex · gpt-6.2-sol · 待审",
+      "space": "code",
+      "source": "codex",
+      "elapsed": "00:54",
+      "status": "review"
+    },
+    {
+      "id": "lv_scan",
+      "title": "大仓只读扫库与链路追踪",
+      "subtitle": "DSH · deepseek-v4.1-flash · read-only",
+      "space": "code",
+      "source": "dsh",
+      "elapsed": "00:31",
+      "status": "running"
+    }
+  ],
+  "roles": [
+    {
+      "id": "role_main",
+      "roleId": "video_director",
+      "dot": "ok",
+      "title": "日常统筹助手",
+      "subtitle": "负责拆解需求、协调界面修改与最终效果验收"
+    },
+    {
+      "id": "role_hardfix",
+      "roleId": "rust_architect",
+      "dot": "warn",
+      "title": "疑难问题攻坚",
+      "subtitle": "专攻跨模块复杂故障、并发锁与底层状态问题（可改代码）"
+    },
+    {
+      "id": "role_review",
+      "roleId": "code_reviewer",
+      "dot": "idle",
+      "title": "代码终审与安全排查",
+      "subtitle": "在合并前检查重大改动，排查安全与并发隐患（只读检查）"
+    },
+    {
+      "id": "role_research",
+      "roleId": "voice_actor",
+      "dot": "idle",
+      "title": "大项目快速调研",
+      "subtitle": "快速扫读全仓代码、定位调用关系与分析报错日志（只读检查）"
+    }
+  ],
+  "cleanup": [
+    {
+      "id": "cl_worktrees",
+      "title": "已合并的临时开发副本（3 项）",
+      "detail": "512 MB · 历史编译与打包缓存",
+      "bytesMb": 512
+    },
+    {
+      "id": "cl_frames",
+      "title": "浏览器协助产生的临时截图",
+      "detail": "242 MB · 7 天前的过期画面缓存",
+      "bytesMb": 242
+    }
+  ],
+  "endpoints": [
+    {
+      "id": "ep_openai_primary",
+      "pool_id": "pool_api_sticky",
+      "endpoint_kind": { "kind": "llm_api", "protocol": "openai_responses", "base_url": "https://api.openai.com/v1" },
+      "credential_ref": "keychain:meridian/openai_main",
+      "models": ["gpt-5.4", "gpt-5.4-mini"],
+      "weight": 100,
+      "max_concurrency": 6,
+      "enabled": true,
+      "active_permits": 2,
+      "avg_latency_ms": 410
+    },
+    {
+      "id": "ep_anthropic_backup",
+      "pool_id": "pool_api_sticky",
+      "endpoint_kind": { "kind": "llm_api", "protocol": "anthropic_messages", "base_url": "https://api.anthropic.com/v1" },
+      "credential_ref": "keychain:meridian/anthropic_main",
+      "models": ["claude-sonnet-4.6", "claude-opus-4.6"],
+      "weight": 80,
+      "max_concurrency": 4,
+      "enabled": true,
+      "active_permits": 1,
+      "avg_latency_ms": 520
+    },
+    {
+      "id": "ep_gemini_direct",
+      "pool_id": "pool_api_sticky",
+      "endpoint_kind": { "kind": "llm_api", "protocol": "google_generative_ai", "base_url": "https://generativelanguage.googleapis.com/v1beta" },
+      "credential_ref": "keychain:meridian/gemini_direct",
+      "models": ["gemini-3-pro", "gemini-3-flash"],
+      "weight": 60,
+      "max_concurrency": 8,
+      "enabled": true,
+      "active_permits": 0,
+      "avg_latency_ms": 330
+    },
+    {
+      "id": "ep_codex_acct_1",
+      "pool_id": "pool_codex_oauth",
+      "endpoint_kind": { "kind": "cli_oauth", "backend": "codex", "isolated_home": "~/.meridian/homes/codex-acct-1", "account_id": "acct_plus_alpha" },
+      "credential_ref": "home:codex-acct-1/auth.json",
+      "models": ["gpt-6.2-astra", "gpt-6.2-sol"],
+      "weight": 100,
+      "max_concurrency": 3,
+      "enabled": true,
+      "active_permits": 1,
+      "avg_latency_ms": 590
+    },
+    {
+      "id": "ep_media_ark",
+      "pool_id": "pool_media_drivers",
+      "endpoint_kind": { "kind": "media_driver", "driver_id": "ark", "base_url": "https://ark.cn-beijing.volces.com/api/v3" },
+      "credential_ref": "keychain:meridian/ark_volc",
+      "models": ["doubao-seedance-1.5", "doubao-seedream-3.0"],
+      "weight": 100,
+      "max_concurrency": 2,
+      "enabled": true,
+      "active_permits": 0,
+      "avg_latency_ms": 1450
+    },
+    {
+      "id": "ep_media_minimax",
+      "pool_id": "pool_media_drivers",
+      "endpoint_kind": { "kind": "media_driver", "driver_id": "minimax", "base_url": "https://api.minimaxi.com/v1" },
+      "credential_ref": "keychain:meridian/minimax_tts",
+      "models": ["speech-02-hd", "video-01"],
+      "weight": 100,
+      "max_concurrency": 3,
+      "enabled": true,
+      "active_permits": 1,
+      "avg_latency_ms": 780
+    }
+  ],
+  "roleRoutes": [
+    { "role_id": "video_director", "studio_id": "video", "primary_pool_id": "pool_api_sticky", "fallback_pool_ids": ["pool_codex_oauth"] },
+    { "role_id": "voice_actor", "studio_id": "video", "primary_pool_id": "pool_media_drivers", "fallback_pool_ids": [] },
+    { "role_id": "rust_architect", "studio_id": "code", "primary_pool_id": "pool_codex_oauth", "fallback_pool_ids": ["pool_api_sticky"] },
+    { "role_id": "code_reviewer", "studio_id": "code", "primary_pool_id": "pool_codex_oauth", "fallback_pool_ids": ["pool_api_sticky"] }
+  ],
+  "poolStrategies": {
+    "pool_api_sticky": "sticky_priority",
+    "pool_codex_oauth": "most_remaining",
+    "pool_media_drivers": "weighted_round_robin"
+  },
+  "workspaces": [
+    {
+      "id": "ws_vid_mv",
+      "studio_id": "video",
+      "root_path": "D:\\Output Project\\spring-launch-mv",
+      "display_name": "spring-launch-mv",
+      "fingerprint": "sha256:9f2c11ab",
+      "offsetHours": -48
+    },
+    {
+      "id": "ws_code_meridian",
+      "studio_id": "code",
+      "root_path": "D:\\Code\\Agent\\Meridian",
+      "display_name": "Meridian",
+      "fingerprint": "git:02dfdf3",
+      "offsetHours": -72
+    }
+  ],
+  "threads": [
+    {
+      "id": "thr_vid_main",
+      "workspace_id": "ws_vid_mv",
+      "studio_id": "video",
+      "parent_thread_id": null,
+      "role_id": "video_director",
+      "title": "主成片：春季发布会 60s 混剪",
+      "active_leaf_id": "node_v3",
+      "track": { "track": "native", "pool_id": "pool_api_sticky", "model": "gpt-5.4", "reasoning_effort": "high" },
+      "ext_session_id": null,
+      "isolation_ref": "ws_vid_mv",
+      "status": "idle",
+      "archived": false,
+      "offsetMinutes": -360
+    },
+    {
+      "id": "thr_vid_sub_voice",
+      "workspace_id": "ws_vid_mv",
+      "studio_id": "video",
+      "parent_thread_id": "thr_vid_main",
+      "role_id": "voice_actor",
+      "title": "子员工：逐句配音与停顿校准",
+      "active_leaf_id": "node_vs1",
+      "track": { "track": "native", "pool_id": "pool_api_sticky", "model": "gpt-5.4", "reasoning_effort": "high" },
+      "ext_session_id": null,
+      "isolation_ref": "video:node:voice_intro",
+      "status": "running",
+      "archived": false,
+      "offsetMinutes": -120
+    },
+    {
+      "id": "thr_code_wt1",
+      "workspace_id": "ws_code_meridian",
+      "studio_id": "code",
+      "parent_thread_id": null,
+      "role_id": "rust_architect",
+      "title": "Worktree #1：os-pool 粘性路由与信号量",
+      "active_leaf_id": "node_c2",
+      "track": { "track": "external_cli", "backend": "codex", "pool_id": "pool_codex_oauth", "model": "gpt-6.2-astra", "reasoning_effort": "max" },
+      "ext_session_id": "codex_sess_881a",
+      "isolation_ref": "wt-os-pool",
+      "status": "idle",
+      "archived": false,
+      "offsetMinutes": -240
+    },
+    {
+      "id": "thr_code_wt2",
+      "workspace_id": "ws_code_meridian",
+      "studio_id": "code",
+      "parent_thread_id": "thr_code_wt1",
+      "role_id": "code_reviewer",
+      "title": "Worktree #2：telemetry LOOCV 权重校验",
+      "active_leaf_id": "node_c3",
+      "track": { "track": "external_cli", "backend": "codex", "pool_id": "pool_codex_oauth", "model": "gpt-6.2-sol", "reasoning_effort": "max" },
+      "ext_session_id": "codex_sess_902b",
+      "isolation_ref": "wt-loocv",
+      "status": "blocked",
+      "archived": false,
+      "offsetMinutes": -90
+    }
+  ],
+  "threadNodes": [
+    {
+      "id": "node_v1",
+      "thread_id": "thr_vid_main",
+      "parent_node_id": null,
+      "turn_seq": 1,
+      "kind": "message",
+      "offsetMinutes": -40,
+      "payload": {
+        "role": "user",
+        "text": "把片头 00:00-00:12 的节奏收紧到 120BPM，并把配音句 #2 换成沉稳男声后同步合成时间线。",
+        "focus_label": "主成片 · main.composition.json"
+      }
+    },
+    {
+      "id": "node_v2",
+      "thread_id": "thr_vid_main",
+      "parent_node_id": "node_v1",
+      "turn_seq": 1,
+      "kind": "message",
+      "offsetMinutes": -38,
+      "payload": {
+        "role": "assistant",
+        "text": "已完成主合成片头分镜节拍对齐，并更新旁白音色绑定与时间线转场参数。",
+        "track_label": "Track A · NativeLoop (gpt-5.4)",
+        "cost_usd": 0.0482,
+        "tokens_summary": "in 12.4k · out 640 · reason 910",
+        "worked_steps": [
+          {
+            "id": "ws_1",
+            "kind": "reasoning",
+            "title": "评估多轨道时间线同步边界",
+            "detail": "锁定旁白轨第 2 句前后 gapAfter=0.25s，不打断开场字幕转场。",
+            "duration_ms": 420,
+            "ok": true
+          },
+          {
+            "id": "ws_2",
+            "kind": "tool_call",
+            "title": "vw_voice_update (配音/旁白脚本.voice.json)",
+            "detail": "切换音色至沉稳纪录片男声，保留已合成句音频缓存。",
+            "duration_ms": 195,
+            "wrote_targets": ["配音/旁白脚本.voice.json"],
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "node_v3",
+      "thread_id": "thr_vid_main",
+      "parent_node_id": "node_v2",
+      "turn_seq": 2,
+      "kind": "message",
+      "offsetMinutes": -10,
+      "payload": {
+        "role": "user",
+        "text": "保留这版剪辑，同时把片尾字幕放大 10% 并做一次导出前预检。",
+        "focus_label": "片尾字幕 · layer_endcard"
+      }
+    },
+    {
+      "id": "node_c1",
+      "thread_id": "thr_code_wt1",
+      "parent_node_id": null,
+      "turn_seq": 1,
+      "kind": "message",
+      "offsetMinutes": -30,
+      "payload": {
+        "role": "user",
+        "text": "在独立 Git Worktree 中实现 PoolRouter 的 StickyPriority 选路和 Semaphore Drop 自动归还单测。",
+        "focus_label": "crates/os-pool/src/semaphore.rs"
+      }
+    },
+    {
+      "id": "node_c2",
+      "thread_id": "thr_code_wt1",
+      "parent_node_id": "node_c1",
+      "turn_seq": 1,
+      "kind": "message",
+      "offsetMinutes": -20,
+      "payload": {
+        "role": "assistant",
+        "text": "已在 worktree wt-os-pool 完成信号量租约与 429 冷却状态机草案，Scoped MCP Gate 已放行工作区内修改并在 Turn 末完成测试验证。",
+        "track_label": "Track B · Codex app-server (gpt-6.2-astra)",
+        "cost_usd": 0.142,
+        "tokens_summary": "in 28.4k · out 1.4k · reason 2.8k",
+        "worked_steps": [
+          {
+            "id": "wsc_1",
+            "kind": "tool_call",
+            "title": "code_edit (crates/os-pool/src/semaphore.rs)",
+            "detail": "Scoped MCP Gate 放行 worktree 内写入，Turn 末自动 verify_edits 通过。",
+            "duration_ms": 680,
+            "wrote_targets": ["crates/os-pool/src/semaphore.rs", "crates/os-pool/tests/sticky.rs"],
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "node_c3",
+      "thread_id": "thr_code_wt2",
+      "parent_node_id": null,
+      "turn_seq": 1,
+      "kind": "message",
+      "offsetMinutes": -15,
+      "payload": {
+        "role": "assistant",
+        "text": "等待 CEO 对 wt-loocv 合流前的 Ridge 正则系数变更进行最终拍板。",
+        "track_label": "Track B · Codex app-server (gpt-6.2-sol)"
+      }
+    }
+  ],
+  "llmCalls": [
+    {
+      "id": "llm_1",
+      "dedupe_key": "resp_v_101",
+      "workspace_id": "ws_vid_mv",
+      "studio_id": "video",
+      "thread_id": "thr_vid_main",
+      "parent_thread_id": null,
+      "deliverable_id": "成片: spring-launch-60s.mp4",
+      "workflow_phase": "rough_cut",
+      "purpose": "main",
+      "track_kind": "native",
+      "pool_id": "pool_api_sticky",
+      "endpoint_id": "ep_openai_primary",
+      "model": "gpt-5.4",
+      "input_tokens": 12400,
+      "cache_read_tokens": 7200,
+      "cache_write_tokens": 1100,
+      "output_tokens": 640,
+      "reasoning_tokens": 910,
+      "ttft_ms": 390,
+      "stream_duration_ms": 2100,
+      "stream_tok_per_sec": 84.2,
+      "context": {
+        "context_window": 200000,
+        "total_tokens": 92400,
+        "system_prompt": 5200,
+        "studio_guide": 4100,
+        "studio_state": 8600,
+        "tools_schema": 11400,
+        "skills_sop": 3800,
+        "subagents": 4200,
+        "chat_history": 41900,
+        "tool_results": 13200
+      },
+      "cost_usd": 0.0482,
+      "cost_source": "list_price",
+      "offsetMinutes": -38
+    },
+    {
+      "id": "llm_4",
+      "dedupe_key": "resp_c_201",
+      "workspace_id": "ws_code_meridian",
+      "studio_id": "code",
+      "thread_id": "thr_code_wt1",
+      "parent_thread_id": null,
+      "deliverable_id": "PR #12: os-pool-semaphore",
+      "workflow_phase": null,
+      "purpose": "main",
+      "track_kind": "external_cli",
+      "pool_id": "pool_codex_oauth",
+      "endpoint_id": "ep_codex_acct_1",
+      "model": "gpt-6.2-astra",
+      "input_tokens": 28400,
+      "cache_read_tokens": 19600,
+      "cache_write_tokens": 0,
+      "output_tokens": 1420,
+      "reasoning_tokens": 2840,
+      "ttft_ms": 560,
+      "stream_duration_ms": 4800,
+      "stream_tok_per_sec": 68.5,
+      "context": null,
+      "cost_usd": 0.142,
+      "cost_source": "pool_override",
+      "offsetMinutes": -20
+    }
+  ],
+  "mediaJobs": [
+    {
+      "job_id": "job_ark_shot01",
+      "workspace_id": "ws_vid_mv",
+      "studio_id": "video",
+      "thread_id": "thr_vid_main",
+      "deliverable_id": "成片: spring-launch-60s.mp4",
+      "node_id": "shot_01_hero",
+      "pack": "generation",
+      "operation": "generate_video",
+      "pool_id": "pool_media_drivers",
+      "endpoint_id": "ep_media_ark",
+      "driver_id": "ark",
+      "model": "doubao-seedance-1.5",
+      "status": "completed",
+      "duration_ms": 18400,
+      "cost_usd": 0.42,
+      "output_rel_path": "素材/镜头01_主视觉.mp4",
+      "offsetMinutes": -45
+    },
+    {
+      "job_id": "job_ark_ambiguous",
+      "workspace_id": "ws_vid_mv",
+      "studio_id": "video",
+      "thread_id": "thr_vid_main",
+      "deliverable_id": "成片: spring-launch-60s.mp4",
+      "node_id": "shot_03_broll",
+      "pack": "generation",
+      "operation": "generate_video",
+      "pool_id": "pool_media_drivers",
+      "endpoint_id": "ep_media_ark",
+      "driver_id": "ark",
+      "model": "doubao-seedance-1.5",
+      "status": "ambiguous",
+      "duration_ms": 30000,
+      "cost_usd": null,
+      "output_rel_path": null,
+      "offsetMinutes": -8
+    }
+  ],
+  "attentions": [
+    {
+      "id": "att_broll_03",
+      "studio_id": "video",
+      "workspace_id": "ws_vid_mv",
+      "thread_id": "thr_vid_main",
+      "kind": "ambiguous_alert",
+      "priority": 10,
+      "summary": "「春季发布会 60s」分镜 03 生成结果未确认",
+      "payload_json": {
+        "driver_id": "ark",
+        "node_id": "shot_03_broll",
+        "action": "视频生成服务未返回明确结果，已暂停自动重试以防重复扣费。请先去服务商后台确认是否扣费成功。"
+      },
+      "status": "pending",
+      "offsetMinutes": -8
+    },
+    {
+      "id": "att_gate_2",
+      "studio_id": "video",
+      "workspace_id": "ws_vid_mv",
+      "thread_id": "thr_vid_main",
+      "kind": "phase_gate",
+      "priority": 7,
+      "summary": "「春季发布会 60s」粗剪已完成，是否进入最终导出？",
+      "payload_json": {
+        "from_phase": "rough_cut",
+        "to_phase": "final_export",
+        "reason": "当前已完成粗剪版本，确认画面和节奏满意后即可开始导出高清成片。"
+      },
+      "status": "pending",
+      "offsetMinutes": -6
+    }
+  ],
+  "followups": [
+    {
+      "id": "fu_1",
+      "thread_id": "thr_vid_main",
+      "text": "配音子员工完成后，自动刷新混音包络并输出 1080p 导出预检报告",
+      "offsetMinutes": -2
+    }
+  ]
+}

@@ -325,3 +325,169 @@ fn revert_rejects_directories_pathspecs_and_failed_tree_lookup() {
         "changed"
     );
 }
+
+#[test]
+fn code_revert_restores_to_base_ref_even_after_worktree_commits_and_supports_explicit_base_ref() {
+    let repo = TempRepo::new("revert-base-ref");
+    let root = TempDir::new("revert-base-ref-root");
+    repo.write("src/a.rs", "base-v0\n");
+    repo.commit_all("base");
+
+    let studio = studio(root.path());
+    let ctx = session_ctx(repo.path(), "thr-base-revert");
+    let handle = block_on(studio.prepare_workspace(prepare_req(repo.path(), "thr-base-revert")))
+        .expect("prepare");
+    let file = handle.effective_cwd.join("src/a.rs");
+
+    // Make a commit on the worktree branch beyond base_ref.
+    std::fs::write(&file, "committed-v1\n").unwrap();
+    repo.git
+        .run_ok(&handle.effective_cwd, ["commit", "-am", "worktree v1"])
+        .expect("commit v1");
+
+    // And add an uncommitted change on top.
+    std::fs::write(&file, "uncommitted-v2\n").unwrap();
+
+    // Explicit base_ref = "HEAD" reverts to the worktree's HEAD commit (v1).
+    let to_head = block_on(studio.call_tool(
+        &ctx,
+        call("code_revert", json!({ "path": "src/a.rs", "base_ref": "HEAD" })),
+    ))
+    .expect("revert to HEAD");
+    assert!(to_head.ok);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n"),
+        "committed-v1\n"
+    );
+
+    // Default code_revert restores against record.base_ref (base-v0), even across worktree commits.
+    let to_base = block_on(studio.call_tool(
+        &ctx,
+        call("code_revert", json!({ "path": "src/a.rs" })),
+    ))
+    .expect("revert to base_ref");
+    assert!(to_base.ok);
+    assert_eq!(to_base.content[0]["revert"]["outcome"], "restored");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n"),
+        "base-v0\n"
+    );
+}
+
+#[test]
+fn worktree_merge_executes_clean_merge_and_rejects_conflicts_and_dirty_trees() {
+    // 1. Clean merge (including non-fast-forward merge commit) succeeds.
+    let repo = TempRepo::new("wt-merge-clean");
+    repo.write("src/a.rs", "base-a\n");
+    repo.commit_all("init");
+    let wt_root = TempDir::new("wt-merge-clean-root");
+    let studio_ok = studio(wt_root.path());
+    let ctx = session_ctx(repo.path(), "thr-merge-ok");
+    let handle = block_on(studio_ok.prepare_workspace(prepare_req(repo.path(), "thr-merge-ok")))
+        .expect("prepare");
+
+    // Dirty worktree must fail closed before merging.
+    std::fs::write(handle.effective_cwd.join("src/b.rs"), "from worktree\n").unwrap();
+    let dirty_wt = block_on(studio_ok.call_tool(
+        &ctx,
+        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+    ))
+    .expect("dirty worktree result");
+    assert!(!dirty_wt.ok);
+    assert_eq!(dirty_wt.content[0]["kind"], "conflict");
+
+    // Commit in worktree and also advance main on a disjoint file to force a true 3-way clean merge.
+    repo.git
+        .run_ok(&handle.effective_cwd, ["add", "-A"])
+        .expect("add wt");
+    repo.git
+        .run_ok(&handle.effective_cwd, ["commit", "-m", "add b"])
+        .expect("commit wt");
+
+    repo.write("src/c.rs", "from main\n");
+    repo.commit_all("add c on main");
+
+    // Dirty repo_root must fail closed.
+    std::fs::write(repo.path().join("scratch.tmp"), "dirty\n").unwrap();
+    let dirty_repo = block_on(studio_ok.call_tool(
+        &ctx,
+        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+    ))
+    .expect("dirty repo result");
+    assert!(!dirty_repo.ok);
+    assert_eq!(dirty_repo.content[0]["kind"], "conflict");
+    std::fs::remove_file(repo.path().join("scratch.tmp")).unwrap();
+
+    let merged = block_on(studio_ok.call_tool(
+        &ctx,
+        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+    ))
+    .expect("clean merge");
+    assert!(merged.ok, "{:?}", merged.content);
+    assert_eq!(merged.content[0]["merged"], true);
+    assert_eq!(merged.content[0]["target_branch"], "main");
+    assert_eq!(merged.content[0]["fast_forward"], false);
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("src/b.rs"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "from worktree\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("src/c.rs"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "from main\n"
+    );
+
+    // 2. Conflicted merge runs check_merge, fails closed, raises attention, and keeps repo clean.
+    let conflict_repo = TempRepo::new("wt-merge-conflict");
+    conflict_repo.write("src/a.rs", "base\n");
+    conflict_repo.commit_all("init");
+    let conflict_root = TempDir::new("wt-merge-conflict-root");
+    let attention = Arc::new(RecordingAttention::new());
+    let studio_conflict = CodeStudio::with_config(
+        GitRunner::default(),
+        WorktreeConfig {
+            root: conflict_root.path().to_path_buf(),
+            ..Default::default()
+        },
+    )
+    .with_attention(attention.clone());
+    let conflict_ctx = session_ctx(conflict_repo.path(), "thr-merge-bad");
+    let ch = block_on(
+        studio_conflict.prepare_workspace(prepare_req(conflict_repo.path(), "thr-merge-bad")),
+    )
+    .expect("prepare conflict");
+
+    std::fs::write(ch.effective_cwd.join("src/a.rs"), "wt-edit\n").unwrap();
+    conflict_repo
+        .git
+        .run_ok(&ch.effective_cwd, ["commit", "-am", "wt edit"])
+        .expect("commit wt conflict");
+
+    conflict_repo.write("src/a.rs", "main-edit\n");
+    conflict_repo.commit_all("main edit");
+
+    let rejected = block_on(studio_conflict.call_tool(
+        &conflict_ctx,
+        call("code_worktree", json!({ "action": "merge", "target_branch": "main" })),
+    ))
+    .expect("conflict merge result");
+    assert!(!rejected.ok);
+    assert_eq!(rejected.content[0]["kind"], "conflict");
+    assert!(
+        rejected.content[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("src/a.rs")
+    );
+    assert_eq!(attention.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(conflict_repo.path().join("src/a.rs"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "main-edit\n"
+    );
+    assert!(conflict_repo.git.conflicted_files(conflict_repo.path()).is_empty());
+}

@@ -1,15 +1,26 @@
 /**
  * Memoized derived telemetry, Map/Set lookups, and active playbook binding selectors for App.
+ * Zero hardcoded mock fixtures and zero synthetic telemetry offsets.
  */
 import { useMemo } from 'react';
 import type {
   AttentionItem,
+  CeoViewData,
+  CleanupItemViewData,
   ContextBreakdown,
   LlmCallTelemetry,
   McnAccount,
+  MediaJobTelemetry,
   PlaybookRun,
+  PoolEndpoint,
+  QuotaCycleSnapshot,
+  RoleRoute,
+  RoutingStrategy,
+  RunningTaskSeed,
   ScopeBinding,
+  ThreadRecord,
   UnifiedMethod,
+  VideoProjectEntry,
 } from '../contracts/os.ts';
 import {
   buildTauriHistoryFixture,
@@ -17,27 +28,38 @@ import {
   deriveTauriCostMetrics,
   mapAttentionToApprovalCards,
   type RuntimeBridgeInfo,
-  type TauriHistoryFixture,
-  type TauriOverviewFixture,
   type TelemetryOverview,
   type ThreadSummary,
   type WorkspaceSummary,
 } from '../lib/bridge.ts';
-import type { PreviewAppState } from '../lib/preview-data.ts';
+import { humanizePoolId, humanizeRoleId } from '../lib/humanize.ts';
 import { summarizeCostAttribution } from '../lib/telemetry-math.ts';
+import {
+  EMPTY_HISTORY_MODEL,
+  EMPTY_OVERVIEW_MODEL,
+  EMPTY_QUOTA_MODEL,
+  type HistoryTelemetryModel,
+  type OverviewTelemetryModel,
+  type QuotaTelemetryModel,
+} from '../lib/telemetry-models.ts';
 import { useStepBindings } from '../lib/use-playbooks.ts';
-import type {
-  OverviewFixture,
-  VideoCanvasNode,
-  VideoProjectEntry,
-  WorkspaceFixtures,
-} from '../lib/workspace-fixtures.ts';
 
 export interface UseDerivedTelemetryParams {
   bridge: RuntimeBridgeInfo;
-  fixture: WorkspaceFixtures;
-  state: PreviewAppState;
+  llmCalls: LlmCallTelemetry[];
+  mediaJobs: MediaJobTelemetry[];
+  endpoints: PoolEndpoint[];
+  roleRoutes: RoleRoute[];
+  poolStrategies: Record<string, RoutingStrategy>;
+  threads: ThreadRecord[];
+  seedOverview: OverviewTelemetryModel;
+  seedQuota: QuotaTelemetryModel;
+  seedHistory: HistoryTelemetryModel;
+  ceoViewData: CeoViewData;
+  cleanupItems: CleanupItemViewData[];
+  baseCacheBytes: number;
   tauriTelemetry: TelemetryOverview | null;
+  quotaCycles: QuotaCycleSnapshot[];
   tauriThreads: ThreadSummary[] | null;
   tauriWorkspaces: WorkspaceSummary[];
   tauriRuntimeCalls: LlmCallTelemetry[];
@@ -46,8 +68,8 @@ export interface UseDerivedTelemetryParams {
   pendingItems: AttentionItem[] | undefined;
   resolvedApprovals: Record<string, string>;
   runningTaskIds: string[];
-  focusedVideoNodeId: string;
   activeVideoProjectId: string;
+  videoProjects: VideoProjectEntry[];
   worktree: string;
   lastStudio: 'video' | 'code';
   codeRuns: Record<string, PlaybookRun>;
@@ -57,11 +79,134 @@ export interface UseDerivedTelemetryParams {
   refreshTick: number;
 }
 
+const EMPTY_VIDEO_PROJECT: VideoProjectEntry = {
+  id: 'empty',
+  label: '未选择视频项目',
+  meta: '00:00',
+  pulsing: false,
+  subtitle: '等待加载',
+  durationSec: 0,
+  shots: [],
+};
+
+function buildTauriQuotaModel(
+  cycles: QuotaCycleSnapshot[],
+  endpoints: PoolEndpoint[],
+): QuotaTelemetryModel {
+  if (cycles.length === 0) return EMPTY_QUOTA_MODEL;
+  const now = Date.now();
+  const byPool = new Map<string, QuotaCycleSnapshot[]>();
+  for (const cycle of cycles) {
+    const list = byPool.get(cycle.pool_id);
+    if (list) list.push(cycle);
+    else byPool.set(cycle.pool_id, [cycle]);
+  }
+
+  const pools = Array.from(byPool.entries()).map(([poolId, poolCycles]) => ({
+    id: poolId,
+    label: humanizePoolId(poolId),
+    limits: poolCycles.map((c) => {
+      const remainingFraction = Math.max(0, Math.min(1, 1 - c.peak_used_fraction));
+      const usedPct = Math.round(Math.max(0, Math.min(1, c.peak_used_fraction)) * 100);
+      const minsLeft = Math.max(0, Math.round((c.resets_at_ms - now) / 60_000));
+      const resetsIn =
+        minsLeft >= 60
+          ? `${Math.floor(minsLeft / 60)}小时${minsLeft % 60}分后重置`
+          : `${minsLeft}分后重置`;
+      return {
+        id: c.id,
+        label: `${c.window_kind === 'five_hour' ? '5 小时限额' : '每周限额'} · 已用 ${usedPct}%`,
+        usedPct,
+        resetsIn,
+        remainingFraction,
+        spentUsd: c.implied_value_usd ?? undefined,
+      };
+    }),
+  }));
+
+  const avgRemaining =
+    cycles.reduce((acc, c) => acc + Math.max(0, 1 - c.peak_used_fraction), 0) / cycles.length;
+  const usedPct = Math.round((1 - avgRemaining) * 100);
+  const remainingPct = Math.round(avgRemaining * 100);
+
+  const cyclePoints = cycles
+    .map((cycle) => ({
+      cycleId: cycle.id,
+      date: cycle.ended_at_ms ?? cycle.resets_at_ms,
+      spentUsd: (cycle.implied_value_usd ?? 0) * Math.max(0, Math.min(1, cycle.peak_used_fraction)),
+    }))
+    .sort((a, b) => a.date - b.date);
+  const peakUsd = cyclePoints.reduce((peak, point) => Math.max(peak, point.spentUsd), 0);
+  const buildRange = (days: number): QuotaTelemetryModel['ranges']['month'] => {
+    const points = cyclePoints.filter((point) => point.date >= now - days * 86_400_000);
+    const currentUsd = points.at(-1)?.spentUsd ?? 0;
+    const previousUsd = points.at(-2)?.spentUsd ?? 0;
+    const deltaPct = previousUsd > 0 ? Math.round((currentUsd / previousUsd - 1) * 100) : 0;
+    return {
+      columns: points.map((point) => {
+        const bars = peakUsd > 0 ? Math.ceil((point.spentUsd / peakUsd) * 3) : 0;
+        const fill = 'var(--accent)';
+        return {
+          id: point.cycleId,
+          label: new Date(point.date).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }),
+          clickable: true,
+          cells: [bars >= 3 ? fill : null, bars >= 2 ? fill : null, bars >= 1 ? fill : null],
+        };
+      }),
+      drills: {},
+      peakUsd: points.reduce((peak, point) => Math.max(peak, point.spentUsd), 0),
+      currentUsd,
+      deltaPct,
+      deltaTone: deltaPct > 0 ? 'crit' : 'ok',
+    };
+  };
+
+  return {
+    ...EMPTY_QUOTA_MODEL,
+    yAxis: [`$${peakUsd.toFixed(2)}`, `$${(peakUsd / 2).toFixed(2)}`, '0'],
+    ranges: {
+      month: buildRange(30),
+      quarter: buildRange(90),
+      all: buildRange(Infinity),
+    },
+    accounts: [
+      {
+        id: 'tauri_live_pool',
+        label: `实时算力池 (${endpoints.filter((e) => e.enabled).length} 启用)`,
+        dot: remainingPct > 30 ? 'ok' : 'warn',
+        plan: 'Tauri 内核实时周期',
+        pools,
+      },
+    ],
+    summary: {
+      usedPct,
+      totalPct: 100,
+      remainingPct,
+      pastUnusedPct: 0,
+      barSegments: [
+        { widthPct: usedPct, color: 'var(--accent)' },
+        { widthPct: remainingPct, color: 'color-mix(in srgb, var(--accent) 30%, transparent)' },
+      ],
+    },
+  };
+}
+
 export function useDerivedTelemetry({
   bridge,
-  fixture,
-  state,
+  llmCalls,
+  mediaJobs,
+  endpoints,
+  roleRoutes,
+  poolStrategies,
+  threads,
+  seedOverview,
+  seedQuota,
+  seedHistory,
+  ceoViewData,
+  cleanupItems,
+  baseCacheBytes,
   tauriTelemetry,
+  quotaCycles,
   tauriThreads,
   tauriWorkspaces,
   tauriRuntimeCalls,
@@ -70,8 +215,8 @@ export function useDerivedTelemetry({
   pendingItems,
   resolvedApprovals,
   runningTaskIds,
-  focusedVideoNodeId,
   activeVideoProjectId,
+  videoProjects,
   worktree,
   lastStudio,
   codeRuns,
@@ -81,8 +226,8 @@ export function useDerivedTelemetry({
   refreshTick,
 }: UseDerivedTelemetryParams) {
   const attribution = useMemo(
-    () => summarizeCostAttribution(state.llmCalls, state.mediaJobs, 'all'),
-    [state.llmCalls, state.mediaJobs, refreshTick],
+    () => summarizeCostAttribution(llmCalls, mediaJobs, 'all'),
+    [llmCalls, mediaJobs, refreshTick],
   );
   const tauriMetrics = useMemo(
     () => (tauriTelemetry ? deriveTauriCostMetrics(tauriTelemetry) : null),
@@ -93,10 +238,11 @@ export function useDerivedTelemetry({
     [pendingItems],
   );
 
+  // Exact live telemetry cost — zero synthetic offset.
   const liveCostUsd =
     bridge.mode === 'tauri'
       ? (tauriMetrics?.liveCostUsd ?? 0)
-      : attribution.company.total_cost_usd + 0.76;
+      : attribution.company.total_cost_usd;
 
   const pendingCount = useMemo(
     () => approvalCards.filter((card) => !resolvedApprovals[card.id]).length,
@@ -120,6 +266,43 @@ export function useDerivedTelemetry({
     return tauriThreads.find((t) => !t.archived) ?? tauriThreads[0] ?? null;
   }, [bridge.mode, tauriThreads, activeThreadId]);
 
+  const activeVideoProject: VideoProjectEntry =
+    videoProjects.find((project) => project.id === activeVideoProjectId) ??
+    videoProjects[0] ??
+    EMPTY_VIDEO_PROJECT;
+  const activeVideoThread = useMemo(() => {
+    const workspaceId = activeVideoProject.workspaceId;
+    if (!workspaceId) return null;
+    const matchesProject = (thread: ThreadRecord) =>
+      !thread.archived && thread.studio_id === 'video' && thread.workspace_id === workspaceId;
+    return (
+      threads.find((thread) => thread.id === activeThreadId && matchesProject(thread)) ??
+      threads.find(matchesProject) ??
+      null
+    );
+  }, [threads, activeThreadId, activeVideoProject.workspaceId]);
+
+  const activeCodeThread = useMemo(() => {
+    if (activeThreadId) {
+      const matched = threads.find(
+        (t) =>
+          t.id === activeThreadId &&
+          !t.archived &&
+          t.studio_id === 'code' &&
+          (t.isolation_ref === worktree || t.id === worktree || !t.isolation_ref),
+      );
+      if (matched) return matched;
+    }
+    return (
+      threads.find(
+        (t) =>
+          !t.archived &&
+          t.studio_id === 'code' &&
+          (t.isolation_ref === worktree || t.id === worktree),
+      ) ?? null
+    );
+  }, [threads, activeThreadId, worktree]);
+
   const callsByThread = useMemo(() => {
     const map = new Map<string, LlmCallTelemetry[]>();
     for (const c of tauriRuntimeCalls) {
@@ -130,9 +313,9 @@ export function useDerivedTelemetry({
     return map;
   }, [tauriRuntimeCalls]);
 
-  const overviewMetrics = useMemo<OverviewFixture | TauriOverviewFixture>(() => {
+  const overviewMetrics = useMemo<OverviewTelemetryModel>(() => {
     if (bridge.mode !== 'tauri') {
-      return fixture.overview;
+      return seedOverview ?? EMPTY_OVERVIEW_MODEL;
     }
     const scopedThreadId = activeTauriThread?.id ?? activeThreadId;
     const threadCalls = scopedThreadId ? callsByThread.get(scopedThreadId) ?? [] : [];
@@ -144,7 +327,7 @@ export function useDerivedTelemetry({
     });
   }, [
     bridge.mode,
-    fixture.overview,
+    seedOverview,
     tauriTelemetry,
     activeTauriThread,
     activeThreadId,
@@ -152,26 +335,46 @@ export function useDerivedTelemetry({
     tauriContextByThread,
   ]);
 
-  const tauriHistoryMetrics = useMemo<TauriHistoryFixture | undefined>(() => {
-    if (bridge.mode !== 'tauri') return undefined;
+  const quotaMetrics = useMemo<QuotaTelemetryModel>(() => {
+    if (bridge.mode !== 'tauri') {
+      return seedQuota ?? EMPTY_QUOTA_MODEL;
+    }
+    return buildTauriQuotaModel(quotaCycles, endpoints);
+  }, [bridge.mode, seedQuota, quotaCycles, endpoints]);
+
+  const historyMetrics = useMemo<HistoryTelemetryModel>(() => {
+    if (bridge.mode !== 'tauri') return seedHistory ?? EMPTY_HISTORY_MODEL;
     return buildTauriHistoryFixture(tauriTelemetry, {
       threads: tauriThreads,
       calls: tauriRuntimeCalls,
     });
-  }, [bridge.mode, tauriTelemetry, tauriThreads, tauriRuntimeCalls]);
+  }, [bridge.mode, seedHistory, tauriTelemetry, tauriThreads, tauriRuntimeCalls]);
 
-  const videoNodeById = useMemo(
-    () => new Map(fixture.video.nodes.map((n) => [n.id, n])),
-    [fixture.video.nodes],
-  );
-  const videoProjectById = useMemo(
-    () => new Map(fixture.leftRail.videoProjects.map((p) => [p.id, p])),
-    [fixture.leftRail.videoProjects],
-  );
-  const focusedVideoNode: VideoCanvasNode =
-    videoNodeById.get(focusedVideoNodeId) ?? fixture.video.nodes[0];
-  const activeVideoProject: VideoProjectEntry =
-    videoProjectById.get(activeVideoProjectId) ?? fixture.leftRail.videoProjects[0];
+  const runningTasks = useMemo<RunningTaskSeed[]>(() => {
+    if (bridge.mode !== 'tauri') return ceoViewData.running;
+    return (tauriThreads ?? [])
+      .filter((t) => !t.archived && (t.status === 'running' || t.status === 'blocked'))
+      .map((t) => {
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - t.updated_at_ms) / 1000));
+        const mins = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
+        const secs = String(elapsedSec % 60).padStart(2, '0');
+        return {
+          id: t.id,
+          title: t.title,
+          subtitle: `${humanizeRoleId(t.role_id)} · ${t.track.model ?? t.track.pool_id}`,
+          space: t.studio_id === 'code' ? 'code' : 'video',
+          elapsed: `${mins}:${secs}`,
+          costUsd: 0,
+          state: t.status === 'running' ? 'running' : 'review',
+          source:
+            t.track.track === 'external_cli'
+              ? t.track.backend === 'dsh'
+                ? 'dsh'
+                : 'codex'
+              : 'team',
+        };
+      });
+  }, [bridge.mode, ceoViewData.running, tauriThreads]);
 
   const codeWorkspaceId = useMemo(
     () => tauriWorkspaces.find((ws) => ws.studio_id === 'code')?.id ?? 'ws_code_meridian',
@@ -214,39 +417,40 @@ export function useDerivedTelemetry({
   const cacheBytes = useMemo(() => {
     const cleanedSet = new Set(cleanedIds);
     let freed = 0;
-    for (const item of fixture.cleanup) {
+    for (const item of cleanupItems) {
       if (cleanedSet.has(item.id)) freed += item.bytesMb;
     }
-    return fixture.leftRail.cacheBytes - freed;
-  }, [fixture.leftRail.cacheBytes, fixture.cleanup, cleanedIds]);
+    return Math.max(0, baseCacheBytes - freed);
+  }, [baseCacheBytes, cleanupItems, cleanedIds]);
 
   const poolOptions = useMemo(() => {
-    const pools = new Set<string>(Object.keys(state.poolStrategies));
-    for (const ep of state.endpoints) {
+    const pools = new Set<string>(Object.keys(poolStrategies));
+    for (const ep of endpoints) {
       if (ep.pool_id) pools.add(ep.pool_id);
     }
-    for (const route of state.roleRoutes) {
+    for (const route of roleRoutes) {
       if (route.primary_pool_id) pools.add(route.primary_pool_id);
       for (const fallbackId of route.fallback_pool_ids) {
         if (fallbackId) pools.add(fallbackId);
       }
     }
     return Array.from(pools);
-  }, [state.endpoints, state.poolStrategies, state.roleRoutes]);
-  const worktreeDiffs = useMemo(
-    () => fixture.codeDiffs.filter((file) => file.worktree_id === worktree),
-    [fixture.codeDiffs, worktree],
-  );
+  }, [endpoints, poolStrategies, roleRoutes]);
 
   return {
     approvalCards,
     liveCostUsd,
     pendingCount,
     parallelCount,
+    activeTauriThread,
+    activeVideoThread,
+    activeCodeThread,
     overviewMetrics,
-    tauriHistoryMetrics,
-    focusedVideoNode,
+    quotaMetrics,
+    historyMetrics,
+    runningTasks,
     activeVideoProject,
+    codeWorkspaceId,
     codeScope,
     videoAccount,
     videoRun,
@@ -258,6 +462,5 @@ export function useDerivedTelemetry({
     currentBinding,
     cacheBytes,
     poolOptions,
-    worktreeDiffs,
   };
 }

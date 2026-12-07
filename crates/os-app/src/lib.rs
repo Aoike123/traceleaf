@@ -3,11 +3,15 @@
 //! Host shells (desktop Tauri, future headless daemon/HTTP server) depend only on
 //! `MeridianApp` and typed DTOs/errors here without duplicating runtime wiring or SQLite queries.
 
+mod assets_service;
+mod browser_service;
 mod catalog_service;
+mod cleanup_service;
 mod delegation;
 pub mod dto;
 pub mod error;
 mod governance;
+mod guardrails_service;
 mod leases;
 mod tool_service;
 mod turn_service;

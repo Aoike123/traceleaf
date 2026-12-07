@@ -129,6 +129,27 @@ export interface TelemetryOverview {
   session_cost_usd?: number;
 }
 
+export interface ThreadNodeView {
+  id: string;
+  thread_id: string;
+  parent_node_id: string | null;
+  turn_seq: number;
+  kind: string;
+  payload_json: string;
+  created_at_ms: number;
+}
+
+export interface ThreadHistoryView {
+  thread: ThreadSummary;
+  nodes: ThreadNodeView[];
+  branch_leaves: string[];
+}
+
+export interface SteerMessage {
+  source: string;
+  text: string;
+}
+
 export interface CreateThreadSpec {
   workspace_id: string;
   studio_id: StudioId | string;

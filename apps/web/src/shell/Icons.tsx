@@ -310,3 +310,47 @@ export function NavForwardIcon({ size = 13, className }: IconProps) {
     </svg>
   );
 }
+
+export function LibraryIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <rect x="2.2" y="2.5" width="4.8" height="4.5" rx="1" />
+      <rect x="9" y="2.5" width="4.8" height="4.5" rx="1" />
+      <rect x="2.2" y="9" width="4.8" height="4.5" rx="1" />
+      <rect x="9" y="9" width="4.8" height="4.5" rx="1" />
+    </svg>
+  );
+}
+
+export function WorkshopIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 3.2h10v9.6H3z" />
+      <path d="M5.5 6h5M5.5 8.5h5M5.5 11h3" />
+    </svg>
+  );
+}
+
+export function TelemetryIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2 9.5h2.5l1.6-4.5 2.4 6.5 1.8-4H14" />
+    </svg>
+  );
+}
+
+export function PropsIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.5 4.5h11M2.5 8h7M2.5 11.5h9" />
+    </svg>
+  );
+}
+
+export function AssistantIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.5 14v-2.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z" />
+    </svg>
+  );
+}

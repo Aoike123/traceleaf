@@ -4,12 +4,12 @@ use std::{
 };
 
 use os_core::{
-    path_guard::{is_within, normalize_lexical},
+    path_guard::{is_within, normalize_lexical, resolve_real_root},
     time::now_ms,
 };
 use os_db::{
-    OsDb,
-    rusqlite::{Connection, params},
+    OsDb, Workspace,
+    rusqlite::{Connection, OptionalExtension, params},
 };
 use os_governance::RoleRoute;
 use os_pool::{
@@ -423,6 +423,20 @@ fn validate_cli_home_path(db: &OsDb, home: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+impl WorkspaceSummary {
+    /// Revalidate a stored registration before granting filesystem access to it.
+    pub fn canonical_root(&self) -> Result<PathBuf, AppError> {
+        let stored = Path::new(&self.root_path);
+        let root = resolve_real_root(stored)?;
+        if root != stored {
+            return Err(AppError::InvalidArgument(
+                "workspace root is no longer canonical".into(),
+            ));
+        }
+        Ok(root)
+    }
+}
+
 impl MeridianApp {
     pub async fn get_bootstrap_state(&self) -> Result<BootstrapState, AppError> {
         let db = self.db.clone();
@@ -499,6 +513,106 @@ impl MeridianApp {
             role_routes,
             telemetry,
         })
+    }
+
+    pub async fn register_workspace(
+        &self,
+        studio_id: &str,
+        root_path: &str,
+        display_name: Option<String>,
+    ) -> Result<WorkspaceSummary, AppError> {
+        let studio_id = studio_id.trim().to_owned();
+        if studio_id.is_empty() || root_path.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "studio_id and root_path must not be empty".into(),
+            ));
+        }
+        if self.studios.get(&studio_id).is_none() {
+            return Err(AppError::NotFound(format!("unknown studio `{studio_id}`")));
+        }
+
+        let raw_root = PathBuf::from(root_path);
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let canonical = resolve_real_root(&raw_root)?;
+            let canonical_root = canonical.to_string_lossy().into_owned();
+            let now = now_ms();
+
+            let existing = db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id, studio_id, root_path, display_name, fingerprint, created_at_ms, last_opened_ms
+                     FROM workspaces WHERE root_path = ?1",
+                    [&canonical_root],
+                    |row| {
+                        Ok(Workspace {
+                            id: row.get(0)?,
+                            studio_id: row.get(1)?,
+                            root_path: row.get(2)?,
+                            display_name: row.get(3)?,
+                            fingerprint: row.get(4)?,
+                            created_at_ms: row.get(5)?,
+                            last_opened_ms: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(os_db::DbError::from)
+            })?;
+
+            if let Some(existing) = existing {
+                if existing.studio_id != studio_id {
+                    return Err(AppError::Conflict(format!(
+                        "workspace root `{canonical_root}` is already registered to studio `{}`",
+                        existing.studio_id
+                    )));
+                }
+                db.relink_workspace(&existing.id, &canonical_root, now)?;
+                return Ok(WorkspaceSummary {
+                    id: existing.id,
+                    studio_id: existing.studio_id,
+                    root_path: canonical_root,
+                    display_name: existing.display_name,
+                    fingerprint: existing.fingerprint,
+                    created_at_ms: existing.created_at_ms,
+                    last_opened_ms: now,
+                });
+            }
+
+            let resolved_name = display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    canonical
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| canonical_root.clone());
+
+            let ws = Workspace {
+                id: os_core::id::next_id("ws"),
+                studio_id,
+                root_path: canonical_root,
+                display_name: resolved_name,
+                fingerprint: None,
+                created_at_ms: now,
+                last_opened_ms: now,
+            };
+            db.insert_workspace(&ws)?;
+            Ok(WorkspaceSummary {
+                id: ws.id,
+                studio_id: ws.studio_id,
+                root_path: ws.root_path,
+                display_name: ws.display_name,
+                fingerprint: ws.fingerprint,
+                created_at_ms: ws.created_at_ms,
+                last_opened_ms: ws.last_opened_ms,
+            })
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("register workspace failed: {e}")))?
     }
 
     pub async fn list_pool_endpoints(&self) -> Result<Vec<PoolEndpointView>, AppError> {

@@ -11,6 +11,7 @@ mod payload;
 mod tests;
 
 use payload::{StagingDir, check_destination, compute_size, move_with_fallback, remove_payload};
+pub(crate) use payload::rename_exclusive;
 
 use crate::project::store::{StoreError, TargetLockMap, atomic_write_json, read_json};
 use crate::tools::path_guard::{

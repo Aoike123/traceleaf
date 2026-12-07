@@ -131,7 +131,7 @@ impl CodeStudio {
             "code_edit" => self.call_edit(&cwd, args),
             "code_write" => self.call_write(&cwd, args),
             "code_shell" => self.call_shell(&cwd, args),
-            "code_revert" => self.call_revert(&cwd, args),
+            "code_revert" => self.call_revert(ctx, &cwd, args),
             "code_diff" => self.call_diff(ctx, &cwd, args),
             "code_worktree" => self.call_worktree(ctx, args),
             other => Err(CodeError::InvalidArgument(format!(
@@ -206,10 +206,44 @@ impl CodeStudio {
         })
     }
 
-    fn call_revert(&self, cwd: &Path, args: &Value) -> CodeResult<ToolResult> {
-        let report = self
-            .diff_engine()
-            .revert_file(cwd, "HEAD", &tools::arg_str(args, "path")?)?;
+    fn resolve_revert_base(&self, cwd: &Path, base_ref: &str) -> String {
+        let trimmed = base_ref.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("HEAD") {
+            return "HEAD".to_string();
+        }
+        let git = self.diff_engine().git();
+        if let Ok(base_oid) = git.run_ok(
+            cwd,
+            [
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{trimmed}^{{commit}}"),
+            ],
+        ) {
+            let base_oid = base_oid.trim();
+            if let Ok(mb) = git.run_ok(cwd, ["merge-base", "HEAD", base_oid]) {
+                let mb = mb.trim();
+                if !mb.is_empty() {
+                    return mb.to_string();
+                }
+            }
+            return base_oid.to_string();
+        }
+        "HEAD".to_string()
+    }
+
+    fn call_revert(&self, ctx: &StudioSessionCtx, cwd: &Path, args: &Value) -> CodeResult<ToolResult> {
+        let base_ref = match tools::arg_str_opt(args, "base_ref") {
+            Some(explicit) if !explicit.trim().is_empty() => explicit,
+            _ => match self.record(ctx) {
+                Some(record) => self.resolve_revert_base(cwd, &record.base_ref),
+                None => "HEAD".to_string(),
+            },
+        };
+        let report =
+            self.diff_engine()
+                .revert_file(cwd, &base_ref, &tools::arg_str(args, "path")?)?;
         Ok(ToolResult {
             ok: true,
             content: vec![
@@ -330,6 +364,17 @@ impl CodeStudio {
                         "state": state.kind(),
                         "conflicts": state.conflicts(),
                     })],
+                    wrote_targets: Vec::new(),
+                    workspace_released: false,
+                })
+            }
+            "merge" => {
+                let target = tools::arg_str_opt(args, "target_branch")
+                    .unwrap_or_else(|| self.supervisor.diff().git().default_branch(&ctx.root_path));
+                let report = self.supervisor.merge(&handle, &target)?;
+                Ok(ToolResult {
+                    ok: true,
+                    content: vec![report.to_json()],
                     wrote_targets: Vec::new(),
                     workspace_released: false,
                 })
