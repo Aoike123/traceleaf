@@ -2,7 +2,7 @@
  * Core Tauri IPC transport, thread lifecycle commands, pool/route queries,
  * kernel event subscription, and the shared offline preview session singleton.
  */
-import type { AttentionItem, CliDriverPreset } from '../../contracts/os.ts';
+import type { AttentionItem, CliDriverPreset, RoutingStrategy } from '../../contracts/os.ts';
 import { createPlaybookPreview } from '../preview-data.ts';
 import {
   EMPTY_BOOTSTRAP_STATE,
@@ -44,6 +44,64 @@ export function detectBridgeMode(): RuntimeBridgeInfo {
   };
 }
 
+export class KernelCommandError extends Error {
+  readonly code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'KernelCommandError';
+    this.code = code;
+  }
+}
+
+export function formatBridgeError(err: unknown): string {
+  if (err instanceof KernelCommandError) {
+    return err.code ? `[${err.code}] ${err.message}` : err.message;
+  }
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === 'object') {
+          return formatBridgeError(parsed);
+        }
+      } catch {
+        // Fall back to raw error string when not valid JSON.
+      }
+    }
+    return err;
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; message?: unknown; error?: unknown };
+    const code = typeof rec.code === 'string' && rec.code.trim().length > 0 ? rec.code.trim() : undefined;
+    if (typeof rec.message === 'string' && rec.message.trim().length > 0) {
+      return code ? `[${code}] ${rec.message}` : rec.message;
+    }
+    if (typeof rec.error === 'string' && rec.error.trim().length > 0) {
+      return code ? `[${code}] ${rec.error}` : rec.error;
+    }
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return '未知内核错误';
+    }
+  }
+  return String(err);
+}
+
+function toKernelError(err: unknown): Error {
+  if (err instanceof Error) return err;
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; message?: unknown };
+    const code = typeof rec.code === 'string' ? rec.code : undefined;
+    const message = formatBridgeError(err);
+    return new KernelCommandError(message, code);
+  }
+  return new KernelCommandError(formatBridgeError(err));
+}
+
 export async function invokeKernel<T>(
   command: string,
   args: Record<string, unknown>,
@@ -52,7 +110,11 @@ export async function invokeKernel<T>(
   const tauriInvoke =
     typeof window !== 'undefined' ? window.__TAURI_INTERNALS__?.invoke : undefined;
   if (typeof tauriInvoke === 'function') {
-    return tauriInvoke<T>(command, args);
+    try {
+      return await tauriInvoke<T>(command, args);
+    } catch (err) {
+      throw toKernelError(err);
+    }
   }
   return previewFallback();
 }
@@ -377,6 +439,25 @@ export function togglePoolEndpoint(
   return invokeKernel<PoolEndpointView>('toggle_pool_endpoint', { id, enabled }, fallback);
 }
 
+export function listPoolStrategies(
+  previewFallback: () => Record<string, RoutingStrategy> | Promise<Record<string, RoutingStrategy>> = () => ({}),
+): Promise<Record<string, RoutingStrategy>> {
+  return invokeKernel<Record<string, RoutingStrategy>>('list_pool_strategies', {}, previewFallback);
+}
+
+export function setPoolStrategy(
+  poolId: string,
+  strategy: RoutingStrategy,
+  previewFallback?: () => Record<string, RoutingStrategy> | Promise<Record<string, RoutingStrategy>>,
+): Promise<Record<string, RoutingStrategy>> {
+  const fallback = previewFallback ?? (() => ({ [poolId]: strategy }));
+  return invokeKernel<Record<string, RoutingStrategy>>(
+    'set_pool_strategy',
+    { poolId, strategy },
+    fallback,
+  );
+}
+
 export function listRoleRoutes(
   previewFallback: () => RoleRouteView[] | Promise<RoleRouteView[]> = () => [],
 ): Promise<RoleRouteView[]> {
@@ -398,7 +479,7 @@ export function setRoleRoute(
     previewFallback ??
     (() => ({
       role_id: normalized.role_id,
-      studio_id: normalized.studio_id === 'code' ? 'code' : 'video',
+      studio_id: normalized.studio_id,
       primary_pool_id: normalized.primary_pool_id,
       fallback_pool_ids: normalized.fallback_pool_ids ?? [],
       primary_track: normalized.primary_track ?? null,

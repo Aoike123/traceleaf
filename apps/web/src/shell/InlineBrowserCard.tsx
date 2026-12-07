@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import type { BrowserCaptureResult } from '../contracts/os.ts';
+import { formatBridgeError } from '../lib/bridge.ts';
 import {
   browserCaptureToThread,
   browserNavigate,
@@ -224,7 +226,22 @@ interface BrowserState {
 
 const IDLE_BROWSER: BrowserState = { session: null, collapsed: null, busy: false, notice: null };
 
-export function useInlineBrowser(threadId?: string | null, running = false) {
+function isBrowserCaptureResult(
+  value: BrowserSessionSnapshot | BrowserCaptureResult | string,
+): value is BrowserCaptureResult {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'image_path' in value &&
+    'summary' in value
+  );
+}
+
+export function useInlineBrowser(
+  threadId?: string | null,
+  running = false,
+  options?: { onCaptureAttached?: (capture: BrowserCaptureResult) => void },
+) {
   const browserId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const focusAfterOpen = useRef(false);
@@ -272,7 +289,10 @@ export function useInlineBrowser(threadId?: string | null, running = false) {
     }));
   };
 
-  const perform = async (action: (id: string) => Promise<BrowserSessionSnapshot | string>, open = false) => {
+  const perform = async (
+    action: (id: string) => Promise<BrowserSessionSnapshot | BrowserCaptureResult | string>,
+    open = false,
+  ) => {
     const scope = scopeRef.current;
     if (!scope || scope.threadId !== threadId || scope.pending) return;
     scope.pending = true;
@@ -283,13 +303,21 @@ export function useInlineBrowser(threadId?: string | null, running = false) {
       if (scopeRef.current !== scope) return;
       if (typeof result === 'string') {
         update({ notice: { error: false, text: result.startsWith('已') ? result : '截图已回传到当前对话' } });
+      } else if (isBrowserCaptureResult(result)) {
+        options?.onCaptureAttached?.(result);
+        update({
+          notice: {
+            error: false,
+            text: result.summary || `截图已保存并回传 (${result.image_path})`,
+          },
+        });
       } else {
         update(open ? { session: result, collapsed: null } : { session: result });
       }
     } catch (error) {
       if (scopeRef.current === scope) {
         if (open) focusAfterOpen.current = false;
-        update({ notice: { error: true, text: error instanceof Error ? error.message : String(error) } });
+        update({ notice: { error: true, text: formatBridgeError(error) } });
       }
     } finally {
       scope.pending = false;

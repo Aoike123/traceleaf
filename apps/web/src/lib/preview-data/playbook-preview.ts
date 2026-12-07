@@ -14,6 +14,7 @@ import type {
   QaGateReport,
   RenderJob,
   RolloutAction,
+  StudioId,
   UnifiedMethod,
 } from '../../contracts/os.ts';
 import { BUILTIN_METHODS, diffMethodVersions, versionForLaunch } from '../playbook-resolver.ts';
@@ -110,7 +111,7 @@ export function createPlaybookPreview() {
 
   function enqueueAttention(
     id: string,
-    studio: 'video' | 'code',
+    studio: StudioId,
     summary: string,
     payload: Record<string, unknown>,
   ) {

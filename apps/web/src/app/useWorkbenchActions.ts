@@ -5,7 +5,9 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
   AttentionItem,
+  CodeProjectGroup,
   ExecutionTrack,
+  LlmProtocol,
   PlaybookRun,
   PoolEndpoint,
   RoleRoute,
@@ -15,8 +17,10 @@ import type {
   ThreadRecord,
 } from '../contracts/os.ts';
 import {
+  formatBridgeError,
   getTelemetryOverview,
   resolveAttentionItem,
+  setPoolStrategy,
   setRoleRoute,
   togglePoolEndpoint,
   upsertPoolEndpoint,
@@ -40,6 +44,7 @@ import {
   switchThreadBranch,
 } from '../lib/thread-actions.ts';
 import type { ComposerQueueItem } from '../shell/Composer.tsx';
+import { reconcileTurnAckMessages } from './useTauriKernelSync.ts';
 
 export interface UseWorkbenchActionsParams {
   bridge: RuntimeBridgeInfo;
@@ -56,6 +61,7 @@ export interface UseWorkbenchActionsParams {
   setBranchLeavesByThread: Dispatch<SetStateAction<Record<string, string[]>>>;
   setMessagesByThread: Dispatch<SetStateAction<Record<string, ThreadTurnMessage[]>>>;
   messagesByThreadRef: MutableRefObject<Record<string, ThreadTurnMessage[]>>;
+  codeProjects: CodeProjectGroup[];
   tauriWorkspaces: WorkspaceSummary[];
   setTauriWorkspaces: Dispatch<SetStateAction<WorkspaceSummary[]>>;
   tauriThreadsRef: MutableRefObject<ThreadSummary[] | null>;
@@ -81,14 +87,71 @@ export interface UseWorkbenchActionsParams {
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }
 
-function upsertRoleRoute(list: RoleRoute[], nextRoute: RoleRoute): RoleRoute[] {
+export function upsertRoleRoute(list: RoleRoute[], nextRoute: RoleRoute): RoleRoute[] {
   let replaced = false;
   const updated = list.map((r) => {
-    if (r.role_id !== nextRoute.role_id) return r;
+    if (r.role_id !== nextRoute.role_id || r.studio_id !== nextRoute.studio_id) return r;
     replaced = true;
     return nextRoute;
   });
   return replaced ? updated : [...updated, nextRoute];
+}
+
+export function resolveCodeWorkspaceId(params: {
+  worktreeLabel: string;
+  codeProjects: CodeProjectGroup[];
+  tauriWorkspaces: WorkspaceSummary[];
+  activeThread?: ThreadSummary | ThreadRecord | null;
+}): string | undefined {
+  const matchedGroup = params.codeProjects.find((g) =>
+    g.worktrees.some((wt) => wt.id === params.worktreeLabel),
+  );
+  if (matchedGroup?.workspaceId) return matchedGroup.workspaceId;
+  if (
+    params.activeThread &&
+    params.activeThread.studio_id === 'code' &&
+    (!params.activeThread.isolation_ref || params.activeThread.isolation_ref === params.worktreeLabel)
+  ) {
+    return params.activeThread.workspace_id;
+  }
+  const codeWorkspaces = params.tauriWorkspaces.filter((w) => w.studio_id === 'code');
+  if (codeWorkspaces.length === 1) return codeWorkspaces[0]!.id;
+  return undefined;
+}
+
+export function selectScopedThread<T extends Pick<ThreadSummary, 'id' | 'studio_id' | 'workspace_id' | 'archived' | 'isolation_ref'>>(
+  list: readonly T[],
+  params: {
+    studioId: StudioId;
+    workspaceId?: string;
+    preferredThreadId?: string | null;
+    isolationRef?: string | null;
+    strictWorkspace?: boolean;
+  },
+): T | null {
+  if (params.strictWorkspace && !params.workspaceId) {
+    return null;
+  }
+  const inScope = (thread: T) =>
+    !thread.archived &&
+    thread.studio_id === params.studioId &&
+    (params.workspaceId === undefined || thread.workspace_id === params.workspaceId);
+
+  const preferred = params.preferredThreadId
+    ? list.find((t) => t.id === params.preferredThreadId && inScope(t))
+    : undefined;
+  if (preferred) return preferred;
+
+  if (params.isolationRef) {
+    const exactIsolation = list.find(
+      (t) => inScope(t) && t.isolation_ref === params.isolationRef,
+    );
+    if (exactIsolation) return exactIsolation;
+    // Never fall back to a different isolation branch when an explicit isolationRef was requested.
+    if (params.strictWorkspace) return null;
+  }
+
+  return list.find(inScope) ?? null;
 }
 
 export function useWorkbenchActions({
@@ -97,6 +160,7 @@ export function useWorkbenchActions({
   setEndpoints,
   roleRoutes,
   setRoleRoutes,
+  poolStrategies,
   setPoolStrategies,
   threads,
   setThreads,
@@ -105,6 +169,7 @@ export function useWorkbenchActions({
   setBranchLeavesByThread,
   setMessagesByThread,
   messagesByThreadRef,
+  codeProjects,
   tauriWorkspaces,
   setTauriWorkspaces,
   tauriThreadsRef,
@@ -136,8 +201,11 @@ export function useWorkbenchActions({
     else setCodeLog((prev) => [...prev, entry]);
   };
 
-  const resolvePoolForRole = (roleId: string): string => {
-    const routeEntry = roleRoutes.find((r) => r.role_id === roleId);
+  const resolvePoolForRole = (roleId: string, studioId?: StudioId): string => {
+    const routeEntry =
+      (studioId
+        ? roleRoutes.find((r) => r.role_id === roleId && r.studio_id === studioId)
+        : undefined) ?? roleRoutes.find((r) => r.role_id === roleId);
     return (
       routeEntry?.primary_pool_id ??
       endpoints.find((e) => e.enabled)?.pool_id ??
@@ -170,6 +238,7 @@ export function useWorkbenchActions({
       workspaceId,
     } = params;
 
+    const strictWorkspace = studioId === 'code';
     const inScope = (thread: ThreadSummary | ThreadRecord) =>
       !thread.archived &&
       thread.studio_id === studioId &&
@@ -188,23 +257,24 @@ export function useWorkbenchActions({
 
     if (bridge.mode !== 'tauri') {
       const now = Date.now();
-      const matched =
-        (preferredThreadId
-          ? threads.find((t) => t.id === preferredThreadId && inScope(t))
-          : undefined) ??
-        threads.find(
-          (t) =>
-            inScope(t) &&
-            (isolationRef ? t.isolation_ref === isolationRef : true),
-        ) ??
-        threads.find(inScope);
+      if (strictWorkspace && !workspaceId) {
+        pushMessage(target, '派发失败: 请先在左侧选择明确的代码工作区');
+        return false;
+      }
+      const matched = selectScopedThread(threads, {
+        studioId,
+        workspaceId,
+        preferredThreadId: preferredThreadId ?? activeThreadIdRef.current,
+        isolationRef,
+        strictWorkspace,
+      });
 
       let threadId = matched?.id ?? null;
       if (!threadId) {
         const newWorkspaceId = workspaceId ?? (studioId === 'code' ? 'ws_code_meridian' : 'ws_vid_mv');
         const track: ExecutionTrack = {
           track: 'native',
-          pool_id: resolvePoolForRole(roleId),
+          pool_id: resolvePoolForRole(roleId, studioId),
           model,
           reasoning_effort: effort ? effort.toLowerCase() : null,
         };
@@ -324,31 +394,27 @@ export function useWorkbenchActions({
     }
 
     try {
+      if (strictWorkspace && !workspaceId) {
+        throw new Error('请先选择明确的代码工作区后再派发任务，禁止跨项目回退');
+      }
       const currentList = tauriThreadsRef.current ?? [];
-      const currentActive = currentList.find(
-        (t) =>
-          t.id === (preferredThreadId ?? activeThreadIdRef.current) &&
-          inScope(t),
-      );
-      const existing =
-        currentActive ??
-        currentList.find(
-          (t) =>
-            inScope(t) &&
-            (isolationRef ? t.isolation_ref === isolationRef : true),
-        ) ??
-        currentList.find(inScope) ??
-        null;
+      const existing = selectScopedThread(currentList, {
+        studioId,
+        workspaceId,
+        preferredThreadId: preferredThreadId ?? activeThreadIdRef.current,
+        isolationRef,
+        strictWorkspace,
+      });
 
       let threadId = existing?.id ?? null;
       if (!threadId) {
         const ws = workspaceId === undefined
-          ? tauriWorkspaces.find((w) => w.studio_id === studioId) ?? tauriWorkspaces[0]
+          ? tauriWorkspaces.find((w) => w.studio_id === studioId)
           : tauriWorkspaces.find((w) => w.studio_id === studioId && w.id === workspaceId);
         if (!ws) {
-          throw new Error(`未找到 ${studioId} 工作区，请先初始化工作区后再派发任务`);
+          throw new Error(`未找到 ${studioId} 工作区 (${workspaceId ?? '未指定'})，请先注册工作区后再派发任务`);
         }
-        const poolId = resolvePoolForRole(roleId);
+        const poolId = resolvePoolForRole(roleId, studioId);
         const track: ExecutionTrack = {
           track: 'native',
           pool_id: poolId,
@@ -389,6 +455,8 @@ export function useWorkbenchActions({
           },
           ...prev,
         ]);
+      } else if (!inScope(existing!)) {
+        throw new Error('目标线程不属于当前选中的工作区');
       }
 
       activateThread(threadId);
@@ -399,37 +467,16 @@ export function useWorkbenchActions({
         focus_json: focusJson,
       });
 
-      const now = Date.now();
-      const userMsg: ThreadTurnMessage = {
-        id: res.user_node_id,
-        threadId: res.thread_id,
-        turnId: res.turn_id,
-        nodeId: res.user_node_id,
-        role: 'user',
-        text,
-        workedSteps: [],
-        focusLabel,
-        trackLabel: `${model} · ${effort}`,
-        createdAtMs: now,
-      };
-      const streamingPlaceholder: ThreadTurnMessage = {
-        id: `turn_${res.turn_id}`,
-        threadId: res.thread_id,
-        turnId: res.turn_id,
-        nodeId: res.turn_id,
-        role: 'assistant',
-        text: '',
-        reasoningText: '',
-        workedSteps: [],
-        streaming: true,
-        status: 'streaming',
-        createdAtMs: now + 1,
-      };
-
-      setMessagesByThread((prev) => ({
-        ...prev,
-        [res.thread_id]: [...(prev[res.thread_id] ?? []), userMsg, streamingPlaceholder],
-      }));
+      setMessagesByThread((prev) =>
+        reconcileTurnAckMessages(prev, {
+          threadId: res.thread_id,
+          turnId: res.turn_id,
+          userNodeId: res.user_node_id,
+          userText: text,
+          focusLabel,
+          trackLabel: `${model} · ${effort}`,
+        }),
+      );
 
       setTauriThreads((prev) =>
         prev
@@ -437,8 +484,8 @@ export function useWorkbenchActions({
               t.id === res.thread_id
                 ? {
                     ...t,
-                    status: 'running',
-                    active_leaf_id: res.user_node_id,
+                    status: t.status === 'done' || t.status === 'error' ? t.status : 'running',
+                    active_leaf_id: t.active_leaf_id ?? res.user_node_id,
                     updated_at_ms: Date.now(),
                   }
                 : t,
@@ -450,8 +497,8 @@ export function useWorkbenchActions({
           t.id === res.thread_id
             ? {
                 ...t,
-                status: 'running',
-                active_leaf_id: res.user_node_id,
+                status: t.status === 'done' || t.status === 'error' ? t.status : 'running',
+                active_leaf_id: t.active_leaf_id ?? res.user_node_id,
                 updated_at_ms: Date.now(),
               }
             : t,
@@ -465,10 +512,7 @@ export function useWorkbenchActions({
       void getTelemetryOverview(res.thread_id).then(setTauriTelemetry).catch(() => {});
       return true;
     } catch (err) {
-      pushMessage(
-        target,
-        `派发失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushMessage(target, `派发失败: ${formatBridgeError(err)}`);
       return false;
     }
   };
@@ -552,10 +596,7 @@ export function useWorkbenchActions({
       );
       return forkedThread;
     } catch (err) {
-      pushMessage(
-        logTarget,
-        `分叉对话失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushMessage(logTarget, `分叉对话失败: ${formatBridgeError(err)}`);
       return null;
     }
   };
@@ -616,10 +657,7 @@ export function useWorkbenchActions({
       }
       pushMessage(logTarget, `已切换线程 ${threadId} 活跃分支至 ${leafNodeId}`);
     } catch (err) {
-      pushMessage(
-        logTarget,
-        `切换分支失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushMessage(logTarget, `切换分支失败: ${formatBridgeError(err)}`);
     }
   };
 
@@ -648,10 +686,7 @@ export function useWorkbenchActions({
       pushMessage(logTarget, `已向线程 ${threadId} 发送实时引导 (Steer): ${trimmed}`);
       return true;
     } catch (err) {
-      pushMessage(
-        logTarget,
-        `实时引导失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushMessage(logTarget, `实时引导失败: ${formatBridgeError(err)}`);
       return false;
     }
   };
@@ -675,10 +710,7 @@ export function useWorkbenchActions({
       }));
       pushMessage(logTarget, `已请求中断线程 ${threadId} 当前轮次`);
     } catch (err) {
-      pushMessage(
-        logTarget,
-        `中断轮次失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushMessage(logTarget, `中断轮次失败: ${formatBridgeError(err)}`);
     }
   };
 
@@ -696,10 +728,7 @@ export function useWorkbenchActions({
       pushMessage(target, `已注册工作区 ${ws.display_name} (${ws.root_path})`);
       return ws;
     } catch (err) {
-      pushMessage(
-        target,
-        `注册工作区失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushMessage(target, `注册工作区失败: ${formatBridgeError(err)}`);
       return null;
     }
   };
@@ -712,6 +741,15 @@ export function useWorkbenchActions({
       : route.includes('配音')
         ? 'voice_actor'
         : 'video_director';
+    const worktreeLabel = activeWorktreeId ?? worktree;
+    const workspaceId =
+      studioId === 'code'
+        ? resolveCodeWorkspaceId({
+            worktreeLabel,
+            codeProjects,
+            tauriWorkspaces,
+          })
+        : tauriWorkspaces.find((w) => w.studio_id === 'video')?.id;
     void dispatchStudioTurn({
       target: 'ceo',
       studioId,
@@ -719,12 +757,23 @@ export function useWorkbenchActions({
       title: `CEO · ${text.slice(0, 24)}`,
       text,
       focusJson: { route, model, effort, source: 'ceo_inbox' },
+      workspaceId,
+      ...(studioId === 'code' ? { isolationRef: worktreeLabel } : {}),
     });
   };
 
   const handleCodeSend = async (text: string) => {
     const previousRun = codeRuns[worktree];
     const worktreeLabel = activeWorktreeId ?? worktree;
+    const activeThread = (tauriThreadsRef.current ?? []).find(
+      (t) => t.id === activeThreadIdRef.current,
+    );
+    const workspaceId = resolveCodeWorkspaceId({
+      worktreeLabel,
+      codeProjects,
+      tauriWorkspaces,
+      activeThread,
+    });
     const sent = await dispatchStudioTurn({
       target: 'code',
       studioId: 'code',
@@ -734,6 +783,7 @@ export function useWorkbenchActions({
       focusJson: { worktree: worktreeLabel, model, effort, source: 'code_studio' },
       focusLabel: worktreeLabel,
       isolationRef: worktreeLabel,
+      workspaceId,
     });
     if (!sent) return false;
     setCodeQueue((prev) => prev.slice(1));
@@ -776,7 +826,7 @@ export function useWorkbenchActions({
         workspaceId,
       });
     } catch (err) {
-      pushMessage('ceo', `派发失败: ${err instanceof Error ? err.message : String(err)}`);
+      pushMessage('ceo', `派发失败: ${formatBridgeError(err)}`);
       return false;
     }
   };
@@ -805,54 +855,57 @@ export function useWorkbenchActions({
           delete next[id];
           return next;
         });
-        pushMessage(
-          'ceo',
-          `处置审批 ${id} 失败: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        pushMessage('ceo', `处置审批 ${id} 失败: ${formatBridgeError(err)}`);
       });
   };
 
-  const handleChangeRoute = (roleId: string, poolId: string) => {
+  const handleChangeRoute = async (
+    roleId: string,
+    poolId: string,
+    explicitStudioId?: StudioId,
+  ): Promise<void> => {
     if (!poolId) return;
-    const existingRoute = roleRoutes.find((r) => r.role_id === roleId);
+    const existingRoute = explicitStudioId
+      ? roleRoutes.find((r) => r.role_id === roleId && r.studio_id === explicitStudioId)
+      : roleRoutes.find((r) => r.role_id === roleId);
     const studioId: StudioId =
+      explicitStudioId ??
       existingRoute?.studio_id ??
       (roleId === 'video_director' || roleId === 'voice_actor' || roleId.startsWith('video')
         ? 'video'
         : 'code');
     const fallbackPoolIds = existingRoute?.fallback_pool_ids ?? [];
 
-    setRoleRoutes((prev) =>
-      upsertRoleRoute(prev, {
-        role_id: roleId,
-        studio_id: studioId,
-        primary_pool_id: poolId,
-        fallback_pool_ids: fallbackPoolIds,
-      }),
-    );
+    const optimistic: RoleRoute = {
+      role_id: roleId,
+      studio_id: studioId,
+      primary_pool_id: poolId,
+      fallback_pool_ids: fallbackPoolIds,
+    };
+    setRoleRoutes((prev) => upsertRoleRoute(prev, optimistic));
 
-    if (bridge.mode === 'tauri') {
-      void setRoleRoute({
+    if (bridge.mode !== 'tauri') return;
+
+    try {
+      const saved = await setRoleRoute({
         role_id: roleId,
         studio_id: studioId,
         primary_pool_id: poolId,
         fallback_pool_ids: fallbackPoolIds,
-      })
-        .then((saved) => {
-          const normalized: RoleRoute = {
-            role_id: saved.role_id,
-            studio_id: saved.studio_id === 'code' ? 'code' : 'video',
-            primary_pool_id: saved.primary_pool_id,
-            fallback_pool_ids: saved.fallback_pool_ids,
-          };
-          setRoleRoutes((prev) => upsertRoleRoute(prev, normalized));
-        })
-        .catch((err) => {
-          pushMessage(
-            'ceo',
-            `更新角色路由 ${roleId} 失败: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        });
+      });
+      const normalized: RoleRoute = {
+        role_id: saved.role_id,
+        studio_id: saved.studio_id,
+        primary_pool_id: saved.primary_pool_id,
+        fallback_pool_ids: saved.fallback_pool_ids,
+      };
+      setRoleRoutes((prev) => upsertRoleRoute(prev, normalized));
+    } catch (err) {
+      if (existingRoute) {
+        setRoleRoutes((prev) => upsertRoleRoute(prev, existingRoute));
+      }
+      pushMessage('ceo', `更新角色路由 ${studioId}:${roleId} 失败: ${formatBridgeError(err)}`);
+      throw err;
     }
   };
 
@@ -874,15 +927,16 @@ export function useWorkbenchActions({
           setEndpoints((prev) =>
             prev.map((ep) => (ep.id === id ? { ...ep, enabled: target.enabled } : ep)),
           );
-          pushMessage(
-            'ceo',
-            `切换端点 ${id} 状态失败: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          pushMessage('ceo', `切换端点 ${id} 状态失败: ${formatBridgeError(err)}`);
         });
     }
   };
 
   const handleSimulateCooldown = (id: string) => {
+    if (bridge.mode === 'tauri') {
+      pushMessage('ceo', '真实内核模式下不支持本地模拟限流切换');
+      return;
+    }
     setEndpoints((prev) =>
       prev.map((ep) => {
         if (ep.id !== id) return ep;
@@ -897,19 +951,41 @@ export function useWorkbenchActions({
   };
 
   const handleChangeStrategy = (poolId: string, strategy: RoutingStrategy) => {
+    const previous = poolStrategies[poolId];
     setPoolStrategies((prev) => ({ ...prev, [poolId]: strategy }));
+    if (bridge.mode !== 'tauri') return;
+
+    void setPoolStrategy(poolId, strategy)
+      .then((saved) => {
+        setPoolStrategies((prev) => ({ ...prev, ...saved }));
+      })
+      .catch((err) => {
+        setPoolStrategies((prev) => {
+          const next = { ...prev };
+          if (previous) next[poolId] = previous;
+          else delete next[poolId];
+          return next;
+        });
+        pushMessage('ceo', `保存池策略 ${poolId} 失败: ${formatBridgeError(err)}`);
+      });
   };
 
-  const handleAddEndpoint = (baseUrl: string, modelName: string) => {
+  const handleAddEndpoint = (
+    baseUrl: string,
+    modelName: string,
+    options?: { protocol?: LlmProtocol; poolId?: string },
+  ) => {
+    const protocol = options?.protocol ?? 'openai_completions';
+    const poolId = options?.poolId?.trim() || 'pool_api_sticky';
     const req: UpsertPoolEndpointRequest = {
       id: `ep_custom_${Date.now().toString().slice(-4)}`,
-      pool_id: 'pool_api_sticky',
+      pool_id: poolId,
       endpoint_kind: {
         kind: 'llm_api',
-        protocol: 'openai_completions',
+        protocol,
         base_url: baseUrl,
       },
-      credential_ref: 'keychain:meridian/custom',
+      credential_ref: `keychain:meridian/${poolId}`,
       models: [modelName],
       weight: 80,
       max_concurrency: 4,
@@ -920,10 +996,7 @@ export function useWorkbenchActions({
         setEndpoints((prev) => [...prev, saved]);
       })
       .catch((err) => {
-        pushMessage(
-          'ceo',
-          `添加端点失败: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        pushMessage('ceo', `添加端点失败: ${formatBridgeError(err)}`);
       });
   };
 
@@ -940,10 +1013,7 @@ export function useWorkbenchActions({
         prev[saved.pool_id] ? prev : { ...prev, [saved.pool_id]: 'sticky_priority' },
       );
     } catch (err) {
-      pushMessage(
-        'ceo',
-        `注册 CLI 驱动 ${request.pool_id} 失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushMessage('ceo', `注册 CLI 驱动 ${request.pool_id} 失败: ${formatBridgeError(err)}`);
     }
   };
 

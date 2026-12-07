@@ -7,6 +7,7 @@ import type {
   CliAuthMode,
   CliDriverPreset,
   CliProtocol,
+  LlmProtocol,
   PoolEndpoint,
   RoutingStrategy,
 } from '../../contracts/os.ts';
@@ -27,12 +28,24 @@ export interface EnginesStageProps {
   endpoints: PoolEndpoint[];
   strategies: Record<string, RoutingStrategy>;
   cliPresets?: CliDriverPreset[];
+  kernelConnected?: boolean;
   onToggleEndpoint: (id: string) => void;
   onSimulateCooldown: (id: string) => void;
   onChangeStrategy: (poolId: string, strategy: RoutingStrategy) => void;
-  onAddEndpoint: (baseUrl: string, model: string) => void;
+  onAddEndpoint: (
+    baseUrl: string,
+    model: string,
+    options?: { protocol?: LlmProtocol; poolId?: string },
+  ) => void;
   onAddCliEndpoint?: (request: UpsertPoolEndpointRequest) => Promise<void> | void;
 }
+
+const LLM_PROTOCOL_OPTIONS: readonly { value: LlmProtocol; label: string }[] = [
+  { value: 'openai_completions', label: 'OpenAI Chat Completions' },
+  { value: 'openai_responses', label: 'OpenAI Responses' },
+  { value: 'anthropic_messages', label: 'Anthropic Messages' },
+  { value: 'google_generative_ai', label: 'Google Gemini API' },
+];
 
 type EndpointFilter = 'all' | 'enabled' | 'disabled' | 'cooling';
 
@@ -51,6 +64,7 @@ export function EnginesStage({
   endpoints,
   strategies,
   cliPresets,
+  kernelConnected = false,
   onToggleEndpoint,
   onSimulateCooldown,
   onChangeStrategy,
@@ -61,6 +75,8 @@ export function EnginesStage({
   const [addMode, setAddMode] = useState<'api' | 'cli'>('api');
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
+  const [apiProtocol, setApiProtocol] = useState<LlmProtocol>('openai_completions');
+  const [apiPoolId, setApiPoolId] = useState('pool_api_sticky');
 
   const [filter, setFilter] = useState<EndpointFilter>('all');
   const [query, setQuery] = useState('');
@@ -113,6 +129,14 @@ export function EnginesStage({
     return { endpointsByPool: grouped, enabledCount: enabled, coolingCount: cooling };
   }, [endpoints, filter, query]);
 
+  const apiPoolOptions = useMemo(() => {
+    const ids = new Set<string>(['pool_api_sticky']);
+    for (const ep of endpoints) {
+      if (ep.pool_id) ids.add(ep.pool_id);
+    }
+    return [...ids].map((value) => ({ value, label: humanizePoolId(value) }));
+  }, [endpoints]);
+
   const selectPreset = (pillId: string) => {
     const pill = CLI_PILL_SPECS.find((p) => p.id === pillId);
     if (!pill) return;
@@ -131,7 +155,10 @@ export function EnginesStage({
 
   const submit = () => {
     if (!baseUrl.trim() || !model.trim()) return;
-    onAddEndpoint(baseUrl.trim(), model.trim());
+    onAddEndpoint(baseUrl.trim(), model.trim(), {
+      protocol: apiProtocol,
+      poolId: apiPoolId.trim() || 'pool_api_sticky',
+    });
     setBaseUrl('');
     setModel('');
     setAddOpen(false);
@@ -245,6 +272,18 @@ export function EnginesStage({
                       value={model}
                       onChange={(e) => setModel(e.target.value)}
                       style={{ flex: '0 1 140px' }}
+                    />
+                    <DarkroomSelect
+                      ariaLabel="接口协议"
+                      value={apiProtocol}
+                      options={[...LLM_PROTOCOL_OPTIONS]}
+                      onChange={(value) => setApiProtocol(value as LlmProtocol)}
+                    />
+                    <DarkroomSelect
+                      ariaLabel="目标引擎池"
+                      value={apiPoolId}
+                      options={apiPoolOptions}
+                      onChange={setApiPoolId}
                     />
                     <button
                       type="button"
@@ -463,13 +502,15 @@ export function EnginesStage({
                         >
                           {ep.enabled ? '停用' : '启用'}
                         </button>
-                        <button
-                          type="button"
-                          className="quiet-btn"
-                          onClick={() => onSimulateCooldown(ep.id)}
-                        >
-                          {cooling ? '恢复线路' : '测试限流切换'}
-                        </button>
+                        {!kernelConnected && (
+                          <button
+                            type="button"
+                            className="quiet-btn"
+                            onClick={() => onSimulateCooldown(ep.id)}
+                          >
+                            {cooling ? '恢复线路' : '测试限流切换'}
+                          </button>
+                        )}
                       </div>
                     </div>
                   );

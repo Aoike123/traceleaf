@@ -3,8 +3,12 @@
  * Enforces Exit Gate #3 (strict output_tokens vs reasoning_tokens separation)
  * and prevents company-wide totals from leaking into session metrics.
  */
-import type { ContextBreakdown, LlmCallTelemetry } from '../../contracts/os.ts';
-import type { ModelSpeedFixture, TokenRowFixture } from '../workspace-fixtures.ts';
+import type {
+  ContextBreakdown,
+  LlmCallTelemetry,
+  ModelSpeedFixture,
+  TokenRowFixture,
+} from '../../contracts/os.ts';
 import { dedupeLlmCalls } from './telemetry-history.ts';
 import type {
   TauriCostMetrics,

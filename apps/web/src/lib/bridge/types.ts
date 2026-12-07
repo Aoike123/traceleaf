@@ -3,11 +3,15 @@
  * shared across the Meridian bridge layer.
  */
 import type {
+  ApprovalCardFixture,
   AttentionKind,
   ContextBreakdown,
   EndpointKind,
   ExecutionTrack,
+  HistoryFixture,
+  HistoryPeriodId,
   LlmCallTelemetry,
+  OverviewFixture,
   PoolEndpoint,
   QuotaCycleSnapshot,
   RoleRoute,
@@ -15,12 +19,6 @@ import type {
 } from '../../contracts/os.ts';
 
 export type { CliDriverPreset } from '../../contracts/os.ts';
-import type {
-  ApprovalCardFixture,
-  HistoryFixture,
-  HistoryPeriodId,
-  OverviewFixture,
-} from '../workspace-fixtures.ts';
 
 declare global {
   interface Window {
@@ -40,7 +38,8 @@ export interface RuntimeBridgeInfo {
 export type KernelEventName =
   | 'os://attention-updated'
   | 'os://telemetry-updated'
-  | 'os://runtime-event';
+  | 'os://runtime-event'
+  | 'os://runtime-lagged';
 
 export interface StudioManifest {
   id: string;

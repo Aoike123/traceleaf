@@ -2,8 +2,7 @@
  * History telemetry view-model builder for Tauri mode.
  * Computes company totals, per-model input/cache/output/reasoning shares, and per-thread costs in O(n).
  */
-import type { LlmCallTelemetry } from '../../contracts/os.ts';
-import type { HistoryModelRow } from '../workspace-fixtures.ts';
+import type { HistoryModelRow, LlmCallTelemetry } from '../../contracts/os.ts';
 import {
   EMPTY_TELEMETRY_OVERVIEW,
   type TauriHistoryFixture,

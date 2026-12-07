@@ -1,4 +1,5 @@
-export type StudioId = 'video' | 'code';
+export type KnownStudioId = 'video' | 'code';
+export type StudioId = KnownStudioId | (string & {});
 
 export type NavSection = StudioId | 'pools' | 'cfo' | 'sop';
 
@@ -666,4 +667,109 @@ export interface LiveSessionViewData {
   source: 'codex' | 'dsh' | 'team';
   elapsed: string;
   status: 'running' | 'review';
+}
+
+export interface BrowserCaptureResult {
+  summary: string;
+  image_path: string;
+  url: string;
+  width: number;
+  height: number;
+}
+
+export interface ApprovalCardFixture {
+  id: string;
+  title: string;
+  waitedLabel: string;
+  department: string;
+  reason: string;
+  command: string;
+  primaryLabel: string;
+  primarySpace: SpaceId;
+  secondaryLabel: string;
+}
+
+export interface TokenRowFixture {
+  id: string;
+  label: string;
+  tokens: number;
+  share: number;
+  color: string;
+  shape: 'dot' | 'square' | 'ring';
+  group: 0 | 1 | 2;
+}
+
+export interface ModelSpeedFixture {
+  id: string;
+  model: string;
+  tokPerSec: number;
+  ttftSec: number;
+  calls: number;
+  outputTokens: number;
+  reasoningTokens: number | null;
+}
+
+export interface OverviewFixture {
+  modelLabel: string;
+  contextWindow: number;
+  usedTokens: number;
+  requestBudget: number;
+  budgetUsedPct: number;
+  callCount: number;
+  streamTokPerSec: number;
+  avgTokPerSec: number;
+  medianTokPerSec: number;
+  endToEndTokPerSec: number;
+  ttftSec: number;
+  cacheHitPct: number;
+  trend: number[];
+  sessionTokens: number;
+  sessionCostUsd: number;
+  weeklyQuotaPct: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  tokenRows: TokenRowFixture[];
+  modelSpeeds: ModelSpeedFixture[];
+}
+
+export type HistoryPeriodId = 'today' | '7d' | '30d' | 'all';
+
+export interface HistoryModelRow {
+  id: string;
+  model: string;
+  tokens: number;
+  weeklyQuotaPct: number;
+  costUsd: number;
+  inputPct: number;
+  cachePct: number;
+  outputPct: number;
+  reasoningPct: number;
+}
+
+export interface HistoryFixture {
+  periods: Record<
+    HistoryPeriodId,
+    {
+      tokens: number;
+      conversations: number;
+      inputTokens: number;
+      outputTokens: number;
+      reasoningTokens: number;
+      cacheReadTokens: number;
+      calls: number;
+      costUsd: number;
+      weeklyQuotaPct: number;
+      poolQuota: Array<{ label: string; pct: number }>;
+      activeDays: number;
+    }
+  >;
+  heat: {
+    weekdays: string[];
+    weeks: string[];
+    levels: number[][];
+  };
+  models: HistoryModelRow[];
+  sessionList: Array<{ id: string; title: string; meta: string; tokens: number; costUsd: number }>;
 }

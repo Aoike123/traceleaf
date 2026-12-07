@@ -5,7 +5,7 @@
  * - In-Thread Browser Collaboration Session (`get_browser_session`, `navigate/takeover/resume/capture/approval`)
  * - Session Cleanup (`list_cleanup_candidates`, `execute_session_cleanup`) & Quota Cycle Drill (`get_quota_cycle_drill`)
  */
-import type { MethodVersion, StudioId, UnifiedMethod } from '../../contracts/os.ts';
+import type { BrowserCaptureResult, MethodVersion, StudioId, UnifiedMethod } from '../../contracts/os.ts';
 import { loadCodeWorkspacesSeed, loadShellTelemetrySeed, loadVideoWorkspacesSeed } from '../external-seeds.ts';
 import { getPreviewSession, invokeKernel } from './core.ts';
 
@@ -578,14 +578,20 @@ export function browserResume(threadId: string): Promise<BrowserSessionSnapshot>
   });
 }
 
-export function browserCaptureToThread(threadId: string): Promise<string> {
-  return invokeKernel<string>(
+export function browserCaptureToThread(threadId: string): Promise<BrowserCaptureResult> {
+  return invokeKernel<BrowserCaptureResult>(
     'browser_capture_to_thread',
     { threadId },
     () => {
       const prev = previewBrowserSession(threadId);
       if (!prev.frame_data_url?.trim()) throw new Error('浏览器尚无可截取的画面');
-      return `网页画面（${prev.url}，${prev.frame_width}×${prev.frame_height}）`;
+      return {
+        summary: `网页画面（${prev.url}，${prev.frame_width}×${prev.frame_height}）`,
+        image_path: `preview://browser/${threadId}/${Date.now()}.png`,
+        url: prev.url,
+        width: prev.frame_width,
+        height: prev.frame_height,
+      };
     },
   );
 }

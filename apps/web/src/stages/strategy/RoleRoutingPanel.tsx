@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
-import type { RoleRoute } from '../../contracts/os.ts';
-import { detectBridgeMode, listRoleRoutes } from '../../lib/bridge.ts';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { RoleRoute, StudioId } from '../../contracts/os.ts';
+import { detectBridgeMode, formatBridgeError, listRoleRoutes } from '../../lib/bridge.ts';
 import { humanizePoolId, humanizeRoleId, humanizeTier } from '../../lib/humanize.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import type { StrategyStageProps } from './StrategyStage.tsx';
@@ -9,6 +9,35 @@ type RoutingProps = Pick<
   StrategyStageProps, 'profiles' | 'routes' | 'roles' | 'poolOptions' | 'onChangeRoute' | 'onChange' | 'error'
 >;
 type DraftRoutes = Record<string, string>;
+
+interface RouteRow {
+  key: string;
+  roleId: string;
+  studioId: StudioId;
+  title: string;
+  committed?: RoleRoute;
+}
+
+function routeKey(studioId: StudioId, roleId: string): string {
+  return `${studioId}:${roleId}`;
+}
+
+function inferStudioForRole(roleId: string): StudioId {
+  return roleId === 'video_director' ||
+    roleId === 'voice_actor' ||
+    roleId === 'voice_worker' ||
+    roleId === 'writer' ||
+    roleId === 'media_producer' ||
+    roleId.startsWith('video')
+    ? 'video'
+    : 'code';
+}
+
+function humanizeStudioLabel(studioId: StudioId): string {
+  if (studioId === 'video') return '视频工坊';
+  if (studioId === 'code') return '代码工坊';
+  return studioId;
+}
 
 export function RoleRoutingPanel({
   profiles, routes, roles, poolOptions, onChangeRoute, onChange, error,
@@ -26,26 +55,62 @@ export function RoleRoutingPanel({
     let active = true;
     void listRoleRoutes().then((records) => {
       if (active) setSavedRoutes((current) => current ?? records);
-    }).catch(() => {
-      if (active) setMessage({ text: '无法读取全局角色路由', failed: true });
+    }).catch((err) => {
+      if (active) setMessage({ text: `无法读取全局角色路由: ${formatBridgeError(err)}`, failed: true });
     });
     return () => { active = false; };
   }, [desktop]);
 
   const committedRoutes = savedRoutes ?? routes;
-  const routeByRole = new Map<string, RoleRoute>();
-  for (const route of committedRoutes) {
-    if (!routeByRole.has(route.role_id)) routeByRole.set(route.role_id, route);
-  }
-  const titles = new Map(roles.map(({ roleId, title }) => [roleId, title]));
-  for (const roleId of routeByRole.keys()) {
-    if (!titles.has(roleId)) titles.set(roleId, humanizeRoleId(roleId));
-  }
-  for (const profile of profiles) {
-    for (const binding of profile.bindings) {
-      if (!titles.has(binding.role_id)) titles.set(binding.role_id, humanizeRoleId(binding.role_id));
+  const { rows, rowByKey, rowsByRole, duplicateRoles } = useMemo(() => {
+    const titleByRole = new Map(roles.map(({ roleId, title }) => [roleId, title]));
+    const collected = new Map<string, RouteRow>();
+    const byRole = new Map<string, RouteRow[]>();
+    const pushRow = (studioId: StudioId, roleId: string, committed?: RoleRoute) => {
+      const key = routeKey(studioId, roleId);
+      const existing = collected.get(key);
+      if (existing) {
+        if (committed && !existing.committed) existing.committed = committed;
+        return;
+      }
+      const row: RouteRow = {
+        key,
+        roleId,
+        studioId,
+        title: titleByRole.get(roleId) ?? humanizeRoleId(roleId),
+        committed,
+      };
+      collected.set(key, row);
+      const list = byRole.get(roleId);
+      if (list) list.push(row);
+      else byRole.set(roleId, [row]);
+    };
+
+    for (const route of committedRoutes) {
+      pushRow(route.studio_id, route.role_id, route);
     }
-  }
+    for (const { roleId } of roles) {
+      if (!byRole.has(roleId)) pushRow(inferStudioForRole(roleId), roleId);
+    }
+    for (const profile of profiles) {
+      for (const binding of profile.bindings) {
+        if (!byRole.has(binding.role_id)) pushRow(inferStudioForRole(binding.role_id), binding.role_id);
+      }
+    }
+
+    const rowList = [...collected.values()];
+    const multiStudioRoles = new Set<string>();
+    for (const [roleId, list] of byRole) {
+      if (list.length > 1) multiStudioRoles.add(roleId);
+    }
+    return {
+      rows: rowList,
+      rowByKey: collected,
+      rowsByRole: byRole,
+      duplicateRoles: multiStudioRoles,
+    };
+  }, [committedRoutes, profiles, roles]);
+
   const tierBindings = new Map(
     profiles.find((profile) => profile.id === tier)?.bindings.map((binding) => [binding.role_id, binding]),
   );
@@ -64,9 +129,9 @@ export function RoleRoutingPanel({
     setMessage(undefined);
     setDraft((current) => {
       const next = { ...current };
-      for (const [roleId, poolId] of Object.entries(changes)) {
-        if (routeByRole.get(roleId)?.primary_pool_id === poolId) delete next[roleId];
-        else next[roleId] = poolId;
+      for (const [key, poolId] of Object.entries(changes)) {
+        if (rowByKey.get(key)?.committed?.primary_pool_id === poolId) delete next[key];
+        else next[key] = poolId;
       }
       return next;
     });
@@ -76,9 +141,14 @@ export function RoleRoutingPanel({
     setTier(value);
     const profile = profiles.find((item) => item.id === value);
     if (!profile) return;
-    editRoutes(Object.fromEntries(profile.bindings
-      .filter((binding) => binding.primary_pool_id)
-      .map((binding) => [binding.role_id, binding.primary_pool_id])));
+    const changes: DraftRoutes = {};
+    for (const binding of profile.bindings) {
+      if (!binding.primary_pool_id) continue;
+      for (const row of rowsByRole.get(binding.role_id) ?? []) {
+        changes[row.key] = binding.primary_pool_id;
+      }
+    }
+    editRoutes(changes);
   };
 
   const apply = async () => {
@@ -88,35 +158,31 @@ export function RoleRoutingPanel({
     setMessage(undefined);
     try {
       const entries = Object.entries(draft);
-      const results = await Promise.allSettled(entries.map(async ([roleId, poolId]) => onChangeRoute(roleId, poolId)));
-      const applied = new Set(
-        entries.filter((_, index) => results[index]?.status === 'fulfilled').map(([roleId]) => roleId),
+      const results = await Promise.allSettled(
+        entries.map(async ([key, poolId]) => {
+          const row = rowByKey.get(key);
+          if (!row) return;
+          await onChangeRoute(row.roleId, poolId, row.studioId);
+        }),
       );
-      // The desktop router dispatches route writes without returning their promises.
+      const applied = new Set(
+        entries.filter((_, index) => results[index]?.status === 'fulfilled').map(([key]) => key),
+      );
       if (desktop && applied.size > 0) {
-        let confirmed: RoleRoute[] = [];
-        for (let attempt = 0; attempt < 10; attempt += 1) {
-          confirmed = await listRoleRoutes();
-          const matches = entries.filter(([roleId, poolId]) => applied.has(roleId) &&
-            confirmed.find((route) => route.role_id === roleId)?.primary_pool_id === poolId);
-          if (matches.length === applied.size || attempt === 9) {
-            const accepted = new Set(matches.map(([roleId]) => roleId));
-            for (const roleId of applied) {
-              if (!accepted.has(roleId)) applied.delete(roleId);
-            }
-            break;
-          }
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+        try {
+          const confirmed = await listRoleRoutes();
+          setSavedRoutes(confirmed);
+        } catch {
+          // Persisted writes succeeded above; keep parent optimistic route state if reload fails.
         }
-        setSavedRoutes(confirmed);
       }
-      setDraft(Object.fromEntries(entries.filter(([roleId]) => !applied.has(roleId))));
+      setDraft(Object.fromEntries(entries.filter(([key]) => !applied.has(key))));
       if (applied.size > 0) onChange();
       setMessage(applied.size === entries.length
         ? { text: '已应用到全局', failed: false }
         : { text: '部分路由尚未确认保存，可重试剩余草稿', failed: true });
-    } catch {
-      setMessage({ text: '暂时无法确认保存结果，草稿已保留', failed: true });
+    } catch (err) {
+      setMessage({ text: `暂时无法确认保存结果，草稿已保留: ${formatBridgeError(err)}`, failed: true });
     } finally {
       applying.current = false;
       setSaving(false);
@@ -157,28 +223,33 @@ export function RoleRoutingPanel({
           onChange={loadTier}
         />
       </div>
-      {titles.size === 0 && <p className="dim">暂无可分配的角色</p>}
-      {titles.size > 0 && (
+      {rows.length === 0 && <p className="dim">暂无可分配的角色</p>}
+      {rows.length > 0 && (
         <section aria-label="角色路由" className="settings-group">
-          {[...titles].map(([roleId, title]) => {
-            const committed = routeByRole.get(roleId);
-            const primary = draft[roleId] ?? committed?.primary_pool_id ?? '';
-            const model = tierBindings.get(roleId)?.model;
+          {rows.map((row) => {
+            const committed = row.committed;
+            const primary = draft[row.key] ?? committed?.primary_pool_id ?? '';
+            const model = tierBindings.get(row.roleId)?.model;
             const fallback = committed?.fallback_pool_ids.filter((pool) => pool !== primary);
+            const showStudioBadge = duplicateRoles.has(row.roleId);
+            const studioLabel = humanizeStudioLabel(row.studioId);
             return (
-              <div className="ops-line" key={roleId}>
+              <div className="ops-line" key={row.key}>
                 <div style={{ display: 'grid', gap: 2 }}>
-                  <span>{title}</span>
+                  <span>
+                    {row.title}
+                    {showStudioBadge && <small className="dim"> · {studioLabel}</small>}
+                  </span>
                   {model && <small className="dim">档位参考模型 · {model}</small>}
                   {fallback?.length ? <small className="dim">备用 · {fallback.map(humanizePoolId).join(' → ')}</small> : null}
                 </div>
                 <DarkroomSelect
-                  ariaLabel={`${title}的主引擎池`}
+                  ariaLabel={`${row.title}${showStudioBadge ? ` (${studioLabel})` : ''}的主引擎池`}
                   value={primary}
                   placeholder="选择主引擎池"
                   options={options}
                   disabled={saving || options.length === 0}
-                  onChange={(poolId) => editRoutes({ [roleId]: poolId })}
+                  onChange={(poolId) => editRoutes({ [row.key]: poolId })}
                 />
               </div>
             );
