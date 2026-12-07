@@ -110,7 +110,7 @@ export function LivePane({
 
   return (
     <>
-      <div className="seg is-3col live-seg" style={{ marginBottom: 8 }}>
+      <div className="seg is-3col live-seg" role="tablist" aria-label="实时范围" style={{ marginBottom: 8 }}>
         {(
           [
             ['session', '本会话'],
@@ -121,6 +121,7 @@ export function LivePane({
           <button
             key={id}
             type="button"
+            role="tab"
             className="seg-btn"
             aria-selected={scope === id}
             onClick={() => setScope(id)}
@@ -140,7 +141,7 @@ export function LivePane({
         <span>共 {visible.length} 个会话</span>
       </div>
       <div className="filter-row">
-        <div className="period-bar">
+        <div className="period-bar" role="group" aria-label="来源筛选">
           {(
             [
               ['all', '全部'],
@@ -153,7 +154,7 @@ export function LivePane({
               key={id}
               type="button"
               className="pill"
-              aria-selected={source === id}
+              aria-pressed={source === id}
               onClick={() => setSource(id)}
             >
               {label}
@@ -163,7 +164,7 @@ export function LivePane({
         <button
           type="button"
           className="btn-xs"
-          style={{ height: 22 }}
+          style={{ minHeight: 24 }}
           onClick={() => {
             setStoppedIds([]);
             setConfirmStopId(null);
@@ -289,7 +290,7 @@ export function LivePane({
                       key={leafId}
                       type="button"
                       className="pill"
-                      aria-selected={s.activeLeafId === leafId}
+                      aria-pressed={s.activeLeafId === leafId}
                       onClick={() => onSwitchBranch(s.id, leafId)}
                       title={`切换至分支 #${idx + 1}`}
                     >

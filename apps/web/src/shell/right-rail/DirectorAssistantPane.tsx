@@ -474,6 +474,7 @@ export function AssistantPane({
         )}
         <textarea
           className="composer-input"
+          aria-label="向导演助手发送指令"
           rows={2}
           value={draft}
           placeholder={

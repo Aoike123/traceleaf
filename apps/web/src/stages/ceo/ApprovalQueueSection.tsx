@@ -75,7 +75,7 @@ export function ApprovalQueueSection({
               key={id}
               type="button"
               className="pill"
-              aria-selected={deptFilter === id}
+              aria-pressed={deptFilter === id}
               onClick={() => setDeptFilter(id)}
             >
               {label}
@@ -85,7 +85,7 @@ export function ApprovalQueueSection({
             <button
               type="button"
               className="pill"
-              aria-selected={approvalFilter === 'pending'}
+              aria-pressed={approvalFilter === 'pending'}
               onClick={() =>
                 setApprovalFilter((prev) => (prev === 'pending' ? 'all' : 'pending'))
               }

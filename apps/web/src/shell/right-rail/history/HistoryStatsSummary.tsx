@@ -33,13 +33,13 @@ export function HistoryStatsSummary({
           alignItems: 'center',
         }}
       >
-        <div className="period-bar">
+        <div className="period-bar" role="group" aria-label="统计周期">
           {PERIOD_OPTIONS.map(([id, label]) => (
             <button
               key={id}
               type="button"
               className="pill"
-              aria-selected={period === id}
+              aria-pressed={period === id}
               onClick={() => onChangePeriod(id)}
             >
               {label}

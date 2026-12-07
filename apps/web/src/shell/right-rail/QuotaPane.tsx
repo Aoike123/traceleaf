@@ -202,13 +202,13 @@ export function QuotaPane({ data }: QuotaPaneProps) {
           </div>
         ) : (
           <>
-            <div className="scheme-pills">
+            <div className="scheme-pills" role="group" aria-label="账号切换">
               {data.accounts.map((a) => (
                 <button
                   key={a.id}
                   type="button"
                   className="scheme-pill"
-                  aria-selected={a.id === account.id}
+                  aria-pressed={a.id === account.id}
                   onClick={() => setAccountId(a.id)}
                 >
                   <span className={`sdot is-${a.dot}`} aria-hidden="true" />
@@ -234,18 +234,15 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                   <button
                     type="button"
                     className="wake-toggle"
+                    role="switch"
+                    aria-checked={!!autoWake[pool.id]}
+                    aria-label={`${pool.label} 自动唤醒`}
                     onClick={() =>
                       setAutoWake((prev) => ({ ...prev, [pool.id]: !prev[pool.id] }))
                     }
-                    aria-pressed={!!autoWake[pool.id]}
                   >
                     自动唤醒
-                    <span
-                      className="switch-track"
-                      role="switch"
-                      aria-checked={!!autoWake[pool.id]}
-                      aria-label={`${pool.label} 自动唤醒`}
-                    />
+                    <span className="switch-track" aria-hidden="true" />
                   </button>
                 </div>
                 {pool.limits.map((limit) => {
@@ -297,7 +294,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
       <section className="lens-sec">
         <div className="lens-h2">
           <span style={{ color: 'var(--fg)', fontWeight: 500 }}>每周花费趋势</span>
-          <div className="period-bar">
+          <div className="period-bar" role="group" aria-label="周期范围">
             {(
               [
                 ['month', '本月'],
@@ -309,7 +306,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                 key={id}
                 type="button"
                 className="pill"
-                aria-selected={cycleRange === id}
+                aria-pressed={cycleRange === id}
                 onClick={() => {
                   setCycleRange(id);
                   setDrillColumnId(null);
@@ -496,6 +493,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                       type="button"
                       key={segment.id}
                       className={`seg-bar ${segment.surge ? 'is-surge' : ''} ${selectedSegId === segment.id ? 'is-selected' : ''}`}
+                      aria-label={`${segmentLabel(segment.kind)} ${formatCompact(segment.used_delta)} tokens`}
                       style={{
                         height: `${Math.max(2, Math.min(66, segment.height_px))}px`,
                         background: segmentColor(segment.kind),
@@ -545,6 +543,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                       type="button"
                       key={seg.id}
                       className={`seg-bar ${seg.surge ? 'is-surge' : ''} ${selectedSegId === seg.id ? 'is-selected' : ''}`}
+                      aria-label={`分段 ${seg.id}`}
                       style={{ height: `${seg.heightPx}px` }}
                       onClick={() => setSelectedSegId(seg.id)}
                     />

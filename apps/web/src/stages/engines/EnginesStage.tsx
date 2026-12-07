@@ -236,7 +236,7 @@ export function EnginesStage({
                   key={id}
                   type="button"
                   className="pill"
-                  aria-selected={filter === id}
+                  aria-pressed={filter === id}
                   onClick={() => setFilter(id)}
                 >
                   {label}

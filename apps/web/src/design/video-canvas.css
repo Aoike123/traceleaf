@@ -945,9 +945,25 @@
 
 .vw-pin {
   position: absolute;
+  width: calc(26px / var(--k, 1));
+  height: calc(26px / var(--k, 1));
+  min-width: 24px;
+  min-height: 24px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: var(--vw-z-canvas-ui);
+}
+
+.vw-pin-dot {
   width: 20px;
   height: 20px;
-  margin: -10px 0 0 -10px;
   border-radius: 50%;
   background: var(--vw-sel);
   color: var(--vw-sel-fg);
@@ -957,29 +973,27 @@
   justify-content: center;
   font-size: var(--vw-fs-4);
   font-weight: var(--vw-fw-bold);
-  cursor: pointer;
-  z-index: var(--vw-z-canvas-ui);
 }
 
-.vw-pin.is-done {
+.vw-pin.is-done .vw-pin-dot {
   background: var(--vw-ok);
 }
 
-.vw-pin.is-sel {
+.vw-pin.is-sel .vw-pin-dot {
   box-shadow: 0 0 0 2px rgba(229, 154, 56, 0.5);
 }
 
-.vw-pin.is-layer-director {
+.vw-pin.is-layer-director .vw-pin-dot {
   background: var(--accent);
   color: var(--accent-fg);
 }
 
-.vw-pin.is-layer-camera {
+.vw-pin.is-layer-camera .vw-pin-dot {
   background: var(--ok);
   color: var(--accent-fg);
 }
 
-.vw-pin.is-layer-audio {
+.vw-pin.is-layer-audio .vw-pin-dot {
   background: var(--accent-bright);
   color: var(--accent-fg);
 }

@@ -1,4 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../app/contexts/ShellNavigationContext.tsx';
 import type {
   CodeDiffFile,
   MethodVersion,
@@ -69,7 +73,28 @@ export function CodeDockPanels({
   onRunShell,
 }: CodeDockPanelsProps) {
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
+  const [diffMenu, setDiffMenu] = useState<{ x: number; y: number; diff: CodeDiffFile } | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
   const lastPty = ptyHistory.at(-1);
+
+  useEscapeLayer(2, Boolean(diffMenu), () => {
+    setDiffMenu(null);
+    return true;
+  });
+
+  useEffect(() => {
+    if (!diffMenu) return;
+    const close = () => setDiffMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (!hasShellNav && e.key === 'Escape') setDiffMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [diffMenu, hasShellNav]);
 
   return (
     <>
@@ -115,6 +140,11 @@ export function CodeDockPanels({
               <div
                 className={`diff-box ${reverted ? 'is-reverted' : ''} ${collapsed ? 'is-collapsed' : ''}`}
                 key={diff.file_path}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDiffMenu({ x: e.clientX, y: e.clientY, diff });
+                }}
               >
                 <div className="diff-head">
                   <button
@@ -303,6 +333,55 @@ export function CodeDockPanels({
           </div>
         )}
       </div>
+      {diffMenu && (
+        <div
+          className="vw-context-menu"
+          role="menu"
+          style={{
+            left: Math.min(diffMenu.x, window.innerWidth - 180),
+            top: Math.min(diffMenu.y, window.innerHeight - 130),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="vw-context-menu-item"
+            onClick={() => {
+              const fp = diffMenu.diff.file_path;
+              setDiffMenu(null);
+              onInspectFile(fp);
+            }}
+          >
+            查看完整文件
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="vw-context-menu-item"
+            onClick={() => {
+              void navigator.clipboard?.writeText(diffMenu.diff.file_path);
+              setDiffMenu(null);
+            }}
+          >
+            复制相对路径
+          </button>
+          {diffMenu.diff.status !== 'reverted' && (
+            <button
+              type="button"
+              role="menuitem"
+              className="vw-context-menu-item is-danger"
+              onClick={() => {
+                const fp = diffMenu.diff.file_path;
+                setDiffMenu(null);
+                setConfirmRevertPath(fp);
+              }}
+            >
+              还原此文件
+            </button>
+          )}
+        </div>
+      )}
     </>
   );
 }

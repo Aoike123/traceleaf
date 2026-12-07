@@ -45,9 +45,9 @@ export function CanvasNodeCard({
   return (
     <div
       tabIndex={0}
-      role="button"
+      role="group"
       aria-label={`${node.label}（${VIDEO_NODE_KIND_META[node.kind].label}）`}
-      aria-pressed={selected}
+      data-selected={selected ? 'true' : 'false'}
       className={`vw-node${selected ? ' is-sel' : ''}${stale ? ' is-stale' : ''}${reading ? ' is-reading' : ''}`}
       style={{ left: node.x, top: node.y, width: node.w, height: node.h }}
       onMouseEnter={onMouseEnter}

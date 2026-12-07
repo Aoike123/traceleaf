@@ -286,13 +286,13 @@ export function HistoryCleanupSubview({
       />
 
       <div className="filter-row" style={{ justifyContent: 'flex-start', flexWrap: 'wrap' }}>
-        <div className="period-bar">
+        <div className="period-bar" role="group" aria-label="按时间筛选">
           {CLEANUP_AGE_FILTERS.map((filter) => (
             <button
               key={filter.id}
               type="button"
               className="pill"
-              aria-selected={ageFilter === filter.id}
+              aria-pressed={ageFilter === filter.id}
               onClick={() => setAgeFilter(filter.id)}
             >
               {filter.label}
@@ -302,7 +302,7 @@ export function HistoryCleanupSubview({
         <button
           type="button"
           className="pill"
-          aria-selected={keepRecent}
+          aria-pressed={keepRecent}
           onClick={() => setKeepRecent((prev) => !prev)}
           title={`保留最近 ${CLEANUP_KEEP_RECENT} 条会话不参与清理`}
         >

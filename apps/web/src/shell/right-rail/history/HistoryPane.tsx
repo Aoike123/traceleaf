@@ -85,7 +85,7 @@ export function HistoryPane({
   return (
     <>
       <section className="lens-sec is-first">
-        <div className="seg is-4col history-seg">
+        <div className="seg is-4col history-seg" role="tablist" aria-label="历史视图">
           {(
             [
               ['totals', '按总量'],
@@ -97,6 +97,7 @@ export function HistoryPane({
             <button
               key={id}
               type="button"
+              role="tab"
               className="seg-btn"
               aria-selected={view === id}
               onClick={() => setView(id)}

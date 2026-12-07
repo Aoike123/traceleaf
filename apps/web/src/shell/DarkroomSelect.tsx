@@ -98,7 +98,7 @@ export function DarkroomSelect({
         ref={btnRef}
         type="button"
         className="dk-select-btn"
-        aria-label={ariaLabel}
+        aria-label={ariaLabel ? `${ariaLabel}：${active?.label ?? placeholder}` : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listId}

@@ -223,8 +223,8 @@ export function CommandPalette() {
           <ZoomIcon size={14} />
           <input
             ref={inputRef}
-            autoFocus
             value={query}
+            aria-label={t(wb.lang, 'palette.placeholder')}
             placeholder={t(wb.lang, 'palette.placeholder')}
             onChange={(e) => {
               setQuery(e.target.value);

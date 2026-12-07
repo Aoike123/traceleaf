@@ -64,7 +64,7 @@ export function CanvasAnnotations({
               onSelectComment(isSel ? null : cm.id, { x: e.clientX + 12, y: e.clientY + 12 });
             }}
           >
-            {index + 1}
+            <span className="vw-pin-dot">{index + 1}</span>
           </button>
         );
       })}

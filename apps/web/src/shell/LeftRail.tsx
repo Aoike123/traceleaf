@@ -159,7 +159,7 @@ export function LeftRail({
         className={`nav-item ${activeSpace === spaceId ? 'is-active' : ''}`}
         onClick={() => onSelectSpace(spaceId)}
         title={label}
-        aria-label={label}
+        aria-label={compact ? label : undefined}
         aria-current={activeSpace === spaceId ? 'page' : undefined}
       >
         {navIcon(spaceId)}
@@ -244,6 +244,7 @@ export function LeftRail({
                 });
               }}
               title={`${project.label}（进入 D65 画布）`}
+              aria-label={compact ? project.label : undefined}
             >
               {project.id === 'ai-brief-main' ? <ClapperIcon /> : <PlayFrameIcon />}
               <span className="nav-lbl ellipsis">{project.label}</span>

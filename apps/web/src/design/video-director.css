@@ -163,12 +163,13 @@
 
 .vw-dir-vctl {
   flex: none;
-  height: 40px;
-  padding: 0 12px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  min-height: 40px;
+  padding: 5px 12px;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 6px 10px;
   background: var(--vw-panel);
   border-bottom: 1px solid var(--vw-line);
 }

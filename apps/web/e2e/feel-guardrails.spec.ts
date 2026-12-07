@@ -81,6 +81,21 @@ test.describe('Meridian D65 UI Feel & IA Guardrails', () => {
     await expect(strategy).toContainText('浏览器策略');
     await expect(page.locator('select')).toHaveCount(0);
 
+    // 8b. Engines (`引擎与模型`) dual tabs & zero raw <select>
+    await leftRail.getByRole('button', { name: '引擎与模型' }).click();
+    const engines = page.getByTestId('engines-stage');
+    await expect(engines).toBeVisible();
+    await expect(engines.getByRole('tab', { name: '对话引擎与账号池' })).toBeVisible();
+    await expect(engines.getByRole('tab', { name: '媒体与配音生成服务' })).toBeVisible();
+    await expect(page.locator('select')).toHaveCount(0);
+
+    // 8c. Settings (`偏好设置`) DarkroomSelect & amber .dk-switch-track
+    await leftRail.getByRole('button', { name: '偏好设置' }).click();
+    const settings = page.getByTestId('settings-stage');
+    await expect(settings).toBeVisible();
+    await expect(settings.locator('.dk-switch-track').first()).toBeVisible();
+    await expect(page.locator('select')).toHaveCount(0);
+
     // 9. Video Studio: auto-compact LeftRail to 48px, single TitleBar (zero `.vw-topbar`), 2-tab right rail + 40px edge strip
     const initialLeftBox = await leftRail.boundingBox();
     expect(initialLeftBox?.width).toBeGreaterThan(180);
@@ -88,6 +103,13 @@ test.describe('Meridian D65 UI Feel & IA Guardrails', () => {
     await leftRail.locator('.nav-item', { hasText: '春季发布会 60s' }).first().click();
     const compactLeftBox = await leftRail.boundingBox();
     expect(compactLeftBox?.width).toBeLessThanOrEqual(54);
+
+    // Stage budget >= 65% of viewport width at 1440px
+    const viewport = page.viewportSize();
+    if (viewport && viewport.width >= 1400) {
+      const workBox = await page.locator('.vw-work').boundingBox();
+      expect((workBox?.width ?? 0) / viewport.width).toBeGreaterThanOrEqual(0.65);
+    }
 
     // Single topbar check (zero .vw-topbar anywhere)
     await expect(page.locator('.vw-topbar')).toHaveCount(0);
