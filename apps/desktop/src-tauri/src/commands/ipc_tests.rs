@@ -36,6 +36,8 @@ impl Ipc {
                 super::upsert_pool_endpoint,
                 super::toggle_pool_endpoint,
                 super::list_pool_endpoints,
+                super::list_pool_strategies,
+                super::set_pool_strategy,
                 super::set_role_route,
                 super::list_role_routes,
                 super::studio_call_tool,
@@ -641,6 +643,10 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
             .any(|e| e["id"] == "cli:agy-host" && e["pool_id"] == "pool_cli_agy")
     );
 
+    let track = json!({
+        "track": "external_cli", "backend": "agy", "pool_id": "pool_cli_agy",
+        "model": "gemini-4-neon-high", "reasoning_effort": "high",
+    });
     let route = ipc
         .call(
             "set_role_route",
@@ -649,6 +655,7 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
                     "role_id": "orchestrator",
                     "studio_id": "code",
                     "primary_pool_id": "pool_cli_agy",
+                    "primary_track": track,
                     "fallback_pool_ids": []
                 }
             }),
@@ -656,6 +663,28 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
         .unwrap();
     assert_eq!(route["role_id"], "orchestrator");
     assert_eq!(route["primary_pool_id"], "pool_cli_agy");
+    assert_eq!(route["primary_track"], track);
+    let update_pool = |pool_id| {
+        ipc.call(
+            "set_role_route",
+            json!({"route": {
+                "role_id": "orchestrator", "studio_id": "code", "primary_pool_id": pool_id,
+                "fallback_pool_ids": ["backup"], "primary_track": null,
+            }}),
+        )
+        .unwrap()
+    };
+    let updated = update_pool("pool_cli_agy");
+    assert_eq!(updated["primary_track"], track);
+    assert_eq!(updated["fallback_pool_ids"], json!(["backup"]));
+    assert!(
+        ipc.call("list_role_routes", json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .contains(&updated)
+    );
+    assert!(update_pool("different")["primary_track"].is_null());
 
     let disabled = ipc
         .call(
@@ -672,6 +701,43 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
         )
         .unwrap();
     assert_eq!(reenabled["enabled"], true);
+}
+
+#[test]
+fn ipc_pool_strategies_round_trip_and_survive_reopen() {
+    let state = AppState::in_memory().unwrap();
+    let ipc = Ipc::new(state.clone());
+    let initial = ipc.call("list_pool_strategies", json!({})).unwrap();
+    assert!(initial.get("api").is_none());
+    let set = |pool, strategy| {
+        ipc.call(
+            "set_pool_strategy",
+            json!({"poolId": pool, "strategy": strategy}),
+        )
+        .unwrap()
+    };
+    assert_eq!(set("api", "most_remaining")["api"], "most_remaining");
+    set("cli", "lowest_latency");
+    let updated = set("api", "weighted_round_robin");
+    assert_eq!(updated["cli"], "lowest_latency");
+    assert_eq!(updated["api"], "weighted_round_robin");
+    assert_eq!(
+        ipc.call("list_pool_strategies", json!({})).unwrap(),
+        updated
+    );
+    let dir =
+        std::env::temp_dir().join(format!("meridian-ipc-strategies-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("meridian.db");
+    state
+        .app
+        .db()
+        .with_conn(|conn| Ok(conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?))
+        .unwrap();
+    let reopened = AppState::open_at(path, dir.clone()).unwrap();
+    assert_eq!(json!(reopened.app.list_pool_strategies().unwrap()), updated);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

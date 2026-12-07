@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
 };
 
@@ -11,10 +11,10 @@ use os_db::{
     OsDb, Workspace,
     rusqlite::{Connection, OptionalExtension, params},
 };
-use os_governance::RoleRoute;
+use os_governance::{RoleRoute, SqliteRoleRouteTable};
 use os_pool::{
     CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol, PoolEndpoint,
-    PoolEndpointStore, builtin_cli_presets,
+    PoolEndpointStore, RoutingStrategy, builtin_cli_presets,
 };
 use os_runtime::ExecutionTrack;
 use os_telemetry::QuotaCycleSnapshot;
@@ -26,10 +26,11 @@ use crate::{
     delegation::sync_cli_account,
     dto::{
         BootstrapState, CliDriverPresetView, PoolEndpointView, RenderJobView, RoleRouteView,
-        SessionTelemetry, SetRoleRouteRequest, TelemetryOverview, ThreadSummary,
-        UpsertPoolEndpointRequest, WorkspaceSummary,
+        SessionTelemetry, SetRoleRouteRequest, TelemetryOverview, UpsertPoolEndpointRequest,
+        WorkspaceSummary,
     },
     error::AppError,
+    turn_service::thread_summary_from_db,
 };
 
 fn parse_llm_protocol(raw: &str) -> LlmProtocol {
@@ -217,46 +218,46 @@ fn load_pool_endpoint_views_sync(db: &OsDb) -> Result<Vec<PoolEndpointView>, os_
     })
 }
 
+fn row_to_role_route_view(
+    row: &os_db::rusqlite::Row<'_>,
+) -> os_db::rusqlite::Result<RoleRouteView> {
+    let primary_raw: String = row.get("primary_track_json")?;
+    let fallback_raw: String = row.get("fallback_chain_json")?;
+    let primary_val: Value = serde_json::from_str(&primary_raw).unwrap_or(Value::Null);
+    let primary_track: Option<ExecutionTrack> = serde_json::from_value(primary_val.clone()).ok();
+    let primary_pool_id = primary_track
+        .as_ref()
+        .map(|t| match t {
+            ExecutionTrack::Native { pool_id, .. }
+            | ExecutionTrack::ExternalCli { pool_id, .. } => pool_id.clone(),
+        })
+        .or_else(|| {
+            primary_val
+                .get("pool_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .or_else(|| primary_val.as_str().map(ToString::to_string))
+        .unwrap_or_default();
+    let fallback_pool_ids: Vec<String> = serde_json::from_str(&fallback_raw).unwrap_or_default();
+
+    Ok(RoleRouteView {
+        route: RoleRoute {
+            role_id: row.get("role_id")?,
+            studio_id: row.get("studio_id")?,
+            primary_pool_id,
+            fallback_pool_ids,
+        },
+        primary_track,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
 pub(crate) fn list_role_routes_sync(db: &OsDb) -> Result<Vec<RoleRouteView>, os_db::DbError> {
     db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT role_id, studio_id, primary_track_json, fallback_chain_json, updated_at_ms
-             FROM role_routes ORDER BY studio_id ASC, role_id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let primary_raw: String = row.get(2)?;
-            let fallback_raw: String = row.get(3)?;
-            let primary_val: Value = serde_json::from_str(&primary_raw).unwrap_or(Value::Null);
-            let primary_track: Option<ExecutionTrack> =
-                serde_json::from_value(primary_val.clone()).ok();
-            let primary_pool_id = primary_track
-                .as_ref()
-                .map(|t| match t {
-                    ExecutionTrack::Native { pool_id, .. }
-                    | ExecutionTrack::ExternalCli { pool_id, .. } => pool_id.clone(),
-                })
-                .or_else(|| {
-                    primary_val
-                        .get("pool_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .or_else(|| primary_val.as_str().map(ToString::to_string))
-                .unwrap_or_default();
-            let fallback_pool_ids: Vec<String> =
-                serde_json::from_str(&fallback_raw).unwrap_or_default();
-
-            Ok(RoleRouteView {
-                route: RoleRoute {
-                    role_id: row.get(0)?,
-                    studio_id: row.get(1)?,
-                    primary_pool_id,
-                    fallback_pool_ids,
-                },
-                primary_track,
-                updated_at_ms: row.get(4)?,
-            })
-        })?;
+        let mut stmt =
+            conn.prepare("SELECT * FROM role_routes ORDER BY studio_id ASC, role_id ASC")?;
+        let rows = stmt.query_map([], row_to_role_route_view)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
 }
@@ -466,14 +467,7 @@ impl MeridianApp {
                      FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC",
                 )?;
                 let rows = stmt.query_map([], |row| {
-                    let track_raw: String = row.get(7)?;
-                    let track: ExecutionTrack = serde_json::from_str(&track_raw).unwrap_or(ExecutionTrack::Native {
-                        pool_id: "pool_api_sticky".to_string(),
-                        model: "gpt-5.4".to_string(),
-                        reasoning_effort: None,
-                    });
-                    let archived_i: i64 = row.get(11)?;
-                    Ok(ThreadSummary {
+                    Ok(os_db::Thread {
                         id: row.get(0)?,
                         workspace_id: row.get(1)?,
                         studio_id: row.get(2)?,
@@ -481,18 +475,19 @@ impl MeridianApp {
                         role_id: row.get(4)?,
                         title: row.get(5)?,
                         active_leaf_id: row.get(6)?,
-                        track,
+                        track_json: row.get(7)?,
                         ext_session_id: row.get(8)?,
                         isolation_ref: row.get(9)?,
                         status: row.get(10)?,
-                        archived: archived_i != 0,
+                        archived: row.get(11)?,
                         created_at_ms: row.get(12)?,
                         updated_at_ms: row.get(13)?,
                     })
                 })?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })?;
-            Ok::<_, os_db::DbError>((workspaces, threads))
+            let threads = threads.into_iter().map(thread_summary_from_db).collect::<Result<_, _>>()?;
+            Ok::<_, AppError>((workspaces, threads))
         })
         .await
         .map_err(|e| AppError::Runtime(format!("bootstrap query failed: {e}")))??;
@@ -621,6 +616,19 @@ impl MeridianApp {
             .await
             .map_err(|e| AppError::Runtime(format!("list pool endpoints failed: {e}")))?
             .map_err(AppError::from)
+    }
+
+    pub fn list_pool_strategies(&self) -> Result<HashMap<String, RoutingStrategy>, AppError> {
+        Ok(self.pool_router.list_pool_strategies())
+    }
+
+    pub fn set_pool_strategy(
+        &self,
+        pool_id: &str,
+        strategy: RoutingStrategy,
+    ) -> Result<HashMap<String, RoutingStrategy>, AppError> {
+        self.pool_router.set_pool_strategy(pool_id, strategy)?;
+        self.list_pool_strategies()
     }
 
     pub fn list_cli_driver_presets(&self) -> Vec<CliDriverPresetView> {
@@ -754,53 +762,30 @@ impl MeridianApp {
     }
 
     pub async fn set_role_route(&self, req: SetRoleRouteRequest) -> Result<RoleRouteView, AppError> {
-        if req.role_id.trim().is_empty() || req.studio_id.trim().is_empty() {
-            return Err(AppError::InvalidArgument(
-                "role_id and studio_id must not be empty".to_string(),
-            ));
-        }
-        if req.primary_pool_id.trim().is_empty() {
-            return Err(AppError::InvalidArgument(
-                "primary_pool_id must not be empty".to_string(),
-            ));
-        }
-
-        let updated_at = now_ms();
-        let primary_track_json = match &req.primary_track {
-            Some(track) => serde_json::to_string(track)
-                .map_err(|e| AppError::InvalidArgument(e.to_string()))?,
-            None => json!({ "pool_id": req.primary_pool_id }).to_string(),
+        let route = RoleRoute {
+            role_id: req.role_id,
+            studio_id: req.studio_id,
+            primary_pool_id: req.primary_pool_id,
+            fallback_pool_ids: req.fallback_pool_ids,
         };
-        let fallback_json = serde_json::to_string(&req.fallback_pool_ids)
-            .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
-
-        let role_id = req.role_id.clone();
-        let studio_id = req.studio_id.clone();
-        self.db
-            .run(move |conn| {
-                conn.execute(
-                    "INSERT INTO role_routes (role_id, studio_id, primary_track_json, fallback_chain_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(role_id, studio_id) DO UPDATE SET
-                       primary_track_json = excluded.primary_track_json,
-                       fallback_chain_json = excluded.fallback_chain_json,
-                       updated_at_ms = excluded.updated_at_ms",
-                    params![role_id, studio_id, primary_track_json, fallback_json, updated_at],
-                )?;
-                Ok(())
-            })
-            .await?;
-
-        Ok(RoleRouteView {
-            route: RoleRoute {
-                role_id: req.role_id,
-                studio_id: req.studio_id,
-                primary_pool_id: req.primary_pool_id,
-                fallback_pool_ids: req.fallback_pool_ids,
-            },
-            primary_track: req.primary_track,
-            updated_at_ms: updated_at,
+        let track = req
+            .primary_track
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|err| AppError::InvalidArgument(err.to_string()))?;
+        let table = SqliteRoleRouteTable::new(self.db.clone());
+        tokio::task::spawn_blocking(move || {
+            table.upsert_with_track(&route, track.as_ref())?;
+            Ok(table.db().with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT * FROM role_routes WHERE role_id = ?1 AND studio_id = ?2",
+                    params![route.role_id, route.studio_id],
+                    row_to_role_route_view,
+                )?)
+            })?)
         })
+        .await
+        .map_err(|err| AppError::Runtime(format!("set role route failed: {err}")))?
     }
 
     pub async fn get_telemetry_overview(

@@ -13,6 +13,7 @@ pub mod error;
 mod governance;
 mod guardrails_service;
 mod leases;
+mod methods_service;
 mod tool_service;
 mod turn_service;
 
@@ -63,6 +64,8 @@ pub struct AppOptions {
     pub transport: Option<Arc<dyn WireTransport>>,
     pub render_runner: Option<Arc<dyn RenderRunner>>,
     pub cli_launcher: Option<Arc<dyn CliLauncher>>,
+    /// Additional plugins registered after the built-in studios.
+    pub extra_studios: Vec<Arc<dyn StudioPlugin>>,
 }
 
 /// Core Meridian application state shared across UI/RPC hosts.
@@ -150,7 +153,6 @@ impl MeridianApp {
         let attention_queue = Arc::new(SqliteAttentionQueue::new(db.clone()));
         let scheduler = SqliteScheduler::new(db.clone());
         let sqlite_leases = Arc::new(SqliteLeaseManager::new(db.clone()));
-        let studio_leases = Arc::new(StudioLeases::new(sqlite_leases));
 
         let telemetry_store = SqliteTelemetryStore::new(db.clone());
         let recorder_store = telemetry_store.clone();
@@ -226,7 +228,11 @@ impl MeridianApp {
         let mut registry = StudioRegistry::new();
         registry.register(video_studio.clone());
         registry.register(code_studio.clone());
+        for plugin in options.extra_studios {
+            registry.register(plugin);
+        }
         let studios = Arc::new(registry);
+        let studio_leases = Arc::new(StudioLeases::new(sqlite_leases, studios.clone()));
 
         let transport: Arc<dyn WireTransport> = match options.transport {
             Some(transport) => transport,

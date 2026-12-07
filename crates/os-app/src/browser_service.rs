@@ -1,10 +1,18 @@
-use os_core::time::now_ms;
+use std::{fs, io::Write, path::Path};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use os_core::{path_guard::create_workspace_file, time::now_ms};
 use os_db::rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     MeridianApp,
-    dto::{BrowserCursorState, BrowserMode, BrowserPendingApproval, BrowserSessionSnapshot},
+    assets_service::AssetDirectory,
+    dto::{
+        BrowserCaptureResult, BrowserCursorState, BrowserMode, BrowserPendingApproval,
+        BrowserSessionSnapshot,
+    },
     error::AppError,
 };
 
@@ -65,6 +73,82 @@ fn ensure_browser_allowed(
         return Err(AppError::Unauthorized("执行护栏已关闭浏览器".into()));
     }
     Ok(())
+}
+
+fn capture_thread_directory(id: &str) -> String {
+    // Keep portable IDs readable and avoid collisions with case folding and Windows device names.
+    let device = matches!(id, "con" | "prn" | "aux" | "nul")
+        || id
+            .strip_prefix("com")
+            .or_else(|| id.strip_prefix("lpt"))
+            .is_some_and(|suffix| matches!(suffix.as_bytes(), [b'1'..=b'9']));
+    if !id.is_empty()
+        && id.len() <= 128
+        && !device
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        id.to_owned()
+    } else {
+        format!("~{}", hex::encode(Sha256::digest(id.as_bytes())))
+    }
+}
+
+fn persist_browser_capture(
+    data_dir: &Path,
+    session: BrowserSessionSnapshot,
+) -> Result<BrowserCaptureResult, AppError> {
+    let frame = session
+        .frame_data_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|frame| !frame.is_empty())
+        .ok_or_else(|| AppError::NotFound("浏览器尚无可截取的画面".into()))?;
+    let (header, data) = frame
+        .split_once(',')
+        .ok_or_else(|| AppError::InvalidArgument("浏览器画面缺少 data URL".into()))?;
+    let extension = match header {
+        "data:image/png;base64" => "png",
+        "data:image/jpeg;base64" => "jpg",
+        "data:image/webp;base64" => "webp",
+        _ => {
+            return Err(AppError::InvalidArgument(
+                "浏览器画面必须为 base64 编码的 PNG、JPEG 或 WebP".into(),
+            ));
+        }
+    };
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|err| AppError::InvalidArgument(format!("浏览器画面 base64 无效: {err}")))?;
+    if bytes.is_empty() {
+        return Err(AppError::InvalidArgument("浏览器画面内容为空".into()));
+    }
+
+    let io_error = |err| AppError::Runtime(format!("保存浏览器画面失败: {err}"));
+    fs::create_dir_all(data_dir).map_err(io_error)?;
+    let dir = AssetDirectory::open(
+        data_dir,
+        "browser_captures",
+        &capture_thread_directory(&session.thread_id),
+    )?;
+    let filename = format!("{}.{extension}", Uuid::new_v4().simple());
+    let path = dir.path.join(&filename);
+    let mut file = create_workspace_file(&dir.path, &filename)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        dir.discard_file(file, &filename);
+        return Err(io_error(err));
+    }
+    Ok(BrowserCaptureResult {
+        summary: format!(
+            "网页画面（{}，{}×{}）",
+            session.url, session.frame_width, session.frame_height
+        ),
+        image_path: path.to_string_lossy().into_owned(),
+        url: session.url,
+        width: session.frame_width,
+        height: session.frame_height,
+    })
 }
 
 impl MeridianApp {
@@ -207,22 +291,18 @@ impl MeridianApp {
         snap.ok_or_else(|| AppError::NotFound(format!("browser session for `{thread_id}`")))
     }
 
-    pub async fn browser_capture_to_thread(&self, thread_id: &str) -> Result<String, AppError> {
+    pub async fn browser_capture_to_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<BrowserCaptureResult, AppError> {
         let session = self
             .get_browser_session(thread_id)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("browser session for `{thread_id}`")))?;
-        if session
-            .frame_data_url
-            .as_deref()
-            .is_none_or(|frame| frame.trim().is_empty())
-        {
-            return Err(AppError::NotFound("浏览器尚无可截取的画面".into()));
-        }
-        Ok(format!(
-            "网页画面（{}，{}×{}）",
-            session.url, session.frame_width, session.frame_height
-        ))
+        let data_dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || persist_browser_capture(&data_dir, session))
+            .await
+            .map_err(|err| AppError::Runtime(format!("browser capture failed: {err}")))?
     }
 
     pub async fn resolve_browser_approval(

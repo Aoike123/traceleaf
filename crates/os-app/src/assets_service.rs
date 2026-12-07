@@ -1,21 +1,21 @@
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use os_core::path_guard::create_workspace_file;
 use os_core::{
-    path_guard::{is_reparse_or_symlink, resolve_real_root},
+    path_guard::{
+        assert_within_root, is_reparse_or_symlink, open_workspace_file, resolve_real_root,
+    },
     time::now_ms,
 };
 use os_db::rusqlite::{OptionalExtension, params};
 use os_scheduler::UtcDateTime;
 use serde_json::{Value, json};
-use studio_code::CodeError;
-#[cfg(unix)]
-use studio_code::path_guard::create_workspace_file;
-use studio_code::path_guard::{assert_within_root, open_workspace_file};
-use studio_video::tools::{hash::sha256_hex, validate_composition, validate_voice};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -96,17 +96,17 @@ fn document_title(title: &str, limit: usize, char_len: fn(char) -> usize) -> &st
     title
 }
 
-fn default_asset_document(asset: &GlobalAssetRecord, digest: &str) -> Result<Value, AppError> {
+fn default_asset_document(asset: &GlobalAssetRecord, digest: &str) -> Value {
     let now = now_ms();
     match asset.category {
-        GlobalAssetCategory::Voice => validate_voice(&json!({
+        GlobalAssetCategory::Voice => json!({
             "version": 1,
             "title": document_title(&asset.title, 200, char::len_utf16),
             "voice": null,
             "sentences": [{"id": "s1", "text": "默认旁白句子", "state": "empty"}],
             "updatedAt": UtcDateTime::from_epoch_ms(now).to_string(),
-        })),
-        GlobalAssetCategory::Template => validate_composition(&json!({
+        }),
+        GlobalAssetCategory::Template => json!({
             "version": 1,
             "id": format!("comp_{}", &digest[..32]),
             "name": document_title(&asset.title, 400, char::len_utf8),
@@ -117,8 +117,8 @@ fn default_asset_document(asset: &GlobalAssetRecord, digest: &str) -> Result<Val
             "sources": {},
             "tracks": [],
             "layers": [],
-        })),
-        GlobalAssetCategory::Media => Ok(json!({
+        }),
+        GlobalAssetCategory::Media => json!({
             "assetId": asset.id,
             "category": asset.category.as_str(),
             "pack": asset.pack,
@@ -128,15 +128,14 @@ fn default_asset_document(asset: &GlobalAssetRecord, digest: &str) -> Result<Val
             "durationSec": asset.duration_sec,
             "metadata": asset.metadata_json,
             "appliedAtMs": now,
-        })),
+        }),
     }
-    .map_err(|err| AppError::InvalidArgument(err.to_string()))
 }
 
 // Anchor directory creation and publication to the checked parent. On Windows the
 // open directory handles deny rename and reparse writes throughout the operation.
-struct AssetDirectory {
-    path: PathBuf,
+pub(super) struct AssetDirectory {
+    pub(super) path: PathBuf,
     #[cfg(unix)]
     dir: File,
     #[cfg(windows)]
@@ -307,9 +306,9 @@ mod relative_dir {
 }
 
 impl AssetDirectory {
-    fn open(root: &Path, subdir: &str) -> Result<Self, AppError> {
+    pub(super) fn open(root: &Path, collection: &str, subdir: &str) -> Result<Self, AppError> {
         let root = resolve_real_root(root)?;
-        let path = root.join("assets").join(subdir);
+        let path = root.join(collection).join(subdir);
         #[cfg(windows)]
         {
             let mut pins = Vec::new();
@@ -436,17 +435,21 @@ impl AssetDirectory {
             self.verify(root, rel)
         })();
         if result.is_err() {
-            #[cfg(windows)]
-            {
-                drop(file);
-                let _ = fs::remove_file(self.path.join(temp));
-            }
-            #[cfg(unix)]
-            if relative_dir::verify_staged_file(&file, &self.path.join(&temp)).is_ok() {
-                let _ = relative_dir::remove(&self.dir, &temp);
-            }
+            self.discard_file(file, &temp);
         }
         result
+    }
+
+    pub(super) fn discard_file(&self, file: File, name: &str) {
+        #[cfg(windows)]
+        {
+            drop(file);
+            let _ = fs::remove_file(self.path.join(name));
+        }
+        #[cfg(unix)]
+        if relative_dir::verify_staged_file(&file, &self.path.join(name)).is_ok() {
+            let _ = relative_dir::remove(&self.dir, name);
+        }
     }
 }
 
@@ -639,7 +642,7 @@ impl MeridianApp {
             ));
         }
 
-        let (asset, root_path) = self
+        let (asset, workspace) = self
             .db
             .run(move |conn| {
                 let asset = conn
@@ -649,20 +652,24 @@ impl MeridianApp {
                         row_to_global_asset,
                     )
                     .optional()?;
-                let root: Option<String> = conn
+                let workspace = conn
                     .query_row(
-                        "SELECT root_path FROM workspaces WHERE id = ?1",
+                        "SELECT root_path, studio_id FROM workspaces WHERE id = ?1",
                         [&wid],
-                        |r| r.get(0),
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                     )
                     .optional()?;
-                Ok((asset, root))
+                Ok((asset, workspace))
             })
             .await?;
 
         let asset = asset.ok_or_else(|| AppError::NotFound(format!("asset `{asset_id}`")))?;
-        let root =
-            root_path.ok_or_else(|| AppError::NotFound(format!("workspace `{workspace_id}`")))?;
+        let (root, studio_id) =
+            workspace.ok_or_else(|| AppError::NotFound(format!("workspace `{workspace_id}`")))?;
+        let plugin = self
+            .studios
+            .get(&studio_id)
+            .ok_or_else(|| AppError::NotFound(format!("unknown studio `{studio_id}`")))?;
 
         let subdir = match asset.category {
             GlobalAssetCategory::Template => "templates",
@@ -686,7 +693,7 @@ impl MeridianApp {
                 })
                 .unwrap_or("asset.json"),
         };
-        let digest = sha256_hex(&asset.id);
+        let digest = hex::encode(Sha256::digest(asset.id.as_bytes()));
         let rel = format!(
             "assets/{subdir}/{}_{}.{ext}",
             sanitize_filename(&asset.title),
@@ -698,29 +705,43 @@ impl MeridianApp {
         let rel_clone = rel.clone();
         tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             assert_within_root(&ws_root, &rel_clone).map_err(asset_io)?;
-            let source = asset.source_rel_path
+            let source = asset
+                .source_rel_path
                 .as_deref()
                 .filter(|path| !path.trim().is_empty())
-                .map(|path| open_workspace_file(&data_dir.join("assets"), path))
-                .transpose()
-                .map_err(|err| match err {
-                    CodeError::NotFound(message) => AppError::NotFound(message),
-                    CodeError::PathViolation(message) | CodeError::InvalidArgument(message) => {
-                        AppError::InvalidArgument(message)
-                    }
-                    other => asset_io(other),
-                })?;
-            let dir = AssetDirectory::open(&ws_root, subdir)?;
-            if let Some(mut source) = source {
-                return dir.publish(&ws_root, &rel_clone, |file| {
-                    io::copy(&mut source, file).map(|_| ()).map_err(asset_io)
-                });
-            }
-            let document = default_asset_document(&asset, &digest)?;
-            let pretty = serde_json::to_string_pretty(&document)
-                .map_err(|e| AppError::Runtime(e.to_string()))?;
+                .map(|path| {
+                    open_workspace_file(&data_dir.join("assets"), path).map(|file| (path, file))
+                })
+                .transpose()?;
+            let dir = AssetDirectory::open(&ws_root, "assets", subdir)?;
+            let validate = |document: &Value| {
+                plugin
+                    .validate_asset(asset.category.as_str(), document)
+                    .map_err(|err| AppError::InvalidArgument(err.to_string()))
+            };
+            let bytes = if let Some((path, mut source)) = source {
+                if !Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                {
+                    return dir.publish(&ws_root, &rel_clone, |file| {
+                        io::copy(&mut source, file).map(|_| ()).map_err(asset_io)
+                    });
+                }
+                let mut bytes = Vec::new();
+                source.read_to_end(&mut bytes).map_err(asset_io)?;
+                let document = serde_json::from_slice(&bytes)
+                    .map_err(|err| AppError::InvalidArgument(format!("无效的资产 JSON: {err}")))?;
+                validate(&document)?;
+                bytes
+            } else {
+                let document = default_asset_document(&asset, &digest);
+                validate(&document)?;
+                serde_json::to_vec_pretty(&document)
+                    .map_err(|err| AppError::Runtime(err.to_string()))?
+            };
             dir.publish(&ws_root, &rel_clone, |file| {
-                file.write_all(pretty.as_bytes()).map_err(asset_io)
+                file.write_all(&bytes).map_err(asset_io)
             })
         })
         .await

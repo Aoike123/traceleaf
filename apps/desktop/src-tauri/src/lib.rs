@@ -6,7 +6,9 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager};
 use tokio::sync::broadcast::error::RecvError;
 
-pub use commands::{EVENT_ATTENTION_UPDATED, EVENT_RUNTIME_EVENT, EVENT_TELEMETRY_UPDATED};
+pub use commands::{
+    EVENT_ATTENTION_UPDATED, EVENT_RUNTIME_EVENT, EVENT_RUNTIME_LAGGED, EVENT_TELEMETRY_UPDATED,
+};
 pub use state::AppState;
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -59,34 +61,43 @@ fn forward_events<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState
         }
     });
 
-    let mut events = state.app.runtime().subscribe();
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    let _ = handle.emit(EVENT_RUNTIME_EVENT, &event);
-                    let thread_id = match &event {
-                        os_runtime::RuntimeEvent::UsageRecorded { call } => call.thread_id.clone(),
-                        os_runtime::RuntimeEvent::TurnCompleted { thread_id, .. } => {
-                            thread_id.clone()
-                        }
-                        _ => continue,
-                    };
-                    if let Ok(overview) = handle
-                        .state::<AppState>()
-                        .app
-                        .get_telemetry_overview(Some(&thread_id))
-                        .await
-                    {
-                        let _ = handle.emit(EVENT_TELEMETRY_UPDATED, overview);
-                    }
+    tauri::async_runtime::spawn(forward_runtime_events(
+        app.clone(),
+        state.app.runtime().subscribe(),
+    ));
+}
+
+async fn forward_runtime_events<R: tauri::Runtime>(
+    handle: tauri::AppHandle<R>,
+    mut events: tokio::sync::broadcast::Receiver<os_runtime::RuntimeEvent>,
+) {
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                let _ = handle.emit(EVENT_RUNTIME_EVENT, &event);
+                let thread_id = match &event {
+                    os_runtime::RuntimeEvent::UsageRecorded { call } => call.thread_id.clone(),
+                    os_runtime::RuntimeEvent::TurnCompleted { thread_id, .. } => thread_id.clone(),
+                    _ => continue,
+                };
+                if let Ok(overview) = handle
+                    .state::<AppState>()
+                    .app
+                    .get_telemetry_overview(Some(&thread_id))
+                    .await
+                {
+                    let _ = handle.emit(EVENT_TELEMETRY_UPDATED, overview);
                 }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
             }
+            Err(RecvError::Lagged(skipped)) => {
+                let _ = handle.emit(
+                    EVENT_RUNTIME_LAGGED,
+                    serde_json::json!({ "skipped": skipped }),
+                );
+            }
+            Err(RecvError::Closed) => break,
         }
-    });
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -107,6 +118,8 @@ pub fn run() {
             commands::resolve_attention_item,
             commands::get_telemetry_overview,
             commands::list_pool_endpoints,
+            commands::list_pool_strategies,
+            commands::set_pool_strategy,
             commands::list_cli_driver_presets,
             commands::upsert_pool_endpoint,
             commands::toggle_pool_endpoint,
@@ -202,6 +215,44 @@ mod tests {
                 "data: [DONE]\n\n"
             );
             Ok(Box::new(Body(Some(stream.as_bytes().to_vec()))))
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_lag_reports_skipped_count_then_forwards_retained_events() {
+        let app = tauri::test::mock_app();
+        let (tx, mut received) = mpsc::unbounded_channel();
+        for name in [EVENT_RUNTIME_LAGGED, EVENT_RUNTIME_EVENT] {
+            let tx = tx.clone();
+            app.listen_any(name, move |event| {
+                tx.send((
+                    name,
+                    serde_json::from_str::<Value>(event.payload()).unwrap(),
+                ))
+                .unwrap();
+            });
+        }
+        let (sender, events) = tokio::sync::broadcast::channel(2);
+        for n in 0..5 {
+            sender
+                .send(os_runtime::RuntimeEvent::StreamDelta {
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                    channel: os_runtime::DeltaChannel::Text,
+                    text: n.to_string(),
+                })
+                .unwrap();
+        }
+        drop(sender);
+        forward_runtime_events(app.handle().clone(), events).await;
+        assert_eq!(
+            received.try_recv().unwrap(),
+            ("os://runtime-lagged", json!({"skipped": 3}))
+        );
+        for n in ["3", "4"] {
+            let (name, event) = received.try_recv().unwrap();
+            assert_eq!(name, EVENT_RUNTIME_EVENT);
+            assert_eq!(event["text"], n);
         }
     }
 
