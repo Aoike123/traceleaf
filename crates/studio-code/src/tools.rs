@@ -250,17 +250,17 @@ pub fn guarded_path(root: &Path, rel: &str) -> CodeResult<PathBuf> {
 #[derive(Clone, Debug)]
 pub struct ReadOutcome {
     /// Workspace-relative path (forward slashes).
-    pub path: String,
+    pub(crate) path: String,
     /// File contents (possibly sliced / truncated).
-    pub content: String,
+    pub(crate) content: String,
     /// Total line count of the file.
-    pub total_lines: u32,
+    pub(crate) total_lines: u32,
     /// First returned line (1-based).
-    pub start_line: u32,
+    pub(crate) start_line: u32,
     /// Last returned line (1-based, inclusive).
-    pub end_line: u32,
+    pub(crate) end_line: u32,
     /// True when `max_bytes` clipped the payload.
-    pub truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 impl ReadOutcome {
@@ -328,11 +328,11 @@ pub fn read_file(
 #[derive(Clone, Debug)]
 pub struct EditOutcome {
     /// Workspace-relative path.
-    pub path: String,
+    pub(crate) path: String,
     /// Number of replacements applied.
-    pub replacements: usize,
+    pub(crate) replacements: usize,
     /// Bytes written.
-    pub bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 impl EditOutcome {
@@ -400,11 +400,11 @@ pub fn edit_file(
 #[derive(Clone, Debug)]
 pub struct WriteOutcome {
     /// Workspace-relative path.
-    pub path: String,
+    pub(crate) path: String,
     /// Bytes written.
-    pub bytes: u64,
+    pub(crate) bytes: u64,
     /// True when the file did not exist before.
-    pub created: bool,
+    pub(crate) created: bool,
 }
 
 impl WriteOutcome {

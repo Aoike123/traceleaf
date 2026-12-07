@@ -7,11 +7,13 @@
 
 use os_core::process::ProcessTree;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::error::{CodeError, CodeResult};
@@ -197,6 +199,9 @@ pub trait PtyBackend: Send + Sync {
 
     /// Best-effort termination of a live session.
     fn kill(&self, session_id: &str) -> CodeResult<()>;
+
+    /// Terminates any remaining sessions and joins background worker threads.
+    fn shutdown(&self) {}
 }
 
 /// Pipes-based backend built on `std::process::Command`.
@@ -205,31 +210,98 @@ pub trait PtyBackend: Send + Sync {
 /// hard wall-clock timeout, and output truncation so a runaway build cannot exhaust memory.
 #[derive(Debug, Default)]
 pub struct CommandPtyRunner {
-    sessions: Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<RunningProcess>>>>>,
+    sessions: Arc<Mutex<BTreeMap<String, SessionEntry>>>,
+    finished_waiters: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+#[derive(Debug)]
+struct SessionEntry {
+    process: Arc<Mutex<RunningProcess>>,
+    waiter: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug)]
 struct RunningProcess {
     child: Child,
     tree: Arc<ProcessTree>,
+    stdin_writer: Option<JoinHandle<()>>,
+    reaped: bool,
 }
+
 impl RunningProcess {
     fn start(spec: &PtySpawnSpec) -> CodeResult<Self> {
         let mut cmd = CommandPtyRunner::build_command(spec)?;
         let (mut child, tree) = ProcessTree::spawn(&mut cmd)
             .map_err(|e| CodeError::Process(format!("cannot spawn `{}`: {e}", spec.program)))?;
-        if let (Some(payload), Some(mut stdin)) = (spec.stdin_payload.clone(), child.stdin.take()) {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(payload.as_bytes());
-            });
-        }
+        let stdin_writer = if let (Some(payload), Some(mut stdin)) =
+            (spec.stdin_payload.clone(), child.stdin.take())
+        {
+            Some(
+                std::thread::Builder::new()
+                    .name("pty-stdin".into())
+                    .spawn(move || {
+                        let _ = stdin.write_all(payload.as_bytes());
+                    })
+                    .map_err(|e| {
+                        tree.terminate(Some(&mut child));
+                        let _ = child.wait();
+                        CodeError::Process(format!("cannot spawn stdin writer: {e}"))
+                    })?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             child,
             tree: Arc::new(tree),
+            stdin_writer,
+            reaped: false,
         })
     }
+
     fn terminate(&mut self) {
-        self.tree.terminate(Some(&mut self.child));
+        if self.reaped {
+            self.tree.terminate(None);
+        } else {
+            self.tree.terminate(Some(&mut self.child));
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    fn join_stdin(&mut self) {
+        if let Some(handle) = self.stdin_writer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RunningProcess {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.tree.terminate(None);
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+        self.join_stdin();
+    }
+}
+
+impl Drop for CommandPtyRunner {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -248,14 +320,18 @@ enum CallState {
 impl PtyCancellation {
     /// Check for cancellation before dispatching work.
     pub fn check(&self) -> CodeResult<()> {
-        if matches!(*self.0.lock().unwrap(), CallState::Cancelled) {
+        let state = self
+            .0
+            .lock()
+            .map_err(|_| CodeError::Process("shell cancellation state poisoned".into()))?;
+        if matches!(*state, CallState::Cancelled) {
             return Err(CodeError::Process("shell call cancelled".into()));
         }
         Ok(())
     }
 
     pub(crate) fn cancel(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let CallState::Running(tree) = &*state
             && let Some(tree) = tree.upgrade()
         {
@@ -264,21 +340,30 @@ impl PtyCancellation {
         *state = CallState::Cancelled;
     }
 
-    fn attach(&self, tree: &Arc<ProcessTree>) {
-        let mut state = self.0.lock().unwrap();
+    fn attach(&self, tree: &Arc<ProcessTree>) -> CodeResult<()> {
+        let mut state = match self.0.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                tree.terminate(None);
+                return Err(CodeError::Process(
+                    "shell cancellation state poisoned".into(),
+                ));
+            }
+        };
         if matches!(*state, CallState::Cancelled) {
             // Cancellation raced spawn. The blocking runner still owns and reaps the child.
             tree.terminate(None);
         } else {
             *state = CallState::Running(Arc::downgrade(tree));
         }
+        Ok(())
     }
 }
 
 fn wait_for_pipes(
     started: Instant,
     timeout: Duration,
-    readers: &[std::thread::JoinHandle<()>],
+    readers: &[JoinHandle<()>],
     mut poll: impl FnMut() -> std::io::Result<Option<ExitStatus>>,
 ) -> std::io::Result<Option<ExitStatus>> {
     let mut status = None;
@@ -286,7 +371,7 @@ fn wait_for_pipes(
         if status.is_none() {
             status = poll()?;
         }
-        if status.is_some() && readers.iter().all(|r| r.is_finished()) {
+        if status.is_some() && readers.iter().all(JoinHandle::is_finished) {
             return Ok(status);
         }
         let remaining = timeout.saturating_sub(started.elapsed());
@@ -305,9 +390,59 @@ impl CommandPtyRunner {
 
     /// Number of sessions currently tracked.
     pub fn live_sessions(&self) -> usize {
-        match self.sessions.lock() {
-            Ok(guard) => guard.len(),
-            Err(poisoned) => poisoned.into_inner().len(),
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Terminates all active sessions and joins all background reader/waiter threads.
+    pub fn shutdown(&self) {
+        let entries: Vec<SessionEntry> = {
+            let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for entry in &entries {
+            let mut proc_guard = entry.process.lock().unwrap_or_else(PoisonError::into_inner);
+            proc_guard.terminate();
+        }
+        for entry in entries {
+            if let Some(waiter) = entry.waiter {
+                let _ = waiter.join();
+            }
+        }
+        let finished: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .finished_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for waiter in finished {
+            let _ = waiter.join();
+        }
+    }
+
+    fn reap_finished_waiters(&self) {
+        let ready = {
+            let mut finished = self
+                .finished_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut ready = Vec::new();
+            let mut pending = Vec::new();
+            for handle in finished.drain(..) {
+                if handle.is_finished() {
+                    ready.push(handle);
+                } else {
+                    pending.push(handle);
+                }
+            }
+            *finished = pending;
+            ready
+        };
+        for handle in ready {
+            let _ = handle.join();
         }
     }
 
@@ -378,25 +513,51 @@ impl PtyBackend for CommandPtyRunner {
         let started = Instant::now();
         cancel.check()?;
         let mut process = RunningProcess::start(spec)?;
-        cancel.attach(&process.tree);
+        cancel.attach(&process.tree)?;
         let cap = spec.max_output_bytes.max(1024);
-        let (stdout, stdout_reader) = capture(process.child.stdout.take().unwrap(), cap);
-        let (stderr, stderr_reader) = capture(process.child.stderr.take().unwrap(), cap);
-        let status = wait_for_pipes(
-            started,
-            spec.timeout,
-            &[stdout_reader, stderr_reader],
-            || process.child.try_wait(),
-        );
+        let stdout_pipe = process
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| CodeError::Process("missing child stdout pipe".into()))?;
+        let stderr_pipe = process
+            .child
+            .stderr
+            .take()
+            .ok_or_else(|| CodeError::Process("missing child stderr pipe".into()))?;
+        let (stdout, stdout_reader) = capture(stdout_pipe, cap)?;
+        let (stderr, stderr_reader) = match capture(stderr_pipe, cap) {
+            Ok(pair) => pair,
+            Err(err) => {
+                process.terminate();
+                let _ = process.wait();
+                process.join_stdin();
+                let _ = stdout_reader.join();
+                return Err(err);
+            }
+        };
+        let readers = [stdout_reader, stderr_reader];
+        let status = wait_for_pipes(started, spec.timeout, &readers, || process.try_wait());
         // Terminate the entire process group / job object on both normal exit
         // (to reap detached/redirected helpers) and timeout.
         process.terminate();
-        process.child.wait()?;
+        let wait_res = process.wait();
+        process.join_stdin();
+        for reader in readers {
+            let _ = reader.join();
+        }
+        wait_res?;
         cancel.check()?;
         let status = status?;
         let timed_out = status.is_none();
-        let (stdout, stdout_truncated) = stdout.lock().unwrap().take();
-        let (stderr, stderr_truncated) = stderr.lock().unwrap().take();
+        let (stdout, stdout_truncated) = stdout
+            .lock()
+            .map_err(|_| CodeError::Process("stdout capture lock poisoned".into()))?
+            .take();
+        let (stderr, stderr_truncated) = stderr
+            .lock()
+            .map_err(|_| CodeError::Process("stderr capture lock poisoned".into()))?
+            .take();
         let code = status.and_then(|s| s.code());
         Ok(PtyOutput {
             ok: !timed_out && code == Some(0),
@@ -411,38 +572,115 @@ impl PtyBackend for CommandPtyRunner {
     }
 
     fn spawn(&self, spec: &PtySpawnSpec) -> CodeResult<(PtySession, Receiver<PtyEvent>)> {
+        self.reap_finished_waiters();
         let started = Instant::now();
         let mut process = RunningProcess::start(spec)?;
         let pid = process.child.id();
-        let stdout = process.child.stdout.take().unwrap();
-        let stderr = process.child.stderr.take().unwrap();
+        let stdout = process
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| CodeError::Process("missing child stdout pipe".into()))?;
+        let stderr = process
+            .child
+            .stderr
+            .take()
+            .ok_or_else(|| CodeError::Process("missing child stderr pipe".into()))?;
         let (tx, rx) = mpsc::channel();
         let cap = spec.max_output_bytes.max(1024);
         let out = tx.clone();
         let err = tx.clone();
-        let readers = [
-            std::thread::spawn(move || stream_capped(stdout, cap, out, true)),
-            std::thread::spawn(move || stream_capped(stderr, cap, err, false)),
-        ];
+        let stdout_reader = std::thread::Builder::new()
+            .name(format!("pty-stdout-{pid}"))
+            .spawn(move || stream_capped(stdout, cap, out, true))
+            .map_err(|e| CodeError::Process(format!("cannot spawn stdout reader: {e}")))?;
+        let stderr_reader = match std::thread::Builder::new()
+            .name(format!("pty-stderr-{pid}"))
+            .spawn(move || stream_capped(stderr, cap, err, false))
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                process.terminate();
+                let _ = process.wait();
+                process.join_stdin();
+                let _ = stdout_reader.join();
+                return Err(CodeError::Process(format!(
+                    "cannot spawn stderr reader: {e}"
+                )));
+            }
+        };
+        let readers = [stdout_reader, stderr_reader];
         let id = format!("pty-{pid}");
         let shared = Arc::new(Mutex::new(process));
         let sessions = self.sessions.clone();
-        sessions.lock().unwrap().insert(id.clone(), shared.clone());
+        let finished_waiters = self.finished_waiters.clone();
         let key = id.clone();
         let timeout = spec.timeout;
-        std::thread::spawn(move || {
-            let status = wait_for_pipes(started, timeout, &readers, || {
-                shared.lock().unwrap().child.try_wait()
-            })
-            .ok()
-            .flatten();
-            shared.lock().unwrap().terminate();
-            let _ = tx.send(PtyEvent::Exit(status.and_then(|s| s.code())));
-            sessions.lock().unwrap().remove(&key);
-            if status.is_none() {
-                let _ = shared.lock().unwrap().child.wait();
+
+        let mut sessions_guard = self
+            .sessions
+            .lock()
+            .map_err(|_| CodeError::Process("pty sessions registry poisoned".into()))?;
+
+        let shared_waiter = shared.clone();
+        let sessions_for_waiter = sessions.clone();
+        let waiter = match std::thread::Builder::new()
+            .name(format!("pty-waiter-{pid}"))
+            .spawn(move || {
+                let status = wait_for_pipes(started, timeout, &readers, || {
+                    shared_waiter
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .try_wait()
+                })
+                .ok()
+                .flatten();
+                {
+                    let mut proc_guard =
+                        shared_waiter.lock().unwrap_or_else(PoisonError::into_inner);
+                    proc_guard.terminate();
+                    let _ = proc_guard.wait();
+                    proc_guard.join_stdin();
+                }
+                for reader in readers {
+                    let _ = reader.join();
+                }
+                let _ = tx.send(PtyEvent::Exit(status.and_then(|s| s.code())));
+                let removed = sessions_for_waiter
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+                if let Some(entry) = removed
+                    && let Some(waiter_handle) = entry.waiter
+                {
+                    finished_waiters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(waiter_handle);
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                drop(sessions_guard);
+                let mut proc_guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                proc_guard.terminate();
+                let _ = proc_guard.wait();
+                proc_guard.join_stdin();
+                // Waiter did not spawn; readers still moved into closure? On Err, closure wasn't
+                // executed, and process is terminated so readers will observe EOF if still owned.
+                return Err(CodeError::Process(format!("cannot spawn pty waiter: {e}")));
             }
-        });
+        };
+
+        sessions_guard.insert(
+            id.clone(),
+            SessionEntry {
+                process: shared,
+                waiter: Some(waiter),
+            },
+        );
+        drop(sessions_guard);
+
         Ok((
             PtySession {
                 id,
@@ -454,14 +692,28 @@ impl PtyBackend for CommandPtyRunner {
     }
 
     fn kill(&self, session_id: &str) -> CodeResult<()> {
-        let target = self.sessions.lock().unwrap().remove(session_id);
-        let Some(target) = target else {
+        let entry = self
+            .sessions
+            .lock()
+            .map_err(|_| CodeError::Process("pty sessions registry poisoned".into()))?
+            .remove(session_id);
+        let Some(entry) = entry else {
             return Err(CodeError::NotFound(format!(
                 "unknown pty session: {session_id}"
             )));
         };
-        target.lock().unwrap().terminate();
+        {
+            let mut proc_guard = entry.process.lock().unwrap_or_else(PoisonError::into_inner);
+            proc_guard.terminate();
+        }
+        if let Some(waiter) = entry.waiter {
+            let _ = waiter.join();
+        }
         Ok(())
+    }
+
+    fn shutdown(&self) {
+        CommandPtyRunner::shutdown(self);
     }
 }
 
@@ -483,22 +735,29 @@ impl Capture {
         )
     }
 }
+
 fn capture(
     mut pipe: impl std::io::Read + Send + 'static,
     cap: usize,
-) -> (Arc<Mutex<Capture>>, std::thread::JoinHandle<()>) {
+) -> CodeResult<(Arc<Mutex<Capture>>, JoinHandle<()>)> {
     let result = Arc::new(Mutex::new(Capture::default()));
     let writer = result.clone();
-    let handle = std::thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        while let Ok(n) = pipe.read(&mut chunk) {
-            if n == 0 {
-                break;
+    let handle = std::thread::Builder::new()
+        .name("pty-capture".into())
+        .spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                match writer.lock() {
+                    Ok(mut guard) => guard.append(&chunk[..n], cap),
+                    Err(_) => break,
+                }
             }
-            writer.lock().unwrap().append(&chunk[..n], cap);
-        }
-    });
-    (result, handle)
+        })
+        .map_err(|e| CodeError::Process(format!("cannot spawn pipe reader: {e}")))?;
+    Ok((result, handle))
 }
 
 fn stream_capped<R: std::io::Read>(

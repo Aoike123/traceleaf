@@ -75,21 +75,21 @@ impl AttentionPort for RecordingAttention {
 #[derive(Clone, Debug)]
 pub struct MergeConflictReport {
     /// Stable id, e.g. `code:merge:wt-1`.
-    pub id: String,
+    pub(crate) id: String,
     /// Studio id (`code`).
-    pub studio_id: String,
+    pub(crate) studio_id: String,
     /// Workspace id the worktree belongs to.
-    pub workspace_id: String,
+    pub(crate) workspace_id: String,
     /// Thread that owns the worktree.
-    pub thread_id: String,
+    pub(crate) thread_id: String,
     /// Branch being merged into.
-    pub target_branch: String,
+    pub(crate) target_branch: String,
     /// Branch carrying the work.
-    pub source_branch: String,
+    pub(crate) source_branch: String,
     /// Conflicted repository-relative paths.
-    pub conflicts: Vec<String>,
+    pub(crate) conflicts: Vec<String>,
     /// Creation timestamp (epoch millis).
-    pub created_at_ms: i64,
+    pub(crate) created_at_ms: i64,
 }
 
 impl MergeConflictReport {
