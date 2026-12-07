@@ -227,28 +227,57 @@ export function CeoInboxStage({
         </div>
       </div>
 
-      <div className="detail-bottom-wrap">
-        <div className="detail-bottom-inner">
-          <Composer
-            draftKey="ceo:inbox"
-            placeholder="直接下达新任务，例如「把发布会视频片头剪紧凑一点」或「检查代码改动」…"
-            queue={queue}
-            model={model}
-            effort={effort}
-            route={route}
-            modelOptions={modelOptions}
-            effortOptions={effortOptions}
-            routeOptions={routeOptions}
-            onSend={onSend}
-            onAddQueue={onAddQueue}
-            onRemoveQueue={onRemoveQueue}
-            onChangeModel={onChangeModel}
-            onChangeEffort={onChangeEffort}
-            onChangeRoute={onChangeRoute}
-            browserTrigger={tab === '收件箱' ? browser.trigger : undefined}
-          />
+      {tab === '收件箱' ? (
+        <div className="detail-bottom-wrap">
+          <div className="detail-bottom-inner">
+            <Composer
+              draftKey="ceo:inbox"
+              placeholder="直接下达新任务，例如「把发布会视频片头剪紧凑一点」或「检查代码改动」…"
+              queue={queue}
+              model={model}
+              effort={effort}
+              route={route}
+              modelOptions={modelOptions}
+              effortOptions={effortOptions}
+              routeOptions={routeOptions}
+              onSend={onSend}
+              onAddQueue={onAddQueue}
+              onRemoveQueue={onRemoveQueue}
+              onChangeModel={onChangeModel}
+              onChangeEffort={onChangeEffort}
+              onChangeRoute={onChangeRoute}
+              browserTrigger={browser.trigger}
+            />
+          </div>
         </div>
-      </div>
+      ) : (
+        <div
+          className="ceo-non-inbox-footer"
+          style={{
+            flex: 'none',
+            borderTop: '1px solid var(--line-soft)',
+            padding: '8px 20px',
+            background: 'var(--surface-center)',
+          }}
+        >
+          <div
+            className="detail-bottom-inner"
+            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+          >
+            <span className="dim" style={{ fontSize: 12 }}>
+              任务指令请在「收件箱」下达
+            </span>
+            <button
+              type="button"
+              className="btn-xs"
+              style={{ minHeight: 24 }}
+              onClick={() => onChangeTab('收件箱')}
+            >
+              返回收件箱下达任务 →
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

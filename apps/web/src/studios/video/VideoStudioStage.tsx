@@ -8,6 +8,7 @@ import {
   useEscapeLayer,
   useOptionalShellNavigation,
 } from '../../app/contexts/ShellNavigationContext.tsx';
+import { useOptionalVideoWorkspace } from '../../app/contexts/VideoWorkspaceContext.tsx';
 import type { StudioSessionCtx } from '../../contracts/os.ts';
 import type {
   CanvasNode,
@@ -84,6 +85,13 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   });
 
   const shellNav = useOptionalShellNavigation();
+  const videoWorkspaceCtx = useOptionalVideoWorkspace();
+  const setVideoStaleCount = videoWorkspaceCtx?.setVideoStaleCount;
+  useEffect(() => {
+    if (!setVideoStaleCount) return;
+    setVideoStaleCount(ws.staleNodes.length);
+    return () => setVideoStaleCount(0);
+  }, [setVideoStaleCount, ws.staleNodes.length]);
   const [localDrawerCollapsed, setLocalDrawerCollapsed] = useState(false);
   const drawerCollapsed = shellNav ? shellNav.videoDrawerCollapsed : localDrawerCollapsed;
   const setDrawerCollapsed = shellNav ? shellNav.setVideoDrawerCollapsed : setLocalDrawerCollapsed;

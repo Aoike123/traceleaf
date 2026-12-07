@@ -80,6 +80,10 @@ async function assertSpaceA11yAndGeometry(
       '.vw-hud button',
       '.asset-hub-topbar button',
       '.workshop-topbar button',
+      '.vw-tree-acts button',
+      '.composer-queue-add button',
+      '.activity-bar button',
+      '.vw-voice-row button',
     ];
     const failures: Array<{ selector: string; text: string; w: number; h: number }> = [];
     for (const sel of selectors) {
@@ -122,8 +126,19 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
 
     const leftRail = page.locator('.left-rail');
 
-    // 1. CEO space (`总览`)
+    // 1. CEO space (`总览`) + strict Composer tab-scoping
     await assertSpaceA11yAndGeometry(page, testInfo, 'ceo');
+    await expect(page.locator('.detail-bottom-inner .composer-input')).toBeVisible();
+    await page.locator('.stage-tabs [role="tab"]', { hasText: '账号产线' }).click();
+    await expect(page.locator('.detail-bottom-wrap')).toHaveCount(0);
+    await expect(page.locator('.center-stage .composer')).toHaveCount(0);
+    await assertSpaceA11yAndGeometry(page, testInfo, 'ceo-accounts');
+    await page.locator('.stage-tabs [role="tab"]', { hasText: '部门日报' }).click();
+    await expect(page.locator('.detail-bottom-wrap')).toHaveCount(0);
+    await expect(page.locator('.center-stage .composer')).toHaveCount(0);
+    await assertSpaceA11yAndGeometry(page, testInfo, 'ceo-reports');
+    await page.getByRole('button', { name: /返回收件箱下达任务/ }).click();
+    await expect(page.locator('.detail-bottom-inner .composer-input')).toBeVisible();
 
     // Also scan right-rail telemetry tabs (`实时`, `概览`, `额度`, `历史`)
     await page.locator('.right-rail [role="tab"]', { hasText: '实时' }).click();
@@ -136,6 +151,10 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     // 2. Video Canvas & Director
     await leftRail.locator('.nav-item', { hasText: '春季发布会 60s' }).first().click();
     await expect(page.locator('.vw-figstage')).toBeVisible();
+    const treeFileRow = page.locator('.vw-drawer-left .vw-tree-row:has(.vw-tree-acts)').first();
+    if ((await treeFileRow.count()) > 0) {
+      await treeFileRow.hover();
+    }
     await assertSpaceA11yAndGeometry(page, testInfo, 'video-canvas');
 
     await page.locator('.titlebar [role="tab"]', { hasText: '导演台' }).click();
@@ -292,6 +311,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.locator('.composer button[aria-label="添加到下一步待办"]').click();
     const queueInput = page.locator('.composer-queue-add input');
     await expect(queueInput).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'ceo-queue-add');
     await queueInput.fill('排队任务一');
     await page.locator('.composer-queue-add button', { hasText: '加入' }).click();
     await expect(page.locator('.composer-queue-banner')).toContainText('顺序待办队列');
@@ -306,6 +326,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(firstCbar).toBeVisible();
     await firstCbar.click();
     await expect(cyStage).toHaveClass(/is-drill/);
+    await expect(cyStage.locator('.cy-overview')).toBeHidden();
     const afterBox = await cyStage.boundingBox();
     expect(afterBox).not.toBeNull();
     expect(Math.abs((afterBox?.height ?? 0) - (beforeBox?.height ?? 0))).toBeLessThanOrEqual(1);

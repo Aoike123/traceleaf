@@ -315,7 +315,7 @@ export function createPoolEndpointsAndRoutes(): {
       {
         id: 'ep_codex_acct_1',
         pool_id: 'pool_codex_oauth',
-        endpoint_kind: { kind: 'cli_oauth', backend: 'codex', isolated_home: '~/.meridian/homes/codex-acct-1', account_id: 'acct_plus_alpha' },
+        endpoint_kind: { kind: 'cli_oauth', backend: 'codex', isolated_home: '/tmp/meridian-cli-homes/codex-acct-1', account_id: 'acct_plus_alpha' },
         credential_ref: 'home:codex-acct-1/auth.json',
         models: ['gpt-6.2-astra', 'gpt-6.2-sol'],
         weight: 100,
@@ -327,7 +327,7 @@ export function createPoolEndpointsAndRoutes(): {
       {
         id: 'ep_codex_acct_2',
         pool_id: 'pool_codex_oauth',
-        endpoint_kind: { kind: 'cli_oauth', backend: 'codex', isolated_home: '~/.meridian/homes/codex-acct-2', account_id: 'acct_plus_beta' },
+        endpoint_kind: { kind: 'cli_oauth', backend: 'codex', isolated_home: '/tmp/meridian-cli-homes/codex-acct-2', account_id: 'acct_plus_beta' },
         credential_ref: 'home:codex-acct-2/auth.json',
         models: ['gpt-6.2-astra', 'gpt-6.2-sol'],
         weight: 90,

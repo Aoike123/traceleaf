@@ -492,7 +492,7 @@ export function WorkspaceFileTree({
                       <button
                         type="button"
                         className="vw-btn vw-btn-ghost"
-                        style={{ height: 20, padding: '0 4px', fontSize: 10 }}
+                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 10 }}
                         title="放入画布"
                         onClick={() => onPlaceOnCanvas(entry)}
                       >
@@ -501,7 +501,7 @@ export function WorkspaceFileTree({
                       <button
                         type="button"
                         className="vw-btn vw-btn-ghost"
-                        style={{ height: 20, padding: '0 4px', fontSize: 10 }}
+                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 10 }}
                         disabled={!fsCrudEnabled}
                         title={fsCrudEnabled ? '移动文件到其他目录' : DISABLED_CRUD_TIP}
                         onClick={() => {
@@ -514,7 +514,7 @@ export function WorkspaceFileTree({
                       <button
                         type="button"
                         className="vw-iconbtn"
-                        style={{ width: 20, height: 20 }}
+                        style={{ minWidth: 24, minHeight: 24, width: 24, height: 24 }}
                         disabled={!fsCrudEnabled}
                         title={fsCrudEnabled ? '移入回收站' : DISABLED_CRUD_TIP}
                         aria-label="移入回收站"
@@ -552,7 +552,7 @@ export function WorkspaceFileTree({
                       <button
                         type="button"
                         className="vw-btn vw-btn-ghost"
-                        style={{ height: 20, padding: '0 5px', fontSize: 10 }}
+                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 10 }}
                         disabled={!fsCrudEnabled}
                         title={fsCrudEnabled ? '恢复到原目录' : DISABLED_CRUD_TIP}
                         onClick={() => void onMutateFs({ op: 'restore', path: f.path })}

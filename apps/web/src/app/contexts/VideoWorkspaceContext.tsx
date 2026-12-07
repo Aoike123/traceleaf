@@ -67,6 +67,8 @@ export interface VideoWorkspaceContextValue {
   setBrowserState: Dispatch<SetStateAction<BrowserMode>>;
   captureCount: number;
   setCaptureCount: Dispatch<SetStateAction<number>>;
+  videoStaleCount: number;
+  setVideoStaleCount: Dispatch<SetStateAction<number>>;
 }
 
 const VideoWorkspaceContext = createContext<VideoWorkspaceContextValue | null>(null);
@@ -95,6 +97,7 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
   const [assistantQueue, setAssistantQueue] = useState<ComposerQueueItem[]>([]);
   const [browserState, setBrowserState] = useState<BrowserMode>('paused_handoff');
   const [captureCount, setCaptureCount] = useState(0);
+  const [videoStaleCount, setVideoStaleCount] = useState(0);
 
   const patchVideoInspector = useCallback((patch: Record<string, string>) => {
     setPendingInspectorPatch((prev) => ({ ...(prev ?? {}), ...patch }));
@@ -163,6 +166,8 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
       setBrowserState,
       captureCount,
       setCaptureCount,
+      videoStaleCount,
+      setVideoStaleCount,
     }),
     [
       activeVideoProjectId,
@@ -179,6 +184,7 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
       assistantQueue,
       browserState,
       captureCount,
+      videoStaleCount,
     ],
   );
 

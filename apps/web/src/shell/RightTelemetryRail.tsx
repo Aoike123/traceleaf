@@ -152,8 +152,20 @@ export function RightTelemetryRail() {
                 className="btn-xs"
                 aria-pressed={wb.rightSheet === 'export'}
                 onClick={() => wb.toggleRightSheet('export')}
+                title={
+                  wb.videoStaleCount > 0
+                    ? `导出（${wb.videoStaleCount} 处素材已变更待重烘）`
+                    : '导出'
+                }
               >
-                导出
+                <span>导出</span>
+                {wb.videoStaleCount > 0 && (
+                  <span
+                    className="sdot is-warn"
+                    aria-hidden="true"
+                    title={`${wb.videoStaleCount} 处待更新`}
+                  />
+                )}
               </button>
             </div>
             <RightSheetContainer

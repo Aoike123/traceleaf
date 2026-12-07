@@ -168,7 +168,7 @@ export function Composer({
               }
             }}
           />
-          <button type="button" className="btn-xs" style={{ height: 21 }} onClick={submitQueue}>
+          <button type="button" className="btn-xs" style={{ minWidth: 24, minHeight: 24, height: 24 }} onClick={submitQueue}>
             加入
           </button>
         </div>

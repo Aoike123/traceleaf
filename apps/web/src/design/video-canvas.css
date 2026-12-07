@@ -47,37 +47,37 @@
   --vw-text-3: var(--muted);
   --vw-disabled: var(--disabled);
 
-  --vw-line: var(--line));
-  --vw-line-1: var(--line-soft));
+  --vw-line: var(--line);
+  --vw-line-1: var(--line-soft);
   --vw-control-bd: rgba(255, 255, 255, 0.24);
-  --vw-hover: var(--raise));
-  --vw-hover-2: var(--raise-strong));
+  --vw-hover: var(--raise);
+  --vw-hover-2: var(--raise-strong);
 
   /* Signal & 3-Tier CTA Hierarchy */
   --vw-sel: var(--accent);
   --vw-sel-2: var(--accent-bright);
   --vw-sel-fg: var(--accent-fg);
-  --vw-sel-weak: var(--accent-weak));
+  --vw-sel-weak: var(--accent-weak);
   --vw-selection: rgba(229, 154, 56, 0.24);
 
-  --vw-cta-final-bg: var(--cta-final-bg));
-  --vw-cta-final-bg-h: var(--cta-final-bg-h));
+  --vw-cta-final-bg: var(--cta-final-bg);
+  --vw-cta-final-bg-h: var(--cta-final-bg-h);
   --vw-cta-final-fg: var(--cta-final-fg);
   --vw-cta-final-bd: rgba(255, 255, 255, 0.28);
 
   --vw-ink-bg: var(--ink-bg);
   --vw-ink-hover: var(--ink-hover);
   --vw-ink-fg: var(--ink-fg);
-  --vw-ink-bd: var(--ink-bd));
+  --vw-ink-bd: var(--ink-bd);
   --vw-ink-bd-h: rgba(255, 255, 255, 0.28);
 
   --vw-ok: var(--ok);
   --vw-ok-soft: var(--ok-soft);
-  --vw-ok-weak: var(--ok-weak));
+  --vw-ok-weak: var(--ok-weak);
   --vw-warn: var(--warn);
-  --vw-warn-weak: var(--warn-weak));
+  --vw-warn-weak: var(--warn-weak);
   --vw-err: var(--crit-soft);
-  --vw-err-weak: var(--crit-weak));
+  --vw-err-weak: var(--crit-weak);
   --vw-guide: var(--crit);
 
   /* Focus, Rim & Floating Elevation */
@@ -573,6 +573,11 @@
   align-items: center;
   gap: 2px;
   flex: none;
+}
+
+.vw-tree-acts button {
+  min-width: 24px;
+  min-height: 24px;
 }
 
 .vw-tree-row:hover .vw-tree-acts,

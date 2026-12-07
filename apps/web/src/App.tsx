@@ -33,6 +33,7 @@ function WorkbenchShell() {
         videoMode={wb.videoMode}
         onChangeVideoMode={wb.setVideoMode}
         videoFrozen={!!wb.derived.videoAccount?.frozen}
+        videoStaleCount={wb.videoStaleCount}
         onOpenVideoExport={() => {
           window.dispatchEvent(new CustomEvent('vw:open-export'));
         }}

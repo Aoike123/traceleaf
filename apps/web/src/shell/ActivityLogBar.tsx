@@ -36,7 +36,7 @@ export function ActivityLogBar({ lines, onClear }: ActivityLogBarProps) {
           <span style={{ flex: 'none' }}>事件流 · {lines.length}</span>
           <span className="ellipsis">{latest}</span>
         </button>
-        <button type="button" className="quiet-btn" style={{ height: 20 }} onClick={onClear}>
+        <button type="button" className="quiet-btn" style={{ minWidth: 24, minHeight: 24, height: 24 }} onClick={onClear}>
           清空
         </button>
       </div>

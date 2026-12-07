@@ -483,7 +483,7 @@ export function VoiceStudioEditor({
                           <button
                             type="button"
                             className="vw-btn vw-btn-ghost"
-                            style={{ height: 22, fontSize: 11 }}
+                            style={{ minWidth: 24, minHeight: 24, height: 24, fontSize: 11 }}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleAuditionSentence(s);
@@ -494,7 +494,7 @@ export function VoiceStudioEditor({
                           <button
                             type="button"
                             className="vw-btn vw-btn-ghost"
-                            style={{ height: 22, fontSize: 11, color: 'var(--vw-err)' }}
+                            style={{ minWidth: 24, minHeight: 24, height: 24, fontSize: 11, color: 'var(--vw-err)' }}
                             disabled={synthesizing}
                             onClick={(e) => {
                               e.stopPropagation();
