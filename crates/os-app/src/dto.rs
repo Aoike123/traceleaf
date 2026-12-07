@@ -698,6 +698,24 @@ pub enum ParamPriority {
     Call,
 }
 
+impl ParamPriority {
+    pub(crate) fn from_str_lossy(raw: &str) -> Self {
+        match raw {
+            "panel" => Self::Panel,
+            "call" => Self::Call,
+            _ => Self::Role,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Panel => "panel",
+            Self::Role => "role",
+            Self::Call => "call",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum UsagePriority {

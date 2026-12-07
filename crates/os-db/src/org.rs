@@ -2,7 +2,10 @@
 
 // Rust guideline compliant 2026-10-09
 
-use crate::{ComboHub, DbError, Department, Employee, MethodComboBindingRow, OsDb, select_rows};
+use crate::{
+    ComboHub, DbError, Department, Employee, MethodComboBindingRow, OsDb, select_rows,
+    validate_json,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 /// Default tier definitions used when seeding `role_profiles` for custom dynamic employee roles.
@@ -12,15 +15,23 @@ const DEFAULT_ROLE_TIERS: [(&str, &str, &str, &str, i64); 3] = [
     ("budget", "Budget", "gpt-5.4-mini", "low", 50_000),
 ];
 
+const LIST_METHOD_COMBO_BINDINGS_SQL: &str =
+    "SELECT method_id, combo_hub_id, is_recommended, sort_order
+     FROM method_combo_bindings
+     ORDER BY method_id ASC, sort_order ASC, combo_hub_id ASC";
+
 /// Idempotently seeds `flagship`, `balanced`, and `budget` `role_profiles` rows for `role_id`.
 ///
 /// # Errors
-/// Returns [`DbError::Sqlite`] if SQLite rejects the insert.
+/// Returns [`DbError::InvalidData`] if `role_id` is empty or whitespace, or [`DbError::Sqlite`] if SQLite rejects the insert.
 pub fn seed_default_role_profiles_tx(
     tx: &Transaction<'_>,
     role_id: &str,
     now_ms: i64,
 ) -> Result<(), DbError> {
+    if role_id.trim().is_empty() {
+        return Err(DbError::InvalidData("role_id must not be empty".into()));
+    }
     for (tier, label, model, effort, cap) in DEFAULT_ROLE_TIERS {
         let profile_id = format!("{role_id}:{tier}");
         let name = format!("{role_id} / {label}");
@@ -42,6 +53,9 @@ impl OsDb {
     lookup!(employee, Employee, id: &str);
 
     /// Lists all departments ordered by `sort_order ASC, created_at_ms ASC, id ASC`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the query fails.
     pub fn list_departments(&self) -> Result<Vec<Department>, DbError> {
         self.select(
             "SELECT * FROM departments ORDER BY sort_order ASC, created_at_ms ASC, id ASC",
@@ -51,6 +65,9 @@ impl OsDb {
     }
 
     /// Inserts or updates a department record.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the write fails.
     pub fn save_department(&self, department: &Department) -> Result<(), DbError> {
         self.with_conn(|conn| {
             department.write(
@@ -66,11 +83,17 @@ impl OsDb {
     }
 
     /// Deletes a department (cascading its employees via foreign key).
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the delete fails.
     pub fn delete_department(&self, id: &str) -> Result<bool, DbError> {
         self.with_conn(|conn| Ok(conn.execute("DELETE FROM departments WHERE id = ?1", [id])? == 1))
     }
 
     /// Lists employees, optionally filtered by `department_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the query fails.
     pub fn list_employees(&self, department_id: Option<&str>) -> Result<Vec<Employee>, DbError> {
         self.select(
             "SELECT * FROM employees
@@ -82,7 +105,12 @@ impl OsDb {
     }
 
     /// Inserts or updates an employee and ensures `role_profiles` exist for `employee.role_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidData`] if `employee.model_hub_json` is invalid JSON or `role_id` is blank,
+    /// or [`DbError::Sqlite`] / [`DbError::LockPoisoned`] on database failure.
     pub fn save_employee(&self, employee: &Employee) -> Result<(), DbError> {
+        validate_json(&employee.model_hub_json, "employees.model_hub_json")?;
         self.write_transaction(|tx| {
             seed_default_role_profiles_tx(tx, &employee.role_id, employee.updated_at_ms)?;
             employee.write(
@@ -107,11 +135,17 @@ impl OsDb {
     }
 
     /// Deletes an employee by `id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the delete fails.
     pub fn delete_employee(&self, id: &str) -> Result<bool, DbError> {
         self.with_conn(|conn| Ok(conn.execute("DELETE FROM employees WHERE id = ?1", [id])? == 1))
     }
 
     /// Lists all combo hubs ordered with built-in hubs first, then creation time.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the query fails.
     pub fn list_combo_hubs(&self) -> Result<Vec<ComboHub>, DbError> {
         self.select(
             "SELECT * FROM combo_hubs ORDER BY is_builtin DESC, created_at_ms ASC, id ASC",
@@ -121,7 +155,18 @@ impl OsDb {
     }
 
     /// Inserts or updates a combo hub record.
+    ///
+    /// Preserves the existing `is_builtin` flag and `created_at_ms` when updating an existing row.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidData`] if JSON fields are malformed, or [`DbError::Sqlite`] /
+    /// [`DbError::LockPoisoned`] on database failure.
     pub fn save_combo_hub(&self, hub: &ComboHub) -> Result<(), DbError> {
+        validate_json(&hub.primary_track_json, "combo_hubs.primary_track_json")?;
+        validate_json(
+            &hub.step_assignments_json,
+            "combo_hubs.step_assignments_json",
+        )?;
         self.with_conn(|conn| {
             hub.write(
                 conn,
@@ -140,6 +185,9 @@ impl OsDb {
     /// Deletes a non-built-in combo hub and clears any references cleanly.
     ///
     /// Returns `Ok(false)` when no row exists, or `Err(DbError::Conflict)` when `is_builtin` is true.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Conflict`] for built-in hubs or [`DbError::Sqlite`] / [`DbError::LockPoisoned`] on failure.
     pub fn delete_custom_combo_hub(&self, id: &str) -> Result<bool, DbError> {
         self.write_transaction(|tx| {
             let builtin: Option<bool> = tx
@@ -163,17 +211,21 @@ impl OsDb {
     }
 
     /// Lists all N:M bindings between `sop_methods` and `combo_hubs`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the query fails.
     pub fn list_method_combo_bindings(&self) -> Result<Vec<MethodComboBindingRow>, DbError> {
         self.select(
-            "SELECT method_id, combo_hub_id, is_recommended, sort_order
-             FROM method_combo_bindings
-             ORDER BY method_id ASC, sort_order ASC, combo_hub_id ASC",
+            LIST_METHOD_COMBO_BINDINGS_SQL,
             [],
             MethodComboBindingRow::read,
         )
     }
 
     /// Upserts or removes an N:M binding between a method and a combo hub, returning all bindings.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlite`] (including foreign-key constraint errors) or [`DbError::LockPoisoned`] on failure.
     pub fn set_method_combo_binding(
         &self,
         method_id: &str,
@@ -200,9 +252,7 @@ impl OsDb {
             }
             Ok(select_rows(
                 tx,
-                "SELECT method_id, combo_hub_id, is_recommended, sort_order
-                 FROM method_combo_bindings
-                 ORDER BY method_id ASC, sort_order ASC, combo_hub_id ASC",
+                LIST_METHOD_COMBO_BINDINGS_SQL,
                 [],
                 MethodComboBindingRow::read,
             )?)
@@ -210,6 +260,9 @@ impl OsDb {
     }
 
     /// Seeds default `role_profiles` for `role_id` idempotently.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidData`] if `role_id` is empty or whitespace, or [`DbError::Sqlite`] / [`DbError::LockPoisoned`] on failure.
     pub fn ensure_role_profiles(&self, role_id: &str, now_ms: i64) -> Result<(), DbError> {
         self.write_transaction(|tx| seed_default_role_profiles_tx(tx, role_id, now_ms))
     }

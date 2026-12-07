@@ -2,6 +2,7 @@ use super::*;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod org_and_migration;
 mod playbooks_and_mcn;
 
 fn seed(db: &OsDb) -> Result<(), DbError> {

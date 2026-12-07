@@ -390,6 +390,12 @@ impl ManagedPoolRouter {
         Ok(breakers.open().any(matches))
     }
 
+    pub(super) fn open_ambiguous_pools(&self) -> Result<HashSet<String>, PoolError> {
+        let mut breakers = lock(&self.inner.ambiguities);
+        breakers.refresh()?;
+        Ok(breakers.open().map(|a| a.pool_id.clone()).collect())
+    }
+
     pub fn is_job_fail_closed(&self, job_id: &str) -> bool {
         self.has_open_ambiguity(|a| a.job_id == job_id)
             .unwrap_or(true)

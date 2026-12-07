@@ -83,6 +83,27 @@ mod tests {
             host_lease_keys("vw_import_legacy_item", &json!({"node":"n"})),
             ["video:legacy-imports"]
         );
+        assert_eq!(
+            lease_keys(
+                "vw_generate_image",
+                &json!({"prompt":"p","output_rel_path":"assets/a.png"})
+            ),
+            ["video:file:assets/a.png"]
+        );
+        assert_eq!(
+            lease_keys(
+                "vw_generate_video",
+                &json!({"prompt":"p","output_rel_path":"clips/a.mp4"})
+            ),
+            ["video:file:clips/a.mp4"]
+        );
+        assert_eq!(
+            lease_keys(
+                "vw_synthesize_voice",
+                &json!({"path":"n.voice.json","sentence_id":"s1","text":"hi","output_rel_path":"audio/s1.wav"})
+            ),
+            ["video:file:n.voice.json", "video:file:audio/s1.wav"]
+        );
     }
 
     #[test]
@@ -244,5 +265,40 @@ mod tests {
         );
         assert!(arg_object(&json!({"meta": {"k": 1}}), "meta").is_ok());
         assert!(arg_object(&json!({"meta": [1]}), "meta").is_err());
+
+        assert!(
+            validate_call(
+                "vw_synthesize_voice",
+                &json!({
+                    "path": "a.voice.json",
+                    "sentence_id": "s1",
+                    "text": "hello",
+                    "provider_options": { "prompt_audio": "https://evil.example/x.wav" }
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_call(
+                "vw_generate_image",
+                &json!({
+                    "prompt": "cat",
+                    "output_rel_path": "cat.png",
+                    "seed": "bad"
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_call(
+                "vw_generate_video",
+                &json!({
+                    "prompt": "pan",
+                    "output_rel_path": "pan.mp4",
+                    "duration_sec": 0
+                })
+            )
+            .is_err()
+        );
     }
 }

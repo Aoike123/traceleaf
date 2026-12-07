@@ -465,6 +465,54 @@ fn debug_impl_reports_render_limit() {
     assert!(text.contains("render_limit: 2"));
 }
 
+struct RecordingSqliteTelemetryStore {
+    sqlite: os_telemetry::SqliteTelemetryStore,
+    media_jobs: Mutex<Vec<os_telemetry::MediaJobTelemetry>>,
+}
+
+impl RecordingSqliteTelemetryStore {
+    fn open_in_memory() -> Self {
+        Self {
+            sqlite: os_telemetry::SqliteTelemetryStore::open_in_memory().unwrap(),
+            media_jobs: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl os_telemetry::TelemetryStore for RecordingSqliteTelemetryStore {
+    async fn record_llm_call(
+        &self,
+        call: os_telemetry::LlmCallTelemetry,
+    ) -> Result<(), os_core::OsError> {
+        self.sqlite.record_llm_call(call).await
+    }
+
+    async fn record_media_job(
+        &self,
+        job: os_telemetry::MediaJobTelemetry,
+    ) -> Result<(), os_core::OsError> {
+        self.sqlite.record_media_job(job.clone()).await?;
+        let mut jobs = self.media_jobs.lock().unwrap();
+        if let Some(existing) = jobs.iter_mut().find(|item| item.job_id == job.job_id) {
+            *existing = job;
+        } else {
+            jobs.push(job);
+        }
+        Ok(())
+    }
+
+    async fn record_quota_observation(
+        &self,
+        window: os_telemetry::QuotaWindow,
+        observed_at_ms: i64,
+    ) -> Result<(), os_core::OsError> {
+        self.sqlite
+            .record_quota_observation(window, observed_at_ms)
+            .await
+    }
+}
+
 #[derive(Default)]
 struct MockTelemetryStore {
     media_jobs: Mutex<Vec<os_telemetry::MediaJobTelemetry>>,
@@ -677,6 +725,10 @@ async fn vw_generate_image_downloads_url_atomically_and_records_telemetry() {
     assert!(res.ok);
     assert_eq!(res.wrote_targets, vec!["assets/hero.png"]);
     assert_eq!(fs::read(root.join("assets/hero.png")).unwrap(), png_bytes);
+    assert_eq!(
+        res.content[0]["sha256"],
+        json!(studio_video::tools::hash::sha256_hex(&png_bytes))
+    );
 
     let jobs = telemetry.media_jobs.lock().unwrap();
     assert_eq!(jobs.len(), 1);
@@ -796,12 +848,28 @@ async fn vw_synthesize_voice_uses_managed_timbre_real_wav_duration_and_atomic_vo
     let updated: Value =
         serde_json::from_str(&fs::read_to_string(root.join("narration.voice.json")).unwrap())
             .unwrap();
+    let expected_sha = studio_video::tools::hash::sha256_hex(&wav);
     let f1 = updated["sentences"][0]["audio"]["file"].as_str().unwrap();
     let f2 = updated["sentences"][1]["audio"]["file"].as_str().unwrap();
     assert_ne!(f1, f2);
+    assert_eq!(f1, "narration_audio/s1.wav");
+    assert_eq!(f2, "narration_audio/s2.wav");
+    assert_eq!(updated.as_object().unwrap().len(), 6);
     assert_eq!(updated["sentences"][0]["state"], json!("ready"));
     assert_eq!(updated["sentences"][1]["state"], json!("ready"));
     assert_eq!(updated["sentences"][0]["audio"]["duration"], json!(0.25));
+    assert_eq!(
+        updated["sentences"][0]["audio"]["sha256"],
+        json!(expected_sha)
+    );
+    assert_eq!(
+        updated["sentences"][1]["audio"]["sha256"],
+        json!(expected_sha)
+    );
+    assert_eq!(
+        updated["sentences"][0]["audio"]["sampleRate"],
+        json!(16_000)
+    );
 
     let jobs = telemetry.media_jobs.lock().unwrap();
     assert_eq!(jobs.len(), 2);
@@ -815,10 +883,273 @@ async fn vw_synthesize_voice_uses_managed_timbre_real_wav_duration_and_atomic_vo
 }
 
 #[tokio::test]
+async fn vw_generate_video_polls_downloads_remote_url_and_records_telemetry() {
+    use std::sync::atomic::AtomicUsize;
+
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_clone = base_holder.clone();
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let poll_count_srv = poll_count.clone();
+    let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomvideo-payload".to_vec();
+    let mp4_for_server = mp4_bytes.clone();
+
+    let (base_url, server_task) = spawn_http_double(move |method, path| {
+        if method == "POST" && path.ends_with("/videos") {
+            let payload = json!({ "id": "vid_1", "status": "queued" });
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&payload).unwrap(),
+            );
+        }
+        if method == "GET" && path.ends_with("/videos/vid_1") {
+            let n = poll_count_srv.fetch_add(1, Ordering::SeqCst);
+            let payload = if n == 0 {
+                json!({ "id": "vid_1", "status": "processing" })
+            } else {
+                let base = base_holder_clone.lock().unwrap().clone();
+                json!({
+                    "id": "vid_1",
+                    "status": "completed",
+                    "url": format!("{base}/assets/clip.mp4")
+                })
+            };
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&payload).unwrap(),
+            );
+        }
+        if method == "GET" && path == "/assets/clip.mp4" {
+            return (200, "video/mp4", mp4_for_server.clone());
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let telemetry = Arc::new(RecordingSqliteTelemetryStore::open_in_memory());
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-media-vid".into(),
+                pool_id: "pool_media_video".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "openai-compatible".into(),
+                    base_url: Some(base_url),
+                },
+                credential_ref: "cred-video".into(),
+                models: vec!["sora-2".into()],
+                weight: 100,
+                max_concurrency: 2,
+                enabled: true,
+            }],
+            telemetry.sqlite.db().clone(),
+        )
+        .unwrap(),
+    );
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(telemetry.clone())
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_private_http: true,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(root.join("frames")).unwrap();
+    fs::write(
+        root.join("frames/first.png"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+    )
+    .unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let res = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "vid-1".into(),
+                name: "vw_generate_video".into(),
+                arguments: json!({
+                    "prompt": "slow harbor pan",
+                    "output_rel_path": "clips/scene1.mp4",
+                    "model": "sora-2",
+                    "duration_sec": 4,
+                    "source_image_rel_path": "frames/first.png"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.ok, "{:?}", res.content);
+    assert_eq!(res.wrote_targets, vec!["clips/scene1.mp4"]);
+    assert_eq!(fs::read(root.join("clips/scene1.mp4")).unwrap(), mp4_bytes);
+    assert_eq!(
+        res.content[0]["sha256"],
+        json!(studio_video::tools::hash::sha256_hex(&mp4_bytes))
+    );
+    assert_eq!(poll_count.load(Ordering::SeqCst), 2);
+
+    let jobs = telemetry.media_jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].pack, "generation");
+    assert_eq!(jobs[0].operation, "generate_video");
+    assert_eq!(jobs[0].status, "completed");
+    assert_eq!(jobs[0].thread_id.as_deref(), Some("thr-1"));
+    assert_eq!(jobs[0].output_rel_path.as_deref(), Some("clips/scene1.mp4"));
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn vw_synthesize_voice_supports_mp3_and_preflight_blocks_missing_sentence() {
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    // 10 frames of MPEG-1 Layer III, 128 kbps, 44100 Hz (0.261s).
+    let mut mp3 = Vec::new();
+    for _ in 0..10 {
+        mp3.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        mp3.resize(mp3.len() + 417 - 4, 0);
+    }
+    let mp3_for_server = mp3.clone();
+
+    let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        if path.ends_with("/audio/speech") {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            return (200, "audio/mpeg", mp3_for_server.clone());
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-media-voice-mp3".into(),
+            pool_id: "pool_media_voice_mp3".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred-voice".into(),
+            models: vec!["gpt-4o-mini-tts".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]));
+    let telemetry = Arc::new(MockTelemetryStore::default());
+    let resolver = Arc::new(MockVoiceResolver {
+        sample: VoiceAssetSample {
+            mime: "audio/wav".into(),
+            data: minimal_pcm_wav(16_000, 1_600),
+            transcript: Some("reference line".into()),
+            preset_id: None,
+        },
+    });
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(telemetry)
+        .with_voice_resolver(resolver)
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_private_http: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let timbre = format!("m_{}", "b".repeat(32));
+    let voice_doc = json!({
+        "version": 1,
+        "title": "Narration",
+        "voice": timbre,
+        "sentences": [{ "id": "s1", "text": "Line one.", "state": "empty" }],
+        "audio": Value::Null,
+        "updatedAt": "2026-12-07T00:00:00Z"
+    });
+    fs::write(
+        root.join("narration.voice.json"),
+        serde_json::to_string_pretty(&voice_doc).unwrap(),
+    )
+    .unwrap();
+
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    // Missing sentence_id fails pre-flight before hitting HTTP endpoint.
+    let bad = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-missing".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "narration.voice.json",
+                    "sentence_id": "nonexistent",
+                    "text": "Line."
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!bad.ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Format omitted: driver defaults to MP3, filename switches cleanly to `.mp3`.
+    let res = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-mp3".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "narration.voice.json",
+                    "sentence_id": "s1",
+                    "text": "Line one."
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.ok, "{:?}", res.content);
+    assert_eq!(res.content[0]["output_rel_path"], "narration_audio/s1.mp3");
+    assert_eq!(res.content[0]["duration_sec"], json!(0.261));
+    let expected_sha = studio_video::tools::hash::sha256_hex(&mp3);
+    let updated: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("narration.voice.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        updated["sentences"][0]["audio"]["file"],
+        json!("narration_audio/s1.mp3")
+    );
+    assert_eq!(
+        updated["sentences"][0]["audio"]["sha256"],
+        json!(expected_sha)
+    );
+    assert_eq!(
+        updated["sentences"][0]["audio"]["sampleRate"],
+        json!(44_100)
+    );
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
 async fn vw_generate_image_fails_closed_on_ambiguous_download_bound_to_thread() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_count_srv = hit_count.clone();
     let base_holder = Arc::new(Mutex::new(String::new()));
     let base_holder_clone = base_holder.clone();
     let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        hit_count_srv.fetch_add(1, Ordering::SeqCst);
         if path.ends_with("/images/generations") {
             let base = base_holder_clone.lock().unwrap().clone();
             let payload = json!({
@@ -836,22 +1167,26 @@ async fn vw_generate_image_fails_closed_on_ambiguous_download_bound_to_thread() 
     .await;
     *base_holder.lock().unwrap() = base_url.clone();
 
-    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
-        os_pool::PoolEndpoint {
-            id: "ep-media-ambig".into(),
-            pool_id: "pool_media_ambig".into(),
-            endpoint_kind: os_pool::EndpointKind::MediaDriver {
-                driver_id: "openai-compatible".into(),
-                base_url: Some(base_url),
-            },
-            credential_ref: "cred-media".into(),
-            models: vec!["gpt-image-1".into()],
-            weight: 100,
-            max_concurrency: 1,
-            enabled: true,
-        },
-    ]));
-    let telemetry = Arc::new(MockTelemetryStore::default());
+    let telemetry = Arc::new(RecordingSqliteTelemetryStore::open_in_memory());
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-media-ambig".into(),
+                pool_id: "pool_media_ambig".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "openai-compatible".into(),
+                    base_url: Some(base_url),
+                },
+                credential_ref: "cred-media".into(),
+                models: vec!["gpt-image-1".into()],
+                weight: 100,
+                max_concurrency: 1,
+                enabled: true,
+            }],
+            telemetry.sqlite.db().clone(),
+        )
+        .unwrap(),
+    );
     let bridge = VideoStudioBridge::new(config(1))
         .with_pool_router(router.clone())
         .with_telemetry_store(telemetry.clone())
@@ -884,11 +1219,44 @@ async fn vw_generate_image_fails_closed_on_ambiguous_download_bound_to_thread() 
     let err = res.content[0]["error"].as_str().unwrap_or_default();
     assert!(err.contains("500") || err.contains("download"), "{err}");
     assert!(router.is_pool_fail_closed("pool_media_ambig"));
+    assert!(router.last_persist_error().is_none());
     let alerts = router.ambiguous_alerts().unwrap();
     assert_eq!(alerts.len(), 1);
-    let jobs = telemetry.media_jobs.lock().unwrap();
-    assert_eq!(jobs[0].status, "ambiguous");
-    assert_eq!(jobs[0].thread_id.as_deref(), Some("thr-1"));
+    let alert_job_id = alerts[0].job_id.clone();
+    assert!(router.is_job_fail_closed(&alert_job_id));
+
+    {
+        let jobs = telemetry.media_jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, alert_job_id);
+        assert_eq!(jobs[0].status, "ambiguous");
+        assert_eq!(jobs[0].thread_id.as_deref(), Some("thr-1"));
+        assert_eq!(jobs[0].pack, "generation");
+    }
+
+    // Breaker latch blocks subsequent calls with zero upstream HTTP requests.
+    let hits_before = hit_count.load(Ordering::SeqCst);
+    let blocked = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "img-blocked".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "must stay blocked",
+                    "output_rel_path": "assets/blocked.png",
+                    "model": "gpt-image-1"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!blocked.ok);
+    assert_eq!(hit_count.load(Ordering::SeqCst), hits_before);
+
+    assert!(router.resolve_ambiguous(&alert_job_id));
+    assert!(!router.is_pool_fail_closed("pool_media_ambig"));
+    assert!(!router.is_job_fail_closed(&alert_job_id));
 
     server_task.abort();
     fs::remove_dir_all(&root).unwrap();

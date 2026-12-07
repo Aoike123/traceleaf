@@ -98,8 +98,7 @@ pub(super) async fn await_turn_result(
                 {
                     break status;
                 }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(StudioError::Message("runtime event stream closed".into()));
                 }

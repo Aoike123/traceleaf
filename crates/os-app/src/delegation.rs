@@ -96,39 +96,49 @@ impl DelegationResolver for AppDelegationResolver {
         let quota_guards = self.quota_guards.clone();
         let req_clone = req.clone();
         tokio::task::spawn_blocking(move || {
-            resolve_delegation_sync(&db, &pool_router, &quota_guards, &req_clone)
+            Self::resolve_delegation_sync(&db, &pool_router, &quota_guards, &req_clone)
         })
         .await
         .map_err(|e| RuntimeError::Internal(format!("delegation task failed: {e}")))?
     }
 }
 
-fn resolve_delegation_sync(
-    db: &OsDb,
-    pool_router: &ManagedPoolRouter,
-    quota_guards: &QuotaGuardRegistry,
-    req: &DelegationResolveReq,
-) -> Result<DelegationTarget, RuntimeError> {
-    let workspace = db
-        .workspace(&req.workspace_id)
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?
-        .ok_or_else(|| {
-            RuntimeError::Internal(format!("workspace `{}` not found", req.workspace_id))
-        })?;
-    if workspace.studio_id != req.studio_id {
-        return Err(RuntimeError::Internal(
-            "delegation target workspace belongs to a different studio".into(),
-        ));
+impl AppDelegationResolver {
+    pub(crate) fn resolve_delegation_sync(
+        db: &OsDb,
+        pool_router: &ManagedPoolRouter,
+        quota_guards: &QuotaGuardRegistry,
+        req: &DelegationResolveReq,
+    ) -> Result<DelegationTarget, RuntimeError> {
+        if req.studio_id.trim().is_empty()
+            || req.workspace_id.trim().is_empty()
+            || req.role_id.trim().is_empty()
+        {
+            return Err(RuntimeError::Internal(
+                "delegation request requires non-empty studio_id, workspace_id, and role_id".into(),
+            ));
+        }
+        let workspace = db
+            .workspace(&req.workspace_id)
+            .map_err(|e| RuntimeError::Internal(e.to_string()))?
+            .ok_or_else(|| {
+                RuntimeError::Internal(format!("workspace `{}` not found", req.workspace_id))
+            })?;
+        if workspace.studio_id != req.studio_id {
+            return Err(RuntimeError::Internal(
+                "delegation target workspace belongs to a different studio".into(),
+            ));
+        }
+
+        let plan = resolve_delegation_plan(db, Some(pool_router), Some(quota_guards), req)?;
+
+        Ok(DelegationTarget {
+            studio_id: req.studio_id.clone(),
+            workspace_id: req.workspace_id.clone(),
+            role_id: req.role_id.clone(),
+            track: plan.track,
+        })
     }
-
-    let plan = resolve_delegation_plan(db, Some(pool_router), Some(quota_guards), req)?;
-
-    Ok(DelegationTarget {
-        studio_id: req.studio_id.clone(),
-        workspace_id: req.workspace_id.clone(),
-        role_id: req.role_id.clone(),
-        track: plan.track,
-    })
 }
 
 pub(crate) struct CodeAttention {

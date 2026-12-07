@@ -1007,8 +1007,20 @@ async fn sticky_eviction_and_failover_keep_affinity_bounded_and_isolated() {
 
 #[tokio::test]
 async fn resolve_adaptive_candidate_excludes_media_prefers_permits_and_falls_back_when_saturated() {
-    let media_only = endpoint("ep_media", "pool_mix", 2);
-    let mut cli_codex = PoolEndpoint {
+    let media_only = PoolEndpoint {
+        id: "ep_media".into(),
+        pool_id: "pool_mix".into(),
+        endpoint_kind: EndpointKind::MediaDriver {
+            driver_id: "renderer".into(),
+            base_url: None,
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: 100,
+        max_concurrency: 2,
+        enabled: true,
+    };
+    let cli_codex = PoolEndpoint {
         id: "ep_codex".into(),
         pool_id: "pool_cli".into(),
         endpoint_kind: EndpointKind::CliOAuth {
@@ -1022,7 +1034,6 @@ async fn resolve_adaptive_candidate_excludes_media_prefers_permits_and_falls_bac
         max_concurrency: 1,
         enabled: true,
     };
-    cli_codex.max_concurrency = 1;
     let api_ep = PoolEndpoint {
         id: "ep_api".into(),
         pool_id: "pool_api".into(),
@@ -1115,4 +1126,402 @@ async fn resolve_adaptive_candidate_excludes_media_prefers_permits_and_falls_bac
         )
         .unwrap();
     assert_eq!(picked_budget.pool_id, "pool_api");
+}
+
+#[test]
+fn resolve_adaptive_candidate_strictly_excludes_media_driver_even_with_matching_model() {
+    let media_same_pool = PoolEndpoint {
+        id: "ep_media_heavy".into(),
+        pool_id: "pool_shared".into(),
+        endpoint_kind: EndpointKind::MediaDriver {
+            driver_id: "video-gen".into(),
+            base_url: Some("https://media.invalid".into()),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: 10_000,
+        max_concurrency: 16,
+        enabled: true,
+    };
+    let media_wildcard = PoolEndpoint {
+        id: "ep_media_only".into(),
+        pool_id: "pool_media_only".into(),
+        endpoint_kind: EndpointKind::MediaDriver {
+            driver_id: "audio-gen".into(),
+            base_url: None,
+        },
+        credential_ref: String::new(),
+        models: Vec::new(),
+        weight: 100,
+        max_concurrency: 8,
+        enabled: true,
+    };
+    let dialogue_ep = PoolEndpoint {
+        id: "ep_dialogue".into(),
+        pool_id: "pool_shared".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiResponses,
+            base_url: "https://llm.invalid/v1".into(),
+        },
+        credential_ref: "vault:llm".into(),
+        models: vec!["gpt-5.4".into()],
+        weight: 1,
+        max_concurrency: 1,
+        enabled: true,
+    };
+    let router = ManagedPoolRouter::new(vec![media_same_pool, media_wildcard, dialogue_ep]);
+    let empty_excl = HashSet::new();
+
+    // Media-only pool chain never yields a dialogue candidate, even with wildcard models.
+    let err = router
+        .resolve_adaptive_candidate(
+            &["pool_media_only".to_string()],
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+        )
+        .expect_err("MediaDriver-only pool must fail dialogue selection");
+    assert!(matches!(err, PoolError::NoHealthyEndpoint(_)));
+
+    // Shared pool skips high-weight MediaDriver and picks the dialogue endpoint.
+    let picked = router
+        .resolve_adaptive_candidate(
+            &["pool_media_only".to_string(), "pool_shared".to_string()],
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(picked.pool_id, "pool_shared");
+    assert_eq!(picked.endpoint_id, "ep_dialogue");
+}
+
+#[tokio::test]
+async fn resolve_adaptive_candidate_prefers_free_permits_and_falls_back_without_false_no_healthy() {
+    let router = ManagedPoolRouter::new(vec![
+        endpoint("ep_primary_a", "pool_primary", 1),
+        endpoint("ep_primary_b", "pool_primary", 1),
+        endpoint("ep_secondary", "pool_secondary", 1),
+    ]);
+    let chain = vec!["pool_primary".to_string(), "pool_secondary".to_string()];
+    let empty_excl = HashSet::new();
+
+    // Saturating `ep_primary_a` keeps selection inside `pool_primary` via `ep_primary_b`.
+    let held_a = router
+        .acquire_preferred(
+            request("pool_primary", RoutingStrategy::WeightedRoundRobin),
+            Some("ep_primary_a"),
+            token(),
+        )
+        .await
+        .unwrap();
+    let pick_b = router
+        .resolve_adaptive_candidate(&chain, None, Some("gpt-4o"), &empty_excl, None, None)
+        .unwrap();
+    assert_eq!(pick_b.endpoint_id, "ep_primary_b");
+
+    // Saturating `ep_primary_b` too skips saturated `pool_primary` in favor of idle `pool_secondary`.
+    let held_b = router
+        .acquire_preferred(
+            request("pool_primary", RoutingStrategy::WeightedRoundRobin),
+            Some("ep_primary_b"),
+            token(),
+        )
+        .await
+        .unwrap();
+    let pick_secondary = router
+        .resolve_adaptive_candidate(&chain, None, Some("gpt-4o"), &empty_excl, None, None)
+        .unwrap();
+    assert_eq!(pick_secondary.pool_id, "pool_secondary");
+    assert_eq!(pick_secondary.endpoint_id, "ep_secondary");
+
+    // Saturating all pools still resolves a healthy-but-saturated candidate rather than failing.
+    let held_sec = router
+        .acquire(
+            request("pool_secondary", RoutingStrategy::WeightedRoundRobin),
+            token(),
+        )
+        .await
+        .unwrap();
+    let pick_saturated = router
+        .resolve_adaptive_candidate(&chain, None, Some("gpt-4o"), &empty_excl, None, None)
+        .unwrap();
+    assert_eq!(pick_saturated.pool_id, "pool_primary");
+
+    // Excluding all endpoints in `pool_primary` falls back to saturated `ep_secondary`.
+    let excl_primary: HashSet<String> = ["ep_primary_a".into(), "ep_primary_b".into()].into();
+    let pick_excl = router
+        .resolve_adaptive_candidate(&chain, None, Some("gpt-4o"), &excl_primary, None, None)
+        .unwrap();
+    assert_eq!(pick_excl.endpoint_id, "ep_secondary");
+
+    // Excluding every eligible endpoint returns `NoHealthyEndpoint`.
+    let excl_all: HashSet<String> = [
+        "ep_primary_a".into(),
+        "ep_primary_b".into(),
+        "ep_secondary".into(),
+    ]
+    .into();
+    let err = router
+        .resolve_adaptive_candidate(&chain, None, Some("gpt-4o"), &excl_all, None, None)
+        .expect_err("all endpoints excluded must fail");
+    assert!(matches!(err, PoolError::NoHealthyEndpoint(_)));
+    drop((held_a, held_b, held_sec));
+}
+
+#[test]
+fn resolve_adaptive_candidate_quota_guard_exhaustion_and_reset_auto_recovery() {
+    let router = ManagedPoolRouter::new(vec![
+        PoolEndpoint {
+            id: "ep_sub".into(),
+            pool_id: "pool_sub".into(),
+            endpoint_kind: EndpointKind::CliOAuth {
+                backend: CliBackend::Codex,
+                isolated_home: std::path::PathBuf::from("/tmp/sub-codex"),
+                account_id: "acc_sub".into(),
+            },
+            credential_ref: String::new(),
+            models: vec!["gpt-5.4".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+        PoolEndpoint {
+            id: "ep_api".into(),
+            pool_id: "pool_api".into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiResponses,
+                base_url: "https://api.invalid/v1".into(),
+            },
+            credential_ref: "vault:api".into(),
+            models: vec!["gpt-5.4".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]);
+
+    let guards = crate::QuotaGuardRegistry::new();
+    let sub_guard = guards.register("pool_sub", "pool_api");
+    let t0 = 1_000_000i64;
+    let reset_at = t0 + 30_000;
+    sub_guard.mark_exhausted_at(t0, Some(reset_at), QuotaWindowKind::FiveHour);
+
+    let chain = vec!["pool_sub".to_string(), "pool_api".to_string()];
+    let empty_excl = HashSet::new();
+
+    // Before `resets_at_ms`: guard routes directly to fallback `pool_api`.
+    let before_reset = router
+        .resolve_adaptive_candidate_at(
+            &chain,
+            Some(&guards),
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+            None,
+            false,
+            reset_at - 1,
+        )
+        .unwrap();
+    assert_eq!(before_reset.pool_id, "pool_api");
+    assert_eq!(before_reset.endpoint_id, "ep_api");
+
+    // At `now_ms == resets_at_ms`: guard auto-recovers to `pool_sub` without manual clear.
+    let at_reset = router
+        .resolve_adaptive_candidate_at(
+            &chain,
+            Some(&guards),
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+            None,
+            false,
+            reset_at,
+        )
+        .unwrap();
+    assert_eq!(at_reset.pool_id, "pool_sub");
+    assert_eq!(at_reset.endpoint_id, "ep_sub");
+    assert!(!sub_guard.is_exhausted_at(reset_at));
+
+    // Also verify wall-clock `resolve_adaptive_candidate` recovers past a historical reset timestamp.
+    sub_guard.mark_exhausted_at(1_000, Some(2_000), QuotaWindowKind::Weekly);
+    let wall_recovered = router
+        .resolve_adaptive_candidate(
+            &chain,
+            Some(&guards),
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(wall_recovered.pool_id, "pool_sub");
+}
+
+#[tokio::test]
+async fn resolve_adaptive_candidate_matrix_vs_pinned_and_reentrant_budget_check() {
+    let mut cli_codex = endpoint("ep_codex", "pool_matrix_cli", 2);
+    cli_codex.models = vec!["gpt-5.4".into()];
+    cli_codex.endpoint_kind = EndpointKind::CliOAuth {
+        backend: CliBackend::Codex,
+        isolated_home: std::path::PathBuf::from("/tmp/m-codex"),
+        account_id: "acc_codex".into(),
+    };
+
+    let mut cli_dsh = endpoint("ep_dsh", "pool_matrix_cli", 2);
+    cli_dsh.models = vec!["deepseek-reasoner".into(), "gpt-5.4".into()];
+    cli_dsh.endpoint_kind = EndpointKind::CliDriver {
+        driver_id: "dsh".into(),
+        protocol: CliProtocol::DshHeadlessJson,
+        command: "dsh".into(),
+        args: Vec::new(),
+        auth_mode: CliAuthMode::ApiKeyIsolated,
+        isolated_home: Some(std::path::PathBuf::from("/tmp/m-dsh")),
+        account_id: Some("acc_dsh".into()),
+        api_key_env: None,
+        base_url: None,
+        api_protocol: None,
+        extra_env: Default::default(),
+        sandbox_args: Vec::new(),
+    };
+
+    let mut api_vision = endpoint("ep_api_vision", "pool_pinned_api", 2);
+    api_vision.models = vec!["gpt-4o".into(), "gpt-5.4".into()];
+
+    let mut api_text_only = endpoint("ep_api_text", "pool_pinned_api", 2);
+    api_text_only.models = vec!["deepseek-chat".into()];
+
+    let router = ManagedPoolRouter::new(vec![cli_codex, cli_dsh, api_vision, api_text_only]);
+    let empty_excl = HashSet::new();
+
+    // Matrix chain: `preferred_cli_backend` selects Dsh over Codex inside `pool_matrix_cli`.
+    let matrix_chain = vec!["pool_matrix_cli".to_string(), "pool_pinned_api".to_string()];
+    let picked_dsh = router
+        .resolve_adaptive_candidate_for_thread(
+            &matrix_chain,
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            Some(&CliBackend::Dsh),
+            None,
+            Some("thread-matrix"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(picked_dsh.endpoint_id, "ep_dsh");
+
+    // Acquiring on `thread-matrix` records sticky affinity for `ep_dsh`.
+    let mut sticky_req = request("pool_matrix_cli", RoutingStrategy::StickyPriority);
+    sticky_req.thread_id = Some("thread-matrix".into());
+    let sticky_lease = router
+        .acquire_preferred(sticky_req, Some("ep_dsh"), token())
+        .await
+        .unwrap();
+    assert_eq!(sticky_lease.endpoint.id, "ep_dsh");
+    drop(sticky_lease);
+
+    // Matrix `require_vision = true` skips non-vision `pool_matrix_cli` (`gpt-5.4` / `deepseek-reasoner`)
+    // and picks vision-capable `ep_api_vision` in `pool_pinned_api`.
+    let picked_vision = router
+        .resolve_adaptive_candidate_for_thread(
+            &matrix_chain,
+            None,
+            None,
+            &empty_excl,
+            None,
+            None,
+            Some("thread-matrix"),
+            true,
+        )
+        .unwrap();
+    assert_eq!(picked_vision.pool_id, "pool_pinned_api");
+    assert_eq!(picked_vision.endpoint_id, "ep_api_vision");
+
+    // Pinned mode: putting `pool_pinned_api` first overrides matrix sticky affinity on `thread-matrix`.
+    let pinned_first_chain = vec!["pool_pinned_api".to_string(), "pool_matrix_cli".to_string()];
+    let picked_pinned = router
+        .resolve_adaptive_candidate_for_thread(
+            &pinned_first_chain,
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            Some(&CliBackend::Dsh),
+            None,
+            Some("thread-matrix"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(picked_pinned.pool_id, "pool_pinned_api");
+    assert_eq!(picked_pinned.endpoint_id, "ep_api_vision");
+
+    // Strict single-pool pin fails closed when its endpoints are excluded, rather than leaking to matrix.
+    let strict_pinned = vec!["pool_pinned_api".to_string()];
+    let excl_pinned: HashSet<String> = ["ep_api_vision".into(), "ep_api_text".into()].into();
+    let pinned_err = router
+        .resolve_adaptive_candidate(
+            &strict_pinned,
+            None,
+            Some("gpt-5.4"),
+            &excl_pinned,
+            None,
+            None,
+        )
+        .expect_err("strict pinned pool must not leak into other matrix pools");
+    assert!(matches!(pinned_err, PoolError::NoHealthyEndpoint(_)));
+
+    // Re-entrant `budget_check` querying `router.endpoint_status` must not deadlock.
+    let reentrant_budget = |account_id: &str| {
+        let _ = router.endpoint_status("ep_codex").unwrap();
+        account_id != "acc_codex"
+    };
+    let picked_reentrant = router
+        .resolve_adaptive_candidate(
+            &matrix_chain,
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            Some(&reentrant_budget),
+        )
+        .unwrap();
+    assert_eq!(picked_reentrant.endpoint_id, "ep_dsh");
+
+    // Ambiguous alert on `pool_matrix_cli` fails closed for the entire pool in adaptive resolution.
+    router.record_outcome(
+        "ep_codex",
+        EndpointOutcome::Ambiguous {
+            job_id: "adaptive-ambig".into(),
+            detail: "lost ack".into(),
+        },
+    );
+    let after_ambig = router
+        .resolve_adaptive_candidate(
+            &matrix_chain,
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(after_ambig.pool_id, "pool_pinned_api");
+    assert!(
+        router
+            .resolve_adaptive_candidate(
+                &["pool_matrix_cli".to_string()],
+                None,
+                Some("gpt-5.4"),
+                &empty_excl,
+                None,
+                None,
+            )
+            .is_err()
+    );
+    assert!(router.resolve_ambiguous("adaptive-ambig"));
 }

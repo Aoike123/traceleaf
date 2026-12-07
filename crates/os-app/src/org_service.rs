@@ -4,7 +4,10 @@
 //! N:M `sop_methods <-> combo_hubs`, and zero-restart thread `ComboHub` / `UsagePriority` switching.
 
 use os_core::time::now_ms;
-use os_db::{ComboHub, Department, Employee, MethodComboBindingRow, rusqlite::params};
+use os_db::{
+    ComboHub, Department, Employee, MethodComboBindingRow, rusqlite::OptionalExtension,
+    rusqlite::params,
+};
 use os_runtime::ExecutionTrack;
 use serde_json::Value;
 use uuid::Uuid;
@@ -17,7 +20,7 @@ use crate::{
         UpsertComboHubRequest, UpsertDepartmentRequest, UpsertEmployeeRequest, UsagePriority,
     },
     error::AppError,
-    turn_service::thread_summary_from_db,
+    turn_service::{thread_summary_from_db, validate_execution_track},
 };
 
 fn parse_view_kind(raw: &str) -> Result<EmployeeViewKind, AppError> {
@@ -32,22 +35,6 @@ fn view_kind_str(kind: EmployeeViewKind) -> &'static str {
     match kind {
         EmployeeViewKind::Code => "code",
         EmployeeViewKind::Video => "video",
-    }
-}
-
-fn parse_param_priority(raw: &str) -> ParamPriority {
-    match raw {
-        "panel" => ParamPriority::Panel,
-        "call" => ParamPriority::Call,
-        _ => ParamPriority::Role,
-    }
-}
-
-fn param_priority_str(p: ParamPriority) -> &'static str {
-    match p {
-        ParamPriority::Panel => "panel",
-        ParamPriority::Role => "role",
-        ParamPriority::Call => "call",
     }
 }
 
@@ -105,7 +92,7 @@ pub(crate) fn combo_hub_to_record(row: ComboHub) -> Result<ComboHubRecord, AppEr
         description: row.description,
         primary_track,
         step_assignments,
-        param_priority: parse_param_priority(&row.param_priority),
+        param_priority: ParamPriority::from_str_lossy(&row.param_priority),
         is_builtin: row.is_builtin,
         created_at_ms: row.created_at_ms,
         updated_at_ms: row.updated_at_ms,
@@ -424,6 +411,9 @@ impl MeridianApp {
                 "combo hub name must not be empty".into(),
             ));
         }
+        if let Some(ref track) = request.primary_track {
+            validate_execution_track(track)?;
+        }
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let now = now_ms();
@@ -448,7 +438,7 @@ impl MeridianApp {
                 description: request.description,
                 primary_track_json,
                 step_assignments_json,
-                param_priority: param_priority_str(request.param_priority).to_string(),
+                param_priority: request.param_priority.as_str().to_string(),
                 is_builtin: existing.as_ref().is_some_and(|h| h.is_builtin),
                 created_at_ms: existing.as_ref().map_or(now, |h| h.created_at_ms),
                 updated_at_ms: now,
@@ -544,6 +534,20 @@ impl MeridianApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let usage_priority = match usage_priority {
+            Some(UsagePriority::Pinned { pool_id }) => {
+                let trimmed = pool_id.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::InvalidArgument(
+                        "pinned usage_priority requires non-empty pool_id".into(),
+                    ));
+                }
+                Some(UsagePriority::Pinned {
+                    pool_id: trimmed.to_string(),
+                })
+            }
+            other => other,
+        };
         let explicit_pinned = pinned_pool_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -565,7 +569,11 @@ impl MeridianApp {
                     let row = db
                         .combo_hub(cid)?
                         .ok_or_else(|| AppError::NotFound(format!("combo_hub `{cid}` not found")))?;
-                    Some(combo_hub_to_record(row)?)
+                    let record = combo_hub_to_record(row)?;
+                    if let Some(ref track) = record.primary_track {
+                        validate_execution_track(track)?;
+                    }
+                    Some(record)
                 }
                 None => None,
             };
@@ -606,23 +614,36 @@ impl MeridianApp {
                     )?;
                 }
 
+                if let Some(ref employee_id) = emp_clone {
+                    let existing_model_hub: Option<String> = tx
+                        .query_row(
+                            "SELECT model_hub_json FROM employees WHERE id = ?1",
+                            [employee_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(raw_hub) = existing_model_hub {
+                        let next_model_hub_json = if let Some(ref usage) = usage_clone {
+                            let mut hub_cfg: ModelCombinationHub =
+                                serde_json::from_str(&raw_hub).unwrap_or_default();
+                            hub_cfg.usage_priority = usage.clone();
+                            serde_json::to_string(&hub_cfg).map_err(|e| {
+                                os_db::DbError::Sqlite(
+                                    os_db::rusqlite::Error::ToSqlConversionFailure(Box::new(e)),
+                                )
+                            })?
+                        } else {
+                            raw_hub
+                        };
+                        tx.execute(
+                            "UPDATE employees SET combo_hub_id = ?1, model_hub_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                            params![hub_id_q.as_deref(), next_model_hub_json, now, employee_id],
+                        )?;
+                    }
+                }
+
                 Ok(())
             })?;
-
-            if let Some(ref employee_id) = emp_clone
-                && let Some(mut emp) = db.employee(employee_id)?
-            {
-                emp.combo_hub_id = hub_id_q.clone();
-                if let Some(ref usage) = usage_clone {
-                    let mut hub_cfg: ModelCombinationHub =
-                        serde_json::from_str(&emp.model_hub_json).unwrap_or_default();
-                    hub_cfg.usage_priority = usage.clone();
-                    emp.model_hub_json = serde_json::to_string(&hub_cfg)
-                        .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
-                }
-                emp.updated_at_ms = now;
-                db.save_employee(&emp)?;
-            }
 
             Ok::<_, AppError>(hub_record.and_then(|h| h.primary_track))
         })

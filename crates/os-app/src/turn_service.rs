@@ -71,6 +71,33 @@ pub(crate) async fn registered_root(
     Ok(PathBuf::from(workspace.2))
 }
 
+pub(crate) fn validate_execution_track(track: &ExecutionTrack) -> Result<(), AppError> {
+    match track {
+        ExecutionTrack::Native { pool_id, model, .. } => {
+            if pool_id.trim().is_empty() || model.trim().is_empty() {
+                return Err(AppError::InvalidArgument(
+                    "Native track requires non-empty pool_id and model".into(),
+                ));
+            }
+        }
+        ExecutionTrack::ExternalCli { pool_id, .. } => {
+            if pool_id.trim().is_empty() {
+                return Err(AppError::InvalidArgument(
+                    "ExternalCli track requires non-empty pool_id".into(),
+                ));
+            }
+        }
+        ExecutionTrack::Adaptive { pool_chain, .. } => {
+            if pool_chain.is_empty() || pool_chain.iter().any(|p| p.trim().is_empty()) {
+                return Err(AppError::InvalidArgument(
+                    "Adaptive track requires non-empty pool_id entries in pool_chain".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl MeridianApp {
     pub async fn create_thread(&self, spec: CreateThreadSpec) -> Result<ThreadHandle, AppError> {
         if spec.workspace_id.trim().is_empty() || spec.studio_id.trim().is_empty() {
@@ -248,29 +275,7 @@ impl MeridianApp {
                 "thread_id must not be empty".into(),
             ));
         }
-        match &track {
-            ExecutionTrack::Native { pool_id, model, .. } => {
-                if pool_id.trim().is_empty() || model.trim().is_empty() {
-                    return Err(AppError::InvalidArgument(
-                        "Native track requires non-empty pool_id and model".into(),
-                    ));
-                }
-            }
-            ExecutionTrack::ExternalCli { pool_id, .. } => {
-                if pool_id.trim().is_empty() {
-                    return Err(AppError::InvalidArgument(
-                        "ExternalCli track requires non-empty pool_id".into(),
-                    ));
-                }
-            }
-            ExecutionTrack::Adaptive { pool_chain, .. } => {
-                if pool_chain.is_empty() || pool_chain.iter().all(|p| p.trim().is_empty()) {
-                    return Err(AppError::InvalidArgument(
-                        "Adaptive track requires at least one non-empty pool_id".into(),
-                    ));
-                }
-            }
-        }
+        validate_execution_track(&track)?;
         self.runtime.switch_track(thread_id, track).await?;
         let tid = thread_id.to_owned();
         let db = self.db.clone();

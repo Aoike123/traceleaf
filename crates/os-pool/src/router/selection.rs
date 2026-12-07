@@ -43,11 +43,7 @@ impl ManagedPoolRouter {
         let with_capacity = candidates
             .iter()
             .copied()
-            .filter(|index| {
-                let state = &endpoints[*index];
-                state.semaphore.available_permits()
-                    >= usize::try_from(*state.permits_per_acquire.borrow()).unwrap_or(usize::MAX)
-            })
+            .filter(|index| endpoints[*index].has_free_permit())
             .collect::<Vec<_>>();
         let capacity_candidates = if with_capacity.is_empty() {
             &candidates
@@ -425,17 +421,72 @@ impl ManagedPoolRouter {
         thread_id: Option<&str>,
         require_vision: bool,
     ) -> Result<AdaptiveCandidate, PoolError> {
+        self.resolve_adaptive_candidate_at(
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            thread_id,
+            require_vision,
+            now_ms(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "deterministic time-aware adaptive resolution"
+    )]
+    pub(crate) fn resolve_adaptive_candidate_at(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&dyn Fn(&str) -> bool>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+        now: i64,
+    ) -> Result<AdaptiveCandidate, PoolError> {
         if pool_chain.is_empty() {
             return Err(PoolError::NoHealthyEndpoint("adaptive".into()));
         }
 
+        let effective_pools = expand_pool_chain_at(pool_chain, quota_guards, now);
+        if effective_pools.is_empty() {
+            return Err(PoolError::NoHealthyEndpoint(pool_chain[0].clone()));
+        }
+
+        let ambiguous_pools = self.open_ambiguous_pools()?;
         let circuit_broken_accounts = self.circuit_broken_accounts();
-        let effective_pools = expand_pool_chain(pool_chain, quota_guards);
+        // Evaluate user-supplied budget closures outside `self.inner.endpoints` to prevent lock inversion.
+        let budget_denied = if let Some(check) = budget_check {
+            let account_ids: Vec<String> = {
+                let endpoints = lock(&self.inner.endpoints);
+                let mut seen = HashSet::new();
+                endpoints
+                    .iter()
+                    .filter(|state| effective_pools.iter().any(|p| p == &state.endpoint.pool_id))
+                    .filter_map(|state| state.endpoint.endpoint_kind.resolve_cli_driver())
+                    .filter_map(|resolved| resolved.account_id)
+                    .filter(|id| !circuit_broken_accounts.contains(id))
+                    .filter(|id| seen.insert(id.clone()))
+                    .collect()
+            };
+            account_ids
+                .into_iter()
+                .filter(|id| !check(id))
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
 
         // Two passes: prefer pools with free semaphore permits first, then saturated healthy pools.
         for require_free_permit in [true, false] {
             for pool_id in &effective_pools {
-                if self.has_open_ambiguity(|a| a.pool_id == *pool_id)? {
+                if ambiguous_pools.contains(pool_id) {
                     continue;
                 }
                 let strategy = self.effective_strategy(pool_id);
@@ -448,7 +499,6 @@ impl ManagedPoolRouter {
                     strategy,
                     exclude_endpoint_ids: exclude_endpoint_ids.clone(),
                 };
-                let now = now_ms();
                 let mut endpoints = lock(&self.inner.endpoints);
                 for state in endpoints.iter_mut() {
                     state.refresh(now);
@@ -461,12 +511,9 @@ impl ManagedPoolRouter {
                             && account_budget_ok(
                                 &state.endpoint,
                                 &circuit_broken_accounts,
-                                budget_check,
+                                &budget_denied,
                             )
-                            && (!require_free_permit
-                                || state.semaphore.available_permits()
-                                    >= usize::try_from(*state.permits_per_acquire.borrow())
-                                        .unwrap_or(usize::MAX))
+                            && (!require_free_permit || state.has_free_permit())
                     })
                     .map(|(index, _)| index)
                     .collect::<Vec<_>>();
@@ -551,9 +598,10 @@ impl ManagedPoolRouter {
     }
 }
 
-fn expand_pool_chain(
+fn expand_pool_chain_at(
     pool_chain: &[String],
     quota_guards: Option<&QuotaGuardRegistry>,
+    now_ms: i64,
 ) -> Vec<String> {
     let mut ordered = Vec::with_capacity(pool_chain.len());
     let mut seen = HashSet::new();
@@ -563,7 +611,7 @@ fn expand_pool_chain(
         }
         if let Some(guards) = quota_guards
             && let Some(guard) = guards.get(pool_id)
-            && let crate::PoolSelection::FallbackApi { pool_id: fb } = guard.select()
+            && let crate::PoolSelection::FallbackApi { pool_id: fb } = guard.select_at(now_ms)
             && fb != *pool_id
         {
             if !fb.trim().is_empty() && seen.insert(fb.clone()) {
@@ -581,7 +629,7 @@ fn expand_pool_chain(
 fn account_budget_ok(
     endpoint: &crate::PoolEndpoint,
     circuit_broken_accounts: &HashSet<String>,
-    budget_check: Option<&dyn Fn(&str) -> bool>,
+    budget_denied: &HashSet<String>,
 ) -> bool {
     let Some(resolved) = endpoint.endpoint_kind.resolve_cli_driver() else {
         return true;
@@ -589,10 +637,7 @@ fn account_budget_ok(
     let Some(account_id) = resolved.account_id.as_deref() else {
         return true;
     };
-    if circuit_broken_accounts.contains(account_id) {
-        return false;
-    }
-    budget_check.is_none_or(|check| check(account_id))
+    !circuit_broken_accounts.contains(account_id) && !budget_denied.contains(account_id)
 }
 
 fn expiry_score(endpoint: &EndpointState, now_ms: i64) -> i64 {

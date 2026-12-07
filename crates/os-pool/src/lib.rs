@@ -361,7 +361,7 @@ pub struct AdaptiveCandidate {
     pub endpoint_kind: EndpointKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolAcquireRequest {
     pub pool_id: String,
     pub required_kind: Option<EndpointKindFilter>,
@@ -444,6 +444,12 @@ pub trait PoolRouter: Send + Sync {
         self.acquire(req, cancel).await
     }
 
+    /// Selects a healthy dialogue endpoint (`LlmApi | CliOAuth | CliDriver`) across `pool_chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::NoHealthyEndpoint`] when no eligible dialogue endpoint exists across
+    /// `pool_chain`, or [`PoolError::Storage`] if fail-closed ambiguity state cannot be refreshed.
     fn resolve_adaptive_candidate(
         &self,
         pool_chain: &[String],
@@ -461,7 +467,17 @@ pub trait PoolRouter: Send + Sync {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Context-aware variant of [`PoolRouter::resolve_adaptive_candidate`] honoring sticky thread
+    /// affinity and vision capability requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::NoHealthyEndpoint`] when no eligible dialogue endpoint exists across
+    /// `pool_chain`, or [`PoolError::Storage`] if fail-closed ambiguity state cannot be refreshed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "trait signature matches adaptive router thread context"
+    )]
     fn resolve_adaptive_candidate_for_thread(
         &self,
         pool_chain: &[String],

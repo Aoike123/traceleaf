@@ -34,30 +34,44 @@ ON CONFLICT(role_id, studio_id) DO UPDATE SET
     updated_at_ms = excluded.updated_at_ms
 "#;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SqliteRoleRouteTable {
     db: OsDb,
 }
 
 impl SqliteRoleRouteTable {
+    /// Creates a route table backed by `db`.
+    #[must_use]
     pub fn new(db: OsDb) -> Self {
         Self { db }
     }
 
+    /// Alias for [`Self::new`].
+    #[must_use]
     pub fn open(db: OsDb) -> Self {
         Self::new(db)
     }
 
+    /// Returns a reference to the underlying database handle.
+    #[must_use]
     pub fn db(&self) -> &OsDb {
         &self.db
     }
 
+    /// Inserts or updates a route without overwriting an existing full track when the primary pool is unchanged.
+    ///
+    /// # Errors
+    /// Returns [`OsError::InvalidArgument`] if identifiers or fallbacks are invalid, or [`OsError::Storage`] on DB failure.
     pub fn upsert(&self, route: &RoleRoute) -> Result<(), OsError> {
         self.upsert_with_track(route, None)
     }
 
     /// An explicit track replaces the stored JSON. A pool-only edit retains
     /// the current track when the primary pool stays the same.
+    ///
+    /// # Errors
+    /// Returns [`OsError::InvalidArgument`] if `route` or `primary_track_json` is invalid,
+    /// or [`OsError::Storage`] on database failure.
     pub fn upsert_with_track(
         &self,
         route: &RoleRoute,
@@ -65,26 +79,7 @@ impl SqliteRoleRouteTable {
     ) -> Result<(), OsError> {
         validate_route(route)?;
         if let Some(track) = primary_track_json {
-            let has_pool_id = track
-                .get("pool_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty());
-            let has_adaptive_chain = track
-                .get("track")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t == "adaptive")
-                && track
-                    .get("pool_chain")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !id.trim().is_empty());
-            if !has_pool_id && !has_adaptive_chain {
-                return Err(OsError::InvalidArgument(
-                    "primary track must contain a non-empty pool_id or adaptive pool_chain[0]"
-                        .into(),
-                ));
-            }
+            validate_primary_track_json(track)?;
         }
         let fallback_chain_json = serde_json::to_string(&route.fallback_pool_ids)
             .map_err(|error| OsError::InvalidArgument(format!("ROLE_ROUTE_FALLBACK: {error}")))?;
@@ -110,14 +105,26 @@ impl SqliteRoleRouteTable {
         Ok(())
     }
 
+    /// Alias for [`Self::upsert`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::upsert`].
     pub fn set(&self, route: &RoleRoute) -> Result<(), OsError> {
         self.upsert(route)
     }
 
+    /// Alias for [`Self::upsert`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::upsert`].
     pub fn save(&self, route: &RoleRoute) -> Result<(), OsError> {
         self.upsert(route)
     }
 
+    /// Loads a route for `(role_id, studio_id)` if present.
+    ///
+    /// # Errors
+    /// Returns [`OsError::InvalidArgument`] if either key is blank, or [`OsError::Storage`] on DB/decode failure.
     pub fn get(&self, role_id: &str, studio_id: &str) -> Result<Option<RoleRoute>, OsError> {
         if role_id.trim().is_empty() || studio_id.trim().is_empty() {
             return Err(OsError::InvalidArgument(
@@ -141,25 +148,38 @@ impl SqliteRoleRouteTable {
             })
             .map_err(OsError::from)?;
 
-        match stored {
-            Some((primary, fallback)) => Ok(Some(RoleRoute {
-                role_id: role_id.to_string(),
-                studio_id: studio_id.to_string(),
-                primary_pool_id: parse_primary_track(&primary)?,
-                fallback_pool_ids: parse_fallback_chain(&fallback)?,
-            })),
-            None => Ok(None),
-        }
+        stored
+            .map(|(primary, fallback)| {
+                decode_role_route(
+                    role_id.to_string(),
+                    studio_id.to_string(),
+                    &primary,
+                    &fallback,
+                )
+            })
+            .transpose()
     }
 
+    /// Alias for [`Self::get`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::get`].
     pub fn load(&self, role_id: &str, studio_id: &str) -> Result<Option<RoleRoute>, OsError> {
         self.get(role_id, studio_id)
     }
 
+    /// Alias for [`Self::list_for_studio`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::list_for_studio`].
     pub fn routes_for_studio(&self, studio_id: &str) -> Result<Vec<RoleRoute>, OsError> {
         self.list_for_studio(studio_id)
     }
 
+    /// Lists all routes configured for `studio_id`, ordered by `role_id ASC`.
+    ///
+    /// # Errors
+    /// Returns [`OsError::InvalidArgument`] if `studio_id` is blank, or [`OsError::Storage`] on DB/decode failure.
     pub fn list_for_studio(&self, studio_id: &str) -> Result<Vec<RoleRoute>, OsError> {
         if studio_id.trim().is_empty() {
             return Err(OsError::InvalidArgument(
@@ -189,19 +209,16 @@ impl SqliteRoleRouteTable {
 
         stored
             .into_iter()
-            .map(
-                |(role_id, primary, fallback)| -> Result<RoleRoute, OsError> {
-                    Ok(RoleRoute {
-                        role_id,
-                        studio_id: studio_id.to_string(),
-                        primary_pool_id: parse_primary_track(&primary)?,
-                        fallback_pool_ids: parse_fallback_chain(&fallback)?,
-                    })
-                },
-            )
+            .map(|(role_id, primary, fallback)| {
+                decode_role_route(role_id, studio_id.to_string(), &primary, &fallback)
+            })
             .collect()
     }
 
+    /// Lists all routes across all studios, ordered by `studio_id ASC, role_id ASC`.
+    ///
+    /// # Errors
+    /// Returns [`OsError::Storage`] on DB or JSON decode failure.
     pub fn list_all(&self) -> Result<Vec<RoleRoute>, OsError> {
         let stored = self
             .db
@@ -226,19 +243,16 @@ impl SqliteRoleRouteTable {
 
         stored
             .into_iter()
-            .map(
-                |(role_id, studio_id, primary, fallback)| -> Result<RoleRoute, OsError> {
-                    Ok(RoleRoute {
-                        role_id,
-                        studio_id,
-                        primary_pool_id: parse_primary_track(&primary)?,
-                        fallback_pool_ids: parse_fallback_chain(&fallback)?,
-                    })
-                },
-            )
+            .map(|(role_id, studio_id, primary, fallback)| {
+                decode_role_route(role_id, studio_id, &primary, &fallback)
+            })
             .collect()
     }
 
+    /// Deletes the route for `(role_id, studio_id)`, returning whether a row was removed.
+    ///
+    /// # Errors
+    /// Returns [`OsError::Storage`] on database failure.
     pub fn delete(&self, role_id: &str, studio_id: &str) -> Result<bool, OsError> {
         let changed = self
             .db
@@ -253,9 +267,51 @@ impl SqliteRoleRouteTable {
         Ok(changed > 0)
     }
 
+    /// Alias for [`Self::delete`].
+    ///
+    /// # Errors
+    /// Propagates errors from [`Self::delete`].
     pub fn remove(&self, role_id: &str, studio_id: &str) -> Result<bool, OsError> {
         self.delete(role_id, studio_id)
     }
+}
+
+fn decode_role_route(
+    role_id: String,
+    studio_id: String,
+    primary_raw: &str,
+    fallback_raw: &str,
+) -> Result<RoleRoute, OsError> {
+    Ok(RoleRoute {
+        role_id,
+        studio_id,
+        primary_pool_id: parse_primary_track(primary_raw)?,
+        fallback_pool_ids: parse_fallback_chain(fallback_raw)?,
+    })
+}
+
+fn validate_primary_track_json(track: &Value) -> Result<(), OsError> {
+    let valid = match track.get("track").and_then(Value::as_str) {
+        Some("adaptive") => track
+            .get("pool_chain")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|id| !id.trim().is_empty()))
+            }),
+        _ => track
+            .get("pool_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty()),
+    };
+    if !valid {
+        return Err(OsError::InvalidArgument(
+            "primary track must contain a non-empty pool_id or adaptive pool_chain".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_route(route: &RoleRoute) -> Result<(), OsError> {
@@ -293,16 +349,19 @@ fn parse_primary_track(raw: &str) -> Result<String, OsError> {
     match value {
         Value::String(pool_id) => Ok(pool_id),
         Value::Null => Ok(String::new()),
-        Value::Object(map) => map
-            .get("pool_id")
-            .or_else(|| map.get("primary_pool_id"))
-            .or_else(|| map.get("track_id"))
-            .and_then(Value::as_str)
+        Value::Object(map) => ["pool_id", "primary_pool_id", "track_id"]
+            .into_iter()
+            .find_map(|key| {
+                map.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+            })
             .or_else(|| {
                 map.get("pool_chain")
                     .and_then(Value::as_array)
                     .and_then(|arr| arr.first())
                     .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
             })
             .map(str::to_string)
             .ok_or_else(|| {

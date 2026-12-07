@@ -78,7 +78,7 @@ impl WriteLeases {
             leases,
             holder: ctx.thread_id.clone(),
             studio: ctx.studio_id.clone(),
-            held: Default::default(),
+            held: BTreeSet::new(),
             heartbeats: vec![],
             lost_lease: CancellationToken::new(),
         }
@@ -166,7 +166,14 @@ pub struct ScopedMcpGate {
     sealed: bool,
 }
 impl ScopedMcpGate {
-    #[allow(clippy::too_many_arguments)]
+    /// Creates a new turn-scoped MCP gate validated against the studio session context.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if the session token is empty or scope IDs do not match.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires turn-scoped MCP gate dependencies"
+    )]
     pub fn new(
         config: ScopedMcpGateConfig,
         ctx: StudioSessionCtx,
@@ -213,6 +220,10 @@ impl ScopedMcpGate {
             sealed: false,
         })
     }
+    /// Exchanges the one-time bootstrap bearer token to authenticate the session.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if the token is missing, already consumed, or invalid.
     pub fn authenticate(&mut self, token: &str) -> Result<(), RuntimeError> {
         if self.token.as_deref() != Some(token) {
             return Err(error("invalid or consumed MCP token"));
@@ -228,6 +239,10 @@ impl ScopedMcpGate {
             Err(error("MCP authentication required"))
         }
     }
+    /// Lists studio tools visible under this session's role allowlist.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if the session is unauthenticated or studio tool listing fails.
     pub async fn list_tools(&self) -> Result<Vec<ToolDef>, RuntimeError> {
         self.check()?;
         let mut tools = self.studio.list_tools(&self.ctx).await.map_err(error)?;
@@ -238,6 +253,7 @@ impl ScopedMcpGate {
         });
         Ok(tools)
     }
+    #[must_use]
     pub fn has_writes(&self) -> bool {
         self.side_effect_committed
             || self
@@ -245,6 +261,7 @@ impl ScopedMcpGate {
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
+    #[must_use]
     pub fn with_write_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         if self.side_effect_committed {
             flag.store(true, Ordering::Release);
@@ -297,18 +314,26 @@ impl ScopedMcpGate {
             text.push_str(&dfa.flush());
         }
     }
-    pub(crate) fn user(&mut self, text: String) {
+    pub(crate) fn user(&mut self, text: &str) {
         self.finish_text();
-        self.transcript.user(self.redactor.text(&text));
+        self.transcript.user(self.redactor.text(text));
     }
     pub(crate) fn seal(&mut self) {
         self.sealed = true;
     }
+    /// Seals the gate and releases all held studio resource leases.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if releasing any lease fails.
     pub async fn release(&mut self) -> Result<(), RuntimeError> {
         self.sealed = true;
         self.finish_text();
         self.leases.release().await
     }
+    /// Executes a studio tool call within the authenticated session scope.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on unauthenticated/disallowed tools, validation errors, or lease failure.
     pub async fn call_tool(&mut self, call: ToolCall) -> Result<ToolResult, RuntimeError> {
         self.call_tool_cancellable(call, &CancellationToken::new())
             .await
@@ -384,7 +409,7 @@ impl ScopedMcpGate {
             tool: safe_call.name.clone(),
             call_id: safe_call.call_id.clone(),
             ok: r.ok,
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             wrote_targets: r.wrote_targets.clone(),
         });
         let state =
@@ -424,6 +449,10 @@ impl ScopedMcpGate {
             .map(|_| r)
             .map_err(|e| error(self.redactor.text(&e.to_string())))
     }
+    /// Runs `StudioPlugin::verify_edits` across written targets and returns a repair prompt if needed.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if a lease expired, a write had unknown side effects, or retry limit was reached.
     pub async fn verify_completed(&mut self) -> Result<Option<String>, RuntimeError> {
         if self.leases.lost_lease.is_cancelled() {
             return Err(error("studio lease expired"));

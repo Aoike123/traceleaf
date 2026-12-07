@@ -3808,3 +3808,974 @@ async fn org_service_supports_custom_employee_role_and_thread_combo_hub_hot_swit
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&ws_root);
 }
+
+#[tokio::test]
+async fn probe_pool_endpoint_with_file_vault_checks_headers_url_guards_redaction_and_cli() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let base = temp_dir("probe-vault");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("meridian.db");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let captured_srv = captured.clone();
+    let return_401 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let return_401_srv = return_401.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured_srv = captured_srv.clone();
+            let return_401_srv = return_401_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                captured_srv.lock().unwrap().push((path.clone(), req));
+                let (status, reason, body) =
+                    if return_401_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        (
+                            401,
+                            "Unauthorized",
+                            r#"{"error":"invalid sk-ant-vault-secret-999"}"#.to_string(),
+                        )
+                    } else if path == "/v1beta/models" {
+                        (
+                            200,
+                            "OK",
+                            r#"{"models":[{"name":"models/gemini-2.5-pro"}]}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            "OK",
+                            r#"{"data":[{"id":"gpt-5.4"},{"id":"claude-4-sonnet"}]}"#.to_string(),
+                        )
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let app = MeridianApp::open_at(
+        db_path,
+        VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        AppOptions {
+            data_dir: Some(data_dir.clone()),
+            worktree_root: Some(base.join("worktrees")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. OpenAI Completions -> /v1/models + Authorization: Bearer
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_oai".into(),
+        pool_id: "pool_oai".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: format!("http://127.0.0.1:{port}"),
+        },
+        credential_ref: "cred_oai".into(),
+        models: vec![],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: Some("sk-oai-vault-secret-111".into()),
+    })
+    .await
+    .unwrap();
+    let res_oai = app.probe_pool_endpoint("ep_oai").await.unwrap();
+    assert!(res_oai.ok);
+    assert_eq!(res_oai.detected_models, vec!["gpt-5.4", "claude-4-sonnet"]);
+
+    // 2. OpenAI Responses with /v4 suffix -> /v4/models (no double /v1)
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_v4".into(),
+        pool_id: "pool_v4".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiResponses,
+            base_url: format!("http://127.0.0.1:{port}/v4"),
+        },
+        credential_ref: "cred_v4".into(),
+        models: vec![],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: Some("sk-v4-vault-secret-222".into()),
+    })
+    .await
+    .unwrap();
+    assert!(app.probe_pool_endpoint("ep_v4").await.unwrap().ok);
+
+    // 3. Anthropic Messages -> /v1/models + x-api-key + anthropic-version, plus 401 secret redaction
+    let ant_secret = "sk-ant-vault-secret-999";
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_ant".into(),
+        pool_id: "pool_ant".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::AnthropicMessages,
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+        },
+        credential_ref: "cred_ant".into(),
+        models: vec![],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: Some(ant_secret.into()),
+    })
+    .await
+    .unwrap();
+    assert!(app.probe_pool_endpoint("ep_ant").await.unwrap().ok);
+    return_401.store(true, std::sync::atomic::Ordering::SeqCst);
+    let res_ant_401 = app.probe_pool_endpoint("ep_ant").await.unwrap();
+    assert!(!res_ant_401.ok);
+    assert_eq!(res_ant_401.status, "auth_error");
+    assert!(!res_ant_401.message.contains(ant_secret));
+    return_401.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 4. Google Generative AI -> /v1beta/models + x-goog-api-key
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_gem_2".into(),
+        pool_id: "pool_gem_2".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::GoogleGenerativeAi,
+            base_url: format!("http://127.0.0.1:{port}/v1beta"),
+        },
+        credential_ref: "cred_gem_2".into(),
+        models: vec![],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: Some("AIza-vault-secret-333".into()),
+    })
+    .await
+    .unwrap();
+    let res_gem = app.probe_pool_endpoint("ep_gem_2").await.unwrap();
+    assert!(res_gem.ok);
+    assert_eq!(res_gem.detected_models, vec!["gemini-2.5-pro"]);
+
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs[0].0, "/v1/models");
+    assert!(
+        reqs[0]
+            .1
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-oai-vault-secret-111")
+    );
+    assert_eq!(reqs[1].0, "/v4/models");
+    assert_eq!(reqs[2].0, "/v1/models");
+    let ant_lower = reqs[2].1.to_ascii_lowercase();
+    assert!(ant_lower.contains("x-api-key: sk-ant-vault-secret-999"));
+    assert!(ant_lower.contains("anthropic-version: 2023-06-01"));
+    assert_eq!(reqs[4].0, "/v1beta/models");
+    assert!(
+        reqs[4]
+            .1
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: aiza-vault-secret-333")
+    );
+
+    // 5. Empty base_url fails cleanly as unreachable without panicking
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_empty_url".into(),
+        pool_id: "pool_empty".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: String::new(),
+        },
+        credential_ref: String::new(),
+        models: vec![],
+        weight: Some(100),
+        max_concurrency: Some(1),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    let res_empty = app.probe_pool_endpoint("ep_empty_url").await.unwrap();
+    assert!(!res_empty.ok);
+    assert_eq!(res_empty.status, "unreachable");
+
+    // 6. CLI binary probe: missing binary -> cli_missing; valid binary -> ok
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_cli_missing".into(),
+        pool_id: "pool_cli_missing".into(),
+        endpoint_kind: EndpointKind::CliDriver {
+            driver_id: "custom".into(),
+            protocol: os_pool::CliProtocol::Acp,
+            command: "meridian-definitely-missing-cli-bin-xyz".into(),
+            args: vec![],
+            auth_mode: os_pool::CliAuthMode::HostAuth,
+            isolated_home: None,
+            account_id: None,
+            api_key_env: None,
+            base_url: None,
+            api_protocol: None,
+            extra_env: Default::default(),
+            sandbox_args: vec![],
+        },
+        credential_ref: String::new(),
+        models: vec![],
+        weight: Some(100),
+        max_concurrency: Some(1),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    let res_cli_miss = app.probe_pool_endpoint("ep_cli_missing").await.unwrap();
+    assert!(!res_cli_miss.ok);
+    assert_eq!(res_cli_miss.status, "cli_missing");
+
+    #[cfg(windows)]
+    let cli_script = {
+        let p = base.join("fake-cli.cmd");
+        std::fs::write(&p, "@echo off\r\necho fake-cli 1.2.3\r\n").unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let cli_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = base.join("fake-cli.sh");
+        std::fs::write(&p, "#!/bin/sh\necho fake-cli 1.2.3\n").unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_cli_ok".into(),
+        pool_id: "pool_cli_ok".into(),
+        endpoint_kind: EndpointKind::CliDriver {
+            driver_id: "fake_cli".into(),
+            protocol: os_pool::CliProtocol::Acp,
+            command: cli_script.to_string_lossy().into_owned(),
+            args: vec![],
+            auth_mode: os_pool::CliAuthMode::IsolatedHome,
+            isolated_home: Some(data_dir.join("cli-homes").join("ep_cli_ok")),
+            account_id: None,
+            api_key_env: None,
+            base_url: None,
+            api_protocol: None,
+            extra_env: Default::default(),
+            sandbox_args: vec![],
+        },
+        credential_ref: String::new(),
+        models: vec!["fake-model".into()],
+        weight: Some(100),
+        max_concurrency: Some(1),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    let res_cli_ok = app.probe_pool_endpoint("ep_cli_ok").await.unwrap();
+    assert!(res_cli_ok.ok, "CLI probe failed: {}", res_cli_ok.message);
+    assert_eq!(res_cli_ok.status, "ok");
+    assert!(res_cli_ok.message.contains("fake-cli 1.2.3"));
+    assert_eq!(res_cli_ok.detected_models, vec!["fake-model"]);
+
+    server.abort();
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn delete_pool_endpoint_cleans_role_routes_combo_hubs_and_employees_without_empty_primary() {
+    let base = temp_dir("delete-orphans");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let app = MeridianApp::open_at(
+        data_dir.join("meridian.db"),
+        VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        AppOptions {
+            data_dir: Some(data_dir),
+            worktree_root: Some(base.join("worktrees")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for (id, pool, cred, secret) in [
+        ("ep_dead", "pool_dead", "cred_dead", "sk-dead-1"),
+        ("ep_bak", "pool_backup", "cred_shared", "sk-shared-1"),
+        ("ep_shared_2", "pool_other", "cred_shared", "sk-shared-1"),
+    ] {
+        app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+            id: id.into(),
+            pool_id: pool.into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiCompletions,
+                base_url: "https://api.example.invalid/v1".into(),
+            },
+            credential_ref: cred.into(),
+            models: vec!["gpt-5.4".into()],
+            weight: Some(100),
+            max_concurrency: Some(2),
+            enabled: Some(true),
+            secret: Some(secret.into()),
+        })
+        .await
+        .unwrap();
+    }
+
+    // RoleRoute 1: Native dead + fallback -> promotes pool_backup
+    app.set_role_route(crate::dto::SetRoleRouteRequest {
+        role_id: "writer".into(),
+        studio_id: "video".into(),
+        primary_pool_id: "pool_dead".into(),
+        fallback_pool_ids: vec!["pool_backup".into()],
+        primary_track: Some(ExecutionTrack::Native {
+            pool_id: "pool_dead".into(),
+            model: "gpt-5.4".into(),
+            reasoning_effort: None,
+        }),
+    })
+    .await
+    .unwrap();
+    // RoleRoute 2: Adaptive ["pool_dead", "pool_backup"] -> strips pool_dead, persists ["pool_backup"]
+    app.set_role_route(crate::dto::SetRoleRouteRequest {
+        role_id: "coder".into(),
+        studio_id: "code".into(),
+        primary_pool_id: "pool_dead".into(),
+        fallback_pool_ids: vec![],
+        primary_track: Some(ExecutionTrack::Adaptive {
+            pool_chain: vec!["pool_dead".into(), "pool_backup".into()],
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: None,
+            preferred_cli_backend: None,
+        }),
+    })
+    .await
+    .unwrap();
+    // RoleRoute 3: Native dead with no fallback -> deleted
+    app.set_role_route(crate::dto::SetRoleRouteRequest {
+        role_id: "director".into(),
+        studio_id: "video".into(),
+        primary_pool_id: "pool_dead".into(),
+        fallback_pool_ids: vec![],
+        primary_track: Some(ExecutionTrack::Native {
+            pool_id: "pool_dead".into(),
+            model: "gpt-5.4".into(),
+            reasoning_effort: None,
+        }),
+    })
+    .await
+    .unwrap();
+
+    // ComboHub with Adaptive primary_track + 2 slots (one with fallback, one without)
+    let hub = app
+        .upsert_combo_hub(crate::dto::UpsertComboHubRequest {
+            id: Some("hub_orphan".into()),
+            name: "Orphan Cleanup Hub".into(),
+            description: String::new(),
+            primary_track: Some(ExecutionTrack::Adaptive {
+                pool_chain: vec!["pool_dead".into(), "pool_backup".into()],
+                model: Some("gpt-5.4".into()),
+                reasoning_effort: None,
+                preferred_cli_backend: None,
+            }),
+            step_assignments: vec![
+                crate::dto::RoleCombinationSlot {
+                    role_id: "writer".into(),
+                    label: "Writer".into(),
+                    primary_pool_id: "pool_dead".into(),
+                    fallback_pool_ids: vec!["pool_backup".into()],
+                    ..Default::default()
+                },
+                crate::dto::RoleCombinationSlot {
+                    role_id: "dead_only".into(),
+                    label: "Dead Only".into(),
+                    primary_pool_id: "pool_dead".into(),
+                    fallback_pool_ids: vec![],
+                    ..Default::default()
+                },
+            ],
+            param_priority: crate::dto::ParamPriority::Role,
+        })
+        .await
+        .unwrap();
+
+    // Employee with model_hub referencing pool_dead in primary_track, step_assignments, and Pinned usage_priority
+    let dept = app
+        .upsert_department(crate::dto::UpsertDepartmentRequest {
+            id: Some("dept_orphan".into()),
+            name: "Cleanup Dept".into(),
+            description: String::new(),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    let emp = app
+        .upsert_employee(crate::dto::UpsertEmployeeRequest {
+            id: Some("emp_orphan".into()),
+            department_id: dept.id.clone(),
+            name: "Orphan Bot".into(),
+            persona_prompt: String::new(),
+            avatar_kind: "orb".into(),
+            role_id: "orphan_role".into(),
+            method_id: None,
+            combo_hub_id: Some(hub.id.clone()),
+            model_hub: Some(crate::dto::ModelCombinationHub {
+                primary_track: Some(ExecutionTrack::Native {
+                    pool_id: "pool_dead".into(),
+                    model: "gpt-5.4".into(),
+                    reasoning_effort: None,
+                }),
+                step_assignments: vec![
+                    crate::dto::RoleCombinationSlot {
+                        role_id: "orphan_role".into(),
+                        label: "Orphan".into(),
+                        primary_pool_id: "pool_dead".into(),
+                        fallback_pool_ids: vec!["pool_backup".into()],
+                        ..Default::default()
+                    },
+                    crate::dto::RoleCombinationSlot {
+                        role_id: "orphan_no_fb".into(),
+                        label: "No Fallback".into(),
+                        primary_pool_id: "pool_dead".into(),
+                        fallback_pool_ids: vec![],
+                        ..Default::default()
+                    },
+                ],
+                param_priority: crate::dto::ParamPriority::Role,
+                usage_priority: crate::dto::UsagePriority::Pinned {
+                    pool_id: "pool_dead".into(),
+                },
+            }),
+            workspace_id: None,
+            view_kind: crate::dto::EmployeeViewKind::Code,
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+
+    app.delete_pool_endpoint("ep_dead").await.unwrap();
+
+    // Role routes verified
+    let routes = app.list_role_routes().await.unwrap();
+    let writer_route = routes
+        .iter()
+        .find(|r| r.route.role_id == "writer")
+        .expect("writer route promoted");
+    assert_eq!(writer_route.route.primary_pool_id, "pool_backup");
+    assert!(writer_route.route.fallback_pool_ids.is_empty());
+
+    let coder_route = routes
+        .iter()
+        .find(|r| r.route.role_id == "coder")
+        .expect("coder adaptive route stripped");
+    assert_eq!(coder_route.route.primary_pool_id, "pool_backup");
+    assert_eq!(
+        coder_route.primary_track,
+        Some(ExecutionTrack::Adaptive {
+            pool_chain: vec!["pool_backup".into()],
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: None,
+            preferred_cli_backend: None,
+        })
+    );
+    assert!(!routes.iter().any(|r| r.route.role_id == "director"));
+
+    // ComboHub verified: zero empty primary_pool_id
+    let reloaded_hub = app
+        .list_combo_hubs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.id == hub.id)
+        .unwrap();
+    assert_eq!(
+        reloaded_hub.primary_track,
+        Some(ExecutionTrack::Adaptive {
+            pool_chain: vec!["pool_backup".into()],
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: None,
+            preferred_cli_backend: None,
+        })
+    );
+    assert_eq!(reloaded_hub.step_assignments.len(), 1);
+    assert_eq!(
+        reloaded_hub.step_assignments[0].primary_pool_id,
+        "pool_backup"
+    );
+    assert!(
+        reloaded_hub
+            .step_assignments
+            .iter()
+            .all(|s| !s.primary_pool_id.is_empty())
+    );
+
+    // Employee verified: primary_track nulled, pinned reset to matrix, zero empty primary_pool_id
+    let reloaded_emp = app
+        .list_employees(Some(&dept.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == emp.id)
+        .unwrap();
+    assert!(reloaded_emp.model_hub.primary_track.is_none());
+    assert_eq!(
+        reloaded_emp.model_hub.usage_priority,
+        crate::dto::UsagePriority::Matrix
+    );
+    assert_eq!(reloaded_emp.model_hub.step_assignments.len(), 1);
+    assert_eq!(
+        reloaded_emp.model_hub.step_assignments[0].primary_pool_id,
+        "pool_backup"
+    );
+
+    // Vault cleanup: unreferenced cred_dead removed; shared cred_shared preserved
+    assert!(app.vault.resolve("cred_dead").await.unwrap().is_none());
+    assert!(app.vault.resolve("cred_shared").await.unwrap().is_some());
+
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn config_resolver_handles_cascade_missing_hub_clamp_effort_budget_and_delegation_sync() {
+    use crate::config_resolver::{clamp_effort, resolve_delegation_plan};
+    use crate::delegation::AppDelegationResolver;
+
+    assert_eq!(
+        clamp_effort("max", "gpt-5.4-mini").0,
+        "medium",
+        "max effort must clamp down to medium on mini models"
+    );
+    assert_eq!(clamp_effort("max", "gpt-5.4").0, "xhigh");
+    assert_eq!(clamp_effort("none", "o3").0, "low");
+
+    let data = temp_dir("cfg-sync");
+    let ws_root = temp_dir("cfg-sync-ws");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_workspace_and_thread(&app, "ws_sync", "thr_sync", &ws_root);
+
+    // Two endpoints in `pool_cli`: one with exhausted account budget, one with active budget
+    app.db()
+        .insert_account(&os_db::Account {
+            account_id: "acct_frozen".into(),
+            name: "Frozen".into(),
+            platform: "code".into(),
+            workspace_id: None,
+            profile_tier: None,
+            daily_budget_usd: 1.0,
+            monthly_budget_usd: 10.0,
+            spent_today_usd: 2.0,
+            spent_month_usd: 2.0,
+            circuit_broken: true,
+            circuit_reason: Some("exhausted".into()),
+            status: "frozen".into(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_cli_frozen".into(),
+        pool_id: "pool_cli_mix".into(),
+        endpoint_kind: EndpointKind::CliOAuth {
+            backend: os_pool::CliBackend::Codex,
+            isolated_home: data.join("cli-homes").join("ep_cli_frozen"),
+            account_id: "acct_frozen".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: Some(200),
+        max_concurrency: Some(1),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_cli_healthy".into(),
+        pool_id: "pool_cli_mix".into(),
+        endpoint_kind: EndpointKind::CliOAuth {
+            backend: os_pool::CliBackend::Codex,
+            isolated_home: data.join("cli-homes").join("ep_cli_healthy"),
+            account_id: "acct_healthy".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: Some(100),
+        max_concurrency: Some(1),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_api_high".into(),
+        pool_id: "pool_high".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: "https://api.example.invalid/v1".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4-mini".into()],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_api_low".into(),
+        pool_id: "pool_low".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: "https://api.example.invalid/v1".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4-mini".into()],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+
+    let dept = app
+        .upsert_department(crate::dto::UpsertDepartmentRequest {
+            id: None,
+            name: "Sync Dept".into(),
+            description: String::new(),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+
+    // Hub with exclusive_group siblings: priority 90 must beat priority 60
+    let emp_hub = app
+        .upsert_combo_hub(crate::dto::UpsertComboHubRequest {
+            id: Some("hub_emp_cascade".into()),
+            name: "Employee Hub".into(),
+            description: String::new(),
+            primary_track: Some(ExecutionTrack::Native {
+                pool_id: "pool_high".into(),
+                model: "gpt-5.4-mini".into(),
+                reasoning_effort: Some("high".into()),
+            }),
+            step_assignments: vec![
+                crate::dto::RoleCombinationSlot {
+                    role_id: "coder".into(),
+                    label: "Coder".into(),
+                    primary_pool_id: "pool_dead_missing".into(),
+                    fallback_pool_ids: vec![],
+                    model: Some("gpt-5.4".into()),
+                    reasoning_effort: Some("xhigh".into()),
+                    exclusive_group: Some("grp_workers".into()),
+                    priority: 100,
+                    auto_substitute: true,
+                    preferred_patterns: vec!["*mini*".into()],
+                    ..Default::default()
+                },
+                crate::dto::RoleCombinationSlot {
+                    role_id: "worker_low".into(),
+                    label: "Low".into(),
+                    primary_pool_id: "pool_low".into(),
+                    priority: 60,
+                    exclusive_group: Some("grp_workers".into()),
+                    ..Default::default()
+                },
+                crate::dto::RoleCombinationSlot {
+                    role_id: "worker_high".into(),
+                    label: "High".into(),
+                    primary_pool_id: "pool_high".into(),
+                    priority: 90,
+                    exclusive_group: Some("grp_workers".into()),
+                    ..Default::default()
+                },
+            ],
+            param_priority: crate::dto::ParamPriority::Role,
+        })
+        .await
+        .unwrap();
+
+    app.upsert_employee(crate::dto::UpsertEmployeeRequest {
+        id: Some("emp_coder_sync".into()),
+        department_id: dept.id.clone(),
+        name: "Coder Bot".into(),
+        persona_prompt: String::new(),
+        avatar_kind: "orb".into(),
+        role_id: "coder".into(),
+        method_id: None,
+        combo_hub_id: Some(emp_hub.id.clone()),
+        model_hub: None,
+        workspace_id: None,
+        view_kind: crate::dto::EmployeeViewKind::Video,
+        sort_order: Some(0),
+    })
+    .await
+    .unwrap();
+
+    // Simulate missing combo_hub_id on thread via FK-disabled legacy write -> graceful fallback to employee hub
+    app.db()
+        .with_conn(|conn| {
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            conn.execute(
+                "UPDATE threads SET combo_hub_id = 'hub_deleted_legacy' WHERE id = 'thr_sync'",
+                [],
+            )?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let plan = resolve_delegation_plan(
+        app.db(),
+        Some(app.pool_router().as_ref()),
+        Some(app.quota_guards().as_ref()),
+        &os_runtime::DelegationResolveReq {
+            studio_id: "video".into(),
+            workspace_id: "ws_sync".into(),
+            parent_thread_id: Some("thr_sync".into()),
+            role_id: "coder".into(),
+            pool_id: None,
+            model: None,
+            reasoning_effort: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan.context.missing_combo_hub.as_deref(),
+        Some("hub_deleted_legacy")
+    );
+    assert_eq!(plan.context.combo_hub_source, "employee");
+    assert_eq!(
+        plan.context.combo_hub_id.as_deref(),
+        Some("hub_emp_cascade")
+    );
+    assert!(
+        plan.context
+            .substituted_from
+            .as_deref()
+            .is_some_and(|s| s.contains("pool_dead_missing -> pool_high")),
+        "higher-priority sibling (90 > 60) must win substitution: {:?}",
+        plan.context.substituted_from
+    );
+    assert!(plan.context.clamped_effort.is_some());
+
+    // AppDelegationResolver::resolve_delegation_sync picks healthy sibling endpoint when acct_frozen is exhausted
+    let target = AppDelegationResolver::resolve_delegation_sync(
+        app.db(),
+        app.pool_router(),
+        app.quota_guards(),
+        &os_runtime::DelegationResolveReq {
+            studio_id: "video".into(),
+            workspace_id: "ws_sync".into(),
+            parent_thread_id: None,
+            role_id: "director".into(),
+            pool_id: Some("pool_cli_mix".into()),
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: Some("high".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        target.track,
+        ExecutionTrack::ExternalCli {
+            backend: os_pool::CliBackend::Codex,
+            pool_id: "pool_cli_mix".into(),
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: Some("high".into()),
+        }
+    );
+
+    // Validation errors on resolve_delegation_sync
+    assert!(
+        AppDelegationResolver::resolve_delegation_sync(
+            app.db(),
+            app.pool_router(),
+            app.quota_guards(),
+            &os_runtime::DelegationResolveReq {
+                studio_id: "code".into(),
+                workspace_id: "ws_sync".into(),
+                parent_thread_id: None,
+                role_id: "director".into(),
+                pool_id: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        AppDelegationResolver::resolve_delegation_sync(
+            app.db(),
+            app.pool_router(),
+            app.quota_guards(),
+            &os_runtime::DelegationResolveReq {
+                studio_id: "video".into(),
+                workspace_id: "ws_missing".into(),
+                parent_thread_id: None,
+                role_id: "director".into(),
+                pool_id: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
+async fn switch_track_switch_thread_combo_hub_and_employee_seeding_enforce_invariants() {
+    let data = temp_dir("switch-inv");
+    let ws_root = temp_dir("switch-inv-ws");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_workspace_and_thread(&app, "ws_sw", "thr_sw", &ws_root);
+
+    // switch_track validation
+    assert!(matches!(
+        app.switch_track(
+            "thr_sw",
+            ExecutionTrack::Native {
+                pool_id: "  ".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            }
+        )
+        .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        app.switch_track(
+            "thr_sw",
+            ExecutionTrack::Adaptive {
+                pool_chain: vec!["api".into(), " ".into()],
+                model: None,
+                reasoning_effort: None,
+                preferred_cli_backend: None,
+            }
+        )
+        .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+
+    // switch_thread_combo_hub rejects empty pinned pool_id
+    assert!(matches!(
+        app.switch_thread_combo_hub(
+            "thr_sw",
+            None,
+            None,
+            Some(crate::dto::UsagePriority::Pinned {
+                pool_id: "   ".into(),
+            }),
+            None,
+        )
+        .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+
+    // Employee upsert auto-seeds 3 default role_profiles for custom role_id
+    let dept = app
+        .upsert_department(crate::dto::UpsertDepartmentRequest {
+            id: None,
+            name: "Custom Roles".into(),
+            description: String::new(),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    let emp = app
+        .upsert_employee(crate::dto::UpsertEmployeeRequest {
+            id: None,
+            department_id: dept.id.clone(),
+            name: "Sound Designer".into(),
+            persona_prompt: String::new(),
+            avatar_kind: "orb".into(),
+            role_id: "sound_designer".into(),
+            method_id: None,
+            combo_hub_id: None,
+            model_hub: None,
+            workspace_id: Some("ws_sw".into()),
+            view_kind: crate::dto::EmployeeViewKind::Video,
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    for tier in ["flagship", "balanced", "budget"] {
+        assert!(
+            app.db()
+                .role_profile_for_tier("sound_designer", tier)
+                .unwrap()
+                .is_some(),
+            "expected seeded profile tier `{tier}` for custom role_id"
+        );
+    }
+
+    // Switch thread to Pinned, then back to Matrix (clears pinned_pool_id)
+    let pinned = app
+        .switch_thread_combo_hub(
+            "thr_sw",
+            None,
+            Some(&emp.id),
+            Some(crate::dto::UsagePriority::Pinned {
+                pool_id: "api".into(),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pinned.pinned_pool_id.as_deref(), Some("api"));
+
+    let matrix = app
+        .switch_thread_combo_hub(
+            "thr_sw",
+            None,
+            Some(&emp.id),
+            Some(crate::dto::UsagePriority::Matrix),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matrix.pinned_pool_id.is_none());
+    assert_eq!(matrix.usage_priority, crate::dto::UsagePriority::Matrix);
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
