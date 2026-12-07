@@ -2,6 +2,8 @@
  * Tauri Video Studio Adapter: real `studio_call_tool` IPC + lazy thread hydration.
  */
 import type {
+  ComboHubRecord,
+  EmployeeRecord,
   ExecutionTrack,
   LegacyInventory,
   MediaJobTelemetry,
@@ -31,7 +33,7 @@ import type {
   WorkspaceFsOp,
   WorkspaceScanResult,
 } from '../../../contracts/video-studio.ts';
-import { buildExecutionTrack } from '../../../app/hooks/trackResolution.ts';
+import { buildExecutionTrack, resolveConfigCascade } from '../../../app/hooks/trackResolution.ts';
 import {
   cancelQueuedRender,
   convertFileSrc,
@@ -57,6 +59,60 @@ export interface TauriVideoAdapterOptions {
   getDefaultTrack?: () => ExecutionTrack;
   endpoints?: readonly PoolEndpoint[];
   roleRoutes?: readonly RoleRoute[];
+  comboHubs?: readonly ComboHubRecord[];
+  activeEmployee?: EmployeeRecord | null;
+  model?: string;
+  effort?: string;
+}
+
+export function resolveDefaultVideoTrack(
+  options: TauriVideoAdapterOptions,
+  roleId = 'video_director',
+): ExecutionTrack {
+  const fromHook = options.getDefaultTrack?.();
+  if (fromHook) return fromHook;
+  if (options.defaultTrack) return options.defaultTrack;
+  const endpoints = options.endpoints ?? [];
+  if (endpoints.length > 0) {
+    const effectiveRoleId = roleId || options.activeEmployee?.role_id || 'video_director';
+    if (options.activeEmployee || (options.comboHubs && options.comboHubs.length > 0)) {
+      const cascade = resolveConfigCascade({
+        thread: {
+          role_id: effectiveRoleId,
+          studio_id: 'video',
+          track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
+        },
+        employee: options.activeEmployee ?? null,
+        methodId: options.activeEmployee?.method_id ?? null,
+        comboHubs: options.comboHubs ?? [],
+        endpoints,
+        roleRoutes: options.roleRoutes ?? [],
+        requestedModel: options.model || null,
+        requestedEffort: options.effort || null,
+      });
+      if (
+        cascade.effectiveTrack.track !== 'adaptive' ||
+        cascade.effectiveTrack.pool_chain.length > 0
+      ) {
+        return cascade.effectiveTrack;
+      }
+    }
+    return buildExecutionTrack({
+      endpoints,
+      roleRoutes: options.roleRoutes ?? [],
+      roleId: effectiveRoleId,
+      studioId: 'video',
+      mode: 'adaptive',
+      model: options.model || null,
+      effort: options.effort || null,
+    }).track;
+  }
+  return {
+    track: 'adaptive',
+    pool_chain: [],
+    model: null,
+    reasoning_effort: null,
+  };
 }
 
 export class TauriVideoStudioAdapter implements VideoStudioPort {
@@ -76,24 +132,7 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
   }
 
   private resolveDefaultTrack(roleId: string): ExecutionTrack {
-    const fromHook = this.options.getDefaultTrack?.();
-    if (fromHook) return fromHook;
-    if (this.options.defaultTrack) return this.options.defaultTrack;
-    if (this.options.endpoints && this.options.endpoints.length > 0) {
-      return buildExecutionTrack({
-        endpoints: this.options.endpoints,
-        roleRoutes: this.options.roleRoutes ?? [],
-        roleId,
-        studioId: 'video',
-        mode: 'adaptive',
-      }).track;
-    }
-    return {
-      track: 'adaptive',
-      pool_chain: [],
-      model: null,
-      reasoning_effort: null,
-    };
+    return resolveDefaultVideoTrack(this.options, roleId);
   }
 
   private async ensureSessionCtx(ctx: StudioSessionCtx, write: boolean): Promise<StudioSessionCtx> {

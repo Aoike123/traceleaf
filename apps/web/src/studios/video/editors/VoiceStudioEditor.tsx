@@ -14,6 +14,10 @@ import type {
 } from '../../../contracts/video-studio.ts';
 import { VOICE_TIMBRES } from '../../../lib/studio-options.ts';
 import { DarkroomSelect } from '../../../shell/DarkroomSelect.tsx';
+import {
+  AmbiguousMediaAlertCards,
+  collectAmbiguousMediaAlerts,
+} from '../components/AmbiguousMediaAlerts.tsx';
 import { FloatingEditor } from '../components/FloatingEditor.tsx';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 
@@ -224,9 +228,14 @@ export function VoiceStudioEditor({
     } catch (err) {
       if (editSessionRef.current === session) {
         const msg = err instanceof Error ? err.message : String(err);
+        const isAmbiguous = msg.includes('ambiguous') || msg.includes('超时');
+        if (isAmbiguous) {
+          wb?.refreshOperations();
+          void port.listRecentMediaJobs?.(ctx.workspace_id).then((jobs) => wb?.setRecentMediaJobs(jobs)).catch(() => {});
+        }
         setError(
-          msg.includes('ambiguous') || msg.includes('超时')
-            ? `配音请求结果未明确（已锁定防重发）：${msg}`
+          isAmbiguous
+            ? `待核实（已阻断自动重试）：${msg}`
             : msg,
         );
       }
@@ -325,6 +334,14 @@ export function VoiceStudioEditor({
   );
 
   const selectedTimbre = doc?.voice ?? defaultTimbreId ?? VOICE_TIMBRES[0].id;
+  const ambiguousTtsAlerts = collectAmbiguousMediaAlerts({
+    pendingItems: wb?.pendingItems,
+    resolvedApprovals: wb?.resolvedApprovals,
+    recentMediaJobs: wb?.recentMediaJobs,
+    workspaceId: ctx.workspace_id,
+    packFilter: 'voice',
+  });
+  const hasAmbiguousTtsAlert = ambiguousTtsAlerts.length > 0;
 
   if (!open) return null;
 
@@ -355,6 +372,11 @@ export function VoiceStudioEditor({
         </>
       }
     >
+      <AmbiguousMediaAlertCards
+        alerts={ambiguousTtsAlerts}
+        onResolveAttention={wb?.actions.handleResolveApproval}
+      />
+
       {error && (
         <div
           role="alert"
@@ -528,6 +550,7 @@ export function VoiceStudioEditor({
 
                       <textarea
                         className="vw-textarea"
+                        aria-label={`第 ${idx + 1} 句配音台词`}
                         rows={2}
                         value={s.text}
                         readOnly={synthesizing}
@@ -688,7 +711,8 @@ export function VoiceStudioEditor({
                   <button
                     type="button"
                     className="vw-btn vw-btn-primary"
-                    disabled={busy || doc.sentences.length === 0}
+                    disabled={busy || doc.sentences.length === 0 || hasAmbiguousTtsAlert}
+                    title={hasAmbiguousTtsAlert ? '存在待核实的配音请求，已阻断自动重试' : undefined}
                     onClick={() => void handleSynthesizeAll()}
                   >
                     {port.capabilities.ttsSynthesis ? '生成全部配音' : '检查并派发配音合成'}

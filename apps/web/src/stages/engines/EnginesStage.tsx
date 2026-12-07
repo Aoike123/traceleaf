@@ -64,7 +64,12 @@ export function EnginesStage({
   const [filter, setFilter] = useState<EndpointFilter>('all');
   const [query, setQuery] = useState('');
   const [probeById, setProbeById] = useState<Record<string, ProbeState>>({});
-  const [ctxMenu, setCtxMenu] = useState<{ ep: PoolEndpoint; x: number; y: number } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{
+    ep: PoolEndpoint;
+    x: number;
+    y: number;
+    confirmDelete?: boolean;
+  } | null>(null);
 
   const tabId = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -384,18 +389,43 @@ export function EnginesStage({
             复制服务标识 ({ctxMenu.ep.id})
           </button>
           {onDeleteEndpoint && (
-            <button
-              type="button"
-              className="vw-context-menu-item is-danger"
-              role="menuitem"
-              onClick={() => {
-                const targetId = ctxMenu.ep.id;
-                setCtxMenu(null);
-                void onDeleteEndpoint(targetId);
-              }}
-            >
-              删除此服务
-            </button>
+            ctxMenu.confirmDelete ? (
+              <div className="inline-confirm" style={{ padding: '4px 6px' }}>
+                <button
+                  type="button"
+                  className="btn-danger is-compact"
+                  role="menuitem"
+                  onClick={() => {
+                    const targetId = ctxMenu.ep.id;
+                    setCtxMenu(null);
+                    void onDeleteEndpoint(targetId);
+                  }}
+                >
+                  确认删除
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost is-compact"
+                  role="menuitem"
+                  onClick={() =>
+                    setCtxMenu((prev) => (prev ? { ...prev, confirmDelete: false } : null))
+                  }
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="vw-context-menu-item is-danger"
+                role="menuitem"
+                onClick={() =>
+                  setCtxMenu((prev) => (prev ? { ...prev, confirmDelete: true } : null))
+                }
+              >
+                删除此服务
+              </button>
+            )
           )}
         </div>
       )}

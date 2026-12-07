@@ -39,12 +39,12 @@
 
 | 原单体模块 | 拆分后子模块路径 | 磁盘大小 / 总行数 | 职责归属 |
 | :--- | :--- | :---: | :--- |
-| `os-runtime/src/runtime/worker.rs` | `crates/os-runtime/src/runtime/worker/mod.rs`<br>`crates/os-runtime/src/runtime/worker/execute.rs`<br>`crates/os-runtime/src/runtime/worker/finalize.rs` | `5.9 KB` / `175` 行<br>`13.2 KB` / `339` 行<br>`11.5 KB` / `263` 行 | Actor 轮次队列消费与取消守卫<br>轮次超时、轨道分派与 `Adaptive` 多池接力<br>终态事件广播与 `FinishedTurn` 持久化 |
+| `os-runtime/src/runtime/worker.rs` | `crates/os-runtime/src/runtime/worker/mod.rs`<br>`crates/os-runtime/src/runtime/worker/execute.rs`<br>`crates/os-runtime/src/runtime/worker/finalize.rs` | `5.9 KB` / `175` 行<br>`13.3 KB` / `344` 行<br>`11.5 KB` / `263` 行 | Actor 轮次队列消费与取消守卫<br>轮次超时、轨道分派与 `Adaptive` 多池接力<br>终态事件广播与 `FinishedTurn` 持久化 |
 | `os-runtime/src/delegation.rs` | `crates/os-runtime/src/delegation/mod.rs`<br>`crates/os-runtime/src/delegation/dispatch.rs`<br>`crates/os-runtime/src/delegation/await_turn.rs` | `12.3 KB` / `371` 行<br>`5.7 KB` / `163` 行<br>`5.9 KB` / `179` 行 | `OrchestratedStudioPlugin` 与委托生命周期入口<br>子线程构建与目标轨道/上下文解析派发<br>父级取消传播与受控等待汇总 |
-| `os-app/src/catalog/endpoints.rs` | `crates/os-app/src/catalog/endpoints/mod.rs`<br>`crates/os-app/src/catalog/endpoints/parse.rs`<br>`crates/os-app/src/catalog/endpoints/store.rs`<br>`crates/os-app/src/catalog/endpoints/probe.rs`<br>`crates/os-app/src/catalog/endpoints/cleanup.rs` | `0.1 KB` / `6` 行<br>`5.1 KB` / `152` 行<br>`12.0 KB` / `341` 行<br>`16.2 KB` / `409` 行<br>`12.0 KB` / `337` 行 | 端点目录门面聚合导出<br>端点种类/协议解析与脱敏摘要<br>端点持久化读写、凭据绑定与策略查询<br>真实 `/models` / CLI / 媒体驱动在线探测<br>端点删除、信号量释放与孤立凭据清理 |
+| `os-app/src/catalog/endpoints.rs` | `crates/os-app/src/catalog/endpoints/mod.rs`<br>`crates/os-app/src/catalog/endpoints/parse.rs`<br>`crates/os-app/src/catalog/endpoints/store.rs`<br>`crates/os-app/src/catalog/endpoints/probe.rs`<br>`crates/os-app/src/catalog/endpoints/cleanup.rs` | `0.1 KB` / `6` 行<br>`5.1 KB` / `152` 行<br>`12.0 KB` / `341` 行<br>`16.2 KB` / `410` 行<br>`12.0 KB` / `337` 行 | 端点目录门面聚合导出<br>端点种类/协议解析与脱敏摘要<br>端点持久化读写、凭据绑定与策略查询<br>真实 `/models` / CLI / 媒体驱动直连在线探测（含 `.no_proxy()`）<br>端点删除、信号量释放与孤立凭据清理 |
 | `studio-video-bridge/src/media_gen.rs` | `crates/studio-video-bridge/src/media_gen/mod.rs`<br>`crates/studio-video-bridge/src/media_gen/driver.rs`<br>`crates/studio-video-bridge/src/media_gen/voice.rs`<br>`crates/studio-video-bridge/src/media_gen/request.rs`<br>`crates/studio-video-bridge/src/media_gen/dispatch.rs` | `0.4 KB` / `11` 行<br>`3.2 KB` / `92` 行<br>`8.8 KB` / `251` 行<br>`5.2 KB` / `149` 行<br>`19.1 KB` / `448` 行 | 媒体生成子系统门面导出<br>`MediaGenContext`、`studio-video-drivers` 候选池解析与探测<br>`.voice.json` 逐句配音原子更新与时长/SHA256 落盘<br>生图/生视频/配音工具参数提取与校验<br>`ManagedPoolRouter::acquire_for_job` 调度与 `ambiguous` 熔断 |
-| `apps/web/src/app/hooks/useThreadStreaming.ts` | `apps/web/src/app/hooks/useThreadStreaming.ts`<br>`apps/web/src/app/hooks/threadStreamingReducer.ts`<br>`apps/web/src/app/hooks/trackResolution.ts` | `14.8 KB` / `392` 行<br>`26.6 KB` / `787` 行<br>`19.9 KB` / `609` 行 | React 流式订阅、排队派发与公共符号再导出<br>纯函数 `RuntimeEvent` / 消息 / 确认态归约器<br>5 层正交配置、`EFFORT_LADDER` / `clampEffort` 与 `resolveRoute` |
-| `apps/web/src/app/useTauriKernelSync.ts` | `apps/web/src/app/useTauriKernelSync.ts`<br>`apps/web/src/app/kernelMessageMapper.ts` | `19.3 KB` / `559` 行<br>`6.7 KB` / `207` 行 | 启动水合、`os://*` 事件监听与全局目录状态同步<br>`ThreadHistoryView` 消息转换与 `formatTrackLabel`（含 `'adaptive'`） |
+| `apps/web/src/app/hooks/useThreadStreaming.ts` | `apps/web/src/app/hooks/useThreadStreaming.ts`<br>`apps/web/src/app/hooks/threadStreamingReducer.ts`<br>`apps/web/src/app/hooks/trackResolution.ts` | `15.4 KB` / `402` 行<br>`28.5 KB` / `847` 行<br>`22.4 KB` / `699` 行 | React 流式订阅、排队派发与公共符号再导出<br>纯函数 `RuntimeEvent` / 消息 / 确认态归约器<br>5 层正交配置、`EFFORT_LADDER` / `clampEffort` 与 `resolveRoute` |
+| `apps/web/src/app/useTauriKernelSync.ts` | `apps/web/src/app/useTauriKernelSync.ts`<br>`apps/web/src/app/kernelMessageMapper.ts` | `19.6 KB` / `570` 行<br>`6.7 KB` / `207` 行 | 启动水合、`os://*` 事件监听与全局目录状态同步<br>`ThreadHistoryView` 消息转换与 `formatTrackLabel`（含 `'adaptive'`） |
 
 > 下表盘点全仓上述已拆分架构之外留存的 **次级大文件**（Rust 阈值 `>= 23.0 KB` 或生产代码 `>= 620` 行；前端阈值 `>= 24.0 KB` 或 `>= 700` 行；不含纯测试文件如 `os-app/src/tests.rs`、`ipc_tests.rs`、`cli_sessions.rs`），明确区分**Rust 生产代码 vs 内联 `#[cfg(test)]` 体积**、内聚边界及未来触发二次拆分的客观阈值。
 
@@ -56,14 +56,14 @@
 | `crates/os-app/src/config_resolver.rs` | `27.7 KB` / `819` 行 | `819` 生产（单测在 `os-app/src/tests.rs`） | 5 层正交路由解析（`Thread > Employee > Method > Global`）、Model-First 匹配、`clamp_effort`、`UsagePriority` 与 `auto_substitute` | 生产代码超过 `950` 行或新增跨部门调度优先级时拆为 `config_resolver/{mod,cascade,effort,substitute}.rs` |
 | `crates/studio-code/src/pty.rs` | `27.4 KB` / `865` 行 | `863` 生产 / 外置 `pty/tests.rs` | 嵌入式伪终端进程组创建、尺寸同步、有界缓冲读取与关闭清理 | 生产代码超过 `1,000` 行，或拆分 Windows ConPTY 与 Unix PTY 双后端时拆为 `pty/{mod,conpty,unix,sessions}.rs` |
 | `crates/os-pool/src/router/selection.rs` | `26.7 KB` / `717` 行 | `717` 生产（单测在 `router/tests.rs`） | 5 种路由策略、并发槽位等待、`QuotaGuard` 切换与等待后断路器复核 | 生产代码超过 `850` 行时将自适应候选排序拆入 `router/adaptive.rs` |
+| `crates/os-app/src/org_service.rs` | `26.7 KB` / `692` 行 | `692` 生产（单测在 `os-app/src/tests.rs`） | `#58–#69` 动态部门/员工 CRUD、N:M 做法 ↔ `ComboHub` 绑定与会话热切换 | 生产代码超过 `800` 行时拆为 `org_service/{mod,departments,employees,hubs}.rs` |
 | `crates/studio-video-drivers/src/http.rs` | `26.7 KB` / `784` 行 | `631` 生产 + `153` 内联测试 | 媒体 HTTP 传输、SSRF/Origin 校验、脱敏诊断、幂等重试边界与端点探活 | 生产代码超过 `750` 行时将 `#[cfg(test)]` 迁出并拆出 `http/probe.rs` |
-| `crates/os-app/src/org_service.rs` | `25.9 KB` / `667` 行 | `667` 生产（单测在 `os-app/src/tests.rs`） | `#58–#69` 动态部门/员工 CRUD、N:M 做法 ↔ `ComboHub` 绑定与会话热切换 | 生产代码超过 `800` 行时拆为 `org_service/{mod,departments,employees,hubs}.rs` |
 | `crates/os-app/src/browser_service.rs` | `25.5 KB` / `687` 行 | `687` 生产（单测在 `os-app/src/tests.rs`） | `BrowserDriver` trait、`HostChromiumBrowserDriver` 无头导航/截帧与 `browser_sessions` 持久化 | 新增双向 CDP 输入转发或 DOM 实时检查协议时拆为 `browser/{mod,driver,chromium,session}.rs` |
 | `crates/os-app/src/leases.rs` | `25.4 KB` / `719` 行 | `559` 生产 + `160` 内联测试 | `StudioLeases`、`HeldWrites` 与租约心跳续期 RAII 守卫 | 生产代码超过 `750` 行或测试扩充时将内联测试迁至 `leases/tests.rs` |
 | `crates/os-runtime/src/native_loop.rs` | `25.2 KB` / `629` 行 | `629` 生产（单测在 `tests/native_turns.rs`） | 纯 Rust `NativeLoop` 4 协议流式对话、上下文归因、写后禁跨号锁死与工具执行环 | 生产代码超过 `780` 行时拆出 `native_loop/{mod,turn_exec,tools}.rs` |
 | `crates/os-scheduler/src/qa_gate.rs` | `24.8 KB` / `670` 行 | `530` 生产 + `140` 内联测试 | 6 项视频 Auto-QA Rubric 评分、证据完整性校验与人工升级判定 | 接入 Code/Research 等非视频多工作室 Rubric 时拆为 `qa_gate/{mod,video,code,tests}.rs` |
 | `crates/studio-video-bridge/src/render_jobs.rs` | `24.1 KB` / `673` 行 | `471` 生产 + `202` 内联测试 | `RenderQueue` 排队、`RenderGate(1..=2)` 并发限流与 staging 原子发布 | 生产代码超过 `650` 行或接入远端渲染节点时拆为 `render_jobs/{mod,queue,publish,tests}.rs` |
-| `crates/os-app/src/dto.rs` | `23.3 KB` / `857` 行 | `857` 生产（纯前后端契约结构体） | 69 条 IPC 与 5 层配置共享 DTO / Serde 定义（与 `IPC_CONTRACT.md` 100% 对齐） | 超过 `1,000` 行时按域拆为 `dto/{mod,org,pool,telemetry,studio}.rs` |
+| `crates/os-app/src/dto.rs` | `23.4 KB` / `859` 行 | `859` 生产（纯前后端契约结构体） | 69 条 IPC 与 5 层配置共享 DTO / Serde 定义（含 `BootstrapState.recent_media_jobs` 等字段，与 `IPC_CONTRACT.md` 100% 对齐） | 超过 `1,000` 行时按域拆为 `dto/{mod,org,pool,telemetry,studio}.rs` |
 | `apps/desktop/src-tauri/src/commands.rs` | `20.3 KB` / `743` 行 | `680` 生产 + `63` 内联测试 | 69 条 Tauri `#[tauri::command]` 薄转发壳层 | 超过 `900` 行时按 `IPC_CONTRACT.md` 分组拆为 `commands/{mod,core,org,platform}.rs` |
 
 *(注：另有 `apps/desktop/src-tauri/src/lib.rs` `23.6 KB` 实为 `270` 行生产 + `365` 行测试、`os-runtime/src/cli_orchestrator/launch.rs` `22.9 KB` 实为 `28` 行生产 + `644` 行测试、`studio-video/src/project/trash.rs` `21.7 KB` 实为 `9` 行生产 + `626` 行测试、`os-runtime/src/mcp_http.rs` `21.5 KB` 实为 `55` 行生产 + `557` 行测试，均属内联测试占比极高的薄生产模块。)*
@@ -72,15 +72,16 @@
 
 | 文件路径 | 磁盘大小 / 总行数 | 当前内聚职责边界 | 显式拆分触发条件 |
 | :--- | :---: | :--- | :--- |
+| `apps/web/src/shell/Composer.tsx` | `29.9 KB` / `861` 行 | 统一底栏 `Composer`（`[+]` 排队、`[组合配置 Hub ▾]`、`[主控引擎·模型 ▾]`、`[强度/基线 ▾]` 快切浮窗） | 超过 `950` 行时拆出 `ComposerPopovers.tsx` |
 | `apps/web/src/studios/video/canvas/useCanvasGestures.ts` | `29.6 KB` / `869` 行 | 画布框选、边缘自动漫游、边/中线吸附、8 向缩放与连线拖拽状态机 | 新增多选对齐/分布工具时，抽离纯几何算法 `canvasSnapMath.ts` |
+| `apps/web/src/app/hooks/threadStreamingReducer.ts` | `28.5 KB` / `847` 行 | 自 `useThreadStreaming.ts` 抽离的纯函数 `RuntimeEvent` 归约器与消息/排队状态转移 | 超过 `950` 行时按 `streamEventReducer.ts` 与 `turnAckReconciler.ts` 二次拆分 |
 | `apps/web/src/studios/video/director/MultiTrackTimeline.tsx` | `28.1 KB` / `786` 行 | 时间线标尺拖洗、轨道头、`150px` 拖拽调整与片段分割/移动 | 超过 `850` 行时拆出 `TimelineRuler.tsx` 与 `TimelineTrackRow.tsx` |
+| `apps/web/src/studios/video/editors/VoiceStudioEditor.tsx` | `27.6 KB` / `733` 行 | 逐句配音编辑器、音色绑定、真实 TTS 合成与 Canvas2D 波形试听渲染 | 超过 `800` 行或波形交互扩展时，抽离 `VoiceWaveformCanvas.tsx` |
 | `apps/web/src/lib/bridge/core.ts` | `27.4 KB` / `837` 行 | 核心 IPC（`#1–#33`、`#54–#57`）与 `invokeKernel` / `convertFileSrc` / 预览同构回退 | 超过 `950` 行时将预览同构回退逻辑拆出 `corePreviewFallback.ts` |
-| `apps/web/src/app/hooks/threadStreamingReducer.ts` | `26.6 KB` / `787` 行 | 自 `useThreadStreaming.ts` 抽离的纯函数 `RuntimeEvent` 归约器与消息/排队状态转移 | 超过 `900` 行时按 `streamEventReducer.ts` 与 `turnAckReconciler.ts` 二次拆分 |
-| `apps/web/src/studios/video/editors/VoiceStudioEditor.tsx` | `26.6 KB` / `709` 行 | 逐句配音编辑器、音色绑定、真实 TTS 合成与 Canvas2D 波形试听渲染 | 超过 `800` 行或波形交互扩展时，抽离 `VoiceWaveformCanvas.tsx` |
-| `apps/web/src/shell/Composer.tsx` | `26.5 KB` / `748` 行 | 统一底栏 `Composer`（`[+]` 排队、`[组合配置 Hub ▾]`、`[主控引擎·模型 ▾]`、`[强度/基线 ▾]` 快切浮窗） | 超过 `850` 行时拆出 `ComposerPopovers.tsx` |
 | `apps/web/src/lib/bridge/platform.ts` | `26.3 KB` / `709` 行 | Group A–D 20 条 IPC 桥接包装 + 无内核同构预览内存存储 | 新增 Phase 3+ 领域命令或预览存储超过 `350` 行时，拆出 `platformPreviewStore.ts` |
 | `apps/web/src/studios/code/CodeStudioStage.tsx` | `25.7 KB` / `761` 行 | Code 视窗 `WorkspaceViewRegistry` 注册（`leftSlot`/`rightSlot`/`overviewSummary`）、行内审批/浏览器/托盘协调 | 超过 `850` 行时将 `leftSlot` 分支树渲染拆入 `CodeLeftRailTree.tsx` |
 | `apps/web/src/shell/right-rail/QuotaPane.tsx` | `25.4 KB` / `648` 行 | 20 点额度健康条、自动唤醒与 `10×3` `.cy-stage` / `.cy-drill` 原地展开（供 `agy-lens` 浮层挂载） | 超过 `750` 行时拆出 `QuotaCycleMatrix.tsx` |
+| `apps/web/src/studios/video/ports/tauriVideoPort.ts` | `22.7 KB` / `723` 行 | Tauri Video Studio 适配器（`studioCallTool`、`vw_synthesize_voice`、`vw_generate_image`/`video`、`listRecentMediaJobs` 与 `convertFileSrc`） | 超过 `850` 行时将媒体生成/配音方法拆出 `tauriVideoMediaOps.ts` |
 | `apps/web/src/contracts/os.ts` | `21.7 KB` / `915` 行 | 全仓 TypeScript 核心领域模型、5 层配置与 69 IPC 契约类型定义（纯类型无运行时逻辑） | 超过 `1,100` 行时按 `contracts/{org,pool,runtime}.ts` 分域导出 |
 
 ---

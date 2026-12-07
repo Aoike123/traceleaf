@@ -191,6 +191,8 @@ pub struct BootstrapState {
     pub combo_hubs: Vec<ComboHubRecord>,
     #[serde(default)]
     pub method_combo_bindings: Vec<MethodComboBinding>,
+    #[serde(default)]
+    pub recent_media_jobs: Vec<MediaJobTelemetry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

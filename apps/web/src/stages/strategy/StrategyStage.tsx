@@ -49,6 +49,7 @@ export function StrategyStage({
   const [tab, setTab] = useState(0);
   const [routingDirty, setRoutingDirty] = useState(false);
   const [tabWarnOpen, setTabWarnOpen] = useState(false);
+  const [pendingTab, setPendingTab] = useState<number | null>(null);
   const id = useId();
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -79,9 +80,11 @@ export function StrategyStage({
   const requestTab = (next: number) => {
     if (next === tab) return;
     if (tab === 1 && routingDirty) {
+      setPendingTab(next);
       setTabWarnOpen(true);
       return;
     }
+    setPendingTab(null);
     setTabWarnOpen(false);
     setTab(next);
   };
@@ -160,15 +163,24 @@ export function StrategyStage({
         <div className="error-banner" role="alert" style={{ margin: '8px 18px 0' }}>
           <span>分工方案中有未应用的草稿，切换标签页后草稿仍会保留但不会自动生效。</span>
           <div className="action-row">
-            <button type="button" className="btn-inst is-compact" onClick={() => setTabWarnOpen(false)}>
+            <button
+              type="button"
+              className="btn-inst is-compact"
+              onClick={() => {
+                setTabWarnOpen(false);
+                setPendingTab(null);
+              }}
+            >
               留在此页
             </button>
             <button
               type="button"
               className="btn-ghost is-compact"
               onClick={() => {
+                const target = pendingTab;
                 setTabWarnOpen(false);
-                setTab(0);
+                setPendingTab(null);
+                if (target !== null) setTab(target);
               }}
             >
               仍然切换

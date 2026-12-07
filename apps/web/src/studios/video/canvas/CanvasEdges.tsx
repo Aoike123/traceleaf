@@ -25,10 +25,13 @@ function edgePathPoints(from: CanvasNode, to: CanvasNode) {
   const ty = to.y + to.h / 2;
   const dx = Math.max(48, Math.abs(tx - sx) * 0.48);
   const d = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+  const midX = (sx + tx) / 2;
+  const rawMidY = (sy + ty) / 2;
+  const closeToPort = Math.abs(midX - sx) < 120 && Math.abs(rawMidY - sy) < 34;
   return {
     d,
-    midX: (sx + tx) / 2,
-    midY: (sy + ty) / 2,
+    midX,
+    midY: closeToPort ? rawMidY - 34 : rawMidY,
   };
 }
 

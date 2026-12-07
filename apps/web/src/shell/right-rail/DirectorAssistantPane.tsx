@@ -172,7 +172,7 @@ export function AssistantPane({
               {typeof item.payload_json?.title === 'string' && item.payload_json.title
                 ? item.payload_json.title
                 : item.kind === 'ambiguous_alert'
-                  ? '状态未明安全锁定'
+                  ? '待核实（已阻断自动重试）'
                   : '待人工确认'}
             </strong>
           </div>
@@ -190,7 +190,7 @@ export function AssistantPane({
                 })
               }
             >
-              确认继续
+              {item.kind === 'ambiguous_alert' ? '确认已核实并解除锁定' : '确认继续'}
             </button>
             <button
               type="button"
@@ -202,7 +202,7 @@ export function AssistantPane({
                 })
               }
             >
-              取消
+              {item.kind === 'ambiguous_alert' ? '确认未生效' : '取消'}
             </button>
           </div>
         </div>

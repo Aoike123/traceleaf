@@ -770,7 +770,12 @@
 .vw-edge-note {
   position: absolute;
   transform: translate(-50%, -50%);
-  padding: 2px 7px;
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
   border-radius: var(--vw-r-sm);
   border: 1px solid var(--vw-line);
   background: var(--vw-panel);
@@ -928,35 +933,48 @@
 
 .vw-port {
   position: absolute;
-  width: 14px;
-  height: 14px;
-  margin: -7px 0 0 -7px;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  padding: 0;
+  border: 0;
   border-radius: 50%;
-  background: var(--vw-panel);
-  border: 1.5px solid var(--vw-line);
+  background: transparent;
   color: var(--vw-text-2);
   display: flex;
   align-items: center;
   justify-content: center;
   font-size: var(--vw-fs-4);
+  line-height: 1;
   cursor: crosshair;
   z-index: 9;
+  isolation: isolate;
+}
+.vw-port::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--vw-panel);
+  border: 1.5px solid var(--vw-line);
+  z-index: -1;
   transition:
     background-color var(--vw-dur-fast) var(--vw-ease),
     border-color var(--vw-dur-fast) var(--vw-ease);
 }
-.vw-port::before {
-  content: '';
-  position: absolute;
-  inset: -6px;
-  border-radius: 50%;
-}
 
 .vw-port:hover,
 .vw-port.is-active {
+  color: var(--vw-sel-fg);
+}
+.vw-port:hover::after,
+.vw-port.is-active::after {
   background: var(--vw-sel);
   border-color: var(--vw-sel);
-  color: var(--vw-sel-fg);
 }
 
 /* Marquee, Snap Guides & Annotation Pins */

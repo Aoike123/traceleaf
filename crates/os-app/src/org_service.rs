@@ -415,7 +415,7 @@ impl MeridianApp {
             validate_execution_track(track)?;
         }
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || {
+        let record = tokio::task::spawn_blocking(move || {
             let now = now_ms();
             let id = request
                 .id
@@ -447,7 +447,19 @@ impl MeridianApp {
             combo_hub_to_record(row)
         })
         .await
-        .map_err(|e| AppError::Runtime(format!("upsert combo hub failed: {e}")))?
+        .map_err(|e| AppError::Runtime(format!("upsert combo hub failed: {e}")))??;
+
+        if let Some(track) = record.primary_track.as_ref() {
+            crate::sync_track_quota_guard(&self.quota_guards, track);
+        }
+        for slot in &record.step_assignments {
+            crate::register_fallback_guard(
+                &self.quota_guards,
+                &slot.primary_pool_id,
+                &slot.fallback_pool_ids,
+            );
+        }
+        Ok(record)
     }
 
     /// IPC #67: `delete_combo_hub`
@@ -560,7 +572,7 @@ impl MeridianApp {
         let pinned_clone = explicit_pinned.clone();
         let emp_clone = emp_id.clone();
 
-        let primary_track = tokio::task::spawn_blocking(move || {
+        let hub_record = tokio::task::spawn_blocking(move || {
             if db.thread(&tid_q)?.is_none() {
                 return Err(AppError::NotFound(format!("thread `{tid_q}` not found")));
             }
@@ -645,10 +657,23 @@ impl MeridianApp {
                 Ok(())
             })?;
 
-            Ok::<_, AppError>(hub_record.and_then(|h| h.primary_track))
+            Ok::<_, AppError>(hub_record)
         })
         .await
         .map_err(|e| AppError::Runtime(format!("switch thread combo hub failed: {e}")))??;
+
+        let primary_track = if let Some(hub) = hub_record {
+            for slot in &hub.step_assignments {
+                crate::register_fallback_guard(
+                    &self.quota_guards,
+                    &slot.primary_pool_id,
+                    &slot.fallback_pool_ids,
+                );
+            }
+            hub.primary_track
+        } else {
+            None
+        };
 
         if let Some(track) = primary_track {
             return self.switch_track(&tid, track).await;

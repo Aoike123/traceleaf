@@ -1,9 +1,11 @@
 import { useCallback, useMemo, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type {
+  CliBackend,
   CodeProjectGroup,
   ComboHubRecord,
   EmployeeRecord,
   ExecutionBaseline,
+  ExecutionTrack,
   MethodComboBinding,
   PlaybookLaunchRequest,
   PlaybookRun,
@@ -65,6 +67,7 @@ export interface UseThreadStreamingParams {
   comboHubs?: ComboHubRecord[];
   methodComboBindings?: MethodComboBinding[];
   activeEmployee?: EmployeeRecord | null;
+  preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   executionBaseline?: ExecutionBaseline;
   threads: ThreadRecord[];
   setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
@@ -162,6 +165,8 @@ export interface UseKernelRuntimeBindingsParams {
   bridge: RuntimeBridgeInfo;
   endpoints?: PoolEndpoint[];
   roleRoutes?: RoleRoute[];
+  comboHubs?: ComboHubRecord[];
+  activeEmployeeRoleId?: string | null;
   model: string;
   effort: string;
   worktree: string;
@@ -206,10 +211,14 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
   const effortRef = useRef(p.effort);
   const endpointsRef = useRef(p.endpoints ?? []);
   const roleRoutesRef = useRef(p.roleRoutes ?? []);
+  const comboHubsRef = useRef(p.comboHubs ?? []);
+  const activeEmployeeRoleIdRef = useRef(p.activeEmployeeRoleId ?? null);
   modelRef.current = p.model;
   effortRef.current = p.effort;
   endpointsRef.current = p.endpoints ?? [];
   roleRoutesRef.current = p.roleRoutes ?? [];
+  comboHubsRef.current = p.comboHubs ?? [];
+  activeEmployeeRoleIdRef.current = p.activeEmployeeRoleId ?? null;
 
   const codePort = useMemo(
     () =>
@@ -218,7 +227,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
           buildExecutionTrack({
             endpoints: endpointsRef.current,
             roleRoutes: roleRoutesRef.current,
-            roleId: 'rust_architect',
+            roleId: activeEmployeeRoleIdRef.current || 'rust_architect',
             studioId: 'code',
             mode: 'adaptive',
             model: modelRef.current,
@@ -228,7 +237,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
           const track = buildExecutionTrack({
             endpoints: endpointsRef.current,
             roleRoutes: roleRoutesRef.current,
-            roleId: ctx.role_id || 'rust_architect',
+            roleId: ctx.role_id || activeEmployeeRoleIdRef.current || 'rust_architect',
             studioId: 'code',
             mode: 'adaptive',
             model: modelRef.current,
@@ -351,8 +360,9 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
         worktree: p.worktree,
         codeWorkspaceId: p.derived.codeWorkspaceId,
         activeCodeThread: p.derived.activeCodeThread,
+        activeEmployeeRoleId: p.activeEmployeeRoleId,
       }),
-    [p.bridge.mode, p.codeProjects, p.derived.activeCodeThread, p.derived.codeWorkspaceId, p.tauriWorkspaces, p.worktree],
+    [p.activeEmployeeRoleId, p.bridge.mode, p.codeProjects, p.derived.activeCodeThread, p.derived.codeWorkspaceId, p.tauriWorkspaces, p.worktree],
   );
 
   const videoSessionCtx = useMemo<StudioSessionCtx>(

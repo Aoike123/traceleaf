@@ -232,6 +232,11 @@ impl AgentRuntimeImpl {
             ));
         }
         let cfg = &self.inner.config;
+        if pool_chain.len() >= 2
+            && let Some(guards) = cfg.quota_guards.as_deref()
+        {
+            guards.sync_pool_chain(pool_chain);
+        }
         let has_written = Arc::new(AtomicBool::new(false));
         let transcript_checkpoint = history.messages.len();
         let vision = history

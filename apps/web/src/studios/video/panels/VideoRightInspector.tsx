@@ -24,6 +24,10 @@ import { ASSISTANT_SUGGESTION_TEMPLATES } from '../../../lib/studio-options.ts';
 import { ChevronIcon } from '../../../shell/Icons.tsx';
 import { AssistantPane } from '../../../shell/right-rail/DirectorAssistantPane.tsx';
 import { InspectorPane } from '../../../shell/right-rail/VideoNodeInspectorPane.tsx';
+import {
+  AmbiguousMediaAlertCards,
+  collectAmbiguousMediaAlerts,
+} from '../components/AmbiguousMediaAlerts.tsx';
 
 export interface VideoRightInspectorProps {
   port: VideoStudioPort;
@@ -97,9 +101,11 @@ export function VideoRightInspector({
         });
         if (res.status === 'ambiguous') {
           setGenMessage({
-            text: res.message || '生图请求已发出但响应超时（状态未明，已锁定防重发）',
+            text: res.message || '待核实（已阻断自动重试）：生图请求结果未明，已锁定防重发',
             isAmbiguous: true,
           });
+          wb.refreshOperations();
+          void port.listRecentMediaJobs?.(workspaceId).then(wb.setRecentMediaJobs).catch(() => {});
         } else {
           setGenMessage({ text: res.message || `已生成图片：${res.outputRelPath}` });
           onPlaceOnCanvas({
@@ -117,9 +123,11 @@ export function VideoRightInspector({
         });
         if (res.status === 'ambiguous') {
           setGenMessage({
-            text: res.message || '生视频请求结果未明，已锁定避免重复扣费',
+            text: res.message || '待核实（已阻断自动重试）：生视频请求结果未明，已锁定避免重复扣费',
             isAmbiguous: true,
           });
+          wb.refreshOperations();
+          void port.listRecentMediaJobs?.(workspaceId).then(wb.setRecentMediaJobs).catch(() => {});
         } else {
           setGenMessage({ text: res.message || `已生成视频：${res.outputRelPath}` });
           onPlaceOnCanvas({
@@ -134,10 +142,15 @@ export function VideoRightInspector({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isAmbiguous = msg.includes('ambiguous') || msg.includes('超时');
+      if (isAmbiguous) {
+        wb.refreshOperations();
+        void port.listRecentMediaJobs?.(workspaceId).then(wb.setRecentMediaJobs).catch(() => {});
+      }
       setGenMessage({
-        text: msg.includes('ambiguous') ? `媒体任务状态未明（已锁定）：${msg}` : msg,
+        text: isAmbiguous ? `待核实（已阻断自动重试）：${msg}` : msg,
         isError: true,
-        isAmbiguous: msg.includes('ambiguous'),
+        isAmbiguous,
       });
     } finally {
       setGenerating(false);
@@ -166,6 +179,16 @@ export function VideoRightInspector({
       setAssetBusyId(null);
     }
   };
+
+  const inspectorAmbiguousAlerts = collectAmbiguousMediaAlerts({
+    pendingItems: wb.pendingItems,
+    resolvedApprovals: wb.resolvedApprovals,
+    recentMediaJobs: wb.recentMediaJobs,
+    workspaceId,
+  });
+  const hasAmbiguousGenAlert = inspectorAmbiguousAlerts.some(
+    (a) => !a.pack || a.pack === 'generation',
+  );
 
   const filteredAssets = assets.filter((a) => {
     const q = assetQuery.trim().toLowerCase();
@@ -311,6 +334,11 @@ export function VideoRightInspector({
             onPatchSelection={wb.patchVideoInspector}
           />
 
+          <AmbiguousMediaAlertCards
+            alerts={inspectorAmbiguousAlerts}
+            onResolveAttention={wb.actions.handleResolveApproval}
+          />
+
           <section className="video-gen-card">
             <div className="video-right-subhead">
               <strong>AI 媒体生成</strong>
@@ -364,7 +392,8 @@ export function VideoRightInspector({
               <button
                 type="button"
                 className="btn-ink is-compact"
-                disabled={!prompt.trim() || generating}
+                disabled={!prompt.trim() || generating || hasAmbiguousGenAlert}
+                title={hasAmbiguousGenAlert ? '存在待核实的媒体生成请求，已阻断自动重试' : undefined}
                 onClick={() => void runMediaGenerate()}
               >
                 {generating ? '生成中…' : mediaKind === 'image' ? '生成图片并置入画布' : '生成视频并置入画布'}

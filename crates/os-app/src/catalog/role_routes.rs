@@ -117,9 +117,9 @@ impl MeridianApp {
             .transpose()
             .map_err(|err| AppError::InvalidArgument(err.to_string()))?;
         let table = SqliteRoleRouteTable::new(self.db.clone());
-        tokio::task::spawn_blocking(move || {
+        let view = tokio::task::spawn_blocking(move || {
             table.upsert_with_track(&route, track.as_ref())?;
-            Ok(table.db().with_conn(|conn| {
+            Ok::<_, AppError>(table.db().with_conn(|conn| {
                 Ok(conn.query_row(
                     "SELECT * FROM role_routes WHERE role_id = ?1 AND studio_id = ?2",
                     params![route.role_id, route.studio_id],
@@ -128,6 +128,16 @@ impl MeridianApp {
             })?)
         })
         .await
-        .map_err(|err| AppError::Runtime(format!("set role route failed: {err}")))?
+        .map_err(|err| AppError::Runtime(format!("set role route failed: {err}")))??;
+
+        crate::register_fallback_guard(
+            &self.quota_guards,
+            &view.route.primary_pool_id,
+            &view.route.fallback_pool_ids,
+        );
+        if let Some(track) = view.primary_track.as_ref() {
+            crate::sync_track_quota_guard(&self.quota_guards, track);
+        }
+        Ok(view)
     }
 }

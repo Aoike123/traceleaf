@@ -106,6 +106,7 @@ impl MeridianApp {
             ));
         }
         registered_root(&self.db, &spec.workspace_id, &spec.studio_id).await?;
+        crate::sync_track_quota_guard(&self.quota_guards, &spec.track);
         Ok(self.runtime.create_thread(spec).await?)
     }
 
@@ -276,6 +277,7 @@ impl MeridianApp {
             ));
         }
         validate_execution_track(&track)?;
+        crate::sync_track_quota_guard(&self.quota_guards, &track);
         self.runtime.switch_track(thread_id, track).await?;
         let tid = thread_id.to_owned();
         let db = self.db.clone();

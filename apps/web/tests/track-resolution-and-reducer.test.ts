@@ -22,6 +22,7 @@ import {
   applyThreadLeafUpdate,
   applyThreadStatusUpdate,
   applyTurnAckToThreads,
+  resolveInitialThreadTrack,
   toAssistantMessages,
 } from '../src/app/hooks/threadStreamingReducer.ts';
 import {
@@ -29,11 +30,16 @@ import {
   clampEffort,
   deriveAvailableModels,
   EFFORT_LADDER,
+  resolveComposerTrackSwitch,
   resolveConfigCascade,
   resolveRoute,
 } from '../src/app/hooks/trackResolution.ts';
 import { formatTrackLabel, toThreadRecord } from '../src/app/kernelMessageMapper.ts';
+import { getExecutionGuardrails, updateExecutionGuardrails } from '../src/lib/bridge/platform.ts';
+import { parseExecutionBaseline, serializeExecutionBaseline } from '../src/lib/execution-baseline.ts';
 import { resolveDefaultCodeTrack } from '../src/studios/code/ports/codeStudioPort.ts';
+import { collectAmbiguousMediaAlerts } from '../src/studios/video/components/ambiguousAlerts.ts';
+import { resolveDefaultVideoTrack } from '../src/studios/video/ports/videoStudioPort.ts';
 
 const SAMPLE_ENDPOINTS: PoolEndpoint[] = [
   {
@@ -412,4 +418,250 @@ test('threadStreamingReducer: pure state transitions and R4 line-budget check', 
   const hookPath = path.resolve(testsDir, '..', 'src', 'app', 'hooks', 'useThreadStreaming.ts');
   const hookLines = fs.readFileSync(hookPath, 'utf8').split(/\r?\n/).length;
   assert.ok(hookLines <= 450, `useThreadStreaming.ts must be <= 450 lines, got ${hookLines}`);
+});
+
+test('Composer trackResolution & clampEffort: protocol matching by EndpointKind, Native non-empty model guard, and pre-thread overrides', () => {
+  const mixedEndpoints: PoolEndpoint[] = [
+    ...SAMPLE_ENDPOINTS,
+    {
+      id: 'ep_llm_named_acp_decoy',
+      pool_id: 'pool_acp_decoy',
+      endpoint_kind: {
+        kind: 'llm_api',
+        protocol: 'openai_completions',
+        base_url: 'https://decoy.example.com/v1',
+      },
+      credential_ref: 'vault:decoy',
+      models: [],
+      supported_models: [],
+      weight: 50,
+      max_concurrency: 2,
+      enabled: true,
+    },
+    {
+      id: 'ep_custom_driver_1',
+      pool_id: 'pool_cli_custom_driver',
+      endpoint_kind: {
+        kind: 'cli_driver',
+        driver_id: 'custom_acp',
+        protocol: 'acp',
+        command: 'my-agent',
+        args: ['--acp'],
+        auth_mode: 'host_auth',
+      },
+      credential_ref: 'host:my-agent',
+      models: ['agent-v1'],
+      supported_models: ['agent-v1'],
+      weight: 90,
+      max_concurrency: 2,
+      enabled: true,
+    },
+  ];
+
+  // ACP matches by EndpointKind protocol/driver_id, NEVER by decoy llm_api id containing 'acp'
+  const acpSwitch = resolveComposerTrackSwitch({
+    modeId: 'acp',
+    endpoints: mixedEndpoints,
+    roleRoutes: SAMPLE_ROUTES,
+    roleId: 'rust_architect',
+    studioId: 'code',
+    requestedEffort: 'max',
+  });
+  assert.equal(acpSwitch.ok, true);
+  if (acpSwitch.ok) {
+    assert.equal(acpSwitch.track.track, 'external_cli');
+    if (acpSwitch.track.track === 'external_cli') {
+      assert.equal(acpSwitch.track.pool_id, 'pool_cli_custom_driver');
+      assert.equal(acpSwitch.track.backend, 'acp');
+    }
+  }
+
+  // Incompatible protocol fails closed instead of guessing pool_id across protocols
+  const missingGemini = resolveComposerTrackSwitch({
+    modeId: 'gemini',
+    endpoints: mixedEndpoints,
+    roleRoutes: SAMPLE_ROUTES,
+    roleId: 'rust_architect',
+    studioId: 'code',
+  });
+  assert.equal(missingGemini.ok, false);
+  if (!missingGemini.ok) {
+    assert.match(missingGemini.error, /未找到协议兼容/);
+  }
+
+  // Native rejects empty model instead of emitting model: ''
+  const emptyNativeModel = resolveComposerTrackSwitch({
+    modeId: 'native',
+    endpoints: [mixedEndpoints[3]!], // only ep_llm_named_acp_decoy with models: []
+    roleRoutes: [],
+    requestedModel: '自动匹配',
+  });
+  assert.equal(emptyNativeModel.ok, false);
+  if (!emptyNativeModel.ok) {
+    assert.match(emptyNativeModel.error, /有效模型/);
+  }
+
+  // Effort clamping on lightweight model updates track reasoning_effort
+  const clampedSwitch = resolveComposerTrackSwitch({
+    modeId: 'native',
+    endpoints: SAMPLE_ENDPOINTS,
+    roleRoutes: SAMPLE_ROUTES,
+    roleId: 'rust_architect',
+    studioId: 'code',
+    requestedModel: 'gpt-5.4-mini',
+    requestedEffort: 'max',
+  });
+  assert.equal(clampedSwitch.ok, true);
+  if (clampedSwitch.ok) {
+    assert.equal(clampedSwitch.clampedEffort.clamped, true);
+    assert.equal(clampedSwitch.clampedEffort.clampedTo, 'high');
+    assert.equal(clampedSwitch.track.track, 'native');
+    if (clampedSwitch.track.track === 'native') {
+      assert.equal(clampedSwitch.track.model, 'gpt-5.4-mini');
+      assert.equal(clampedSwitch.track.reasoning_effort, 'high');
+    }
+  }
+
+  // Pre-thread Composer overrides are honored on first thread creation
+  const initialOverride = resolveInitialThreadTrack({
+    endpoints: mixedEndpoints,
+    roleRoutes: SAMPLE_ROUTES,
+    comboHubs: [],
+    roleId: 'rust_architect',
+    studioId: 'code',
+    model: 'gpt-5.4-mini',
+    effort: 'max',
+    preferredTrackMode: { mode: 'native', backend: null },
+  });
+  assert.equal(initialOverride.track.track, 'native');
+  if (initialOverride.track.track === 'native') {
+    assert.equal(initialOverride.track.pool_id, 'pool_openai_main');
+    assert.equal(initialOverride.track.model, 'gpt-5.4-mini');
+    assert.equal(initialOverride.track.reasoning_effort, 'high');
+  }
+});
+
+test('Code & Video default tracks resolve non-empty pool_chain from dynamic endpoints and roleRoutes', () => {
+  const videoRoutes: RoleRoute[] = [
+    ...SAMPLE_ROUTES,
+    {
+      role_id: 'video_director',
+      studio_id: 'video',
+      primary_pool_id: 'pool_openai_main',
+      fallback_pool_ids: ['pool_codex_oauth'],
+    },
+  ];
+
+  const codeTrack = resolveDefaultCodeTrack({
+    endpoints: SAMPLE_ENDPOINTS,
+    roleRoutes: SAMPLE_ROUTES,
+  });
+  assert.equal(codeTrack.track, 'adaptive');
+  if (codeTrack.track === 'adaptive') {
+    assert.ok(codeTrack.pool_chain.length > 0);
+    assert.deepEqual(codeTrack.pool_chain, ['pool_codex_oauth', 'pool_openai_main']);
+  }
+
+  const videoTrack = resolveDefaultVideoTrack(
+    {
+      endpoints: SAMPLE_ENDPOINTS,
+      roleRoutes: videoRoutes,
+      comboHubs: [],
+    },
+    'video_director',
+  );
+  assert.equal(videoTrack.track, 'adaptive');
+  if (videoTrack.track === 'adaptive') {
+    assert.ok(videoTrack.pool_chain.length > 0);
+    assert.deepEqual(videoTrack.pool_chain, ['pool_openai_main', 'pool_codex_oauth']);
+  }
+});
+
+test('execution_baseline serialization and guardrail IPC persistence parity', async () => {
+  assert.deepEqual(parseExecutionBaseline(''), { mode: 'risk_tested', customNote: '' });
+  assert.deepEqual(parseExecutionBaseline('lean'), { mode: 'lean', customNote: '' });
+  assert.deepEqual(parseExecutionBaseline('custom:仅修改前端'), {
+    mode: 'custom',
+    customNote: '仅修改前端',
+  });
+  assert.equal(serializeExecutionBaseline('lean', 'ignored'), 'lean');
+  assert.equal(serializeExecutionBaseline('risk_tested', 'ignored'), 'risk_tested');
+  assert.equal(serializeExecutionBaseline('custom', '仅修改前端'), 'custom:仅修改前端');
+
+  const initial = await getExecutionGuardrails();
+  const savedLean = await updateExecutionGuardrails({
+    ...initial,
+    execution_baseline: serializeExecutionBaseline('lean'),
+  });
+  assert.equal(savedLean.execution_baseline, 'lean');
+  assert.equal((await getExecutionGuardrails()).execution_baseline, 'lean');
+
+  const savedCustom = await updateExecutionGuardrails({
+    ...savedLean,
+    execution_baseline: serializeExecutionBaseline('custom', '保留既有测试'),
+  });
+  assert.equal(savedCustom.execution_baseline, 'custom:保留既有测试');
+  assert.deepEqual(
+    parseExecutionBaseline((await getExecutionGuardrails()).execution_baseline),
+    { mode: 'custom', customNote: '保留既有测试' },
+  );
+});
+
+test('collectAmbiguousMediaAlerts deduplicates ambiguous_alert + ambiguous media jobs and filters voice pack', () => {
+  const alerts = collectAmbiguousMediaAlerts({
+    workspaceId: 'ws_vid_1',
+    pendingItems: [
+      {
+        id: 'attn_tts_1',
+        studio_id: 'video',
+        workspace_id: 'ws_vid_1',
+        thread_id: 'thr_v1',
+        kind: 'ambiguous_alert',
+        priority: 100,
+        summary: 'TTS 语音合成请求超时，待核实',
+        payload_json: { job_id: 'job_tts_1', pack: 'voice' },
+        status: 'pending',
+        created_at_ms: 1000,
+      },
+      {
+        id: 'attn_img_1',
+        studio_id: 'video',
+        workspace_id: 'ws_vid_1',
+        thread_id: 'thr_v1',
+        kind: 'ambiguous_alert',
+        priority: 100,
+        summary: '生图请求超时',
+        payload_json: { job_id: 'job_img_1', pack: 'generation' },
+        status: 'pending',
+        created_at_ms: 1001,
+      },
+    ],
+    recentMediaJobs: [
+      {
+        job_id: 'job_tts_1',
+        workspace_id: 'ws_vid_1',
+        studio_id: 'video',
+        thread_id: 'thr_v1',
+        deliverable_id: null,
+        node_id: null,
+        pack: 'voice',
+        operation: 'vw_synthesize_voice',
+        pool_id: 'pool_media_tts',
+        endpoint_id: 'ep_tts',
+        driver_id: 'minimax',
+        model: 'speech-02-hd',
+        status: 'ambiguous',
+        duration_ms: 15000,
+        cost_usd: null,
+        output_rel_path: 'audio/s1.wav',
+        created_at_ms: 1000,
+        finished_at_ms: null,
+      },
+    ],
+    packFilter: 'voice',
+  });
+
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0]!.attentionId, 'attn_tts_1');
+  assert.equal(alerts[0]!.title, '待核实（已阻断自动重试）');
 });

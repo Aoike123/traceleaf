@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useOptionalShellNavigation } from '../../app/contexts/ShellNavigationContext.tsx';
+import type { ExecutionBaseline } from '../../contracts/os.ts';
 import {
   getExecutionGuardrails,
   updateExecutionGuardrails,
   type ExecutionGuardrails,
 } from '../../lib/bridge/platform.ts';
+import {
+  EXECUTION_BASELINE_OPTIONS,
+  parseExecutionBaseline,
+  serializeExecutionBaseline,
+} from '../../lib/execution-baseline.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 
 const BROWSER_OPTIONS = [
@@ -21,6 +28,7 @@ const SUBAGENT_OPTIONS = [
 type GuardrailsPatch = Partial<Omit<ExecutionGuardrails, 'updated_at_ms'>>;
 
 export function GuardrailsPanel({ active }: { active: boolean }) {
+  const nav = useOptionalShellNavigation();
   const [settings, setSettings] = useState<ExecutionGuardrails | null>(null);
   const [reload, setReload] = useState(0);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -28,24 +36,28 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
   const [saveStatus, setSaveStatus] = useState<'saved' | 'failed'>();
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null);
   const [invalidTimeout, setInvalidTimeout] = useState(false);
-  const [baselineDraft, setBaselineDraft] = useState<string | null>(null);
+  const [customBaselineDraft, setCustomBaselineDraft] = useState<string | null>(null);
   const savedSettings = useRef<ExecutionGuardrails | null>(null);
   const pending = useRef<GuardrailsPatch[]>([]);
+  const syncNavRef = useRef(nav?.syncExecutionBaseline);
+  syncNavRef.current = nav?.syncExecutionBaseline;
 
   useEffect(() => {
-    if (!active || savedSettings.current) return;
+    if (!active) return;
     let cancelled = false;
     void getExecutionGuardrails()
       .then((guardrails) => {
         if (cancelled) return;
         savedSettings.current = guardrails;
         setSettings(guardrails);
+        const parsed = parseExecutionBaseline(guardrails.execution_baseline);
+        syncNavRef.current?.(parsed.mode, parsed.customNote);
       })
       .catch(() => {
         if (!cancelled) setLoadFailed(true);
       });
     return () => { cancelled = true; };
-  }, [active, reload]);
+  }, [active, reload, nav?.executionBaseline]);
 
   const save = useCallback(async (patch: GuardrailsPatch) => {
     if (!savedSettings.current) return;
@@ -60,6 +72,8 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
       const next = { ...savedSettings.current, ...pending.current[0] };
       try {
         savedSettings.current = await updateExecutionGuardrails(next);
+        const parsed = parseExecutionBaseline(savedSettings.current.execution_baseline);
+        syncNavRef.current?.(parsed.mode, parsed.customNote);
       } catch {
         failed = true;
       }
@@ -82,20 +96,21 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
     if (seconds !== settings?.timeout_seconds) void save({ timeout_seconds: seconds });
   }, [save, settings?.timeout_seconds, timeoutDraft]);
 
-  const commitBaseline = useCallback(() => {
-    if (baselineDraft === null) return;
-    setBaselineDraft(null);
-    if (baselineDraft !== settings?.execution_baseline) void save({ execution_baseline: baselineDraft });
-  }, [baselineDraft, save, settings?.execution_baseline]);
+  const commitCustomBaseline = useCallback(() => {
+    if (customBaselineDraft === null) return;
+    const nextVal = serializeExecutionBaseline('custom', customBaselineDraft);
+    setCustomBaselineDraft(null);
+    if (nextVal !== settings?.execution_baseline) void save({ execution_baseline: nextVal });
+  }, [customBaselineDraft, save, settings?.execution_baseline]);
 
   useEffect(() => {
-    if (timeoutDraft === null && baselineDraft === null) return;
+    if (timeoutDraft === null && customBaselineDraft === null) return;
     const timer = window.setTimeout(() => {
       commitTimeout();
-      commitBaseline();
+      commitCustomBaseline();
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [baselineDraft, commitBaseline, commitTimeout, timeoutDraft]);
+  }, [commitCustomBaseline, commitTimeout, customBaselineDraft, timeoutDraft]);
 
   return (
     <div className="detail-stream-col">
@@ -177,33 +192,61 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
             <GuardrailSwitch label="自动替补" checked={settings.auto_substitute}
               onChange={(checked) => void save({ auto_substitute: checked })} />
           </div>
-          <div className="ops-line" style={{ alignItems: 'start', flexDirection: 'column', gap: 6 }}>
-            <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>执行基线</span>
-              <button
-                type="button"
-                className="quiet-btn"
-                disabled={saving || (!(baselineDraft ?? settings.execution_baseline))}
-                onClick={() => {
-                  setBaselineDraft(null);
-                  void save({ execution_baseline: '' });
-                }}
-              >
-                清空 / 恢复默认基线
-              </button>
-            </div>
-            <textarea
-              aria-label="执行基线"
-              rows={4}
-              className="dk-input"
-              style={{
-                width: '100%', minHeight: 80, padding: '6px 8px', resize: 'vertical',
-              }}
-              value={baselineDraft ?? settings.execution_baseline}
-              onChange={(event) => setBaselineDraft(event.target.value)}
-              onBlur={commitBaseline}
-            />
-          </div>
+          {(() => {
+            const parsedBaseline = parseExecutionBaseline(settings.execution_baseline);
+            const activeMode = nav?.executionBaseline ?? parsedBaseline.mode;
+            return (
+              <>
+                <div className="ops-line">
+                  <span>执行基线</span>
+                  <DarkroomSelect
+                    ariaLabel="执行基线"
+                    value={activeMode}
+                    options={[...EXECUTION_BASELINE_OPTIONS]}
+                    disabled={saving}
+                    onChange={(value) => {
+                      const nextMode = value as ExecutionBaseline;
+                      const note = customBaselineDraft ?? parsedBaseline.customNote;
+                      if (nextMode !== 'custom') setCustomBaselineDraft(null);
+                      const serialized = serializeExecutionBaseline(nextMode, note);
+                      void save({ execution_baseline: serialized });
+                    }}
+                  />
+                </div>
+                {activeMode === 'custom' && (
+                  <div className="ops-line" style={{ alignItems: 'start', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span className="dim" style={{ fontSize: 12 }}>自定义基线说明</span>
+                      <button
+                        type="button"
+                        className="quiet-btn"
+                        disabled={saving || !(customBaselineDraft ?? parsedBaseline.customNote)}
+                        onClick={() => {
+                          setCustomBaselineDraft(null);
+                          void save({ execution_baseline: 'custom' });
+                        }}
+                      >
+                        清空说明
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      aria-label="自定义执行基线说明"
+                      className="dk-input"
+                      style={{ width: '100%' }}
+                      placeholder="输入自定义执行基线说明…"
+                      value={customBaselineDraft ?? parsedBaseline.customNote}
+                      onChange={(event) => setCustomBaselineDraft(event.target.value)}
+                      onBlur={commitCustomBaseline}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') event.currentTarget.blur();
+                      }}
+                    />
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
       )}
     </div>

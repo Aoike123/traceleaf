@@ -11,7 +11,7 @@
 > **UI 边界注记**：前端已破坏性删除特权 `ceo` 空间与全局财务/日报页面，运行时审批、`ambiguous_alert` 与人工确认均在触发员工的视窗/对话流内通过 `list_attention_queue` + `resolve_attention_item` + `os://attention-updated` 行内闭环；后端 `os-governance` / `os-scheduler` 安全闸门与基线命令完整保留零降级。
 
 - **引导、注意力队列与调度（8 条）**：
-  1. `get_bootstrap_state() -> BootstrapState`（已扩展包含 `departments`、`employees`、`combo_hubs` 与 `method_combo_bindings`，`#[serde(default)]` 向后兼容）
+  1. `get_bootstrap_state() -> BootstrapState`（已扩展包含 `departments`、`employees`、`combo_hubs`、`method_combo_bindings` 与 `recent_media_jobs`，`#[serde(default)]` 向后兼容）
   2. `list_attention_queue(include_resolved: Option<bool>) -> Vec<AttentionItem>`
   3. `resolve_attention_item(id: String, resolution: Value) -> AttentionItem`
   4. `list_dept_tickets() -> Vec<TicketView>`
@@ -594,6 +594,8 @@ pub struct BootstrapState {
     pub combo_hubs: Vec<ComboHubRecord>,
     #[serde(default)]
     pub method_combo_bindings: Vec<MethodComboBinding>,
+    #[serde(default)]
+    pub recent_media_jobs: Vec<MediaJobTelemetry>,
 }
 
 Tauri Commands（58–69）：

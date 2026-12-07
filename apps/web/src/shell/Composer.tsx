@@ -9,7 +9,11 @@
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
-import { EFFORT_LADDER } from '../app/hooks/trackResolution.ts';
+import {
+  EFFORT_LADDER,
+  resolveComposerTrackSwitch,
+  type ComposerTrackModeId,
+} from '../app/hooks/trackResolution.ts';
 import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
 import type {
   CliBackend,
@@ -17,6 +21,7 @@ import type {
   ExecutionTrack,
   UsagePriority,
 } from '../contracts/os.ts';
+import { formatBridgeError } from '../lib/bridge.ts';
 import {
   humanizeEffort,
   humanizeExecutionBaseline,
@@ -115,6 +120,7 @@ export function Composer({
   const [persistEmployeeDefault, setPersistEmployeeDefault] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
+  const [trackError, setTrackError] = useState('');
   const inFlight = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -248,7 +254,22 @@ export function Composer({
   };
 
   const activeHub = cascade?.activeHub ?? null;
-  const activeMode = inferActiveTrackMode(thread?.track ?? cascade?.effectiveTrack);
+  const effectiveTrackForMode: ExecutionTrack | undefined =
+    thread?.track ??
+    (wb?.preferredTrackMode
+      ? wb.preferredTrackMode.mode === 'native'
+        ? { track: 'native', pool_id: '', model: '', reasoning_effort: null }
+        : wb.preferredTrackMode.mode === 'external_cli'
+          ? {
+              track: 'external_cli',
+              backend: wb.preferredTrackMode.backend ?? 'codex',
+              pool_id: '',
+              model: null,
+              reasoning_effort: null,
+            }
+          : { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null }
+      : cascade?.effectiveTrack);
+  const activeMode = inferActiveTrackMode(effectiveTrackForMode);
   const activeModeLabel =
     TRACK_MODES.find((m) => m.id === activeMode)?.label ?? '自适应轮转';
   const effectiveModelLabel =
@@ -270,69 +291,152 @@ export function Composer({
     return out;
   }, [endpoints]);
 
-  const handleSelectComboHub = (
+  const handleSelectComboHub = async (
     hubId: string,
     nextPriority: UsagePriority = usagePriority,
     pinnedPoolId?: string | null,
   ) => {
+    setTrackError('');
     const targetThreadId = thread?.id;
     const persistEmpId =
       persistEmployeeDefault && wb?.activeEmployee ? wb.activeEmployee.id : null;
-    if (targetThreadId && wb?.actions.handleSwitchThreadComboHub) {
-      void wb.actions.handleSwitchThreadComboHub(
-        targetThreadId,
-        hubId,
-        persistEmpId,
-        nextPriority,
-        pinnedPoolId ?? (nextPriority.mode === 'pinned' ? nextPriority.pool_id : null),
-      );
-    } else if (persistEmpId && wb?.actions.handleSetEmployeeMethodHub) {
-      void wb.actions.handleSetEmployeeMethodHub(
-        persistEmpId,
-        wb.activeEmployee?.method_id ?? null,
-        hubId,
-      );
+    try {
+      if (targetThreadId && wb?.actions.handleSwitchThreadComboHub) {
+        await wb.actions.handleSwitchThreadComboHub(
+          targetThreadId,
+          hubId,
+          persistEmpId,
+          nextPriority,
+          pinnedPoolId ?? (nextPriority.mode === 'pinned' ? nextPriority.pool_id : null),
+        );
+      } else if (persistEmpId && wb?.actions.handleSetEmployeeMethodHub) {
+        await wb.actions.handleSetEmployeeMethodHub(
+          persistEmpId,
+          wb.activeEmployee?.method_id ?? null,
+          hubId,
+        );
+      }
+    } catch (err) {
+      setTrackError(formatBridgeError(err));
     }
   };
 
-  const handleSwitchTrackMode = (
-    nextMode: 'adaptive' | 'native' | 'codex' | 'dsh' | 'gemini' | 'acp',
+  const handleSwitchTrackMode = async (
+    nextMode: ComposerTrackModeId,
     nextModel: string = effectiveModelLabel,
   ) => {
-    if (nextModel && nextModel !== '自动匹配') {
-      onChangeModel(nextModel);
+    setTrackError('');
+    if (!wb) {
+      if (nextModel && nextModel !== '自动匹配') onChangeModel(nextModel);
+      return;
     }
-    if (!thread?.id || !wb?.actions.handleSwitchTrack) return;
-    const currentPool =
-      (thread.track.track === 'adaptive'
-        ? thread.track.pool_chain[0]
-        : thread.track.pool_id) ??
-      dialoguePools[0] ??
-      '';
-    const nextTrack: ExecutionTrack =
+    const roleId =
+      thread?.role_id ??
+      wb.activeEmployee?.role_id ??
+      (wb.space === 'video' ? 'video_director' : 'rust_architect');
+    const studioId = thread?.studio_id ?? (wb.space === 'video' ? 'video' : 'code');
+    const resolved = resolveComposerTrackSwitch({
+      modeId: nextMode,
+      endpoints,
+      roleRoutes: wb.roleRoutes ?? [],
+      roleId,
+      studioId,
+      requestedModel: nextModel === '自动匹配' ? null : nextModel,
+      requestedEffort: effort || null,
+      explicitPoolId: cascade?.effectivePinnedPoolId,
+      fallbackPoolIds:
+        cascade?.activeHub?.primary_track?.track === 'adaptive'
+          ? cascade.activeHub.primary_track.pool_chain
+          : undefined,
+    });
+
+    if (!resolved.ok) {
+      setTrackError(resolved.error);
+      return;
+    }
+
+    const chosenModel =
+      resolved.resolvedModel && resolved.resolvedModel !== '自动匹配'
+        ? resolved.resolvedModel
+        : nextModel && nextModel !== '自动匹配'
+          ? nextModel
+          : '';
+    if (chosenModel) {
+      onChangeModel(chosenModel);
+    }
+    if (resolved.clampedEffort.clamped && resolved.clampedEffort.clampedTo) {
+      onChangeEffort(resolved.clampedEffort.clampedTo);
+    }
+
+    wb.setPreferredTrackMode(
       nextMode === 'adaptive'
-        ? {
-            track: 'adaptive',
-            pool_chain: dialoguePools.length > 0 ? dialoguePools : currentPool ? [currentPool] : [],
-            model: nextModel === '自动匹配' ? null : nextModel,
-            reasoning_effort: effort || null,
-          }
+        ? { mode: 'adaptive', backend: null }
         : nextMode === 'native'
-          ? {
-              track: 'native',
-              pool_id: currentPool,
-              model: nextModel === '自动匹配' ? '' : nextModel,
-              reasoning_effort: effort || null,
-            }
-          : {
-              track: 'external_cli',
-              backend: nextMode as CliBackend,
-              pool_id:
-                dialoguePools.find((id) => id.includes(nextMode)) ?? currentPool,
-              model: nextModel === '自动匹配' ? null : nextModel,
-              reasoning_effort: effort || null,
-            };
-    void wb.actions.handleSwitchTrack(thread.id, nextTrack);
+          ? { mode: 'native', backend: null }
+          : { mode: 'external_cli', backend: nextMode as CliBackend },
+    );
+
+    if (!thread?.id || !wb.actions.handleSwitchTrack) {
+      return;
+    }
+    try {
+      await wb.actions.handleSwitchTrack(thread.id, resolved.track);
+    } catch (err) {
+      setTrackError(formatBridgeError(err));
+    }
+  };
+
+  const handleSelectEffort = async (nextEffort: string) => {
+    setTrackError('');
+    if (!wb) {
+      onChangeEffort(nextEffort);
+      return;
+    }
+    const roleId =
+      thread?.role_id ??
+      wb.activeEmployee?.role_id ??
+      (wb.space === 'video' ? 'video_director' : 'rust_architect');
+    const studioId = thread?.studio_id ?? (wb.space === 'video' ? 'video' : 'code');
+    const resolved = resolveComposerTrackSwitch({
+      modeId: activeMode,
+      endpoints,
+      roleRoutes: wb.roleRoutes ?? [],
+      roleId,
+      studioId,
+      requestedModel: effectiveModelLabel === '自动匹配' ? null : effectiveModelLabel,
+      requestedEffort: nextEffort,
+      explicitPoolId: cascade?.effectivePinnedPoolId,
+      fallbackPoolIds:
+        cascade?.activeHub?.primary_track?.track === 'adaptive'
+          ? cascade.activeHub.primary_track.pool_chain
+          : undefined,
+    });
+
+    if (!resolved.ok) {
+      onChangeEffort(nextEffort);
+      if (thread?.id) {
+        setTrackError(resolved.error);
+      }
+      return;
+    }
+
+    onChangeEffort(resolved.clampedEffort.effort ?? nextEffort);
+    wb.setPreferredTrackMode(
+      activeMode === 'adaptive'
+        ? { mode: 'adaptive', backend: null }
+        : activeMode === 'native'
+          ? { mode: 'native', backend: null }
+          : { mode: 'external_cli', backend: activeMode as CliBackend },
+    );
+
+    if (!thread?.id || !wb.actions.handleSwitchTrack) {
+      return;
+    }
+    try {
+      await wb.actions.handleSwitchTrack(thread.id, resolved.track);
+    } catch (err) {
+      setTrackError(formatBridgeError(err));
+    }
   };
 
   return (
@@ -424,6 +528,15 @@ export function Composer({
         </div>
       )}
 
+      {trackError && (
+        <div role="alert" className="composer-error-banner">
+          <span className="ellipsis">{trackError}</span>
+          <button type="button" className="btn-ghost is-compact" onClick={() => setTrackError('')}>
+            忽略
+          </button>
+        </div>
+      )}
+
       <div className="composer-bar">
         <div className="composer-tools">
           <button
@@ -503,7 +616,7 @@ export function Composer({
                           type="button"
                           className={`composer-popover-item ${selected ? 'is-active' : ''}`}
                           onClick={() => {
-                            handleSelectComboHub(hub.id);
+                            void handleSelectComboHub(hub.id);
                             setOpenPopover(null);
                           }}
                         >
@@ -523,7 +636,7 @@ export function Composer({
                       className="btn-inst is-compact"
                       aria-pressed={usagePriority.mode === 'matrix'}
                       onClick={() => {
-                        if (activeHub) handleSelectComboHub(activeHub.id, { mode: 'matrix' }, null);
+                        if (activeHub) void handleSelectComboHub(activeHub.id, { mode: 'matrix' }, null);
                       }}
                     >
                       智能矩阵轮转
@@ -535,7 +648,7 @@ export function Composer({
                       onClick={() => {
                         const firstPool = dialoguePools[0];
                         if (activeHub && firstPool) {
-                          handleSelectComboHub(
+                          void handleSelectComboHub(
                             activeHub.id,
                             { mode: 'pinned', pool_id: firstPool },
                             firstPool,
@@ -555,7 +668,7 @@ export function Composer({
                           className="btn-ghost is-compact"
                           aria-pressed={usagePriority.pool_id === poolId}
                           onClick={() =>
-                            handleSelectComboHub(
+                            void handleSelectComboHub(
                               activeHub.id,
                               { mode: 'pinned', pool_id: poolId },
                               poolId,
@@ -624,7 +737,7 @@ export function Composer({
                         disabled={writeToolLocked && m.id !== activeMode}
                         className="btn-inst is-compact"
                         aria-pressed={activeMode === m.id}
-                        onClick={() => handleSwitchTrackMode(m.id, effectiveModelLabel)}
+                        onClick={() => void handleSwitchTrackMode(m.id, effectiveModelLabel)}
                       >
                         {m.label}
                       </button>
@@ -644,7 +757,7 @@ export function Composer({
                         type="button"
                         className={`composer-popover-item ${effectiveModelLabel === m ? 'is-active' : ''}`}
                         onClick={() => {
-                          handleSwitchTrackMode(activeMode, m);
+                          void handleSwitchTrackMode(activeMode, m);
                           setOpenPopover(null);
                         }}
                       >
@@ -697,7 +810,7 @@ export function Composer({
                       type="button"
                       className="btn-inst is-compact"
                       aria-pressed={effort === lv}
-                      onClick={() => onChangeEffort(lv)}
+                      onClick={() => void handleSelectEffort(lv)}
                     >
                       {humanizeEffort(lv)}
                     </button>

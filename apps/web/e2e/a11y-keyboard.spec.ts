@@ -82,6 +82,13 @@ async function assertSpaceA11yAndGeometry(
       '.vw-tree-acts button',
       '.composer-queue-add button',
       '.composer button',
+      '.composer-popover button',
+      '.tb-popover-card button',
+      '.vw-floating-editor button',
+      '.org-dept-section button',
+      '.endpoint-card button',
+      '.fallback-chain button',
+      '.hit-24',
       '.activity-bar button',
       '.vw-voice-row button',
     ];
@@ -182,41 +189,106 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(page.locator('.titlebar')).toBeVisible();
     const leftRail = page.locator('.left-rail');
 
-    // 1. `部门/员工切换`
+    // 1. `部门/员工切换` + Esc returns directly to active employee viewport
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    await expect(page.locator('.plugin-overlay-layer[role="dialog"]')).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-org');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.plugin-overlay-layer[role="dialog"]')).toHaveCount(0);
+    await expect(page.locator('.worktree-strip')).toBeVisible();
+    await expect(page.locator('.right-slot')).toBeVisible();
 
     // 2. `全局资产库`
     await leftRail.getByRole('button', { name: '全局资产库' }).click();
     await expect(page.getByTestId('asset-hub-stage')).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-assets');
 
-    // 3. `做法与模型组合 Hub` (all 4 tabs)
+    // 3. `做法与模型组合 Hub` (all 4 tabs + RoleRoutingPanel ordered fallback_pool_ids)
     await leftRail.getByRole('button', { name: '做法与模型组合 Hub' }).click();
     const strategy = page.getByTestId('strategy-stage');
     await expect(strategy).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-hub');
     await strategy.getByRole('tab', { name: '角色分工与备用池' }).click();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-routing');
+
+    const firstAddFallbackBtn = strategy.getByRole('button', { name: '+ 添加备用池' }).first();
+    await expect(firstAddFallbackBtn).toBeVisible();
+    await firstAddFallbackBtn.click();
+    const candidateBtn = strategy.locator('.fallback-chain .seg-pills button.btn-inst').first();
+    await expect(candidateBtn).toBeVisible();
+    await candidateBtn.click();
+    await expect(strategy.getByText('有未应用的草稿')).toBeVisible();
+    const firstMoveDown = strategy.locator('button[aria-label^="下移 "]').first();
+    if ((await firstMoveDown.count()) > 0 && (await firstMoveDown.isEnabled())) {
+      await firstMoveDown.click();
+    }
+    const secondMoveUp = strategy.locator('button[aria-label^="上移 "]').nth(1);
+    if ((await secondMoveUp.count()) > 0 && (await secondMoveUp.isEnabled())) {
+      await secondMoveUp.click();
+    }
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-routing-edited');
+    const firstRemoveFallback = strategy.locator('button[aria-label^="移除 "]').first();
+    await expect(firstRemoveFallback).toBeVisible();
+    await firstRemoveFallback.click();
+    await strategy.getByRole('button', { name: '放弃草稿' }).click();
+    await expect(strategy.getByText('有未应用的草稿')).toHaveCount(0);
+
     await strategy.getByRole('tab', { name: '做法库' }).click();
     await expect(page.getByTestId('workshop-stage')).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-workshop');
     await strategy.getByRole('tab', { name: '全局执行护栏' }).click();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-guardrails');
 
-    // 4. `引擎接入` (`对话引擎与账号池` + `媒体与配音生成服务`)
+    // 4. `引擎接入` (`对话引擎与账号池` + `probePoolEndpoint` + 2-step `deletePoolEndpoint` + `媒体与配音生成服务`)
     await leftRail.getByRole('button', { name: '引擎接入' }).click();
     const engines = page.getByTestId('engines-stage');
     await expect(engines).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-engines');
+
+    const firstCard = engines.locator('.endpoint-card').first();
+    await expect(firstCard).toBeVisible();
+    await firstCard.getByRole('button', { name: '测速' }).click();
+    await expect(firstCard.locator('[role="status"]')).toBeVisible();
+
+    const cardsBeforeDelete = await engines.locator('.endpoint-card').count();
+    const lastDialogueCard = engines.locator('[id$="-panel-0"] .endpoint-card').last();
+    await lastDialogueCard.getByRole('button', { name: '删除' }).click();
+    await expect(lastDialogueCard.getByRole('button', { name: '确认删除' })).toBeVisible();
+    await lastDialogueCard.getByRole('button', { name: '取消' }).click();
+    await expect(lastDialogueCard.getByRole('button', { name: '确认删除' })).toHaveCount(0);
+    await lastDialogueCard.getByRole('button', { name: '删除' }).click();
+    await lastDialogueCard.getByRole('button', { name: '确认删除' }).click();
+    await expect(engines.locator('.endpoint-card')).toHaveCount(cardsBeforeDelete - 1);
+
     await engines.getByRole('tab', { name: '媒体与配音生成服务' }).click();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-engines-media');
 
-    // 5. `偏好设置`
+    // 5. `偏好设置` + DarkroomSelect keyboard navigation + Esc return to viewport
     await leftRail.getByRole('button', { name: '偏好设置' }).click();
-    await expect(page.getByTestId('settings-stage')).toBeVisible();
+    const settings = page.getByTestId('settings-stage');
+    await expect(settings).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-settings');
+
+    const dkBtn = settings.locator('button.dk-select-btn[aria-haspopup="listbox"]').first();
+    await expect(dkBtn).toBeVisible();
+    await dkBtn.focus();
+    await page.keyboard.press('ArrowDown');
+    const dkMenu = settings.locator('.dk-select-menu[role="listbox"]').first();
+    await expect(dkMenu).toBeVisible();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Home');
     await page.keyboard.press('Escape');
+    await expect(dkMenu).toHaveCount(0);
+    await expect(dkBtn).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(dkMenu).toBeVisible();
+    await page.keyboard.press('Enter');
+    await expect(dkMenu).toHaveCount(0);
+    await expect(dkBtn).toBeFocused();
+
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.plugin-overlay-layer[role="dialog"]')).toHaveCount(0);
+    await expect(page.locator('.worktree-strip')).toBeVisible();
 
     expect(errors).toEqual([]);
   });
@@ -254,13 +326,33 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     ).toBe(true);
     await page.keyboard.press('Shift+Tab');
 
-    // B. Composer bottom quick-switch capsules & Esc dismissal
+    // B. Composer bottom quick-switch capsules (ComboHub, Track/Model, Effort/Baseline) & Esc dismissal
+    const hubBtn = page.locator('.composer button[title="切换当前对话组合配置"]');
+    await hubBtn.click();
+    const hubPopover = page.locator('.composer-popover[aria-label="组合配置快速切换"]');
+    await expect(hubPopover).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'composer-hub-popover');
+    await page.keyboard.press('Escape');
+    await expect(hubPopover).toHaveCount(0);
+    await expect(hubBtn).toBeFocused();
+
     const trackBtn = page.locator('.composer button[title="切换主控引擎与模型"]');
     await trackBtn.click();
     const trackPopover = page.locator('.composer-popover[aria-label="主控引擎与模型"]');
     await expect(trackPopover).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'composer-track-popover');
     await page.keyboard.press('Escape');
     await expect(trackPopover).toHaveCount(0);
+    await expect(trackBtn).toBeFocused();
+
+    const effortBtn = page.locator('.composer button[title="调整思考强度与执行基线"]');
+    await effortBtn.click();
+    const effortPopover = page.locator('.composer-popover[aria-label="思考强度与执行基线"]');
+    await expect(effortPopover).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'composer-effort-popover');
+    await page.keyboard.press('Escape');
+    await expect(effortPopover).toHaveCount(0);
+    await expect(effortBtn).toBeFocused();
 
     // C. CommandPalette (Ctrl+K) focus trap (Tab) & focus return on Esc
     const quickJumpBtn = page.locator('.titlebar .tb-chip').first();
@@ -380,6 +472,25 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(docNode).toHaveClass(/is-sel/);
     await page.keyboard.press('Escape');
     await expect(docNode).not.toHaveClass(/is-sel/);
+
+    // G2. VoiceStudioEditor TTS UI (real TTS synthesis + zero WebAudio beep placebo) & WCAG 2.2 AA
+    const voiceNode = page.locator('.vw-node', { hasText: '旁白配音' }).first();
+    await expect(voiceNode).toBeVisible();
+    await voiceNode.dblclick();
+    const voiceEditor = page.locator('.vw-voice-ed');
+    await expect(voiceEditor).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'voice-studio-editor');
+    await expect(voiceEditor.getByRole('button', { name: '生成全部配音' })).toBeVisible();
+    await voiceEditor.getByRole('button', { name: '+ 新增句' }).click();
+    const addedSentenceRow = voiceEditor.locator('.vw-voice-row').last();
+    await addedSentenceRow.getByRole('button', { name: '试听' }).click();
+    const voiceDialog = page.locator('.vw-floating-editor[role="dialog"]');
+    await expect(voiceDialog.locator('[role="alert"]')).toContainText('尚未合成真实音频文件');
+    await expect(voiceDialog.getByRole('button', { name: '前往引擎接入' })).toBeVisible();
+    await voiceEditor.getByRole('button', { name: '生成全部配音' }).click();
+    await expect(voiceDialog).toContainText('已完成逐句配音波形合成');
+    await page.keyboard.press('Escape');
+    await expect(voiceDialog).toHaveCount(0);
 
     // H. Context menus on Code diff & Assets + Esc dismiss
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();

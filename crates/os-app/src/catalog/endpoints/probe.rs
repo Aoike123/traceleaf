@@ -155,6 +155,7 @@ impl MeridianApp {
                     let url = build_models_probe_url(protocol, base_url);
                     let secret_val = secret.as_ref().map(|s| s.as_str()).unwrap_or_default();
                     let client = reqwest::Client::builder()
+                        .no_proxy()
                         .connect_timeout(Duration::from_secs(5))
                         .timeout(Duration::from_secs(8))
                         .redirect(reqwest::redirect::Policy::none())

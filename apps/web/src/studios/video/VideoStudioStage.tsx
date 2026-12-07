@@ -28,7 +28,7 @@ import { NodeDocumentModal, type NodeDocumentEditorHandle } from './editors/Node
 import { VoiceStudioEditor } from './editors/VoiceStudioEditor.tsx';
 import { VideoRightInspector } from './panels/VideoRightInspector.tsx';
 import { WorkspaceFileTree } from './panels/WorkspaceFileTree.tsx';
-import { createVideoStudioPort, inferVideoNodeKind } from './ports/videoStudioPort.ts';
+import { createVideoStudioPort, inferVideoNodeKind, resolveDefaultVideoTrack } from './ports/videoStudioPort.ts';
 import { useVideoWorkspace } from './state/useVideoWorkspace.ts';
 
 const noop = () => {};
@@ -52,13 +52,18 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     onForkDirectorThread,
   } = props;
 
+  const shellNav = useOptionalShellNavigation();
+  const wb = useOptionalWorkbench();
+  const wbRef = useRef(wb);
+  wbRef.current = wb;
+
   const editorCtx = useMemo<StudioSessionCtx>(
     () => ({
       studio_id: 'video',
       workspace_id: workspaceContext?.workspace_id || project.workspaceId || project.id,
       root_path: workspaceContext?.root_path || project.rootPath || '',
       thread_id: workspaceContext?.thread_id || activeThreadId || '',
-      role_id: workspaceContext?.role_id || 'director',
+      role_id: workspaceContext?.role_id || wb?.activeEmployee?.role_id || 'director',
       focus_json: null,
     }),
     [
@@ -66,6 +71,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
       workspaceContext?.root_path,
       workspaceContext?.thread_id,
       workspaceContext?.role_id,
+      wb?.activeEmployee?.role_id,
       project.workspaceId,
       project.id,
       project.rootPath,
@@ -79,8 +85,38 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
 
   const hasWorkspace = Boolean(workspaceContext?.workspace_id || project.workspaceId);
   const port = useMemo(
-    () => createVideoStudioPort(kernelConnected && hasWorkspace, hasWorkspace),
-    [kernelConnected, hasWorkspace],
+    () =>
+      createVideoStudioPort(kernelConnected && hasWorkspace, hasWorkspace, {
+        endpoints: wb?.endpoints,
+        roleRoutes: wb?.roleRoutes,
+        comboHubs: wb?.comboHubs,
+        activeEmployee: wb?.activeEmployee,
+        model: wb?.model,
+        effort: wb?.effort,
+        getDefaultTrack: () => {
+          const cur = wbRef.current;
+          return resolveDefaultVideoTrack(
+            {
+              endpoints: cur?.endpoints,
+              roleRoutes: cur?.roleRoutes,
+              comboHubs: cur?.comboHubs,
+              activeEmployee: cur?.activeEmployee,
+              model: cur?.model,
+              effort: cur?.effort,
+            },
+            editorCtx.role_id || cur?.activeEmployee?.role_id || 'video_director',
+          );
+        },
+      }),
+    [
+      kernelConnected,
+      hasWorkspace,
+      wb?.endpoints,
+      wb?.roleRoutes,
+      wb?.comboHubs,
+      wb?.activeEmployee,
+      editorCtx.role_id,
+    ],
   );
 
   const ws = useVideoWorkspace({
@@ -92,8 +128,6 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     onClearPendingInspectorPatch,
   });
 
-  const shellNav = useOptionalShellNavigation();
-  const wb = useOptionalWorkbench();
   const videoWorkspaceCtx = useOptionalVideoWorkspace();
   const setVideoStaleCount = videoWorkspaceCtx?.setVideoStaleCount;
   useEffect(() => {
@@ -113,8 +147,6 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
 
   const wsRef = useRef(ws);
   wsRef.current = ws;
-  const wbRef = useRef(wb);
-  wbRef.current = wb;
 
   const hasSelection =
     ws.selectedNodeIds.length > 0 ||

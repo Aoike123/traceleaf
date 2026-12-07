@@ -211,6 +211,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const baseActions = useWorkbenchActions({
     ...ops,
     activeEmployee,
+    preferredTrackMode: nav.preferredTrackMode,
     executionBaseline: nav.executionBaseline,
     threads,
     setThreads,
@@ -292,6 +293,10 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
 
   const bindings = useKernelRuntimeBindings({
     bridge: ops.bridge,
+    endpoints: ops.endpoints,
+    roleRoutes: ops.roleRoutes,
+    comboHubs: ops.comboHubs,
+    activeEmployeeRoleId: activeEmployee?.role_id ?? null,
     model: nav.model,
     effort: nav.effort,
     worktree,

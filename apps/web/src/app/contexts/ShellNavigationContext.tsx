@@ -15,12 +15,16 @@ import {
   type SetStateAction,
 } from 'react';
 import type {
+  CliBackend,
   ExecutionBaseline,
+  ExecutionTrack,
   KnownStudioId,
   PluginOverlayId,
   RightTabId,
   SpaceId,
 } from '../../contracts/os.ts';
+import { getExecutionGuardrails, updateExecutionGuardrails } from '../../lib/bridge/platform.ts';
+import { parseExecutionBaseline, serializeExecutionBaseline } from '../../lib/execution-baseline.ts';
 import type { Locale } from '../../lib/i18n.ts';
 import {
   DEFAULT_EFFORT,
@@ -91,8 +95,14 @@ export interface ShellNavigationContextValue {
   setModel: Dispatch<SetStateAction<string>>;
   effort: string;
   setEffort: Dispatch<SetStateAction<string>>;
+  preferredTrackMode: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
+  setPreferredTrackMode: Dispatch<
+    SetStateAction<{ mode: ExecutionTrack['track']; backend?: CliBackend | null } | null>
+  >;
   executionBaseline: ExecutionBaseline;
   setExecutionBaseline: Dispatch<SetStateAction<ExecutionBaseline>>;
+  executionBaselineCustomNote: string;
+  syncExecutionBaseline: (mode: ExecutionBaseline, customNote?: string) => void;
   effortOptions: string[];
   cleanedIds: string[];
   setCleanedIds: Dispatch<SetStateAction<string[]>>;
@@ -133,9 +143,71 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [runningTaskIds, setRunningTaskIds] = useState<string[]>([]);
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState(DEFAULT_EFFORT);
-  const [executionBaseline, setExecutionBaseline] =
+  const [preferredTrackMode, setPreferredTrackMode] = useState<{
+    mode: ExecutionTrack['track'];
+    backend?: CliBackend | null;
+  } | null>(null);
+  const [executionBaseline, setExecutionBaselineState] =
     useState<ExecutionBaseline>('risk_tested');
+  const [executionBaselineCustomNote, setExecutionBaselineCustomNote] = useState('');
   const [cleanedIds, setCleanedIds] = useState<string[]>([]);
+
+  const baselineTouchedRef = useRef(false);
+  const baselineRef = useRef<ExecutionBaseline>('risk_tested');
+  const customNoteRef = useRef('');
+  const baselineWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    let cancelled = false;
+    void getExecutionGuardrails()
+      .then((guardrails) => {
+        if (cancelled || baselineTouchedRef.current) return;
+        const parsed = parseExecutionBaseline(guardrails.execution_baseline);
+        baselineRef.current = parsed.mode;
+        customNoteRef.current = parsed.customNote;
+        setExecutionBaselineState(parsed.mode);
+        setExecutionBaselineCustomNote(parsed.customNote);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const syncExecutionBaseline = useCallback((mode: ExecutionBaseline, customNote?: string) => {
+    baselineTouchedRef.current = true;
+    baselineRef.current = mode;
+    setExecutionBaselineState(mode);
+    if (customNote !== undefined) {
+      customNoteRef.current = customNote;
+      setExecutionBaselineCustomNote(customNote);
+    }
+  }, []);
+
+  const setExecutionBaseline = useCallback<Dispatch<SetStateAction<ExecutionBaseline>>>(
+    (next) => {
+      const nextMode = typeof next === 'function' ? next(baselineRef.current) : next;
+      baselineTouchedRef.current = true;
+      baselineRef.current = nextMode;
+      setExecutionBaselineState(nextMode);
+      const serialized = serializeExecutionBaseline(nextMode, customNoteRef.current);
+      baselineWriteChainRef.current = baselineWriteChainRef.current
+        .then(async () => {
+          const current = await getExecutionGuardrails();
+          const saved = await updateExecutionGuardrails({
+            ...current,
+            execution_baseline: serialized,
+          });
+          const parsed = parseExecutionBaseline(saved.execution_baseline);
+          baselineRef.current = parsed.mode;
+          customNoteRef.current = parsed.customNote;
+          setExecutionBaselineState(parsed.mode);
+          setExecutionBaselineCustomNote(parsed.customNote);
+        })
+        .catch(() => {});
+    },
+    [],
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', 'dark');
@@ -396,8 +468,12 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setModel,
       effort,
       setEffort,
+      preferredTrackMode,
+      setPreferredTrackMode,
       executionBaseline,
       setExecutionBaseline,
+      executionBaselineCustomNote,
+      syncExecutionBaseline,
       effortOptions,
       cleanedIds,
       setCleanedIds,
@@ -433,7 +509,11 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       runningTaskIds,
       model,
       effort,
+      preferredTrackMode,
       executionBaseline,
+      setExecutionBaseline,
+      executionBaselineCustomNote,
+      syncExecutionBaseline,
       effortOptions,
       cleanedIds,
     ],

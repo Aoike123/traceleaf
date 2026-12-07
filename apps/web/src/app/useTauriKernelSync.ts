@@ -28,6 +28,7 @@ import {
   formatBridgeError,
   getTelemetryOverview,
   listPoolStrategies,
+  listRecentMediaJobs,
   subscribeKernelEvent,
   type RuntimeBridgeInfo,
   type RuntimeEvent,
@@ -207,6 +208,14 @@ export function useTauriKernelSync({
 
     void hydrateBootstrap();
 
+    const refreshMediaJobs = () => {
+      void listRecentMediaJobs(null, null)
+        .then((jobs) => {
+          if (!cancelled) setRecentMediaJobs(jobs);
+        })
+        .catch(() => {});
+    };
+
     const unsubAttention = subscribeKernelEvent<AttentionItem | Record<string, unknown> | null>(
       'os://attention-updated',
       (payload) => {
@@ -223,6 +232,7 @@ export function useTauriKernelSync({
           });
         }
         setOperationsRevision((n) => n + 1);
+        refreshMediaJobs();
       },
     );
 
@@ -230,6 +240,7 @@ export function useTauriKernelSync({
       'os://telemetry-updated',
       (payload) => {
         if (cancelled) return;
+        refreshMediaJobs();
         const currentThreadId = activeThreadIdRef.current;
         const incomingThreadId =
           payload && typeof payload === 'object' ? (payload.session_thread_id ?? null) : null;

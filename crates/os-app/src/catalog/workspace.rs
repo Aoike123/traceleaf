@@ -153,6 +153,7 @@ impl MeridianApp {
         let departments = self.list_departments().await?;
         let employees = self.list_employees(None).await?;
         let combo_hubs = self.list_combo_hubs().await?;
+        let recent_media_jobs = self.list_recent_media_jobs(None, Some(50)).await?;
         let db = self.db.clone();
         let method_combo_bindings = tokio::task::spawn_blocking(move || {
             Ok::<_, AppError>(
@@ -179,6 +180,7 @@ impl MeridianApp {
             employees,
             combo_hubs,
             method_combo_bindings,
+            recent_media_jobs,
         })
     }
 

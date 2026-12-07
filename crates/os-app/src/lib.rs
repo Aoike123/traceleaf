@@ -36,7 +36,7 @@ use os_db::{DbConfig, OsDb};
 use os_governance::{SqliteAttentionQueue, SqliteLeaseManager};
 use os_pool::{CodexAccountRegistry, ManagedPoolRouter, QuotaGuardRegistry};
 use os_runtime::{
-    AgentRuntimeImpl, RuntimeConfig,
+    AgentRuntimeImpl, ExecutionTrack, RuntimeConfig,
     cli_orchestrator::{CliLauncher, CliOrchestrator, ProcessCliLauncher},
     native_loop::{ByteEstimator, NativeLoopDriver},
     wire::{ReqwestWireTransport, WireTransport},
@@ -62,6 +62,51 @@ use crate::{
 };
 
 const MAX_BACKGROUND_ERRORS: usize = 64;
+
+pub(crate) fn register_fallback_guard(
+    quota_guards: &QuotaGuardRegistry,
+    primary_pool_id: &str,
+    fallback_pool_ids: &[String],
+) {
+    let primary = primary_pool_id.trim();
+    if let Some(fallback) = fallback_pool_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .find(|fb| !fb.is_empty() && *fb != primary)
+    {
+        quota_guards.register_if_absent(primary, fallback);
+    }
+}
+
+pub(crate) fn sync_track_quota_guard(quota_guards: &QuotaGuardRegistry, track: &ExecutionTrack) {
+    if let ExecutionTrack::Adaptive { pool_chain, .. } = track {
+        quota_guards.sync_pool_chain(pool_chain);
+    }
+}
+
+fn seed_quota_guards(db: &OsDb, quota_guards: &QuotaGuardRegistry) -> Result<(), AppError> {
+    for view in crate::catalog::list_role_routes_sync(db)? {
+        register_fallback_guard(
+            quota_guards,
+            &view.route.primary_pool_id,
+            &view.route.fallback_pool_ids,
+        );
+        if let Some(track) = view.primary_track.as_ref() {
+            sync_track_quota_guard(quota_guards, track);
+        }
+    }
+    for row in db.list_combo_hubs()? {
+        let hub = crate::org_service::combo_hub_to_record(row)?;
+        if let Some(track) = hub.primary_track.as_ref() {
+            sync_track_quota_guard(quota_guards, track);
+        }
+        for slot in &hub.step_assignments {
+            register_fallback_guard(quota_guards, &slot.primary_pool_id, &slot.fallback_pool_ids);
+        }
+    }
+    Ok(())
+}
 
 /// Structured background error captured from async telemetry or lifecycle tasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +299,7 @@ impl MeridianApp {
         ));
         pool_router.attach_db(db.clone())?;
         let quota_guards = Arc::new(QuotaGuardRegistry::new());
+        seed_quota_guards(&db, &quota_guards)?;
         let (accounts, account_errors) = cli_accounts(&endpoints, &data_dir);
         let background_errors = BackgroundErrorStore::default();
         for err in account_errors {

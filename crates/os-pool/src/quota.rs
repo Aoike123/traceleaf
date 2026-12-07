@@ -267,6 +267,45 @@ impl QuotaGuardRegistry {
         guard
     }
 
+    /// Registers a primary -> fallback quota guard if absent, or updates the fallback pool
+    /// when the existing guard is not currently exhausted.
+    ///
+    /// Preserves active exhaustion state if the primary pool is already exhausted, and
+    /// returns `None` if either pool ID is empty or both refer to the same pool.
+    pub fn register_if_absent(
+        &self,
+        primary_pool_id: &str,
+        fallback_pool_id: &str,
+    ) -> Option<QuotaGuard> {
+        let primary = primary_pool_id.trim();
+        let fallback = fallback_pool_id.trim();
+        if primary.is_empty() || fallback.is_empty() || primary == fallback {
+            return None;
+        }
+        let mut guards = lock(&self.guards);
+        if let Some(existing) = guards.get(primary)
+            && (existing.fallback_pool_id() == fallback || existing.is_exhausted())
+        {
+            return Some(existing.clone());
+        }
+        let guard = QuotaGuard::new(primary.to_owned(), fallback.to_owned());
+        guards.insert(primary.to_owned(), guard.clone());
+        Some(guard)
+    }
+
+    /// Ensures the leading adaptive pool pair in `pool_chain` is registered without
+    /// clobbering any active exhaustion state.
+    pub fn sync_pool_chain(&self, pool_chain: &[String]) -> Option<QuotaGuard> {
+        let mut pools = pool_chain
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let primary = pools.next()?;
+        let fallback = pools.find(|p| *p != primary)?;
+        self.register_if_absent(primary, fallback)
+    }
+
     pub fn get(&self, primary_pool_id: &str) -> Option<QuotaGuard> {
         lock(&self.guards).get(primary_pool_id).cloned()
     }
@@ -464,5 +503,35 @@ mod tests {
         let snaps = registry.snapshots();
         assert_eq!(snaps.len(), 3);
         assert!(snaps.iter().all(|s| s.exhaustions > 0));
+    }
+
+    #[test]
+    fn register_if_absent_preserves_exhaustion_and_updates_when_recovered() {
+        let registry = QuotaGuardRegistry::new();
+        assert!(registry.register_if_absent("", "api-a").is_none());
+        assert!(registry.register_if_absent("sub-a", "").is_none());
+        assert!(registry.register_if_absent("sub-a", "sub-a").is_none());
+        assert!(registry.sync_pool_chain(&["sub-a".into()]).is_none());
+
+        let guard = registry
+            .sync_pool_chain(&["sub-a".into(), "api-a".into(), "api-b".into()])
+            .expect("sync_pool_chain registers leading pair");
+        assert_eq!(guard.fallback_pool_id(), "api-a");
+
+        // Exhaust primary pool: subsequent register_if_absent preserves active exhaustion & fallback.
+        guard.mark_exhausted_at(now_ms(), Some(now_ms() + 60_000), QuotaWindowKind::FiveHour);
+        let preserved = registry
+            .register_if_absent("sub-a", "api-b")
+            .expect("returns existing guard");
+        assert!(preserved.is_exhausted());
+        assert_eq!(preserved.fallback_pool_id(), "api-a");
+
+        // After recovery, register_if_absent updates to the new fallback cleanly.
+        guard.clear();
+        let updated = registry
+            .register_if_absent("sub-a", "api-b")
+            .expect("updates fallback once not exhausted");
+        assert!(!updated.is_exhausted());
+        assert_eq!(updated.fallback_pool_id(), "api-b");
     }
 }

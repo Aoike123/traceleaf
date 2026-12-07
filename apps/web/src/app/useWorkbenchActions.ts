@@ -4,11 +4,13 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
   AttentionItem,
+  CliBackend,
   CodeProjectGroup,
   ComboHubRecord,
   DepartmentRecord,
   EmployeeRecord,
   ExecutionBaseline,
+  ExecutionTrack,
   MethodComboBinding,
   PlaybookRun,
   PoolEndpoint,
@@ -48,6 +50,7 @@ export interface UseWorkbenchActionsParams {
   comboHubs?: ComboHubRecord[];
   methodComboBindings?: MethodComboBinding[];
   activeEmployee?: EmployeeRecord | null;
+  preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   executionBaseline?: ExecutionBaseline;
   setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
   setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;

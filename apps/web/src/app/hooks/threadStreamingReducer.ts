@@ -4,8 +4,10 @@
  * Extracted from `useThreadStreaming.ts` (R4 split).
  */
 import type {
+  CliBackend,
   CodeProjectGroup,
   ComboHubRecord,
+  EmployeeRecord,
   ExecutionTrack,
   PoolEndpoint,
   RoleRoute,
@@ -323,6 +325,7 @@ export function buildCodeSessionCtx(params: {
   worktree: string;
   codeWorkspaceId?: string;
   activeCodeThread?: Pick<ThreadSummary, 'id' | 'role_id'> | null;
+  activeEmployeeRoleId?: string | null;
 }): StudioSessionCtx {
   const grp = params.codeProjects.find((g) => g.worktrees.some((wt) => wt.id === params.worktree));
   const wt = grp?.worktrees.find((w) => w.id === params.worktree);
@@ -335,7 +338,7 @@ export function buildCodeSessionCtx(params: {
       params.tauriWorkspaces.find((w) => w.studio_id === 'code')?.root_path ??
       '',
     thread_id: params.kernelConnected ? (params.activeCodeThread?.id ?? '') : params.worktree,
-    role_id: params.activeCodeThread?.role_id ?? 'rust_architect',
+    role_id: params.activeCodeThread?.role_id ?? params.activeEmployeeRoleId ?? 'rust_architect',
     focus_json: { worktree: params.worktree },
   };
 }
@@ -406,6 +409,8 @@ export interface DispatchTurnDeps {
   endpoints: readonly PoolEndpoint[];
   roleRoutes: readonly RoleRoute[];
   comboHubs: readonly ComboHubRecord[];
+  activeEmployee?: EmployeeRecord | null;
+  preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   threads: readonly ThreadRecord[];
   threadNodes: readonly ThreadNode[];
   tauriWorkspaces: readonly WorkspaceSummary[];
@@ -427,6 +432,68 @@ export interface DispatchTurnDeps {
   ) => void;
   setTauriTelemetry: (next: TelemetryOverview | null) => void;
   pushMessage: (target: 'ops' | 'code', text: string) => void;
+}
+
+export function resolveInitialThreadTrack(params: {
+  endpoints: readonly PoolEndpoint[];
+  roleRoutes: readonly RoleRoute[];
+  comboHubs: readonly ComboHubRecord[];
+  activeEmployee?: EmployeeRecord | null;
+  roleId: string;
+  studioId: StudioId;
+  model: string;
+  effort: string;
+  preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
+}) {
+  const cascade = resolveConfigCascade({
+    thread: {
+      role_id: params.roleId,
+      studio_id: params.studioId,
+      track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
+    },
+    employee: params.activeEmployee ?? null,
+    methodId: params.activeEmployee?.method_id ?? null,
+    comboHubs: params.comboHubs,
+    endpoints: params.endpoints,
+    roleRoutes: params.roleRoutes,
+    requestedModel: params.model || null,
+    requestedEffort: params.effort || null,
+  });
+
+  if (params.preferredTrackMode) {
+    const built = buildExecutionTrack({
+      endpoints: params.endpoints,
+      roleRoutes: params.roleRoutes,
+      roleId: params.roleId,
+      studioId: params.studioId,
+      mode: params.preferredTrackMode.mode,
+      backend: params.preferredTrackMode.backend ?? null,
+      model: params.model || null,
+      effort: params.effort || null,
+    });
+    if (
+      built.route.ok &&
+      built.route.poolId &&
+      (built.track.track !== 'native' || Boolean(built.track.model.trim()))
+    ) {
+      return { track: built.track, cascade };
+    }
+  }
+
+  const track =
+    cascade.effectiveTrack.track !== 'adaptive' || cascade.effectiveTrack.pool_chain.length > 0
+      ? cascade.effectiveTrack
+      : buildExecutionTrack({
+          endpoints: params.endpoints,
+          roleRoutes: params.roleRoutes,
+          roleId: params.roleId,
+          studioId: params.studioId,
+          mode: 'adaptive',
+          model: params.model || null,
+          effort: params.effort || null,
+        }).track;
+
+  return { track, cascade };
 }
 
 export interface DispatchTurnInput {
@@ -463,16 +530,18 @@ export async function dispatchStudioTurnAction(
     p.activeThreadIdRef.current = threadId;
     p.setActiveThreadId(threadId);
   };
-  const buildTrack = (roleId: string, studioId: StudioId) =>
-    buildExecutionTrack({
+  const buildInitialTrack = (roleId: string, studioId: StudioId) =>
+    resolveInitialThreadTrack({
       endpoints: p.endpoints,
       roleRoutes: p.roleRoutes,
+      comboHubs: p.comboHubs,
+      activeEmployee: p.activeEmployee,
       roleId,
       studioId,
-      mode: 'adaptive',
       model: p.model,
       effort: p.effort,
-    }).track;
+      preferredTrackMode: p.preferredTrackMode,
+    });
 
   if (p.bridge.mode !== 'tauri') {
     const now = Date.now();
@@ -490,12 +559,13 @@ export async function dispatchStudioTurnAction(
     let threadId = matched?.id ?? null;
     if (!threadId) {
       const wsId = req.workspaceId ?? (req.studioId === 'code' ? 'ws_code_meridian' : 'ws_vid_mv');
+      const initial = buildInitialTrack(req.roleId, req.studioId);
       const created = await createStudioThread({
         workspace_id: wsId,
         studio_id: req.studioId,
         role_id: req.roleId,
         title: req.title,
-        track: buildTrack(req.roleId, req.studioId),
+        track: initial.track,
       });
       threadId = created.thread_id;
       p.setThreads((prev) => [
@@ -566,17 +636,7 @@ export async function dispatchStudioTurnAction(
           `未找到 ${req.studioId} 工作区 (${req.workspaceId ?? '未指定'})，请先注册工作区后再派发任务`,
         );
       }
-      const cascade = resolveConfigCascade({
-        comboHubs: p.comboHubs,
-        endpoints: p.endpoints,
-        roleRoutes: p.roleRoutes,
-        requestedModel: p.model,
-        requestedEffort: p.effort,
-      });
-      const track =
-        cascade.effectiveTrack.track === 'adaptive' && cascade.effectiveTrack.pool_chain.length > 0
-          ? cascade.effectiveTrack
-          : buildTrack(req.roleId, req.studioId);
+      const { track, cascade } = buildInitialTrack(req.roleId, req.studioId);
       const handle = await createStudioThread({
         workspace_id: ws.id,
         studio_id: req.studioId,
