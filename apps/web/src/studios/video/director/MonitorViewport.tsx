@@ -220,7 +220,7 @@ function CompositeLayerStack({
               <div
                 style={{
                   padding: '10px 22px',
-                  borderRadius: 8,
+                  borderRadius: 'var(--r-ctrl)',
                   background: 'rgba(10, 11, 14, 0.72)',
                   border: '1px solid rgba(229, 154, 56, 0.45)',
                   color: 'var(--fg)',
@@ -282,7 +282,7 @@ function CompositeLayerStack({
                   style={{
                     width: '86%',
                     height: '78%',
-                    borderRadius: 8,
+                    borderRadius: 'var(--r-ctrl)',
                     border: '1px dashed rgba(255, 255, 255, 0.2)',
                     background: 'rgba(24, 27, 32, 0.75)',
                     display: 'flex',

@@ -245,12 +245,12 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           >
             <BotIcon size={13} />
             <div className="left-emp-meta ellipsis">
-              <span className="dim" style={{ fontSize: 10.5 }}>
+              <span className="left-emp-dept">
                 {curWb.activeDepartment?.name ?? '视频部'}
               </span>
               <strong className="ellipsis">{curWb.activeEmployee.name}</strong>
             </div>
-            <span className="dim" style={{ fontSize: 10.5 }}>切换</span>
+            <span className="left-emp-action">切换</span>
           </button>
         )}
         <WorkspaceFileTree

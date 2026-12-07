@@ -3,6 +3,7 @@ import type { RoleProfile, RoleRoute, RoleViewData, StudioId } from '../../contr
 import { detectBridgeMode, formatBridgeError, listRoleRoutes } from '../../lib/bridge.ts';
 import { humanizePoolId, humanizeRoleId, humanizeTier } from '../../lib/humanize.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
+import { ArrowDownIcon, ArrowUpIcon, CloseIcon } from '../../shell/Icons.tsx';
 
 interface RoutingProps {
   profiles: RoleProfile[];
@@ -347,7 +348,7 @@ export function RoleRoutingPanel({
                           title="优先使用"
                           onClick={() => moveFallback(idx, -1)}
                         >
-                          ↑
+                          <ArrowUpIcon size={12} />
                         </button>
                         <button
                           type="button"
@@ -357,7 +358,7 @@ export function RoleRoutingPanel({
                           title="延后降级"
                           onClick={() => moveFallback(idx, 1)}
                         >
-                          ↓
+                          <ArrowDownIcon size={12} />
                         </button>
                         <button
                           type="button"
@@ -370,7 +371,7 @@ export function RoleRoutingPanel({
                             })
                           }
                         >
-                          ×
+                          <CloseIcon size={11} />
                         </button>
                       </span>
                     ))}

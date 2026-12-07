@@ -288,7 +288,7 @@ export function LivePane({
                   role="group"
                   aria-label="切换分支"
                 >
-                  <span className="dim" style={{ fontSize: 10.5 }}>
+                  <span className="dim" style={{ fontSize: 11 }}>
                     分支:
                   </span>
                   {s.branchLeaves.map((leafId, idx) => (

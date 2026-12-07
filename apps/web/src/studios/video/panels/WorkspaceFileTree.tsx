@@ -68,9 +68,9 @@ function KindBadge({ kind }: { kind?: VideoNodeKind }) {
     <span
       className="vw-badge"
       style={{
-        height: 16,
+        height: 18,
         padding: '0 4px',
-        fontSize: 10,
+        fontSize: 11,
         borderColor: 'var(--vw-line-1)',
         color:
           kind === 'voice' || kind === 'audio'
@@ -381,7 +381,7 @@ export function WorkspaceFileTree({
 
           {movingPath && fsCrudEnabled && (
             <div style={{ padding: '0 10px 8px', display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ fontSize: 10.5, color: 'var(--vw-text-3)' }}>
+              <span style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
                 移动 {movingPath} 至：
               </span>
               <div style={{ display: 'flex', gap: 4 }}>
@@ -492,7 +492,7 @@ export function WorkspaceFileTree({
                       <button
                         type="button"
                         className="vw-btn vw-btn-ghost"
-                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 10 }}
+                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 11 }}
                         title="放入画布"
                         onClick={() => onPlaceOnCanvas(entry)}
                       >
@@ -501,7 +501,7 @@ export function WorkspaceFileTree({
                       <button
                         type="button"
                         className="vw-btn vw-btn-ghost"
-                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 10 }}
+                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 11 }}
                         disabled={!fsCrudEnabled}
                         title={fsCrudEnabled ? '移动文件到其他目录' : DISABLED_CRUD_TIP}
                         onClick={() => {
@@ -552,7 +552,7 @@ export function WorkspaceFileTree({
                       <button
                         type="button"
                         className="vw-btn vw-btn-ghost"
-                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 10 }}
+                        style={{ minWidth: 24, minHeight: 24, height: 24, padding: '0 6px', fontSize: 11 }}
                         disabled={!fsCrudEnabled}
                         title={fsCrudEnabled ? '恢复到原目录' : DISABLED_CRUD_TIP}
                         onClick={() => void onMutateFs({ op: 'restore', path: f.path })}

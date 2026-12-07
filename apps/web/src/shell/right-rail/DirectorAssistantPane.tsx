@@ -209,22 +209,9 @@ export function AssistantPane({
       ))}
 
       {/* DirectorDock: non-destructive context attach / exclude */}
-      <div
-        className="assistant-ctx"
-        style={
-          effectiveSelection
-            ? { borderColor: 'rgba(229, 154, 56, 0.45)', background: 'rgba(229, 154, 56, 0.08)' }
-            : undefined
-        }
-      >
+      <div className={`assistant-ctx${effectiveSelection ? ' is-focused' : ''}`}>
         <div className="assistant-ctx-top">
-          <span
-            className="ellipsis"
-            style={{
-              fontWeight: 500,
-              color: effectiveSelection ? 'var(--accent-bright)' : 'var(--fg)',
-            }}
-          >
+          <span className="ellipsis assistant-ctx-label">
             {effectiveSelection
               ? `附带节点 · ${effectiveSelection.label}`
               : selection
@@ -281,25 +268,12 @@ export function AssistantPane({
               </button>
             )}
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+          <div className="assistant-phase-list">
             {workflow.steps.map((step) => (
               <span
                 key={step.id}
-                className="attribution-pill"
-                style={{
-                  borderColor:
-                    step.status === 'done'
-                      ? 'var(--ok)'
-                      : step.status === 'in_progress'
-                        ? 'var(--accent)'
-                        : 'var(--line)',
-                  color:
-                    step.status === 'done'
-                      ? 'var(--ok)'
-                      : step.status === 'in_progress'
-                        ? 'var(--accent-bright)'
-                        : 'var(--dim)',
-                }}
+                className="attribution-pill assistant-phase-pill"
+                data-status={step.status}
               >
                 {step.title}
               </span>
@@ -315,7 +289,7 @@ export function AssistantPane({
             className={`assistant-msg ${m.role === 'user' ? 'is-user' : ''}`}
           >
             {m.focusLabel && (
-              <div className="dim" style={{ fontSize: 10.5, marginBottom: 3 }}>
+              <div className="assistant-msg-focus">
                 附带：{m.focusLabel}
               </div>
             )}
@@ -392,7 +366,7 @@ export function AssistantPane({
 
             {m.role === 'assistant' && (
               <div className="assistant-msg-foot">
-                <span className="dim num" style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span className="assistant-msg-meta num">
                   <span>
                     {[
                       m.streaming ? '实时流式输出中' : m.trackLabel,

@@ -72,15 +72,15 @@
   gap: 1px;
   padding: 2px;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: var(--r-ctrl);
 }
 .lang-pill button {
   min-width: 24px;
   min-height: 24px;
   height: 24px;
   padding: 0 6px;
-  border-radius: 5px;
-  font-size: 10.5px;
+  border-radius: var(--r-seg);
+  font-size: var(--fs-micro);
   color: var(--dim);
 }
 .lang-pill button[aria-pressed='true'] {
@@ -216,7 +216,7 @@
 }
 .bars .sbar {
   width: 8px;
-  border-radius: 2px;
+  border-radius: var(--r-hair);
   background: color-mix(in srgb, var(--dim) 45%, transparent);
 }
 .bars .sbar.last {
@@ -316,7 +316,7 @@
   border-radius: 50%;
 }
 .mark.sq {
-  border-radius: 2px;
+  border-radius: var(--r-hair);
 }
 .mark.free {
   background: transparent;
@@ -417,8 +417,8 @@
   display: inline-block;
   margin-left: 4px;
   padding: 0 4px;
-  border-radius: 4px;
-  font-size: 10.5px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-micro);
   background: var(--raise);
 }
 .wdelta.ok {
@@ -477,14 +477,14 @@
 .cbar .cell {
   width: 100%;
   aspect-ratio: 1;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   background: var(--cell-empty);
   display: block;
 }
 .cy-quota {
   margin-top: 8px;
   padding: 7px 9px;
-  border-radius: 6px;
+  border-radius: var(--r-seg);
   background: var(--raise);
   display: flex;
   flex-direction: column;
@@ -515,7 +515,7 @@
 .seg-bar {
   flex: 1;
   background: var(--t-tool);
-  border-radius: 3px 3px 0 0;
+  border-radius: var(--r-hair) var(--r-hair) 0 0;
   min-height: 6px;
 }
 .seg-bar.is-surge {
@@ -531,7 +531,7 @@
 .seg-foot {
   margin-top: 6px;
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--r-seg);
   background: var(--raise);
   display: flex;
   justify-content: space-between;
@@ -543,7 +543,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 9px 10px;
-  border-radius: 7px;
+  border-radius: var(--r-ctrl);
   border: 1px solid var(--line);
   background: var(--raise);
 }
@@ -592,7 +592,7 @@
 .heat-7d .cell,
 .heat-all .cell {
   height: 16px;
-  border-radius: 3px;
+  border-radius: var(--r-sm);
   background: var(--cell-empty);
 }
 .heat-today .cell.l1,
@@ -628,7 +628,7 @@
 }
 .heat-d30 .cell {
   height: 18px;
-  border-radius: 3.5px;
+  border-radius: var(--r-sm);
   background: var(--cell-empty);
 }
 .heat-d30 .cell.l1 {
@@ -649,7 +649,7 @@
 .hbar {
   display: flex;
   height: 4px;
-  border-radius: 2px;
+  border-radius: var(--r-hair);
   overflow: hidden;
   margin-top: 4px;
   background: var(--raise);
@@ -686,7 +686,7 @@
   display: inline-block;
   width: 9px;
   height: 9px;
-  border-radius: 2px;
+  border-radius: var(--r-hair);
   margin-right: 4px;
   vertical-align: -1px;
 }
@@ -706,7 +706,7 @@
   width: 100%;
   height: 26px;
   padding: 0 9px;
-  border-radius: 7px;
+  border-radius: var(--r-ctrl);
   border: 1px solid var(--line);
   background: var(--raise);
   color: var(--fg);
@@ -728,11 +728,48 @@
 /* Assistant / Inspector panes & RunAttribution */
 .assistant-ctx {
   padding: 10px;
-  border-radius: 8px;
+  border-radius: var(--r-ctrl);
   border: 1px solid var(--line);
   background: var(--raise);
   font-size: 12px;
   margin-bottom: 12px;
+}
+.assistant-ctx.is-focused {
+  border-color: rgba(229, 154, 56, 0.45);
+  background: rgba(229, 154, 56, 0.08);
+}
+.assistant-ctx-label {
+  font-weight: 500;
+  color: var(--fg);
+}
+.assistant-ctx.is-focused .assistant-ctx-label {
+  color: var(--accent-bright);
+}
+.assistant-phase-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.assistant-phase-pill[data-status='done'] {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.assistant-phase-pill[data-status='in_progress'] {
+  border-color: var(--accent);
+  color: var(--accent-bright);
+}
+.assistant-msg-focus,
+.assistant-msg-meta {
+  font-size: var(--fs-micro);
+  color: var(--dim);
+}
+.assistant-msg-focus {
+  margin-bottom: 3px;
+}
+.assistant-msg-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .assistant-suggestions {
   display: flex;
@@ -743,7 +780,7 @@
 .assistant-suggestion {
   justify-content: space-between;
   height: 30px;
-  border-radius: 8px;
+  border-radius: var(--r-ctrl);
   width: 100%;
 }
 .assistant-flex-root {
@@ -830,7 +867,7 @@
   line-height: 17px;
   color: var(--dim);
   padding: 6px 9px;
-  border-radius: 8px;
+  border-radius: var(--r-ctrl);
   background: var(--raise);
 }
 .assistant-msg.is-user {
@@ -854,7 +891,7 @@
   width: 124px;
   height: 26px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: var(--r-seg);
   border: 1px solid var(--line);
   background: var(--raise);
   color: var(--fg);
@@ -988,7 +1025,7 @@
 }
 .cleanup-meta {
   display: block;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   color: var(--dim);
   white-space: nowrap;
   overflow: hidden;
@@ -1001,7 +1038,7 @@
   padding: 1px 6px;
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
-  font-size: 10px;
+  font-size: var(--fs-micro);
   color: var(--muted);
   white-space: nowrap;
 }
@@ -1054,7 +1091,7 @@
 }
 .cleanup-dock-note {
   margin-top: 6px;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   line-height: 15px;
   color: var(--muted);
 }
@@ -1187,7 +1224,7 @@
 .cy-seg-mark {
   width: 8px;
   height: 8px;
-  border-radius: 2px;
+  border-radius: var(--r-hair);
 }
 .seg-foot > span {
   min-width: 0;
@@ -1199,7 +1236,7 @@
   height: 24px;
   min-width: 0;
   padding: 0 7px;
-  border-radius: 5px;
+  border-radius: var(--r-seg);
   font-size: 11px;
 }
 .insp-field .dk-select-menu {

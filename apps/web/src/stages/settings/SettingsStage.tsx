@@ -157,8 +157,8 @@ export function SettingsStage({
                   <PreferenceSwitch label="紧凑左栏模式" checked={leftCompact} onChange={onToggleLeftCompact} />
                 </div>
                 <div className="ops-line">
-                  <span>显示右侧助手与用量栏</span>
-                  <PreferenceSwitch label="显示右侧助手与用量栏" checked={!rightCollapsed}
+                  <span>显示当前工作区右侧栏</span>
+                  <PreferenceSwitch label="显示当前工作区右侧栏" checked={!rightCollapsed}
                     onChange={(visible) => onToggleRightCollapsed(!visible)} />
                 </div>
               </div>

@@ -92,15 +92,7 @@ export function PoolEndpointsList({
                   onContextMenu={(event) => onContextMenuEndpoint(ep, event)}
                 >
                   <div className="endpoint-head">
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        fontSize: 12.5,
-                        fontWeight: 500,
-                      }}
-                    >
+                    <span className="endpoint-head-title">
                       <span
                         className={`sdot ${
                           cooling ? 'is-crit' : ep.enabled ? 'is-ok' : 'is-idle'
@@ -109,25 +101,24 @@ export function PoolEndpointsList({
                       />
                       {humanizeEndpointName(ep.id)}
                     </span>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <div className="endpoint-head-meta">
                       {ep.credential_bound !== undefined && (
                         <span
                           className={`status-chip ${ep.credential_bound ? '' : 'is-draft'}`}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                         >
                           <KeyIcon size={10} />
                           {ep.credential_bound ? '凭据已绑定' : '未绑密钥'}
                         </span>
                       )}
-                      <span className="dim num" style={{ fontSize: 11 }}>
+                      <span className="endpoint-meta-line num">
                         权重 {ep.weight} · 并发 {ep.active_permits ?? 0}/{ep.max_concurrency}
                       </span>
                     </div>
                   </div>
-                  <div className="dim ellipsis" style={{ fontSize: 11.5 }}>
+                  <div className="endpoint-subline ellipsis">
                     {endpointSummary(ep)}
                   </div>
-                  <div className="dim num ellipsis" style={{ fontSize: 11 }}>
+                  <div className="endpoint-meta-line num ellipsis">
                     支持模型：{modelsList.join(' · ')} · 延迟 {ep.avg_latency_ms ?? '—'} ms
                   </div>
                   {probe && (

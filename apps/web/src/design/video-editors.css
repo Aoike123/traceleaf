@@ -295,7 +295,7 @@
   border-radius: var(--vw-r-lg);
   border: 1px solid var(--vw-line);
   background: var(--vw-panel);
-  box-shadow: var(--vw-shadow);
+  box-shadow: var(--vw-shadow), var(--vw-rim-float);
   overflow: hidden;
   pointer-events: auto;
 }
@@ -336,12 +336,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vw-root *,
-  .vw-overlay-root *,
   .vw-modal-scrim,
   .vw-portal-dialog,
-  .vw-pop {
-    animation-duration: 0.001ms !important;
-    transition-duration: 0.001ms !important;
+  .vw-pop,
+  .vw-right-sheet {
+    animation: none;
+    transform: none;
   }
 }

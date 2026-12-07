@@ -81,6 +81,7 @@ async function assertSpaceA11yAndGeometry(
       '.workshop-topbar button',
       '.vw-tree-acts button',
       '.composer-queue-add button',
+      '.composer button',
       '.activity-bar button',
       '.vw-voice-row button',
     ];
@@ -111,7 +112,7 @@ async function assertSpaceA11yAndGeometry(
 }
 
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
-  test('all studios, dual TitleBar popovers, and 5 plugin overlays pass WCAG 2.2 AA axe-core scan, zero overflow, and >= 24x24px target sizes', async ({
+  test('studios and dual TitleBar popovers pass WCAG 2.2 AA axe-core scan, zero overflow, and >= 24x24px target sizes', async ({
     page,
   }, testInfo) => {
     const errors: string[] = [];
@@ -150,9 +151,8 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await assertSpaceA11yAndGeometry(page, testInfo, 'agy-lens-history');
     await page.keyboard.press('Escape');
 
-    // 3. `部门/员工切换` overlay + switch to Video Studio (`canvas` & `director`)
+    // 3. Switch to Video Studio (`canvas` & `director`) via `部门/员工切换`
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-org');
     await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频工作区' }).first().click();
 
     await expect(page.locator('.vw-figstage')).toBeVisible();
@@ -166,12 +166,32 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(page.locator('.vw-director')).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'video-director');
 
-    // 4. `全局资产库`
+    expect(errors).toEqual([]);
+  });
+
+  test('all 5 left-rail plugin overlays pass WCAG 2.2 AA axe-core scan, zero overflow, and >= 24x24px target sizes', async ({
+    page,
+  }, testInfo) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+
+    await page.goto('/');
+    await expect(page.locator('.titlebar')).toBeVisible();
+    const leftRail = page.locator('.left-rail');
+
+    // 1. `部门/员工切换`
+    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-org');
+
+    // 2. `全局资产库`
     await leftRail.getByRole('button', { name: '全局资产库' }).click();
     await expect(page.getByTestId('asset-hub-stage')).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-assets');
 
-    // 5. `做法与模型组合 Hub` (all 4 tabs)
+    // 3. `做法与模型组合 Hub` (all 4 tabs)
     await leftRail.getByRole('button', { name: '做法与模型组合 Hub' }).click();
     const strategy = page.getByTestId('strategy-stage');
     await expect(strategy).toBeVisible();
@@ -184,7 +204,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await strategy.getByRole('tab', { name: '全局执行护栏' }).click();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-guardrails');
 
-    // 6. `引擎接入` (`对话引擎与账号池` + `媒体与配音生成服务`)
+    // 4. `引擎接入` (`对话引擎与账号池` + `媒体与配音生成服务`)
     await leftRail.getByRole('button', { name: '引擎接入' }).click();
     const engines = page.getByTestId('engines-stage');
     await expect(engines).toBeVisible();
@@ -192,7 +212,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await engines.getByRole('tab', { name: '媒体与配音生成服务' }).click();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-engines-media');
 
-    // 7. `偏好设置`
+    // 5. `偏好设置`
     await leftRail.getByRole('button', { name: '偏好设置' }).click();
     await expect(page.getByTestId('settings-stage')).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-settings');

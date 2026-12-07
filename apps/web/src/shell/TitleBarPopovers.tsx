@@ -5,13 +5,13 @@
  * 2. `AgyLensTitleCapsule`: Top-right floating `agy-lens` micro-capsule (`tok/s · ctx% · $`)
  *    expanding downward into the 4-tab floating popover (`实时 | 概览 | 额度 | 历史与清理`).
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import type { WorkspaceOverviewSummary } from '../app/WorkspaceViewRegistry.tsx';
 import { useWorkbench } from '../app/WorkbenchContext.tsx';
 import type { RightTabId } from '../contracts/os.ts';
 import { t } from '../lib/i18n.ts';
-import { RefreshIcon, TelemetryIcon } from './Icons.tsx';
+import { ChevronIcon, CloseIcon, RefreshIcon, TelemetryIcon } from './Icons.tsx';
 import { HistoryPane } from './right-rail/history/HistoryPane.tsx';
 import { LivePane } from './right-rail/LivePane.tsx';
 import { OverviewPane } from './right-rail/OverviewPane.tsx';
@@ -47,6 +47,7 @@ export function OverviewTitleTrigger({
 }) {
   const wb = useWorkbench();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const dialogId = useId();
 
   const reviewTotal =
     (summary?.reviewStats?.additions ?? 0) + (summary?.reviewStats?.deletions ?? 0);
@@ -90,6 +91,7 @@ export function OverviewTitleTrigger({
         className={`tb-chip num is-clickable ${wb.overviewPopoverOpen ? 'is-open' : ''}`}
         aria-expanded={wb.overviewPopoverOpen}
         aria-haspopup="dialog"
+        aria-controls={wb.overviewPopoverOpen ? dialogId : undefined}
         onClick={() => {
           wb.setLensPopoverOpen(false);
           wb.setOverviewPopoverOpen((v) => !v);
@@ -105,19 +107,32 @@ export function OverviewTitleTrigger({
           </span>
         )}
         {subagents > 0 && <span className="dim">· {subagents}</span>}
+        <ChevronIcon size={10} />
       </button>
 
       {wb.overviewPopoverOpen && (
         <div
+          id={dialogId}
           className="tb-popover-card is-overview"
           role="dialog"
           aria-label="当前工作区实时总览"
         >
           <div className="tb-popover-head">
             <strong>工作区实时总览</strong>
-            <span className="dim num" style={{ fontSize: 11 }}>
-              {subagents} 并行 · {files} 文件 · {artifacts} 产物
-            </span>
+            <div className="tb-popover-head-right">
+              <span className="tb-popover-meta num">
+                {subagents} 并行 · {files} 文件 · {artifacts} 产物
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭工作区总览"
+                title="关闭"
+                onClick={() => wb.setOverviewPopoverOpen(false)}
+              >
+                <CloseIcon size={11} />
+              </button>
+            </div>
           </div>
 
           <div className="tb-overview-stats">
@@ -196,6 +211,7 @@ export function OverviewTitleTrigger({
 export function AgyLensTitleCapsule() {
   const wb = useWorkbench();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const lensDialogId = useId();
   const isTauriMode = wb.bridge.mode === 'tauri';
 
   const ov = wb.derived.overviewMetrics;
@@ -231,6 +247,7 @@ export function AgyLensTitleCapsule() {
         className={`tb-chip tb-lens-pill num is-clickable ${wb.lensPopoverOpen ? 'is-open' : ''}`}
         aria-expanded={wb.lensPopoverOpen}
         aria-haspopup="dialog"
+        aria-controls={wb.lensPopoverOpen ? lensDialogId : undefined}
         onClick={() => {
           wb.setOverviewPopoverOpen(false);
           wb.setLensPopoverOpen((v) => !v);
@@ -247,6 +264,7 @@ export function AgyLensTitleCapsule() {
 
       {wb.lensPopoverOpen && (
         <div
+          id={lensDialogId}
           className="tb-popover-card is-lens"
           role="dialog"
           aria-label="agy-lens 遥测面板"

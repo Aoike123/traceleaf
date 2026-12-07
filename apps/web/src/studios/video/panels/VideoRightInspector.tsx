@@ -21,6 +21,7 @@ import {
   type GlobalAssetRecord,
 } from '../../../lib/bridge/platform.ts';
 import { ASSISTANT_SUGGESTION_TEMPLATES } from '../../../lib/studio-options.ts';
+import { ChevronIcon } from '../../../shell/Icons.tsx';
 import { AssistantPane } from '../../../shell/right-rail/DirectorAssistantPane.tsx';
 import { InspectorPane } from '../../../shell/right-rail/VideoNodeInspectorPane.tsx';
 
@@ -218,7 +219,8 @@ export function VideoRightInspector({
               aria-pressed={drawerMode === 'method'}
               onClick={() => setDrawerMode((m) => (m === 'method' ? 'none' : 'method'))}
             >
-              做法 · {wb.derived.currentMethod?.title ?? '默认'} ▾
+              <span>做法 · {wb.derived.currentMethod?.title ?? '默认'}</span>
+              <ChevronIcon size={10} />
             </button>
             <button
               type="button"
@@ -226,7 +228,8 @@ export function VideoRightInspector({
               aria-pressed={drawerMode === 'assets'}
               onClick={() => setDrawerMode((m) => (m === 'assets' ? 'none' : 'assets'))}
             >
-              资产库拾取 ▾
+              <span>资产库拾取</span>
+              <ChevronIcon size={10} />
             </button>
           </div>
 

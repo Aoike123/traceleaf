@@ -408,7 +408,7 @@ export function MultiTrackTimeline({
                   minWidth: 24,
                   height: 24,
                   padding: '0 4px',
-                  fontSize: 10.5,
+                  fontSize: 11,
                   color: track.muted ? 'var(--vw-err)' : undefined,
                 }}
                 title="轨道静音"
@@ -423,7 +423,7 @@ export function MultiTrackTimeline({
                   minWidth: 24,
                   height: 24,
                   padding: '0 4px',
-                  fontSize: 10.5,
+                  fontSize: 11,
                   color: track.hidden ? 'var(--vw-warn)' : undefined,
                 }}
                 title="隐藏轨道画面"
@@ -438,7 +438,7 @@ export function MultiTrackTimeline({
                   minWidth: 24,
                   height: 24,
                   padding: '0 4px',
-                  fontSize: 10.5,
+                  fontSize: 11,
                   color: track.locked ? 'var(--vw-sel-2)' : undefined,
                 }}
                 title="锁定轨道防止误拖"
@@ -566,7 +566,7 @@ export function MultiTrackTimeline({
                                   style={{
                                     flex: '0 0 3px',
                                     height: `${28 + ((bi * 19 + layer.id.charCodeAt(0)) % 68)}%`,
-                                    borderRadius: 1,
+                                    borderRadius: 'var(--vw-r-hair)',
                                     background: 'var(--vw-ok)',
                                   }}
                                 />
@@ -615,7 +615,7 @@ export function MultiTrackTimeline({
                             {layer.name}
                           </span>
                           {width > 76 && (
-                            <span className="vw-mono" style={{ fontSize: 10, color: 'var(--vw-text-3)' }}>
+                            <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
                               {layer.time.duration.toFixed(1)}s
                             </span>
                           )}

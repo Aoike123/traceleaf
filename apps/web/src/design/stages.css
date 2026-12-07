@@ -59,6 +59,7 @@
   border-radius: var(--r-card);
   border: 1px solid var(--line);
   background: var(--surface-panel);
+  box-shadow: var(--rim-top);
 }
 .approval-card.is-resolved {
   opacity: 0.62;
@@ -563,12 +564,34 @@
   border-radius: var(--r-card);
   border: 1px solid var(--line);
   background: var(--surface-panel);
+  box-shadow: var(--rim-top);
 }
 .endpoint-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.endpoint-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.endpoint-head-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.endpoint-subline {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.endpoint-meta-line {
+  font-size: var(--fs-micro);
+  color: var(--dim);
 }
 .inline-form {
   display: flex;
@@ -595,6 +618,7 @@
   border-radius: var(--r-card);
   border: 1px solid var(--line);
   background: var(--surface-panel);
+  box-shadow: var(--rim-top);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -824,7 +848,7 @@ button.attribution-pill {
   border-radius: var(--r-ctrl);
   border: 1px solid var(--line);
   background: var(--surface-panel);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.52);
+  box-shadow: var(--rim-float), 0 10px 26px rgba(0, 0, 0, 0.52);
   display: flex;
   flex-direction: column;
   gap: 2px;

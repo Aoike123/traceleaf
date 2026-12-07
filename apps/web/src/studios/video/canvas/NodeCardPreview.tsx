@@ -88,9 +88,9 @@ export function NodeCardPreview({ node, mediaUrl, excerpt }: NodeCardPreviewProp
             padding: '0 8px',
           }}
         >
-          <span style={{ flex: 1, height: 14, borderRadius: 2, background: 'rgba(229, 154, 56, 0.25)', border: '1px solid rgba(229, 154, 56, 0.5)' }} />
-          <span style={{ flex: 1.4, height: 14, borderRadius: 2, background: 'rgba(56, 163, 157, 0.25)', border: '1px solid rgba(56, 163, 157, 0.45)' }} />
-          <span style={{ flex: 0.9, height: 14, borderRadius: 2, background: 'rgba(236, 238, 235, 0.14)', border: '1px solid rgba(255, 255, 255, 0.2)' }} />
+          <span style={{ flex: 1, height: 14, borderRadius: 'var(--vw-r-hair)', background: 'rgba(229, 154, 56, 0.25)', border: '1px solid rgba(229, 154, 56, 0.5)' }} />
+          <span style={{ flex: 1.4, height: 14, borderRadius: 'var(--vw-r-hair)', background: 'rgba(56, 163, 157, 0.25)', border: '1px solid rgba(56, 163, 157, 0.45)' }} />
+          <span style={{ flex: 0.9, height: 14, borderRadius: 'var(--vw-r-hair)', background: 'rgba(236, 238, 235, 0.14)', border: '1px solid rgba(255, 255, 255, 0.2)' }} />
         </div>
         <div style={{ fontSize: 11.5, color: 'var(--vw-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {node.summary || node.asset}

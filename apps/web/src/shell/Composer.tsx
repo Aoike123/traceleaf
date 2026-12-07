@@ -7,7 +7,7 @@
  *   + dynamic `supported_models` + write-tool retry-lock indicator
  * - `[ 强度 / 模式 ▾ ]` `EFFORT_LADDER` (`low..max`) + `execution_baseline`
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import { EFFORT_LADDER } from '../app/hooks/trackResolution.ts';
 import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
@@ -116,6 +116,11 @@ export function Composer({
   const inFlight = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
+  const baseId = useId();
+  const queuePanelId = `${baseId}-queue`;
+  const hubPopoverId = `${baseId}-hub`;
+  const trackPopoverId = `${baseId}-track`;
+  const effortPopoverId = `${baseId}-effort`;
 
   const thread = useMemo(
     () =>
@@ -308,7 +313,7 @@ export function Composer({
           </div>
           {queue.map((item, idx) => (
             <div className="composer-queue-row" key={item.id}>
-              <span className="dim num" style={{ fontSize: 10.5 }}>
+              <span className="composer-queue-index num">
                 #{idx + 1}
               </span>
               <span className="ellipsis" style={{ flex: 1 }}>
@@ -329,8 +334,8 @@ export function Composer({
       )}
 
       {queueOpen && (
-        <div className="composer-queue-add">
-          <span className="dim" style={{ fontSize: 10.5 }}>
+        <div id={queuePanelId} className="composer-queue-add">
+          <span className="composer-queue-label">
             新增
           </span>
           <input
@@ -389,11 +394,12 @@ export function Composer({
         <div className="composer-tools">
           <button
             type="button"
-            className={`quick-trigger ${queueOpen ? 'is-open' : ''}`}
+            className={`quick-trigger is-icon-only ${queueOpen ? 'is-open' : ''}`}
             onClick={() => setQueueOpen((v) => !v)}
             title="添加到下一步待办"
             aria-label="添加到下一步待办"
             aria-expanded={queueOpen}
+            aria-controls={queueOpen ? queuePanelId : undefined}
           >
             <PlusIcon />
           </button>
@@ -404,11 +410,12 @@ export function Composer({
               type="button"
               className={`quick-trigger ${openPopover === 'hub' ? 'is-open' : ''}`}
               aria-expanded={openPopover === 'hub'}
+              aria-controls={openPopover === 'hub' ? hubPopoverId : undefined}
               onClick={() => setOpenPopover((p) => (p === 'hub' ? null : 'hub'))}
               title="切换当前对话组合配置"
             >
               <HubIcon size={12} />
-              <span className="ellipsis" style={{ maxWidth: 112 }}>
+              <span className="ellipsis composer-caps-hub">
                 {activeHub?.name ?? '默认组合'}
               </span>
               {cascade?.substitutedFrom && (
@@ -421,7 +428,7 @@ export function Composer({
             </button>
 
             {openPopover === 'hub' && (
-              <div className="composer-popover" role="dialog" aria-label="组合配置快速切换">
+              <div id={hubPopoverId} className="composer-popover" role="dialog" aria-label="组合配置快速切换">
                 <div className="composer-popover-head">
                   <strong>组合配置 Hub</strong>
                   <label className="composer-check">
@@ -442,7 +449,7 @@ export function Composer({
 
                 <div className="composer-popover-list">
                   {comboHubs.length === 0 ? (
-                    <div className="dim" style={{ fontSize: 11.5, padding: '4px 6px' }}>
+                    <div className="composer-popover-empty">
                       暂无组合配置，请在左侧“做法与模型组合 Hub”创建
                     </div>
                   ) : (
@@ -467,7 +474,7 @@ export function Composer({
                 </div>
 
                 <div className="composer-popover-sec">
-                  <span className="dim" style={{ fontSize: 11 }}>调度方式</span>
+                  <span className="composer-popover-sec-label">调度方式</span>
                   <div className="seg-pills">
                     <button
                       type="button"
@@ -532,10 +539,11 @@ export function Composer({
                 type="button"
                 className={`quick-trigger ${openPopover === 'track' ? 'is-open' : ''}`}
                 aria-expanded={openPopover === 'track'}
+                aria-controls={openPopover === 'track' ? trackPopoverId : undefined}
                 onClick={() => setOpenPopover((p) => (p === 'track' ? null : 'track'))}
                 title="切换主控引擎与模型"
               >
-                <span className="ellipsis" style={{ maxWidth: 164 }}>
+                <span className="ellipsis composer-caps-track">
                   {activeModeLabel} · {effectiveModelLabel}
                 </span>
                 {writeToolLocked && (
@@ -548,7 +556,7 @@ export function Composer({
             )}
 
             {openPopover === 'track' && !boundRouteLabel && (
-              <div className="composer-popover" role="dialog" aria-label="主控引擎与模型">
+              <div id={trackPopoverId} className="composer-popover" role="dialog" aria-label="主控引擎与模型">
                 <div className="composer-popover-head">
                   <strong>主控引擎与模型</strong>
                   {writeToolLocked && (
@@ -557,7 +565,7 @@ export function Composer({
                 </div>
 
                 <div className="composer-popover-sec">
-                  <span className="dim" style={{ fontSize: 11 }}>执行轨道</span>
+                  <span className="composer-popover-sec-label">执行轨道</span>
                   <div className="seg-pills">
                     {TRACK_MODES.map((m) => (
                       <button
@@ -576,7 +584,7 @@ export function Composer({
 
                 <div className="composer-popover-list">
                   {modelOptions.length === 0 ? (
-                    <div className="dim" style={{ fontSize: 11.5, padding: '4px 6px' }}>
+                    <div className="composer-popover-empty">
                       尚未探测到可用模型，请在“引擎接入”添加服务
                     </div>
                   ) : (
@@ -606,6 +614,7 @@ export function Composer({
               type="button"
               className={`quick-trigger ${openPopover === 'effort' ? 'is-open' : ''}`}
               aria-expanded={openPopover === 'effort'}
+              aria-controls={openPopover === 'effort' ? effortPopoverId : undefined}
               onClick={() => setOpenPopover((p) => (p === 'effort' ? null : 'effort'))}
               title="调整思考强度与执行基线"
             >
@@ -616,7 +625,7 @@ export function Composer({
             </button>
 
             {openPopover === 'effort' && (
-              <div className="composer-popover" role="dialog" aria-label="思考强度与执行基线">
+              <div id={effortPopoverId} className="composer-popover" role="dialog" aria-label="思考强度与执行基线">
                 <div className="composer-popover-head">
                   <strong>思考强度</strong>
                   {cascade?.context.clamped_effort && (
@@ -639,7 +648,7 @@ export function Composer({
 
                 {wb && (
                   <div className="composer-popover-sec" style={{ marginTop: 8 }}>
-                    <span className="dim" style={{ fontSize: 11 }}>执行基线</span>
+                    <span className="composer-popover-sec-label">执行基线</span>
                     <div className="seg-pills">
                       {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
                         <button
@@ -662,12 +671,11 @@ export function Composer({
           {browserTrigger}
         </div>
 
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+        <div className="composer-send-group">
           <span className="composer-hint">Enter 发送</span>
           <button
             type="button"
             className="btn-ink composer-send"
-            style={{ padding: 0 }}
             onClick={() => void submit()}
             title="发送"
             aria-label="发送"

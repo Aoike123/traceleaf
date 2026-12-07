@@ -221,6 +221,11 @@
   cursor: ns-resize;
   z-index: var(--vw-z-canvas-ui);
 }
+.vw-dir-tlresize::before {
+  content: '';
+  position: absolute;
+  inset: -9px 0;
+}
 
 .vw-dir-tlresize:hover {
   background: rgba(229, 154, 56, 0.35);

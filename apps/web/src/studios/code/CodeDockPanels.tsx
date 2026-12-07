@@ -227,7 +227,7 @@ export function CodeDockPanels({
 
       {readPreview && (
         <div className="read-preview-sheet">
-          <div className="diff-head" style={{ borderRadius: 6, marginBottom: 6 }}>
+          <div className="diff-head" style={{ borderRadius: 'var(--r-seg)', marginBottom: 6 }}>
             <span className="mono" style={{ fontSize: 11.5 }}>
               {readPreview.path} · 第 {readPreview.start_line}-{readPreview.end_line} 行（共 {readPreview.total_lines} 行）
             </span>

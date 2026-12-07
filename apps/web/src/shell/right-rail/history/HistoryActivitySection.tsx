@@ -181,7 +181,7 @@ export function HistoryActivitySection({
                 style={{
                   width: 9,
                   height: 9,
-                  borderRadius: 2,
+                  borderRadius: 'var(--r-hair)',
                   background: bg,
                   display: 'inline-block',
                 }}

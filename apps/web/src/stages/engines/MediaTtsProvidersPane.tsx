@@ -183,15 +183,7 @@ export function MediaTtsProvidersPane({
           return (
             <div className="endpoint-card" key={preset.id}>
               <div className="endpoint-head">
-                <span
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    fontSize: 12.5,
-                    fontWeight: 500,
-                  }}
-                >
+                <span className="endpoint-head-title">
                   <span
                     className={`sdot ${
                       existing ? (existing.enabled ? 'is-ok' : 'is-idle') : 'is-idle'
@@ -200,11 +192,10 @@ export function MediaTtsProvidersPane({
                   />
                   {preset.title}
                 </span>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <div className="endpoint-head-meta">
                   {existing?.credential_bound !== undefined && (
                     <span
                       className={`status-chip ${existing.credential_bound ? '' : 'is-draft'}`}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                     >
                       <KeyIcon size={10} />
                       {existing.credential_bound ? '凭据已绑定' : '未绑密钥'}
@@ -214,12 +205,12 @@ export function MediaTtsProvidersPane({
                 </div>
               </div>
 
-              <div className="dim ellipsis" style={{ fontSize: 11.5 }}>
+              <div className="endpoint-subline ellipsis">
                 {configuredUrl
                   ? `服务地址 · ${configuredUrl}`
                   : `未配置（建议 ${preset.defaultUrl}）`}
               </div>
-              <div className="dim num ellipsis" style={{ fontSize: 11 }}>
+              <div className="endpoint-meta-line num ellipsis">
                 默认模型：{existing?.models.join(' · ') || preset.defaultModel}
               </div>
 
@@ -358,15 +349,7 @@ export function MediaTtsProvidersPane({
           return (
             <div className="endpoint-card" key={ep.id}>
               <div className="endpoint-head">
-                <span
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    fontSize: 12.5,
-                    fontWeight: 500,
-                  }}
-                >
+                <span className="endpoint-head-title">
                   <span
                     className={`sdot ${ep.enabled ? 'is-ok' : 'is-idle'}`}
                     aria-hidden="true"
@@ -375,7 +358,7 @@ export function MediaTtsProvidersPane({
                 </span>
                 <span className="status-chip">自定义媒体引擎</span>
               </div>
-              <div className="dim ellipsis" style={{ fontSize: 11.5 }}>
+              <div className="endpoint-subline ellipsis">
                 {ep.endpoint_kind.kind === 'media_driver'
                   ? ep.endpoint_kind.base_url ?? '本地服务'
                   : ''}

@@ -248,10 +248,10 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
               <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, width: '100%' }}>
                 <strong className="ellipsis">{method.title}</strong>
                 {method.canary && (
-                  <span className="status-chip" style={{ fontSize: 10 }}>试运行 v{method.canary.version}</span>
+                  <span className="status-chip">试运行 v{method.canary.version}</span>
                 )}
                 {!method.canary && method.pending_change && (
-                  <span className="status-chip" style={{ fontSize: 10 }}>待审批</span>
+                  <span className="status-chip">待审批</span>
                 )}
               </span>
               <small>{scopeLabel(method.scope)} · 第 {method.active_version} 版</small>

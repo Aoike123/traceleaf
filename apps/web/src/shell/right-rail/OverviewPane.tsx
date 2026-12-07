@@ -136,8 +136,7 @@ export function OverviewPane({ data, isTauriMode }: OverviewPaneProps) {
           </span>
           <button
             type="button"
-            className="btn-xs"
-            style={{ minHeight: 24, padding: '0 8px', borderRadius: 6 }}
+            className="btn-inst is-compact"
             onClick={handleCopy}
           >
             {copied ? <CheckIcon /> : <CopyIcon />}

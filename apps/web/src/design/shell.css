@@ -104,7 +104,7 @@
 }
 .tb-kbd {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--fs-micro);
   color: var(--muted);
   flex: none;
   margin-left: 2px;
@@ -196,6 +196,12 @@
   flex: 1 1 auto;
   min-width: 0;
 }
+.left-emp-dept,
+.left-emp-action {
+  font-size: var(--fs-micro);
+  color: var(--dim);
+  flex: none;
+}
 .nav-badge {
   display: inline-flex;
   align-items: center;
@@ -206,7 +212,7 @@
   border-radius: 999px;
   background: var(--accent-weak);
   color: var(--accent-bright);
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   font-weight: 600;
 }
 .left-scroll {
@@ -358,7 +364,8 @@
 details[open] > summary .chev {
   transform: rotate(90deg);
 }
-.project-group-body {
+.project-group-body,
+.project-group-items {
   margin: 2px 0 4px 11px;
   padding-left: 10px;
   border-left: 1px solid var(--line);
@@ -420,12 +427,20 @@ details[open] > summary .chev {
   flex: 1 1 auto;
   min-width: 0;
 }
+.left-foot-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-micro);
+  color: var(--dim);
+}
 
 /* Compact 48px icon strip */
 .left-rail.is-rail-compact .nav-lbl,
 .left-rail.is-rail-compact .nav-meta,
 .left-rail.is-rail-compact .left-sec-head,
 .left-rail.is-rail-compact .project-group-body,
+.left-rail.is-rail-compact .project-group-items,
 .left-rail.is-rail-compact .left-sec-label,
 .left-rail.is-rail-compact .chev,
 .left-rail.is-rail-compact .wt-stat,
@@ -600,11 +615,21 @@ details[open] > summary .chev {
   background: var(--surface-card);
 }
 .tb-ov-tag {
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   padding: 1px 6px;
   border-radius: var(--r-sm);
   background: var(--raise);
   color: var(--dim);
+  flex: none;
+}
+.tb-popover-meta {
+  font-size: var(--fs-micro);
+  color: var(--dim);
+}
+.tb-popover-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: none;
 }
 .tb-ov-main {
@@ -672,6 +697,7 @@ details[open] > summary .chev {
   background: var(--surface-card);
   border: 1px solid var(--line);
   border-radius: var(--r-composer);
+  box-shadow: var(--rim-top);
 }
 .composer:focus-within {
   border-color: rgba(229, 154, 56, 0.55);
@@ -739,13 +765,41 @@ details[open] > summary .chev {
 .quick-trigger {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  height: 24px;
+  min-width: 26px;
+  height: 26px;
   padding: 0 8px;
   border-radius: var(--r-seg);
   font-size: 11.5px;
   color: var(--dim);
   border: 1px solid transparent;
+}
+.quick-trigger.is-icon-only {
+  padding: 0;
+  width: 26px;
+}
+.composer-caps-hub {
+  max-width: 116px;
+}
+.composer-caps-track {
+  max-width: 168px;
+}
+.composer-send-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.composer-queue-index,
+.composer-queue-label,
+.composer-popover-sec-label,
+.composer-popover-empty {
+  font-size: var(--fs-micro);
+  color: var(--dim);
+}
+.composer-popover-empty {
+  padding: 4px 6px;
 }
 .quick-trigger:hover {
   background: var(--raise);
@@ -832,6 +886,7 @@ details[open] > summary .chev {
 .composer-send {
   width: 30px;
   height: 30px;
+  padding: 0;
   border-radius: var(--r-ctrl);
   flex: none;
   display: inline-flex;
@@ -936,7 +991,7 @@ details[open] > summary .chev {
   border-radius: var(--r-card);
   border: 1px solid var(--line);
   background: var(--surface-panel);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
+  box-shadow: var(--rim-float), 0 18px 44px rgba(0, 0, 0, 0.56);
   overflow: hidden;
   display: flex;
   flex-direction: column;

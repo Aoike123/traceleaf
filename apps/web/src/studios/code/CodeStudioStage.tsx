@@ -202,12 +202,12 @@ export function CodeStudioStage({
           >
             <BotIcon size={13} />
             <div className="left-emp-meta ellipsis">
-              <span className="dim" style={{ fontSize: 10.5 }}>
+              <span className="left-emp-dept">
                 {curWb.activeDepartment?.name ?? '研发部'}
               </span>
               <strong className="ellipsis">{curWb.activeEmployee.name}</strong>
             </div>
-            <span className="dim" style={{ fontSize: 10.5 }}>切换</span>
+            <span className="left-emp-action">切换</span>
           </button>
         )}
 
@@ -429,14 +429,14 @@ export function CodeStudioStage({
           setStripMenu({ x: e.clientX, y: e.clientY });
         }}
       >
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <div className="wt-strip-meta">
           <span className="status-chip mono">{branchLabel}</span>
           {activeThread?.parent_thread_id && <span className="attribution-pill">分叉分支</span>}
           <span className="dim num" style={{ fontSize: 11.5 }}>
             {activeThread ? `${humanizeThreadStatus(activeThread.status)} · ` : ''}
             {model || '自动匹配'} ·{' '}
-            <span style={{ color: 'var(--ok)' }}>+{wt.totals.add}</span>{' '}
-            <span style={{ color: 'var(--crit-soft)' }}>-{wt.totals.del}</span>
+            <span className="ok-ink">+{wt.totals.add}</span>{' '}
+            <span className="crit-ink">-{wt.totals.del}</span>
           </span>
         </div>
         <div className="action-row" style={{ flex: 'none' }}>

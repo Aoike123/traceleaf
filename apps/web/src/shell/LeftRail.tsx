@@ -100,7 +100,7 @@ export function LeftRail({
           style={{ justifyContent: compact ? 'center' : 'space-between', alignItems: 'center' }}
         >
           {!compact && (
-            <span className="dim" style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span className="left-foot-status">
               <span className={`sdot ${kernelConnected ? 'is-ok' : 'is-idle'}`} aria-hidden="true" />
               <span>{kernelConnected ? '内核已连接' : '预览模式'}</span>
             </span>

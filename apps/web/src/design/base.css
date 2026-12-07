@@ -37,6 +37,9 @@ button {
     background-color var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease);
 }
+svg {
+  flex: none;
+}
 button:disabled {
   cursor: default;
   opacity: 0.45;
@@ -516,21 +519,20 @@ details.worked-block[open]::details-content {
 
 /* ---------- Motion preference ---------- */
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.001ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.001ms !important;
-    scroll-behavior: auto !important;
+  html,
+  body {
+    scroll-behavior: auto;
   }
   details.worked-block::details-content {
-    transition: none;
+    transition: opacity 100ms linear;
     transform: none;
   }
   .ring-pulse::after {
     animation: none;
     opacity: 0.9;
     transform: none;
+  }
+  .chev {
+    transition: none;
   }
 }

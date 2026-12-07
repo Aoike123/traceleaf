@@ -2,7 +2,7 @@
  * 26px Optical Cue Strip & Tabular-Nums Timecode Formatters (`MM:SS.d` / `HH:MM:SS:FF`).
  */
 import type { VideoFocusSelection, VideoModeTab } from '../../../contracts/video-studio.ts';
-import { CloseIcon } from '../../../shell/Icons.tsx';
+import { ChevronIcon, CloseIcon } from '../../../shell/Icons.tsx';
 
 export type TimecodeFormat = 'auto' | 'smpte' | 'ruler' | 'voice';
 
@@ -82,7 +82,8 @@ export function OpticalCueStrip({
               aria-pressed={!drawerCollapsed}
               title={drawerCollapsed ? '展开左侧项目文件树' : '收起左侧项目文件树'}
             >
-              {drawerCollapsed ? '项目文件 ▸' : '项目文件 ▾'}
+              <span>项目文件</span>
+              <ChevronIcon size={10} />
             </button>
             <span aria-hidden="true" style={{ color: 'var(--vw-line)' }}>
               |
@@ -106,18 +107,9 @@ export function OpticalCueStrip({
             </span>
             <button
               type="button"
+              className="vw-cue-lock-close"
               onClick={onClearSelection}
               aria-label="解除上下文锁定"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                width: 14,
-                height: 14,
-                borderRadius: 3,
-                color: 'inherit',
-                cursor: 'pointer',
-              }}
             >
               <CloseIcon size={10} />
             </button>

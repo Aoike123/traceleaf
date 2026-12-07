@@ -28,7 +28,7 @@ export function ChevronIcon({ size = 12, className = 'chev' }: IconProps) {
 
 export function FolderIcon({ size = 13, className }: IconProps) {
   return (
-    <svg {...svgProps(size, className)} strokeWidth={1.4} style={{ flex: 'none' }}>
+    <svg {...svgProps(size, className)}>
       <path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2z" />
     </svg>
   );
@@ -153,7 +153,7 @@ export function SendArrowIcon({ size = 14, className }: IconProps) {
   return (
     <svg
       {...svgProps(size, className)}
-      strokeWidth={1.8}
+      strokeWidth={1.65}
       strokeLinecap="round"
       strokeLinejoin="round"
     >
@@ -460,6 +460,22 @@ export function BranchIcon({ size = 13, className }: IconProps) {
       <circle cx="4.5" cy="12.5" r="1.5" />
       <circle cx="11.5" cy="6" r="1.5" />
       <path d="M4.5 5v6M4.5 10c0-2.5 7-1 7-2.5" />
+    </svg>
+  );
+}
+
+export function ArrowUpIcon({ size = 12, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M8 12.5V3.5M4.5 7L8 3.5 11.5 7" />
+    </svg>
+  );
+}
+
+export function ArrowDownIcon({ size = 12, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M8 3.5v9M4.5 9L8 12.5 11.5 9" />
     </svg>
   );
 }

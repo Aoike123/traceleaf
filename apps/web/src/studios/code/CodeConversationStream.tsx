@@ -139,7 +139,7 @@ export function CodeConversationStream({
               <div className="stream-prompt-bubble">
                 <div>{m.text}</div>
                 {(m.focusLabel || m.trackLabel) && (
-                  <div className="dim num" style={{ fontSize: 10.5, marginTop: 3 }}>
+                  <div className="stream-prompt-meta num">
                     {[m.focusLabel, m.trackLabel].filter(Boolean).join(' · ')}
                   </div>
                 )}
@@ -158,7 +158,7 @@ export function CodeConversationStream({
           tail !== null && (tail.hiddenReasoningChars > 0 || tail.hiddenStepCount > 0);
 
         return (
-          <div key={m.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div key={m.id} className="stream-msg-col">
             {hasWork && tail && (
               <details className="worked-block" open={expanded}>
                 <summary
@@ -217,20 +217,12 @@ export function CodeConversationStream({
               </details>
             )}
 
-            <div className="stream-reply-note" style={{ maxWidth: '100%' }}>
-              <div style={{ color: 'var(--fg)', whiteSpace: 'pre-wrap' }}>
+            <div className="stream-reply-note">
+              <div className="stream-msg-text">
                 {m.text || (m.streaming ? '正在生成回复…' : '')}
               </div>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  marginTop: 6,
-                }}
-              >
-                <span className="dim num" style={{ fontSize: 10.5 }}>
+              <div className="stream-msg-foot">
+                <span className="stream-msg-meta num">
                   {[
                     m.streaming ? '实时流式输出中' : m.trackLabel,
                     m.tokensSummary,
@@ -242,8 +234,7 @@ export function CodeConversationStream({
                 {onForkThread && m.nodeId && !m.streaming && (
                   <button
                     type="button"
-                    className="btn-xs"
-                    style={{ minHeight: 24 }}
+                    className="btn-inst is-compact"
                     onClick={() => void onForkThread(m.nodeId, `${worktree} · 分叉`)}
                   >
                     分叉对话

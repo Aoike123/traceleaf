@@ -211,7 +211,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 18px;
+  height: 20px;
   padding: 0 7px;
   border-radius: var(--vw-r-sm);
   background: var(--vw-sel-weak);
@@ -223,6 +223,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.vw-cue-lock-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--vw-r-sm);
+  color: inherit;
+  cursor: pointer;
 }
 
 .vw-cue-lock-dot {
@@ -327,14 +337,15 @@
 }
 
 .vw-btn-danger {
-  color: var(--vw-err);
-  border-color: rgba(242, 125, 117, 0.28);
-  background: var(--vw-err-weak);
+  color: var(--vw-text-2);
+  border-color: var(--vw-line);
+  background: transparent;
 }
 
 .vw-btn-danger:hover:not(:disabled) {
-  background: rgba(224, 72, 62, 0.24);
+  background: var(--vw-err-weak);
   border-color: rgba(242, 125, 117, 0.48);
+  color: var(--vw-err);
 }
 
 .vw-iconbtn {
@@ -883,6 +894,12 @@
   border: 1.5px solid var(--vw-sel);
   z-index: 8;
 }
+.vw-handle::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+}
 
 .vw-handle.is-nw,
 .vw-handle.is-se {
@@ -913,7 +930,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: var(--vw-fs-4);
   cursor: crosshair;
   z-index: 9;
   transition:
@@ -1025,7 +1042,7 @@
   border-radius: var(--r-ctrl);
   border: 1px solid var(--line);
   background: var(--surface-panel);
-  box-shadow: var(--vw-shadow);
+  box-shadow: var(--vw-shadow), var(--vw-rim-float);
   display: flex;
   flex-direction: column;
   gap: 2px;
