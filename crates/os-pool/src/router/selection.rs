@@ -43,7 +43,8 @@ impl ManagedPoolRouter {
             .copied()
             .filter(|index| {
                 let state = &endpoints[*index];
-                state.semaphore.available_permits() >= *state.permits_per_acquire.borrow() as usize
+                state.semaphore.available_permits()
+                    >= usize::try_from(*state.permits_per_acquire.borrow()).unwrap_or(usize::MAX)
             })
             .collect::<Vec<_>>();
         let capacity_candidates = if with_capacity.is_empty() {
@@ -54,20 +55,18 @@ impl ManagedPoolRouter {
 
         let chosen = match &req.strategy {
             RoutingStrategy::StickyPriority => {
-                let sticky_id = req.thread_id.as_deref().and_then(|thread_id| {
-                    lock(&self.inner.sticky)
-                        .get(&sticky_key(&req.pool_id, thread_id))
-                        .cloned()
-                });
                 // Prefer the sticky endpoint when it has capacity; if it is saturated and an
                 // idle peer in the same pool has capacity, fail over rather than head-of-line
                 // blocking. If all healthy endpoints are saturated, wait on the sticky endpoint.
-                match sticky_id.and_then(|id| {
+                let sticky_index = req.thread_id.as_deref().and_then(|thread_id| {
+                    let sticky = lock(&self.inner.sticky);
+                    let id = sticky.get(&sticky_key(&req.pool_id, thread_id))?;
                     capacity_candidates
                         .iter()
                         .copied()
                         .find(|index| endpoints[*index].endpoint.id.as_str() == id.as_str())
-                }) {
+                });
+                match sticky_index {
                     Some(index) => index,
                     None => self.choose_weighted(endpoints.as_slice(), capacity_candidates, now),
                 }
@@ -105,7 +104,7 @@ impl ManagedPoolRouter {
 
         Some((
             endpoint_id,
-            state.semaphore.clone(),
+            Arc::clone(&state.semaphore),
             state.permits_per_acquire.subscribe(),
         ))
     }
@@ -117,7 +116,7 @@ impl ManagedPoolRouter {
         _now_ms: i64,
     ) -> usize {
         let total_weight = candidates.iter().fold(0u64, |total, index| {
-            total.saturating_add(endpoints[*index].endpoint.weight.max(1) as u64)
+            total.saturating_add(u64::from(endpoints[*index].endpoint.weight.max(1)))
         });
         if total_weight == 0 {
             return candidates[0];
@@ -125,12 +124,12 @@ impl ManagedPoolRouter {
         let slot = self.inner.rr_cursor.fetch_add(1, AtomicOrdering::Relaxed) % total_weight;
         let mut cursor = 0u64;
         for index in candidates {
-            cursor = cursor.saturating_add(endpoints[*index].endpoint.weight.max(1) as u64);
+            cursor = cursor.saturating_add(u64::from(endpoints[*index].endpoint.weight.max(1)));
             if slot < cursor {
                 return *index;
             }
         }
-        *candidates.last().expect("candidates is non-empty")
+        candidates.last().copied().unwrap_or(0)
     }
 
     fn choose_most_remaining(&self, endpoints: &[EndpointState], candidates: &[usize]) -> usize {
@@ -195,6 +194,14 @@ impl ManagedPoolRouter {
         best
     }
 
+    fn check_pool_breaker(&self, pool_id: &str, job_id: Option<&str>) -> Result<(), PoolError> {
+        if self.has_open_ambiguity(|a| a.pool_id == pool_id || Some(a.job_id.as_str()) == job_id)? {
+            Err(PoolError::NoHealthyEndpoint(pool_id.to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+
     async fn acquire_inner(
         &self,
         mut req: PoolAcquireRequest,
@@ -208,16 +215,7 @@ impl ManagedPoolRouter {
         req.strategy = strategy_override
             .or_else(|| self.configured_strategy(&req.pool_id))
             .unwrap_or(req.strategy);
-        let check_breaker = || {
-            if self.has_open_ambiguity(|a| {
-                a.pool_id == req.pool_id || Some(a.job_id.as_str()) == job_id
-            })? {
-                Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()))
-            } else {
-                Ok(())
-            }
-        };
-        check_breaker()?;
+        self.check_pool_breaker(&req.pool_id, job_id)?;
 
         let mut attempts = 0u32;
         let mut resize_spins = 0u32;
@@ -226,13 +224,13 @@ impl ManagedPoolRouter {
                 return Err(PoolError::Cancelled);
             }
             if attempts >= MAX_SELECTION_ATTEMPTS {
-                return Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()));
+                return Err(PoolError::NoHealthyEndpoint(req.pool_id));
             }
 
             let Some((endpoint_id, semaphore, mut permits_per_acquire)) =
                 self.select_endpoint(&req)
             else {
-                return Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()));
+                return Err(PoolError::NoHealthyEndpoint(req.pool_id));
             };
 
             let required = *permits_per_acquire.borrow_and_update();
@@ -287,7 +285,7 @@ impl ManagedPoolRouter {
             };
 
             // An ambiguous outcome may have arrived while this task waited.
-            check_breaker()?;
+            self.check_pool_breaker(&req.pool_id, job_id)?;
 
             let uses_host_auth = matches!(
                 &endpoint.endpoint_kind,
@@ -303,7 +301,7 @@ impl ManagedPoolRouter {
                         .resolve(&endpoint.credential_ref)
                         .await
                         .map_err(|error| PoolError::Credential(error.to_string()))?;
-                    check_breaker()?;
+                    self.check_pool_breaker(&req.pool_id, job_id)?;
                     secret
                 }
                 None => None,

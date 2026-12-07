@@ -876,3 +876,131 @@ async fn sticky_priority_falls_back_to_idle_peer_and_survives_many_resizes() {
         .unwrap();
     assert_eq!(acquired.endpoint.id, "only");
 }
+
+#[tokio::test]
+async fn breaker_refresh_errors_propagate_across_acquire_and_record_outcome() {
+    let db = OsDb::open_in_memory().unwrap();
+    let router = ManagedPoolRouter::with_db([endpoint("a", "media", 2)], db.clone()).unwrap();
+    assert!(router.last_persist_error().is_none());
+
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER reject_alert BEFORE INSERT ON attention_queue
+            BEGIN SELECT RAISE(ABORT, 'inbox unavailable'); END;",
+        )?)
+    })
+    .unwrap();
+
+    // Non-throwing `record_outcome` latches locally and records structured persistence error.
+    router.record_outcome(
+        "a",
+        EndpointOutcome::Ambiguous {
+            job_id: "job-err".into(),
+            detail: "lost ack".into(),
+        },
+    );
+    assert!(router.is_job_fail_closed("job-err"));
+    assert!(
+        router
+            .last_persist_error()
+            .as_deref()
+            .is_some_and(|msg| msg.contains("inbox unavailable"))
+    );
+
+    // `acquire` / `acquire_for_job` propagate `PoolError::Storage` when breaker refresh fails.
+    assert!(matches!(
+        router
+            .acquire(
+                request("media", RoutingStrategy::WeightedRoundRobin),
+                token()
+            )
+            .await,
+        Err(PoolError::Storage(_))
+    ));
+    assert!(matches!(
+        router
+            .acquire_for_job(
+                request("media", RoutingStrategy::WeightedRoundRobin),
+                "job-err",
+                token()
+            )
+            .await,
+        Err(PoolError::Storage(_))
+    ));
+
+    // Once DB recovers, refreshing reconciles the pending alert and clears `last_persist_error`.
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER reject_alert;")?))
+        .unwrap();
+    assert!(matches!(
+        router.endpoint_health("a"),
+        Ok(Some(EndpointHealth::Ambiguous { .. }))
+    ));
+    assert!(router.last_persist_error().is_none());
+    assert_eq!(db.pending_attention("video").unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sticky_eviction_and_failover_keep_affinity_bounded_and_isolated() {
+    let router = ManagedPoolRouter::new(vec![endpoint("a", "pool", 4), endpoint("b", "pool", 4)]);
+
+    let mut req_t1 = request("pool", RoutingStrategy::StickyPriority);
+    req_t1.thread_id = Some("t1".to_string());
+    let mut req_other_t1 = request("pool", RoutingStrategy::StickyPriority);
+    req_other_t1.thread_id = Some("other-t1".to_string());
+
+    let lease_t1 = router.acquire(req_t1.clone(), token()).await.unwrap();
+    drop(lease_t1);
+
+    let lease_other = router.acquire(req_other_t1.clone(), token()).await.unwrap();
+    let pinned_other = lease_other.endpoint.id.clone();
+    drop(lease_other);
+
+    assert!(router.has_sticky_for_thread("t1"));
+    assert!(router.has_sticky_for_thread("other-t1"));
+
+    // Evicting "t1" must not evict "other-t1" even though "t1" is a suffix of "other-t1".
+    router.evict_thread_sticky("t1");
+    assert!(!router.has_sticky_for_thread("t1"));
+    assert!(router.has_sticky_for_thread("other-t1"));
+
+    // Re-pin "t1", then disable its sticky endpoint and verify failover + re-pinning.
+    let repinned = router.acquire(req_t1.clone(), token()).await.unwrap();
+    let failed_id = repinned.endpoint.id.clone();
+    drop(repinned);
+    assert!(router.set_endpoint_enabled(&failed_id, false));
+
+    let failover = router.acquire(req_t1.clone(), token()).await.unwrap();
+    let healthy_id = failover.endpoint.id.clone();
+    assert_ne!(healthy_id, failed_id);
+    drop(failover);
+
+    // Even after re-enabling the old endpoint, sticky affinity now points to the failover peer.
+    assert!(router.set_endpoint_enabled(&failed_id, true));
+    let still_pinned = router.acquire(req_t1, token()).await.unwrap();
+    assert_eq!(still_pinned.endpoint.id, healthy_id);
+    drop(still_pinned);
+
+    // Removing the active sticky endpoint clears its sticky mapping and fails over cleanly.
+    assert!(router.remove_endpoint(&healthy_id));
+    assert_eq!(
+        router.has_sticky_for_thread("other-t1"),
+        pinned_other != healthy_id
+    );
+    let after_remove = router.acquire(req_other_t1, token()).await.unwrap();
+    assert_eq!(after_remove.endpoint.id, failed_id);
+    drop(after_remove);
+
+    // Exceeding MAX_STICKY_ENTRIES keeps the sticky table bounded.
+    let bounded_router = ManagedPoolRouter::new(vec![endpoint("only", "bounded", 16)]);
+    for i in 0..(MAX_STICKY_ENTRIES + 16) {
+        let mut req = request("bounded", RoutingStrategy::StickyPriority);
+        req.thread_id = Some(format!("thr-{i}"));
+        let lease = bounded_router.acquire(req, token()).await.unwrap();
+        drop(lease);
+    }
+    let sticky_len = lock(&bounded_router.inner.sticky).len();
+    assert!(
+        sticky_len <= MAX_STICKY_ENTRIES,
+        "sticky map grew past cap: {sticky_len} > {MAX_STICKY_ENTRIES}"
+    );
+}

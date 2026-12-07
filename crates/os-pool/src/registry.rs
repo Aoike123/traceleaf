@@ -5,6 +5,7 @@
 //! share a credential cache.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -111,7 +112,7 @@ impl RateLimitSnapshot {
     /// `true` when the selected window has zero remaining quota and its reset
     /// has not happened yet.
     pub fn exhausted_at(&self, window: QuotaWindowKind, now_ms: i64) -> bool {
-        let remaining = self.remaining_for(window.clone());
+        let remaining = self.remaining_for(window);
         let reset = self.resets_at_ms(window);
         remaining <= 0.0 && reset.map(|reset| now_ms < reset).unwrap_or(true)
     }
@@ -174,7 +175,7 @@ impl CodexAccount {
 
     pub fn remaining_for(&self, window: QuotaWindowKind, now_ms: i64) -> f64 {
         match &self.rate_limit {
-            Some(snapshot) if !snapshot.exhausted_at(window.clone(), now_ms) => {
+            Some(snapshot) if !snapshot.exhausted_at(window, now_ms) => {
                 snapshot.remaining_for(window)
             }
             Some(_) => 0.0,
@@ -233,6 +234,15 @@ struct RegistryInner {
 #[derive(Clone)]
 pub struct CodexAccountRegistry {
     inner: Arc<RegistryInner>,
+}
+
+impl fmt::Debug for CodexAccountRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = lock(&self.inner.state);
+        f.debug_struct("CodexAccountRegistry")
+            .field("account_count", &state.accounts.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl CodexAccountRegistry {
