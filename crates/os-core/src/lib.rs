@@ -56,11 +56,11 @@ pub fn mask_secret(secret: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 8 {
+    let len = trimmed.chars().count();
+    if len <= 8 {
         return "****".to_string();
     }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
+    let head: String = trimmed.chars().take(4).collect();
+    let tail: String = trimmed.chars().skip(len - 4).collect();
     format!("{head}****{tail}")
 }
