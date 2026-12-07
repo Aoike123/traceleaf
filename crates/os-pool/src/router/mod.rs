@@ -1,3 +1,5 @@
+// Rust guideline compliant 2026-10-09
+
 //! In-process direct-connect endpoint selector.
 //!
 //! There is intentionally no local reverse proxy here. The router only chooses
@@ -21,12 +23,13 @@ use std::sync::{Arc, Mutex};
 use os_core::CredentialVault;
 use os_db::OsDb;
 
-use self::breakers::{MediaBreakers, TrackedAlert};
+use self::breakers::{MediaBreakers, TrackedAlert, execute_breaker_refresh};
 use self::endpoint_state::EndpointState;
 use self::health::exponential_delay_ms;
 use crate::util::{clamp_fraction, lock, now_ms, saturating_add_ms};
 use crate::{
-    PoolEndpoint, PoolEndpointStore, PoolError, QuotaWindowKind, RoutingStrategy, pool_db,
+    DispatchIntent, DispatchLedgerEntry, PoolEndpoint, PoolEndpointStore, PoolError,
+    QuotaWindowKind, RoutingStrategy, pool_db,
 };
 
 pub use self::health::{AmbiguousAlert, EndpointHealth, EndpointStatus};
@@ -53,7 +56,9 @@ struct PoolInner {
     /// (pool_id, thread_id) -> endpoint_id
     sticky: Mutex<HashMap<String, String>>,
     ambiguities: Mutex<MediaBreakers>,
+    ambiguities_db_gate: tokio::sync::Mutex<()>,
     strategies: Mutex<PoolStrategies>,
+    dispatches: Mutex<HashMap<String, DispatchLedgerEntry>>,
     rr_cursor: AtomicU64,
     vault: Option<Arc<dyn CredentialVault>>,
 }
@@ -115,37 +120,76 @@ impl ManagedPoolRouter {
                 endpoints: Mutex::new(endpoints),
                 sticky: Mutex::new(HashMap::new()),
                 ambiguities: Mutex::default(),
+                ambiguities_db_gate: tokio::sync::Mutex::new(()),
                 strategies: Mutex::default(),
+                dispatches: Mutex::default(),
                 rr_cursor: AtomicU64::new(0),
                 vault,
             }),
         }
     }
 
+    pub(super) fn attached_db(&self) -> Option<OsDb> {
+        lock(&self.inner.strategies).db.clone()
+    }
+
+    pub(super) fn refresh_breakers_sync(&self) -> Result<(), PoolError> {
+        let snapshot = lock(&self.inner.ambiguities).snapshot_refresh();
+        let Some(db) = snapshot.db else {
+            lock(&self.inner.ambiguities).clear_persist_error();
+            return Ok(());
+        };
+        let result = execute_breaker_refresh(&db, &snapshot.to_save, &snapshot.open_ids);
+        lock(&self.inner.ambiguities).apply_refresh_result(result)
+    }
+
+    pub(super) async fn refresh_breakers_async(&self) -> Result<(), PoolError> {
+        let _gate = self.inner.ambiguities_db_gate.lock().await;
+        let snapshot = lock(&self.inner.ambiguities).snapshot_refresh();
+        let Some(db) = snapshot.db else {
+            lock(&self.inner.ambiguities).clear_persist_error();
+            return Ok(());
+        };
+        let to_save = snapshot.to_save;
+        let open_ids = snapshot.open_ids;
+        let result =
+            tokio::task::spawn_blocking(move || execute_breaker_refresh(&db, &to_save, &open_ids))
+                .await
+                .map_err(|err| PoolError::Storage(err.to_string()))?;
+        lock(&self.inner.ambiguities).apply_refresh_result(result)
+    }
+
     /// Restore breakers and pool strategies. On first attachment, existing
     /// database settings take precedence over any in-memory settings.
     pub fn attach_db(&self, db: OsDb) -> Result<(), PoolError> {
-        let mut breakers = lock(&self.inner.ambiguities);
-        breakers.refresh()?;
+        self.refresh_breakers_sync()?;
         pool_db::initialize_ambiguities(&db)?;
-        let mut records = breakers.records().to_vec();
+        let mut records = lock(&self.inner.ambiguities).records().to_vec();
         for record in &mut records {
             record.needs_save = !record.alert.resolved;
         }
         let mut restored = MediaBreakers::with_db(db.clone(), records);
-        restored.refresh()?;
+        let snapshot = restored.snapshot_refresh();
+        let refresh_res = execute_breaker_refresh(&db, &snapshot.to_save, &snapshot.open_ids);
+        restored.apply_refresh_result(refresh_res)?;
 
-        let mut strategies = lock(&self.inner.strategies);
-        let by_pool = if strategies.db.is_none() && !strategies.by_pool.is_empty() {
-            PoolEndpointStore::seed_pool_strategies(&db, &strategies.by_pool)?
+        let (had_db, existing_strategies) = {
+            let strategies = lock(&self.inner.strategies);
+            (strategies.db.is_some(), strategies.by_pool.clone())
+        };
+        let by_pool = if !had_db && !existing_strategies.is_empty() {
+            PoolEndpointStore::seed_pool_strategies(&db, &existing_strategies)?
         } else {
             PoolEndpointStore::load_pool_strategies(&db)?
         };
-        *strategies = PoolStrategies {
-            db: Some(db),
-            by_pool,
-        };
-        *breakers = restored;
+        {
+            let mut strategies = lock(&self.inner.strategies);
+            *strategies = PoolStrategies {
+                db: Some(db),
+                by_pool,
+            };
+        }
+        *lock(&self.inner.ambiguities) = restored;
         Ok(())
     }
 
@@ -155,11 +199,33 @@ impl ManagedPoolRouter {
         pool_id: &str,
         strategy: RoutingStrategy,
     ) -> Result<(), PoolError> {
-        let mut strategies = lock(&self.inner.strategies);
-        if let Some(db) = &strategies.db {
-            PoolEndpointStore::set_pool_strategy(db, pool_id, strategy)?;
+        let db = self.attached_db();
+        if let Some(db) = db {
+            PoolEndpointStore::set_pool_strategy(&db, pool_id, strategy)?;
         }
-        strategies.by_pool.insert(pool_id.to_owned(), strategy);
+        lock(&self.inner.strategies)
+            .by_pool
+            .insert(pool_id.to_owned(), strategy);
+        Ok(())
+    }
+
+    /// Async variant of [`Self::set_pool_strategy`] that offloads SQLite writes onto `spawn_blocking`.
+    pub async fn set_pool_strategy_async(
+        &self,
+        pool_id: &str,
+        strategy: RoutingStrategy,
+    ) -> Result<(), PoolError> {
+        if let Some(db) = self.attached_db() {
+            let pid = pool_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                PoolEndpointStore::set_pool_strategy(&db, &pid, strategy)
+            })
+            .await
+            .map_err(|err| PoolError::Storage(err.to_string()))??;
+        }
+        lock(&self.inner.strategies)
+            .by_pool
+            .insert(pool_id.to_owned(), strategy);
         Ok(())
     }
 
@@ -175,6 +241,14 @@ impl ManagedPoolRouter {
     /// Unconfigured pools default to sticky thread affinity.
     pub fn effective_strategy(&self, pool_id: &str) -> RoutingStrategy {
         self.configured_strategy(pool_id).unwrap_or_default()
+    }
+
+    /// Returns the current monotonic configuration generation for `endpoint_id`, if registered.
+    pub fn endpoint_generation(&self, endpoint_id: &str) -> Option<u64> {
+        lock(&self.inner.endpoints)
+            .iter()
+            .find(|state| state.endpoint.id == endpoint_id)
+            .map(|state| state.generation)
     }
 
     /// Add an endpoint. Returns `false` when the id is already registered.
@@ -229,7 +303,10 @@ impl ManagedPoolRouter {
             .find(|state| state.endpoint.id == endpoint_id)
         {
             Some(state) => {
-                state.endpoint.enabled = enabled;
+                if state.endpoint.enabled != enabled {
+                    state.endpoint.enabled = enabled;
+                    state.generation = state.generation.saturating_add(1);
+                }
                 true
             }
             None => false,
@@ -237,8 +314,14 @@ impl ManagedPoolRouter {
     }
 
     pub fn endpoint_status(&self, endpoint_id: &str) -> Result<Option<EndpointStatus>, PoolError> {
-        let mut breakers = lock(&self.inner.ambiguities);
-        breakers.refresh()?;
+        self.refresh_breakers_sync()?;
+        let breakers = lock(&self.inner.ambiguities);
+        let alert = breakers
+            .open()
+            .rev()
+            .find(|a| a.endpoint_id == endpoint_id)
+            .cloned();
+        drop(breakers);
         let now = now_ms();
         let mut endpoints = lock(&self.inner.endpoints);
         for state in endpoints.iter_mut() {
@@ -247,7 +330,7 @@ impl ManagedPoolRouter {
         Ok(endpoints
             .iter()
             .find(|state| state.endpoint.id == endpoint_id)
-            .map(|s| s.status(breakers.open().rev().find(|a| a.endpoint_id == endpoint_id))))
+            .map(|s| s.status(alert.as_ref())))
     }
 
     pub fn endpoint_health(&self, endpoint_id: &str) -> Result<Option<EndpointHealth>, PoolError> {
@@ -258,21 +341,22 @@ impl ManagedPoolRouter {
 
     /// Snapshot all endpoints in routing order. Index open alerts under the breaker lock before releasing either lock.
     pub fn statuses(&self) -> Result<Vec<EndpointStatus>, PoolError> {
-        let mut breakers = lock(&self.inner.ambiguities);
-        breakers.refresh()?;
+        self.refresh_breakers_sync()?;
+        let latest: HashMap<String, AmbiguousAlert> = {
+            let breakers = lock(&self.inner.ambiguities);
+            breakers
+                .open()
+                .map(|a| (a.endpoint_id.clone(), a.clone()))
+                .collect()
+        };
         let now = now_ms();
         let mut endpoints = lock(&self.inner.endpoints);
         for state in endpoints.iter_mut() {
             state.refresh(now);
         }
-        // Insertion order makes the last open record win, as in endpoint_status.
-        let latest: HashMap<_, _> = breakers
-            .open()
-            .map(|a| (a.endpoint_id.as_str(), a))
-            .collect();
         Ok(endpoints
             .iter()
-            .map(|s| s.status(latest.get(s.endpoint.id.as_str()).copied()))
+            .map(|s| s.status(latest.get(s.endpoint.id.as_str())))
             .collect())
     }
 
@@ -357,9 +441,8 @@ impl ManagedPoolRouter {
     }
 
     pub fn ambiguous_alerts(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
-        let mut breakers = lock(&self.inner.ambiguities);
-        breakers.refresh()?;
-        Ok(breakers.alerts())
+        self.refresh_breakers_sync()?;
+        Ok(lock(&self.inner.ambiguities).alerts())
     }
 
     pub fn alerts(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
@@ -368,9 +451,8 @@ impl ManagedPoolRouter {
 
     /// Consume the events while retaining every unresolved breaker.
     pub fn drain_ambiguous_alerts(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
-        let mut breakers = lock(&self.inner.ambiguities);
-        breakers.refresh()?;
-        Ok(breakers.drain_alerts())
+        self.refresh_breakers_sync()?;
+        Ok(lock(&self.inner.ambiguities).drain_alerts())
     }
 
     /// Most recent breaker persistence error observed by [`Self::record_outcome`]
@@ -385,20 +467,26 @@ impl ManagedPoolRouter {
         &self,
         matches: impl Fn(&AmbiguousAlert) -> bool,
     ) -> Result<bool, PoolError> {
-        let mut breakers = lock(&self.inner.ambiguities);
-        breakers.refresh()?;
-        Ok(breakers.open().any(matches))
+        self.refresh_breakers_sync()?;
+        Ok(lock(&self.inner.ambiguities).open().any(matches))
     }
 
     pub(super) fn open_ambiguous_pools(&self) -> Result<HashSet<String>, PoolError> {
-        let mut breakers = lock(&self.inner.ambiguities);
-        breakers.refresh()?;
-        Ok(breakers.open().map(|a| a.pool_id.clone()).collect())
+        self.refresh_breakers_sync()?;
+        Ok(lock(&self.inner.ambiguities)
+            .open()
+            .map(|a| a.pool_id.clone())
+            .collect())
     }
 
     pub fn is_job_fail_closed(&self, job_id: &str) -> bool {
-        self.has_open_ambiguity(|a| a.job_id == job_id)
-            .unwrap_or(true)
+        let in_breakers = self
+            .has_open_ambiguity(|a| a.job_id == job_id)
+            .unwrap_or(true);
+        if in_breakers {
+            return true;
+        }
+        self.is_job_latched_in_ledger_sync(job_id).unwrap_or(true)
     }
 
     pub fn is_pool_fail_closed(&self, pool_id: &str) -> bool {
@@ -406,23 +494,239 @@ impl ManagedPoolRouter {
             .unwrap_or(true)
     }
 
-    /// Explicit CEO resolution of all open alerts for a job.
+    fn resolve_matching_ambiguities(
+        &self,
+        matches: impl Fn(&AmbiguousAlert) -> bool,
+    ) -> Result<bool, PoolError> {
+        self.refresh_breakers_sync()?;
+        let (db, ids) = {
+            let mut breakers = lock(&self.inner.ambiguities);
+            let Some(db) = breakers.db().cloned() else {
+                let changed = breakers.resolve_in_memory(matches);
+                if changed {
+                    let mut dispatches = lock(&self.inner.dispatches);
+                    for entry in dispatches.values_mut() {
+                        if entry.status == "ambiguous"
+                            && !breakers.open().any(|a| a.job_id == entry.job_id)
+                        {
+                            entry.status = "resolved".to_owned();
+                        }
+                    }
+                }
+                return Ok(changed);
+            };
+            let ids = breakers.matching_open_ids(matches);
+            (db, ids)
+        };
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let now = now_ms();
+        pool_db::resolve_ambiguities(&db, &ids, now)?;
+        self.refresh_breakers_sync()?;
+        let resolved: HashSet<_> = ids.into_iter().collect();
+        Ok(!lock(&self.inner.ambiguities)
+            .open()
+            .any(|a| resolved.contains(&a.alert_id)))
+    }
+
+    /// Explicit operator resolution of all open alerts for a job.
     pub fn resolve_ambiguous(&self, job_id: &str) -> bool {
-        lock(&self.inner.ambiguities)
-            .resolve(|a| a.job_id == job_id)
+        self.resolve_matching_ambiguities(|a| a.job_id == job_id)
             .unwrap_or(false)
     }
 
     pub fn resolve_endpoint_ambiguity(&self, endpoint_id: &str) -> bool {
-        lock(&self.inner.ambiguities)
-            .resolve(|a| a.endpoint_id == endpoint_id)
+        self.resolve_matching_ambiguities(|a| a.endpoint_id == endpoint_id)
             .unwrap_or(false)
     }
 
     pub fn resolve_alert(&self, alert_id: &str) -> bool {
-        lock(&self.inner.ambiguities)
-            .resolve(|a| a.alert_id == alert_id)
+        self.resolve_matching_ambiguities(|a| a.alert_id == alert_id)
             .unwrap_or(false)
+    }
+
+    /// Looks up a previously persisted media dispatch intent by deterministic `request_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the backing SQLite query fails.
+    pub fn lookup_dispatch_by_request_key(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<DispatchLedgerEntry>, PoolError> {
+        if let Some(db) = self.attached_db() {
+            return pool_db::lookup_dispatch_by_request_key(&db, request_key);
+        }
+        let dispatches = lock(&self.inner.dispatches);
+        Ok(dispatches
+            .values()
+            .find(|entry| entry.request_key.as_deref() == Some(request_key))
+            .cloned())
+    }
+
+    /// Looks up a persisted media dispatch ledger row by `job_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the backing SQLite query fails.
+    pub fn lookup_dispatch_by_job_id(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<DispatchLedgerEntry>, PoolError> {
+        if let Some(db) = self.attached_db() {
+            return pool_db::lookup_dispatch_by_job_id(&db, job_id);
+        }
+        Ok(lock(&self.inner.dispatches).get(job_id).cloned())
+    }
+
+    /// Persists a media dispatch intent (`status = 'submitting'`) BEFORE outbound HTTP submit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if `intent` fails validation or violates `job_id`/`request_key` uniqueness.
+    pub fn record_dispatch_intent(
+        &self,
+        intent: DispatchIntent,
+    ) -> Result<DispatchLedgerEntry, PoolError> {
+        let now = now_ms();
+        if let Some(db) = self.attached_db() {
+            return pool_db::record_dispatch_intent(&db, &intent, now);
+        }
+        if intent.job_id.trim().is_empty()
+            || intent.pool_id.trim().is_empty()
+            || intent.endpoint_id.trim().is_empty()
+            || intent.driver_id.trim().is_empty()
+        {
+            return Err(PoolError::Storage(
+                "dispatch intent requires non-empty job_id, pool_id, endpoint_id, and driver_id"
+                    .into(),
+            ));
+        }
+        let mut dispatches = lock(&self.inner.dispatches);
+        if dispatches.contains_key(&intent.job_id) {
+            return Err(PoolError::Storage(format!(
+                "duplicate dispatch job_id `{}`",
+                intent.job_id
+            )));
+        }
+        if let Some(ref rk) = intent.request_key
+            && dispatches
+                .values()
+                .any(|entry| entry.request_key.as_deref() == Some(rk.as_str()))
+        {
+            return Err(PoolError::Storage(format!(
+                "duplicate dispatch request_key `{rk}`"
+            )));
+        }
+        let entry = DispatchLedgerEntry {
+            job_id: intent.job_id.clone(),
+            request_key: intent.request_key,
+            dispatch_epoch: intent.dispatch_epoch,
+            pool_id: intent.pool_id,
+            endpoint_id: intent.endpoint_id,
+            endpoint_generation: intent.endpoint_generation,
+            driver_id: intent.driver_id,
+            remote_job_id: None,
+            status: "submitting".to_owned(),
+            output_rel_path: intent.output_rel_path,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        dispatches.insert(intent.job_id, entry.clone());
+        Ok(entry)
+    }
+
+    /// Atomically records upstream acceptance (`remote_job_id`, `status = 'accepted'`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the dispatch row is missing, epoch mismatches, or is terminal.
+    pub fn record_dispatch_accepted(
+        &self,
+        job_id: &str,
+        dispatch_epoch: i64,
+        remote_job_id: &str,
+    ) -> Result<(), PoolError> {
+        let now = now_ms();
+        if let Some(db) = self.attached_db() {
+            return pool_db::record_dispatch_accepted(
+                &db,
+                job_id,
+                dispatch_epoch,
+                remote_job_id,
+                now,
+            );
+        }
+        if remote_job_id.trim().is_empty() {
+            return Err(PoolError::Storage(
+                "remote_job_id must not be empty when accepting dispatch".into(),
+            ));
+        }
+        let mut dispatches = lock(&self.inner.dispatches);
+        let Some(entry) = dispatches.get_mut(job_id) else {
+            return Err(PoolError::Storage(format!("dispatch `{job_id}` not found")));
+        };
+        if entry.dispatch_epoch != dispatch_epoch
+            || !matches!(entry.status.as_str(), "submitting" | "accepted")
+        {
+            return Err(PoolError::Storage(format!(
+                "cannot accept dispatch `{job_id}` (epoch {dispatch_epoch})"
+            )));
+        }
+        entry.remote_job_id = Some(remote_job_id.to_owned());
+        entry.status = "accepted".to_owned();
+        entry.updated_at_ms = now;
+        Ok(())
+    }
+
+    /// Transitions a dispatch ledger row to `'completed'` and optionally updates `output_rel_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the dispatch row is missing, epoch mismatches, or is terminal.
+    pub fn record_dispatch_completed(
+        &self,
+        job_id: &str,
+        dispatch_epoch: i64,
+        output_rel_path: Option<&str>,
+    ) -> Result<(), PoolError> {
+        let now = now_ms();
+        if let Some(db) = self.attached_db() {
+            return pool_db::record_dispatch_completed(
+                &db,
+                job_id,
+                dispatch_epoch,
+                output_rel_path,
+                now,
+            );
+        }
+        let mut dispatches = lock(&self.inner.dispatches);
+        let Some(entry) = dispatches.get_mut(job_id) else {
+            return Err(PoolError::Storage(format!("dispatch `{job_id}` not found")));
+        };
+        if entry.dispatch_epoch != dispatch_epoch
+            || !matches!(entry.status.as_str(), "submitting" | "accepted")
+        {
+            return Err(PoolError::Storage(format!(
+                "cannot complete dispatch `{job_id}` (epoch {dispatch_epoch})"
+            )));
+        }
+        entry.status = "completed".to_owned();
+        if let Some(path) = output_rel_path {
+            entry.output_rel_path = Some(path.to_owned());
+        }
+        entry.updated_at_ms = now;
+        Ok(())
+    }
+
+    pub(super) fn is_job_latched_in_ledger_sync(&self, job_id: &str) -> Result<bool, PoolError> {
+        if let Some(db) = self.attached_db() {
+            return pool_db::is_job_latched_in_ledger(&db, job_id);
+        }
+        Ok(lock(&self.inner.dispatches)
+            .get(job_id)
+            .is_some_and(|e| matches!(e.status.as_str(), "ambiguous" | "accepted")))
     }
 }
 

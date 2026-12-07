@@ -54,8 +54,8 @@ impl AsyncProcessTree {
         &mut self.child
     }
 
-    /// Terminates the process tree asynchronously on a blocking thread when needed,
-    /// ensuring Tokio worker threads are never blocked by `WaitForSingleObject`.
+    /// Terminates the process tree synchronously on the job/process group before
+    /// awaiting child exit on a blocking thread so cancelled waits never leak descendants.
     ///
     /// # Errors
     ///
@@ -64,23 +64,40 @@ impl AsyncProcessTree {
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
             let launcher_pid = self.child.id();
+            let members = job.member_handles();
+            let terminate_res = job.terminate_immediate();
             let _ = self.child.start_kill();
-            tokio::task::spawn_blocking(move || job.terminate_and_wait(launcher_pid))
-                .await
-                .map_err(io::Error::other)??;
+            let wait_res =
+                tokio::task::spawn_blocking(move || job.wait_terminated(members, launcher_pid))
+                    .await
+                    .map_err(io::Error::other)?;
+            terminate_res?;
+            wait_res?;
             return self.child.wait().await;
         }
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
+        let pgid_kill_res = if let Some(pgid) = self.pgid.take() {
             // SAFETY: Kills only the child process group created in `spawn`.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
+            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
             }
-        }
+        } else {
+            Ok(())
+        };
         if self.child.id().is_some() {
             let _ = self.child.start_kill();
         }
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        #[cfg(unix)]
+        pgid_kill_res?;
+        Ok(status)
     }
 
     /// Initiates tree termination without blocking the calling thread.
@@ -111,7 +128,7 @@ impl AsyncProcessTree {
         }
     }
 
-    /// Terminates descendants asynchronously on a blocking thread during explicit cleanup.
+    /// Terminates descendants synchronously and waits on a blocking thread during cleanup.
     ///
     /// # Errors
     ///
@@ -120,9 +137,14 @@ impl AsyncProcessTree {
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
             let launcher_pid = self.child.id();
-            return tokio::task::spawn_blocking(move || job.terminate_and_wait(launcher_pid))
-                .await
-                .map_err(io::Error::other)?;
+            let members = job.member_handles();
+            let terminate_res = job.terminate_immediate();
+            let wait_res =
+                tokio::task::spawn_blocking(move || job.wait_terminated(members, launcher_pid))
+                    .await
+                    .map_err(io::Error::other)?;
+            terminate_res?;
+            return wait_res;
         }
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take()

@@ -139,7 +139,7 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 35);
+    assert_eq!(table_count, 37);
     Ok(())
 }
 
@@ -157,7 +157,7 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     let config = DbConfig::file(temp.0.join("db.sqlite"));
     let db = OsDb::open(&config)?;
     let applied = migrations(&db)?;
-    assert_eq!(applied.len(), 6);
+    assert_eq!(applied.len(), 7);
     assert_eq!(
         (applied[0].0, applied[0].1.as_str()),
         (1, "0001_schema.sql")
@@ -181,6 +181,10 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     assert_eq!(
         (applied[5].0, applied[5].1.as_str()),
         (6, "0006_extensible_studios_and_integrity.sql")
+    );
+    assert_eq!(
+        (applied[6].0, applied[6].1.as_str()),
+        (7, "0007_runtime_dispatch_and_scheduler_ledger.sql")
     );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
     assert!(db.role_profile("writer:budget")?.is_some());
@@ -896,5 +900,49 @@ fn db_config_applies_wal_and_busy_timeout_pragmas_on_file_db() -> Result<(), DbE
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
     assert_eq!(busy_timeout, 2_500);
     assert_eq!(foreign_keys, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellable_db_helpers_and_active_resource_lease_check() -> Result<(), DbError> {
+    let db = database()?;
+    let active_lease = lease("a", 100);
+    assert!(db.try_acquire_lease(&active_lease)?);
+
+    assert!(db.has_active_resource_lease("a", 129)?);
+    assert!(!db.has_active_resource_lease("a", 130)?);
+    assert!(!db.has_active_resource_lease("b", 110)?);
+    db.write_transaction(|tx| {
+        assert!(has_active_resource_lease(tx, "a", 110)?);
+        Ok(())
+    })?;
+
+    let token = CancellationToken::new();
+    let count: i64 = db
+        .run_cancellable(&token, |conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?)
+        })
+        .await?;
+    assert_eq!(count, 2);
+
+    token.cancel();
+    let read_err = db
+        .run_cancellable(&token, |_| Ok(1))
+        .await
+        .expect_err("cancelled run_cancellable must fail");
+    assert!(matches!(read_err, DbError::Cancelled));
+
+    let write_err = db
+        .write_cancellable(&token, |tx| {
+            tx.execute(
+                "UPDATE threads SET title='should-not-commit' WHERE id='a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect_err("cancelled write_cancellable must fail");
+    assert!(matches!(write_err, DbError::Cancelled));
+    assert_eq!(db.thread("a")?.unwrap().title, "a");
     Ok(())
 }

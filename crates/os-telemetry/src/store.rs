@@ -209,6 +209,52 @@ fn write_media_job(conn: &Connection, job: &MediaJobTelemetry) -> Result<(), DbE
             ?16, ?17, ?18
         )
         ON CONFLICT(job_id) DO UPDATE SET
+            workspace_id = CASE
+                WHEN telemetry_media_jobs.workspace_id IN ('os-pool:media-inbox', 'inbox')
+                 AND excluded.workspace_id NOT IN ('os-pool:media-inbox', 'inbox')
+                THEN excluded.workspace_id
+                ELSE telemetry_media_jobs.workspace_id
+            END,
+            studio_id = CASE
+                WHEN telemetry_media_jobs.workspace_id IN ('os-pool:media-inbox', 'inbox')
+                 AND excluded.workspace_id NOT IN ('os-pool:media-inbox', 'inbox')
+                THEN excluded.studio_id
+                ELSE telemetry_media_jobs.studio_id
+            END,
+            thread_id = COALESCE(telemetry_media_jobs.thread_id, excluded.thread_id),
+            deliverable_id = COALESCE(telemetry_media_jobs.deliverable_id, excluded.deliverable_id),
+            node_id = COALESCE(telemetry_media_jobs.node_id, excluded.node_id),
+            pack = CASE
+                WHEN telemetry_media_jobs.pack = 'unknown'
+                 AND excluded.pack <> ''
+                 AND excluded.pack <> 'unknown'
+                THEN excluded.pack
+                ELSE telemetry_media_jobs.pack
+            END,
+            operation = CASE
+                WHEN telemetry_media_jobs.operation = 'unknown'
+                 AND excluded.operation <> ''
+                 AND excluded.operation <> 'unknown'
+                THEN excluded.operation
+                ELSE telemetry_media_jobs.operation
+            END,
+            pool_id = CASE
+                WHEN telemetry_media_jobs.pool_id = 'unknown' AND excluded.pool_id <> ''
+                THEN excluded.pool_id
+                ELSE telemetry_media_jobs.pool_id
+            END,
+            endpoint_id = CASE
+                WHEN telemetry_media_jobs.endpoint_id = 'unknown' AND excluded.endpoint_id <> ''
+                THEN excluded.endpoint_id
+                ELSE telemetry_media_jobs.endpoint_id
+            END,
+            driver_id = CASE
+                WHEN telemetry_media_jobs.driver_id = 'unknown'
+                 AND excluded.driver_id <> ''
+                 AND excluded.driver_id <> 'unknown'
+                THEN excluded.driver_id
+                ELSE telemetry_media_jobs.driver_id
+            END,
             status = CASE WHEN telemetry_media_jobs.status = 'ambiguous'
                           THEN telemetry_media_jobs.status ELSE excluded.status END,
             duration_ms = COALESCE(excluded.duration_ms, telemetry_media_jobs.duration_ms),
@@ -236,6 +282,25 @@ fn write_media_job(conn: &Connection, job: &MediaJobTelemetry) -> Result<(), DbE
             job.created_at_ms,
             job.finished_at_ms,
         ],
+    )?;
+    tx.execute(
+        "UPDATE attention_queue
+         SET workspace_id = CASE
+                 WHEN workspace_id IN ('os-pool:media-inbox', 'inbox')
+                  AND ?2 NOT IN ('os-pool:media-inbox', 'inbox')
+                 THEN ?2
+                 ELSE workspace_id
+             END,
+             studio_id = CASE
+                 WHEN workspace_id IN ('os-pool:media-inbox', 'inbox')
+                  AND ?2 NOT IN ('os-pool:media-inbox', 'inbox')
+                 THEN ?3
+                 ELSE studio_id
+             END,
+             thread_id = COALESCE(thread_id, ?4)
+         WHERE kind = 'ambiguous_alert'
+           AND json_extract(payload_json, '$.job_id') = ?1",
+        params![job.job_id, job.workspace_id, job.studio_id, job.thread_id],
     )?;
     tx.commit()?;
     Ok(())

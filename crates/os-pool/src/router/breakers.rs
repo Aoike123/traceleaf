@@ -1,3 +1,5 @@
+// Rust guideline compliant 2026-10-09
+
 //! Fail-closed media ambiguity breaker tracking and durable synchronization.
 
 use std::collections::{HashMap, HashSet};
@@ -23,6 +25,46 @@ pub(super) struct MediaBreakers {
     last_persist_error: Option<String>,
 }
 
+pub(super) struct BreakerRefreshSnapshot {
+    pub db: Option<OsDb>,
+    pub to_save: Vec<TrackedAlert>,
+    pub open_ids: Vec<String>,
+}
+
+pub(super) struct BreakerRefreshOutput {
+    pub saved_ids: HashSet<String>,
+    pub open_by_id: HashMap<String, AmbiguousAlert>,
+    pub resolved_times: HashMap<String, Option<i64>>,
+}
+
+pub(super) fn execute_breaker_refresh(
+    db: &OsDb,
+    to_save: &[TrackedAlert],
+    open_ids: &[String],
+) -> Result<BreakerRefreshOutput, PoolError> {
+    let mut saved_ids = HashSet::with_capacity(to_save.len());
+    for record in to_save {
+        pool_db::save_ambiguity(db, &record.alert, &record.driver_id)?;
+        saved_ids.insert(record.alert.alert_id.clone());
+    }
+    let open_by_id: HashMap<String, AmbiguousAlert> = pool_db::open_ambiguities(db)?
+        .into_iter()
+        .map(|alert| (alert.alert_id.clone(), alert))
+        .collect();
+    let missing: Vec<&str> = open_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !open_by_id.contains_key(*id))
+        .collect();
+    // Only an explicit resolution can reopen a job, even if its inbox row disappears.
+    let resolved_times = pool_db::resolution_times(db, &missing)?;
+    Ok(BreakerRefreshOutput {
+        saved_ids,
+        open_by_id,
+        resolved_times,
+    })
+}
+
 impl MediaBreakers {
     pub(super) fn with_db(db: OsDb, records: Vec<TrackedAlert>) -> Self {
         Self {
@@ -30,6 +72,10 @@ impl MediaBreakers {
             records,
             last_persist_error: None,
         }
+    }
+
+    pub(super) fn db(&self) -> Option<&OsDb> {
+        self.db.as_ref()
     }
 
     pub(super) fn records(&self) -> &[TrackedAlert] {
@@ -44,59 +90,81 @@ impl MediaBreakers {
         self.last_persist_error = Some(error.to_string());
     }
 
+    pub(super) fn clear_persist_error(&mut self) {
+        self.last_persist_error = None;
+    }
+
     pub(super) fn last_persist_error(&self) -> Option<&str> {
         self.last_persist_error.as_deref()
     }
 
-    pub(super) fn refresh(&mut self) -> Result<(), PoolError> {
-        let Some(db) = self.db.as_ref() else {
-            self.last_persist_error = None;
-            return Ok(());
-        };
-        if let Err(err) = Self::refresh_records(&mut self.records, db) {
-            self.last_persist_error = Some(err.to_string());
-            return Err(err);
-        }
-        self.last_persist_error = None;
-        Ok(())
-    }
-
-    fn refresh_records(records: &mut Vec<TrackedAlert>, db: &OsDb) -> Result<(), PoolError> {
-        for record in records
-            .iter_mut()
+    pub(super) fn snapshot_refresh(&self) -> BreakerRefreshSnapshot {
+        let to_save = self
+            .records
+            .iter()
             .filter(|r| r.needs_save && !r.alert.resolved)
-        {
-            pool_db::save_ambiguity(db, &record.alert, &record.driver_id)?;
-            record.needs_save = false;
-        }
-        let mut open: HashMap<_, _> = pool_db::open_ambiguities(db)?
-            .into_iter()
-            .map(|alert| (alert.alert_id.clone(), alert))
+            .cloned()
             .collect();
-        let missing: Vec<_> = records
+        let open_ids = self
+            .records
             .iter()
             .filter(|r| !r.alert.resolved)
-            .filter(|r| open.remove(&r.alert.alert_id).is_none())
-            .map(|r| r.alert.alert_id.as_str())
+            .map(|r| r.alert.alert_id.clone())
             .collect();
-        // Only an explicit resolution can reopen a job, even if its inbox row disappears.
-        let resolved = pool_db::resolution_times(db, &missing)?;
-        for record in records.iter_mut().filter(|r| !r.alert.resolved) {
-            if let Some(&at) = resolved.get(&record.alert.alert_id) {
-                record.alert.resolved = true;
-                record.alert.resolved_at_ms = at;
+        BreakerRefreshSnapshot {
+            db: self.db.clone(),
+            to_save,
+            open_ids,
+        }
+    }
+
+    pub(super) fn apply_refresh_result(
+        &mut self,
+        result: Result<BreakerRefreshOutput, PoolError>,
+    ) -> Result<(), PoolError> {
+        match result {
+            Err(err) => {
+                self.last_persist_error = Some(err.to_string());
+                Err(err)
+            }
+            Ok(mut output) => {
+                for record in &mut self.records {
+                    if output.saved_ids.contains(&record.alert.alert_id) {
+                        record.needs_save = false;
+                    }
+                    if !record.alert.resolved {
+                        let _ = output.open_by_id.remove(&record.alert.alert_id);
+                        if let Some(&at) = output.resolved_times.get(&record.alert.alert_id) {
+                            record.alert.resolved = true;
+                            record.alert.resolved_at_ms = at;
+                        }
+                    }
+                }
+                let existing_ids: HashSet<String> = self
+                    .records
+                    .iter()
+                    .map(|r| r.alert.alert_id.clone())
+                    .collect();
+                let mut new_alerts: Vec<AmbiguousAlert> = output
+                    .open_by_id
+                    .into_values()
+                    .filter(|alert| !existing_ids.contains(&alert.alert_id))
+                    .collect();
+                new_alerts.sort_by(|a, b| {
+                    (a.created_at_ms, &a.alert_id).cmp(&(b.created_at_ms, &b.alert_id))
+                });
+                self.records
+                    .extend(new_alerts.into_iter().map(|alert| TrackedAlert {
+                        alert,
+                        driver_id: "unknown".into(),
+                        drained: false,
+                        needs_save: false,
+                    }));
+                self.records.retain(|r| !(r.drained && r.alert.resolved));
+                self.last_persist_error = None;
+                Ok(())
             }
         }
-        let mut new: Vec<_> = open.into_values().collect();
-        new.sort_by(|a, b| (a.created_at_ms, &a.alert_id).cmp(&(b.created_at_ms, &b.alert_id)));
-        records.extend(new.into_iter().map(|alert| TrackedAlert {
-            alert,
-            driver_id: "unknown".into(),
-            drained: false,
-            needs_save: false,
-        }));
-        records.retain(|r| !(r.drained && r.alert.resolved));
-        Ok(())
     }
 
     pub(super) fn open(&self) -> impl DoubleEndedIterator<Item = &AmbiguousAlert> {
@@ -128,33 +196,27 @@ impl MediaBreakers {
         events
     }
 
-    pub(super) fn resolve(
-        &mut self,
+    pub(super) fn matching_open_ids(
+        &self,
         matches: impl Fn(&AmbiguousAlert) -> bool,
-    ) -> Result<bool, PoolError> {
-        self.refresh()?;
-        let ids: Vec<_> = self
-            .open()
+    ) -> Vec<String> {
+        self.open()
             .filter(|a| matches(a))
             .map(|a| a.alert_id.clone())
-            .collect();
-        if ids.is_empty() {
-            return Ok(false);
-        }
+            .collect()
+    }
+
+    pub(super) fn resolve_in_memory(&mut self, matches: impl Fn(&AmbiguousAlert) -> bool) -> bool {
         let now = now_ms();
-        if let Some(db) = &self.db {
-            pool_db::resolve_ambiguities(db, &ids, now)?;
-            self.refresh()?;
-            let resolved: HashSet<_> = ids.into_iter().collect();
-            return Ok(!self.open().any(|a| resolved.contains(&a.alert_id)));
-        }
+        let mut changed = false;
         for record in &mut self.records {
             if !record.alert.resolved && matches(&record.alert) {
                 record.alert.resolved = true;
                 record.alert.resolved_at_ms = Some(now);
+                changed = true;
             }
         }
         self.records.retain(|r| !(r.drained && r.alert.resolved));
-        Ok(true)
+        changed
     }
 }

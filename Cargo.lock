@@ -2431,6 +2431,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2451,10 +2452,12 @@ name = "os-pool"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "hex",
  "os-core",
  "os-db",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

@@ -334,7 +334,7 @@ pub enum RoutingStrategy {
     LowestLatency,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolEndpoint {
     pub id: String,
     pub pool_id: String,
@@ -373,11 +373,137 @@ pub struct PoolAcquireRequest {
     pub exclude_endpoint_ids: HashSet<String>,
 }
 
+/// Durable dispatch ledger intent persisted before sending an outbound media request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchIntent {
+    pub job_id: String,
+    pub request_key: Option<String>,
+    pub dispatch_epoch: i64,
+    pub pool_id: String,
+    pub endpoint_id: String,
+    pub endpoint_generation: u64,
+    pub driver_id: String,
+    pub output_rel_path: Option<String>,
+}
+
+/// Type alias matching downstream media dispatch callers.
+pub type NewDispatchIntent = DispatchIntent;
+
+/// Durable row stored in `job_dispatch_ledger`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchLedgerEntry {
+    pub job_id: String,
+    pub request_key: Option<String>,
+    pub dispatch_epoch: i64,
+    pub pool_id: String,
+    pub endpoint_id: String,
+    pub endpoint_generation: u64,
+    pub driver_id: String,
+    pub remote_job_id: Option<String>,
+    pub status: String,
+    pub output_rel_path: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// Drop automatically returns the concurrency semaphore permit and zeroes out the secret.
 pub struct PoolLease {
     pub endpoint: PoolEndpoint,
     pub secret: Option<Zeroizing<String>>,
     pub permit: OwnedSemaphorePermit,
+    pub generation: u64,
+    pub credential_digest: String,
+    pub origin: Option<String>,
+}
+
+impl PoolLease {
+    /// Constructs a [`PoolLease`] with computed credential digest and canonical origin.
+    pub fn new(
+        endpoint: PoolEndpoint,
+        secret: Option<Zeroizing<String>>,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        let credential_digest = compute_credential_digest(secret.as_deref().map(String::as_str));
+        let origin = canonical_endpoint_origin(&endpoint.endpoint_kind);
+        Self {
+            endpoint,
+            secret,
+            permit,
+            generation: 1,
+            credential_digest,
+            origin,
+        }
+    }
+
+    /// Attaches an explicit endpoint generation to this lease.
+    #[must_use]
+    pub fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+}
+
+pub(crate) fn compute_credential_digest(secret: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+
+    match secret {
+        Some(value) => format!("sha256:{}", hex::encode(Sha256::digest(value.as_bytes()))),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn canonical_endpoint_origin(kind: &EndpointKind) -> Option<String> {
+    let raw = match kind {
+        EndpointKind::LlmApi { base_url, .. } => Some(base_url.as_str()),
+        EndpointKind::MediaDriver { base_url, .. } | EndpointKind::CliDriver { base_url, .. } => {
+            base_url.as_deref()
+        }
+        EndpointKind::CliOAuth { .. } => None,
+    }?;
+    let trimmed = raw.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_open.split_once(']')?;
+        let port = tail.strip_prefix(':').filter(|p| !p.is_empty());
+        let is_default = matches!(
+            (scheme.as_str(), port),
+            ("http", Some("80")) | ("https", Some("443"))
+        );
+        let host_lower = ipv6.to_ascii_lowercase();
+        if let Some(p) = port.filter(|_| !is_default) {
+            Some(format!("{scheme}://[{host_lower}]:{p}"))
+        } else {
+            Some(format!("{scheme}://[{host_lower}]"))
+        }
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) if !p.is_empty() => (h, Some(p)),
+            Some((h, _)) => (h, None),
+            None => (authority, None),
+        };
+        if host.is_empty() {
+            return None;
+        }
+        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+        let is_default = matches!(
+            (scheme.as_str(), port),
+            ("http", Some("80")) | ("https", Some("443"))
+        );
+        if let Some(p) = port.filter(|_| !is_default) {
+            Some(format!("{scheme}://{host_lower}:{p}"))
+        } else {
+            Some(format!("{scheme}://{host_lower}"))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +636,9 @@ impl std::fmt::Debug for PoolLease {
             .field("endpoint", &self.endpoint)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("permit", &"<held>")
+            .field("generation", &self.generation)
+            .field("credential_digest", &self.credential_digest)
+            .field("origin", &self.origin)
             .finish()
     }
 }

@@ -618,3 +618,219 @@ fn async_process_tree_drop_during_runtime_shutdown_does_not_panic() {
     });
     rt2.shutdown_timeout(std::time::Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn outbound_policy_rejects_ssrf_targets_and_allows_explicit_local_provider_flag() {
+    use crate::net::{OutboundPolicy, validate_ip, validate_outbound_url};
+    use std::net::IpAddr;
+
+    let strict_policies = [
+        OutboundPolicy::AssetCdnDownload,
+        OutboundPolicy::TrustedProviderApi {
+            allow_local_test_endpoint: false,
+        },
+    ];
+
+    for policy in strict_policies {
+        for blocked_url in [
+            "http://127.0.0.1:8080/v1/models",
+            "https://10.0.0.1/secret",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/cgnat",
+            "http://0.0.0.0/zero",
+            "http://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]/mapped-loopback",
+            "http://[::ffff:169.254.169.254]/mapped-meta",
+            "http://[fc00::1]/ula",
+            "http://[fd12:3456:789a::1]/ula2",
+            "http://[fe80::1]/link-local",
+            "http://localhost:8080/local",
+            "http://sub.localhost/local",
+            "https://api.example.com@127.0.0.1/userinfo",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+        ] {
+            let err = validate_outbound_url(blocked_url, policy)
+                .await
+                .expect_err(&format!(
+                    "expected policy {policy:?} to reject {blocked_url}"
+                ));
+            assert!(
+                matches!(err, OsError::Unauthorized(_) | OsError::InvalidArgument(_)),
+                "unexpected error for {blocked_url}: {err:?}"
+            );
+        }
+
+        for blocked_ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+        ] {
+            let ip: IpAddr = blocked_ip.parse().unwrap();
+            assert!(
+                validate_ip(ip, policy).is_err(),
+                "expected validate_ip to reject {blocked_ip} under {policy:?}"
+            );
+        }
+    }
+
+    // Public IPv4/IPv6 URLs validate directly without needing live external DNS.
+    let public_v4 = validate_outbound_url(
+        "https://93.184.216.34/asset.png",
+        OutboundPolicy::AssetCdnDownload,
+    )
+    .await
+    .unwrap();
+    assert_eq!(public_v4.host, "93.184.216.34");
+    assert_eq!(public_v4.port, 443);
+    assert_eq!(public_v4.addrs.len(), 1);
+
+    let local_provider = OutboundPolicy::TrustedProviderApi {
+        allow_local_test_endpoint: true,
+    };
+    let loopback_v4 = validate_outbound_url("http://127.0.0.1:18080/v1", local_provider)
+        .await
+        .unwrap();
+    assert_eq!(loopback_v4.port, 18080);
+    let loopback_v6 = validate_outbound_url("http://[::1]:18080/v1", local_provider)
+        .await
+        .unwrap();
+    assert_eq!(loopback_v6.port, 18080);
+    let localhost = validate_outbound_url("http://localhost:18080/v1", local_provider)
+        .await
+        .unwrap();
+    assert!(!localhost.addrs.is_empty());
+
+    // Even with allow_local_test_endpoint: true, non-loopback private/link-local/ULA stays blocked.
+    for still_blocked in [
+        "http://10.0.0.1/v1",
+        "http://169.254.169.254/latest",
+        "http://100.64.0.1/v1",
+        "http://[fc00::1]/v1",
+        "http://[::ffff:10.0.0.1]/v1",
+    ] {
+        assert!(
+            validate_outbound_url(still_blocked, local_provider)
+                .await
+                .is_err(),
+            "expected local provider flag to still reject {still_blocked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_credential_vault_async_offloads_round_trip() {
+    let dir = TempDir::new();
+    let vault = FileCredentialVault::new(&dir.0);
+
+    assert!(!vault.describe_async(KEY).await.unwrap().configured);
+    assert!(vault.resolve_async(KEY).await.unwrap().is_none());
+
+    vault
+        .set_async(KEY, Zeroizing::new(SECRET.to_owned()))
+        .await
+        .unwrap();
+    assert!(vault.describe_async(KEY).await.unwrap().configured);
+    assert_eq!(
+        vault.resolve_async(KEY).await.unwrap().unwrap().as_str(),
+        SECRET
+    );
+    // Trait methods on a Tokio runtime also offload and round-trip cleanly.
+    let trait_ref: &dyn CredentialVault = &vault;
+    assert_eq!(
+        trait_ref.resolve(KEY).await.unwrap().unwrap().as_str(),
+        SECRET
+    );
+    assert!(vault.unset_async(KEY).await.unwrap());
+    assert!(!vault.unset_async(KEY).await.unwrap());
+    assert!(vault.resolve_async(KEY).await.unwrap().is_none());
+}
+
+#[test]
+fn kill_and_wait_terminates_descendants_even_if_wait_future_is_cancelled_under_load() {
+    use crate::process::AsyncProcessTree;
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blocker_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+    let (mut tree, child_pid) = rt.block_on(async {
+        let mut cmd = sleep_tokio_command();
+        let mut tree = AsyncProcessTree::spawn(&mut cmd).await.unwrap();
+        let pid = tree.child().id().expect("spawned child should have pid");
+
+        // Saturate the runtime's sole blocking thread so `spawn_blocking` inside `kill_and_wait`
+        // cannot execute until `release` is set.
+        let r = release.clone();
+        let started = blocker_started.clone();
+        tokio::task::spawn_blocking(move || {
+            started.wait();
+            while !r.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        blocker_started.wait();
+
+        // Poll `kill_and_wait` once inside a zero-timeout future so the wait future is immediately cancelled.
+        let _ = tokio::time::timeout(Duration::ZERO, tree.kill_and_wait()).await;
+
+        // Even before unblocking the blocking thread pool, TerminateJobObject / SIGKILL has already fired
+        // synchronously, so the spawned child process must already be exiting / dead.
+        let exit_status = tokio::time::timeout(Duration::from_secs(3), tree.child_mut().wait())
+            .await
+            .unwrap_or_else(|_| panic!("child pid {pid} survived cancelled kill_and_wait"))
+            .unwrap();
+        assert!(!exit_status.success());
+
+        release.store(true, Ordering::Relaxed);
+        (tree, pid)
+    });
+    let _ = child_pid;
+    let _ = rt.block_on(tree.child_mut().wait());
+    rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn run_command_in_job_captures_bounded_output_and_enforces_timeout() {
+    use crate::process::run_command_in_job;
+    use std::time::Duration;
+
+    #[cfg(windows)]
+    let mut ok_cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", "echo hello-job"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut ok_cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", "echo hello-job"]);
+        c
+    };
+
+    let output = run_command_in_job(&mut ok_cmd, Duration::from_secs(5), 4096)
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("hello-job"));
+    assert!(!output.stdout_truncated);
+
+    let mut slow_cmd = sleep_tokio_command();
+    let err = run_command_in_job(&mut slow_cmd, Duration::from_millis(80), 4096)
+        .await
+        .expect_err("slow command must time out");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}

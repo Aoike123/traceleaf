@@ -141,7 +141,7 @@ impl Job {
         Err(io::Error::other("suspended child thread not found"))
     }
 
-    fn member_handles(&self) -> io::Result<Vec<(u32, OwnedHandle)>> {
+    pub(super) fn member_handles(&self) -> io::Result<Vec<(u32, OwnedHandle)>> {
         const HEADER_WORDS: usize =
             offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
         let mut buffer = vec![0usize; HEADER_WORDS + 16];
@@ -265,12 +265,14 @@ impl Job {
         Ok(())
     }
 
-    pub(super) fn terminate_and_wait(self, launcher: Option<u32>) -> io::Result<()> {
+    pub(super) fn wait_terminated(
+        self,
+        members: io::Result<Vec<(u32, OwnedHandle)>>,
+        launcher: Option<u32>,
+    ) -> io::Result<()> {
         use std::time::{Duration, Instant};
 
-        let members = self.member_handles();
         let _taskkill = launcher.and_then(Taskkill::start);
-        self.terminate_immediate()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         for (_, member) in members? {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -288,6 +290,13 @@ impl Job {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn terminate_and_wait(self, launcher: Option<u32>) -> io::Result<()> {
+        let members = self.member_handles();
+        let terminate_res = self.terminate_immediate();
+        let wait_res = self.wait_terminated(members, launcher);
+        terminate_res.and(wait_res)
     }
 }
 

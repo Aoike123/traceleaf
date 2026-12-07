@@ -167,7 +167,7 @@ fn migration_0005_upgrades_preexisting_0004_db_and_preserves_data() -> Result<()
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
 
     // Pre-existing thread received 0005 column defaults and decodes cleanly.
     let legacy_thread = db.thread("thr-old")?.expect("legacy thread survives 0005");

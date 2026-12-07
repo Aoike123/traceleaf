@@ -207,12 +207,60 @@ impl ManagedPoolRouter {
         best
     }
 
-    fn check_pool_breaker(&self, pool_id: &str, job_id: Option<&str>) -> Result<(), PoolError> {
-        if self.has_open_ambiguity(|a| a.pool_id == pool_id || Some(a.job_id.as_str()) == job_id)? {
-            Err(PoolError::NoHealthyEndpoint(pool_id.to_owned()))
-        } else {
-            Ok(())
+    async fn check_pool_breaker_async(
+        &self,
+        pool_id: &str,
+        job_id: Option<&str>,
+    ) -> Result<(), PoolError> {
+        self.refresh_breakers_async().await?;
+        let has_open_alert = {
+            let breakers = lock(&self.inner.ambiguities);
+            breakers
+                .open()
+                .any(|a| a.pool_id == pool_id || Some(a.job_id.as_str()) == job_id)
+        };
+        if has_open_alert {
+            return Err(PoolError::NoHealthyEndpoint(pool_id.to_owned()));
         }
+        if let Some(jid) = job_id {
+            let latched = if let Some(db) = self.attached_db() {
+                let jid_owned = jid.to_owned();
+                db.run(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM job_dispatch_ledger
+                            WHERE job_id = ?1 AND status IN ('ambiguous', 'accepted')
+                         )",
+                        [&jid_owned],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .await
+                .map_err(crate::pool_db::storage)?
+            } else {
+                lock(&self.inner.dispatches)
+                    .get(jid)
+                    .is_some_and(|e| matches!(e.status.as_str(), "ambiguous" | "accepted"))
+            };
+            if latched {
+                return Err(PoolError::NoHealthyEndpoint(pool_id.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn circuit_broken_accounts_async(&self) -> Result<HashSet<String>, PoolError> {
+        let Some(db) = self.attached_db() else {
+            return Ok(HashSet::new());
+        };
+        db.run(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT account_id FROM accounts WHERE circuit_broken = 1")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+        })
+        .await
+        .map_err(crate::pool_db::storage)
     }
 
     async fn acquire_inner(
@@ -229,7 +277,7 @@ impl ManagedPoolRouter {
         req.strategy = strategy_override
             .or_else(|| self.configured_strategy(&req.pool_id))
             .unwrap_or(req.strategy);
-        self.check_pool_breaker(&req.pool_id, job_id)?;
+        self.check_pool_breaker_async(&req.pool_id, job_id).await?;
 
         let mut attempts = 0u32;
         let mut resize_spins = 0u32;
@@ -241,7 +289,7 @@ impl ManagedPoolRouter {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id));
             }
 
-            let circuit_broken = self.circuit_broken_accounts()?;
+            let circuit_broken = self.circuit_broken_accounts_async().await?;
             let Some((endpoint_id, semaphore, mut permits_per_acquire)) =
                 self.select_endpoint(&req, preferred_endpoint_id, &circuit_broken)
             else {
@@ -288,20 +336,21 @@ impl ManagedPoolRouter {
                         Arc::ptr_eq(&state.semaphore, &semaphore) && state.is_available(&req, now)
                     })
                     .and_then(|state| {
+                        let generation = state.generation;
                         state
                             .accept_permit(permit)
-                            .map(|permit| (state.endpoint.clone(), permit))
+                            .map(|permit| (state.endpoint.clone(), generation, permit))
                     })
             };
 
-            let Some((endpoint, permit)) = lease else {
+            let Some((endpoint, acquired_generation, permit)) = lease else {
                 attempts = attempts.saturating_add(1);
                 continue;
             };
 
             // An ambiguous outcome or circuit-broken account may have arrived while this task waited.
-            self.check_pool_breaker(&req.pool_id, job_id)?;
-            let circuit_broken_after_wait = self.circuit_broken_accounts()?;
+            self.check_pool_breaker_async(&req.pool_id, job_id).await?;
+            let circuit_broken_after_wait = self.circuit_broken_accounts_async().await?;
             if endpoint_is_circuit_broken(&endpoint, &circuit_broken_after_wait) {
                 drop(permit);
                 attempts = attempts.saturating_add(1);
@@ -318,27 +367,57 @@ impl ManagedPoolRouter {
             let secret = match &self.inner.vault {
                 Some(_) if uses_host_auth && endpoint.credential_ref.trim().is_empty() => None,
                 Some(vault) => {
-                    let secret = vault
-                        .resolve(&endpoint.credential_ref)
-                        .await
-                        .map_err(|error| PoolError::Credential(error.to_string()))?;
-                    self.check_pool_breaker(&req.pool_id, job_id)?;
-                    let circuit_broken_after_vault = self.circuit_broken_accounts()?;
+                    let resolved = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            drop(permit);
+                            return Err(PoolError::Cancelled);
+                        }
+                        res = vault.resolve(&endpoint.credential_ref) => {
+                            res.map_err(|error| PoolError::Credential(error.to_string()))?
+                        }
+                    };
+                    if cancel.is_cancelled() {
+                        drop(permit);
+                        return Err(PoolError::Cancelled);
+                    }
+                    // Revalidate endpoint generation, semaphore identity, and availability
+                    // after vault I/O so stale credentials never bind to mutated endpoints.
+                    let still_valid = {
+                        let now = now_ms();
+                        let mut endpoints = lock(&self.inner.endpoints);
+                        for state in endpoints.iter_mut() {
+                            state.refresh(now);
+                        }
+                        endpoints
+                            .iter()
+                            .find(|state| state.endpoint.id == endpoint.id)
+                            .is_some_and(|state| {
+                                state.generation == acquired_generation
+                                    && Arc::ptr_eq(&state.semaphore, &semaphore)
+                                    && state.is_available(&req, now)
+                            })
+                    };
+                    if !still_valid {
+                        drop(permit);
+                        attempts = attempts.saturating_add(1);
+                        continue;
+                    }
+                    self.check_pool_breaker_async(&req.pool_id, job_id).await?;
+                    let circuit_broken_after_vault = self.circuit_broken_accounts_async().await?;
                     if endpoint_is_circuit_broken(&endpoint, &circuit_broken_after_vault) {
                         drop(permit);
                         attempts = attempts.saturating_add(1);
                         continue;
                     }
-                    secret
+                    resolved
                 }
                 None => None,
             };
 
-            return Ok(PoolLease {
-                endpoint,
-                secret,
-                permit,
-            });
+            return Ok(
+                PoolLease::new(endpoint, secret, permit).with_generation(acquired_generation)
+            );
         }
     }
 

@@ -23,7 +23,7 @@ pub use qa_gate::{
     QaCheckCode, QaDimensionScores, QaFailureReason, QaGateReport, QaRubricConfig, QaSeverity,
     QaVerdict, VideoQaMetrics, evaluate_qa_gate, evaluate_qa_gate_with_config,
 };
-pub use sqlite::{QaRun, SqliteScheduler, SqliteTicketStore};
+pub use sqlite::{QaRun, SchedulerDispatch, SqliteScheduler, SqliteTicketStore};
 pub use tickets::{
     AnalyticsCalibrationHandoff, Department, DeptTicket, HandoffEnvelope, HandoffKind,
     InMemoryTicketStore, QaReleaseHandoff, ResearchProposalHandoff, TicketError, TicketPriority,
