@@ -153,13 +153,18 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     Boolean(ws.selectedLayerId) ||
     Boolean(focusedSelection);
 
-  useEscapeLayer(5, hasSelection && !exportOpen && !voiceModalPath && !docModalNode, () => {
-    wsRef.current.selectNodes([]);
-    wsRef.current.setSelectedEdgeId(null);
-    wsRef.current.selectLayer(null);
-    if (focusedSelection) onFocusSelection(null);
-    return true;
-  });
+  useEscapeLayer(
+    5,
+    hasSelection && !exportOpen && !voiceModalPath && !docModalNode,
+    () => {
+      wsRef.current.selectNodes([]);
+      wsRef.current.setSelectedEdgeId(null);
+      wsRef.current.selectLayer(null);
+      if (focusedSelection) onFocusSelection(null);
+      return true;
+    },
+    'video-selection',
+  );
 
   useEffect(() => {
     if (shellNav) return;
@@ -483,6 +488,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
                 undoCount={ws.undoCount}
                 redoCount={ws.redoCount}
                 toast={ws.toast}
+                suppressActionBar={Boolean(exportOpen || voiceModalPath || docModalNode)}
                 onSelectNodes={ws.selectNodes}
                 onSelectEdge={ws.setSelectedEdgeId}
                 onViewportChange={ws.updateViewport}

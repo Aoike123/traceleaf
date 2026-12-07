@@ -6,6 +6,7 @@
  *   is active, mounts a clean contextual overlay panel above the stage; `Esc` (Tier 2)
  *   or clicking "返回工作区" closes the overlay directly back to the active employee viewport.
  */
+import { useLayoutEffect, useRef } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import {
   DefaultRegisteredStudioHost,
@@ -18,6 +19,7 @@ import {
   useShellNavigation,
 } from '../app/WorkbenchContext.tsx';
 import { useStudioDescriptor } from '../app/WorkspaceViewRegistry.tsx';
+import { syncInertState } from '../shell/popoverFocus.ts';
 import { AssetHubStage } from '../stages/assets/AssetHubStage.tsx';
 import { EnginesStage } from '../stages/engines/EnginesStage.tsx';
 import { OrgSwitchDrawer } from '../stages/org/OrgSwitchDrawer.tsx';
@@ -32,11 +34,44 @@ export function CenterStageRouter() {
   const session = useKernelSession();
   const { space, activeOverlay, setActiveOverlay } = nav;
   const { derived, actions } = session;
+  const studioHostRef = useRef<HTMLDivElement | null>(null);
+  const overlayRef = useRef<HTMLElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const prevOverlayRef = useRef<typeof activeOverlay>(null);
 
-  useEscapeLayer(2, Boolean(activeOverlay), () => {
-    setActiveOverlay(null);
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    Boolean(activeOverlay),
+    () => {
+      setActiveOverlay(null);
+      return true;
+    },
+    'plugin-overlay',
+  );
+
+  useLayoutEffect(() => {
+    syncInertState(studioHostRef.current, Boolean(activeOverlay));
+  }, [activeOverlay]);
+
+  useLayoutEffect(() => {
+    const prev = prevOverlayRef.current;
+    prevOverlayRef.current = activeOverlay;
+    if (activeOverlay && !prev) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      overlayRef.current?.focus({ preventScroll: true });
+    } else if (!activeOverlay && prev) {
+      const target = openerRef.current;
+      openerRef.current = null;
+      const active = document.activeElement;
+      const ownedByOverlay =
+        active === null ||
+        active.tagName === 'BODY' ||
+        Boolean(overlayRef.current?.contains(active));
+      if (ownedByOverlay && target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }, [activeOverlay]);
 
   const activePluginMeta = activeOverlay
     ? LEFT_PLUGIN_STACK.find((p) => p.id === activeOverlay) ?? null
@@ -55,17 +90,25 @@ export function CenterStageRouter() {
 
   return (
     <main className="center-stage">
-      {studioDescriptor ? (
-        studioDescriptor.renderCenterStage(stageProps)
-      ) : (
-        <DefaultRegisteredStudioHost {...stageProps} />
-      )}
+      <div
+        ref={studioHostRef}
+        className="center-stage-host"
+        aria-hidden={Boolean(activeOverlay)}
+      >
+        {studioDescriptor ? (
+          studioDescriptor.renderCenterStage(stageProps)
+        ) : (
+          <DefaultRegisteredStudioHost {...stageProps} />
+        )}
+      </div>
 
       {activeOverlay && (
         <section
+          ref={overlayRef}
           className="plugin-overlay-layer"
           role="dialog"
           aria-label={activePluginMeta?.labelZh ?? '工作台插件'}
+          tabIndex={-1}
         >
           <header className="plugin-overlay-head">
             <div className="plugin-overlay-crumb">

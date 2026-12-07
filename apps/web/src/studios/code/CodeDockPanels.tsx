@@ -209,12 +209,20 @@ export function CodeDockPanels({
                     )}
                   </div>
                 </div>
-                {!collapsed &&
-                  splitHunkLines(diff.hunk).map((line, i) => (
-                    <div className={`diff-line ${line.cls}`} key={i}>
-                      {line.text}
-                    </div>
-                  ))}
+                {!collapsed && (
+                  <div
+                    className="diff-lines-scroll"
+                    tabIndex={0}
+                    role="region"
+                    aria-label={`${diff.file_path} 差异`}
+                  >
+                    {splitHunkLines(diff.hunk).map((line, i) => (
+                      <div className={`diff-line ${line.cls}`} key={i}>
+                        {line.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -235,7 +243,7 @@ export function CodeDockPanels({
               关闭预览
             </button>
           </div>
-          <pre style={{ margin: 0, overflowX: 'auto' }}>{readPreview.content}</pre>
+          <pre tabIndex={0} style={{ margin: 0, overflowX: 'auto' }}>{readPreview.content}</pre>
         </div>
       )}
 

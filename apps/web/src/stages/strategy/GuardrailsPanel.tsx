@@ -39,6 +39,7 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
   const [customBaselineDraft, setCustomBaselineDraft] = useState<string | null>(null);
   const savedSettings = useRef<ExecutionGuardrails | null>(null);
   const pending = useRef<GuardrailsPatch[]>([]);
+  const composingRef = useRef(false);
   const syncNavRef = useRef(nav?.syncExecutionBaseline);
   syncNavRef.current = nav?.syncExecutionBaseline;
 
@@ -172,12 +173,25 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
                 step={1}
                 value={timeoutDraft ?? settings.timeout_seconds}
                 aria-invalid={invalidTimeout}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  composingRef.current = false;
+                }}
                 onChange={(event) => {
                   setTimeoutDraft(event.target.value);
                   setInvalidTimeout(false);
                 }}
-                onBlur={commitTimeout}
-                onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
+                onBlur={() => {
+                  if (!composingRef.current) commitTimeout();
+                }}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229 || composingRef.current) {
+                    return;
+                  }
+                  if (event.key === 'Enter') event.currentTarget.blur();
+                }}
               />
               {invalidTimeout && <small role="alert">请输入 30 至 7200 之间的整数</small>}
             </span>
@@ -236,9 +250,20 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
                       style={{ width: '100%' }}
                       placeholder="输入自定义执行基线说明…"
                       value={customBaselineDraft ?? parsedBaseline.customNote}
+                      onCompositionStart={() => {
+                        composingRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        composingRef.current = false;
+                      }}
                       onChange={(event) => setCustomBaselineDraft(event.target.value)}
-                      onBlur={commitCustomBaseline}
+                      onBlur={() => {
+                        if (!composingRef.current) commitCustomBaseline();
+                      }}
                       onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing || event.keyCode === 229 || composingRef.current) {
+                          return;
+                        }
                         if (event.key === 'Enter') event.currentTarget.blur();
                       }}
                     />

@@ -135,6 +135,13 @@
   display: flex;
   align-items: center;
 }
+.vw-dir-jog:focus-visible,
+.vw-dir-ruler:focus-visible,
+.vw-dir-clip:focus-visible,
+.vw-dir-clip-trim:focus-visible {
+  outline: 1.5px solid var(--vw-sel);
+  outline-offset: 1px;
+}
 
 .vw-dir-jog-track {
   position: relative;
@@ -371,7 +378,30 @@
 }
 
 .vw-dir-track.is-off {
-  opacity: 0.45;
+  background: repeating-linear-gradient(
+      -45deg,
+      transparent 0 6px,
+      rgba(255, 255, 255, 0.03) 6px 12px
+    ),
+    var(--vw-strip);
+  box-shadow: inset 3px 0 0 var(--vw-warn);
+}
+.vw-dir-track-status-badge {
+  position: sticky;
+  left: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: var(--vw-r-sm);
+  border: 1px solid rgba(229, 154, 56, 0.45);
+  background: var(--vw-panel);
+  color: var(--vw-sel-2);
+  font-size: 10.5px;
+  font-weight: 500;
+  pointer-events: none;
 }
 
 .vw-dir-clip {
@@ -381,13 +411,24 @@
   border-radius: var(--vw-r-sm);
   background: var(--vw-card);
   border: 1px solid rgba(255, 255, 255, 0.12);
+  overflow: visible;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  cursor: grab;
+  user-select: none;
+  transition: border-color var(--vw-dur-fast) var(--vw-ease);
+}
+.vw-dir-clip-inner {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border-radius: var(--vw-r-sm);
   overflow: hidden;
   display: flex;
   align-items: center;
   padding: 0 8px;
-  cursor: grab;
-  user-select: none;
-  transition: border-color var(--vw-dur-fast) var(--vw-ease);
 }
 .vw-dir-clip.is-dragging {
   cursor: grabbing;
@@ -415,16 +456,37 @@
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 7px;
+  width: 24px;
   cursor: ew-resize;
+  z-index: 3;
+}
+.vw-dir-clip-trim::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.24);
+  pointer-events: none;
+}
+.vw-dir-clip-trim:hover::after,
+.vw-dir-clip-trim:focus-visible::after {
+  background: var(--vw-sel);
 }
 
 .vw-dir-clip-trim.is-l {
-  left: 0;
+  left: -10px;
+}
+.vw-dir-clip-trim.is-l::after {
+  left: 10px;
 }
 
 .vw-dir-clip-trim.is-r {
-  right: 0;
+  right: -10px;
+}
+.vw-dir-clip-trim.is-r::after {
+  right: 10px;
 }
 
 .vw-dir-ph {
@@ -475,6 +537,21 @@
   }
   .vw-dir-tp-primary:active:not(:disabled) {
     transform: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .vw-cue-hint {
+    display: none;
+  }
+  .vw-dir-tlbar {
+    height: auto;
+    min-height: 32px;
+    padding: 4px 8px;
+    flex-wrap: wrap;
+  }
+  .vw-dir-heads {
+    width: 124px;
   }
 }
 

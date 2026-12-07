@@ -109,6 +109,10 @@ export function useVideoWorkspace({
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
 
+  const ctxRef = useRef(ctx);
+  ctxRef.current = ctx;
+  const ctxKey = JSON.stringify([ctx.studio_id, ctx.workspace_id, ctx.root_path, ctx.thread_id, ctx.role_id]);
+
   const toastTimerRef = useRef<number | null>(null);
   const saveKey = JSON.stringify([port.mode, ctx.workspace_id, ctx.root_path]);
   const saves = useMemo(() => getWorkspaceSaves(saveKey), [saveKey]);
@@ -127,7 +131,7 @@ export function useVideoWorkspace({
   const schedulePersistCanvas = useCallback(
     (doc: VideoCanvasDocument) => {
       const slot = saves.canvas;
-      slot.pending = { doc, write: (hash) => port.saveCanvas(ctx, doc, hash) };
+      slot.pending = { doc, write: (hash) => port.saveCanvas(ctxRef.current, doc, hash) };
       stopSaveTimer(slot);
       slot.timer = window.setTimeout(() => {
         void flushSave(slot)
@@ -150,7 +154,7 @@ export function useVideoWorkspace({
           });
       }, 280);
     },
-    [port, ctx, saves, showToast],
+    [port, saves, showToast],
   );
 
   const canvasActions = useCanvasDocumentActions({
@@ -189,9 +193,10 @@ export function useVideoWorkspace({
           showToast(message);
         }
       });
+      const activeCtx = ctxRef.current;
       const [nextScan, nextCanvas] = await Promise.all([
-        port.scanWorkspace(ctx),
-        port.readCanvas(ctx),
+        port.scanWorkspace(activeCtx),
+        port.readCanvas(activeCtx),
       ]);
       if (!isCurrent()) return;
       const currentCanvas = saves.canvas.pending?.doc ?? nextCanvas;
@@ -203,7 +208,7 @@ export function useVideoWorkspace({
       if (currentCanvas.rootComposition) {
         const path = currentCanvas.rootComposition;
         const slot = compositionSaveSlot(saves, path);
-        const compRes = await port.readComposition(ctx, path).catch(() => null);
+        const compRes = await port.readComposition(activeCtx, path).catch(() => null);
         if (!isCurrent()) return;
         if (compRes && !slot.pending) slot.hash = compRes.hash;
         const rootDoc = slot.pending?.doc ?? compRes?.doc;
@@ -219,7 +224,7 @@ export function useVideoWorkspace({
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [ctx, hydrateCanvas, port, resetHistory, saves, showToast]);
+  }, [ctxKey, hydrateCanvas, port, resetHistory, saves, showToast]);
 
   const reloadConflictedDocument = useCallback(async () => {
     if (!casConflict) return;
@@ -228,7 +233,7 @@ export function useVideoWorkspace({
         conflict: casConflict,
         saves,
         port,
-        ctx,
+        ctx: ctxRef.current,
       });
       if (mountedSavesRef.current !== saves) return;
       if (result.canvas) {
@@ -246,7 +251,7 @@ export function useVideoWorkspace({
     } catch (err) {
       showToast(err instanceof Error ? err.message : '重新加载冲突文档失败');
     }
-  }, [casConflict, ctx, hydrateCanvas, port, resetHistory, saves, showToast]);
+  }, [casConflict, hydrateCanvas, port, resetHistory, saves, showToast]);
 
   const compareConflictedDocument = useCallback(async () => {
     if (!casConflict) return;
@@ -254,7 +259,7 @@ export function useVideoWorkspace({
     try {
       if (casConflict.target === 'canvas') {
         const localDoc = saves.canvas.pending?.doc ?? canvas;
-        const serverDoc = await port.readCanvas(ctx);
+        const serverDoc = await port.readCanvas(ctxRef.current);
         const localSummary = localDoc
           ? `本地暂存：${localDoc.nodes.length} 节点 · ${localDoc.edges.length} 连线`
           : '本地暂存：空';
@@ -267,7 +272,7 @@ export function useVideoWorkspace({
       } else if (casConflict.path) {
         const path = casConflict.path;
         const localDoc = saves.compositions.get(path)?.pending?.doc ?? compositions[path];
-        const serverRes = await port.readComposition(ctx, path);
+        const serverRes = await port.readComposition(ctxRef.current, path);
         const localSummary = localDoc
           ? `本地暂存：${localDoc.layers.length} 图层 · ${localDoc.duration.toFixed(1)}s`
           : '本地暂存：空';
@@ -282,7 +287,7 @@ export function useVideoWorkspace({
       setCasConflict((prev) => (prev ? { ...prev, comparing: false } : prev));
       showToast(err instanceof Error ? err.message : '对比最新版本失败');
     }
-  }, [canvas, casConflict, compositions, ctx, port, saves, showToast]);
+  }, [canvas, casConflict, compositions, port, saves, showToast]);
 
   const saveConflictedCopy = useCallback(async () => {
     if (!casConflict) return;
@@ -294,7 +299,7 @@ export function useVideoWorkspace({
         if (!localDoc) return;
         const base = srcPath.replace(/\.composition\.json$/i, '');
         const copyPath = `${base}.conflict-${stamp}.composition.json`;
-        await port.saveComposition(ctx, copyPath, {
+        await port.saveComposition(ctxRef.current, copyPath, {
           ...localDoc,
           id: `${localDoc.id}_copy_${stamp}`,
           name: `${localDoc.name}（冲突副本）`,
@@ -305,7 +310,7 @@ export function useVideoWorkspace({
         const localDoc = saves.canvas.pending?.doc ?? canvas;
         if (!localDoc) return;
         const copyPath = `canvas.conflict-${stamp}.json`;
-        await port.writeFile(ctx, {
+        await port.writeFile(ctxRef.current, {
           path: copyPath,
           text: JSON.stringify(localDoc, null, 2),
           create_if_missing: true,
@@ -316,7 +321,7 @@ export function useVideoWorkspace({
     } catch (err) {
       showToast(err instanceof Error ? err.message : '另存冲突副本失败');
     }
-  }, [canvas, casConflict, compositions, ctx, port, reloadConflictedDocument, saves, showToast]);
+  }, [canvas, casConflict, compositions, port, reloadConflictedDocument, saves, showToast]);
 
   useEffect(() => {
     mountedSavesRef.current = saves;

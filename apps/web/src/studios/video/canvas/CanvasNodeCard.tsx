@@ -9,6 +9,8 @@ export interface CanvasNodeCardProps {
   selected: boolean;
   singleSelected: boolean;
   hovered: boolean;
+  isLinkSource?: boolean;
+  isLinkMode?: boolean;
   mediaUrl?: string;
   excerpt?: string;
   onMouseEnter: () => void;
@@ -19,6 +21,7 @@ export interface CanvasNodeCardProps {
   onContextMenu: (e: MouseEvent<HTMLDivElement>) => void;
   onResolveStale: () => void;
   onPortPointerDown: (e: PointerEvent<HTMLButtonElement>) => void;
+  onPortActivate?: () => void;
   onResizePointerDown: (e: PointerEvent<HTMLDivElement>, dir: HandleDir) => void;
 }
 
@@ -27,6 +30,8 @@ export function CanvasNodeCard({
   selected,
   singleSelected,
   hovered,
+  isLinkSource = false,
+  isLinkMode = false,
   mediaUrl,
   excerpt,
   onMouseEnter,
@@ -37,6 +42,7 @@ export function CanvasNodeCard({
   onContextMenu,
   onResolveStale,
   onPortPointerDown,
+  onPortActivate,
   onResizePointerDown,
 }: CanvasNodeCardProps) {
   const stale = node.freshness === 'stale';
@@ -101,16 +107,36 @@ export function CanvasNodeCard({
         <span className="vw-mono">{VIDEO_NODE_KIND_META[node.kind].label}</span>
       </div>
 
-      {(selected || hovered) && (
+      {(selected || hovered || isLinkSource || isLinkMode) && (
         <button
           type="button"
-          className="vw-port"
+          className={`vw-port${isLinkSource ? ' is-active' : ''}`}
           style={{ left: node.w, top: node.h / 2 }}
-          title="拖拽建立派生或参考连线"
-          aria-label={`从 ${node.label} 拉出连线`}
+          title={
+            isLinkSource
+              ? '已选为连线起点（再次点击取消）'
+              : isLinkMode
+                ? `点击连接到 ${node.label}`
+                : '拖拽或点击建立派生或参考连线'
+          }
+          aria-label={
+            isLinkSource
+              ? `取消从 ${node.label} 拉出连线`
+              : isLinkMode
+                ? `连接到 ${node.label}`
+                : `从 ${node.label} 拉出连线`
+          }
+          aria-pressed={isLinkSource}
           onPointerDown={onPortPointerDown}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              onPortActivate?.();
+            }
+          }}
         >
-          +
+          {isLinkMode && !isLinkSource ? '→' : '+'}
         </button>
       )}
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CanvasNode,
@@ -168,68 +168,72 @@ export function useDirectorBridgeSync({
   showToast,
 }: UseDirectorBridgeSyncParams) {
   const [compositionStates, setCompositionStates] = useState<Record<string, CompositionLoadState>>({});
+  const compositionsRef = useRef(compositions);
+  compositionsRef.current = compositions;
+  const ctxRef = useRef(ctx);
+  ctxRef.current = ctx;
+
+  const setCompLoadState = useCallback(
+    (path: string, next: CompositionLoadState) => {
+      setCompositionStates((prev) => {
+        const cur = prev[path];
+        if (cur && cur.status === next.status && cur.error === next.error) {
+          return prev;
+        }
+        return { ...prev, [path]: next };
+      });
+    },
+    [],
+  );
 
   const loadCompositionDoc = useCallback(
     async (path: string, force = false): Promise<CompositionDocument | null> => {
       const slot = compositionSaveSlot(saves, path);
       if (!force && slot.pending) {
-        setCompositionStates((prev) => ({
-          ...prev,
-          [path]: {
-            status:
-              slot.pending!.doc.layers.length === 0 && slot.pending!.doc.tracks.length === 0
-                ? 'empty'
-                : 'ready',
-          },
-        }));
+        setCompLoadState(path, {
+          status:
+            slot.pending!.doc.layers.length === 0 && slot.pending!.doc.tracks.length === 0
+              ? 'empty'
+              : 'ready',
+        });
         return slot.pending.doc;
       }
-      if (!force && compositions[path]) {
-        const doc = compositions[path]!;
-        setCompositionStates((prev) => ({
-          ...prev,
-          [path]: { status: doc.layers.length === 0 && doc.tracks.length === 0 ? 'empty' : 'ready' },
-        }));
-        return doc;
+      const cached = compositionsRef.current[path];
+      if (!force && cached) {
+        setCompLoadState(path, {
+          status: cached.layers.length === 0 && cached.tracks.length === 0 ? 'empty' : 'ready',
+        });
+        return cached;
       }
       const previousHash = slot.hash;
-      setCompositionStates((prev) => ({ ...prev, [path]: { status: 'loading' } }));
+      setCompLoadState(path, { status: 'loading' });
       try {
-        const res = await port.readComposition(ctx, path);
+        const res = await port.readComposition(ctxRef.current, path);
         if (mountedSavesRef.current !== saves) return null;
         if (!force && saves.compositions.get(path)?.pending) {
           const pendingDoc = saves.compositions.get(path)!.pending!.doc;
-          setCompositionStates((prev) => ({
-            ...prev,
-            [path]: {
-              status: pendingDoc.layers.length === 0 && pendingDoc.tracks.length === 0 ? 'empty' : 'ready',
-            },
-          }));
+          setCompLoadState(path, {
+            status: pendingDoc.layers.length === 0 && pendingDoc.tracks.length === 0 ? 'empty' : 'ready',
+          });
           return pendingDoc;
         }
         if (!force && slot.hash !== previousHash) return null;
         slot.hash = res.hash;
         setCompositions((prev) => ({ ...prev, [path]: res.doc }));
-        setCompositionStates((prev) => ({
-          ...prev,
-          [path]: {
-            status: res.doc.layers.length === 0 && res.doc.tracks.length === 0 ? 'empty' : 'ready',
-          },
-        }));
+        setCompLoadState(path, {
+          status: res.doc.layers.length === 0 && res.doc.tracks.length === 0 ? 'empty' : 'ready',
+        });
         return res.doc;
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : '读取合成文档失败';
         if (mountedSavesRef.current === saves) {
-          setCompositionStates((prev) => ({
-            ...prev,
-            [path]: { status: 'error', error: errorMsg },
-          }));
+          setCompLoadState(path, { status: 'error', error: errorMsg });
         }
         showToast(errorMsg);
         return null;
       }
     },
-    [compositions, ctx, mountedSavesRef, port, saves, setCompositions, showToast],
+    [mountedSavesRef, port, saves, setCompLoadState, setCompositions, showToast],
   );
 
   const flushCompositionSave = useCallback(

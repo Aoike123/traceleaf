@@ -3,7 +3,7 @@
  * across top-left plugins, departments/employees, video projects, git worktrees,
  * and workbench actions.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import {
@@ -34,11 +34,19 @@ export function CommandPalette() {
   const paletteRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const composingRef = useRef(false);
+  const listboxId = useId();
 
-  useEscapeLayer(2, nav.paletteOpen, () => {
-    nav.setPaletteOpen(false);
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    nav.paletteOpen,
+    () => {
+      if (composingRef.current) return true;
+      nav.setPaletteOpen(false);
+      return true;
+    },
+    'command-palette',
+  );
 
   useLayoutEffect(() => {
     if (nav.paletteOpen) {
@@ -47,7 +55,12 @@ export function CommandPalette() {
       setQuery('');
       setCursor(0);
       inputRef.current?.focus();
-    } else if (wasOpenRef.current) {
+    }
+  }, [nav.paletteOpen]);
+
+  // Passive effect runs after parent App.tsx layout effect removes `inert` from `.app-shell-root`.
+  useEffect(() => {
+    if (!nav.paletteOpen && wasOpenRef.current) {
       wasOpenRef.current = false;
       const target = prevFocusRef.current;
       prevFocusRef.current = null;
@@ -55,6 +68,7 @@ export function CommandPalette() {
       const focusOwnedByPalette =
         active === null ||
         active.tagName === 'BODY' ||
+        active.tagName === 'HTML' ||
         Boolean(paletteRef.current && paletteRef.current.contains(active));
       if (focusOwnedByPalette && target && target.isConnected) {
         target.focus();
@@ -245,6 +259,11 @@ export function CommandPalette() {
     cmd.run();
   };
 
+  const activeOptionId =
+    filtered.length > 0 && filtered[safeCursor]
+      ? `${listboxId}-opt-${safeCursor}`
+      : undefined;
+
   return (
     <div
       className="cmd-palette-backdrop"
@@ -285,13 +304,28 @@ export function CommandPalette() {
           <input
             ref={inputRef}
             className="cmd-palette-input"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={true}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
+            aria-label={t(nav.lang, 'titlebar.quickJump')}
             value={query}
             placeholder={t(nav.lang, 'palette.placeholder')}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
             onChange={(e) => {
               setQuery(e.target.value);
               setCursor(0);
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) {
+                return;
+              }
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setCursor((prev) =>
@@ -311,13 +345,19 @@ export function CommandPalette() {
           <span className="tb-kbd">Esc</span>
         </div>
 
-        <div className="cmd-palette-list" role="listbox">
+        <div
+          id={listboxId}
+          className="cmd-palette-list"
+          role="listbox"
+          aria-label={t(nav.lang, 'titlebar.quickJump')}
+        >
           {filtered.length === 0 ? (
             <div className="cmd-palette-empty">{t(nav.lang, 'palette.empty')}</div>
           ) : (
             filtered.map((cmd, idx) => (
               <button
                 key={cmd.id}
+                id={`${listboxId}-opt-${idx}`}
                 ref={(el) => {
                   optionRefs.current[idx] = el;
                 }}

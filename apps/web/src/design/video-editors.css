@@ -328,10 +328,21 @@
   position: absolute;
   right: 0;
   bottom: 0;
-  width: 14px;
-  height: 14px;
+  width: 24px;
+  height: 24px;
   cursor: nwse-resize;
-  opacity: 0.45;
+  opacity: 0.55;
+}
+.vw-floating-editor-resize::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 10px;
+  height: 10px;
+  border-right: 2px solid var(--vw-text-3);
+  border-bottom: 2px solid var(--vw-text-3);
+  pointer-events: none;
 }
 .vw-floating-editor-resize:hover {
   opacity: 1;

@@ -11,6 +11,10 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import { CheckIcon, ChevronIcon, CloseIcon } from '../../../shell/Icons.tsx';
 
 function getOrCreateOverlayRoot(): HTMLElement | null {
@@ -59,15 +63,27 @@ export function PortalDialog({
 }: PortalDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const scrimMouseDownRef = useRef(false);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  useEscapeLayer(
+    2,
+    open,
+    () => {
+      if (!busy) onClose();
+      return true;
+    },
+    'portal-dialog',
+  );
 
   useEffect(() => {
     if (!open) return;
-    const prevFocus = document.activeElement as HTMLElement | null;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const timer = window.setTimeout(() => {
       dialogRef.current?.focus();
     }, 0);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (!hasShellNav && e.key === 'Escape' && !busy) {
         e.stopPropagation();
         onClose();
       }
@@ -76,9 +92,11 @@ export function PortalDialog({
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKeyDown, true);
-      prevFocus?.focus?.();
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
     };
-  }, [open, busy, onClose]);
+  }, [open, busy, hasShellNav, onClose]);
 
   if (!open) return null;
 
@@ -168,11 +186,23 @@ export function PortalSelect<T extends string = string>({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
   const [pos, setPos] = useState<{ top: number; left: number; width: number }>({
     top: 0,
     left: 0,
     width: 160,
   });
+
+  useEscapeLayer(
+    2,
+    open,
+    () => {
+      setOpen(false);
+      triggerRef.current?.focus();
+      return true;
+    },
+    'portal-select',
+  );
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current) return;
@@ -199,7 +229,7 @@ export function PortalSelect<T extends string = string>({
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (!hasShellNav && e.key === 'Escape') {
         e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
@@ -211,7 +241,7 @@ export function PortalSelect<T extends string = string>({
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [open]);
+  }, [hasShellNav, open]);
 
   const active = options.find((o) => o.value === value) ?? options[0];
 
@@ -302,6 +332,17 @@ export function PortalPopover({
   children,
 }: PortalPopoverProps) {
   const popRef = useRef<HTMLDivElement | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  useEscapeLayer(
+    2,
+    open,
+    () => {
+      onClose();
+      return true;
+    },
+    'portal-popover',
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -310,7 +351,7 @@ export function PortalPopover({
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (!hasShellNav && e.key === 'Escape') {
         e.stopPropagation();
         onClose();
       }
@@ -321,7 +362,7 @@ export function PortalPopover({
       window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey, true);
     };
-  }, [open, onClose]);
+  }, [hasShellNav, open, onClose]);
 
   if (!open || !anchor) return null;
 

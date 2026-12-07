@@ -100,10 +100,15 @@ export function MultiTrackTimeline({
   const clipRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const activeGestureCleanupRef = useRef<(() => void) | null>(null);
 
-  useEscapeLayer(2, Boolean(tlMenu), () => {
-    setTlMenu(null);
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    Boolean(tlMenu),
+    () => {
+      setTlMenu(null);
+      return true;
+    },
+    'timeline-menu',
+  );
 
   useEffect(() => {
     return () => {
@@ -669,6 +674,11 @@ export function MultiTrackTimeline({
                   }}
                   onDrop={(e) => handleTrackDrop(e, track.id)}
                 >
+                  {(track.muted || track.hidden) && (
+                    <span className="vw-dir-track-status-badge">
+                      {track.muted && track.hidden ? '静音 · 隐藏' : track.muted ? '已静音' : '已隐藏'}
+                    </span>
+                  )}
                   {laneLayers.map((layer) => {
                     const src = layer.source ? doc.sources[layer.source] : undefined;
                     const kindClass =
@@ -682,6 +692,7 @@ export function MultiTrackTimeline({
                     const isSel = layer.id === selectedLayerId;
                     const left = layer.time.start * pxPerSec + RULER_LEAD_IN;
                     const width = Math.max(22, layer.time.duration * pxPerSec);
+                    const locked = Boolean(track.locked || layer.locked);
 
                     return (
                       <div
@@ -690,10 +701,31 @@ export function MultiTrackTimeline({
                           if (el) clipRefs.current.set(layer.id, el);
                           else clipRefs.current.delete(layer.id);
                         }}
+                        tabIndex={0}
+                        role="group"
+                        aria-label={`${layer.name} 片段（${layer.time.start.toFixed(1)}s - ${(layer.time.start + layer.time.duration).toFixed(1)}s）`}
                         className={`vw-dir-clip${kindClass}${isSel ? ' is-sel' : ''}`}
                         style={{ left, width }}
                         title={`${layer.name} (${layer.time.start.toFixed(1)}s - ${(layer.time.start + layer.time.duration).toFixed(1)}s)`}
                         onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onSelectLayer(layer);
+                          } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !locked) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const step = e.shiftKey ? 0.5 : 0.1;
+                            const delta = e.key === 'ArrowLeft' ? -step : step;
+                            const nextStart = Math.max(0, Number((layer.time.start + delta).toFixed(2)));
+                            onUpdateLayerTime(layer.id, {
+                              start: nextStart,
+                              duration: layer.time.duration,
+                              in: layer.time.in,
+                            });
+                          }
+                        }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
@@ -708,84 +740,132 @@ export function MultiTrackTimeline({
                           }
                         }}
                       >
-                        {(src?.kind === 'voice' || src?.kind === 'audio') && (
+                        <div className="vw-dir-clip-inner">
+                          {(src?.kind === 'voice' || src?.kind === 'audio') && (
+                            <div
+                              aria-hidden="true"
+                              style={{
+                                position: 'absolute',
+                                inset: '4px 6px',
+                                display: 'flex',
+                                alignItems: 'flex-end',
+                                gap: 2,
+                                opacity: 0.24,
+                                pointerEvents: 'none',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              {Array.from({ length: Math.min(36, Math.max(6, Math.floor(width / 6))) }).map(
+                                (_, bi) => (
+                                  <span
+                                    key={bi}
+                                    style={{
+                                      flex: '0 0 3px',
+                                      height: `${28 + ((bi * 19 + layer.id.charCodeAt(0)) % 68)}%`,
+                                      borderRadius: 'var(--vw-r-hair)',
+                                      background: 'var(--vw-ok)',
+                                    }}
+                                  />
+                                ),
+                              )}
+                            </div>
+                          )}
+                          {(src?.kind === 'video' || src?.kind === 'image' || src?.kind === 'composition') && (
+                            <div
+                              aria-hidden="true"
+                              style={{
+                                position: 'absolute',
+                                inset: 0,
+                                backgroundImage:
+                                  'repeating-linear-gradient(90deg, transparent 0 22px, rgba(255,255,255,0.06) 22px 23px)',
+                                pointerEvents: 'none',
+                              }}
+                            />
+                          )}
                           <div
-                            aria-hidden="true"
                             style={{
-                              position: 'absolute',
-                              inset: '4px 6px',
+                              position: 'relative',
+                              zIndex: 1,
+                              flex: 1,
+                              minWidth: 0,
                               display: 'flex',
-                              alignItems: 'flex-end',
-                              gap: 2,
-                              opacity: 0.24,
-                              pointerEvents: 'none',
-                              overflow: 'hidden',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 6,
                             }}
                           >
-                            {Array.from({ length: Math.min(36, Math.max(6, Math.floor(width / 6))) }).map(
-                              (_, bi) => (
-                                <span
-                                  key={bi}
-                                  style={{
-                                    flex: '0 0 3px',
-                                    height: `${28 + ((bi * 19 + layer.id.charCodeAt(0)) % 68)}%`,
-                                    borderRadius: 'var(--vw-r-hair)',
-                                    background: 'var(--vw-ok)',
-                                  }}
-                                />
-                              ),
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                color: 'var(--vw-text)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {layer.name}
+                            </span>
+                            {width > 76 && (
+                              <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-2)' }}>
+                                {layer.time.duration.toFixed(1)}s
+                              </span>
                             )}
                           </div>
-                        )}
-                        {(src?.kind === 'video' || src?.kind === 'image' || src?.kind === 'composition') && (
-                          <div
-                            aria-hidden="true"
-                            style={{
-                              position: 'absolute',
-                              inset: 0,
-                              backgroundImage:
-                                'repeating-linear-gradient(90deg, transparent 0 22px, rgba(255,255,255,0.06) 22px 23px)',
-                              pointerEvents: 'none',
-                            }}
-                          />
-                        )}
-                        <div
-                          className="vw-dir-clip-trim is-l"
-                          onPointerDown={(e) => handleTrimDown(e, layer, 'left', track)}
-                        />
-                        <div
-                          style={{
-                            position: 'relative',
-                            zIndex: 1,
-                            flex: 1,
-                            minWidth: 0,
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 6,
-                          }}
-                        >
-                          <span
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: 500,
-                              color: 'var(--vw-text)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {layer.name}
-                          </span>
-                          {width > 76 && (
-                            <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
-                              {layer.time.duration.toFixed(1)}s
-                            </span>
-                          )}
                         </div>
                         <div
+                          className="vw-dir-clip-trim is-l"
+                          tabIndex={0}
+                          role="slider"
+                          aria-label={`${layer.name} 左修剪入点`}
+                          aria-valuemin={0}
+                          aria-valuemax={Number((layer.time.start + layer.time.duration - 0.3).toFixed(2))}
+                          aria-valuenow={Number(layer.time.start.toFixed(2))}
+                          aria-valuetext={`${layer.time.start.toFixed(2)}s`}
+                          onPointerDown={(e) => handleTrimDown(e, layer, 'left', track)}
+                          onKeyDown={(e) => {
+                            if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || locked) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const stepSec = e.shiftKey ? 0.5 : 0.1;
+                            const deltaSec = e.key === 'ArrowLeft' ? -stepSec : stepSec;
+                            const preview = computeClipTrimPreview({
+                              side: 'left',
+                              origStart: layer.time.start,
+                              origDuration: layer.time.duration,
+                              origIn: layer.time.in ?? 0,
+                              deltaX: deltaSec * pxPerSec,
+                              pxPerSec,
+                            });
+                            onUpdateLayerTime(layer.id, preview.committedTime);
+                          }}
+                        />
+                        <div
                           className="vw-dir-clip-trim is-r"
+                          tabIndex={0}
+                          role="slider"
+                          aria-label={`${layer.name} 右修剪出点`}
+                          aria-valuemin={0.3}
+                          aria-valuemax={Math.max(doc.duration, layer.time.duration + 30)}
+                          aria-valuenow={Number(layer.time.duration.toFixed(2))}
+                          aria-valuetext={`${layer.time.duration.toFixed(2)}s`}
                           onPointerDown={(e) => handleTrimDown(e, layer, 'right', track)}
+                          onKeyDown={(e) => {
+                            if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || locked) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const stepSec = e.shiftKey ? 0.5 : 0.1;
+                            const deltaSec = e.key === 'ArrowLeft' ? -stepSec : stepSec;
+                            const preview = computeClipTrimPreview({
+                              side: 'right',
+                              origStart: layer.time.start,
+                              origDuration: layer.time.duration,
+                              origIn: layer.time.in ?? 0,
+                              deltaX: deltaSec * pxPerSec,
+                              pxPerSec,
+                            });
+                            onUpdateLayerTime(layer.id, preview.committedTime);
+                          }}
                         />
                       </div>
                     );

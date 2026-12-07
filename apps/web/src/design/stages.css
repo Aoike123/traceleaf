@@ -1093,7 +1093,7 @@ button.attribution-pill {
 .org-emp-persona {
   margin: 2px 0 0;
   font-size: 11.5px;
-  color: var(--muted);
+  color: var(--dim);
 }
 .org-emp-actions {
   display: flex;

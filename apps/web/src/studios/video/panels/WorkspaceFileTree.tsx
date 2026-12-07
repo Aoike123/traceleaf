@@ -5,6 +5,10 @@
  */
 import { useMemo, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import type {
   VideoNodeKind,
   WorkspaceFileEntry,
@@ -111,6 +115,21 @@ export function WorkspaceFileTree({
   const [moveTargetPath, setMoveTargetPath] = useState('');
   const [audition, setAudition] = useState<{ path: string; url?: string; message?: string } | null>(null);
   const auditionRequest = useRef(0);
+  const composingRef = useRef(false);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  useEscapeLayer(
+    3,
+    Boolean(renamingPath || createMode || movingPath),
+    () => {
+      if (composingRef.current) return true;
+      if (renamingPath) setRenamingPath(null);
+      else if (movingPath) setMovingPath(null);
+      else if (createMode) setCreateMode(null);
+      return true;
+    },
+    'inline-rename',
+  );
 
   const activeFiles = useMemo(() => files.filter((f) => !f.trashed), [files]);
   const trashedFiles = useMemo(() => files.filter((f) => !!f.trashed), [files]);
@@ -359,13 +378,23 @@ export function WorkspaceFileTree({
               <input
                 type="text"
                 className="vw-input"
-                style={{ flex: 1, height: 24, fontSize: 11 }}
+                style={{ flex: 1, minHeight: 24, height: 24, fontSize: 11 }}
                 value={newFileName}
                 placeholder={createMode === 'folder' ? '输入文件夹路径…' : '输入文稿路径…'}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  composingRef.current = false;
+                }}
                 onChange={(e) => setNewFileName(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) return;
                   if (e.key === 'Enter') void handleCreateSubmit();
-                  if (e.key === 'Escape') setCreateMode(null);
+                  if (!hasShellNav && e.key === 'Escape') {
+                    e.stopPropagation();
+                    setCreateMode(null);
+                  }
                 }}
               />
               <button
@@ -389,12 +418,22 @@ export function WorkspaceFileTree({
                   type="text"
                   className="vw-input"
                   autoFocus
-                  style={{ flex: 1, height: 24, fontSize: 11 }}
+                  style={{ flex: 1, minHeight: 24, height: 24, fontSize: 11 }}
                   value={moveTargetPath}
+                  onCompositionStart={() => {
+                    composingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    composingRef.current = false;
+                  }}
                   onChange={(e) => setMoveTargetPath(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) return;
                     if (e.key === 'Enter') void handleMoveSubmit();
-                    if (e.key === 'Escape') setMovingPath(null);
+                    if (!hasShellNav && e.key === 'Escape') {
+                      e.stopPropagation();
+                      setMovingPath(null);
+                    }
                   }}
                 />
                 <button
@@ -436,6 +475,8 @@ export function WorkspaceFileTree({
                     if (!entry.dir) onOpenFile(entry);
                   }}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) return;
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'F2' && !entry.dir) {
                       e.preventDefault();
                       startRename(entry);
@@ -460,15 +501,31 @@ export function WorkspaceFileTree({
                     <input
                       type="text"
                       className="vw-input"
+                      aria-label="重命名文件"
                       autoFocus
-                      style={{ flex: 1, height: 22, fontSize: 11, padding: '0 4px' }}
+                      style={{ flex: 1, minHeight: 24, height: 24, fontSize: 11, padding: '0 4px' }}
                       value={renameDraft}
+                      onCompositionStart={() => {
+                        composingRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        composingRef.current = false;
+                      }}
                       onChange={(e) => setRenameDraft(e.target.value)}
-                      onBlur={() => void commitRename(entry)}
+                      onBlur={() => {
+                        if (!composingRef.current) void commitRename(entry);
+                      }}
                       onKeyDown={(e) => {
-                        e.stopPropagation();
-                        if (e.key === 'Enter') void commitRename(entry);
-                        if (e.key === 'Escape') setRenamingPath(null);
+                        if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) {
+                          return;
+                        }
+                        if (e.key === 'Enter') {
+                          e.stopPropagation();
+                          void commitRename(entry);
+                        } else if (!hasShellNav && e.key === 'Escape') {
+                          e.stopPropagation();
+                          setRenamingPath(null);
+                        }
                       }}
                     />
                   ) : (

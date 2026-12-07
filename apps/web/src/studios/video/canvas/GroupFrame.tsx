@@ -2,7 +2,11 @@
  * Canvas Group Frame: bounds member nodes, supports collapse/expand, inline rename,
  * and workflow status badge.
  */
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { CanvasGroup, CanvasNode } from '../../../contracts/video-studio.ts';
 
 export interface GroupFrameProps {
@@ -45,7 +49,20 @@ export function GroupFrame({
 }: GroupFrameProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(group.label);
+  const composingRef = useRef(false);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
   const bounds = computeGroupBounds(members);
+
+  useEscapeLayer(
+    3,
+    editing,
+    () => {
+      if (composingRef.current) return true;
+      setEditing(false);
+      return true;
+    },
+    'group-rename',
+  );
 
   const dotColor =
     group.state === 'passed'
@@ -82,20 +99,33 @@ export function GroupFrame({
             <input
               type="text"
               className="vw-input"
+              aria-label="重命名分组"
               autoFocus
-              style={{ height: 20, width: 120, fontSize: 11, padding: '0 4px' }}
+              style={{ minHeight: 24, height: 24, width: 120, fontSize: 11, padding: '0 4px' }}
               value={draft}
               onClick={(e) => e.stopPropagation()}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+              }}
               onChange={(e) => setDraft(e.target.value)}
               onBlur={() => {
+                if (composingRef.current) return;
                 setEditing(false);
                 onRename(group.id, draft);
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) {
+                  return;
+                }
                 if (e.key === 'Enter') {
+                  e.stopPropagation();
                   setEditing(false);
                   onRename(group.id, draft);
-                } else if (e.key === 'Escape') {
+                } else if (!hasShellNav && e.key === 'Escape') {
+                  e.stopPropagation();
                   setEditing(false);
                 }
               }}

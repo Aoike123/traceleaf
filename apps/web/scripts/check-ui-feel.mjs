@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 /**
  * Automated UI Feel & Constitution Guardrail Checker (`apps/web/src` `.ts/.tsx/.css/.js`).
- * Fails fast on hardcoded hexes outside `design/tokens.css`, forbidden layout transitions,
- * raw `<select>` / `<dialog>` controls, `invokeKernel` / `__TAURI_INTERNALS__` boundary leaks,
- * duplicate `.vw-topbar`, `border-left: [234]px`, `text-transform: uppercase`, or light-theme leaks.
+ * Uses a CSS tokenizer + AST parser for rules, shorthand transitions, and `@keyframes`
+ * alongside TS/TSX inline style and boundary checks.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,6 +19,564 @@ const ALLOW_TELEMETRY_BLUE_FILES = new Set([
   'lib/workspace-fixtures/quota-fixtures.ts',
 ]);
 
+const HEX_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?![0-9a-fA-F_-])/g;
+
+export const FORBIDDEN_LAYOUT_PROPS = new Set([
+  'all',
+  'width',
+  'height',
+  'min-width',
+  'max-width',
+  'min-height',
+  'max-height',
+  'left',
+  'right',
+  'top',
+  'bottom',
+  'inset',
+  'inset-inline',
+  'inset-block',
+  'inset-inline-start',
+  'inset-inline-end',
+  'inset-block-start',
+  'inset-block-end',
+  'margin',
+  'margin-top',
+  'margin-right',
+  'margin-bottom',
+  'margin-left',
+  'margin-inline',
+  'margin-block',
+  'padding',
+  'padding-top',
+  'padding-right',
+  'padding-bottom',
+  'padding-left',
+  'padding-inline',
+  'padding-block',
+  'gap',
+  'row-gap',
+  'column-gap',
+  'grid-gap',
+  'grid-row-gap',
+  'grid-column-gap',
+  'grid-template',
+  'grid-template-columns',
+  'grid-template-rows',
+  'grid-template-areas',
+  'flex-basis',
+  'font-size',
+  'border-width',
+]);
+
+export function isForbiddenLayoutProp(propName) {
+  const lower = propName.trim().toLowerCase();
+  if (!lower) return false;
+  if (FORBIDDEN_LAYOUT_PROPS.has(lower)) return true;
+  return /^grid-template-[a-z-]+$/.test(lower);
+}
+
+function decodeCssEscapes(str) {
+  return str.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n])/g, (_, hex, ch) => {
+    if (ch) return ch;
+    const cp = Number.parseInt(hex, 16);
+    return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+  });
+}
+
+function stripCommentsPreserveLines(content, ext) {
+  const withoutBlockComments = content.replace(/\/\*[\s\S]*?\*\//g, (match) =>
+    match.replace(/[^\r\n]/g, ' '),
+  );
+  if (ext === '.css') {
+    return withoutBlockComments;
+  }
+  return withoutBlockComments
+    .split(/\r?\n/)
+    .map((line) =>
+      line.replace(/(^|\s)\/\/.*$/, (m, prefix) => prefix + ' '.repeat(m.length - prefix.length)),
+    )
+    .join('\n');
+}
+
+function tokenizeCss(css) {
+  const tokens = [];
+  let i = 0;
+  let line = 1;
+  const len = css.length;
+
+  while (i < len) {
+    const ch = css[i];
+    if (ch === '\n') {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      const start = i;
+      i += 2;
+      while (i < len && !(css[i] === '*' && css[i + 1] === '/')) {
+        if (css[i] === '\n') line += 1;
+        i += 1;
+      }
+      i = Math.min(len, i + 2);
+      void start;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const startLine = line;
+      let val = ch;
+      i += 1;
+      while (i < len) {
+        const c = css[i];
+        val += c;
+        if (c === '\n') line += 1;
+        if (c === '\\' && i + 1 < len) {
+          i += 1;
+          val += css[i];
+          if (css[i] === '\n') line += 1;
+          i += 1;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      tokens.push({ type: 'string', value: val, line: startLine });
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === ':' || ch === ';' || ch === ',' || ch === '(' || ch === ')') {
+      tokens.push({ type: ch, value: ch, line });
+      i += 1;
+      continue;
+    }
+    if (ch === '@') {
+      const startLine = line;
+      let raw = '@';
+      i += 1;
+      while (i < len && !/[\s{};:,()"']/.test(css[i])) {
+        raw += css[i];
+        i += 1;
+      }
+      tokens.push({
+        type: 'at',
+        value: `@${decodeCssEscapes(raw.slice(1)).toLowerCase()}`,
+        line: startLine,
+      });
+      continue;
+    }
+
+    const startLine = line;
+    let raw = '';
+    while (i < len && !/[\s{};:,()"']/.test(css[i])) {
+      if (css[i] === '\\' && i + 1 < len) {
+        if (/[0-9a-fA-F]/.test(css[i + 1])) {
+          let hex = '\\';
+          i += 1;
+          let count = 0;
+          while (i < len && count < 6 && /[0-9a-fA-F]/.test(css[i])) {
+            hex += css[i];
+            i += 1;
+            count += 1;
+          }
+          if (i < len && /[ \t\r\n\f]/.test(css[i])) {
+            if (css[i] === '\n') line += 1;
+            hex += css[i];
+            i += 1;
+          }
+          raw += hex;
+        } else {
+          raw += css[i] + css[i + 1];
+          if (css[i + 1] === '\n') line += 1;
+          i += 2;
+        }
+      } else {
+        raw += css[i];
+        i += 1;
+      }
+    }
+    if (raw) {
+      tokens.push({ type: 'word', value: decodeCssEscapes(raw), line: startLine });
+    }
+  }
+  return tokens;
+}
+
+function tokensToString(tokens) {
+  return tokens.map((t) => t.value).join(' ');
+}
+
+function parseCssBlock(tokens, startIdx) {
+  const rules = [];
+  const declarations = [];
+  let i = startIdx;
+
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.type === '}') {
+      return { rules, declarations, nextIdx: i + 1 };
+    }
+
+    if (tok.type === 'at') {
+      const atName = tok.value.slice(1).toLowerCase();
+      const atLine = tok.line;
+      const prelude = [];
+      let parenDepth = 0;
+      i += 1;
+      while (i < tokens.length) {
+        const cur = tokens[i];
+        if (cur.type === '(') parenDepth += 1;
+        else if (cur.type === ')' && parenDepth > 0) parenDepth -= 1;
+        else if (parenDepth === 0 && (cur.type === ';' || cur.type === '{' || cur.type === '}')) {
+          break;
+        }
+        prelude.push(cur);
+        i += 1;
+      }
+      if (i < tokens.length && tokens[i].type === ';') {
+        i += 1;
+        rules.push({ type: 'at-rule', name: atName, prelude: tokensToString(prelude), line: atLine, rules: [], declarations: [] });
+        continue;
+      }
+      if (i < tokens.length && tokens[i].type === '{') {
+        const body = parseCssBlock(tokens, i + 1);
+        i = body.nextIdx;
+        rules.push({
+          type: 'at-rule',
+          name: atName,
+          prelude: tokensToString(prelude),
+          line: atLine,
+          rules: body.rules,
+          declarations: body.declarations,
+        });
+        continue;
+      }
+      continue;
+    }
+
+    // Collect until ';', '{', or '}' at parenDepth === 0
+    const segment = [];
+    let parenDepth = 0;
+    const segLine = tok.line;
+    while (i < tokens.length) {
+      const cur = tokens[i];
+      if (cur.type === '(') parenDepth += 1;
+      else if (cur.type === ')' && parenDepth > 0) parenDepth -= 1;
+      else if (parenDepth === 0 && (cur.type === ';' || cur.type === '{' || cur.type === '}')) {
+        break;
+      }
+      segment.push(cur);
+      i += 1;
+    }
+
+    if (i < tokens.length && tokens[i].type === '{') {
+      const body = parseCssBlock(tokens, i + 1);
+      i = body.nextIdx;
+      rules.push({
+        type: 'rule',
+        selector: tokensToString(segment),
+        line: segLine,
+        rules: body.rules,
+        declarations: body.declarations,
+      });
+      continue;
+    }
+
+    // Declaration (terminated by ';' or '}')
+    const colonIdx = segment.findIndex((t) => t.type === ':');
+    if (colonIdx > 0) {
+      const prop = decodeCssEscapes(
+        segment
+          .slice(0, colonIdx)
+          .map((t) => t.value)
+          .join(''),
+      )
+        .trim()
+        .toLowerCase();
+      const valueTokens = segment.slice(colonIdx + 1);
+      declarations.push({
+        prop,
+        valueTokens,
+        value: tokensToString(valueTokens),
+        line: segLine,
+      });
+    }
+
+    if (i < tokens.length && tokens[i].type === ';') {
+      i += 1;
+    }
+  }
+
+  return { rules, declarations, nextIdx: i };
+}
+
+export function parseCssAst(css) {
+  const tokens = tokenizeCss(css);
+  return parseCssBlock(tokens, 0);
+}
+
+const TIMING_KEYWORDS = new Set([
+  'ease',
+  'ease-in',
+  'ease-out',
+  'ease-in-out',
+  'linear',
+  'step-start',
+  'step-end',
+  'normal',
+  'allow-discrete',
+]);
+const GLOBAL_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
+const TIME_VALUE_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:ms|s)?$/i;
+
+function splitTopLevelCommas(tokens) {
+  const groups = [];
+  let current = [];
+  let depth = 0;
+  for (const tok of tokens) {
+    if (tok.type === '(') depth += 1;
+    else if (tok.type === ')' && depth > 0) depth -= 1;
+    if (depth === 0 && tok.type === ',') {
+      groups.push(current);
+      current = [];
+    } else {
+      current.push(tok);
+    }
+  }
+  groups.push(current);
+  return groups;
+}
+
+function analyzeTransitionLayers(valueTokens, rawValueText) {
+  const issues = [];
+  const layers = splitTopLevelCommas(valueTokens);
+  for (const layer of layers) {
+    if (layer.length === 0) continue;
+    let depth = 0;
+    const words = [];
+    for (let idx = 0; idx < layer.length; idx += 1) {
+      const tok = layer[idx];
+      if (tok.type === '(') {
+        depth += 1;
+        continue;
+      }
+      if (tok.type === ')' && depth > 0) {
+        depth -= 1;
+        continue;
+      }
+      if (depth > 0) continue;
+      if (tok.type !== 'word') continue;
+      const val = tok.value.toLowerCase();
+      if (val === '!important') continue;
+      // Skip function names immediately followed by '('
+      if (layer[idx + 1]?.type === '(') continue;
+      words.push(val);
+    }
+
+    if (words.length === 0) continue;
+    if (words.length === 1 && (words[0] === 'none' || GLOBAL_KEYWORDS.has(words[0]))) {
+      continue;
+    }
+
+    const propCandidates = words.filter(
+      (w) =>
+        !TIME_VALUE_RE.test(w) &&
+        !TIMING_KEYWORDS.has(w) &&
+        !GLOBAL_KEYWORDS.has(w) &&
+        !w.startsWith('--'),
+    );
+
+    if (propCandidates.length === 0) {
+      issues.push(
+        `shorthand transition defaults to 'all' (${rawValueText})`,
+      );
+      continue;
+    }
+
+    for (const prop of propCandidates) {
+      if (prop === 'none') continue;
+      if (isForbiddenLayoutProp(prop)) {
+        issues.push(`forbidden layout transition '${prop}' (${rawValueText})`);
+      }
+    }
+  }
+  return issues;
+}
+
+function analyzeTransitionValueString(rawStr) {
+  const tokens = tokenizeCss(rawStr);
+  return analyzeTransitionLayers(tokens, rawStr.trim());
+}
+
+function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
+  const inKf =
+    insideKeyframes ||
+    (node.type === 'at-rule' && /keyframes$/i.test(node.name));
+
+  for (const decl of node.declarations ?? []) {
+    if (inKf) {
+      if (decl.prop !== 'all' && isForbiddenLayoutProp(decl.prop)) {
+        violations.push(
+          `${relPath}:${decl.line}: forbidden layout property '${decl.prop}' in @keyframes`,
+        );
+      }
+    }
+
+    if (decl.prop === 'transition') {
+      for (const issue of analyzeTransitionLayers(decl.valueTokens, decl.value)) {
+        violations.push(`${relPath}:${decl.line}: ${issue}`);
+      }
+    } else if (decl.prop === 'transition-property') {
+      const items = splitTopLevelCommas(decl.valueTokens);
+      for (const item of items) {
+        const propNames = item
+          .filter((t) => t.type === 'word' && t.value.toLowerCase() !== '!important')
+          .map((t) => t.value.toLowerCase());
+        for (const p of propNames) {
+          if (isForbiddenLayoutProp(p)) {
+            violations.push(
+              `${relPath}:${decl.line}: forbidden transition-property '${p}' (${decl.value})`,
+            );
+          }
+        }
+      }
+    } else if (decl.prop === 'text-transform') {
+      if (/\buppercase\b/i.test(decl.value)) {
+        violations.push(`${relPath}:${decl.line}: forbidden text-transform: uppercase -> ${decl.value}`);
+      }
+    } else if (decl.prop === 'border-left') {
+      if (/^[234]px\b/i.test(decl.value.trim())) {
+        violations.push(
+          `${relPath}:${decl.line}: forbidden single-sided accent stripe (border-left) -> ${decl.value}`,
+        );
+      }
+    }
+  }
+
+  for (const child of node.rules ?? []) {
+    checkCssAstNode(child, relPath, violations, inKf);
+  }
+}
+
+export function lintUiFeelContent({ relPath, content }) {
+  const normalizedRel = relPath.split(path.sep).join('/');
+  const ext = path.extname(normalizedRel);
+  const stripped = stripCommentsPreserveLines(content, ext);
+  const lines = stripped.split(/\r?\n/);
+  const violations = [];
+
+  if (ext === '.css') {
+    const ast = parseCssAst(stripped);
+    checkCssAstNode(ast, normalizedRel, violations, false);
+  }
+
+  lines.forEach((line, idx) => {
+    const lineNo = idx + 1;
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    // 1. Hardcoded hexes outside design/tokens.css (and strict #4c8df6 telemetry allowlist)
+    if (!ALLOW_HEX_TOKEN_FILES.has(normalizedRel)) {
+      const hexMatches = line.match(HEX_RE);
+      if (hexMatches) {
+        for (const hex of hexMatches) {
+          const isAllowedBlue =
+            hex.toLowerCase() === '#4c8df6' && ALLOW_TELEMETRY_BLUE_FILES.has(normalizedRel);
+          if (!isAllowedBlue) {
+            violations.push(
+              `${normalizedRel}:${lineNo}: hardcoded hex ${hex} forbidden outside design/tokens.css -> ${trimmed}`,
+            );
+          }
+        }
+      }
+    }
+
+    // 2. Forbidden light theme / uppercase / border-left accent stripes (inline TS/TSX too)
+    if (
+      /light-dark\(/i.test(line) ||
+      /data-theme\s*=\s*['"]light['"]/i.test(line) ||
+      /data-color-scheme\s*=\s*['"]light['"]/i.test(line)
+    ) {
+      violations.push(`${normalizedRel}:${lineNo}: forbidden light theme token -> ${trimmed}`);
+    }
+
+    if (ext !== '.css') {
+      if (/\bborder-left\s*:\s*[234]px\b/i.test(line)) {
+        violations.push(
+          `${normalizedRel}:${lineNo}: forbidden single-sided accent stripe (border-left) -> ${trimmed}`,
+        );
+      }
+      if (/\btext-transform\s*:\s*uppercase\b/i.test(line)) {
+        violations.push(
+          `${normalizedRel}:${lineNo}: forbidden text-transform: uppercase -> ${trimmed}`,
+        );
+      }
+    }
+
+    // 3. IPC boundary enforcement: zero invokeKernel / __TAURI_INTERNALS__ outside lib/bridge/
+    if (!normalizedRel.startsWith('lib/bridge/')) {
+      if (/\binvokeKernel\b/.test(line) || /__TAURI_INTERNALS__/.test(line)) {
+        violations.push(
+          `${normalizedRel}:${lineNo}: invokeKernel / __TAURI_INTERNALS__ forbidden outside lib/bridge/ -> ${trimmed}`,
+        );
+      }
+    }
+
+    // 4. Legacy shims / removed stages
+    if (
+      /\/vw-api\/|@deepseek-ai\/|\bBrowserTakeoverStage\b|\bRolesStage\b|\bCleanupStage\b|\bCeoInboxStage\b|stages\/ceo\b/.test(
+        line,
+      )
+    ) {
+      violations.push(`${normalizedRel}:${lineNo}: forbidden legacy shim/stage reference -> ${trimmed}`);
+    }
+
+    // 5. Inline transitions & forbidden native controls in JS/TS/TSX
+    if (ext !== '.css') {
+      const tsTransProp = line.match(/\btransitionProperty\s*:\s*['"`]([^'"`]+)['"`]/i);
+      if (tsTransProp) {
+        for (const p of tsTransProp[1].split(',').map((s) => s.trim().toLowerCase())) {
+          if (isForbiddenLayoutProp(p)) {
+            violations.push(
+              `${normalizedRel}:${lineNo}: forbidden inline transitionProperty (${p})`,
+            );
+          }
+        }
+      }
+
+      const tsTrans = line.match(/\btransition\s*:\s*['"`]([^'"`]+)['"`]/i);
+      if (tsTrans) {
+        for (const issue of analyzeTransitionValueString(tsTrans[1])) {
+          violations.push(`${normalizedRel}:${lineNo}: inline ${issue}`);
+        }
+      }
+
+      if (/<select(?:\s|>|\/|$)/i.test(line)) {
+        violations.push(
+          `${normalizedRel}:${lineNo}: raw <select> forbidden on D65 surfaces -> use DarkroomSelect`,
+        );
+      }
+      if (/<dialog(?:\s|>|\/|$)/i.test(line)) {
+        violations.push(
+          `${normalizedRel}:${lineNo}: raw <dialog> forbidden on D65 surfaces -> use Portal modal`,
+        );
+      }
+    }
+
+    if (ext === '.tsx') {
+      if (/className\s*=\s*['"`][^'"`]*\bvw-topbar(?=['"`\s])/.test(line)) {
+        violations.push(`${normalizedRel}:${lineNo}: duplicate .vw-topbar forbidden -> use unified TitleBar`);
+      }
+    }
+  });
+
+  return violations;
+}
+
 function walkFiles(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -33,136 +590,28 @@ function walkFiles(dir) {
   return out;
 }
 
-/**
- * Replaces comments with spaces while preserving newline characters so line numbers remain exact.
- */
-function stripCommentsPreserveLines(content, ext) {
-  const withoutBlockComments = content.replace(/\/\*[\s\S]*?\*\//g, (match) =>
-    match.replace(/[^\r\n]/g, ' '),
-  );
-  if (ext === '.css') {
-    return withoutBlockComments;
+export function runCheckUiFeel(srcRoot = SRC_ROOT) {
+  const allViolations = [];
+  for (const absPath of walkFiles(srcRoot)) {
+    const relPath = path.relative(srcRoot, absPath).split(path.sep).join('/');
+    const rawContent = fs.readFileSync(absPath, 'utf8');
+    allViolations.push(...lintUiFeelContent({ relPath, content: rawContent }));
   }
-  return withoutBlockComments
-    .split(/\r?\n/)
-    .map((line) => line.replace(/(^|\s)\/\/.*$/, (m, prefix) => prefix + ' '.repeat(m.length - prefix.length)))
-    .join('\n');
+  return allViolations;
 }
 
-function lineNumberAt(content, index) {
-  let line = 1;
-  for (let i = 0; i < index; i += 1) {
-    if (content.charCodeAt(i) === 10) line += 1;
+const isCliEntry =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isCliEntry) {
+  const violations = runCheckUiFeel();
+  if (violations.length > 0) {
+    console.error(`\n[check:ui-feel] Failed with ${violations.length} violation(s):`);
+    for (const v of violations) {
+      console.error(`  - ${v}`);
+    }
+    process.exit(1);
   }
-  return line;
+  console.log('[check:ui-feel] Passed all D65 optical darkroom & feel guardrail checks.');
 }
-
-const HEX_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?![0-9a-fA-F_-])/g;
-const FORBIDDEN_TRANSITION_PROP_RE = /\b(all|width|height|left|top|grid-template-[a-z-]+)\b/i;
-
-const violations = [];
-
-for (const absPath of walkFiles(SRC_ROOT)) {
-  const relPath = path.relative(SRC_ROOT, absPath).split(path.sep).join('/');
-  const ext = path.extname(absPath);
-  const rawContent = fs.readFileSync(absPath, 'utf8');
-  const stripped = stripCommentsPreserveLines(rawContent, ext);
-  const lines = stripped.split(/\r?\n/);
-
-  if (ext === '.css') {
-    const cssTransRe = /\btransition(?:-property)?\s*:\s*([^;{}]+)/gi;
-    let match;
-    while ((match = cssTransRe.exec(stripped)) !== null) {
-      const val = match[1].trim();
-      if (FORBIDDEN_TRANSITION_PROP_RE.test(val)) {
-        const lineNo = lineNumberAt(stripped, match.index);
-        violations.push(`${relPath}:${lineNo}: forbidden layout transition (${val})`);
-      }
-    }
-  }
-
-  lines.forEach((line, idx) => {
-    const lineNo = idx + 1;
-    const trimmed = line.trim();
-    if (!trimmed) return;
-
-    // 1. Hardcoded hexes outside design/tokens.css (and strict #4c8df6 telemetry allowlist)
-    if (!ALLOW_HEX_TOKEN_FILES.has(relPath)) {
-      const hexMatches = line.match(HEX_RE);
-      if (hexMatches) {
-        for (const hex of hexMatches) {
-          const isAllowedBlue =
-            hex.toLowerCase() === '#4c8df6' && ALLOW_TELEMETRY_BLUE_FILES.has(relPath);
-          if (!isAllowedBlue) {
-            violations.push(
-              `${relPath}:${lineNo}: hardcoded hex ${hex} forbidden outside design/tokens.css -> ${trimmed}`,
-            );
-          }
-        }
-      }
-    }
-
-    // 2. Forbidden light theme / uppercase / border-left accent stripes
-    if (
-      /light-dark\(/i.test(line) ||
-      /data-theme\s*=\s*['"]light['"]/i.test(line) ||
-      /data-color-scheme\s*=\s*['"]light['"]/i.test(line)
-    ) {
-      violations.push(`${relPath}:${lineNo}: forbidden light theme token -> ${trimmed}`);
-    }
-
-    if (/\bborder-left\s*:\s*[234]px\b/i.test(line)) {
-      violations.push(`${relPath}:${lineNo}: forbidden single-sided accent stripe (border-left) -> ${trimmed}`);
-    }
-
-    if (/\btext-transform\s*:\s*uppercase\b/i.test(line)) {
-      violations.push(`${relPath}:${lineNo}: forbidden text-transform: uppercase -> ${trimmed}`);
-    }
-
-    // 3. IPC boundary enforcement: zero invokeKernel / __TAURI_INTERNALS__ outside lib/bridge/
-    if (!relPath.startsWith('lib/bridge/')) {
-      if (/\binvokeKernel\b/.test(line) || /__TAURI_INTERNALS__/.test(line)) {
-        violations.push(
-          `${relPath}:${lineNo}: invokeKernel / __TAURI_INTERNALS__ forbidden outside lib/bridge/ -> ${trimmed}`,
-        );
-      }
-    }
-
-    // 4. Legacy shims / removed stages
-    if (/\/vw-api\/|@deepseek-ai\/|\bBrowserTakeoverStage\b|\bRolesStage\b|\bCleanupStage\b|\bCeoInboxStage\b|stages\/ceo\b/.test(line)) {
-      violations.push(`${relPath}:${lineNo}: forbidden legacy shim/stage reference -> ${trimmed}`);
-    }
-
-    // 5. Inline transitions & forbidden native controls in JS/TS/TSX
-    if (ext !== '.css') {
-      const tsTrans = line.match(/\btransition(?:Property)?\s*:\s*['"`]([^'"`]+)['"`]/i);
-      if (tsTrans && FORBIDDEN_TRANSITION_PROP_RE.test(tsTrans[1])) {
-        violations.push(
-          `${relPath}:${lineNo}: forbidden inline layout transition (${tsTrans[1].trim()})`,
-        );
-      }
-      if (/<select(?:\s|>|\/|$)/i.test(line)) {
-        violations.push(`${relPath}:${lineNo}: raw <select> forbidden on D65 surfaces -> use DarkroomSelect`);
-      }
-      if (/<dialog(?:\s|>|\/|$)/i.test(line)) {
-        violations.push(`${relPath}:${lineNo}: raw <dialog> forbidden on D65 surfaces -> use Portal modal`);
-      }
-    }
-
-    if (ext === '.tsx') {
-      if (/className\s*=\s*['"`][^'"`]*\bvw-topbar(?=['"`\s])/.test(line)) {
-        violations.push(`${relPath}:${lineNo}: duplicate .vw-topbar forbidden -> use unified TitleBar`);
-      }
-    }
-  });
-}
-
-if (violations.length > 0) {
-  console.error(`\n[check:ui-feel] Failed with ${violations.length} violation(s):`);
-  for (const v of violations) {
-    console.error(`  - ${v}`);
-  }
-  process.exit(1);
-}
-
-console.log('[check:ui-feel] Passed all D65 optical darkroom & feel guardrail checks.');

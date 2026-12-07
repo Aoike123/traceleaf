@@ -122,10 +122,17 @@
 .diff-box.is-collapsed .diff-head {
   border-bottom: 0;
 }
+.diff-lines-scroll {
+  overflow-x: auto;
+}
+.diff-lines-scroll:focus-visible {
+  outline: 1.5px solid var(--accent-bright);
+  outline-offset: -2px;
+}
 .diff-line {
   padding: 1px 10px;
   white-space: pre;
-  overflow-x: auto;
+  min-width: max-content;
 }
 .diff-line.add {
   background: color-mix(in srgb, var(--ok) 14%, transparent);

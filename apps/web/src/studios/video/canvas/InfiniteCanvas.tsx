@@ -34,6 +34,7 @@ export interface InfiniteCanvasProps {
   undoCount: number;
   redoCount: number;
   toast: string | null;
+  suppressActionBar?: boolean;
   onSelectNodes: (ids: string[]) => void;
   onSelectEdge: (id: string | null) => void;
   onViewportChange: (vp: VideoCanvasViewport) => void;
@@ -65,6 +66,7 @@ export function InfiniteCanvas({
   undoCount,
   redoCount,
   toast,
+  suppressActionBar = false,
   onSelectNodes,
   onSelectEdge,
   onViewportChange,
@@ -101,26 +103,56 @@ export function InfiniteCanvas({
   const [newCommentText, setNewCommentText] = useState('');
   const [edgeMenu, setEdgeMenu] = useState<{ edge: CanvasEdge; anchor: { x: number; y: number } } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ node: CanvasNode | null; x: number; y: number } | null>(null);
+  const [pendingLinkFromId, setPendingLinkFromId] = useState<string | null>(null);
   const hasShellNav = Boolean(useOptionalShellNavigation());
 
   const vp = doc.viewport;
 
-  useEscapeLayer(2, Boolean(contextMenu), () => {
-    setContextMenu(null);
-    return true;
-  });
-  useEscapeLayer(2, Boolean(edgeMenu), () => {
-    setEdgeMenu(null);
-    return true;
-  });
-  useEscapeLayer(2, Boolean(commentComposerNode), () => {
-    setCommentComposerNode(null);
-    return true;
-  });
-  useEscapeLayer(2, Boolean(activeCommentId), () => {
-    setActiveCommentId(null);
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    Boolean(contextMenu),
+    () => {
+      setContextMenu(null);
+      return true;
+    },
+    'canvas-context-menu',
+  );
+  useEscapeLayer(
+    2,
+    Boolean(edgeMenu),
+    () => {
+      setEdgeMenu(null);
+      return true;
+    },
+    'canvas-edge-menu',
+  );
+  useEscapeLayer(
+    2,
+    Boolean(commentComposerNode),
+    () => {
+      setCommentComposerNode(null);
+      return true;
+    },
+    'canvas-comment-composer',
+  );
+  useEscapeLayer(
+    2,
+    Boolean(activeCommentId),
+    () => {
+      setActiveCommentId(null);
+      return true;
+    },
+    'canvas-comment-popover',
+  );
+  useEscapeLayer(
+    3,
+    Boolean(pendingLinkFromId),
+    () => {
+      setPendingLinkFromId(null);
+      return true;
+    },
+    'canvas-link-mode',
+  );
 
   useEffect(() => {
     let alive = true;
@@ -153,6 +185,19 @@ export function InfiniteCanvas({
     };
   }, [contextMenu, hasShellNav]);
 
+  const handlePortActivate = (node: CanvasNode) => {
+    if (!pendingLinkFromId) {
+      setPendingLinkFromId(node.id);
+      return;
+    }
+    if (pendingLinkFromId === node.id) {
+      setPendingLinkFromId(null);
+      return;
+    }
+    onAddEdge(pendingLinkFromId, node.id, 'derive');
+    setPendingLinkFromId(null);
+  };
+
   const gestures = useCanvasGestures({
     stageRef,
     doc,
@@ -167,22 +212,34 @@ export function InfiniteCanvas({
     onAddEdge,
     onUndo,
     onRedo,
+    onPortClick: handlePortActivate,
     onStageCleared: () => {
       setActiveCommentId(null);
       setEdgeMenu(null);
       setContextMenu(null);
+      setPendingLinkFromId(null);
     },
   });
 
-  useEscapeLayer(3, Boolean(gestures.marquee || gestures.draftLink), () => {
-    gestures.cancelActiveGesture();
-    return true;
-  });
+  useEscapeLayer(
+    3,
+    Boolean(gestures.activeGesture || gestures.marquee || gestures.draftLink),
+    () => {
+      gestures.cancelActiveGesture();
+      return true;
+    },
+    'canvas-gesture',
+  );
 
-  useEscapeLayer(4, gestures.spaceDown || gestures.activeTool !== 'select', () => {
-    gestures.resetTool();
-    return true;
-  });
+  useEscapeLayer(
+    4,
+    gestures.spaceDown || gestures.activeTool !== 'select',
+    () => {
+      gestures.resetTool();
+      return true;
+    },
+    'canvas-tool',
+  );
 
   const collapsedGroupHiddenIds = useMemo(() => {
     const hidden = new Set<string>();
@@ -198,11 +255,19 @@ export function InfiniteCanvas({
   const gridClass = gridMode === 'fade' ? ' is-grid-fade' : gridMode === 'off' ? ' is-grid-off' : '';
   const lodClass = vp.k < 0.5 ? ' is-lod-hidden' : vp.k < 0.7 ? ' is-lod-compact' : '';
 
+  const linkSourceNode = pendingLinkFromId
+    ? doc.nodes.find((n) => n.id === pendingLinkFromId) ?? null
+    : null;
+
   return (
     <div
       ref={stageRef}
-      className={`vw-figstage${gridClass}${lodClass}${gestures.spaceDown || gestures.activeTool === 'pan' ? ' is-panning' : ''}${gestures.draftLink ? ' is-linking' : ''}${gestures.dropActive ? ' is-drop' : ''}`}
+      tabIndex={-1}
+      className={`vw-figstage${gridClass}${lodClass}${gestures.spaceDown || gestures.activeTool === 'pan' ? ' is-panning' : ''}${gestures.draftLink || pendingLinkFromId ? ' is-linking' : ''}${gestures.dropActive ? ' is-drop' : ''}`}
       style={{ '--k': vp.k } as CSSProperties}
+      onKeyDown={gestures.handleStageKeyDown}
+      onKeyUp={gestures.handleStageKeyUp}
+      onBlur={gestures.handleStageBlur}
       onWheel={gestures.handleWheel}
       onPointerDown={gestures.handleStagePointerDown}
       onContextMenu={(e) => {
@@ -268,13 +333,37 @@ export function InfiniteCanvas({
               selected={selected}
               singleSelected={selectedNodeIds.length === 1}
               hovered={hoveredNodeId === node.id}
+              isLinkSource={pendingLinkFromId === node.id}
+              isLinkMode={Boolean(pendingLinkFromId)}
               mediaUrl={mediaUrls[node.asset]}
               excerpt={textExcerpts[node.asset]}
               onMouseEnter={() => setHoveredNodeId(node.id)}
               onMouseLeave={() => setHoveredNodeId((id) => (id === node.id ? null : id))}
-              onPointerDown={(e) => gestures.handleNodePointerDown(e, node)}
-              onFocusSelect={() => onSelectNodes([node.id])}
-              onOpenNode={() => onOpenNode(node)}
+              onPointerDown={(e) => {
+                if (pendingLinkFromId && pendingLinkFromId !== node.id) {
+                  e.stopPropagation();
+                  onAddEdge(pendingLinkFromId, node.id, 'derive');
+                  setPendingLinkFromId(null);
+                  return;
+                }
+                gestures.handleNodePointerDown(e, node);
+              }}
+              onFocusSelect={() => {
+                if (pendingLinkFromId && pendingLinkFromId !== node.id) {
+                  onAddEdge(pendingLinkFromId, node.id, 'derive');
+                  setPendingLinkFromId(null);
+                  return;
+                }
+                onSelectNodes([node.id]);
+              }}
+              onOpenNode={() => {
+                if (pendingLinkFromId && pendingLinkFromId !== node.id) {
+                  onAddEdge(pendingLinkFromId, node.id, 'derive');
+                  setPendingLinkFromId(null);
+                  return;
+                }
+                onOpenNode(node);
+              }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -283,12 +372,13 @@ export function InfiniteCanvas({
               }}
               onResolveStale={() => onResolveStale(node.id, 'keep_current')}
               onPortPointerDown={(e) => gestures.handlePortDown(e, node)}
+              onPortActivate={() => handlePortActivate(node)}
               onResizePointerDown={(e, dir) => gestures.handleResizeDown(e, node, dir)}
             />
           );
         })}
 
-        {singleSelectedNode && (
+        {singleSelectedNode && !suppressActionBar && (
           <div
             className="vw-actbar"
             style={{ left: singleSelectedNode.x + singleSelectedNode.w / 2, top: singleSelectedNode.y - 26 }}
@@ -310,6 +400,15 @@ export function InfiniteCanvas({
             </button>
             <button type="button" className="vw-btn vw-btn-ghost" style={{ height: 24, fontSize: 11 }} onClick={onCreateGroup}>
               建组
+            </button>
+            <button
+              type="button"
+              className={`vw-btn vw-btn-ghost${pendingLinkFromId === singleSelectedNode.id ? ' is-active' : ''}`}
+              aria-pressed={pendingLinkFromId === singleSelectedNode.id}
+              style={{ height: 24, fontSize: 11 }}
+              onClick={() => handlePortActivate(singleSelectedNode)}
+            >
+              {pendingLinkFromId === singleSelectedNode.id ? '取消连线' : '连线'}
             </button>
             <button type="button" className="vw-btn vw-btn-danger" style={{ height: 24, padding: '0 8px', fontSize: 11 }} onClick={onDeleteSelected}>
               移除
@@ -336,7 +435,13 @@ export function InfiniteCanvas({
         <div className="vw-marquee" style={{ left: gestures.marquee.x, top: gestures.marquee.y, width: gestures.marquee.w, height: gestures.marquee.h }} />
       )}
 
-      {toast && <div className="vw-toast">{toast}</div>}
+      {linkSourceNode && (
+        <div className="vw-toast" role="status" aria-live="polite">
+          连线模式：已选起点「{linkSourceNode.label}」，请点击或按回车选择目标节点（Esc 取消）
+        </div>
+      )}
+
+      {toast && !linkSourceNode && <div className="vw-toast">{toast}</div>}
 
       <CanvasHudAndPopovers
         vp={vp}

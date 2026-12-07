@@ -1228,12 +1228,26 @@
   gap: 2px;
 }
 .cy-seg-row {
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 4px;
+  border-radius: var(--r-sm);
   display: grid;
   grid-template-columns: 8px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 6px;
   font-size: 11px;
+  text-align: left;
   color: var(--dim);
+}
+.cy-seg-row:hover {
+  background: var(--raise);
+  color: var(--fg);
+}
+.cy-seg-row.is-selected {
+  background: var(--nav-active-bg);
+  color: var(--fg);
+  font-weight: 500;
 }
 .cy-seg-row .num:last-child {
   color: var(--fg);

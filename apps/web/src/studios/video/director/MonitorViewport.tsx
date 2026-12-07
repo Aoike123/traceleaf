@@ -525,12 +525,35 @@ export function MonitorViewport({
       <div
         ref={jogRef}
         className="vw-dir-jog"
+        tabIndex={0}
         role="slider"
         aria-label="播放进度条"
         aria-valuemin={0}
         aria-valuemax={doc.duration}
         aria-valuenow={Number(t.toFixed(2))}
+        aria-valuetext={formatTimecode(t, doc.fps, 'auto')}
         onPointerDown={handleJogPointerDown}
+        onKeyDown={(e) => {
+          const frameStep = 1 / Math.max(1, doc.fps);
+          const step = e.shiftKey ? frameStep : Math.max(0.5, frameStep);
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeek(Math.max(0, t - step));
+          } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeek(Math.min(doc.duration, t + step));
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeek(0);
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeek(doc.duration);
+          }
+        }}
       >
         <div className="vw-dir-jog-track">
           <div className="vw-dir-jog-fill" style={{ width: `${pct}%` }} />

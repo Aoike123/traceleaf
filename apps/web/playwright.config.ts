@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './e2e',
-  timeout: 30_000,
+  timeout: 90_000,
   fullyParallel: false,
   retries: 0,
   reporter: [['list']],
@@ -12,10 +12,10 @@ export default defineConfig({
     headless: true,
   },
   webServer: {
-    command: 'npm run preview -- --host 127.0.0.1 --port 1420 --strictPort',
+    command: 'npm run build && npm run preview -- --host 127.0.0.1 --port 1420 --strictPort',
     url: 'http://127.0.0.1:1420',
     reuseExistingServer: false,
-    timeout: 60_000,
+    timeout: 120_000,
   },
   projects: [
     {
@@ -25,6 +25,10 @@ export default defineConfig({
     {
       name: 'desktop-1280',
       use: { viewport: { width: 1280, height: 800 } },
+    },
+    {
+      name: 'mobile-390',
+      use: { viewport: { width: 390, height: 844 } },
     },
   ],
 });

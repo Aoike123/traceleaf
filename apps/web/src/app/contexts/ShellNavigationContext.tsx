@@ -48,9 +48,45 @@ export type EscapeTier = 1 | 2 | 3 | 4 | 5;
 
 export type EscapeHandler = () => boolean | void;
 
+const ESCAPE_LAYER_RANKS: Record<string, number> = {
+  'floating-editor': 100,
+  'command-palette': 100,
+  'portal-select': 92,
+  'darkroom-select': 90,
+  'portal-popover': 86,
+  'asset-perm-delete': 85,
+  'export-impact': 84,
+  'pending-drawer': 82,
+  'portal-dialog': 80,
+  'export-dialog': 78,
+  'asset-card-menu': 72,
+  'canvas-context-menu': 72,
+  'timeline-menu': 72,
+  'diff-menu': 72,
+  'strip-menu': 72,
+  'canvas-edge-menu': 66,
+  'canvas-comment-composer': 65,
+  'canvas-comment-popover': 64,
+  'cy-drill': 60,
+  'overview-popover': 56,
+  'lens-popover': 56,
+  'composer-popover': 54,
+  'right-sheet': 50,
+  'read-preview': 48,
+  'plugin-overlay': 10,
+  'canvas-link-mode': 40,
+  'canvas-gesture': 35,
+  'inline-rename': 30,
+  'group-rename': 30,
+  'canvas-tool': 20,
+  'video-selection': 10,
+};
+
 interface EscapeEntry {
   id: number;
   tier: EscapeTier;
+  rank: number;
+  layerId?: string;
   handler: EscapeHandler;
 }
 
@@ -70,8 +106,13 @@ export interface ShellNavigationContextValue {
   setRightCollapsed: (next: boolean | ((prev: boolean) => boolean)) => void;
   videoDrawerCollapsed: boolean;
   setVideoDrawerCollapsed: Dispatch<SetStateAction<boolean>>;
+  isFocusMode: boolean;
   toggleFocusMode: () => void;
-  registerEscapeLayer: (tier: EscapeTier, handler: EscapeHandler) => () => void;
+  registerEscapeLayer: (
+    tier: EscapeTier,
+    handler: EscapeHandler,
+    layerId?: string,
+  ) => () => void;
   videoAutoCompact: boolean;
   setVideoAutoCompact: (next: boolean | ((prev: boolean) => boolean)) => void;
   paletteOpen: boolean;
@@ -132,8 +173,13 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [space, setSpace] = useState<SpaceId>(DEFAULT_SPACE);
   const [rtab, setRtab] = useState<RightTabId>(DEFAULT_RIGHT_TAB);
   const [videoRightMode, setVideoRightMode] = useState<'creation' | 'telemetry'>('creation');
-  const [leftCompact, setLeftCompact] = useState(false);
-  const [videoDrawerCollapsed, setVideoDrawerCollapsed] = useState(false);
+  const [leftCompact, setLeftCompact] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches,
+  );
+  const [videoDrawerCollapsed, setVideoDrawerCollapsed] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches,
+  );
+  const [isFocusMode, setIsFocusMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pendingDrawerOpen, setPendingDrawerOpen] = useState(false);
   const [lastStudio, setLastStudio] = useState<StudioId>('code');
@@ -223,8 +269,25 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     document.documentElement.setAttribute('data-theme', 'dark');
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(max-width: 768px)');
+    const applyCompactIfMobile = (matches: boolean) => {
+      if (!matches) return;
+      setLeftCompact(true);
+      setRightCollapsed(true);
+      setVideoDrawerCollapsed(true);
+    };
+    applyCompactIfMobile(mql.matches);
+    const onChange = (e: MediaQueryListEvent) => applyCompactIfMobile(e.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, [setRightCollapsed]);
+
   const prevSpaceRef = useRef<SpaceId>(DEFAULT_SPACE);
   const leftBeforeVideoRef = useRef<boolean | null>(null);
+  const isFocusModeRef = useRef(false);
+  isFocusModeRef.current = isFocusMode;
   const focusSnapshotRef = useRef<{
     leftCompact: boolean;
     rightCollapsed: boolean;
@@ -246,46 +309,44 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const escapeEntriesRef = useRef<EscapeEntry[]>([]);
   const nextEscapeIdRef = useRef(1);
 
-  const registerEscapeLayer = useCallback((tier: EscapeTier, handler: EscapeHandler) => {
-    const id = nextEscapeIdRef.current++;
-    escapeEntriesRef.current = [...escapeEntriesRef.current, { id, tier, handler }];
-    return () => {
-      escapeEntriesRef.current = escapeEntriesRef.current.filter((entry) => entry.id !== id);
-    };
-  }, []);
+  const registerEscapeLayer = useCallback(
+    (tier: EscapeTier, handler: EscapeHandler, layerId?: string) => {
+      const id = nextEscapeIdRef.current++;
+      const rank = layerId ? (ESCAPE_LAYER_RANKS[layerId] ?? 50) : 50;
+      const filtered = layerId
+        ? escapeEntriesRef.current.filter((entry) => entry.layerId !== layerId)
+        : escapeEntriesRef.current;
+      escapeEntriesRef.current = [...filtered, { id, tier, rank, layerId, handler }];
+      return () => {
+        escapeEntriesRef.current = escapeEntriesRef.current.filter((entry) => entry.id !== id);
+      };
+    },
+    [],
+  );
 
   const toggleFocusMode = useCallback(() => {
     const cur = latestLayoutRef.current;
-    const isAllCollapsed =
-      cur.leftCompact &&
-      cur.rightCollapsed &&
-      (cur.space !== 'video' || cur.videoDrawerCollapsed);
+    if (!isFocusModeRef.current) {
+      focusSnapshotRef.current = {
+        leftCompact: cur.leftCompact,
+        rightCollapsed: cur.rightCollapsed,
+        videoDrawerCollapsed: cur.videoDrawerCollapsed,
+      };
+      isFocusModeRef.current = true;
+      setIsFocusMode(true);
+      setLeftCompact(true);
+      setRightCollapsed(true);
+      setVideoDrawerCollapsed(true);
+      return;
+    }
+
     const snap = focusSnapshotRef.current;
-
-    if (snap && isAllCollapsed) {
-      focusSnapshotRef.current = null;
-      setLeftCompact(snap.leftCompact);
-      setRightCollapsed(snap.rightCollapsed);
-      setVideoDrawerCollapsed(snap.videoDrawerCollapsed);
-      return;
-    }
-
-    if (isAllCollapsed) {
-      focusSnapshotRef.current = null;
-      setLeftCompact(false);
-      setRightCollapsed(false);
-      setVideoDrawerCollapsed(false);
-      return;
-    }
-
-    focusSnapshotRef.current = {
-      leftCompact: cur.leftCompact,
-      rightCollapsed: cur.rightCollapsed,
-      videoDrawerCollapsed: cur.videoDrawerCollapsed,
-    };
-    setLeftCompact(true);
-    setRightCollapsed(true);
-    setVideoDrawerCollapsed(true);
+    focusSnapshotRef.current = null;
+    isFocusModeRef.current = false;
+    setIsFocusMode(false);
+    setLeftCompact(snap?.leftCompact ?? false);
+    setRightCollapsed(snap?.rightCollapsed ?? false);
+    setVideoDrawerCollapsed(snap?.videoDrawerCollapsed ?? false);
   }, [setRightCollapsed]);
 
   const selectSpace = useCallback(
@@ -347,7 +408,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   /* Global keyboard shortcuts: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+\, Shift+\, 5-tier Esc stack */
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229) return;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -358,7 +419,11 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
         const ordered = [...escapeEntriesRef.current].sort((a, b) =>
-          a.tier !== b.tier ? a.tier - b.tier : b.id - a.id,
+          a.tier !== b.tier
+            ? a.tier - b.tier
+            : a.rank !== b.rank
+              ? b.rank - a.rank
+              : b.id - a.id,
         );
         const runTier = (tier: EscapeTier): boolean => {
           for (const entry of ordered) {
@@ -374,7 +439,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
           e.stopPropagation();
           return;
         }
-        // Tier 2: Popovers / Menus / Sheets / cy-drill / readPreview
+        // Tier 2: Popovers / Menus / Sheets / cy-drill / readPreview / Modals / Plugin Overlay
         if (runTier(2)) {
           e.preventDefault();
           e.stopPropagation();
@@ -383,14 +448,12 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
         const readPreviewClose = document.querySelector<HTMLButtonElement>('.read-preview-sheet button');
         if (readPreviewClose) {
           e.preventDefault();
+          e.stopPropagation();
           readPreviewClose.click();
           return;
         }
-        if (document.querySelector('.vw-context-menu, .vw-pop, .vw-modal-scrim, aside.vw-right-sheet')) {
-          return;
-        }
 
-        // Tier 3: Active page gestures (marquee, draftLink, inline create/rename)
+        // Tier 3: Active page gestures (marquee, draftLink, node drag/resize, inline create/rename)
         if (runTier(3)) {
           e.preventDefault();
           e.stopPropagation();
@@ -437,8 +500,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
         setRightCollapsed((v) => !v);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [setRightCollapsed, toggleFocusMode]);
 
   const effortOptions = useMemo(() => [...EFFORT_OPTIONS], []);
@@ -460,6 +523,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setRightCollapsed,
       videoDrawerCollapsed,
       setVideoDrawerCollapsed,
+      isFocusMode,
       toggleFocusMode,
       registerEscapeLayer,
       videoAutoCompact,
@@ -514,6 +578,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       rightCollapsed,
       setRightCollapsed,
       videoDrawerCollapsed,
+      isFocusMode,
       toggleFocusMode,
       registerEscapeLayer,
       videoAutoCompact,
@@ -571,6 +636,7 @@ export function useEscapeLayer(
   tier: EscapeTier,
   active: boolean,
   handler: EscapeHandler,
+  layerId?: string,
 ): void {
   const nav = useOptionalShellNavigation();
   const handlerRef = useRef(handler);
@@ -578,6 +644,6 @@ export function useEscapeLayer(
 
   useEffect(() => {
     if (!nav || !active) return;
-    return nav.registerEscapeLayer(tier, () => handlerRef.current());
-  }, [nav, tier, active]);
+    return nav.registerEscapeLayer(tier, () => handlerRef.current(), layerId);
+  }, [nav, tier, active, layerId]);
 }

@@ -42,13 +42,57 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
   const gesture = useRef<{ mode: 'move' | 'resize'; frame: Frame; x: number; y: number; pointerId: number } | null>(null);
   const moveRaf = useRef<number | null>(null);
   const pendingFrame = useRef<Frame | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const didFocusRef = useRef(false);
   const titleId = useId();
-  const hasShellNav = Boolean(useOptionalShellNavigation());
+  const shellNav = useOptionalShellNavigation();
+  const hasShellNav = Boolean(shellNav);
 
-  useEscapeLayer(1, true, () => {
-    if (!busy) onClose();
-    return true;
-  });
+  useEscapeLayer(
+    1,
+    true,
+    () => {
+      if (!busy) onClose();
+      return true;
+    },
+    'floating-editor',
+  );
+
+  useEffect(() => {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panelEl = panel.current;
+    return () => {
+      const active = document.activeElement;
+      const ownedByEditor =
+        active === null ||
+        active.tagName === 'BODY' ||
+        Boolean(panelEl?.contains(active));
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (ownedByEditor) {
+        if (opener && opener.isConnected) {
+          opener.focus({ preventScroll: true });
+        } else {
+          const fallbackAnchor = document.querySelector<HTMLElement>(
+            '.vw-figstage, .vw-director, .center-stage',
+          );
+          fallbackAnchor?.focus({ preventScroll: true });
+        }
+      }
+    };
+  }, []);
+
+  const hasFrame = Boolean(frame);
+  useEffect(() => {
+    if (!hasFrame || didFocusRef.current) return;
+    didFocusRef.current = true;
+    const el = panel.current;
+    if (!el) return;
+    const firstFocusable = el.querySelector<HTMLElement>(
+      'textarea:not([disabled]), input:not([disabled]), select:not([disabled]), button:not([disabled]):not([aria-label="关闭编辑器"]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? el).focus({ preventScroll: true });
+  }, [hasFrame]);
 
   useEffect(() => {
     const host = panel.current?.parentElement;
@@ -140,6 +184,7 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
       role="dialog"
       aria-labelledby={titleId}
       aria-busy={busy}
+      tabIndex={-1}
       style={{
         position: 'absolute',
         left: 0,
@@ -172,7 +217,7 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
       <div
         className="vw-floating-editor-resize"
         aria-hidden="true"
-        style={{ touchAction: 'none', border: 'solid var(--vw-text-3)', borderWidth: '0 2px 2px 0' }}
+        style={{ touchAction: 'none' }}
         onPointerDown={(event) => start(event, 'resize')}
         onPointerMove={move}
         onPointerUp={end}

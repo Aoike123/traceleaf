@@ -3,7 +3,7 @@
  * Third-party / additional studios register via `registerStudioDescriptor(...)`
  * without editing `CenterStageRouter.tsx` or `App.tsx`.
  */
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import {
   useKernelSession,
   useOperationsCatalog,
@@ -81,6 +81,25 @@ function BuiltinVideoStudioStageHost() {
   const { derived } = session;
   const playbookError = ops.methodsError || ops.accountError || derived.bindings.error;
 
+  const activeVideoThreadId = derived.activeVideoThread?.id ?? null;
+  const handleSendDirectorTurn = useCallback(
+    (
+      text: string,
+      focus?: Parameters<typeof session.handleAssistantSend>[1],
+      focusMode?: Parameters<typeof session.handleAssistantSend>[2],
+    ) => session.handleAssistantSend(text, focus, focusMode),
+    [session],
+  );
+  const handleForkDirectorThread = useMemo(
+    () =>
+      activeVideoThreadId
+        ? async (fromNodeId: string, title?: string) => {
+            await session.forkThread(activeVideoThreadId, fromNodeId, title);
+          }
+        : undefined,
+    [activeVideoThreadId, session],
+  );
+
   return (
     <VideoStudioStage
       key={derived.activeVideoProject.id}
@@ -90,7 +109,7 @@ function BuiltinVideoStudioStageHost() {
       frozen={!!derived.videoAccount?.frozen}
       kernelConnected={ops.bridge.kernelConnected}
       workspaceContext={session.videoSessionCtx}
-      activeThreadId={derived.activeVideoThread?.id ?? null}
+      activeThreadId={activeVideoThreadId}
       run={derived.videoRun}
       method={derived.currentMethod}
       version={derived.currentVersion}
@@ -101,16 +120,8 @@ function BuiltinVideoStudioStageHost() {
       onChangeMode={video.setVideoMode}
       onFocusSelection={video.setVideoFocusSelection}
       onClearPendingInspectorPatch={video.clearPendingInspectorPatch}
-      onSendDirectorTurn={(text, focus, focusMode) =>
-        session.handleAssistantSend(text, focus, focusMode)
-      }
-      onForkDirectorThread={
-        derived.activeVideoThread
-          ? async (fromNodeId, title) => {
-              await session.forkThread(derived.activeVideoThread!.id, fromNodeId, title);
-            }
-          : undefined
-      }
+      onSendDirectorTurn={handleSendDirectorTurn}
+      onForkDirectorThread={handleForkDirectorThread}
     />
   );
 }

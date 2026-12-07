@@ -69,10 +69,15 @@ export function DarkroomSelect({
     setOpen(false);
   };
 
-  useEscapeLayer(2, open, () => {
-    closeAndRestoreFocus();
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    open,
+    () => {
+      closeAndRestoreFocus();
+      return true;
+    },
+    'darkroom-select',
+  );
 
   useEffect(() => {
     if (!open) {

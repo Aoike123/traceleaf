@@ -91,13 +91,17 @@ export function LeftRail({
               : compact
                 ? label
                 : plugin.descriptionZh;
+          const compactAriaLabel =
+            plugin.id === 'org' && pendingCount > 0
+              ? `${orgTooltip} · ${pendingCount} 项待确认`
+              : orgTooltip;
           return (
             <button
               key={plugin.id}
               type="button"
               className={`nav-item left-plugin-btn ${isActive ? 'is-active' : ''}`}
               aria-pressed={isActive}
-              aria-label={compact ? orgTooltip : undefined}
+              aria-label={compact ? compactAriaLabel : undefined}
               title={orgTooltip}
               onClick={() => onSelectOverlay(isActive ? null : plugin.id)}
             >
@@ -107,7 +111,11 @@ export function LeftRail({
                 <span className="nav-meta ellipsis">{employeeMeta}</span>
               )}
               {plugin.id === 'org' && pendingCount > 0 && (
-                <span className="nav-badge num" aria-label={`${pendingCount} 项待确认`}>
+                <span
+                  className="nav-badge num"
+                  aria-hidden={compact || undefined}
+                  aria-label={compact ? undefined : `${pendingCount} 项待确认`}
+                >
                   {pendingCount}
                 </span>
               )}

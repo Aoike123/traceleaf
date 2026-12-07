@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type DragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent,
   type RefObject,
   type WheelEvent,
@@ -237,6 +238,7 @@ export interface UseCanvasGesturesParams {
   onAddEdge: (from: string, to: string, kind: EdgeKind) => void;
   onUndo: () => void;
   onRedo: () => void;
+  onPortClick?: (fromNode: CanvasNode) => void;
   onStageCleared?: () => void;
 }
 
@@ -254,10 +256,12 @@ export function useCanvasGestures({
   onAddEdge,
   onUndo,
   onRedo,
+  onPortClick,
   onStageCleared,
 }: UseCanvasGesturesParams) {
   const [spaceDown, setSpaceDown] = useState(false);
   const [activeTool, setActiveTool] = useState<CanvasToolMode>('select');
+  const [activeGesture, setActiveGesture] = useState<'pan' | 'marquee' | 'move' | 'resize' | 'link' | null>(null);
   const [dropActive, setDropActive] = useState(false);
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [guides, setGuides] = useState<{ v: number[]; h: number[] }>({ v: [], h: [] });
@@ -320,6 +324,7 @@ export function useCanvasGestures({
 
   const cancelActiveGesture = useCallback(() => {
     activeGestureCleanupRef.current?.();
+    setActiveGesture(null);
     setMarquee(null);
     setDraftLink(null);
     setGuides({ v: [], h: [] });
@@ -330,15 +335,25 @@ export function useCanvasGestures({
     setActiveTool('select');
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+  const handleStageKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+      const stageEl = stageRef.current;
+      if (!stageEl || !stageEl.contains(document.activeElement)) return;
+      if (
+        document.querySelector(
+          '.cmd-palette, .plugin-overlay-layer, .vw-modal-scrim, .vw-floating-editor, .vw-right-sheet',
+        )
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isInput =
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-      if (e.defaultPrevented || isInput || target?.closest?.('.vw-floating-editor, .vw-right-sheet')) return;
+      if (isInput || target?.closest?.('.vw-context-menu, .vw-pop')) return;
 
-      if (e.code === 'Space') {
+      if (e.code === 'Space' && !target?.closest?.('button, [role="button"], a[href]')) {
         setSpaceDown(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -350,7 +365,7 @@ export function useCanvasGestures({
       } else if (
         selectedNodeIds.length > 0 &&
         (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
-        (target?.closest?.('.vw-node') || target?.closest?.('.vw-figstage'))
+        (target?.closest?.('.vw-node') || target === stageEl)
       ) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
@@ -364,17 +379,17 @@ export function useCanvasGestures({
         }
         if (Object.keys(nextPos).length > 0) onMoveNodes(nextPos, true);
       }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') setSpaceDown(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [doc.nodes, onDeleteSelected, onMoveNodes, onRedo, onUndo, selectedNodeIds]);
+    },
+    [doc.nodes, onDeleteSelected, onMoveNodes, onRedo, onUndo, selectedNodeIds, stageRef],
+  );
+
+  const handleStageKeyUp = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.code === 'Space') setSpaceDown(false);
+  }, []);
+
+  const handleStageBlur = useCallback(() => {
+    setSpaceDown(false);
+  }, []);
 
   const clientToWorld = useCallback(
     (clientX: number, clientY: number) => {
@@ -448,10 +463,14 @@ export function useCanvasGestures({
 
   const handleStagePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     cancelFitAnimation();
+    if (!(e.target instanceof Element && e.target.closest('button, input, textarea, select, [tabindex]'))) {
+      stageRef.current?.focus({ preventScroll: true });
+    }
     const pointerId = e.pointerId;
     if (e.button === 1 || (e.button === 0 && (spaceDown || activeTool === 'pan'))) {
       e.preventDefault();
       activeGestureCleanupRef.current?.();
+      setActiveGesture('pan');
       const startX = e.clientX;
       const startY = e.clientY;
       const origX = latestVpRef.current.x;
@@ -470,6 +489,7 @@ export function useCanvasGestures({
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onCancel);
         window.removeEventListener('blur', onCancel);
+        setActiveGesture(null);
         if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
       };
       const onUp = (ev: globalThis.PointerEvent) => {
@@ -512,6 +532,7 @@ export function useCanvasGestures({
       const width = Math.abs(curStageX - startStageX);
       const height = Math.abs(curStageY - startStageY);
       if (marqueeActive || width >= MARQUEE_THRESHOLD_PX || height >= MARQUEE_THRESHOLD_PX) {
+        if (!marqueeActive) setActiveGesture('marquee');
         marqueeActive = true;
         setMarquee({
           x: Math.min(startStageX, curStageX),
@@ -559,6 +580,7 @@ export function useCanvasGestures({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
+      setActiveGesture(null);
       if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
     };
 
@@ -630,6 +652,7 @@ export function useCanvasGestures({
       let dx = cur.x - startWorld.x;
       let dy = cur.y - startWorld.y;
       if (Math.abs(dx) < 2 && Math.abs(dy) < 2 && !moved) return;
+      if (!moved) setActiveGesture('move');
       moved = true;
 
       const primaryOrig = origins.get(node.id);
@@ -691,10 +714,20 @@ export function useCanvasGestures({
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
       setGuides({ v: [], h: [] });
+      setActiveGesture(null);
       if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
     };
 
-    const onCancel = () => teardown();
+    const onCancel = () => {
+      if (moved && origins.size > 0) {
+        const revertPos: Record<string, { x: number; y: number }> = {};
+        for (const [id, orig] of origins.entries()) {
+          revertPos[id] = { x: orig.x, y: orig.y };
+        }
+        onMoveNodes(revertPos, false);
+      }
+      teardown();
+    };
     const onUp = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
       if (hasPendingMove) {
@@ -715,15 +748,18 @@ export function useCanvasGestures({
     e.stopPropagation();
     e.preventDefault();
     activeGestureCleanupRef.current?.();
+    setActiveGesture('resize');
     const pointerId = e.pointerId;
     const start = clientToWorld(e.clientX, e.clientY);
     const orig = { x: node.x, y: node.y, w: node.w, h: node.h };
     let recorded = false;
+    let resizeMoved = false;
     let resizeRaf: number | null = null;
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
 
     const applyResize = (clientX: number, clientY: number) => {
+      resizeMoved = true;
       const cur = clientToWorld(clientX, clientY);
       const dx = cur.x - start.x;
       const dy = cur.y - start.y;
@@ -761,9 +797,15 @@ export function useCanvasGestures({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
+      setActiveGesture(null);
       if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
     };
-    const onCancel = () => cleanup();
+    const onCancel = () => {
+      if (resizeMoved) {
+        onResizeNode(node.id, orig, false);
+      }
+      cleanup();
+    };
     const onUp = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
       if (resizeRaf !== null) {
@@ -783,14 +825,21 @@ export function useCanvasGestures({
   const handlePortDown = (e: PointerEvent<HTMLButtonElement>, fromNode: CanvasNode) => {
     cancelFitAnimation();
     e.stopPropagation();
-    e.preventDefault();
     activeGestureCleanupRef.current?.();
+    setActiveGesture('link');
     const pointerId = e.pointerId;
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
     let hasPendingMove = false;
+    let dragMoved = false;
 
     const updateDraft = (clientX: number, clientY: number) => {
+      if (Math.hypot(clientX - startClientX, clientY - startClientY) >= 5) {
+        dragMoved = true;
+      }
+      if (!dragMoved) return;
       const w = clientToWorld(clientX, clientY);
       setDraftLink({ fromNodeId: fromNode.id, toX: w.x, toY: w.y });
     };
@@ -828,6 +877,7 @@ export function useCanvasGestures({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
+      setActiveGesture(null);
       if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
     };
 
@@ -839,6 +889,11 @@ export function useCanvasGestures({
     const onUp = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
       teardown();
+      if (!dragMoved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) < 5) {
+        setDraftLink(null);
+        onPortClick?.(fromNode);
+        return;
+      }
       const w = clientToWorld(ev.clientX, ev.clientY);
       const hit = doc.nodes.find(
         (n) => n.id !== fromNode.id && w.x >= n.x && w.x <= n.x + n.w && w.y >= n.y && w.y <= n.y + n.h,
@@ -871,6 +926,7 @@ export function useCanvasGestures({
   return {
     spaceDown,
     activeTool,
+    activeGesture,
     setActiveTool,
     cancelActiveGesture,
     resetTool,
@@ -880,6 +936,9 @@ export function useCanvasGestures({
     guides,
     draftLink,
     clientToWorld,
+    handleStageKeyDown,
+    handleStageKeyUp,
+    handleStageBlur,
     handleWheel,
     fitToScreen,
     handleStagePointerDown,

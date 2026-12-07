@@ -8,6 +8,20 @@
   overflow: hidden;
   background: var(--surface);
 }
+.app-shell-root {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.center-stage-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 .titlebar {
   height: var(--titlebar-h, 40px);
   flex: none;
@@ -43,6 +57,9 @@
 .tb-crumb strong {
   color: var(--fg);
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tb-center {
   display: flex;
@@ -122,6 +139,7 @@
 .tb-icon-btn {
   width: 26px;
   height: 26px;
+  flex: none;
   border-radius: var(--r-seg);
   display: inline-flex;
   align-items: center;
@@ -1040,6 +1058,10 @@ details[open] > summary .chev {
   background: var(--accent-weak);
   color: var(--accent-bright);
 }
+.composer-popover-item.is-active .dim,
+.composer-popover-item.is-active .composer-popover-meta {
+  color: var(--fg);
+}
 .composer-popover-meta {
   font-size: var(--fs-micro);
   color: var(--muted);
@@ -1212,7 +1234,7 @@ details[open] > summary .chev {
 .cmd-palette-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 120;
   background: rgba(6, 8, 11, 0.72);
   display: flex;
   align-items: flex-start;
@@ -1246,10 +1268,14 @@ details[open] > summary .chev {
   flex: 1 1 auto;
   min-width: 0;
   border: 0;
-  outline: none;
+  border-radius: var(--r-sm);
   background: transparent;
   font-size: 13.5px;
   color: var(--fg);
+}
+.cmd-palette-input:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 2px;
 }
 .cmd-palette-label {
   flex: 1 1 auto;
@@ -1292,6 +1318,10 @@ details[open] > summary .chev {
 .cmd-palette-item[aria-selected='true'] {
   background: var(--nav-active-bg);
   border-color: var(--nav-active-border);
+}
+.cmd-palette-item:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
 }
 .cmd-palette-empty {
   padding: 20px;
@@ -1368,5 +1398,121 @@ details[open] > summary .chev {
   .quick-trigger:active:not(:disabled),
   .composer-send:active:not(:disabled) {
     transform: none;
+  }
+}
+
+/* ---------- Responsive <= 768px / 390px Overlay Sidebars ---------- */
+@media (max-width: 768px) {
+  .titlebar {
+    height: var(--titlebar-h, 40px);
+    gap: 6px;
+    padding: 0 8px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  .tb-left {
+    flex: 0 0 auto;
+    max-width: 140px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .titlebar:has(.tb-center) .tb-crumb {
+    display: none;
+  }
+  .tb-crumb > span:first-child,
+  .tb-crumb > span[aria-hidden='true'] {
+    display: none;
+  }
+  .tb-kbd {
+    display: none;
+  }
+  .tb-center {
+    flex: 0 0 auto;
+    min-width: 0;
+    gap: 4px;
+  }
+  .tb-video-seg-btn {
+    padding: 0 8px;
+  }
+  .tb-right {
+    flex: 0 0 auto;
+    margin-left: auto;
+    justify-content: flex-end;
+    gap: 4px;
+    overflow: visible;
+  }
+  .tb-popover-card {
+    position: fixed;
+    top: calc(var(--titlebar-h, 40px) + 4px);
+    right: 8px;
+    left: auto;
+  }
+  .tb-chip {
+    padding: 0 7px;
+    gap: 4px;
+  }
+  .workspace-grid,
+  .workspace-grid.has-right-slot,
+  .workspace-grid.is-video.has-right-slot {
+    position: relative;
+    grid-template-columns: 48px minmax(0, 1fr) 0px;
+  }
+  .workspace-grid:not(.left-collapsed) .left-rail {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: min(260px, 78vw);
+    z-index: 45;
+    box-shadow: var(--rim-float), 8px 0 28px rgba(0, 0, 0, 0.56);
+  }
+  .workspace-grid.has-right-slot .right-slot {
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: min(340px, calc(100vw - 48px));
+    z-index: 40;
+    box-shadow: var(--rim-float), -8px 0 28px rgba(0, 0, 0, 0.56);
+  }
+  .plugin-overlay-head {
+    padding: 8px 12px;
+    flex-wrap: wrap;
+  }
+  .detail-scroll {
+    padding: 10px 12px 14px;
+  }
+  .detail-bottom-wrap {
+    padding: 4px 10px 10px;
+  }
+  .matrix-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .asset-hub-topbar {
+    height: auto;
+    min-height: 48px;
+    padding: 8px 12px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .workshop-topbar {
+    height: auto;
+    min-height: 48px;
+    padding: 8px 12px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .workshop-columns,
+  .prefs-shell {
+    flex-direction: column;
+  }
+  .workshop-index,
+  .prefs-nav {
+    width: 100%;
+    max-height: 150px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
   }
 }

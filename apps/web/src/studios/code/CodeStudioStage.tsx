@@ -7,6 +7,10 @@
  * - Registers `overviewSummary` (live subagents, review +/- diff stats, files, terminals)
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../app/contexts/ShellNavigationContext.tsx';
 import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
 import { useRegisterWorkspaceView } from '../../app/WorkspaceViewRegistry.tsx';
 import type {
@@ -101,6 +105,27 @@ export function CodeStudioStage({
   const [stripMenu, setStripMenu] = useState<{ x: number; y: number } | null>(null);
   const [confirmStripMerge, setConfirmStripMerge] = useState(false);
   const launchLock = useRef(false);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  useEscapeLayer(
+    2,
+    Boolean(stripMenu),
+    () => {
+      setStripMenu(null);
+      return true;
+    },
+    'strip-menu',
+  );
+
+  useEscapeLayer(
+    3,
+    creatingWt,
+    () => {
+      setCreatingWt(false);
+      return true;
+    },
+    'inline-rename',
+  );
 
   const wt = useCodeWorktreeState({ worktree, codePort, sessionCtx, onNotify });
   const wtRef = useRef(wt);
@@ -112,7 +137,7 @@ export function CodeStudioStage({
     if (!stripMenu) return;
     const close = () => setStripMenu(null);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setStripMenu(null);
+      if (!hasShellNav && e.key === 'Escape') setStripMenu(null);
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
@@ -120,7 +145,7 @@ export function CodeStudioStage({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [stripMenu]);
+  }, [hasShellNav, stripMenu]);
 
   const method =
     methods.find((m) => m.id === methodId && m.scope === 'code') ??
@@ -217,17 +242,19 @@ export function CodeStudioStage({
           <div className="rail-inline-create">
             <input
               autoFocus
+              aria-label="新建分支名称"
               value={draftWtName}
               placeholder="输入新分支名称，回车创建"
               onChange={(e) => setDraftWtName(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   const trimmed = draftWtName.trim();
                   if (trimmed) wbRef.current?.createWorktree(trimmed);
                   setDraftWtName('');
                   setCreatingWt(false);
-                } else if (e.key === 'Escape') {
+                } else if (!hasShellNav && e.key === 'Escape') {
                   setCreatingWt(false);
                 }
               }}

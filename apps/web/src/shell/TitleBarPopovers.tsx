@@ -117,10 +117,15 @@ export function OverviewTitleTrigger({
     wb.setOverviewPopoverOpen(false);
   }, [wb]);
 
-  useEscapeLayer(2, wb.overviewPopoverOpen, () => {
-    closeAndRestoreFocus();
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    wb.overviewPopoverOpen,
+    () => {
+      closeAndRestoreFocus();
+      return true;
+    },
+    'overview-popover',
+  );
 
   useEffect(() => {
     if (!wb.overviewPopoverOpen) return;
@@ -308,10 +313,15 @@ export function AgyLensTitleCapsule() {
     wb.setLensPopoverOpen(false);
   }, [wb]);
 
-  useEscapeLayer(2, wb.lensPopoverOpen, () => {
-    closeAndRestoreFocus();
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    wb.lensPopoverOpen,
+    () => {
+      closeAndRestoreFocus();
+      return true;
+    },
+    'lens-popover',
+  );
 
   useEffect(() => {
     if (!wb.lensPopoverOpen) return;

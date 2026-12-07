@@ -107,10 +107,15 @@ export function QuotaPane({ data }: QuotaPaneProps) {
     });
   }, []);
 
-  useEscapeLayer(2, Boolean(drillColumn), () => {
-    closeDrillAndRestoreFocus();
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    Boolean(drillColumn),
+    () => {
+      closeDrillAndRestoreFocus();
+      return true;
+    },
+    'cy-drill',
+  );
 
   useEffect(() => {
     if (!drillColumn) return;
@@ -493,11 +498,10 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                 <div className="seg-plot" role="img" aria-label="周期分段用量柱图">
                   <div className="seg-ref" />
                   {cycleDrillView.segments.map((segment) => (
-                    <button
-                      type="button"
+                    <div
                       key={segment.id}
+                      aria-hidden="true"
                       className={`seg-bar ${segment.surge ? 'is-surge' : ''} ${selectedSegId === segment.id ? 'is-selected' : ''}`}
-                      aria-label={`${segmentLabel(segment.kind)} ${formatCompact(segment.used_delta)} tokens`}
                       style={{
                         height: `${Math.max(2, Math.min(66, segment.height_px))}px`,
                         background: segmentColor(segment.kind),
@@ -505,28 +509,33 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                       title={`${segmentLabel(segment.kind)} · ${formatCompact(
                         segment.used_delta,
                       )} tok · $${segment.cost_usd.toFixed(2)}`}
-                      onClick={() => setSelectedSegId(segment.id)}
                     />
                   ))}
                 </div>
-                <ul className="cy-seg-list">
-                  {cycleDrillView.segments.map((segment) => (
-                    <li
-                      className="cy-seg-row"
-                      key={segment.id}
-                      style={selectedSegId === segment.id ? { color: 'var(--fg)', fontWeight: 500 } : undefined}
-                      onClick={() => setSelectedSegId(segment.id)}
-                    >
-                      <i
-                        className="cy-seg-mark"
-                        style={{ background: segmentColor(segment.kind) }}
-                        aria-hidden="true"
-                      />
-                      <span>{segmentLabel(segment.kind)}</span>
-                      <span className="num">{formatCompact(segment.used_delta)} tok</span>
-                      <span className="num">${segment.cost_usd.toFixed(2)}</span>
-                    </li>
-                  ))}
+                <ul className="cy-seg-list" aria-label="周期分段明细">
+                  {cycleDrillView.segments.map((segment) => {
+                    const isSelected = selectedSegId === segment.id;
+                    return (
+                      <li key={segment.id}>
+                        <button
+                          type="button"
+                          className={`cy-seg-row${isSelected ? ' is-selected' : ''}`}
+                          aria-pressed={isSelected}
+                          aria-current={isSelected ? 'true' : undefined}
+                          onClick={() => setSelectedSegId(segment.id)}
+                        >
+                          <i
+                            className="cy-seg-mark"
+                            style={{ background: segmentColor(segment.kind) }}
+                            aria-hidden="true"
+                          />
+                          <span>{segmentLabel(segment.kind)}</span>
+                          <span className="num">{formatCompact(segment.used_delta)} tok</span>
+                          <span className="num">${segment.cost_usd.toFixed(2)}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
                 <div className="seg-foot num">
                   <span>
@@ -540,19 +549,42 @@ export function QuotaPane({ data }: QuotaPaneProps) {
               </>
             ) : drill ? (
               <>
-                <div className="seg-plot">
+                <div className="seg-plot" role="img" aria-label="本地采样周期分段柱图">
                   <div className="seg-ref" />
                   {drill.segments.map((seg) => (
-                    <button
-                      type="button"
+                    <div
                       key={seg.id}
+                      aria-hidden="true"
                       className={`seg-bar ${seg.surge ? 'is-surge' : ''} ${selectedSegId === seg.id ? 'is-selected' : ''}`}
-                      aria-label={`分段 ${seg.id}`}
                       style={{ height: `${seg.heightPx}px` }}
-                      onClick={() => setSelectedSegId(seg.id)}
                     />
                   ))}
                 </div>
+                <ul className="cy-seg-list" aria-label="采样分段明细">
+                  {drill.segments.map((seg) => {
+                    const isSelected = selectedSegId === seg.id;
+                    return (
+                      <li key={seg.id}>
+                        <button
+                          type="button"
+                          className={`cy-seg-row${isSelected ? ' is-selected' : ''}`}
+                          aria-pressed={isSelected}
+                          aria-current={isSelected ? 'true' : undefined}
+                          onClick={() => setSelectedSegId(seg.id)}
+                        >
+                          <i
+                            className="cy-seg-mark"
+                            style={{ background: seg.surge ? 'var(--crit)' : 'var(--t-tool)' }}
+                            aria-hidden="true"
+                          />
+                          <span>分段 {seg.id}</span>
+                          <span className="num">{seg.surge ? '尖峰' : '常规'}</span>
+                          <span className="num">{seg.heightPx}px</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
                 <div className="seg-foot num">
                   <span>
                     {drill.window} · 尖峰 {drill.surgeFactor}

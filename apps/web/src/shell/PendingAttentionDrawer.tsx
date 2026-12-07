@@ -18,10 +18,15 @@ export function PendingAttentionDrawer() {
     Record<string, { message: string; decision: string; payload?: Record<string, unknown> }>
   >({});
 
-  useEscapeLayer(2, nav.pendingDrawerOpen, () => {
-    nav.setPendingDrawerOpen(false);
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    nav.pendingDrawerOpen,
+    () => {
+      nav.setPendingDrawerOpen(false);
+      return true;
+    },
+    'pending-drawer',
+  );
 
   const pendingCards = useMemo(
     () =>

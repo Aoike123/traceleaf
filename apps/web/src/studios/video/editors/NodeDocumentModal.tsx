@@ -280,7 +280,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               + 新增字幕条
             </button>
           </div>
-          {cues.map((cue) => (
+          {cues.map((cue, idx) => (
             <div
               key={cue.id}
               style={{
@@ -297,6 +297,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               <input
                 type="text"
                 className="vw-input vw-mono"
+                aria-label={`第 ${idx + 1} 条字幕开始时间`}
                 readOnly={!editable || busy}
                 style={{ fontSize: 11 }}
                 value={cue.start}
@@ -305,6 +306,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               <input
                 type="text"
                 className="vw-input vw-mono"
+                aria-label={`第 ${idx + 1} 条字幕结束时间`}
                 readOnly={!editable || busy}
                 style={{ fontSize: 11 }}
                 value={cue.end}
@@ -312,6 +314,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               />
               <textarea
                 className="vw-textarea"
+                aria-label={`第 ${idx + 1} 条字幕正文`}
                 rows={cue.text.includes('\n') ? 2 : 1}
                 readOnly={!editable || busy}
                 style={{ fontSize: 12 }}
@@ -321,6 +324,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               <button
                 type="button"
                 className="vw-btn vw-btn-ghost"
+                aria-label={`删除第 ${idx + 1} 条字幕`}
                 disabled={!editable || busy}
                 style={{ color: 'var(--vw-err)' }}
                 onClick={() => setSubtitleBlocks((prev) => prev.filter((block) => block.kind !== 'cue' || block.id !== cue.id))}
@@ -363,6 +367,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
           {tab === 'edit' ? (
             <textarea
               className="vw-textarea vw-mono"
+              aria-label={`${node.label} 文档正文`}
               rows={15}
               readOnly={!editable || busy}
               value={text}

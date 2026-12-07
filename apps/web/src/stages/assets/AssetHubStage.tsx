@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useEscapeLayer } from '../../app/contexts/ShellNavigationContext.tsx';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../app/contexts/ShellNavigationContext.tsx';
 import type { VideoProjectEntry } from '../../contracts/os.ts';
 import { detectBridgeMode } from '../../lib/bridge/core.ts';
 import {
@@ -59,26 +62,61 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState<GlobalAssetRecord | null>(null);
   const [permanentDeleteError, setPermanentDeleteError] = useState('');
   const [cardMenu, setCardMenu] = useState<{ x: number; y: number; asset: GlobalAssetRecord } | null>(null);
+  const permDialogRef = useRef<HTMLDivElement | null>(null);
+  const permOpenerRef = useRef<HTMLElement | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
   const inTrash = tab === 'trash';
 
-  useEscapeLayer(2, Boolean(confirmPermanentDelete), () => {
-    if (busy) return true;
-    setConfirmPermanentDelete(null);
-    setPermanentDeleteError('');
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    Boolean(confirmPermanentDelete),
+    () => {
+      if (busy) return true;
+      setConfirmPermanentDelete(null);
+      setPermanentDeleteError('');
+      return true;
+    },
+    'asset-perm-delete',
+  );
+
+  useEscapeLayer(
+    2,
+    Boolean(cardMenu),
+    () => {
+      setCardMenu(null);
+      return true;
+    },
+    'asset-card-menu',
+  );
+
+  useEffect(() => {
+    if (!confirmPermanentDelete) {
+      const opener = permOpenerRef.current;
+      permOpenerRef.current = null;
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
+      return;
+    }
+    permOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = requestAnimationFrame(() => {
+      const cancelBtn = permDialogRef.current?.querySelector<HTMLButtonElement>('button.btn-ghost');
+      (cancelBtn ?? permDialogRef.current)?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [confirmPermanentDelete]);
 
   useEffect(() => {
     if (!cardMenu) return;
     const close = () => setCardMenu(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setCardMenu(null); };
+    const onKey = (e: KeyboardEvent) => {
+      if (!hasShellNav && e.key === 'Escape') setCardMenu(null);
+    };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [cardMenu]);
+  }, [cardMenu, hasShellNav]);
 
   useEffect(() => {
     let current = true;
@@ -477,6 +515,8 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           }}
         >
           <div
+            ref={permDialogRef}
+            tabIndex={-1}
             className="vw-modal"
             role="alertdialog"
             aria-modal="true"

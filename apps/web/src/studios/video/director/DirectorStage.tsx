@@ -3,7 +3,8 @@
  * Unites Sub-Composition Breadcrumb Drill-down, Pure D65 Monitor `MonitorViewport`,
  * Synchronized `DirectorAudioMixer`, Resizable `MultiTrackTimeline`, and Keyboard Shortcuts.
  */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { useOptionalShellNavigation } from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CanvasComment,
@@ -85,6 +86,8 @@ export function DirectorStage({
   const [resolvedMedia, setResolvedMedia] = useState<Record<string, string>>({});
   const [subtitleCues, setSubtitleCues] = useState<Record<string, SubtitleCuePreview[]>>({});
   const mixerRef = useRef<DirectorAudioMixer | null>(null);
+  const directorRef = useRef<HTMLDivElement | null>(null);
+  const shellNav = useOptionalShellNavigation();
 
   useEffect(() => {
     setCompStack([{ path: rootCompositionPath, label: '主成片' }]);
@@ -148,7 +151,7 @@ export function DirectorStage({
     return () => {
       alive = false;
     };
-  }, [activeEntry.path, onLoadComposition, port, ctx]);
+  }, [activeEntry.path, onLoadComposition, port, ctx.workspace_id, ctx.root_path]);
 
   /* Playback RAF loop */
   const playheadRef = useRef(playheadSec);
@@ -245,18 +248,43 @@ export function DirectorStage({
     [mutateActiveDoc, onSelectLayer],
   );
 
-  /* Keyboard shortcuts: Space, J/K/L, ArrowLeft/Right, S, Delete */
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+  /* Keyboard shortcuts strictly scoped to focused DirectorStage container (C-P0-05) */
+  const handleDirectorKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+      const host = directorRef.current;
+      if (!host || !host.contains(document.activeElement)) return;
+      if (
+        shellNav?.paletteOpen ||
+        shellNav?.activeOverlay ||
+        shellNav?.pendingDrawerOpen ||
+        shellNav?.overviewPopoverOpen ||
+        shellNav?.lensPopoverOpen ||
+        document.querySelector(
+          '.cmd-palette, .plugin-overlay-layer, .vw-modal-scrim, .vw-floating-editor, .vw-right-sheet',
+        )
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
-        e.defaultPrevented || target?.closest?.('.vw-floating-editor, .vw-right-sheet') ||
-        (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable))
+        target?.closest?.('.vw-context-menu, .vw-pop') ||
+        (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable))
       ) {
         return;
       }
       if (!activeDoc) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void onSaveComposition(activeEntry.path, activeDoc);
+        return;
+      }
+      if (mod || e.altKey) return;
+
       if (e.code === 'Space') {
+        if (target?.closest?.('button, [role="button"], a[href]')) return;
         e.preventDefault();
         setPlaying((p) => !p);
       } else if (e.key.toLowerCase() === 'k') {
@@ -282,10 +310,23 @@ export function DirectorStage({
         e.preventDefault();
         handleDeleteLayer(selectedLayerId);
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDoc, playing, selectedLayerId, onPlayheadChange, handleSplitLayer, handleDeleteLayer]);
+    },
+    [
+      activeDoc,
+      activeEntry.path,
+      handleDeleteLayer,
+      handleSplitLayer,
+      onPlayheadChange,
+      onSaveComposition,
+      playing,
+      selectedLayerId,
+      shellNav?.activeOverlay,
+      shellNav?.lensPopoverOpen,
+      shellNav?.overviewPopoverOpen,
+      shellNav?.paletteOpen,
+      shellNav?.pendingDrawerOpen,
+    ],
+  );
 
   if (activeLoadState?.status === 'error' && !activeDoc) {
     return (
@@ -354,7 +395,17 @@ export function DirectorStage({
   }
 
   return (
-    <div className="vw-director">
+    <div
+      ref={directorRef}
+      className="vw-director"
+      tabIndex={-1}
+      onKeyDown={handleDirectorKeyDown}
+      onPointerDown={(e) => {
+        if (!(e.target instanceof Element && e.target.closest('button, input, textarea, select, [tabindex]'))) {
+          directorRef.current?.focus({ preventScroll: true });
+        }
+      }}
+    >
       <div className="vw-dir-upper">
         {leftDrawer}
         <div className="vw-dir-monitor-col">

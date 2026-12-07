@@ -485,7 +485,7 @@ export function useInlineBrowser(
         className={`quick-trigger${expanded ? ' is-open' : ''}`}
         aria-expanded={expanded}
         aria-controls={expanded ? browserId : undefined}
-        aria-label={expanded ? '收起流内浏览器' : '查看浏览器会话'}
+        aria-label={expanded ? '收起会话 · 浏览器会话' : '查看会话 · 浏览器会话'}
         title={threadId ? '查看浏览器会话（不会自动触发接管）' : '开始对话后可查看浏览器会话'}
         disabled={!threadId || current.busy}
         onClick={() => {

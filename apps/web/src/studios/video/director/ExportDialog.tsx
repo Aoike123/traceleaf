@@ -3,7 +3,11 @@
  * Pre-flight checks (voice readiness, unresolved annotations, `stale_nodes_blocking`),
  * export parameters, queue status, and cancel (`cancelQueuedRender` vs `vw_export_cancel`).
  */
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { RenderJob, StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CompositionDocument,
@@ -76,18 +80,74 @@ export function ExportDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const titleId = useId();
+  const sheetRef = useRef<HTMLElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  const closeAndRestoreFocus = useCallback(() => {
+    const opener = openerRef.current;
+    openerRef.current = null;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const ownedBySheet =
+      active === null ||
+      active.tagName === 'BODY' ||
+      Boolean(sheetRef.current?.contains(active));
+    onClose();
+    if (ownedBySheet) {
+      requestAnimationFrame(() => {
+        if (opener && opener.isConnected) {
+          opener.focus({ preventScroll: true });
+        } else {
+          const anchor = document.querySelector<HTMLElement>(
+            '.vw-director, .vw-figstage, .center-stage',
+          );
+          anchor?.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, [onClose]);
+
+  useEscapeLayer(
+    2,
+    open && impactOpen,
+    () => {
+      setImpactOpen(false);
+      return true;
+    },
+    'export-impact',
+  );
+
+  useEscapeLayer(
+    2,
+    open && !impactOpen,
+    () => {
+      closeAndRestoreFocus();
+      return true;
+    },
+    'export-dialog',
+  );
 
   useEffect(() => {
     if (!open) return;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = requestAnimationFrame(() => {
+      const closeBtn = sheetRef.current?.querySelector<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (closeBtn ?? sheetRef.current)?.focus({ preventScroll: true });
+    });
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (hasShellNav || event.key !== 'Escape' || event.defaultPrevented) return;
       event.preventDefault();
       if (impactOpen) setImpactOpen(false);
-      else onClose();
+      else closeAndRestoreFocus();
     };
     window.addEventListener('keydown', escape);
-    return () => window.removeEventListener('keydown', escape);
-  }, [open, impactOpen, onClose]);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', escape);
+    };
+  }, [open, impactOpen, hasShellNav, closeAndRestoreFocus]);
 
   useEffect(() => {
     setOutputRelPath(`exports/${projectId}.${format}`);
@@ -191,8 +251,11 @@ export function ExportDialog({
 
   return (
     <aside
+      ref={sheetRef}
       className="vw-right-sheet"
+      role="dialog"
       aria-labelledby={titleId}
+      tabIndex={-1}
       style={{ flex: '0 0 min(360px, 42%)', minWidth: 0, padding: 0, gap: 0, borderLeft: '1px solid var(--vw-line)' }}
     >
       <header className="vw-portal-dialog-head">
@@ -200,7 +263,7 @@ export function ExportDialog({
           <strong id={titleId}>导出成片</strong>
           <small style={{ display: 'block', color: 'var(--vw-text-3)' }}>{projectLabel}</small>
         </div>
-        <button type="button" className="vw-iconbtn" aria-label="关闭导出抽屉" onClick={onClose}>
+        <button type="button" className="vw-iconbtn" aria-label="关闭导出抽屉" onClick={closeAndRestoreFocus}>
           <CloseIcon />
         </button>
       </header>

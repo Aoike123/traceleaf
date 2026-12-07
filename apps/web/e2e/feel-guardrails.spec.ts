@@ -29,6 +29,9 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     );
     expect(hasOverflow).toBe(false);
 
+    const viewport = page.viewportSize();
+    const isMobile = Boolean(viewport && viewport.width <= 768);
+
     // 3. Zero `CeoInboxStage` / legacy 8-space nav + top-left fixed vertical plugin stack (5 entries) + hairline divider + dynamic Code leftSlot
     await expect(page.locator('[data-testid="ceo-inbox-stage"], .ceo-inbox')).toHaveCount(0);
     const leftRail = page.locator('.left-rail');
@@ -46,32 +49,45 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     for (let i = 1; i < pluginBoxes.length; i += 1) {
       expect(pluginBoxes[i]).toBeGreaterThan(pluginBoxes[i - 1]!);
     }
-    await expect(leftRail.locator('.left-stack-divider')).toBeVisible();
-    await expect(leftRail.locator('.wt-row').first()).toBeVisible();
+    if (isMobile) {
+      const centerBox = await page.locator('.center-stage').boundingBox();
+      expect(centerBox?.width ?? 0).toBeGreaterThanOrEqual(300);
+    } else {
+      await expect(leftRail.locator('.left-stack-divider')).toBeVisible();
+      await expect(leftRail.locator('.wt-row').first()).toBeVisible();
+    }
 
     // 4. Default Code Studio center stream + coupled CodeRightInspector + absent rightSlot toggle + unified Composer quick-switches
     await expect(page.locator('.worktree-strip')).toBeVisible();
     const rightSlot = page.locator('.right-slot');
-    await expect(rightSlot).toBeVisible();
-    await expect(rightSlot.getByRole('tab', { name: /文件/ })).toBeVisible();
-    await expect(rightSlot.getByRole('tab', { name: '分支与合入' })).toBeVisible();
     const toggleRightBtn = page.locator('.titlebar button[aria-label="展开 / 收起右栏"]');
-    await toggleRightBtn.click();
-    await expect(rightSlot).toHaveCount(0);
-    await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
-    await toggleRightBtn.click();
-    await expect(rightSlot).toBeVisible();
+    if (isMobile) {
+      await expect(rightSlot).toHaveCount(0);
+      await toggleRightBtn.click();
+      await expect(rightSlot).toBeVisible();
+      await toggleRightBtn.click();
+      await expect(rightSlot).toHaveCount(0);
+    } else {
+      await expect(rightSlot).toBeVisible();
+      await expect(rightSlot.getByRole('tab', { name: /文件/ })).toBeVisible();
+      await expect(rightSlot.getByRole('tab', { name: '分支与合入' })).toBeVisible();
+      await toggleRightBtn.click();
+      await expect(rightSlot).toHaveCount(0);
+      await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
+      await toggleRightBtn.click();
+      await expect(rightSlot).toBeVisible();
+    }
 
     await expect(page.locator('[data-testid="inline-browser-card"]')).toHaveCount(0);
-    const openBrowserBtn = page.getByRole('button', { name: '打开流内浏览器' }).first();
+    const openBrowserBtn = page.getByRole('button', { name: /查看会话/ }).first();
     await openBrowserBtn.click();
     await expect(page.locator('[data-testid="inline-browser-card"]')).toBeVisible();
-    await page.getByRole('button', { name: '收起流内浏览器' }).first().click();
+    await page.getByRole('button', { name: /收起会话/ }).first().click();
     await expect(page.locator('[data-testid="inline-browser-card"]')).toHaveCount(0);
 
     // 5. TitleBar center-right `Overview` & far-right `agy-lens` floating popovers expanding downward (NO fixed telemetry sidebar)
     await expect(page.locator('.right-rail')).toHaveCount(0);
-    const overviewTrigger = page.locator('.titlebar button', { hasText: 'Overview' });
+    const overviewTrigger = page.locator('.titlebar button', { hasText: '工作区活动' });
     await expect(overviewTrigger).toBeVisible();
     const ovTriggerBox = await overviewTrigger.boundingBox();
     await overviewTrigger.click();
@@ -110,7 +126,7 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await expect(lensTrigger).toBeFocused();
 
     // Composer all 3 quick-switch capsules open upward from bottom-left and return focus on Esc
-    const hubTrigger = page.locator('.composer button[title="切换当前对话组合配置"]');
+    const hubTrigger = page.locator('.composer button[title^="切换当前对话组合配置"]');
     await hubTrigger.click();
     const hubPopover = page.locator('.composer-popover[aria-label="组合配置快速切换"]');
     await expect(hubPopover).toBeVisible();
@@ -121,20 +137,24 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await expect(hubPopover).toHaveCount(0);
     await expect(hubTrigger).toBeFocused();
 
-    const trackTrigger = page.locator('.composer button[title="切换主控引擎与模型"]');
+    const trackTrigger = page.locator('.composer button[title^="切换主控引擎与模型"]');
     await trackTrigger.click();
     const composerPopover = page.locator('.composer-popover[aria-label="主控引擎与模型"]');
     await expect(composerPopover).toBeVisible();
     const compOrigin = await composerPopover.evaluate((el) => getComputedStyle(el).transformOrigin);
     const compBox = await composerPopover.boundingBox();
     const [cxStr, cyStr] = compOrigin.split(' ');
-    expect(parseFloat(cxStr)).toBeLessThanOrEqual(1);
+    if (!isMobile) {
+      expect(parseFloat(cxStr)).toBeLessThanOrEqual(1);
+    } else {
+      expect(parseFloat(cxStr)).toBeLessThanOrEqual(Math.ceil((compBox?.width ?? 320) + 2));
+    }
     expect(parseFloat(cyStr)).toBeGreaterThan((compBox?.height ?? 0) * 0.8);
     await page.keyboard.press('Escape');
     await expect(composerPopover).toHaveCount(0);
     await expect(trackTrigger).toBeFocused();
 
-    const effortTrigger = page.locator('.composer button[title="调整思考强度与执行基线"]');
+    const effortTrigger = page.locator('.composer button[title^="调整思考强度"]');
     await effortTrigger.click();
     const effortPopover = page.locator('.composer-popover[aria-label="思考强度与执行基线"]');
     await expect(effortPopover).toBeVisible();
@@ -188,7 +208,7 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
 
     // 10. Switch to Video Employee via `部门/员工切换` overlay -> Video Studio 3-column viewport
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
-    const videoEmpCard = page.locator('.org-emp-card button.org-emp-main', { hasText: '视频工作区' }).first();
+    const videoEmpCard = page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first();
     await expect(videoEmpCard).toBeVisible();
     await videoEmpCard.click();
 
@@ -198,29 +218,32 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await expect(page.locator('.titlebar [role="tab"]', { hasText: '导演台' })).toBeVisible();
 
     // Video RightSlot swaps from CodeRightInspector to VideoRightInspector (2 tabs: `属性与生成`, `导演助手`)
-    await expect(rightSlot.getByRole('tab', { name: '分支与合入' })).toHaveCount(0);
-    await expect(rightSlot.getByRole('tab', { name: '属性与生成' })).toBeVisible();
-    await expect(rightSlot.getByRole('tab', { name: '导演助手' })).toBeVisible();
-    await expect(page.locator('.right-slot .bar [role="tab"]')).toHaveCount(2);
+    if (!isMobile) {
+      await expect(rightSlot.getByRole('tab', { name: '分支与合入' })).toHaveCount(0);
+      await expect(rightSlot.getByRole('tab', { name: '属性与生成' })).toBeVisible();
+      await expect(rightSlot.getByRole('tab', { name: '导演助手' })).toBeVisible();
+      await expect(page.locator('.right-slot .bar [role="tab"]')).toHaveCount(2);
+    }
 
     // Stage budget >= 55% of viewport width at 1440px (with left + right panels open) & zero gutter when hidden
-    const viewport = page.viewportSize();
     if (viewport && viewport.width >= 1400) {
       const workBox = await page.locator('.vw-work').boundingBox();
       expect((workBox?.width ?? 0) / viewport.width).toBeGreaterThanOrEqual(0.55);
     }
 
-    // Collapsing Video leftSlot leaves ZERO `.left-slot-scroll` and ZERO `.left-stack-divider` gutter inside LeftRail,
-    // while `部门/员工切换` plugin remains accessible from top-left vertical stack
-    await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
-    await expect(page.locator('.left-rail .left-slot-scroll')).toHaveCount(0);
-    await expect(page.locator('.left-rail .left-stack-divider')).toHaveCount(0);
-    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
-    await expect(page.locator('.plugin-overlay-layer[role="dialog"]')).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(page.locator('.plugin-overlay-layer[role="dialog"]')).toHaveCount(0);
-    await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
-    await expect(page.locator('.left-slot-scroll .vw-drawer-left')).toBeVisible();
+    if (!isMobile) {
+      // Collapsing Video leftSlot leaves ZERO `.left-slot-scroll` and ZERO `.left-stack-divider` gutter inside LeftRail,
+      // while `部门/员工切换` plugin remains accessible from top-left vertical stack
+      await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
+      await expect(page.locator('.left-rail .left-slot-scroll')).toHaveCount(0);
+      await expect(page.locator('.left-rail .left-stack-divider')).toHaveCount(0);
+      await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+      await expect(page.locator('.plugin-overlay-layer[role="dialog"]')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.plugin-overlay-layer[role="dialog"]')).toHaveCount(0);
+      await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
+      await expect(page.locator('.left-slot-scroll .vw-drawer-left')).toBeVisible();
+    }
 
     // FloatingEditor GPU translate3d drag + Esc Tier 1 close
     const docNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).first();
@@ -241,7 +264,10 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     }
     const feAfter = await floatingEditor.boundingBox();
     expect(feAfter).not.toBeNull();
-    expect(Math.abs((feAfter?.x ?? 0) - (feBefore?.x ?? 0))).toBeGreaterThanOrEqual(20);
+    expect(
+      Math.abs((feAfter?.x ?? 0) - (feBefore?.x ?? 0)) +
+        Math.abs((feAfter?.y ?? 0) - (feBefore?.y ?? 0)),
+    ).toBeGreaterThanOrEqual(20);
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 

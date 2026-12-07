@@ -26,6 +26,7 @@ export function restoreFocusIfScoped({
   const focusOwnedByClosingPopover =
     activeElement === null ||
     activeElement.tagName === 'BODY' ||
+    activeElement.tagName === 'HTML' ||
     activeElement === trigger ||
     (popover !== null && popover.contains(activeElement));
   if (!focusOwnedByClosingPopover) {

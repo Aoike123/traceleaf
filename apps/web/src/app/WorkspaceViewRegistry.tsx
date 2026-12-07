@@ -50,13 +50,13 @@ export interface WorkspaceSlots {
   overviewSummary?: WorkspaceOverviewSummary | null;
 }
 
-interface WorkspaceViewRegistryValue {
-  slots: WorkspaceSlots;
+interface WorkspaceViewRegistryActions {
   registerSlots: (next: WorkspaceSlots) => void;
   clearSlots: () => void;
 }
 
-const WorkspaceViewRegistryContext = createContext<WorkspaceViewRegistryValue | null>(null);
+const WorkspaceViewRegistrySlotsContext = createContext<WorkspaceSlots>({});
+const WorkspaceViewRegistryActionsContext = createContext<WorkspaceViewRegistryActions | null>(null);
 
 export function WorkspaceViewRegistryProvider({ children }: { children: ReactNode }) {
   const [slots, setSlots] = useState<WorkspaceSlots>({});
@@ -67,21 +67,22 @@ export function WorkspaceViewRegistryProvider({ children }: { children: ReactNod
     setSlots({});
   }, []);
 
-  const value = useMemo<WorkspaceViewRegistryValue>(
-    () => ({ slots, registerSlots, clearSlots }),
-    [slots, registerSlots, clearSlots],
+  const actionsValue = useMemo<WorkspaceViewRegistryActions>(
+    () => ({ registerSlots, clearSlots }),
+    [registerSlots, clearSlots],
   );
 
   return (
-    <WorkspaceViewRegistryContext.Provider value={value}>
-      {children}
-    </WorkspaceViewRegistryContext.Provider>
+    <WorkspaceViewRegistryActionsContext.Provider value={actionsValue}>
+      <WorkspaceViewRegistrySlotsContext.Provider value={slots}>
+        {children}
+      </WorkspaceViewRegistrySlotsContext.Provider>
+    </WorkspaceViewRegistryActionsContext.Provider>
   );
 }
 
 export function useWorkspaceSlots(): WorkspaceSlots {
-  const ctx = useContext(WorkspaceViewRegistryContext);
-  return ctx?.slots ?? {};
+  return useContext(WorkspaceViewRegistrySlotsContext);
 }
 
 /**
@@ -89,16 +90,16 @@ export function useWorkspaceSlots(): WorkspaceSlots {
  * Pass memoized `slots` so updates only propagate when slot inputs change.
  */
 export function useRegisterWorkspaceView(slots: WorkspaceSlots): void {
-  const ctx = useContext(WorkspaceViewRegistryContext);
+  const actions = useContext(WorkspaceViewRegistryActionsContext);
   useEffect(() => {
-    if (!ctx) return;
-    ctx.registerSlots(slots);
-  }, [ctx, slots]);
+    if (!actions) return;
+    actions.registerSlots(slots);
+  }, [actions, slots]);
 
   useEffect(() => {
-    if (!ctx) return;
+    if (!actions) return;
     return () => {
-      ctx.clearSlots();
+      actions.clearSlots();
     };
-  }, [ctx]);
+  }, [actions]);
 }

@@ -307,10 +307,15 @@ export function Composer({
     [getAnchorButton, wb?.lensPopoverOpen, wb?.overviewPopoverOpen, wb?.paletteOpen],
   );
 
-  useEscapeLayer(2, openPopover !== null, () => {
-    closePopoverScoped(openPopover);
-    return true;
-  });
+  useEscapeLayer(
+    2,
+    openPopover !== null,
+    () => {
+      closePopoverScoped(openPopover);
+      return true;
+    },
+    'composer-popover',
+  );
 
   useEffect(() => {
     if (!openPopover) return;

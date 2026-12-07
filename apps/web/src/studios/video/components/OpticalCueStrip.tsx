@@ -1,6 +1,7 @@
 /**
  * 26px Optical Cue Strip & Tabular-Nums Timecode Formatters (`MM:SS.d` / `HH:MM:SS:FF`).
  */
+import { useOptionalShellNavigation } from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { VideoFocusSelection, VideoModeTab } from '../../../contracts/video-studio.ts';
 import { ChevronIcon, CloseIcon } from '../../../shell/Icons.tsx';
 
@@ -67,6 +68,7 @@ export function OpticalCueStrip({
   onToggleDrawer,
   onClearSelection,
 }: OpticalCueStripProps) {
+  const shellNav = useOptionalShellNavigation();
   const effectiveDuration = durationSec > 0 ? durationSec : targetDurationSec;
   const budgetOver = targetDurationSec > 0 && effectiveDuration > targetDurationSec + 0.05;
 
@@ -121,6 +123,7 @@ export function OpticalCueStrip({
           </span>
         )}
         <span
+          className="vw-cue-hint"
           style={{
             overflow: 'hidden',
             textOverflow: 'ellipsis',
@@ -133,6 +136,18 @@ export function OpticalCueStrip({
       </div>
 
       <div className="vw-cue-right">
+        {shellNav && (
+          <button
+            type="button"
+            className="btn-ghost is-compact"
+            aria-pressed={shellNav.isFocusMode}
+            aria-keyshortcuts="Shift+Backslash"
+            title="切换专注模式 (Shift+\)"
+            onClick={shellNav.toggleFocusMode}
+          >
+            {shellNav.isFocusMode ? '退出专注' : '专注'}
+          </button>
+        )}
         {dirtyMessage && (
           <span className="vw-badge is-warn" style={{ height: 18 }}>
             {dirtyMessage}
