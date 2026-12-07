@@ -2834,7 +2834,7 @@ async fn concurrent_call_write_leases_are_isolated_from_release_all_for_thread()
     let write_task = tokio::spawn(async move {
         call_leases
             .call_write(
-                call_plugin.as_ref(),
+                call_plugin,
                 &StudioSessionCtx {
                     studio_id: "block".into(),
                     workspace_id: "ws_iso".into(),
@@ -5219,3 +5219,6 @@ mod tests_round1;
 
 #[path = "tests_config_arbitration.rs"]
 mod tests_config_arbitration;
+
+#[path = "tests_leases_and_cleanup.rs"]
+mod tests_leases_and_cleanup;

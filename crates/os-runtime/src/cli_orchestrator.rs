@@ -250,6 +250,7 @@ impl CliOrchestrator {
                 Err(err) => return Err(DriverFailure::Terminal(error(err))),
             };
             let ep = &lease.endpoint;
+            turn.last_endpoint_id = Some(ep.id.clone());
             if excluded.contains(&ep.id) {
                 return Err(DriverFailure::Terminal(error(
                     "router returned excluded endpoint",
@@ -384,7 +385,7 @@ impl CliOrchestrator {
                     .classify_cli_failure(
                         e,
                         pool,
-                        &ep.id,
+                        &lease,
                         model,
                         &excluded,
                         quota_guards,
@@ -415,8 +416,8 @@ impl CliOrchestrator {
             server_closed?;
             released?;
             result.map_err(|e| DriverFailure::Terminal(e.err))?;
-            self.pool.report(
-                &ep.id,
+            self.pool.report_for_lease(
+                &lease,
                 EndpointOutcome::Ok {
                     latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
                 },
@@ -433,7 +434,7 @@ impl CliOrchestrator {
         &self,
         e: &CliError,
         pool: &str,
-        endpoint_id: &str,
+        lease: &os_pool::PoolLease,
         model: Option<&str>,
         excluded: &HashSet<String>,
         quota_guards: Option<&QuotaGuardRegistry>,
@@ -443,6 +444,7 @@ impl CliOrchestrator {
         cleanup_ok: bool,
         adaptive_single_pool: bool,
     ) -> Option<CliFailureAction> {
+        let endpoint_id = lease.endpoint.id.as_str();
         let outcome_to_report = if e.quota_exhausted {
             Some(EndpointOutcome::QuotaExhausted {
                 resets_at_ms: e.resets_at_ms,
@@ -458,27 +460,28 @@ impl CliOrchestrator {
 
         let is_rate_limit_429 = matches!(outcome_to_report, EndpointOutcome::RateLimited { .. });
         let is_quota = matches!(outcome_to_report, EndpointOutcome::QuotaExhausted { .. });
-        self.pool.report(endpoint_id, outcome_to_report);
+        self.pool.report_for_lease(lease, outcome_to_report);
         if let Some(guards) = quota_guards {
             if is_quota {
                 guards.mark_exhausted(pool, e.resets_at_ms, QuotaWindowKind::FiveHour);
             } else if is_rate_limit_429 {
                 let mut check_excluded = excluded.clone();
                 check_excluded.insert(endpoint_id.to_owned());
-                let no_more_in_pool = self
-                    .pool
-                    .resolve_adaptive_candidate_for_thread_async(
-                        &[pool.to_owned()],
-                        None,
-                        model,
-                        &check_excluded,
-                        None,
-                        None,
-                        Some(&turn.ctx.thread_id),
-                        false,
-                    )
-                    .await
-                    .is_err();
+                let no_more_in_pool = matches!(
+                    self.pool
+                        .resolve_adaptive_candidate_for_thread_async(
+                            &[pool.to_owned()],
+                            None,
+                            model,
+                            &check_excluded,
+                            None,
+                            None,
+                            Some(&turn.ctx.thread_id),
+                            false,
+                        )
+                        .await,
+                    Err(PoolError::NoHealthyEndpoint(_))
+                );
                 if no_more_in_pool {
                     guards.mark_exhausted(pool, e.resets_at_ms, QuotaWindowKind::Unknown);
                 }

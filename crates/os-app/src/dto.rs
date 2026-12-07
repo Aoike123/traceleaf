@@ -703,6 +703,10 @@ pub struct ExecuteCleanupResult {
     pub deleted_threads: usize,
     pub preserved_ledger: bool,
     pub skipped_active_ids: Vec<String>,
+    #[serde(default)]
+    pub failed_cleanup_thread_ids: Vec<String>,
+    #[serde(default)]
+    pub cleanup_errors: Vec<String>,
 }
 
 fn default_avatar_kind() -> String {

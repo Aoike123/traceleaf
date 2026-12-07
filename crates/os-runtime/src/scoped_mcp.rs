@@ -1,6 +1,7 @@
 use crate::{
     CanonicalMessage, CanonicalTranscript, RuntimeError, RuntimeEvent, ScopedMcpGateConfig, error,
 };
+use futures_util::FutureExt;
 use os_governance::LeaseManager;
 use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult};
 use serde_json::json;
@@ -126,12 +127,72 @@ impl WriteLeases {
             let _ = task.await;
         }
         let mut failure = None;
-        for key in std::mem::take(&mut self.held) {
-            if let Err(e) = self.leases.release(&key, &self.holder).await {
+        while let Some(key) = self.held.last().cloned() {
+            let res = self.leases.release(&key, &self.holder).await;
+            // Pop only after awaiting release so mid-batch cancellation keeps remaining keys for `Drop`.
+            self.held.remove(&key);
+            if let Err(e) = res {
                 failure = Some(error(e));
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WriteLeaseRetainer {
+    inner: Arc<tokio::sync::Mutex<WriteLeases>>,
+    session_alive: Arc<AtomicBool>,
+}
+
+impl WriteLeaseRetainer {
+    pub(crate) async fn acquire(&self, keys: Vec<String>) -> Result<(), RuntimeError> {
+        self.inner.lock().await.acquire(keys).await
+    }
+
+    pub(crate) async fn release_if_orphaned(&self) {
+        if !self.session_alive.load(Ordering::Acquire) {
+            let _ = self.inner.lock().await.release().await;
+        }
+    }
+}
+
+pub(crate) struct WriteLeaseSession {
+    inner: Arc<tokio::sync::Mutex<WriteLeases>>,
+    session_alive: Arc<AtomicBool>,
+    pub(crate) lost_lease: CancellationToken,
+}
+
+impl WriteLeaseSession {
+    pub(crate) fn new(leases: Arc<dyn LeaseManager>, ctx: &StudioSessionCtx) -> Self {
+        let wl = WriteLeases::new(leases, ctx);
+        let lost_lease = wl.lost_lease.clone();
+        Self {
+            inner: Arc::new(tokio::sync::Mutex::new(wl)),
+            session_alive: Arc::new(AtomicBool::new(true)),
+            lost_lease,
+        }
+    }
+
+    pub(crate) fn retainer(&self) -> WriteLeaseRetainer {
+        WriteLeaseRetainer {
+            inner: self.inner.clone(),
+            session_alive: self.session_alive.clone(),
+        }
+    }
+
+    pub(crate) async fn acquire(&self, keys: Vec<String>) -> Result<(), RuntimeError> {
+        self.inner.lock().await.acquire(keys).await
+    }
+
+    pub(crate) async fn release(&self) -> Result<(), RuntimeError> {
+        self.inner.lock().await.release().await
+    }
+}
+
+impl Drop for WriteLeaseSession {
+    fn drop(&mut self) {
+        self.session_alive.store(false, Ordering::Release);
     }
 }
 
@@ -145,7 +206,7 @@ pub struct ScopedMcpGate {
     authenticated: bool,
     pub(crate) ctx: StudioSessionCtx,
     studio: Arc<dyn StudioPlugin>,
-    leases: WriteLeases,
+    leases: WriteLeaseSession,
     pub(crate) workspace: Option<crate::runtime::WorkspaceBinding>,
     allowlist: Option<HashSet<String>>,
     targets: BTreeSet<String>,
@@ -203,7 +264,7 @@ impl ScopedMcpGate {
             completed_call_order: VecDeque::new(),
             token: Some(config.session_token),
             authenticated: false,
-            leases: WriteLeases::new(leases, &ctx),
+            leases: WriteLeaseSession::new(leases, &ctx),
             workspace: None,
             ctx,
             studio,
@@ -391,9 +452,36 @@ impl ScopedMcpGate {
         if def.is_write || matches!(call.name.as_str(), "os_delegate" | "os_delegate_start") {
             self.mark_write_committed();
         }
-        let result =
-            crate::native_loop::call_tool_cancellable(&*self.studio, &self.ctx, &call, cancel)
+        let result = if def.is_write {
+            let studio_task = self.studio.clone();
+            let ctx_task = self.ctx.clone();
+            let call_task = call.clone();
+            let cancel_task = cancel.clone();
+            let retainer = self.leases.retainer();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let res = std::panic::AssertUnwindSafe(crate::native_loop::call_tool_cancellable(
+                    &*studio_task,
+                    &ctx_task,
+                    &call_task,
+                    &cancel_task,
+                ))
+                .catch_unwind()
                 .await;
+                retainer.release_if_orphaned().await;
+                let _ = done_tx.send(res);
+            });
+            match done_rx.await {
+                Ok(Ok(res)) => res,
+                Ok(Err(payload)) => Err(crate::runtime::format_panic_error(
+                    "studio write tool panicked",
+                    payload,
+                )),
+                Err(_) => Err(error("write tool task aborted")),
+            }
+        } else {
+            crate::native_loop::call_tool_cancellable(&*self.studio, &self.ctx, &call, cancel).await
+        };
         if let Some(binding) = &self.workspace
             && result.as_ref().is_ok_and(|r| r.workspace_released)
         {
@@ -456,6 +544,203 @@ impl ScopedMcpGate {
         state
             .map(|_| r)
             .map_err(|e| error(self.redactor.text(&e.to_string())))
+    }
+
+    pub(crate) async fn list_tools_from_mutex(
+        gate: &tokio::sync::Mutex<Self>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ToolDef>, RuntimeError> {
+        let (studio, ctx, allowed) = {
+            let g = gate.lock().await;
+            g.check()?;
+            let Some(allowed) = g.allowlist.clone() else {
+                return Ok(Vec::new());
+            };
+            (g.studio.clone(), g.ctx.clone(), allowed)
+        };
+        let mut tools = crate::native_loop::interruptible(cancel, studio.list_tools(&ctx)).await?;
+        tools.retain(|t| allowed.contains(&t.name));
+        Ok(tools)
+    }
+
+    pub(crate) async fn call_tool_from_mutex(
+        gate: &tokio::sync::Mutex<Self>,
+        call: ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, RuntimeError> {
+        let (studio, ctx, allowed) = {
+            let g = gate.lock().await;
+            if g.sealed || g.leases.lost_lease.is_cancelled() {
+                return Err(error("studio session closed or lease lost"));
+            }
+            let Some(allowed) = g.allowlist.clone() else {
+                return Err(error("tool outside session allowlist"));
+            };
+            if !allowed.contains(&call.name) {
+                return Err(error("tool outside session allowlist"));
+            }
+            if let Some((previous, result)) = g.completed_calls.get(&call.call_id) {
+                if previous.name != call.name || previous.arguments != call.arguments {
+                    return Err(error("tool call ID reused with different arguments"));
+                }
+                return Ok(result.clone());
+            }
+            (g.studio.clone(), g.ctx.clone(), allowed)
+        };
+
+        let def = crate::native_loop::interruptible(cancel, studio.list_tools(&ctx))
+            .await?
+            .into_iter()
+            .find(|d| d.name == call.name && allowed.contains(&d.name))
+            .ok_or_else(|| error("tool outside session allowlist"))?;
+        validate_arguments(&def, &call.arguments)?;
+
+        let (mut ctx_for_bind, workspace, retainer) = {
+            let mut g = gate.lock().await;
+            if g.sealed || g.leases.lost_lease.is_cancelled() {
+                return Err(error("studio session closed or lease lost"));
+            }
+            if let Some((previous, result)) = g.completed_calls.get(&call.call_id) {
+                if previous.name != call.name || previous.arguments != call.arguments {
+                    return Err(error("tool call ID reused with different arguments"));
+                }
+                return Ok(result.clone());
+            }
+            if def.is_write && g.uncertain_write {
+                return Err(error("write tools blocked after uncertain write failure"));
+            }
+            g.guard.step()?;
+            (g.ctx.clone(), g.workspace.clone(), g.leases.retainer())
+        };
+
+        if def.is_write {
+            if let Some(binding) = &workspace {
+                binding.bind(&mut ctx_for_bind, &*studio).await?;
+            }
+            retainer
+                .acquire(studio.resolve_lease_keys(&call.name, &call.arguments))
+                .await?;
+        }
+
+        let (safe_call, ctx_exec) = {
+            let mut g = gate.lock().await;
+            if g.sealed || g.leases.lost_lease.is_cancelled() {
+                return Err(error("studio session closed or lease lost"));
+            }
+            if workspace.is_some() {
+                g.ctx.root_path = ctx_for_bind.root_path.clone();
+            }
+            g.finish_text();
+            let safe_call = g.redactor.call(&call);
+            let _ = g.events.send(RuntimeEvent::ToolCallStarted {
+                thread_id: g.ctx.thread_id.clone(),
+                turn_id: g.turn.clone(),
+                tool: safe_call.name.clone(),
+                call_id: safe_call.call_id.clone(),
+                args_preview: safe_call.arguments.to_string().chars().take(256).collect(),
+            });
+            // The plugin can touch disk on its first poll, even if its result is lost.
+            // Delegation spawns a durable child turn that must not be re-dispatched after failure.
+            if def.is_write || matches!(call.name.as_str(), "os_delegate" | "os_delegate_start") {
+                g.mark_write_committed();
+            }
+            (safe_call, g.ctx.clone())
+        };
+
+        let started = Instant::now();
+        let result = if def.is_write {
+            let studio_task = studio.clone();
+            let ctx_task = ctx_exec.clone();
+            let call_task = call.clone();
+            let cancel_task = cancel.clone();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let res = std::panic::AssertUnwindSafe(crate::native_loop::call_tool_cancellable(
+                    &*studio_task,
+                    &ctx_task,
+                    &call_task,
+                    &cancel_task,
+                ))
+                .catch_unwind()
+                .await;
+                retainer.release_if_orphaned().await;
+                let _ = done_tx.send(res);
+            });
+            match done_rx.await {
+                Ok(Ok(res)) => res,
+                Ok(Err(payload)) => Err(crate::runtime::format_panic_error(
+                    "studio write tool panicked",
+                    payload,
+                )),
+                Err(_) => Err(error("write tool task aborted")),
+            }
+        } else {
+            crate::native_loop::call_tool_cancellable(&*studio, &ctx_exec, &call, cancel).await
+        };
+        if let Some(binding) = &workspace
+            && result.as_ref().is_ok_and(|r| r.workspace_released)
+        {
+            binding.tool_returned().await;
+        }
+        let state =
+            crate::native_loop::interruptible(cancel, studio.render_context(&ctx_exec)).await;
+
+        let mut g = gate.lock().await;
+        let mut r = result.unwrap_or_else(|e| ToolResult {
+            ok: false,
+            content: vec![json!({"type":"text","text":e.to_string()})],
+            wrote_targets: vec![],
+            workspace_released: false,
+        });
+        if !r.wrote_targets.is_empty() {
+            g.mark_write_committed();
+        }
+        g.uncertain_write |= def.is_write && !r.ok && r.wrote_targets.is_empty();
+        g.targets.extend(r.wrote_targets.iter().cloned());
+        r = g.redactor.result(r);
+        let _ = g.events.send(RuntimeEvent::ToolCallFinished {
+            thread_id: g.ctx.thread_id.clone(),
+            turn_id: g.turn.clone(),
+            tool: safe_call.name.clone(),
+            call_id: safe_call.call_id.clone(),
+            ok: r.ok,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            wrote_targets: r.wrote_targets.clone(),
+        });
+        if let Ok(state) = &state
+            && g.state_hash.as_ref() != Some(&state.state_hash)
+        {
+            r.content.push(json!({"type":"text","text":format!("<studio_state_delta>{}</studio_state_delta>",g.redactor.text(&state.state))}));
+            g.state_hash = Some(state.state_hash.clone());
+        }
+        g.transcript.messages.push(CanonicalMessage::Assistant {
+            text: String::new(),
+            calls: vec![safe_call.clone()],
+            native: None,
+        });
+        let cap = g
+            .guard
+            .max_steps
+            .saturating_mul(4)
+            .max(MIN_COMPLETED_CALL_ENTRIES);
+        if !g.completed_calls.contains_key(&call.call_id)
+            && g.completed_calls.len() >= cap
+            && let Some(oldest) = g.completed_call_order.pop_front()
+        {
+            g.completed_calls.remove(&oldest);
+        }
+        if !g.completed_calls.contains_key(&call.call_id) {
+            g.completed_call_order.push_back(call.call_id.clone());
+        }
+        g.completed_calls
+            .insert(call.call_id.clone(), (call, r.clone()));
+        g.transcript.messages.push(CanonicalMessage::Tool {
+            call: safe_call,
+            result: r.clone(),
+        });
+        state
+            .map(|_| r)
+            .map_err(|e| error(g.redactor.text(&e.to_string())))
     }
     /// Runs `StudioPlugin::verify_edits` across written targets and returns a repair prompt if needed.
     ///

@@ -737,6 +737,7 @@ mod adaptive_failover;
 mod authz_and_tracks;
 mod cli_sessions;
 mod delegation;
+mod lease_and_outcome_guards;
 mod native_turns;
 mod persistence;
 mod wire_protocol;

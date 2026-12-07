@@ -9,7 +9,7 @@ use os_core::{
 };
 use os_db::{
     OsDb,
-    rusqlite::{params, types::Type},
+    rusqlite::{OptionalExtension, params, types::Type},
 };
 use os_pool::{
     EndpointKind, PoolEndpoint, PoolEndpointStore, RoutingStrategy, builtin_cli_presets,
@@ -262,10 +262,17 @@ impl MeridianApp {
             max_concurrency: req.max_concurrency.unwrap_or(2).max(1),
             enabled: req.enabled.unwrap_or(true),
         };
-        let prev_endpoint = load_pool_endpoint_views_sync(&self.db, &self.data_dir)?
-            .into_iter()
-            .find(|view| view.endpoint.id == endpoint.id)
-            .map(|view| view.endpoint);
+        let db_snap = self.db.clone();
+        let data_dir_snap = self.data_dir.clone();
+        let ep_id_snap = endpoint.id.clone();
+        let prev_endpoint = tokio::task::spawn_blocking(move || {
+            load_pool_endpoint_views_sync(&db_snap, &data_dir_snap)
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("load endpoint snapshot failed: {e}")))??
+        .into_iter()
+        .find(|view| view.endpoint.id == ep_id_snap)
+        .map(|view| view.endpoint);
 
         let cred_ref = endpoint.credential_ref.trim().to_string();
         let new_secret = req
@@ -293,61 +300,58 @@ impl MeridianApp {
         match db_res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                if let Some(prev) = prev_secret {
-                    match prev {
-                        Some(old) => {
-                            let _ = self.vault.set(&cred_ref, old).await;
-                        }
-                        None => {
-                            let _ = self.vault.unset(&cred_ref).await;
-                        }
-                    }
-                }
-                return Err(AppError::Database(e.to_string()));
+                let comp_err = self.compensate_vault_secret(&cred_ref, prev_secret).await;
+                return Err(format_phase_error(
+                    "database_upsert",
+                    &AppError::from(e),
+                    comp_err,
+                ));
             }
             Err(err) => {
-                if let Some(prev) = prev_secret {
-                    match prev {
-                        Some(old) => {
-                            let _ = self.vault.set(&cred_ref, old).await;
-                        }
-                        None => {
-                            let _ = self.vault.unset(&cred_ref).await;
-                        }
-                    }
-                }
-                return Err(err);
+                let comp_err = self.compensate_vault_secret(&cred_ref, prev_secret).await;
+                return Err(format_phase_error("database_upsert", &err, comp_err));
             }
         }
 
-        if endpoint.enabled
-            && let Err(sync_err) = sync_cli_account(&self.accounts, &endpoint, &self.data_dir)
-        {
-            let db_rollback = self.db.clone();
-            let eid_rb = endpoint.id.clone();
-            let prev_rb = prev_endpoint.clone();
-            let _ = tokio::task::spawn_blocking(move || match prev_rb {
-                Some(old) => PoolEndpointStore::upsert_endpoint(&db_rollback, &old)
-                    .map_err(|e| AppError::Database(e.to_string())),
-                None => db_rollback
-                    .write_transaction(|tx| {
-                        tx.execute("DELETE FROM pool_endpoints WHERE id = ?1", [&eid_rb])?;
-                        Ok(())
-                    })
-                    .map_err(AppError::from),
+        if endpoint.enabled {
+            let accounts = self.accounts.clone();
+            let ep_sync = endpoint.clone();
+            let data_dir_sync = self.data_dir.clone();
+            let sync_res = tokio::task::spawn_blocking(move || {
+                sync_cli_account(&accounts, &ep_sync, &data_dir_sync)
             })
-            .await;
-            if let Some(prev) = prev_secret {
-                match prev {
-                    Some(old) => {
-                        let _ = self.vault.set(&cred_ref, old).await;
-                    }
-                    None => {
-                        let _ = self.vault.unset(&cred_ref).await;
-                    }
+            .await
+            .map_err(|e| AppError::Runtime(format!("sync cli account task failed: {e}")))
+            .and_then(|res| res);
+
+            if let Err(sync_err) = sync_res {
+                let mut comp_failures = Vec::new();
+                let db_rollback = self.db.clone();
+                let eid_rb = endpoint.id.clone();
+                let prev_rb = prev_endpoint.clone();
+                let db_rb_res = tokio::task::spawn_blocking(move || match prev_rb {
+                    Some(old) => PoolEndpointStore::upsert_endpoint(&db_rollback, &old)
+                        .map_err(AppError::from),
+                    None => db_rollback
+                        .write_transaction(|tx| {
+                            tx.execute("DELETE FROM pool_endpoints WHERE id = ?1", [&eid_rb])?;
+                            Ok(())
+                        })
+                        .map_err(AppError::from),
+                })
+                .await
+                .map_err(|e| AppError::Runtime(format!("database rollback task failed: {e}")))
+                .and_then(|res| res);
+                if let Err(err) = db_rb_res {
+                    comp_failures.push(format!("database_rollback: {err}"));
                 }
+                comp_failures.extend(self.compensate_vault_secret(&cred_ref, prev_secret).await);
+                return Err(format_phase_error(
+                    "cli_account_sync",
+                    &sync_err,
+                    comp_failures,
+                ));
             }
-            return Err(sync_err);
         }
 
         // Update in-place so existing semaphore permits remain intact and generation bumps cleanly.
@@ -372,6 +376,24 @@ impl MeridianApp {
         Ok(view)
     }
 
+    async fn compensate_vault_secret(
+        &self,
+        cred_ref: &str,
+        prev_secret: Option<Option<Zeroizing<String>>>,
+    ) -> Vec<String> {
+        let Some(prev) = prev_secret else {
+            return Vec::new();
+        };
+        let res = match prev {
+            Some(old) => self.vault.set(cred_ref, old).await,
+            None => self.vault.unset(cred_ref).await.map(|_| ()),
+        };
+        match res {
+            Ok(()) => Vec::new(),
+            Err(err) => vec![format!("vault_rollback: {err}")],
+        }
+    }
+
     pub async fn toggle_pool_endpoint(
         &self,
         id: &str,
@@ -385,33 +407,55 @@ impl MeridianApp {
         let _guard = self.endpoint_lock.lock().await;
         let ep_id = id.to_owned();
         let now = now_ms();
-        let changed = self
-            .db
-            .run(move |conn| {
-                Ok(conn.execute(
+        let db = self.db.clone();
+        let prev_enabled = tokio::task::spawn_blocking(move || {
+            db.write_transaction(|tx| {
+                let prev: Option<i64> = tx
+                    .query_row(
+                        "SELECT enabled FROM pool_endpoints WHERE id = ?1",
+                        [&ep_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(prev_flag) = prev else {
+                    return Ok(None);
+                };
+                tx.execute(
                     "UPDATE pool_endpoints SET enabled=?1, updated_at_ms=?2 WHERE id=?3",
                     params![if enabled { 1i64 } else { 0i64 }, now, &ep_id],
-                )?)
+                )?;
+                Ok(Some(prev_flag != 0))
             })
-            .await?;
-        if changed == 0 {
-            return Err(AppError::NotFound(format!("endpoint `{id}` not found")));
-        }
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("toggle endpoint failed: {e}")))??
+        .ok_or_else(|| AppError::NotFound(format!("endpoint `{id}` not found")))?;
+
         if !self.pool_router.set_endpoint_enabled(id, enabled) {
             let rollback_id = id.to_owned();
-            let prev_enabled = !enabled;
-            let _ = self
-                .db
-                .run(move |conn| {
-                    Ok(conn.execute(
+            let db_rb = self.db.clone();
+            let rb_res = tokio::task::spawn_blocking(move || {
+                db_rb.write_transaction(|tx| {
+                    tx.execute(
                         "UPDATE pool_endpoints SET enabled=?1 WHERE id=?2",
                         params![if prev_enabled { 1i64 } else { 0i64 }, &rollback_id],
-                    )?)
+                    )?;
+                    Ok(())
                 })
-                .await;
-            return Err(AppError::Runtime(format!(
-                "pool router missing endpoint `{id}`"
-            )));
+            })
+            .await
+            .map_err(|e| AppError::Runtime(format!("database rollback task failed: {e}")))
+            .and_then(|res| res.map_err(AppError::from));
+            let comp_failures = match rb_res {
+                Ok(()) => Vec::new(),
+                Err(err) => vec![format!("database_rollback: {err}")],
+            };
+            let phase_err = AppError::Runtime(format!("pool router missing endpoint `{id}`"));
+            return Err(format_phase_error(
+                "pool_router_toggle",
+                &phase_err,
+                comp_failures,
+            ));
         }
         let db = self.db.clone();
         let data_dir = self.data_dir.clone();
@@ -455,5 +499,23 @@ impl MeridianApp {
             let _ = self.vault.unset(&cred_ref).await;
         }
         Ok(())
+    }
+}
+
+fn format_phase_error(failed_phase: &str, err: &AppError, comp_failures: Vec<String>) -> AppError {
+    let comp_suffix = if comp_failures.is_empty() {
+        String::new()
+    } else {
+        format!("; compensation failed: {}", comp_failures.join("; "))
+    };
+    let detail = format!("phase `{failed_phase}` failed: {err}{comp_suffix}");
+    match err {
+        AppError::Database(_) => AppError::Database(detail),
+        AppError::InvalidArgument(_) => AppError::InvalidArgument(detail),
+        AppError::NotFound(_) => AppError::NotFound(detail),
+        AppError::Unauthorized(_) => AppError::Unauthorized(detail),
+        AppError::Studio(_) => AppError::Studio(detail),
+        AppError::Conflict(_) => AppError::Conflict(detail),
+        AppError::Runtime(_) => AppError::Runtime(detail),
     }
 }
