@@ -13,9 +13,12 @@ pub use attribution::{
     AttributionBucket, AttributionSummary, CostAttributionBucket, CostAttributionSummary,
 };
 
-use crate::quota::{RESET_MATCH_TOLERANCE_MS, WEEK_MS};
+use crate::quota::{
+    RESET_MATCH_TOLERANCE_MS, cycle_id as quota_cycle_id, default_cycle_start, window_length_ms,
+};
 use crate::{
     CallPurpose, CostSource, LlmCallTelemetry, MediaJobTelemetry, QuotaWindow, TelemetryStore,
+    clamp_unit_fraction,
 };
 use async_trait::async_trait;
 use os_core::OsError;
@@ -26,7 +29,7 @@ use std::path::Path;
 /// SQLite ledger shared by native and CLI tracks. The persisted dedupe key identifies one billed call.
 #[derive(Clone)]
 pub struct SqliteTelemetryStore {
-    pub db: OsDb,
+    db: OsDb,
 }
 
 impl SqliteTelemetryStore {
@@ -53,6 +56,7 @@ impl SqliteTelemetryStore {
     }
 
     pub fn record_llm_call_sync(&self, call: &LlmCallTelemetry) -> Result<(), OsError> {
+        validate_llm_call(call)?;
         let context_json = llm_context_json(call)?;
         self.db
             .with_conn(|conn| write_llm_call(conn, call, context_json))
@@ -60,6 +64,7 @@ impl SqliteTelemetryStore {
     }
 
     pub fn record_media_job_sync(&self, job: &MediaJobTelemetry) -> Result<(), OsError> {
+        validate_media_job(job)?;
         self.db
             .with_conn(|conn| write_media_job(conn, job))
             .map_err(OsError::from)
@@ -88,6 +93,7 @@ impl From<OsDb> for SqliteTelemetryStore {
 #[async_trait]
 impl TelemetryStore for SqliteTelemetryStore {
     async fn record_llm_call(&self, call: LlmCallTelemetry) -> Result<(), OsError> {
+        validate_llm_call(&call)?;
         let context_json = llm_context_json(&call)?;
         self.db
             .run(move |conn| write_llm_call(conn, &call, context_json))
@@ -96,6 +102,7 @@ impl TelemetryStore for SqliteTelemetryStore {
     }
 
     async fn record_media_job(&self, job: MediaJobTelemetry) -> Result<(), OsError> {
+        validate_media_job(&job)?;
         self.db
             .run(move |conn| write_media_job(conn, &job))
             .await
@@ -234,6 +241,57 @@ fn write_media_job(conn: &Connection, job: &MediaJobTelemetry) -> Result<(), DbE
     Ok(())
 }
 
+fn validate_llm_call(call: &LlmCallTelemetry) -> Result<(), OsError> {
+    if call.id.trim().is_empty()
+        || call.dedupe_key.trim().is_empty()
+        || call.workspace_id.trim().is_empty()
+        || call.studio_id.trim().is_empty()
+        || call.thread_id.trim().is_empty()
+    {
+        return Err(OsError::InvalidArgument(
+            "llm call id, dedupe_key, workspace_id, studio_id and thread_id are required"
+                .to_string(),
+        ));
+    }
+    if call
+        .cost_usd
+        .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+    {
+        return Err(OsError::InvalidArgument(
+            "llm call cost_usd must be finite and non-negative".to_string(),
+        ));
+    }
+    if call
+        .stream_tok_per_sec
+        .is_some_and(|tps| !tps.is_finite() || tps < 0.0)
+    {
+        return Err(OsError::InvalidArgument(
+            "llm call stream_tok_per_sec must be finite and non-negative".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_media_job(job: &MediaJobTelemetry) -> Result<(), OsError> {
+    if job.job_id.trim().is_empty()
+        || job.workspace_id.trim().is_empty()
+        || job.studio_id.trim().is_empty()
+    {
+        return Err(OsError::InvalidArgument(
+            "media job_id, workspace_id and studio_id are required".to_string(),
+        ));
+    }
+    if job
+        .cost_usd
+        .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+    {
+        return Err(OsError::InvalidArgument(
+            "media job cost_usd must be finite and non-negative".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_quota_window(window: &QuotaWindow) -> Result<(), OsError> {
     if window.pool_id.trim().is_empty()
         || window.endpoint_id.trim().is_empty()
@@ -241,6 +299,11 @@ fn validate_quota_window(window: &QuotaWindow) -> Result<(), OsError> {
     {
         return Err(OsError::InvalidArgument(
             "quota pool, endpoint and window_kind are required".to_string(),
+        ));
+    }
+    if !window.remaining_fraction.is_finite() {
+        return Err(OsError::InvalidArgument(
+            "quota remaining_fraction must be finite".to_string(),
         ));
     }
     Ok(())
@@ -251,7 +314,7 @@ fn write_quota_observation(
     window: &QuotaWindow,
     observed_at_ms: i64,
 ) -> Result<(), DbError> {
-    let used = (1.0 - window.remaining_fraction).clamp(0.0, 1.0);
+    let used = clamp_unit_fraction(1.0 - window.remaining_fraction);
     let requested_reset = window.resets_at_ms;
     let tx = conn.unchecked_transaction()?;
     let latest: Option<(String, i64, i64)> = tx
@@ -270,12 +333,10 @@ fn write_quota_observation(
         )
         .optional()?;
 
-    let (cycle_id, cycle_start, resets_at_ms) = if let Some((id, old_reset, frozen)) = latest {
+    let cycle_id = if let Some((id, old_reset, frozen)) = latest {
         let reset_changed = requested_reset
             .is_some_and(|reset| reset > old_reset.saturating_add(RESET_MATCH_TOLERANCE_MS));
-        let reset_passed = requested_reset
-            .map(|_| observed_at_ms >= old_reset)
-            .unwrap_or(false);
+        let reset_passed = requested_reset.is_some() && observed_at_ms >= old_reset;
         if reset_changed || (reset_passed && frozen == 0) {
             tx.execute(
                 "UPDATE quota_cycles
@@ -295,11 +356,11 @@ fn write_quota_observation(
                 next_reset,
             );
             insert_quota_cycle(&tx, &next_id, window, Some(old_reset), next_reset, used)?;
-            (next_id, Some(old_reset), next_reset)
+            next_id
         } else {
             // Reuse the same cycle. A frozen row with the same reset
             // remains the owner of late observations at that boundary.
-            (id, None, old_reset)
+            id
         }
     } else {
         let reset = requested_reset.unwrap_or_else(|| {
@@ -313,7 +374,7 @@ fn write_quota_observation(
         );
         let start = default_cycle_start(&window.window_kind, reset);
         insert_quota_cycle(&tx, &next_id, window, start, reset, used)?;
-        (next_id, start, reset)
+        next_id
     };
 
     tx.execute(
@@ -323,8 +384,6 @@ fn write_quota_observation(
          WHERE id = ?1",
         params![cycle_id, used],
     )?;
-    let _ = cycle_start;
-    let _ = resets_at_ms;
 
     tx.execute(
         "INSERT OR IGNORE INTO quota_observations
@@ -403,27 +462,6 @@ fn insert_quota_cycle(
         ],
     )?;
     Ok(())
-}
-
-fn quota_cycle_id(pool: &str, endpoint: &str, kind: &str, resets_at_ms: i64) -> String {
-    format!("cycle:{pool}:{endpoint}:{kind}:{resets_at_ms}")
-}
-
-fn default_cycle_start(window_kind: &str, resets_at_ms: i64) -> Option<i64> {
-    const FIVE_HOUR_MS: i64 = 5 * 60 * 60 * 1_000;
-    match window_kind {
-        "weekly" => Some(resets_at_ms.saturating_sub(WEEK_MS)),
-        "five_hour" | "5h" => Some(resets_at_ms.saturating_sub(FIVE_HOUR_MS)),
-        _ => None,
-    }
-}
-
-fn window_length_ms(window_kind: &str) -> i64 {
-    const FIVE_HOUR_MS: i64 = 5 * 60 * 60 * 1_000;
-    match window_kind {
-        "five_hour" | "5h" => FIVE_HOUR_MS,
-        _ => WEEK_MS,
-    }
 }
 
 fn purpose_str(purpose: &CallPurpose) -> &'static str {

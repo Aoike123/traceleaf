@@ -1,7 +1,7 @@
 //! Company, studio, workspace and deliverable totals from the usage ledgers.
 
 use super::{SqliteTelemetryStore, from_i64};
-use crate::{LlmCallTelemetry, MediaJobTelemetry, quota::ActivityRange};
+use crate::{LlmCallTelemetry, MediaJobTelemetry, finite_non_negative, quota::ActivityRange};
 use os_core::OsError;
 use os_db::rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,10 @@ impl CostAttributionBucket {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the SQL aggregate columns 1:1"
+    )]
     pub fn add_llm_aggregate(
         &mut self,
         cost_usd: f64,
@@ -60,8 +63,9 @@ impl CostAttributionBucket {
         reasoning_tokens: u64,
         calls: u64,
     ) {
-        self.llm_cost_usd += cost_usd;
-        self.total_cost_usd += cost_usd;
+        let safe_cost = finite_non_negative(cost_usd);
+        self.llm_cost_usd += safe_cost;
+        self.total_cost_usd += safe_cost;
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read_tokens);
         self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write_tokens);
@@ -75,8 +79,9 @@ impl CostAttributionBucket {
     }
 
     pub fn add_media_aggregate(&mut self, cost_usd: f64, jobs: u64) {
-        self.media_cost_usd += cost_usd;
-        self.total_cost_usd += cost_usd;
+        let safe_cost = finite_non_negative(cost_usd);
+        self.media_cost_usd += safe_cost;
+        self.total_cost_usd += safe_cost;
         self.media_job_count = self.media_job_count.saturating_add(jobs);
     }
 }
@@ -153,53 +158,44 @@ impl SqliteTelemetryStore {
                             row.reasoning_tokens,
                             row.calls,
                         );
-                        let studio = studios
-                            .entry(row.studio_id.clone())
-                            .or_insert_with(|| CostAttributionBucket::new(row.studio_id.clone()));
-                        studio.studio_id = Some(row.studio_id.clone());
-                        studio.add_llm_aggregate(
-                            row.cost_usd,
-                            row.input_tokens,
-                            row.cache_read_tokens,
-                            row.cache_write_tokens,
-                            row.output_tokens,
-                            row.reasoning_tokens,
-                            row.calls,
-                        );
-                        let workspace =
-                            workspaces
-                                .entry(row.workspace_id.clone())
-                                .or_insert_with(|| {
-                                    CostAttributionBucket::new(row.workspace_id.clone())
-                                });
-                        workspace.studio_id = Some(row.studio_id.clone());
-                        workspace.workspace_id = Some(row.workspace_id.clone());
-                        workspace.add_llm_aggregate(
-                            row.cost_usd,
-                            row.input_tokens,
-                            row.cache_read_tokens,
-                            row.cache_write_tokens,
-                            row.output_tokens,
-                            row.reasoning_tokens,
-                            row.calls,
-                        );
-                        let deliverable = deliverables
-                            .entry(row.deliverable_id.clone())
-                            .or_insert_with(|| {
-                                CostAttributionBucket::new(row.deliverable_id.clone())
-                            });
-                        deliverable.studio_id = Some(row.studio_id.clone());
-                        deliverable.workspace_id = Some(row.workspace_id.clone());
-                        deliverable.deliverable_id = Some(row.deliverable_id.clone());
-                        deliverable.add_llm_aggregate(
-                            row.cost_usd,
-                            row.input_tokens,
-                            row.cache_read_tokens,
-                            row.cache_write_tokens,
-                            row.output_tokens,
-                            row.reasoning_tokens,
-                            row.calls,
-                        );
+                        let add_llm = |bucket: &mut CostAttributionBucket| {
+                            bucket.add_llm_aggregate(
+                                row.cost_usd,
+                                row.input_tokens,
+                                row.cache_read_tokens,
+                                row.cache_write_tokens,
+                                row.output_tokens,
+                                row.reasoning_tokens,
+                                row.calls,
+                            );
+                        };
+                        with_bucket(&mut studios, &row.studio_id, |studio| {
+                            if studio.studio_id.is_none() {
+                                studio.studio_id = Some(row.studio_id.clone());
+                            }
+                            add_llm(studio);
+                        });
+                        with_bucket(&mut workspaces, &row.workspace_id, |workspace| {
+                            if workspace.studio_id.is_none() {
+                                workspace.studio_id = Some(row.studio_id.clone());
+                            }
+                            if workspace.workspace_id.is_none() {
+                                workspace.workspace_id = Some(row.workspace_id.clone());
+                            }
+                            add_llm(workspace);
+                        });
+                        with_bucket(&mut deliverables, &row.deliverable_id, |deliverable| {
+                            if deliverable.studio_id.is_none() {
+                                deliverable.studio_id = Some(row.studio_id.clone());
+                            }
+                            if deliverable.workspace_id.is_none() {
+                                deliverable.workspace_id = Some(row.workspace_id.clone());
+                            }
+                            if deliverable.deliverable_id.is_none() {
+                                deliverable.deliverable_id = Some(row.deliverable_id.clone());
+                            }
+                            add_llm(deliverable);
+                        });
                     }
                 }
 
@@ -225,29 +221,33 @@ impl SqliteTelemetryStore {
                     for row in rows {
                         let row = row?;
                         company.add_media_aggregate(row.cost_usd, row.jobs);
-                        let studio = studios
-                            .entry(row.studio_id.clone())
-                            .or_insert_with(|| CostAttributionBucket::new(row.studio_id.clone()));
-                        studio.studio_id = Some(row.studio_id.clone());
-                        studio.add_media_aggregate(row.cost_usd, row.jobs);
-                        let workspace =
-                            workspaces
-                                .entry(row.workspace_id.clone())
-                                .or_insert_with(|| {
-                                    CostAttributionBucket::new(row.workspace_id.clone())
-                                });
-                        workspace.studio_id = Some(row.studio_id.clone());
-                        workspace.workspace_id = Some(row.workspace_id.clone());
-                        workspace.add_media_aggregate(row.cost_usd, row.jobs);
-                        let deliverable = deliverables
-                            .entry(row.deliverable_id.clone())
-                            .or_insert_with(|| {
-                                CostAttributionBucket::new(row.deliverable_id.clone())
-                            });
-                        deliverable.studio_id = Some(row.studio_id.clone());
-                        deliverable.workspace_id = Some(row.workspace_id.clone());
-                        deliverable.deliverable_id = Some(row.deliverable_id.clone());
-                        deliverable.add_media_aggregate(row.cost_usd, row.jobs);
+                        with_bucket(&mut studios, &row.studio_id, |studio| {
+                            if studio.studio_id.is_none() {
+                                studio.studio_id = Some(row.studio_id.clone());
+                            }
+                            studio.add_media_aggregate(row.cost_usd, row.jobs);
+                        });
+                        with_bucket(&mut workspaces, &row.workspace_id, |workspace| {
+                            if workspace.studio_id.is_none() {
+                                workspace.studio_id = Some(row.studio_id.clone());
+                            }
+                            if workspace.workspace_id.is_none() {
+                                workspace.workspace_id = Some(row.workspace_id.clone());
+                            }
+                            workspace.add_media_aggregate(row.cost_usd, row.jobs);
+                        });
+                        with_bucket(&mut deliverables, &row.deliverable_id, |deliverable| {
+                            if deliverable.studio_id.is_none() {
+                                deliverable.studio_id = Some(row.studio_id.clone());
+                            }
+                            if deliverable.workspace_id.is_none() {
+                                deliverable.workspace_id = Some(row.workspace_id.clone());
+                            }
+                            if deliverable.deliverable_id.is_none() {
+                                deliverable.deliverable_id = Some(row.deliverable_id.clone());
+                            }
+                            deliverable.add_media_aggregate(row.cost_usd, row.jobs);
+                        });
                     }
                 }
 
@@ -335,6 +335,20 @@ struct MediaAggRow {
     deliverable_id: String,
     cost_usd: f64,
     jobs: u64,
+}
+
+fn with_bucket(
+    map: &mut BTreeMap<String, CostAttributionBucket>,
+    key: &str,
+    update: impl FnOnce(&mut CostAttributionBucket),
+) {
+    if let Some(existing) = map.get_mut(key) {
+        update(existing);
+    } else {
+        let mut bucket = CostAttributionBucket::new(key);
+        update(&mut bucket);
+        map.insert(key.to_owned(), bucket);
+    }
 }
 
 fn sort_buckets(buckets: &mut [CostAttributionBucket]) {

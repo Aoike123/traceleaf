@@ -55,6 +55,16 @@ impl ModelPricing {
         }
     }
 
+    pub fn try_new(input: f64, output: f64, cache_read: f64) -> Result<Self, PricingError> {
+        let pricing = Self::new(input, output, cache_read);
+        pricing.validate("")?;
+        Ok(pricing)
+    }
+
+    pub fn validate(&self, model: &str) -> Result<(), PricingError> {
+        validate_pricing(self, model)
+    }
+
     pub fn with_cache_write(mut self, cache_write: f64) -> Self {
         self.cache_write = cache_write;
         self
@@ -105,8 +115,7 @@ impl ModelPricing {
             None => self
                 .long_context
                 .as_ref()
-                .map(|tier| prompt_tokens > tier.threshold)
-                .unwrap_or(false),
+                .is_some_and(|tier| prompt_tokens > tier.threshold),
         };
         if use_tier && let Some(tier) = &self.long_context {
             return EffectiveRates {
@@ -236,6 +245,11 @@ impl<'a> CostRequest<'a> {
         self.pool_id = Some(pool_id);
         self
     }
+
+    pub fn with_long_context(mut self, long_context: Option<bool>) -> Self {
+        self.long_context = long_context;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -255,10 +269,33 @@ pub enum PricingError {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawPricingCatalog")]
 pub struct PricingCatalog {
-    pub models: BTreeMap<String, ModelPricing>,
+    models: BTreeMap<String, ModelPricing>,
     /// Multiplier applied to the whole call total. `1.0` means list price.
-    pub pool_discounts: BTreeMap<String, f64>,
+    pool_discounts: BTreeMap<String, f64>,
+}
+
+#[derive(Deserialize)]
+struct RawPricingCatalog {
+    models: BTreeMap<String, ModelPricing>,
+    #[serde(default)]
+    pool_discounts: BTreeMap<String, f64>,
+}
+
+impl TryFrom<RawPricingCatalog> for PricingCatalog {
+    type Error = PricingError;
+
+    fn try_from(raw: RawPricingCatalog) -> Result<Self, Self::Error> {
+        let mut catalog = Self::empty();
+        for (name, price) in raw.models {
+            catalog.try_insert_model(name, price)?;
+        }
+        for (pool_id, multiplier) in raw.pool_discounts {
+            catalog.set_pool_discount(pool_id, multiplier);
+        }
+        Ok(catalog)
+    }
 }
 
 impl Default for PricingCatalog {
@@ -293,12 +330,34 @@ impl PricingCatalog {
         name: impl Into<String>,
         price: ModelPricing,
     ) -> Option<ModelPricing> {
-        self.models.insert(name.into().to_lowercase(), price)
+        self.models.insert(name.into().trim().to_lowercase(), price)
+    }
+
+    pub fn try_insert_model(
+        &mut self,
+        name: impl Into<String>,
+        price: ModelPricing,
+    ) -> Result<Option<ModelPricing>, PricingError> {
+        let normalized = name.into().trim().to_lowercase();
+        if normalized.is_empty() {
+            return Err(PricingError::InvalidRate(normalized));
+        }
+        validate_pricing(&price, &normalized)?;
+        Ok(self.models.insert(normalized, price))
     }
 
     pub fn with_model(mut self, name: impl Into<String>, price: ModelPricing) -> Self {
         self.insert_model(name, price);
         self
+    }
+
+    pub fn try_with_model(
+        mut self,
+        name: impl Into<String>,
+        price: ModelPricing,
+    ) -> Result<Self, PricingError> {
+        self.try_insert_model(name, price)?;
+        Ok(self)
     }
 
     /// Sets a pool discount. Non-finite and negative multipliers fall back to
@@ -322,6 +381,14 @@ impl PricingCatalog {
             .and_then(|id| self.pool_discounts.get(id).copied())
             .filter(|value| value.is_finite() && *value >= 0.0)
             .unwrap_or(1.0)
+    }
+
+    pub fn models(&self) -> &BTreeMap<String, ModelPricing> {
+        &self.models
+    }
+
+    pub fn pool_discounts(&self) -> &BTreeMap<String, f64> {
+        &self.pool_discounts
     }
 
     /// Resolves direct matches first, then preview-family fallbacks.
@@ -448,6 +515,9 @@ impl PricingCatalog {
         let cache_read_cost = raw_cache_read * discount;
         let cache_write_cost = raw_cache_write * discount;
         let total = input_cost + output_cost + reasoning_cost + cache_read_cost + cache_write_cost;
+        if !subtotal.is_finite() || !total.is_finite() {
+            return Err(PricingError::InvalidRate(request.model.to_string()));
+        }
 
         Ok(CallCostBreakdown {
             model: request.model.to_string(),
@@ -504,7 +574,7 @@ fn validate_pricing(price: &ModelPricing, model: &str) -> Result<(), PricingErro
 }
 
 fn per_million(tokens: u64, rate_per_million: f64) -> f64 {
-    (tokens as f64) * rate_per_million / TOKENS_PER_MILLION
+    ((tokens as f64) / TOKENS_PER_MILLION) * rate_per_million
 }
 
 #[cfg(test)]

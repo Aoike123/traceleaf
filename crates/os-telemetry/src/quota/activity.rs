@@ -1,6 +1,6 @@
 //! Activity windows count each ledger identity once and keep reasoning tokens separate.
 
-use crate::{LlmCallTelemetry, MediaJobTelemetry};
+use crate::{LlmCallTelemetry, MediaJobTelemetry, finite_non_negative};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -63,7 +63,7 @@ pub struct ActivityTotals {
 
 impl ActivityTotals {
     pub fn add_llm(&mut self, call: &LlmCallTelemetry) {
-        let cost = call.cost_usd.unwrap_or(0.0);
+        let cost = call.cost_usd.map_or(0.0, finite_non_negative);
         self.llm_cost_usd += cost;
         self.total_cost_usd += cost;
         self.input_tokens = self.input_tokens.saturating_add(call.input_tokens);
@@ -79,7 +79,7 @@ impl ActivityTotals {
     }
 
     pub fn add_media(&mut self, job: &MediaJobTelemetry) {
-        let cost = job.cost_usd.unwrap_or(0.0);
+        let cost = job.cost_usd.map_or(0.0, finite_non_negative);
         self.media_cost_usd += cost;
         self.total_cost_usd += cost;
         self.media_job_count = self.media_job_count.saturating_add(1);
@@ -128,7 +128,7 @@ impl ActivityBucket {
         }
     }
     pub fn add_llm(&mut self, call: &LlmCallTelemetry) {
-        let cost = call.cost_usd.unwrap_or(0.0);
+        let cost = call.cost_usd.map_or(0.0, finite_non_negative);
         self.llm_cost_usd += cost;
         self.total_cost_usd += cost;
         self.input_tokens = self.input_tokens.saturating_add(call.input_tokens);
@@ -142,48 +142,38 @@ impl ActivityBucket {
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(call.reasoning_tokens);
         self.call_count = self.call_count.saturating_add(1);
 
-        self.by_studio
-            .entry(call.studio_id.clone())
-            .or_default()
-            .add_llm(call);
-        self.by_model
-            .entry(call.model.clone())
-            .or_default()
-            .add_llm(call);
-        let deliverable = call
-            .deliverable_id
-            .clone()
-            .unwrap_or_else(|| "(unbound)".to_string());
-        self.by_deliverable
-            .entry(deliverable)
-            .or_default()
-            .add_llm(call);
+        with_entry(&mut self.by_studio, &call.studio_id, |t| t.add_llm(call));
+        with_entry(&mut self.by_model, &call.model, |t| t.add_llm(call));
+        let deliverable = call.deliverable_id.as_deref().unwrap_or("(unbound)");
+        with_entry(&mut self.by_deliverable, deliverable, |t| t.add_llm(call));
     }
 
     pub fn add_media(&mut self, job: &MediaJobTelemetry) {
-        let cost = job.cost_usd.unwrap_or(0.0);
+        let cost = job.cost_usd.map_or(0.0, finite_non_negative);
         self.media_cost_usd += cost;
         self.total_cost_usd += cost;
         self.media_job_count = self.media_job_count.saturating_add(1);
 
-        self.by_studio
-            .entry(job.studio_id.clone())
-            .or_default()
-            .add_media(job);
-        if let Some(model) = &job.model {
-            self.by_model
-                .entry(model.clone())
-                .or_default()
-                .add_media(job);
+        with_entry(&mut self.by_studio, &job.studio_id, |t| t.add_media(job));
+        if let Some(model) = job.model.as_deref() {
+            with_entry(&mut self.by_model, model, |t| t.add_media(job));
         }
-        let deliverable = job
-            .deliverable_id
-            .clone()
-            .unwrap_or_else(|| "(unbound)".to_string());
-        self.by_deliverable
-            .entry(deliverable)
-            .or_default()
-            .add_media(job);
+        let deliverable = job.deliverable_id.as_deref().unwrap_or("(unbound)");
+        with_entry(&mut self.by_deliverable, deliverable, |t| t.add_media(job));
+    }
+}
+
+fn with_entry(
+    map: &mut BTreeMap<String, ActivityTotals>,
+    key: &str,
+    update: impl FnOnce(&mut ActivityTotals),
+) {
+    if let Some(existing) = map.get_mut(key) {
+        update(existing);
+    } else {
+        let mut totals = ActivityTotals::default();
+        update(&mut totals);
+        map.insert(key.to_owned(), totals);
     }
 }
 

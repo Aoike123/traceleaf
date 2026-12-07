@@ -70,7 +70,7 @@ impl Feature {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ModelStat {
     input: f64,
     output: f64,
@@ -230,7 +230,7 @@ pub fn calibrate_pool_weights_with_names(
     let mut active_models: Vec<(String, ModelStat)> = model_stats
         .iter()
         .filter(|(_, stat)| stat.total >= 0.02 * total_cost && stat.samples >= 1)
-        .map(|(model, stat)| (model.clone(), stat.clone()))
+        .map(|(model, stat)| (model.clone(), *stat))
         .collect();
     active_models.sort_by(|(model_a, stat_a), (model_b, stat_b)| {
         stat_b
@@ -335,18 +335,16 @@ pub fn calibrate_pool_weights_with_names(
             None
         };
 
-    let mut simple_candidates: Vec<Candidate> = [candidate_model, candidate_io]
+    let best_simple = [candidate_model, candidate_io]
         .into_iter()
         .flatten()
-        .collect();
-    simple_candidates.sort_by(|a, b| a.fit.sse_loo.total_cmp(&b.fit.sse_loo));
-    let best_simple = simple_candidates.first();
+        .min_by(|a, b| a.fit.sse_loo.total_cmp(&b.fit.sse_loo));
 
     let winner = match (best_simple, candidate_model_io) {
         (Some(simple), Some(model_io)) if model_io.fit.sse_loo <= simple.fit.sse_loo * 0.95 => {
             Some(model_io)
         }
-        (Some(simple), _) => Some((*simple).clone()),
+        (Some(simple), _) => Some(simple),
         (None, Some(model_io)) => Some(model_io),
         (None, None) => None,
     };
@@ -397,7 +395,7 @@ pub fn calibrate_pool_weights_with_names(
                 }
             }
             for weights in per_model.values_mut() {
-                *weights = component_weights.clone();
+                *weights = component_weights;
             }
         }
         CalibrationMode::ModelIo => {
@@ -420,10 +418,7 @@ pub fn calibrate_pool_weights_with_names(
     let mut weighted_output = 0.0;
     let mut weighted_cache = 0.0;
     for (model, stat) in &model_stats {
-        let weights = per_model
-            .get(model)
-            .cloned()
-            .unwrap_or_else(ComponentWeights::default);
+        let weights = per_model.get(model).copied().unwrap_or_default();
         weighted_input += stat.input * weights.input;
         weighted_output += stat.output * weights.output;
         weighted_cache += stat.cache * weights.cache_read;
@@ -447,11 +442,8 @@ pub fn calibrate_pool_weights_with_names(
     };
 
     let mut models = BTreeMap::new();
-    for (model, stat) in &model_stats {
-        let weights = per_model
-            .get(model)
-            .cloned()
-            .unwrap_or_else(ComponentWeights::default);
+    for (model, stat) in model_stats {
+        let weights = per_model.get(&model).copied().unwrap_or_default();
         let effective = if stat.total > 0.0 {
             (stat.input * weights.input
                 + stat.output * weights.output
@@ -460,8 +452,12 @@ pub fn calibrate_pool_weights_with_names(
         } else {
             1.0
         };
+        let display_name = model_names
+            .get(&model)
+            .cloned()
+            .unwrap_or_else(|| model.clone());
         models.insert(
-            model.clone(),
+            model,
             ModelWeight {
                 multiplier: round_n(effective, 3),
                 input: round_n(weights.input, 3),
@@ -469,10 +465,7 @@ pub fn calibrate_pool_weights_with_names(
                 cache_read: round_n(weights.cache_read, 3),
                 samples: stat.samples,
                 cost_usd: round_n(stat.total, 4),
-                display_name: model_names
-                    .get(model)
-                    .cloned()
-                    .unwrap_or_else(|| model.clone()),
+                display_name,
             },
         );
     }

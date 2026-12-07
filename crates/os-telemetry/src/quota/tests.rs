@@ -197,3 +197,33 @@ fn late_quota_arrivals_keep_replay_and_external_delta_idempotent() {
         cycle.observation_segments(1.0)
     );
 }
+
+#[test]
+fn cycle_drill_and_activity_sanitise_nan_and_negative_inputs() {
+    let nan_obs = QuotaObservation::new(100, f64::NAN).with_cumulative_costs(1, -5.0, f64::NAN);
+    assert!(nan_obs.used_fraction.is_finite() && nan_obs.used_fraction == 0.0);
+    assert_eq!(nan_obs.cost_usd, 0.0);
+    assert_eq!(nan_obs.calibrated_cost_usd, 0.0);
+
+    let mut cycle = QuotaCycle::new("c_nan", "p", "e", "weekly", Some(0), 10_000);
+    cycle.record_observation(nan_obs);
+    cycle.record_observation(QuotaObservation::new(200, 0.25).with_cumulative_costs(2, 10.0, 10.0));
+    let drill = CycleDrill::from_cycle(&cycle, -10.0);
+    assert!(drill.peak_used_fraction.is_finite());
+    assert!(drill.spent_usd >= 0.0 && drill.spent_usd.is_finite());
+    assert!(drill.burn_ratio.is_none());
+    for seg in &drill.segments {
+        assert!(seg.height_px >= 8 && seg.height_px <= 64);
+        assert!(seg.used_delta >= 0.0 && seg.used_delta.is_finite());
+        assert!(seg.cost_usd >= 0.0 && seg.cost_usd.is_finite());
+    }
+
+    let mut bad_call = llm("bad", "d_bad", 1_000, 10, 20);
+    bad_call.cost_usd = Some(-3.5);
+    let mut totals = ActivityTotals::default();
+    totals.add_llm(&bad_call);
+    assert_eq!(totals.llm_cost_usd, 0.0);
+    assert_eq!(totals.total_cost_usd, 0.0);
+    assert_eq!(totals.output_tokens, 10);
+    assert_eq!(totals.reasoning_tokens, 20);
+}

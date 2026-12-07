@@ -108,3 +108,68 @@ fn cache_multipliers_are_derived_from_input_rate() {
     assert!((price.cache_read_multiplier() - 0.05).abs() < 1e-12);
     assert!((price.cache_write_multiplier() - 1.25).abs() < 1e-12);
 }
+
+#[test]
+fn catalog_normalizes_keys_preserves_wire_roundtrip_and_rejects_invalid_rates() {
+    let mut catalog = PricingCatalog::empty();
+    catalog.insert_model("  Claude-Sonnet-4-6 ", ModelPricing::new(3.0, 15.0, 0.3));
+    catalog.set_pool_discount("neg_pool", -0.5);
+    catalog.set_pool_discount("nan_pool", f64::NAN);
+
+    assert_eq!(catalog.pool_discount(Some("neg_pool")), 1.0);
+    assert_eq!(catalog.pool_discount(Some("nan_pool")), 1.0);
+    assert!(catalog.resolve("claude-sonnet-4-6").is_some());
+
+    let json = serde_json::to_string(&catalog).unwrap();
+    let decoded: PricingCatalog = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, catalog);
+
+    let invalid_json = r#"{
+        "models": {
+            "bad-model": {
+                "input": -1.0,
+                "output": 2.0,
+                "cache_read": 0.1,
+                "cache_write": 1.25,
+                "long_context": null
+            }
+        },
+        "pool_discounts": {}
+    }"#;
+    assert!(serde_json::from_str::<PricingCatalog>(invalid_json).is_err());
+
+    let err = catalog
+        .try_insert_model("bad", ModelPricing::new(f64::NAN, 1.0, 0.1))
+        .unwrap_err();
+    assert!(matches!(err, PricingError::InvalidRate(_)));
+    assert!(catalog.models().contains_key("claude-sonnet-4-6"));
+    assert_eq!(catalog.pool_discounts().get("neg_pool"), Some(&1.0));
+}
+
+#[test]
+fn high_token_counts_preserve_precision_and_reject_overflowing_cost() {
+    let mut catalog = PricingCatalog::empty();
+    catalog.insert_model("m", ModelPricing::new(1.0, 2.0, 0.1));
+    let cost = catalog
+        .cost(
+            "m",
+            1_000_000_000,
+            500_000_000,
+            250_000_000,
+            300_000_000,
+            700_000_000,
+        )
+        .unwrap();
+    assert_eq!(cost.output_tokens, 300_000_000);
+    assert_eq!(cost.reasoning_tokens, 700_000_000);
+    assert!((cost.output_cost_usd - 600.0).abs() < 1e-9);
+    assert!((cost.reasoning_cost_usd - 1_400.0).abs() < 1e-9);
+    assert!((cost.total_usd - cost.component_sum_usd()).abs() < 1e-9);
+    assert!(cost.total_usd >= 0.0 && cost.total_usd.is_finite());
+
+    catalog.insert_model("huge", ModelPricing::new(f64::MAX, 1.0, 0.1));
+    assert!(matches!(
+        catalog.cost("huge", 10_000_000, 0, 0, 0, 0),
+        Err(PricingError::InvalidRate(_))
+    ));
+}

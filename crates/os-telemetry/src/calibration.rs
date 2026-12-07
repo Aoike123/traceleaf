@@ -15,6 +15,8 @@ pub use ridge::{RidgeFit, RidgeSample, fit_ridge_wls, invert_matrix, solve_linea
 pub use weights::{calibrate_pool_weights, calibrate_pool_weights_with_names};
 
 pub use crate::CalibrationResult;
+use crate::{finite_non_negative, round_n};
+use os_core::OsError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -93,13 +95,6 @@ impl ModelCostParts {
     }
 
     pub fn normalized(&self) -> Self {
-        let finite_non_negative = |value: f64| {
-            if value.is_finite() && value > 0.0 {
-                value
-            } else {
-                0.0
-            }
-        };
         let input = finite_non_negative(self.input);
         let output = finite_non_negative(self.output);
         let cache = finite_non_negative(self.cache);
@@ -220,7 +215,7 @@ pub fn external_used_fraction(segments: &[CalibrationSegment]) -> f64 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ComponentWeights {
     pub input: f64,
     pub output: f64,
@@ -285,6 +280,18 @@ impl Default for PoolCalibration {
 }
 
 impl PoolCalibration {
+    /// Converts the detailed calibration into the public CFO result contract,
+    /// returning an error if serialization fails.
+    pub fn try_to_calibration_result(&self) -> Result<CalibrationResult, OsError> {
+        let weights_json = serde_json::to_value(self)
+            .map_err(|err| OsError::InvalidArgument(format!("invalid calibration data: {err}")))?;
+        Ok(CalibrationResult {
+            hypothesis: format!("ridge_wls:{}", self.mode.as_str()),
+            loocv_improvement: self.loo_improvement_pct,
+            weights_json,
+        })
+    }
+
     /// Converts the detailed calibration into the public CFO result contract.
     pub fn to_calibration_result(&self) -> CalibrationResult {
         let weights_json = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
@@ -302,14 +309,6 @@ fn improvement_pct(sse: f64, sse0: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-fn round_n(value: f64, digits: i32) -> f64 {
-    if !value.is_finite() {
-        return 0.0;
-    }
-    let factor = 10f64.powi(digits);
-    (value * factor).round() / factor
 }
 
 #[cfg(test)]

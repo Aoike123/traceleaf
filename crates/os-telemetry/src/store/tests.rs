@@ -341,3 +341,53 @@ fn four_level_attribution_sums_company_studio_workspace_and_deliverable() {
     assert_eq!(video.output_tokens, 300);
     assert_eq!(video.reasoning_tokens, 450);
 }
+
+#[test]
+fn ledger_rejects_empty_dedupe_key_negative_costs_and_nan_quota() {
+    let store = SqliteTelemetryStore::open_in_memory().unwrap();
+
+    let empty_dedupe = call(TestCall {
+        id: "c_empty",
+        dedupe: "   ",
+        workspace: "ws",
+        studio: "code",
+        deliverable: None,
+        output: 10,
+        reasoning: 5,
+        cost: 0.01,
+        created_at_ms: 1_000,
+    });
+    assert!(matches!(
+        store.record_llm_call_sync(&empty_dedupe),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let neg_cost = call(TestCall {
+        id: "c_neg",
+        dedupe: "resp_neg",
+        workspace: "ws",
+        studio: "code",
+        deliverable: None,
+        output: 10,
+        reasoning: 5,
+        cost: -0.01,
+        created_at_ms: 1_000,
+    });
+    assert!(matches!(
+        store.record_llm_call_sync(&neg_cost),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let nan_window = QuotaWindow {
+        pool_id: "gemini".to_string(),
+        endpoint_id: "ep".to_string(),
+        window_kind: "weekly".to_string(),
+        remaining_fraction: f64::NAN,
+        resets_at_ms: Some(1_000_000),
+    };
+    assert!(matches!(
+        store.record_quota_observation_sync(&nan_window, 100),
+        Err(OsError::InvalidArgument(_))
+    ));
+    assert_eq!(count_calls(&store), 0);
+}

@@ -397,7 +397,7 @@ mod tests {
         ] = parts;
         ContextBreakdown {
             context_window: window,
-            total_tokens: parts.iter().sum(),
+            total_tokens: parts.iter().copied().fold(0u64, u64::saturating_add),
             system_prompt,
             studio_guide,
             studio_state,
@@ -482,5 +482,34 @@ mod tests {
         let segments = allocate_context_dots(&b);
         assert_eq!(total_dots(&segments), 100);
         assert_eq!(segments.last().unwrap().dots, 100);
+    }
+
+    #[test]
+    fn extreme_u64_max_overflow_preserves_100_dot_invariant_and_helper_sums() {
+        let b = breakdown(
+            200_000,
+            [
+                u64::MAX / 2,
+                u64::MAX / 2,
+                u64::MAX / 2,
+                0,
+                0,
+                0,
+                u64::MAX / 2,
+                0,
+            ],
+        );
+        let allocation = allocate_context(&b);
+        assert_eq!(allocation.mode, ContextWindowMode::Overflow);
+        assert_eq!(allocation.total_dots, 100);
+        assert_eq!(total_dots(&allocation.segments), 100);
+        assert_eq!(allocation.free_dots, 0);
+        assert_eq!(
+            allocation.static_dots + allocation.dynamic_dots + allocation.free_dots,
+            100
+        );
+        assert_eq!(b.used_tokens(), u64::MAX);
+        assert_eq!(b.static_tokens(), u64::MAX);
+        assert_eq!(b.dynamic_tokens(), u64::MAX / 2);
     }
 }
