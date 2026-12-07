@@ -9,13 +9,13 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use os_core::{path_guard::create_workspace_file, process::AsyncProcessTree, time::now_ms};
-use os_db::rusqlite::{OptionalExtension, params};
+use os_db::rusqlite::{OptionalExtension, params, types::Type};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     MeridianApp,
-    assets_service::AssetDirectory,
+    assets::AssetDirectory,
     dto::{
         BrowserCaptureResult, BrowserCursorState, BrowserMode, BrowserPendingApproval,
         BrowserSessionSnapshot,
@@ -268,19 +268,42 @@ pub(crate) fn validate_http_url(raw: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
+fn sql_conversion_err(
+    row: &os_db::rusqlite::Row<'_>,
+    column: &str,
+    err: Box<dyn std::error::Error + Send + Sync>,
+) -> os_db::rusqlite::Error {
+    let idx = row.as_ref().column_index(column).unwrap_or(0);
+    os_db::rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, err)
+}
+
 fn row_to_browser_session(
     row: &os_db::rusqlite::Row<'_>,
 ) -> Result<BrowserSessionSnapshot, os_db::rusqlite::Error> {
     let mode_raw: String = row.get("mode")?;
-    let mode = BrowserMode::from_str_checked(&mode_raw).unwrap_or(BrowserMode::Agent);
+    let mode = BrowserMode::from_str_checked(&mode_raw).ok_or_else(|| {
+        sql_conversion_err(
+            row,
+            "mode",
+            format!("invalid browser_sessions.mode: {mode_raw}").into(),
+        )
+    })?;
     let cursor_raw: Option<String> = row.get("cursor_json")?;
     let cursor: Option<BrowserCursorState> = cursor_raw
         .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
+        .map(|s| {
+            serde_json::from_str(s)
+                .map_err(|err| sql_conversion_err(row, "cursor_json", Box::new(err)))
+        })
+        .transpose()?;
     let pending_raw: Option<String> = row.get("pending_approval_json")?;
     let mut pending_approval: Option<BrowserPendingApproval> = pending_raw
         .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
+        .map(|s| {
+            serde_json::from_str(s)
+                .map_err(|err| sql_conversion_err(row, "pending_approval_json", Box::new(err)))
+        })
+        .transpose()?;
     if let Some(ref mut pending) = pending_approval {
         pending.waited_ms = (now_ms() - pending.created_at_ms).max(0);
     }
@@ -296,8 +319,16 @@ fn row_to_browser_session(
         interactive: row.get::<_, i64>("interactive")? != 0,
         handoff_reason: row.get("handoff_reason")?,
         frame_data_url: row.get("frame_data_url")?,
-        frame_width: u32::try_from(row.get::<_, i64>("frame_width")?.max(1)).unwrap_or(1280),
-        frame_height: u32::try_from(row.get::<_, i64>("frame_height")?.max(1)).unwrap_or(800),
+        frame_width: u32::try_from(
+            row.get::<_, i64>("frame_width")?
+                .clamp(1, i64::from(u32::MAX)),
+        )
+        .unwrap_or(1280),
+        frame_height: u32::try_from(
+            row.get::<_, i64>("frame_height")?
+                .clamp(1, i64::from(u32::MAX)),
+        )
+        .unwrap_or(800),
         cursor,
         pending_approval,
         updated_at_ms: row.get("updated_at_ms")?,

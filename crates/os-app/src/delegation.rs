@@ -15,6 +15,8 @@ use os_telemetry::{
 };
 use studio_code::attention::AttentionPort;
 
+use crate::error::AppError;
+
 pub(crate) fn safe_endpoint_dir_segment(raw: &str) -> String {
     let safe: String = raw
         .chars()
@@ -33,34 +35,53 @@ pub(crate) fn safe_endpoint_dir_segment(raw: &str) -> String {
     }
 }
 
-pub fn sync_cli_account(registry: &CodexAccountRegistry, endpoint: &PoolEndpoint, data_dir: &Path) {
+pub(crate) fn sync_cli_account(
+    registry: &CodexAccountRegistry,
+    endpoint: &PoolEndpoint,
+    data_dir: &Path,
+) -> Result<(), AppError> {
     let Some(ResolvedCliDriver {
         account_id: Some(account_id),
         isolated_home,
         ..
     }) = endpoint.endpoint_kind.resolve_cli_driver()
     else {
-        return;
+        return Ok(());
     };
     if registry.contains(&account_id) {
-        return;
+        return Ok(());
     }
     let home = isolated_home.unwrap_or_else(|| {
         data_dir
             .join("cli-homes")
             .join(safe_endpoint_dir_segment(&endpoint.id))
     });
-    if let Err(err) = registry.import_account(&account_id, home, &endpoint.credential_ref) {
-        eprintln!("Importing CLI account `{account_id}` failed: {err}");
-    }
+    registry
+        .import_account(&account_id, home, &endpoint.credential_ref)
+        .map(|_| ())
+        .map_err(|err| match err {
+            os_pool::RegistryError::DuplicateAccount(_)
+            | os_pool::RegistryError::DuplicateHome(_) => AppError::Conflict(err.to_string()),
+            os_pool::RegistryError::InvalidAccountId(_) => {
+                AppError::InvalidArgument(err.to_string())
+            }
+            os_pool::RegistryError::NotFound(_) => AppError::NotFound(err.to_string()),
+            os_pool::RegistryError::Io(_) => AppError::Runtime(err.to_string()),
+        })
 }
 
-pub fn cli_accounts(endpoints: &[PoolEndpoint], data_dir: &Path) -> Arc<CodexAccountRegistry> {
+pub(crate) fn cli_accounts(
+    endpoints: &[PoolEndpoint],
+    data_dir: &Path,
+) -> (Arc<CodexAccountRegistry>, Vec<String>) {
     let registry = Arc::new(CodexAccountRegistry::new());
+    let mut errors = Vec::new();
     for endpoint in endpoints {
-        sync_cli_account(&registry, endpoint, data_dir);
+        if let Err(err) = sync_cli_account(&registry, endpoint, data_dir) {
+            errors.push(format!("endpoint `{}`: {err}", endpoint.id));
+        }
     }
-    registry
+    (registry, errors)
 }
 
 pub(crate) struct AppDelegationResolver {

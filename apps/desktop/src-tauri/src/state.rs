@@ -14,7 +14,7 @@ const DEV_WORKSPACE_REL_ROOT: &str = "../../..";
 /// Thin Tauri-managed state wrapper around [`MeridianApp`].
 #[derive(Clone)]
 pub struct AppState {
-    pub app: Arc<MeridianApp>,
+    pub(crate) app: Arc<MeridianApp>,
 }
 
 fn has_tilde_prefix(path: &Path) -> bool {

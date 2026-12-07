@@ -3,9 +3,9 @@
 //! Host shells (desktop Tauri, future headless daemon/HTTP server) depend only on
 //! `MeridianApp` and typed DTOs/errors here without duplicating runtime wiring or SQLite queries.
 
-mod assets_service;
+mod assets;
 mod browser_service;
-mod catalog_service;
+mod catalog;
 mod cleanup_service;
 mod delegation;
 pub mod dto;
@@ -17,7 +17,11 @@ mod methods_service;
 mod tool_service;
 mod turn_service;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex, MutexGuard},
+};
 
 use os_core::{
     CredentialVault,
@@ -46,11 +50,64 @@ use studio_video_bridge::{
 };
 
 use crate::{
-    catalog_service::{ensure_workspace_non_overlapping, load_pool_endpoints},
+    catalog::{ensure_workspace_non_overlapping, load_pool_endpoints},
     delegation::{AppDelegationResolver, AppTelemetry, CodeAttention, cli_accounts},
     error::AppError,
     leases::StudioLeases,
 };
+
+const MAX_BACKGROUND_ERRORS: usize = 64;
+
+/// Structured background error captured from async telemetry or lifecycle tasks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundError {
+    source: String,
+    message: String,
+    timestamp_ms: i64,
+}
+
+impl BackgroundError {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn timestamp_ms(&self) -> i64 {
+        self.timestamp_ms
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Clone, Default)]
+struct BackgroundErrorStore {
+    entries: Arc<StdMutex<VecDeque<BackgroundError>>>,
+}
+
+impl BackgroundErrorStore {
+    fn record(&self, source: &str, message: impl Into<String>) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        if entries.len() >= MAX_BACKGROUND_ERRORS {
+            entries.pop_front();
+        }
+        entries.push_back(BackgroundError {
+            source: source.to_owned(),
+            message: message.into(),
+            timestamp_ms: now_ms(),
+        });
+    }
+
+    fn snapshot(&self) -> Vec<BackgroundError> {
+        lock_unpoisoned(&self.entries).iter().cloned().collect()
+    }
+}
 
 pub use browser_service::{BrowserDriver, BrowserNavigationOutput, HostChromiumBrowserDriver};
 pub use error::AppError as Error;
@@ -81,7 +138,8 @@ pub struct MeridianApp {
     pub(crate) pool_router: Arc<ManagedPoolRouter>,
     pub(crate) accounts: Arc<CodexAccountRegistry>,
     pub(crate) endpoint_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) pending_telemetry: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    pub(crate) pending_telemetry: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
+    background_errors: BackgroundErrorStore,
     pub(crate) attention_queue: Arc<SqliteAttentionQueue>,
     pub(crate) scheduler: SqliteScheduler,
     pub(crate) studio_leases: Arc<StudioLeases>,
@@ -187,7 +245,11 @@ impl MeridianApp {
             vault.clone(),
         ));
         pool_router.attach_db(db.clone())?;
-        let accounts = cli_accounts(&endpoints, &data_dir);
+        let (accounts, account_errors) = cli_accounts(&endpoints, &data_dir);
+        let background_errors = BackgroundErrorStore::default();
+        for err in account_errors {
+            background_errors.record("cli_account_import", err);
+        }
 
         let attention_queue = Arc::new(SqliteAttentionQueue::new(db.clone()));
         let scheduler = SqliteScheduler::new(db.clone());
@@ -195,9 +257,10 @@ impl MeridianApp {
 
         let telemetry_store = SqliteTelemetryStore::new(db.clone());
         let recorder_store = telemetry_store.clone();
-        let pending_telemetry: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pending_telemetry: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>> =
+            Arc::new(StdMutex::new(Vec::new()));
         let recorder_pending = pending_telemetry.clone();
+        let recorder_errors = background_errors.clone();
         let recorder = Arc::new(move |record: RenderJobRecord| {
             let status = match record.status {
                 RenderJobStatus::Completed => "completed",
@@ -230,18 +293,18 @@ impl MeridianApp {
                 finished_at_ms: Some(record.finished_at_ms.unwrap_or_else(now_ms)),
             };
             let store = recorder_store.clone();
+            let errors = recorder_errors.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let join = handle.spawn_blocking(move || {
                     if let Err(err) = store.record_media_job_sync(&telemetry) {
-                        eprintln!("Recording media job telemetry failed: {err}");
+                        errors.record("media_job_telemetry", err.to_string());
                     }
                 });
-                if let Ok(mut pending) = recorder_pending.lock() {
-                    pending.retain(|h| !h.is_finished());
-                    pending.push(join);
-                }
+                let mut pending = lock_unpoisoned(&recorder_pending);
+                pending.retain(|h| !h.is_finished());
+                pending.push(join);
             } else if let Err(err) = store.record_media_job_sync(&telemetry) {
-                eprintln!("Recording media job telemetry failed: {err}");
+                errors.record("media_job_telemetry", err.to_string());
             }
         });
 
@@ -322,6 +385,7 @@ impl MeridianApp {
             accounts,
             endpoint_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_telemetry,
+            background_errors,
             attention_queue,
             scheduler,
             studio_leases,
@@ -377,14 +441,18 @@ impl MeridianApp {
         &self.scheduler
     }
 
+    pub fn record_background_error(&self, source: &str, message: impl Into<String>) {
+        self.background_errors.record(source, message);
+    }
+
+    pub fn background_errors(&self) -> Vec<BackgroundError> {
+        self.background_errors.snapshot()
+    }
+
     pub async fn shutdown(&self) -> Vec<(String, os_studio_sdk::StudioError)> {
         self.runtime.shutdown().await;
         let errors = self.studios.shutdown_all().await;
-        let pending = self
-            .pending_telemetry
-            .lock()
-            .map(|mut guard| std::mem::take(&mut *guard))
-            .unwrap_or_default();
+        let pending = std::mem::take(&mut *lock_unpoisoned(&self.pending_telemetry));
         for handle in pending {
             let _ = handle.await;
         }

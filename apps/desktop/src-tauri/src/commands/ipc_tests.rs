@@ -1247,3 +1247,244 @@ fn ipc_tests_register_every_tauri_command_from_lib_rs() {
         "ipc_tests.rs must register 53/53 commands from lib.rs"
     );
 }
+
+struct IpcMockTransport;
+
+struct IpcOnceBody(Option<Vec<u8>>);
+
+#[async_trait::async_trait]
+impl os_runtime::wire::WireBody for IpcOnceBody {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, os_runtime::wire::WireError> {
+        Ok(self.0.take())
+    }
+}
+
+#[async_trait::async_trait]
+impl os_runtime::wire::WireTransport for IpcMockTransport {
+    async fn send(
+        &self,
+        _request: os_runtime::wire::WireRequest,
+    ) -> Result<Box<dyn os_runtime::wire::WireBody>, os_runtime::wire::WireError> {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ipc ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Ok(Box::new(IpcOnceBody(Some(sse.as_bytes().to_vec()))))
+    }
+}
+
+struct IpcBlockingRenderRunner;
+
+#[async_trait::async_trait]
+impl studio_video_bridge::RenderRunner for IpcBlockingRenderRunner {
+    async fn run(
+        &self,
+        _spec: &studio_video_bridge::RenderJobSpec,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, String> {
+        cancel.cancelled().await;
+        Err("cancelled".into())
+    }
+}
+
+#[test]
+fn ipc_parity_exercises_turn_fork_tool_render_and_secret_wire_contracts() {
+    let root = std::env::temp_dir().join(format!(
+        "meridian-ipc-parity-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws_root = root.join("workspace");
+    let data_dir = root.join("data");
+    let worktree_root = root.join("worktrees");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&worktree_root).unwrap();
+
+    let state = AppState::in_memory_with_options(
+        studio_video_bridge::VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        os_app::AppOptions {
+            data_dir: Some(data_dir),
+            worktree_root: Some(worktree_root),
+            transport: Some(std::sync::Arc::new(IpcMockTransport)),
+            render_runner: Some(std::sync::Arc::new(IpcBlockingRenderRunner)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ipc = Ipc::new(state.clone());
+
+    // Error wire shape check (`{"code": "invalid_argument", "message": ...}`).
+    let bad_ep = ipc
+        .call(
+            "upsert_pool_endpoint",
+            json!({
+                "request": {
+                    "id": "",
+                    "pool_id": "api",
+                    "endpoint_kind": {
+                        "kind": "llm_api",
+                        "protocol": "openai_completions",
+                        "base_url": "https://api.example.invalid/v1"
+                    },
+                    "credential_ref": "cred_bad",
+                    "models": ["gpt-5"],
+                    "secret": null
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_ep["code"], "invalid_argument");
+
+    // `UpsertPoolEndpointRequest.secret` accepted over IPC and never echoed back.
+    let ep = ipc
+        .call(
+            "upsert_pool_endpoint",
+            json!({
+                "request": {
+                    "id": "ep_secret_ipc",
+                    "pool_id": "api",
+                    "endpoint_kind": {
+                        "kind": "llm_api",
+                        "protocol": "openai_completions",
+                        "base_url": "https://api.example.invalid/v1"
+                    },
+                    "credential_ref": "cred_ipc_secret",
+                    "models": ["gpt-5"],
+                    "weight": 100,
+                    "max_concurrency": 1,
+                    "enabled": true,
+                    "secret": "sk-ipc-secret-42"
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(ep["id"], "ep_secret_ipc");
+    assert!(ep.get("secret").is_none());
+
+    let ws = ipc
+        .call(
+            "register_workspace",
+            json!({
+                "studioId": "video",
+                "rootPath": ws_root.to_str().unwrap(),
+                "displayName": "Parity WS"
+            }),
+        )
+        .unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+
+    let thr = ipc
+        .call(
+            "create_thread",
+            json!({
+                "spec": {
+                    "workspace_id": ws_id,
+                    "studio_id": "video",
+                    "role_id": "director",
+                    "title": "Parity Thread",
+                    "track": {
+                        "track": "native",
+                        "pool_id": "api",
+                        "model": "gpt-5",
+                        "reasoning_effort": null
+                    },
+                    "parent_thread_id": null
+                }
+            }),
+        )
+        .unwrap();
+    let tid = thr["thread_id"].as_str().unwrap().to_owned();
+
+    let turn = ipc
+        .call(
+            "send_turn",
+            json!({
+                "threadId": tid,
+                "input": { "text": "hello ipc", "image_paths": [], "focus_json": null }
+            }),
+        )
+        .unwrap();
+    let user_node_id = turn["user_node_id"].as_str().unwrap().to_owned();
+    assert_eq!(turn["turn_seq"], 1);
+
+    let forked = ipc
+        .call(
+            "fork_thread",
+            json!({
+                "threadId": tid,
+                "fromNodeId": user_node_id,
+                "title": "Forked IPC"
+            }),
+        )
+        .unwrap();
+    assert_ne!(forked["thread_id"], tid);
+
+    let tool_res = ipc
+        .call(
+            "studio_call_tool",
+            json!({
+                "studioId": "video",
+                "ctx": {
+                    "studio_id": "video",
+                    "workspace_id": ws_id,
+                    "root_path": ws_root.to_str().unwrap(),
+                    "thread_id": tid,
+                    "role_id": "director",
+                    "focus_json": null
+                },
+                "call": {
+                    "call_id": "call_ipc_1",
+                    "name": "vw_drivers_list",
+                    "arguments": {}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(tool_res["ok"], true);
+
+    // Enqueue a render job via `studio_call_tool` (`vw_export_render`) and cancel it via `cancel_queued_render`.
+    let export_res = ipc
+        .call(
+            "studio_call_tool",
+            json!({
+                "studioId": "video",
+                "ctx": {
+                    "studio_id": "video",
+                    "workspace_id": ws_id,
+                    "root_path": ws_root.to_str().unwrap(),
+                    "thread_id": tid,
+                    "role_id": "director",
+                    "focus_json": null
+                },
+                "call": {
+                    "call_id": "call_ipc_export",
+                    "name": "vw_export_render",
+                    "arguments": {
+                        "job_id": "job_ipc_cancel",
+                        "deliverable_id": "deliv_ipc",
+                        "output_rel_path": "exports/ipc_cancel.mp4",
+                        "wait": false
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(export_res["ok"], true);
+    let remaining = ipc
+        .call("cancel_queued_render", json!({ "id": "job_ipc_cancel" }))
+        .unwrap();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["id"], "job_ipc_cancel");
+    assert_eq!(remaining[0]["state"], "cancelled");
+    assert_eq!(
+        ipc.call("cancel_queued_render", json!({ "id": "missing-job" }))
+            .unwrap_err()["code"],
+        "not_found"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

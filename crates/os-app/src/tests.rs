@@ -1712,8 +1712,8 @@ async fn phase2_apply_copies_binary_content_and_rejects_linked_directories_and_t
         assert!(os_core::path_guard::is_reparse_or_symlink(
             &fs::symlink_metadata(&junction).unwrap()
         ));
-        assert!(crate::assets_service::pin_asset_directory(&junction).is_err());
-        let pin = crate::assets_service::pin_asset_directory(parent).unwrap();
+        assert!(crate::assets::pin_asset_directory(&junction).is_err());
+        let pin = crate::assets::pin_asset_directory(parent).unwrap();
         assert!(fs::rename(parent, root.join("moved")).is_err());
         drop(pin);
         fs::remove_dir_all(root).unwrap();
@@ -3032,4 +3032,356 @@ fn workspace_dag_and_symlink_hygiene_gate() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_error() {
+    let app = MeridianApp::in_memory().unwrap();
+    let root = temp_dir("corrupt-json");
+    app.register_workspace("video", root.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let ws_id = app.get_bootstrap_state().await.unwrap().workspaces[0]
+        .id
+        .clone();
+    let thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws_id.clone(),
+            studio_id: "video".into(),
+            role_id: "director".into(),
+            title: "Corrupt JSON check".into(),
+            parent_thread_id: None,
+            track: ExecutionTrack::Native {
+                pool_id: "api".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    // 1. pool_endpoints.config_json
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO pool_endpoints
+                 (id, pool_id, kind, protocol, base_url, credential_ref, config_json, weight, max_concurrency, enabled, created_at_ms, updated_at_ms)
+                 VALUES ('ep_bad', 'api', 'llm_api', 'openai_completions', 'https://x.invalid', '', '{corrupt', 10, 1, 1, 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(app.list_pool_endpoints().await, Err(AppError::Database(_))),
+        "corrupt pool_endpoints.config_json must return AppError::Database"
+    );
+    app.db()
+        .write_async(|tx| {
+            tx.execute("DELETE FROM pool_endpoints WHERE id = 'ep_bad'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 2. role_routes.primary_track_json & fallback_chain_json
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO role_routes (role_id, studio_id, primary_track_json, fallback_chain_json, updated_at_ms)
+                 VALUES ('director', 'video', '{corrupt', '[]', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(app.list_role_routes().await, Err(AppError::Database(_))),
+        "corrupt role_routes.primary_track_json must return AppError::Database"
+    );
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "UPDATE role_routes SET primary_track_json = '\"api\"', fallback_chain_json = '{corrupt'
+                 WHERE role_id = 'director' AND studio_id = 'video'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(app.list_role_routes().await, Err(AppError::Database(_))),
+        "corrupt role_routes.fallback_chain_json must return AppError::Database"
+    );
+
+    // 3. global_assets.tags_json & metadata_json
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO global_assets
+                 (id, category, pack, title, summary, tags_json, metadata_json, trashed, created_at_ms, updated_at_ms)
+                 VALUES ('asset_bad', 'voice', 'voice', 'Bad', '', '{corrupt', '{}', 0, 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            app.list_global_assets(None).await,
+            Err(AppError::Database(_))
+        ),
+        "corrupt global_assets.tags_json must return AppError::Database"
+    );
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "UPDATE global_assets SET tags_json = '[]', metadata_json = '{corrupt' WHERE id = 'asset_bad'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            app.list_global_assets(None).await,
+            Err(AppError::Database(_))
+        ),
+        "corrupt global_assets.metadata_json must return AppError::Database"
+    );
+
+    // 4. browser_sessions cursor_json & pending_approval_json
+    let tid = thr.thread_id.clone();
+    app.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "INSERT INTO browser_sessions
+                 (session_id, thread_id, mode, url, title, loading, visible, interactive, cursor_json, frame_width, frame_height, updated_at_ms)
+                 VALUES ('bs_bad', ?1, 'agent', 'https://example.org', 't', 0, 1, 0, '{corrupt', 1280, 800, 1)",
+                [&tid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            app.get_browser_session(&thr.thread_id).await,
+            Err(AppError::Database(_))
+        ),
+        "corrupt browser_sessions.cursor_json must return AppError::Database"
+    );
+    let tid = thr.thread_id.clone();
+    app.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "UPDATE browser_sessions SET cursor_json = NULL, pending_approval_json = '{corrupt' WHERE thread_id = ?1",
+                [&tid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            app.get_browser_session(&thr.thread_id).await,
+            Err(AppError::Database(_))
+        ),
+        "corrupt browser_sessions.pending_approval_json must return AppError::Database"
+    );
+
+    // 5. attention_queue.payload_json & outbox
+    let tid = thr.thread_id.clone();
+    app.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "INSERT INTO attention_queue
+                 (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+                 VALUES ('att_bad', 'video', ?1, ?2, 'approval', 1, 'bad', '{corrupt', 'pending', 1)",
+                [&ws_id, &tid],
+            )?;
+            tx.execute(
+                "INSERT INTO attention_outbox (attention_id, created_at_ms) VALUES ('att_bad', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            app.list_attention_queue(None).await,
+            Err(AppError::Database(_))
+        ),
+        "corrupt attention_queue.payload_json must return AppError::Database"
+    );
+    assert!(
+        matches!(
+            app.take_attention_updates().await,
+            Err(AppError::Database(_))
+        ),
+        "corrupt attention_outbox payload_json must return AppError::Database"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn toggle_pool_endpoint_fails_explicitly_when_router_is_missing_endpoint() {
+    let app = MeridianApp::in_memory().unwrap();
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO pool_endpoints
+                 (id, pool_id, kind, protocol, base_url, credential_ref, config_json, weight, max_concurrency, enabled, created_at_ms, updated_at_ms)
+                 VALUES ('ep_orphan', 'api', 'llm_api', 'openai_completions', 'https://x.invalid', '', '{}', 10, 1, 1, 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let err = app
+        .toggle_pool_endpoint("ep_orphan", false)
+        .await
+        .expect_err("missing in-memory router endpoint must surface AppError::Runtime");
+    assert!(matches!(err, AppError::Runtime(_)));
+}
+
+#[tokio::test]
+async fn playbooks_seed_run_propagates_non_conflict_database_errors() {
+    let app = MeridianApp::in_memory().unwrap();
+    let root = temp_dir("playbook-db-err");
+    app.register_workspace("video", root.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let ws_id = app.get_bootstrap_state().await.unwrap().workspaces[0]
+        .id
+        .clone();
+    let thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws_id.clone(),
+            studio_id: "video".into(),
+            role_id: "pb_test_role".into(),
+            title: "Calendar seed".into(),
+            parent_thread_id: None,
+            track: ExecutionTrack::Native {
+                pool_id: "api".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    app.db()
+        .save_role_profile(&os_db::RoleProfile {
+            profile_id: "pb_test_role_budget".into(),
+            role_id: "pb_test_role".into(),
+            tier: "budget".into(),
+            name: "PB Test Budget".into(),
+            pool_endpoint_id: None,
+            model: None,
+            reasoning_effort: None,
+            daily_token_cap: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+
+    app.db()
+        .insert_account(&os_db::Account {
+            account_id: "acct_pb".into(),
+            name: "Acct".into(),
+            platform: "video".into(),
+            workspace_id: Some(ws_id.clone()),
+            profile_tier: Some("budget".into()),
+            daily_budget_usd: 10.0,
+            monthly_budget_usd: 100.0,
+            spent_today_usd: 0.0,
+            spent_month_usd: 0.0,
+            circuit_broken: false,
+            circuit_reason: None,
+            status: "active".into(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+
+    let tid = thr.thread_id.clone();
+    let ws_for_db = ws_id.clone();
+    app.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "INSERT INTO sop_methods (id, studio_id, title, version, method_json, gates_json, updated_at_ms)
+                 VALUES ('sop_pb', 'video', 'SOP', 1, '{\"steps\":[{\"id\":\"s1\",\"title\":\"S1\",\"owner_role\":\"pb_test_role\"}]}', '[]', 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO workflows (workspace_id, studio_id, method_id, method_version, active_phase, high_water_phase, state_json, updated_at_ms)
+                 VALUES (?1, 'video', 'sop_pb', 1, 's1', 's1', '{\"version\":1}', 1)",
+                [&ws_for_db],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    app.db()
+        .save_content_slot(&os_db::ContentCalendarSlot {
+            slot_id: "slot_pb".into(),
+            account_id: "acct_pb".into(),
+            method_id: Some("sop_pb".into()),
+            title: "Slot".into(),
+            scheduled_for: 1000,
+            status: "scheduled".into(),
+            thread_id: Some(tid),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+    app.db()
+        .write_async(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_playbook_insert BEFORE INSERT ON playbook_runs
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected playbook insert failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let err = app
+        .set_run_tier(&thr.thread_id, "pb_test_role", Some("budget".into()))
+        .await
+        .expect_err("non-conflict DB failure during calendar run seeding must propagate");
+    match err {
+        AppError::Database(msg) => assert!(
+            msg.contains("injected playbook insert failure"),
+            "unexpected database message: {msg}"
+        ),
+        other => panic!("expected AppError::Database, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn background_error_store_bounds_entries_without_printing() {
+    let app = MeridianApp::in_memory().unwrap();
+    for idx in 0..70 {
+        app.record_background_error("test", format!("err-{idx}"));
+    }
+    let recorded = app.background_errors();
+    assert_eq!(recorded.len(), 64);
+    assert_eq!(recorded.first().unwrap().message(), "err-6");
+    assert_eq!(recorded.last().unwrap().message(), "err-69");
+    assert_eq!(recorded.last().unwrap().source(), "test");
 }
