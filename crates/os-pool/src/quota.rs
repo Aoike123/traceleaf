@@ -5,6 +5,7 @@
 //! fallback until `resets_at_ms`, then automatically recovers to the primary
 //! pool without an explicit operator action.
 
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,19 @@ struct GuardInner {
 #[derive(Clone)]
 pub struct QuotaGuard {
     inner: Arc<GuardInner>,
+}
+
+impl fmt::Debug for QuotaGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = lock(&self.inner.state);
+        f.debug_struct("QuotaGuard")
+            .field("primary_pool_id", &self.inner.primary_pool_id)
+            .field("fallback_pool_id", &self.inner.fallback_pool_id)
+            .field("exhausted", &state.exhausted)
+            .field("resets_at_ms", &state.resets_at_ms)
+            .field("exhaustions", &state.exhaustions)
+            .finish()
+    }
 }
 
 impl QuotaGuard {
@@ -167,7 +181,7 @@ impl QuotaGuard {
             EndpointOutcome::QuotaExhausted {
                 resets_at_ms,
                 window,
-            } => self.mark_exhausted(*resets_at_ms, window.clone()),
+            } => self.mark_exhausted(*resets_at_ms, *window),
             _ => self.current(),
         }
     }
@@ -206,7 +220,7 @@ impl QuotaGuard {
             exhausted: state.exhausted,
             resets_at_ms: state.resets_at_ms,
             exhaustions: state.exhaustions,
-            window: state.window.clone(),
+            window: state.window,
         }
     }
 }

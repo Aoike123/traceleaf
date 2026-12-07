@@ -1,5 +1,10 @@
 use super::*;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
+
+use crate::router::{EndpointHealth, EndpointStatus};
+use crate::{CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol, PoolEndpoint};
 
 fn endpoint(id: &str, pool_id: &str) -> PoolEndpoint {
     PoolEndpoint {
@@ -245,4 +250,82 @@ async fn cli_driver_and_custom_backend_round_trip() {
         serde_json::from_str::<CliBackend>("\"agy\"").unwrap(),
         CliBackend::Agy
     );
+}
+
+#[test]
+fn corrupt_config_json_surfaces_storage_error() {
+    let db = OsDb::open_in_memory().unwrap();
+    let cases = [
+        (
+            "bad-llm-json",
+            "pool-bad-1",
+            "llm_api",
+            "openai_responses",
+            "{corrupt",
+        ),
+        (
+            "bad-llm-models",
+            "pool-bad-2",
+            "llm_api",
+            "openai_responses",
+            r#"{"models":"not-an-array"}"#,
+        ),
+        ("bad-oauth-shape", "pool-bad-3", "cli_oauth", "codex", "[]"),
+        (
+            "bad-oauth-home-type",
+            "pool-bad-4",
+            "cli_oauth",
+            "codex",
+            r#"{"isolated_home":123}"#,
+        ),
+        (
+            "bad-cli-driver",
+            "pool-bad-5",
+            "cli_driver",
+            "agy",
+            "{corrupt",
+        ),
+        (
+            "bad-cli-driver-args",
+            "pool-bad-6",
+            "cli_driver",
+            "agy",
+            r#"{"args":"not-an-array"}"#,
+        ),
+        (
+            "bad-media-driver-type",
+            "pool-bad-7",
+            "media_driver",
+            "media_driver",
+            r#"{"driver_id":42}"#,
+        ),
+    ];
+
+    for (id, pool_id, kind, protocol, config_json) in cases {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pool_endpoints \
+                 (id, pool_id, kind, protocol, base_url, credential_ref, config_json, weight, max_concurrency, enabled, created_at_ms, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, NULL, 'vault:test', ?5, 100, 1, 1, 1, 1)",
+                (id, pool_id, kind, protocol, config_json),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            matches!(
+                PoolEndpointStore::load_endpoint(&db, id),
+                Err(PoolError::Storage(_))
+            ),
+            "expected PoolError::Storage for load_endpoint({id})"
+        );
+        assert!(
+            matches!(
+                PoolEndpointStore::load_pool(&db, pool_id),
+                Err(PoolError::Storage(_))
+            ),
+            "expected PoolError::Storage for load_pool({pool_id})"
+        );
+    }
 }

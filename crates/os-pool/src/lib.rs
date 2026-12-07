@@ -372,7 +372,7 @@ pub struct PoolLease {
     pub permit: OwnedSemaphorePermit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaWindowKind {
     FiveHour,

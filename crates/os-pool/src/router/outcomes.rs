@@ -26,7 +26,8 @@ impl ManagedPoolRouter {
     /// Record an outcome reported by the transport layer.
     pub fn record_outcome(&self, endpoint_id: &str, outcome: EndpointOutcome) {
         if let Err(error) = self.try_record_outcome(endpoint_id, outcome) {
-            eprintln!("Failed to persist media ambiguity for {endpoint_id}: {error}");
+            let mut breakers = lock(&self.inner.ambiguities);
+            breakers.record_persist_error(&error);
         }
     }
 
@@ -87,10 +88,7 @@ impl ManagedPoolRouter {
                     let until_ms = resets_at_ms
                         .unwrap_or_else(|| saturating_add_ms(now, DEFAULT_QUOTA_PAUSE_MS));
                     if !terminal {
-                        state.health = EndpointHealth::QuotaExhausted {
-                            until_ms,
-                            window: window.clone(),
-                        };
+                        state.health = EndpointHealth::QuotaExhausted { until_ms, window };
                     }
                     state.remaining_fraction = Some(0.0);
                     state.resets_at_ms = Some(until_ms);
@@ -155,7 +153,7 @@ impl ManagedPoolRouter {
         }
         if let Some(record) = alert_record {
             let mut breakers = lock(&self.inner.ambiguities);
-            breakers.records.push(record);
+            breakers.push_alert(record);
             breakers.refresh()?;
         }
         Ok(())

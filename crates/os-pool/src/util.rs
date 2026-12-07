@@ -9,7 +9,7 @@ pub(crate) fn now_ms() -> i64 {
 
 /// Saturating `i64` millisecond addition.
 pub(crate) fn saturating_add_ms(base_ms: i64, delta_ms: u64) -> i64 {
-    base_ms.saturating_add(delta_ms.min(i64::MAX as u64) as i64)
+    base_ms.saturating_add(i64::try_from(delta_ms).unwrap_or(i64::MAX))
 }
 
 /// A poison-tolerant mutex lock.
