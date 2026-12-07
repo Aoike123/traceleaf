@@ -418,6 +418,12 @@ pub struct PoolAcquireRequest {
     pub exclude_endpoint_ids: HashSet<String>,
 }
 
+/// Default owner-lease lifetime (in milliseconds) for a `submitting` dispatch ledger row.
+///
+/// Covers the outbound submit HTTP request and initial acknowledgement before a caller's
+/// heartbeat or expiry takeover can transition an abandoned `'submitting'` row to `'ambiguous'`.
+pub const DEFAULT_SUBMIT_LEASE_TTL_MS: i64 = 30_000;
+
 /// Durable dispatch ledger intent persisted before sending an outbound media request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchIntent {
@@ -431,8 +437,33 @@ pub struct DispatchIntent {
     pub output_rel_path: Option<String>,
 }
 
+/// Optional lease and fingerprint metadata attached to a [`DispatchIntent`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchIntentOptions {
+    pub owner_lease_id: Option<String>,
+    pub lease_ttl_ms: Option<i64>,
+    pub request_fingerprint: Option<String>,
+}
+
 /// Type alias matching downstream media dispatch callers.
 pub type NewDispatchIntent = DispatchIntent;
+
+/// Lease, ambiguity-proof, and request-fingerprint metadata from migration `0008`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchLeaseMeta {
+    #[serde(default)]
+    pub owner_lease_id: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub ambiguous_ever: bool,
+    #[serde(default)]
+    pub upstream_unbilled_proof: bool,
+    #[serde(default)]
+    pub resolution_proof_json: Option<String>,
+    #[serde(default)]
+    pub request_fingerprint: Option<String>,
+}
 
 /// Durable row stored in `job_dispatch_ledger`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +480,69 @@ pub struct DispatchLedgerEntry {
     pub output_rel_path: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(flatten, default)]
+    pub lease_meta: Box<DispatchLeaseMeta>,
+}
+
+impl DispatchLedgerEntry {
+    /// Returns the owner lease identifier protecting an active `'submitting'` row.
+    #[must_use]
+    pub fn owner_lease_id(&self) -> Option<&str> {
+        self.lease_meta.owner_lease_id.as_deref()
+    }
+
+    /// Returns the Unix-epoch millisecond expiry timestamp of the submit owner lease.
+    #[must_use]
+    pub fn lease_expires_at_ms(&self) -> Option<i64> {
+        self.lease_meta.lease_expires_at_ms
+    }
+
+    /// Returns whether this dispatch row has ever entered `'ambiguous'` state.
+    #[must_use]
+    pub fn ambiguous_ever(&self) -> bool {
+        self.lease_meta.ambiguous_ever
+    }
+
+    /// Returns whether human resolution supplied verifiable proof of upstream non-billing.
+    #[must_use]
+    pub fn upstream_unbilled_proof(&self) -> bool {
+        self.lease_meta.upstream_unbilled_proof
+    }
+
+    /// Returns the JSON proof payload recorded during ambiguity resolution.
+    #[must_use]
+    pub fn resolution_proof_json(&self) -> Option<&str> {
+        self.lease_meta.resolution_proof_json.as_deref()
+    }
+
+    /// Returns the canonical parameter fingerprint associated with this dispatch intent.
+    #[must_use]
+    pub fn request_fingerprint(&self) -> Option<&str> {
+        self.lease_meta.request_fingerprint.as_deref()
+    }
+}
+
+/// Precedence decision returned when probing all `#rN` dispatch slots under a base request key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchSlotDecision {
+    Fresh {
+        request_key: String,
+        attempt_index: usize,
+    },
+    Resume {
+        entry: DispatchLedgerEntry,
+    },
+    Replay {
+        entry: DispatchLedgerEntry,
+    },
+    InProgress {
+        job_id: String,
+        lease_expires_at_ms: i64,
+    },
+    FrozenAmbiguous {
+        job_id: String,
+        reason: String,
+    },
 }
 
 /// Drop automatically returns the concurrency semaphore permit and zeroes out the secret.
@@ -457,6 +551,7 @@ pub struct PoolLease {
     pub secret: Option<Zeroizing<String>>,
     pub permit: OwnedSemaphorePermit,
     pub generation: u64,
+    pub attempt_id: u64,
     pub credential_digest: String,
     pub origin: Option<String>,
 }
@@ -475,6 +570,7 @@ impl PoolLease {
             secret,
             permit,
             generation: 1,
+            attempt_id: 0,
             credential_digest,
             origin,
         }
@@ -485,6 +581,31 @@ impl PoolLease {
     pub fn with_generation(mut self, generation: u64) -> Self {
         self.generation = generation;
         self
+    }
+
+    /// Attaches a monotonic acquisition attempt identifier to this lease.
+    #[must_use]
+    pub fn with_attempt_id(mut self, attempt_id: u64) -> Self {
+        self.attempt_id = attempt_id;
+        self
+    }
+
+    /// Returns the actual acquired endpoint identifier.
+    #[must_use]
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint.id
+    }
+
+    /// Returns the endpoint configuration generation observed at acquire time.
+    #[must_use]
+    pub fn endpoint_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the monotonic acquisition attempt identifier assigned to this lease.
+    #[must_use]
+    pub fn attempt_id(&self) -> u64 {
+        self.attempt_id
     }
 }
 
@@ -736,6 +857,11 @@ pub trait PoolRouter: Send + Sync {
     }
 
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome);
+
+    /// Reports an outcome tagged with the acquired lease's generation and attempt id.
+    fn report_for_lease(&self, lease: &PoolLease, outcome: EndpointOutcome) {
+        self.report(&lease.endpoint.id, outcome);
+    }
 }
 
 /// Redacts the leased credential while still making error paths ergonomic.
@@ -747,6 +873,7 @@ impl std::fmt::Debug for PoolLease {
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("permit", &"<held>")
             .field("generation", &self.generation)
+            .field("attempt_id", &self.attempt_id)
             .field("credential_digest", &self.credential_digest)
             .field("origin", &self.origin)
             .finish()

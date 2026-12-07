@@ -424,9 +424,10 @@ impl ManagedPoolRouter {
                 None => None,
             };
 
-            return Ok(
-                PoolLease::new(endpoint, secret, permit).with_generation(acquired_generation)
-            );
+            let attempt_id = self.inner.attempt_seq.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            return Ok(PoolLease::new(endpoint, secret, permit)
+                .with_generation(acquired_generation)
+                .with_attempt_id(attempt_id));
         }
     }
 
@@ -1030,5 +1031,9 @@ impl PoolRouter for ManagedPoolRouter {
 
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome) {
         self.record_outcome(endpoint_id, outcome);
+    }
+
+    fn report_for_lease(&self, lease: &PoolLease, outcome: EndpointOutcome) {
+        self.record_lease_outcome(lease, outcome);
     }
 }

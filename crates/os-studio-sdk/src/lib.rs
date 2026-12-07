@@ -5,9 +5,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +178,14 @@ pub trait StudioPlugin: Send + Sync {
     }
 }
 
+/// Result of a bounded [`StudioRegistry::shutdown_all_with_timeout`] sweep.
+#[derive(Debug, Default)]
+pub struct ShutdownReport {
+    pub completed_plugins: Vec<String>,
+    pub timed_out_plugins: Vec<String>,
+    pub errors: Vec<(String, StudioError)>,
+}
+
 /// Ordered registry of mounted studio plugins keyed by `manifest().id`.
 #[derive(Clone, Default)]
 pub struct StudioRegistry {
@@ -235,10 +244,309 @@ impl StudioRegistry {
         }
         errors
     }
+
+    /// Shuts down every registered plugin, bounding each plugin's shutdown future by
+    /// `per_plugin_timeout` so one hung plugin never stalls subsequent plugins.
+    pub async fn shutdown_all_with_timeout(&self, per_plugin_timeout: Duration) -> ShutdownReport {
+        let mut report = ShutdownReport::default();
+        for id in &self.order {
+            let Some(plugin) = self.plugins.get(id) else {
+                continue;
+            };
+            match run_with_timeout(per_plugin_timeout, plugin.shutdown()).await {
+                Ok(Ok(())) => report.completed_plugins.push(id.clone()),
+                Ok(Err(err)) => report.errors.push((id.clone(), err)),
+                Err(()) => {
+                    report.timed_out_plugins.push(id.clone());
+                    report.errors.push((
+                        id.clone(),
+                        StudioError::Message(format!(
+                            "plugin `{id}` shutdown timed out after {}ms",
+                            per_plugin_timeout.as_millis()
+                        )),
+                    ));
+                }
+            }
+        }
+        report
+    }
+}
+
+struct TimeoutState {
+    done: bool,
+    fired: bool,
+    waker: Option<std::task::Waker>,
+}
+
+struct TimeoutGuard(Arc<(Mutex<TimeoutState>, Condvar)>);
+
+impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut state) = lock.lock() {
+            state.done = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+async fn run_with_timeout<F, T>(duration: Duration, fut: F) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    let shared = Arc::new((
+        Mutex::new(TimeoutState {
+            done: false,
+            fired: false,
+            waker: None,
+        }),
+        Condvar::new(),
+    ));
+    let _guard = TimeoutGuard(Arc::clone(&shared));
+    let mut pinned = std::pin::pin!(fut);
+    let mut spawned = false;
+
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(val) = pinned.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Ok(val));
+        }
+        if duration.is_zero() {
+            return std::task::Poll::Ready(Err(()));
+        }
+        let (lock, _) = &*shared;
+        let mut state = lock.lock().expect("shutdown timeout mutex poisoned");
+        if state.fired {
+            return std::task::Poll::Ready(Err(()));
+        }
+        state.waker = Some(cx.waker().clone());
+        if !spawned {
+            spawned = true;
+            let thread_shared = Arc::clone(&shared);
+            drop(state);
+            if std::thread::Builder::new()
+                .name("studio-shutdown-timeout".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*thread_shared;
+                    let mut state = lock.lock().expect("shutdown timeout mutex poisoned");
+                    let deadline = std::time::Instant::now() + duration;
+                    while !state.done {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            state.fired = true;
+                            if let Some(waker) = state.waker.take() {
+                                drop(state);
+                                waker.wake();
+                            }
+                            return;
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(state, deadline.saturating_duration_since(now))
+                            .expect("shutdown timeout mutex poisoned");
+                        state = guard;
+                    }
+                })
+                .is_err()
+            {
+                return std::task::Poll::Ready(Err(()));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+const SUPPORTED_SCHEMA_TYPES: &[&str] = &[
+    "string", "boolean", "integer", "number", "object", "array", "null",
+];
+
+const ALLOWED_SCHEMA_KEYWORDS: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "oneOf",
+    "description",
+    "default",
+    "title",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "minimum",
+    "maximum",
+    "minItems",
+    "maxItems",
+];
+
+/// Validates that a tool's JSON Schema uses only supported structural, metadata, and enforced constraint keywords.
+///
+/// Rejects unrecognized constraint keywords (such as `exclusiveMinimum`, `uniqueItems`, `allOf`)
+/// so unsupported constraints are never silently ignored during argument validation.
+///
+/// # Errors
+///
+/// Returns [`StudioError::Validation`] if `schema` contains an unsupported keyword or malformed constraint.
+pub fn validate_tool_schema(schema: &Value) -> Result<(), StudioError> {
+    if schema.is_boolean() {
+        return Ok(());
+    }
+    let Some(obj) = schema.as_object() else {
+        return Err(StudioError::Validation(
+            "tool schema must be an object or boolean".into(),
+        ));
+    };
+
+    for (key, value) in obj {
+        if !ALLOWED_SCHEMA_KEYWORDS.contains(&key.as_str()) {
+            return Err(StudioError::Validation(format!(
+                "unsupported tool schema keyword `{key}`"
+            )));
+        }
+        match key.as_str() {
+            "type" => match value {
+                Value::String(ty) if SUPPORTED_SCHEMA_TYPES.contains(&ty.as_str()) => {}
+                Value::Array(types) if !types.is_empty() => {
+                    for item in types {
+                        let Some(ty) = item.as_str() else {
+                            return Err(StudioError::Validation(
+                                "schema `type` array entries must be strings".into(),
+                            ));
+                        };
+                        if !SUPPORTED_SCHEMA_TYPES.contains(&ty) {
+                            return Err(StudioError::Validation(format!(
+                                "unsupported schema `type` `{ty}`"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(StudioError::Validation(
+                        "schema `type` must be a valid JSON schema type string or non-empty array"
+                            .into(),
+                    ));
+                }
+            },
+            "properties" => {
+                let Some(props) = value.as_object() else {
+                    return Err(StudioError::Validation(
+                        "schema `properties` must be an object".into(),
+                    ));
+                };
+                for subschema in props.values() {
+                    validate_tool_schema(subschema)?;
+                }
+            }
+            "required" => {
+                let Some(req) = value.as_array() else {
+                    return Err(StudioError::Validation(
+                        "schema `required` must be an array of strings".into(),
+                    ));
+                };
+                if req.iter().any(|item| !item.is_string()) {
+                    return Err(StudioError::Validation(
+                        "schema `required` entries must be strings".into(),
+                    ));
+                }
+            }
+            "additionalProperties" | "items" => {
+                validate_tool_schema(value)?;
+            }
+            "enum" => {
+                let Some(choices) = value.as_array() else {
+                    return Err(StudioError::Validation(
+                        "schema `enum` must be a non-empty array".into(),
+                    ));
+                };
+                if choices.is_empty() {
+                    return Err(StudioError::Validation(
+                        "schema `enum` must not be empty".into(),
+                    ));
+                }
+            }
+            "oneOf" => {
+                let Some(branches) = value.as_array() else {
+                    return Err(StudioError::Validation(
+                        "schema `oneOf` must be a non-empty array".into(),
+                    ));
+                };
+                if branches.is_empty() {
+                    return Err(StudioError::Validation(
+                        "schema `oneOf` must not be empty".into(),
+                    ));
+                }
+                for branch in branches {
+                    validate_tool_schema(branch)?;
+                }
+            }
+            "description" | "title" => {
+                if !value.is_string() {
+                    return Err(StudioError::Validation(format!(
+                        "schema `{key}` must be a string"
+                    )));
+                }
+            }
+            "default" => {}
+            "minLength" | "maxLength" | "minItems" | "maxItems" => {
+                if value.as_u64().is_none() {
+                    return Err(StudioError::Validation(format!(
+                        "schema `{key}` must be a non-negative integer"
+                    )));
+                }
+            }
+            "minimum" | "maximum" => {
+                if !value.is_number() {
+                    return Err(StudioError::Validation(format!(
+                        "schema `{key}` must be a number"
+                    )));
+                }
+            }
+            "pattern" => {
+                let Some(pat) = value.as_str() else {
+                    return Err(StudioError::Validation(
+                        "schema `pattern` must be a string".into(),
+                    ));
+                };
+                compile_pattern(pat)?;
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(min_len), Some(max_len)) = (
+        obj.get("minLength").and_then(Value::as_u64),
+        obj.get("maxLength").and_then(Value::as_u64),
+    ) && min_len > max_len
+    {
+        return Err(StudioError::Validation(
+            "schema `minLength` cannot exceed `maxLength`".into(),
+        ));
+    }
+    if let (Some(min_items), Some(max_items)) = (
+        obj.get("minItems").and_then(Value::as_u64),
+        obj.get("maxItems").and_then(Value::as_u64),
+    ) && min_items > max_items
+    {
+        return Err(StudioError::Validation(
+            "schema `minItems` cannot exceed `maxItems`".into(),
+        ));
+    }
+    if let (Some(min_num), Some(max_num)) = (
+        obj.get("minimum").and_then(Value::as_number),
+        obj.get("maximum").and_then(Value::as_number),
+    ) && compare_numbers(min_num, max_num) == Some(Ordering::Greater)
+    {
+        return Err(StudioError::Validation(
+            "schema `minimum` cannot exceed `maximum`".into(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Validates tool call arguments against a [`ToolDef`]'s JSON Schema.
 pub fn validate_tool_arguments(def: &ToolDef, args: &Value) -> Result<(), StudioError> {
+    validate_tool_schema(&def.parameters_schema)?;
     if !args.is_object() {
         return Err(StudioError::Validation(
             "expected tool arguments object".into(),
@@ -295,6 +603,13 @@ fn enum_value_eq(left: &Value, right: &Value) -> bool {
 fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), StudioError> {
     let invalid =
         |reason: &str| StudioError::Validation(format!("invalid tool argument {path}: {reason}"));
+    if let Some(allow) = schema.as_bool() {
+        return if allow {
+            Ok(())
+        } else {
+            Err(invalid("value is not allowed by the schema"))
+        };
+    }
     let valid_type = match schema.get("type") {
         Some(Value::String(ty)) => matches_type(value, ty),
         Some(Value::Array(types)) => types
@@ -303,21 +618,40 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), Studi
             .any(|ty| matches_type(value, ty)),
         _ => true,
     };
-    if schema == false || !valid_type {
+    if !valid_type {
         return Err(invalid("value is not allowed by the schema"));
     }
-    if let Some(choices) = schema["enum"].as_array()
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
         && !choices.iter().any(|choice| enum_value_eq(choice, value))
     {
         return Err(invalid("value is outside the enum"));
     }
+    if let Some(text) = value.as_str() {
+        let char_len = text.chars().count() as u64;
+        if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64)
+            && char_len < min_len
+        {
+            return Err(invalid("string length is below minLength"));
+        }
+        if let Some(max_len) = schema.get("maxLength").and_then(Value::as_u64)
+            && char_len > max_len
+        {
+            return Err(invalid("string length exceeds maxLength"));
+        }
+        if let Some(pat) = schema.get("pattern").and_then(Value::as_str) {
+            let compiled = compile_pattern(pat)?;
+            if !compiled.is_match(text) {
+                return Err(invalid("string does not match pattern"));
+            }
+        }
+    }
     if let Some(n) = value.as_number() {
-        if let Some(min) = schema["minimum"].as_number()
+        if let Some(min) = schema.get("minimum").and_then(Value::as_number)
             && !compare_numbers(n, min).is_some_and(Ordering::is_ge)
         {
             return Err(invalid("value is below the minimum"));
         }
-        if let Some(max) = schema["maximum"].as_number()
+        if let Some(max) = schema.get("maximum").and_then(Value::as_number)
             && !compare_numbers(n, max).is_some_and(Ordering::is_le)
         {
             return Err(invalid("value is above the maximum"));
@@ -326,12 +660,25 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), Studi
     if let Some(object) = value.as_object() {
         validate_object(schema, object, path)?;
     }
-    if let (Some(array), Some(items)) = (value.as_array(), schema.get("items")) {
-        for (index, item) in array.iter().enumerate() {
-            validate_value(items, item, &format!("{path}[{index}]"))?;
+    if let Some(array) = value.as_array() {
+        let len = array.len() as u64;
+        if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64)
+            && len < min_items
+        {
+            return Err(invalid("array length is below minItems"));
+        }
+        if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64)
+            && len > max_items
+        {
+            return Err(invalid("array length exceeds maxItems"));
+        }
+        if let Some(items) = schema.get("items") {
+            for (index, item) in array.iter().enumerate() {
+                validate_value(items, item, &format!("{path}[{index}]"))?;
+            }
         }
     }
-    if let Some(branches) = schema["oneOf"].as_array() {
+    if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
         let matches = branches
             .iter()
             .filter(|branch| validate_value(branch, value, path).is_ok());
@@ -340,6 +687,484 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), Studi
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum CharMatcher {
+    AnyNonNewline,
+    Literal(char),
+    Digit,
+    NotDigit,
+    Word,
+    NotWord,
+    Space,
+    NotSpace,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        nested: Vec<CharMatcher>,
+    },
+}
+
+impl CharMatcher {
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::AnyNonNewline => ch != '\n',
+            Self::Literal(c) => ch == *c,
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NotDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NotWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_whitespace(),
+            Self::NotSpace => !ch.is_whitespace(),
+            Self::Class {
+                negated,
+                ranges,
+                nested,
+            } => {
+                let hit = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi)
+                    || nested.iter().any(|m| m.matches(ch));
+                if *negated { !hit } else { hit }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum NfaState {
+    Match,
+    Char(CharMatcher, usize),
+    Jump(usize),
+    Split(usize, usize),
+    AnchorStart(usize),
+    AnchorEnd(usize),
+}
+
+struct Nfa {
+    states: Vec<NfaState>,
+    start: usize,
+}
+
+#[derive(Clone, Debug)]
+enum Ast {
+    Empty,
+    AnchorStart,
+    AnchorEnd,
+    Matcher(CharMatcher),
+    Seq(Vec<Ast>),
+    Alt(Vec<Ast>),
+    Repeat {
+        inner: Box<Ast>,
+        min: usize,
+        max: Option<usize>,
+    },
+}
+
+struct PatternParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    raw: &'a str,
+}
+
+impl<'a> PatternParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            chars: raw.chars().collect(),
+            pos: 0,
+            raw,
+        }
+    }
+
+    fn err(&self, msg: &str) -> StudioError {
+        StudioError::Validation(format!("invalid schema pattern `{}`: {msg}", self.raw))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.chars.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn parse(&mut self) -> Result<Ast, StudioError> {
+        let ast = self.parse_alt()?;
+        if let Some(ch) = self.peek() {
+            return Err(self.err(&format!("unexpected `{ch}`")));
+        }
+        Ok(ast)
+    }
+
+    fn parse_alt(&mut self) -> Result<Ast, StudioError> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().expect("non-empty branches"))
+        } else {
+            Ok(Ast::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Result<Ast, StudioError> {
+        let mut items = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == ')' || ch == '|' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            let repeated = self.parse_quantifier(atom)?;
+            items.push(repeated);
+        }
+        if items.is_empty() {
+            Ok(Ast::Empty)
+        } else if items.len() == 1 {
+            Ok(items.pop().expect("non-empty seq"))
+        } else {
+            Ok(Ast::Seq(items))
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<Ast, StudioError> {
+        let Some(ch) = self.next() else {
+            return Err(self.err("unexpected end of pattern"));
+        };
+        match ch {
+            '^' => Ok(Ast::AnchorStart),
+            '$' => Ok(Ast::AnchorEnd),
+            '.' => Ok(Ast::Matcher(CharMatcher::AnyNonNewline)),
+            '(' => {
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    if self.next() != Some(':') {
+                        return Err(self.err("unsupported group prefix"));
+                    }
+                }
+                let inner = self.parse_alt()?;
+                if self.next() != Some(')') {
+                    return Err(self.err("unclosed group `(`"));
+                }
+                Ok(inner)
+            }
+            '[' => self.parse_class(),
+            '\\' => self.parse_escape(),
+            '*' | '+' | '?' | '{' => Err(self.err(&format!("dangling quantifier `{ch}`"))),
+            other => Ok(Ast::Matcher(CharMatcher::Literal(other))),
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<Ast, StudioError> {
+        let Some(ch) = self.next() else {
+            return Err(self.err("trailing backslash"));
+        };
+        let matcher = match ch {
+            'd' => CharMatcher::Digit,
+            'D' => CharMatcher::NotDigit,
+            'w' => CharMatcher::Word,
+            'W' => CharMatcher::NotWord,
+            's' => CharMatcher::Space,
+            'S' => CharMatcher::NotSpace,
+            'n' => CharMatcher::Literal('\n'),
+            'r' => CharMatcher::Literal('\r'),
+            't' => CharMatcher::Literal('\t'),
+            other => CharMatcher::Literal(other),
+        };
+        Ok(Ast::Matcher(matcher))
+    }
+
+    fn parse_class(&mut self) -> Result<Ast, StudioError> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges = Vec::new();
+        let mut nested = Vec::new();
+        let mut first = true;
+        loop {
+            let Some(ch) = self.next() else {
+                return Err(self.err("unclosed character class `[`"));
+            };
+            if ch == ']' && !first {
+                break;
+            }
+            first = false;
+            if ch == '\\' {
+                let Some(esc) = self.next() else {
+                    return Err(self.err("trailing backslash in character class"));
+                };
+                match esc {
+                    'd' => nested.push(CharMatcher::Digit),
+                    'D' => nested.push(CharMatcher::NotDigit),
+                    'w' => nested.push(CharMatcher::Word),
+                    'W' => nested.push(CharMatcher::NotWord),
+                    's' => nested.push(CharMatcher::Space),
+                    'S' => nested.push(CharMatcher::NotSpace),
+                    'n' => ranges.push(('\n', '\n')),
+                    'r' => ranges.push(('\r', '\r')),
+                    't' => ranges.push(('\t', '\t')),
+                    other => ranges.push((other, other)),
+                }
+                continue;
+            }
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']') {
+                self.pos += 1;
+                let end = match self.next() {
+                    Some('\\') => match self.next() {
+                        Some('n') => '\n',
+                        Some('r') => '\r',
+                        Some('t') => '\t',
+                        Some(other) => other,
+                        None => return Err(self.err("trailing backslash in character range")),
+                    },
+                    Some(c) => c,
+                    None => return Err(self.err("unclosed character range")),
+                };
+                if ch > end {
+                    return Err(self.err("out-of-order character range"));
+                }
+                ranges.push((ch, end));
+            } else {
+                ranges.push((ch, ch));
+            }
+        }
+        Ok(Ast::Matcher(CharMatcher::Class {
+            negated,
+            ranges,
+            nested,
+        }))
+    }
+
+    fn parse_quantifier(&mut self, atom: Ast) -> Result<Ast, StudioError> {
+        let Some(q) = self.peek() else {
+            return Ok(atom);
+        };
+        let (min, max) = match q {
+            '*' => {
+                self.pos += 1;
+                (0, None)
+            }
+            '+' => {
+                self.pos += 1;
+                (1, None)
+            }
+            '?' => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            '{' => {
+                self.pos += 1;
+                let min = self.parse_digits()?;
+                let max = match self.next() {
+                    Some('}') => Some(min),
+                    Some(',') => {
+                        if self.peek() == Some('}') {
+                            self.pos += 1;
+                            None
+                        } else {
+                            let max_val = self.parse_digits()?;
+                            if self.next() != Some('}') {
+                                return Err(self.err("unclosed `{m,n}` quantifier"));
+                            }
+                            if max_val < min {
+                                return Err(self.err("invalid `{m,n}` quantifier range"));
+                            }
+                            Some(max_val)
+                        }
+                    }
+                    _ => return Err(self.err("malformed `{...}` quantifier")),
+                };
+                if min > 1_024 || max.is_some_and(|m| m > 1_024) {
+                    return Err(self.err("quantifier repetition count exceeds limit (1024)"));
+                }
+                (min, max)
+            }
+            _ => return Ok(atom),
+        };
+        if matches!(atom, Ast::AnchorStart | Ast::AnchorEnd) {
+            return Err(self.err("cannot quantify anchor"));
+        }
+        // Consume optional lazy modifier (`*?`, `+?`, `??`, `{m,n}?`); NFA only checks existence.
+        if self.peek() == Some('?') {
+            self.pos += 1;
+        }
+        Ok(Ast::Repeat {
+            inner: Box::new(atom),
+            min,
+            max,
+        })
+    }
+
+    fn parse_digits(&mut self) -> Result<usize, StudioError> {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.err("expected integer in `{...}` quantifier"));
+        }
+        let s: String = self.chars[start..self.pos].iter().collect();
+        s.parse::<usize>()
+            .map_err(|_| self.err("quantifier integer overflow"))
+    }
+}
+
+struct NfaCompiler {
+    states: Vec<NfaState>,
+}
+
+impl NfaCompiler {
+    fn new() -> Self {
+        Self { states: Vec::new() }
+    }
+
+    fn push(&mut self, state: NfaState) -> usize {
+        let idx = self.states.len();
+        self.states.push(state);
+        idx
+    }
+
+    fn compile_into(&mut self, ast: &Ast, next: usize) -> usize {
+        match ast {
+            Ast::Empty => next,
+            Ast::AnchorStart => self.push(NfaState::AnchorStart(next)),
+            Ast::AnchorEnd => self.push(NfaState::AnchorEnd(next)),
+            Ast::Matcher(m) => self.push(NfaState::Char(m.clone(), next)),
+            Ast::Seq(items) => {
+                let mut target = next;
+                for item in items.iter().rev() {
+                    target = self.compile_into(item, target);
+                }
+                target
+            }
+            Ast::Alt(branches) => {
+                let mut current = self.compile_into(branches.last().expect("non-empty alt"), next);
+                for branch in branches[..branches.len() - 1].iter().rev() {
+                    let b = self.compile_into(branch, next);
+                    current = self.push(NfaState::Split(b, current));
+                }
+                current
+            }
+            Ast::Repeat { inner, min, max } => {
+                let mut target = match max {
+                    None => {
+                        let split = self.push(NfaState::Jump(0));
+                        let body = self.compile_into(inner, split);
+                        self.states[split] = NfaState::Split(body, next);
+                        split
+                    }
+                    Some(max_count) => {
+                        let mut tail = next;
+                        let optional = max_count.saturating_sub(*min);
+                        for _ in 0..optional {
+                            let body = self.compile_into(inner, tail);
+                            tail = self.push(NfaState::Split(body, tail));
+                        }
+                        tail
+                    }
+                };
+                for _ in 0..*min {
+                    target = self.compile_into(inner, target);
+                }
+                target
+            }
+        }
+    }
+}
+
+fn compile_pattern(raw: &str) -> Result<Nfa, StudioError> {
+    let ast = PatternParser::new(raw).parse()?;
+    let mut compiler = NfaCompiler::new();
+    let match_state = compiler.push(NfaState::Match);
+    let start = compiler.compile_into(&ast, match_state);
+    Ok(Nfa {
+        states: compiler.states,
+        start,
+    })
+}
+
+impl Nfa {
+    fn eps_closure(&self, seeds: &[usize], pos: usize, len: usize) -> Vec<usize> {
+        let mut visited = HashSet::new();
+        let mut stack = Vec::new();
+        let mut out = Vec::new();
+        for &s in seeds {
+            if visited.insert(s) {
+                stack.push(s);
+            }
+        }
+        while let Some(idx) = stack.pop() {
+            match &self.states[idx] {
+                NfaState::Jump(next) => {
+                    if visited.insert(*next) {
+                        stack.push(*next);
+                    }
+                }
+                NfaState::Split(a, b) => {
+                    if visited.insert(*a) {
+                        stack.push(*a);
+                    }
+                    if visited.insert(*b) {
+                        stack.push(*b);
+                    }
+                }
+                NfaState::AnchorStart(next) => {
+                    if pos == 0 && visited.insert(*next) {
+                        stack.push(*next);
+                    }
+                }
+                NfaState::AnchorEnd(next) => {
+                    if pos == len && visited.insert(*next) {
+                        stack.push(*next);
+                    }
+                }
+                NfaState::Match | NfaState::Char(_, _) => {
+                    out.push(idx);
+                }
+            }
+        }
+        out
+    }
+
+    fn is_match(&self, input: &str) -> bool {
+        let chars: Vec<char> = input.chars().collect();
+        let len = chars.len();
+        for start_pos in 0..=len {
+            let mut active = self.eps_closure(&[self.start], start_pos, len);
+            if active
+                .iter()
+                .any(|&idx| matches!(self.states[idx], NfaState::Match))
+            {
+                return true;
+            }
+            for (pos, &ch) in chars.iter().enumerate().skip(start_pos) {
+                if active.is_empty() {
+                    break;
+                }
+                let mut next_seeds = Vec::new();
+                for &idx in &active {
+                    if let NfaState::Char(matcher, next) = &self.states[idx]
+                        && matcher.matches(ch)
+                    {
+                        next_seeds.push(*next);
+                    }
+                }
+                active = self.eps_closure(&next_seeds, pos + 1, len);
+                if active
+                    .iter()
+                    .any(|&idx| matches!(self.states[idx], NfaState::Match))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 fn validate_object(
@@ -523,5 +1348,198 @@ mod tests {
         ] {
             assert!(validate_tool_arguments(&tool, &json!({"input":input})).is_err());
         }
+    }
+
+    #[test]
+    fn schema_validation_enforces_string_array_constraints_and_rejects_unsupported_keywords() {
+        // Metadata keywords (`description`, `default`, `title`) and enforced constraints pass.
+        let valid_tool = ToolDef {
+            name: "create_clip".into(),
+            description: "Create clip".into(),
+            parameters_schema: json!({
+                "type": "object",
+                "title": "CreateClipArgs",
+                "description": "Validated parameters",
+                "required": ["slug", "tags"],
+                "additionalProperties": false,
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "description": "Clip slug",
+                        "default": "clip-1",
+                        "minLength": 3,
+                        "maxLength": 12,
+                        "pattern": "^[a-z0-9-]+$"
+                    },
+                    "tags": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 3,
+                        "items": { "type": "string", "pattern": "^(intro|outro|\\w+)$" }
+                    }
+                }
+            }),
+            is_write: true,
+            is_concurrency_safe: false,
+        };
+        assert!(validate_tool_schema(&valid_tool.parameters_schema).is_ok());
+        assert!(
+            validate_tool_arguments(
+                &valid_tool,
+                &json!({"slug": "clip-01", "tags": ["intro", "scene_2"]})
+            )
+            .is_ok()
+        );
+
+        // Enforce minLength, maxLength, pattern, minItems, maxItems.
+        for bad in [
+            json!({"slug": "ab", "tags": ["intro"]}),
+            json!({"slug": "too-long-slug-name", "tags": ["intro"]}),
+            json!({"slug": "Bad_Slug", "tags": ["intro"]}),
+            json!({"slug": "clip-01", "tags": []}),
+            json!({"slug": "clip-01", "tags": ["a", "b", "c", "d"]}),
+            json!({"slug": "clip-01", "tags": ["bad-tag!"]}),
+        ] {
+            assert!(
+                validate_tool_arguments(&valid_tool, &bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // Unrecognized constraint keywords MUST be rejected rather than silently ignored.
+        for unsupported in [
+            json!({"type": "object", "properties": {"fps": {"type": "number", "exclusiveMinimum": 0}}}),
+            json!({"type": "object", "properties": {"items": {"type": "array", "uniqueItems": true}}}),
+            json!({"allOf": [{"type": "object"}]}),
+            json!({"type": "object", "properties": {"name": {"type": "string", "pattern": "[unclosed"}}}),
+        ] {
+            let err = validate_tool_schema(&unsupported)
+                .expect_err("unsupported or invalid schema must fail validation");
+            assert!(matches!(err, StudioError::Validation(_)));
+        }
+    }
+
+    #[test]
+    fn shutdown_all_with_timeout_bounds_hung_plugins_without_blocking_siblings() {
+        struct MockPlugin {
+            id: &'static str,
+            hang: bool,
+            fail: bool,
+            shut_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl StudioPlugin for MockPlugin {
+            fn manifest(&self) -> StudioManifest {
+                StudioManifest {
+                    id: self.id.into(),
+                    label: self.id.into(),
+                    icon: "box".into(),
+                    concurrency_mode: ConcurrencyMode::ResourceLease,
+                    cost_unit_label: None,
+                }
+            }
+            async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+                Ok(vec![])
+            }
+            async fn call_tool(
+                &self,
+                _: &StudioSessionCtx,
+                _: ToolCall,
+            ) -> Result<ToolResult, StudioError> {
+                Ok(ToolResult::default())
+            }
+            async fn render_context(
+                &self,
+                _: &StudioSessionCtx,
+            ) -> Result<StudioContextBlock, StudioError> {
+                Ok(StudioContextBlock {
+                    guide: String::new(),
+                    state: String::new(),
+                    state_hash: String::new(),
+                })
+            }
+            fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+                vec![]
+            }
+            async fn verify_edits(
+                &self,
+                _: &StudioSessionCtx,
+                _: &[String],
+            ) -> Result<Vec<String>, StudioError> {
+                Ok(vec![])
+            }
+            async fn prepare_workspace(
+                &self,
+                _: PrepareWorkspaceReq,
+            ) -> Result<WorkspaceHandle, StudioError> {
+                unreachable!()
+            }
+            async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), StudioError> {
+                if self.hang {
+                    std::future::pending::<()>().await;
+                }
+                self.shut_down
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if self.fail {
+                    Err(StudioError::Message("boom".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let hung_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut registry = StudioRegistry::new();
+        registry.register(Arc::new(MockPlugin {
+            id: "hung-studio",
+            hang: true,
+            fail: false,
+            shut_down: Arc::clone(&hung_flag),
+        }));
+        registry.register(Arc::new(MockPlugin {
+            id: "healthy-studio",
+            hang: false,
+            fail: false,
+            shut_down: Arc::clone(&ok_flag),
+        }));
+        registry.register(Arc::new(MockPlugin {
+            id: "failing-studio",
+            hang: false,
+            fail: true,
+            shut_down: Arc::clone(&err_flag),
+        }));
+
+        // Run against a minimal inline poll loop without requiring tokio in os-studio-sdk.
+        let fut = registry.shutdown_all_with_timeout(Duration::from_millis(40));
+        let mut pinned = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let start = std::time::Instant::now();
+        let report = loop {
+            match pinned.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(report) => break report,
+                std::task::Poll::Pending => {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(2),
+                        "shutdown_all_with_timeout blocked too long"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+
+        assert_eq!(report.timed_out_plugins, vec!["hung-studio"]);
+        assert_eq!(report.completed_plugins, vec!["healthy-studio"]);
+        assert_eq!(report.errors.len(), 2);
+        assert!(!hung_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(ok_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(err_flag.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

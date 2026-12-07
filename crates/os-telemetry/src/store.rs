@@ -22,7 +22,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use os_core::OsError;
-use os_db::rusqlite::{Connection, OptionalExtension, params};
+use os_db::rusqlite::{Connection, params};
 use os_db::{DbConfig, DbError, OsDb};
 use std::path::Path;
 
@@ -56,10 +56,34 @@ impl SqliteTelemetryStore {
     }
 
     pub fn record_llm_call_sync(&self, call: &LlmCallTelemetry) -> Result<(), OsError> {
+        self.record_llm_call_sync_outcome(call).map(|_| ())
+    }
+
+    /// Records an LLM call and returns `true` if a new row was inserted or `false` if deduplicated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OsError::InvalidArgument`] on invalid inputs or [`OsError::Storage`] on SQLite
+    /// errors (including primary-key `id` collisions with a different `dedupe_key`).
+    pub fn record_llm_call_sync_outcome(&self, call: &LlmCallTelemetry) -> Result<bool, OsError> {
         validate_llm_call(call)?;
         let context_json = llm_context_json(call)?;
         self.db
             .with_conn(|conn| write_llm_call(conn, call, context_json))
+            .map_err(OsError::from)
+    }
+
+    /// Async variant of [`Self::record_llm_call_sync_outcome`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OsError::InvalidArgument`] on invalid inputs or [`OsError::Storage`] on SQLite errors.
+    pub async fn record_llm_call_outcome(&self, call: LlmCallTelemetry) -> Result<bool, OsError> {
+        validate_llm_call(&call)?;
+        let context_json = llm_context_json(&call)?;
+        self.db
+            .run(move |conn| write_llm_call(conn, &call, context_json))
+            .await
             .map_err(OsError::from)
     }
 
@@ -93,12 +117,7 @@ impl From<OsDb> for SqliteTelemetryStore {
 #[async_trait]
 impl TelemetryStore for SqliteTelemetryStore {
     async fn record_llm_call(&self, call: LlmCallTelemetry) -> Result<(), OsError> {
-        validate_llm_call(&call)?;
-        let context_json = llm_context_json(&call)?;
-        self.db
-            .run(move |conn| write_llm_call(conn, &call, context_json))
-            .await
-            .map_err(OsError::from)
+        self.record_llm_call_outcome(call).await.map(|_| ())
     }
 
     async fn record_media_job(&self, job: MediaJobTelemetry) -> Result<(), OsError> {
@@ -134,7 +153,7 @@ fn write_llm_call(
     conn: &Connection,
     call: &LlmCallTelemetry,
     context_json: Option<String>,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     let tx = conn.unchecked_transaction()?;
     ensure_workspace(&tx, &call.workspace_id, &call.studio_id, call.created_at_ms)?;
     ensure_thread(
@@ -144,8 +163,8 @@ fn write_llm_call(
         &call.studio_id,
         call.created_at_ms,
     )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO telemetry_llm_calls (
+    let changed = tx.execute(
+        "INSERT INTO telemetry_llm_calls (
             id, dedupe_key, workspace_id, studio_id, thread_id, parent_thread_id,
             deliverable_id, workflow_phase, purpose, track_kind, pool_id, endpoint_id,
             model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
@@ -154,7 +173,8 @@ fn write_llm_call(
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
-        )",
+        )
+        ON CONFLICT(dedupe_key) DO NOTHING",
         params![
             call.id,
             call.dedupe_key,
@@ -184,7 +204,7 @@ fn write_llm_call(
         ],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(changed == 1)
 }
 
 fn write_media_job(conn: &Connection, job: &MediaJobTelemetry) -> Result<(), DbError> {
@@ -374,6 +394,13 @@ fn validate_quota_window(window: &QuotaWindow) -> Result<(), OsError> {
     Ok(())
 }
 
+struct ExistingCycleRow {
+    id: String,
+    cycle_start_ms: Option<i64>,
+    resets_at_ms: i64,
+    frozen: i64,
+}
+
 fn write_quota_observation(
     conn: &Connection,
     window: &QuotaWindow,
@@ -382,52 +409,27 @@ fn write_quota_observation(
     let used = clamp_unit_fraction(1.0 - window.remaining_fraction);
     let requested_reset = window.resets_at_ms;
     let tx = conn.unchecked_transaction()?;
-    let latest: Option<(String, i64, i64)> = tx
-        .query_row(
-            "SELECT id, resets_at_ms, frozen FROM quota_cycles
+    let cycles: Vec<ExistingCycleRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, cycle_start_ms, resets_at_ms, frozen FROM quota_cycles
              WHERE pool_id = ?1 AND endpoint_id = ?2 AND window_kind = ?3
-             ORDER BY resets_at_ms DESC LIMIT 1",
+             ORDER BY resets_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(
             params![window.pool_id, window.endpoint_id, window.window_kind],
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
+                Ok(ExistingCycleRow {
+                    id: row.get(0)?,
+                    cycle_start_ms: row.get(1)?,
+                    resets_at_ms: row.get(2)?,
+                    frozen: row.get(3)?,
+                })
             },
-        )
-        .optional()?;
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
 
-    let cycle_id = if let Some((id, old_reset, frozen)) = latest {
-        let reset_changed = requested_reset
-            .is_some_and(|reset| reset > old_reset.saturating_add(RESET_MATCH_TOLERANCE_MS));
-        let reset_passed = requested_reset.is_some() && observed_at_ms >= old_reset;
-        if reset_changed || (reset_passed && frozen == 0) {
-            tx.execute(
-                "UPDATE quota_cycles
-                 SET frozen = 1, ended_at_ms = COALESCE(ended_at_ms, ?2)
-                 WHERE id = ?1 AND ended_at_ms IS NULL",
-                params![id, old_reset],
-            )?;
-            let next_reset = requested_reset
-                .filter(|reset| *reset > old_reset)
-                .unwrap_or_else(|| {
-                    observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
-                });
-            let next_id = quota_cycle_id(
-                &window.pool_id,
-                &window.endpoint_id,
-                &window.window_kind,
-                next_reset,
-            );
-            insert_quota_cycle(&tx, &next_id, window, Some(old_reset), next_reset, used)?;
-            next_id
-        } else {
-            // Reuse the same cycle. A frozen row with the same reset
-            // remains the owner of late observations at that boundary.
-            id
-        }
-    } else {
+    let target_cycle_id: Option<String> = if cycles.is_empty() {
         let reset = requested_reset.unwrap_or_else(|| {
             observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
         });
@@ -438,29 +440,143 @@ fn write_quota_observation(
             reset,
         );
         let start = default_cycle_start(&window.window_kind, reset);
-        insert_quota_cycle(&tx, &next_id, window, start, reset, used)?;
-        next_id
+        insert_quota_cycle(&tx, &next_id, window, start, reset, used, false)?;
+        Some(next_id)
+    } else {
+        let matching_idx = cycles.iter().enumerate().position(|(idx, c)| {
+            let period_start = c
+                .cycle_start_ms
+                .or_else(|| (idx > 0).then(|| cycles[idx - 1].resets_at_ms))
+                .or_else(|| default_cycle_start(&window.window_kind, c.resets_at_ms));
+            period_start.is_none_or(|start| observed_at_ms >= start)
+                && observed_at_ms < c.resets_at_ms
+        });
+
+        let latest = &cycles[cycles.len() - 1];
+        if let Some(idx) = matching_idx {
+            let matched = &cycles[idx];
+            let is_latest = idx == cycles.len() - 1;
+            let reset_changed = requested_reset.is_some_and(|reset| {
+                reset
+                    > matched
+                        .resets_at_ms
+                        .saturating_add(RESET_MATCH_TOLERANCE_MS)
+            });
+            if is_latest && matched.frozen == 0 && reset_changed {
+                let old_reset = matched.resets_at_ms;
+                tx.execute(
+                    "UPDATE quota_cycles
+                     SET frozen = 1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                     WHERE id = ?1 AND ended_at_ms IS NULL",
+                    params![matched.id, old_reset],
+                )?;
+                let next_reset = requested_reset
+                    .filter(|reset| *reset > old_reset)
+                    .unwrap_or_else(|| {
+                        observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
+                    });
+                let next_id = quota_cycle_id(
+                    &window.pool_id,
+                    &window.endpoint_id,
+                    &window.window_kind,
+                    next_reset,
+                );
+                let next_start = Some(old_reset.min(observed_at_ms));
+                insert_quota_cycle(&tx, &next_id, window, next_start, next_reset, used, false)?;
+                Some(next_id)
+            } else {
+                Some(matched.id.clone())
+            }
+        } else if observed_at_ms >= latest.resets_at_ms {
+            let same_frozen_boundary = latest.frozen != 0
+                && requested_reset.is_some_and(|reset| {
+                    (reset - latest.resets_at_ms).abs() <= RESET_MATCH_TOLERANCE_MS
+                })
+                && observed_at_ms <= latest.resets_at_ms.saturating_add(RESET_MATCH_TOLERANCE_MS);
+            if same_frozen_boundary {
+                Some(latest.id.clone())
+            } else {
+                let old_reset = latest.resets_at_ms;
+                tx.execute(
+                    "UPDATE quota_cycles
+                     SET frozen = 1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                     WHERE id = ?1 AND ended_at_ms IS NULL",
+                    params![latest.id, old_reset],
+                )?;
+                let next_reset = requested_reset
+                    .filter(|reset| *reset > old_reset)
+                    .unwrap_or_else(|| {
+                        observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
+                    });
+                let next_id = quota_cycle_id(
+                    &window.pool_id,
+                    &window.endpoint_id,
+                    &window.window_kind,
+                    next_reset,
+                );
+                insert_quota_cycle(
+                    &tx,
+                    &next_id,
+                    window,
+                    Some(old_reset),
+                    next_reset,
+                    used,
+                    false,
+                )?;
+                Some(next_id)
+            }
+        } else {
+            // Late observation from before the earliest recorded cycle's start.
+            // Assign to a historical frozen cycle only when `resets_at_ms` identifies
+            // a prior window `[start, reset)` containing `observed_at_ms`; never inflate
+            // the newest cycle with late observations from a superseded period.
+            let earliest_start = cycles[0]
+                .cycle_start_ms
+                .or_else(|| default_cycle_start(&window.window_kind, cycles[0].resets_at_ms))
+                .unwrap_or(cycles[0].resets_at_ms);
+            if let Some(hist_reset) =
+                requested_reset.filter(|&reset| observed_at_ms < reset && reset <= earliest_start)
+            {
+                let hist_start = default_cycle_start(&window.window_kind, hist_reset);
+                if hist_start.is_none_or(|start| observed_at_ms >= start) {
+                    let hist_id = quota_cycle_id(
+                        &window.pool_id,
+                        &window.endpoint_id,
+                        &window.window_kind,
+                        hist_reset,
+                    );
+                    insert_quota_cycle(&tx, &hist_id, window, hist_start, hist_reset, used, true)?;
+                    Some(hist_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
     };
 
-    tx.execute(
-        "UPDATE quota_cycles
-         SET peak_used_fraction =
-             CASE WHEN peak_used_fraction < ?2 THEN ?2 ELSE peak_used_fraction END
-         WHERE id = ?1",
-        params![cycle_id, used],
-    )?;
+    if let Some(cycle_id) = target_cycle_id {
+        tx.execute(
+            "UPDATE quota_cycles
+             SET peak_used_fraction =
+                 CASE WHEN peak_used_fraction < ?2 THEN ?2 ELSE peak_used_fraction END
+             WHERE id = ?1",
+            params![cycle_id, used],
+        )?;
 
-    tx.execute(
-        "INSERT OR IGNORE INTO quota_observations
-            (cycle_id, observed_at_ms, used_fraction, is_saturated)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            cycle_id,
-            observed_at_ms,
-            used,
-            if used >= 1.0 { 1i64 } else { 0i64 }
-        ],
-    )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO quota_observations
+                (cycle_id, observed_at_ms, used_fraction, is_saturated)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                cycle_id,
+                observed_at_ms,
+                used,
+                if used >= 1.0 { 1i64 } else { 0i64 }
+            ],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -510,12 +626,13 @@ fn insert_quota_cycle(
     cycle_start_ms: Option<i64>,
     resets_at_ms: i64,
     used: f64,
+    frozen: bool,
 ) -> Result<(), DbError> {
     conn.execute(
         "INSERT OR IGNORE INTO quota_cycles
             (id, pool_id, endpoint_id, window_kind, cycle_start_ms, resets_at_ms, ended_at_ms,
              peak_used_fraction, external_used_fraction, implied_value_usd, frozen)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 0, NULL, 0)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9)",
         params![
             id,
             window.pool_id,
@@ -523,7 +640,9 @@ fn insert_quota_cycle(
             window.window_kind,
             cycle_start_ms,
             resets_at_ms,
-            used
+            frozen.then_some(resets_at_ms),
+            used,
+            if frozen { 1i64 } else { 0i64 }
         ],
     )?;
     Ok(())

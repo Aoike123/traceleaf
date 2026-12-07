@@ -529,3 +529,114 @@ fn media_job_backfills_ambiguous_inbox_placeholder_without_clearing_ambiguous_st
         "resolved"
     );
 }
+
+#[test]
+fn llm_call_dedupe_returns_outcome_and_surfaces_primary_key_id_collision() {
+    let store = SqliteTelemetryStore::open_in_memory().unwrap();
+    let first = call(TestCall {
+        id: "pk_1",
+        dedupe: "dedupe_a",
+        workspace: "ws",
+        studio: "code",
+        deliverable: None,
+        output: 100,
+        reasoning: 10,
+        cost: 0.01,
+        created_at_ms: 1_000,
+    });
+    assert!(store.record_llm_call_sync_outcome(&first).unwrap());
+
+    // Same dedupe_key with a different id deduplicates cleanly and returns false.
+    let mut same_dedupe = first.clone();
+    same_dedupe.id = "pk_2".into();
+    assert!(!store.record_llm_call_sync_outcome(&same_dedupe).unwrap());
+
+    // Same primary-key id with a DIFFERENT dedupe_key must surface a storage error, never silently ignore!
+    let mut id_collision = first;
+    id_collision.dedupe_key = "dedupe_b".into();
+    let err = store
+        .record_llm_call_sync_outcome(&id_collision)
+        .expect_err("PRIMARY KEY(id) collision with distinct dedupe_key must fail");
+    assert!(matches!(err, OsError::Storage(_)));
+}
+
+#[test]
+fn late_quota_observation_routes_to_prior_cycle_without_inflating_newest_cycle() {
+    let store = SqliteTelemetryStore::open_in_memory().unwrap();
+    let pool = "codex";
+    let ep = "ep-1";
+    let kind = "five_hour";
+
+    // Cycle 1: [0, 10_000_000), peak used = 0.2.
+    let w1 = QuotaWindow {
+        pool_id: pool.into(),
+        endpoint_id: ep.into(),
+        window_kind: kind.into(),
+        remaining_fraction: 0.8,
+        resets_at_ms: Some(10_000_000),
+    };
+    store.record_quota_observation_sync(&w1, 8_000_000).unwrap();
+
+    // Cycle 2 (newest): [10_000_000, 28_000_000), peak used = 0.1.
+    let w2 = QuotaWindow {
+        pool_id: pool.into(),
+        endpoint_id: ep.into(),
+        window_kind: kind.into(),
+        remaining_fraction: 0.9,
+        resets_at_ms: Some(28_000_000),
+    };
+    store
+        .record_quota_observation_sync(&w2, 12_000_000)
+        .unwrap();
+
+    // Late observation from Cycle 1 (`observed_at_ms = 9_000_000`) with 100% usage (`remaining = 0.0`)
+    // even if reported with the newer reset header, MUST land in Cycle 1 and NEVER inflate Cycle 2.
+    let late_obs = QuotaWindow {
+        pool_id: pool.into(),
+        endpoint_id: ep.into(),
+        window_kind: kind.into(),
+        remaining_fraction: 0.0,
+        resets_at_ms: Some(28_000_000),
+    };
+    store
+        .record_quota_observation_sync(&late_obs, 9_000_000)
+        .unwrap();
+
+    // Observation strictly before Cycle 1 start with no matching prior reset must not inflate Cycle 2 either.
+    let too_old = QuotaWindow {
+        pool_id: pool.into(),
+        endpoint_id: ep.into(),
+        window_kind: kind.into(),
+        remaining_fraction: 0.0,
+        resets_at_ms: Some(28_000_000),
+    };
+    store
+        .record_quota_observation_sync(&too_old, -50_000_000)
+        .unwrap();
+
+    let rows: Vec<(i64, f64, i64)> = store
+        .db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT resets_at_ms, peak_used_fraction, frozen
+                 FROM quota_cycles
+                 WHERE pool_id = ?1 AND endpoint_id = ?2 AND window_kind = ?3
+                 ORDER BY resets_at_ms ASC",
+            )?;
+            let mapped = stmt.query_map(params![pool, ep, kind], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            Ok(mapped.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+
+    assert_eq!(rows.len(), 2);
+    // Cycle 1 absorbed the late 1.0 usage observation.
+    assert_eq!(rows[0].0, 10_000_000);
+    assert!((rows[0].1 - 1.0).abs() < 1e-12);
+    assert_eq!(rows[0].2, 1);
+    // Cycle 2 remained untouched at 0.1.
+    assert_eq!(rows[1].0, 28_000_000);
+    assert!((rows[1].1 - 0.1).abs() < 1e-12);
+    assert_eq!(rows[1].2, 0);
+}

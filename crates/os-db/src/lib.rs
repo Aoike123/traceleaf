@@ -22,8 +22,10 @@ mod tests;
 
 use os_core::OsError;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -146,6 +148,48 @@ impl fmt::Debug for OsDb {
     }
 }
 
+thread_local! {
+    static ACTIVE_DB_CONNS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ReentrancyGuard(usize);
+
+impl ReentrancyGuard {
+    fn enter(conn: &Arc<Mutex<Connection>>) -> Result<Self, DbError> {
+        let ptr = Arc::as_ptr(conn) as usize;
+        let reentrant = ACTIVE_DB_CONNS.with(|active| {
+            let mut list = active.borrow_mut();
+            if list.contains(&ptr) {
+                true
+            } else {
+                list.push(ptr);
+                false
+            }
+        });
+        if reentrant {
+            debug_assert!(
+                !reentrant,
+                "reentrant OsDb call on the same connection mutex would deadlock"
+            );
+            return Err(DbError::Conflict(
+                "reentrant OsDb call on the same connection mutex".into(),
+            ));
+        }
+        Ok(Self(ptr))
+    }
+}
+
+impl Drop for ReentrancyGuard {
+    fn drop(&mut self) {
+        ACTIVE_DB_CONNS.with(|active| {
+            let mut list = active.borrow_mut();
+            if let Some(pos) = list.iter().rposition(|&p| p == self.0) {
+                list.swap_remove(pos);
+            }
+        });
+    }
+}
+
 fn select_rows<T>(
     conn: &Connection,
     sql: &str,
@@ -256,13 +300,18 @@ impl OsDb {
     /// Run a closure inside an `IMMEDIATE` write transaction and selectively wake
     /// the attention outbox consumer only if new `attention_outbox` rows were committed.
     ///
+    /// Nested calls onto the same [`OsDb`] instance from inside `f` are forbidden; use the
+    /// supplied `&Transaction` directly.
+    ///
     /// # Errors
-    /// Returns [`DbError::LockPoisoned`] if the connection mutex is poisoned, or any
+    /// Returns [`DbError::LockPoisoned`] if the connection mutex is poisoned,
+    /// [`DbError::Conflict`] on reentrant access to the same instance, or any
     /// error returned by SQLite or `f` (rolling back the transaction without wakeup).
     pub fn write_transaction<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
+        let _reentrancy = ReentrancyGuard::enter(&self.conn)?;
         let mut guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let outbox_before = attention_outbox_max_seq(&tx)?;
@@ -298,12 +347,16 @@ impl OsDb {
         self.attention_wakeup.notify_one();
     }
 
-    /// Hold the shared connection mutex for the closure. Use the supplied connection
-    /// for nested queries, since another OsDb method would acquire the same mutex.
+    /// Hold the shared connection mutex for the closure.
+    ///
+    /// Callers MUST use the supplied `&Connection` for nested queries, since invoking
+    /// another `OsDb` method on the same instance would re-acquire `self.conn` and
+    /// trigger the reentrancy guard (or deadlock).
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
+        let _reentrancy = ReentrancyGuard::enter(&self.conn)?;
         let guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         f(&guard)
     }
@@ -379,10 +432,12 @@ impl OsDb {
     /// Run and commit a write transaction on the blocking thread pool while honoring cancellation.
     ///
     /// Checks `cancel` before spawning, before acquiring the transaction, and before committing
-    /// so a cancelled write rolls back cleanly.
+    /// so a cancelled write rolls back cleanly. Once `tx.commit()` is entered and succeeds, this
+    /// method always returns the committed result even if `cancel` triggers concurrently.
     ///
     /// # Errors
-    /// Returns [`DbError::Cancelled`] if `cancel` is triggered, or any database/join error.
+    /// Returns [`DbError::Cancelled`] if `cancel` is triggered before commit, or any
+    /// database/join error.
     pub async fn write_cancellable<T, F>(
         &self,
         cancel: &CancellationToken,
@@ -392,23 +447,39 @@ impl OsDb {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, DbError> + Send + 'static,
     {
+        const PHASE_ACTIVE: u8 = 0;
+        const PHASE_CANCELLED: u8 = 1;
+        const PHASE_COMMITTING: u8 = 2;
+
         if cancel.is_cancelled() {
             return Err(DbError::Cancelled);
         }
         let db = self.clone();
         let token = cancel.clone();
+        let gate = Arc::new(AtomicU8::new(PHASE_ACTIVE));
+        let gate_for_task = Arc::clone(&gate);
         let handle = tokio::task::spawn_blocking(move || {
-            if token.is_cancelled() {
+            if token.is_cancelled() || gate_for_task.load(Ordering::Acquire) == PHASE_CANCELLED {
                 return Err(DbError::Cancelled);
             }
+            let _reentrancy = ReentrancyGuard::enter(&db.conn)?;
             let mut guard = db.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-            if token.is_cancelled() {
+            if token.is_cancelled() || gate_for_task.load(Ordering::Acquire) == PHASE_CANCELLED {
                 return Err(DbError::Cancelled);
             }
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let outbox_before = attention_outbox_max_seq(&tx)?;
             let value = f(&tx)?;
-            if token.is_cancelled() {
+            if token.is_cancelled()
+                || gate_for_task
+                    .compare_exchange(
+                        PHASE_ACTIVE,
+                        PHASE_COMMITTING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+            {
                 return Err(DbError::Cancelled);
             }
             let outbox_after = attention_outbox_max_seq(&tx)?;
@@ -419,15 +490,26 @@ impl OsDb {
             }
             Ok(value)
         });
+        tokio::pin!(handle);
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(DbError::Cancelled),
-            joined = handle => {
-                if cancel.is_cancelled() {
+            _ = cancel.cancelled() => {
+                if gate
+                    .compare_exchange(
+                        PHASE_ACTIVE,
+                        PHASE_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
                     Err(DbError::Cancelled)
                 } else {
-                    joined.map_err(std::io::Error::other)?
+                    handle.await.map_err(std::io::Error::other)?
                 }
+            }
+            joined = &mut handle => {
+                joined.map_err(std::io::Error::other)?
             }
         }
     }

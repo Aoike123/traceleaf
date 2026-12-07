@@ -2185,3 +2185,277 @@ async fn acquire_inner_cancels_during_vault_wait_and_rejects_stale_generation() 
         Some("fresh-secret")
     );
 }
+
+#[tokio::test]
+async fn out_of_order_outcomes_ignore_stale_generations_and_preserve_newer_cooldowns() {
+    let mut ep = endpoint("ep-ooo", "pool", 4);
+    let router = ManagedPoolRouter::new([ep.clone()]);
+
+    let lease_gen1_attempt1 = router
+        .acquire(request("pool", RoutingStrategy::StickyPriority), token())
+        .await
+        .unwrap();
+    let lease_gen1_attempt2 = router
+        .acquire(request("pool", RoutingStrategy::StickyPriority), token())
+        .await
+        .unwrap();
+    assert_eq!(lease_gen1_attempt1.endpoint_id(), "ep-ooo");
+    assert_eq!(lease_gen1_attempt1.endpoint_generation(), 1);
+    assert_eq!(lease_gen1_attempt2.endpoint_generation(), 1);
+    assert!(lease_gen1_attempt2.attempt_id() > lease_gen1_attempt1.attempt_id());
+
+    // Newer attempt 2 hits RateLimited cooldown first.
+    router.record_lease_outcome(
+        &lease_gen1_attempt2,
+        EndpointOutcome::RateLimited {
+            retry_after_ms: Some(60_000),
+        },
+    );
+    assert!(matches!(
+        router.endpoint_health_async("ep-ooo").await.unwrap(),
+        Some(EndpointHealth::RateLimited { .. })
+    ));
+
+    // Stale `Ok` from earlier attempt 1 arrives later: must update latency ONLY, never clear cooldown.
+    router.record_lease_outcome(&lease_gen1_attempt1, EndpointOutcome::Ok { latency_ms: 42 });
+    let status = router
+        .endpoint_status_async("ep-ooo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(status.health, EndpointHealth::RateLimited { .. }),
+        "stale Ok from earlier attempt must not clear active RateLimited cooldown: {:?}",
+        status.health
+    );
+    assert_eq!(status.latency_ms, Some(42));
+
+    // Advance generation by mutating endpoint config; stale gen-1 outcomes must be ignored completely.
+    ep.weight = 200;
+    router.upsert_endpoint(ep);
+    assert_eq!(router.endpoint_generation("ep-ooo"), Some(2));
+    router.record_lease_outcome(
+        &lease_gen1_attempt1,
+        EndpointOutcome::AuthInvalid {
+            reason: "stale-gen-401".into(),
+        },
+    );
+    assert!(
+        matches!(
+            router.endpoint_health_async("ep-ooo").await.unwrap(),
+            Some(EndpointHealth::RateLimited { .. })
+        ),
+        "stale generation AuthInvalid must be ignored"
+    );
+
+    // Wait for nothing: simulate QuotaExhausted on gen 2 and verify stale Ok preserves QuotaExhausted too.
+    drop((lease_gen1_attempt1, lease_gen1_attempt2));
+    router.record_outcome_at_attempt(
+        "ep-ooo",
+        2,
+        99,
+        EndpointOutcome::QuotaExhausted {
+            resets_at_ms: Some(now_ms() + 120_000),
+            window: QuotaWindowKind::FiveHour,
+        },
+    );
+    router.record_outcome_at_attempt("ep-ooo", 2, 10, EndpointOutcome::Ok { latency_ms: 15 });
+    let after_quota = router
+        .endpoint_status_async("ep-ooo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        after_quota.health,
+        EndpointHealth::QuotaExhausted { .. }
+    ));
+    assert_eq!(after_quota.latency_ms, Some(15));
+}
+
+#[tokio::test]
+async fn dispatch_slot_precedence_handles_in_progress_ambiguity_freeze_resume_and_replay() {
+    let db = OsDb::open_in_memory().unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO workspaces (id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+             VALUES ('ws-d', 'video', '/tmp/ws-d', 'WS', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let mut media_ep = endpoint("ep-m", "media-pool", 4);
+    media_ep.endpoint_kind = EndpointKind::MediaDriver {
+        driver_id: "fal".into(),
+        base_url: Some("https://queue.fal.run".into()),
+    };
+    let router = ManagedPoolRouter::with_db([media_ep], db.clone()).unwrap();
+
+    // 1. Active `submitting` returns InProgress without poisoning to ambiguous; wrong owner cannot poison.
+    let base_key = "idem:ws-d:video:vw_generate_image:k1";
+    let entry1 = router
+        .record_dispatch_intent_with_options(
+            crate::DispatchIntent {
+                job_id: "job-1".into(),
+                request_key: Some(base_key.into()),
+                dispatch_epoch: 1,
+                pool_id: "media-pool".into(),
+                endpoint_id: "ep-m".into(),
+                endpoint_generation: 1,
+                driver_id: "fal".into(),
+                output_rel_path: Some("img/1.png".into()),
+            },
+            crate::DispatchIntentOptions {
+                owner_lease_id: Some("owner-1".into()),
+                lease_ttl_ms: Some(30_000),
+                request_fingerprint: Some("fp-1".into()),
+            },
+        )
+        .unwrap();
+
+    let decision = router
+        .probe_dispatch_slot_at(base_key, true, 16, entry1.created_at_ms + 100)
+        .unwrap();
+    assert!(matches!(
+        decision,
+        crate::DispatchSlotDecision::InProgress { ref job_id, .. } if job_id == "job-1"
+    ));
+    assert_eq!(
+        router
+            .lookup_dispatch_by_job_id("job-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        "submitting"
+    );
+    assert!(
+        router
+            .try_record_outcome_for_dispatch_with_lease(
+                "job-1",
+                1,
+                Some("wrong-owner"),
+                EndpointOutcome::Ambiguous {
+                    job_id: "job-1".into(),
+                    detail: "unauthorized poison".into(),
+                },
+            )
+            .is_err()
+    );
+
+    // 2. Owner records Ambiguous -> attention_queue alert created -> resolve WITH remote_job_id ->
+    //    probe returns Resume -> try_record_outcome_for_dispatch(Ok) commits `'resolved' -> 'completed'` ->
+    //    subsequent explicit_idempotency probe returns Replay despite ambiguous_ever == true!
+    router
+        .try_record_outcome_for_dispatch_with_lease(
+            "job-1",
+            1,
+            Some("owner-1"),
+            EndpointOutcome::Ambiguous {
+                job_id: "job-1".into(),
+                detail: "timeout after POST".into(),
+            },
+        )
+        .unwrap();
+    let frozen = router
+        .probe_dispatch_slot_at(base_key, true, 16, entry1.created_at_ms + 200)
+        .unwrap();
+    assert!(matches!(
+        frozen,
+        crate::DispatchSlotDecision::FrozenAmbiguous { ref job_id, .. } if job_id == "job-1"
+    ));
+
+    let alert = db.pending_attention("video").unwrap().pop().unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE attention_queue
+             SET payload_json = json_set(payload_json, '$.resolution', json_object('decision', 'confirmed_succeeded', 'remote_job_id', 'remote-777')),
+                 status = 'resolved',
+                 resolved_at_ms = 5000
+             WHERE id = ?1",
+            [&alert.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let resumed = router
+        .probe_dispatch_slot_at(base_key, true, 16, entry1.created_at_ms + 300)
+        .unwrap();
+    assert!(matches!(
+        resumed,
+        crate::DispatchSlotDecision::Resume { ref entry }
+            if entry.status == "resolved" && entry.remote_job_id.as_deref() == Some("remote-777")
+    ));
+    router
+        .try_record_outcome_for_dispatch("job-1", 1, EndpointOutcome::Ok { latency_ms: 80 })
+        .unwrap();
+    let completed = router.lookup_dispatch_by_job_id("job-1").unwrap().unwrap();
+    assert_eq!(completed.status, "completed");
+    assert!(completed.ambiguous_ever());
+
+    let replayed = router
+        .probe_dispatch_slot_at(base_key, true, 16, entry1.created_at_ms + 400)
+        .unwrap();
+    assert!(matches!(
+        replayed,
+        crate::DispatchSlotDecision::Replay { ref entry } if entry.job_id == "job-1"
+    ));
+
+    // 3. Ambiguous resolved WITHOUT remote_job_id and WITHOUT upstream_unbilled_proof freezes dispatch
+    //    and NEVER skips to `#r1`.
+    let key_unproven = "rk:unproven";
+    let e2 = router
+        .record_dispatch_intent(crate::DispatchIntent {
+            job_id: "job-2".into(),
+            request_key: Some(key_unproven.into()),
+            dispatch_epoch: 1,
+            pool_id: "media-pool".into(),
+            endpoint_id: "ep-m".into(),
+            endpoint_generation: 1,
+            driver_id: "fal".into(),
+            output_rel_path: None,
+        })
+        .unwrap();
+    router
+        .try_record_outcome_for_dispatch(
+            "job-2",
+            1,
+            EndpointOutcome::Ambiguous {
+                job_id: "job-2".into(),
+                detail: "lost ack".into(),
+            },
+        )
+        .unwrap();
+    assert!(router.resolve_ambiguous("job-2"));
+    let frozen_unproven = router
+        .probe_dispatch_slot_at(key_unproven, false, 16, e2.created_at_ms + 500)
+        .unwrap();
+    assert!(matches!(
+        frozen_unproven,
+        crate::DispatchSlotDecision::FrozenAmbiguous { ref job_id, .. } if job_id == "job-2"
+    ));
+
+    // 4. Ambiguous resolved WITH upstream_unbilled_proof = 1 allows advancing to `#r1`.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE job_dispatch_ledger SET upstream_unbilled_proof = 1 WHERE job_id = 'job-2'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let next_slot = router
+        .probe_dispatch_slot_at(key_unproven, false, 16, e2.created_at_ms + 600)
+        .unwrap();
+    assert_eq!(
+        next_slot,
+        crate::DispatchSlotDecision::Fresh {
+            request_key: format!("{key_unproven}#r1"),
+            attempt_index: 1,
+        }
+    );
+
+    // 5. Async statuses snapshot works without blocking errors.
+    let statuses = router.statuses_async().await.unwrap();
+    assert_eq!(statuses.len(), 1);
+}
