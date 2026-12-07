@@ -230,13 +230,12 @@ mod tests {
     }
 }
 
-/// Resolves the one-shot runner next to `index.ts`, or reuses an explicit
-/// `remotion-runner.ts` entry.
+/// Older host configurations name `index.ts`; current ones name the actual runner.
 pub(crate) fn runner_script(worker_entry: &str) -> PathBuf {
     let entry = Path::new(worker_entry);
     match entry.file_name().and_then(|name| name.to_str()) {
-        Some("remotion-runner.ts") => entry.to_path_buf(),
-        _ => entry.with_file_name("remotion-runner.ts"),
+        Some("index.ts") => entry.with_file_name("remotion-runner.ts"),
+        _ => entry.to_path_buf(),
     }
 }
 
@@ -248,6 +247,31 @@ impl Drop for StagingFile {
         if let Some(path) = &self.0 {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+/// Owns the worker's temporary bundle and media even when the child is killed.
+struct RenderScratch(PathBuf);
+
+impl RenderScratch {
+    fn beside(staging: &Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            let dir = staging.with_file_name(format!(".remotion-{}-{serial}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot create render scratch directory: {e}")),
+            }
+        }
+    }
+}
+
+impl Drop for RenderScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -338,6 +362,10 @@ async fn run_process(
     let mut request = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
     request.push(b'\n');
     let mut command = Command::new(&config.node_bin);
+    let scratch = staging.as_deref().map(RenderScratch::beside).transpose()?;
+    if let Some(scratch) = &scratch {
+        command.env("MERIDIAN_RENDER_SCRATCH", &scratch.0);
+    }
     command
         .arg(&script)
         .stdin(Stdio::piped())

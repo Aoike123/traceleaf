@@ -5,250 +5,352 @@ use serde_json::{Value, json};
 
 use crate::protocol::{METHOD_STUDIO_CALL_TOOL, WorkerSessionCtx, WorkerToolCall};
 
-/// Tool names in the worker's disclosure order.
-pub const TOOL_NAMES: [&str; 16] = [
-    "vw_drivers_list",
-    "vw_workspace_scan",
-    "vw_list_dir",
-    "vw_canvas_read",
-    "vw_legacy_scan",
-    "vw_export_status",
-    "vw_node_read",
-    "vw_node_write",
-    "vw_composition_write",
-    "vw_voice_update",
-    "vw_file_ops",
-    "vw_export_render",
-    "vw_export_cancel",
-    "vw_scan_legacy_library",
-    "vw_import_legacy_item",
-    "vw_probe_qa_metrics",
+#[derive(Clone, Copy)]
+pub(crate) enum ToolKind {
+    Read,
+    Drivers,
+    Status,
+    FileWrite,
+    FileOps,
+    Import,
+    Render,
+    Cancel,
+}
+
+impl ToolKind {
+    const fn is_write(self) -> bool {
+        !matches!(self, Self::Read | Self::Drivers | Self::Status)
+    }
+}
+
+struct Descriptor {
+    name: &'static str,
+    kind: ToolKind,
+    description: &'static str,
+    properties: fn() -> Value,
+    required: &'static [&'static str],
+    validate: fn(&Value) -> Result<(), String>,
+}
+
+macro_rules! tool {
+    ($name:literal, $kind:ident, $description:literal, $properties:expr, $required:expr, $validator:expr,) => {
+        Descriptor {
+            name: $name,
+            kind: ToolKind::$kind,
+            description: $description,
+            properties: || $properties,
+            required: &$required,
+            validate: $validator,
+        }
+    };
+    ($name:literal, $kind:ident, $description:literal, $properties:expr, $required:expr,) => {
+        tool!($name, $kind, $description, $properties, $required, accept_args,)
+    };
+}
+
+fn accept_args(_: &Value) -> Result<(), String> {
+    Ok(())
+}
+
+const ENCODINGS: [(&str, [&str; 2]); 3] = [
+    ("mp4", ["h264", "h265"]),
+    ("mov", ["prores", "h264"]),
+    ("webm", ["vp9", "vp8"]),
 ];
 
-pub const WRITE_TOOLS: [&str; 7] = [
-    "vw_node_write",
-    "vw_composition_write",
-    "vw_voice_update",
-    "vw_file_ops",
-    "vw_export_render",
-    "vw_export_cancel",
-    "vw_import_legacy_item",
+fn string() -> Value {
+    json!({"type":"string"})
+}
+fn boolean() -> Value {
+    json!({"type":"boolean"})
+}
+fn number() -> Value {
+    json!({"type":"number"})
+}
+fn line() -> Value {
+    json!({"type":"integer","minimum":1})
+}
+fn dimension() -> Value {
+    json!({"type":"integer","minimum":16})
+}
+fn text_patch() -> Value {
+    json!({"type":"array","items":{
+        "type":"object","properties":{"oldText":string(),"newText":string()},
+        "required":["oldText","newText"],"additionalProperties":false
+    }})
+}
+
+const TOOLS: &[Descriptor] = &[
+    tool!(
+        "vw_drivers_list",
+        Drivers,
+        "List built-in media protocol drivers.",
+        json!({}),
+        [],
+    ),
+    tool!(
+        "vw_workspace_scan",
+        Read,
+        "Scan workspace files and their state hash.",
+        json!({}),
+        [],
+    ),
+    tool!(
+        "vw_list_dir",
+        Read,
+        "List workspace files and directories without the 40-file sample cap.",
+        json!({
+            "path": string(),
+            "recursive": boolean(),
+            "max_entries": {"type": "integer", "minimum": 1, "maximum": 50000}
+        }),
+        [],
+        validate_list_dir,
+    ),
+    tool!(
+        "vw_canvas_read",
+        Read,
+        "Read the workspace canvas.json.",
+        json!({}),
+        [],
+    ),
+    tool!(
+        "vw_legacy_scan",
+        Read,
+        "Scan legacy Video Workbench assets and methods.",
+        json!({"home_dir": string()}),
+        [],
+    ),
+    tool!(
+        "vw_export_status",
+        Status,
+        "Inspect the render queue or a single job.",
+        json!({"job_id": string()}),
+        [],
+    ),
+    tool!(
+        "vw_node_read",
+        Read,
+        "Read a project file with its hash, mtime and node type.",
+        json!({"path": string(), "start": line(), "end": line()}),
+        ["path"],
+    ),
+    tool!(
+        "vw_node_write",
+        FileWrite,
+        "Create or update a project file with text or a patch.",
+        json!({
+            "path": string(), "text": string(), "expected_hash": string(), "revision": string(),
+            "base_mtime": {"type": "number"}, "create_if_missing": {"type": "boolean"},
+            "patch": text_patch()
+        }),
+        ["path"],
+    ),
+    tool!(
+        "vw_composition_write",
+        FileWrite,
+        "Validate and atomically write a .composition.json timeline document.",
+        json!({
+            "path": string(),
+            "text": string(),
+            "composition": {"type": "object"},
+            "expected_hash": string(),
+            "revision": string(),
+            "base_mtime": {"type": "number"},
+            "create_if_missing": {"type": "boolean"}
+        }),
+        ["path"],
+        validate_composition_write,
+    ),
+    tool!(
+        "vw_voice_update",
+        FileWrite,
+        "Update a voice script with optional revision checking.",
+        json!({
+            "path": string(), "text": string(), "revision": string(), "expected_hash": string(),
+            "base_mtime": {"type": "number"}, "create_if_missing": {"type": "boolean"},
+            "patch": {"oneOf": [{
+                "type": "object", "additionalProperties": false, "properties": {
+                    "title": string(), "voice": {"type": ["string", "null"]},
+                    "sentences": {"type": "array", "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {"id": string(), "text": string(), "voice": string(), "gapAfter": {"type": "number"}},
+                        "required": ["id", "text"]
+                    }}
+                }
+            }, text_patch()]}
+        }),
+        ["path"],
+    ),
+    tool!(
+        "vw_file_ops",
+        FileOps,
+        "Create directories, rename, move, soft-delete, or restore workspace entries via ManagedTrashStore.",
+        json!({
+            "action": {"type": "string", "enum": ["mkdir", "rename", "move", "delete", "restore"]},
+            "path": string(),
+            "target_path": string(),
+            "trash_id": string(),
+            "overwrite": boolean()
+        }),
+        ["action"],
+        validate_file_ops,
+    ),
+    tool!(
+        "vw_export_render",
+        Render,
+        "Enqueue a bounded render and optionally wait for completion.",
+        json!({"composition_id": string(), "output_rel_path": string(), "deliverable_id": string(),
+            "job_id": string(), "wait": boolean(),
+            "width": dimension(), "height": dimension(), "fps": {"type":"number", "exclusiveMinimum":0},
+            "format": {"type":"string", "enum": ENCODINGS.map(|(format, _)| format)},
+            "codec": {"type":"string", "enum": ENCODINGS.iter().flat_map(|(_, codecs)| codecs).collect::<std::collections::BTreeSet<_>>() }}),
+        ["output_rel_path"],
+        validate_render,
+    ),
+    tool!(
+        "vw_export_cancel",
+        Cancel,
+        "Cancel a queued or running render job in this workspace.",
+        json!({"job_id": string()}),
+        ["job_id"],
+    ),
+    tool!(
+        "vw_scan_legacy_library",
+        Read,
+        "Strictly read-only scan of ~/.video-workbench/assets and methods with SHA-256 deduplication and DSH metadata stripping.",
+        json!({
+            "legacy_root_dir": string(),
+            "legacyRootDir": string(),
+            "home_dir": string(),
+            "dedupe_by_hash": boolean(),
+            "dedupeByHash": boolean(),
+        }),
+        [],
+    ),
+    tool!(
+        "vw_import_legacy_item",
+        Import,
+        "Safely copy a validated, metadata-stripped legacy asset or method into Meridian dedicated import storage (never inside project directories), skipping SHA-256 duplicates.",
+        json!({
+            "legacy_root_dir": string(),
+            "legacyRootDir": string(),
+            "home_dir": string(),
+            "item_id": string(),
+            "itemId": string(),
+            "rel_path": string(),
+            "relPath": string(),
+            "sha256": string(),
+            "target_dir": string(),
+            "targetDir": string(),
+            "project_root_dir": string(),
+            "projectRootDir": string(),
+            "dedupe_by_hash": boolean(),
+            "dedupeByHash": boolean(),
+        }),
+        [],
+    ),
+    tool!(
+        "vw_probe_qa_metrics",
+        Read,
+        "Probe rendered or source media file for Auto-QA metrics (duration, resolution, fps, loudness, black frames, subtitle coverage) with offline fallback.",
+        json!({
+            "media_path": string(),
+            "mediaPath": string(),
+            "root_path": string(),
+            "rootPath": string(),
+            "min_width": number(),
+            "minWidth": number(),
+            "min_height": number(),
+            "minHeight": number(),
+            "expected_width": number(),
+            "expectedWidth": number(),
+            "expected_height": number(),
+            "expectedHeight": number(),
+            "sidecar_path": string(),
+            "sidecarPath": string(),
+            "use_ffprobe": boolean(),
+            "useFfprobe": boolean(),
+        }),
+        [],
+    ),
 ];
-pub const RENDER_TOOLS: [&str; 1] = ["vw_export_render"];
+
+#[derive(Clone, Copy)]
+enum ToolSet {
+    All,
+    Write,
+    Render,
+}
+
+impl ToolSet {
+    const fn includes(self, kind: ToolKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Write => kind.is_write(),
+            Self::Render => matches!(kind, ToolKind::Render),
+        }
+    }
+
+    const fn count(self) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < TOOLS.len() {
+            count += self.includes(TOOLS[i].kind) as usize;
+            i += 1;
+        }
+        count
+    }
+
+    const fn names<const N: usize>(self) -> [&'static str; N] {
+        let mut names = [""; N];
+        let (mut i, mut next) = (0, 0);
+        while i < TOOLS.len() {
+            if self.includes(TOOLS[i].kind) {
+                names[next] = TOOLS[i].name;
+                next += 1;
+            }
+            i += 1;
+        }
+        names
+    }
+}
+
+/// Tool names in disclosure order, including the historical fixed-size array types.
+pub const TOOL_NAMES: [&str; TOOLS.len()] = ToolSet::All.names();
+pub const WRITE_TOOLS: [&str; ToolSet::Write.count()] = ToolSet::Write.names();
+pub const RENDER_TOOLS: [&str; ToolSet::Render.count()] = ToolSet::Render.names();
+
+fn descriptor(name: &str) -> Option<&'static Descriptor> {
+    TOOLS.iter().find(|tool| tool.name == name)
+}
 
 pub fn tool_method(tool: &str) -> Option<&'static str> {
     is_known_tool(tool).then_some(METHOD_STUDIO_CALL_TOOL)
 }
 
-fn definition(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolDef {
-    let mut schema =
-        json!({"type": "object", "properties": properties, "additionalProperties": false});
-    if !required.is_empty() {
-        schema["required"] = json!(required);
-    }
-    ToolDef {
-        name: name.into(),
-        description: description.into(),
-        parameters_schema: schema,
-        is_write: is_write_tool(name),
-        is_concurrency_safe: !is_write_tool(name),
-    }
-}
-
 pub fn tool_defs() -> Vec<ToolDef> {
-    let string = json!({"type": "string"});
-    let boolean = json!({"type": "boolean"});
-    let number = json!({"type": "number"});
-    let line = json!({"type": "integer", "minimum": 1});
-    let text_patch = json!({"type": "array", "items": {
-        "type": "object", "properties": {"oldText": string, "newText": string},
-        "required": ["oldText", "newText"], "additionalProperties": false
-    }});
-    vec![
-        definition(
-            "vw_drivers_list",
-            "List built-in media protocol drivers.",
-            json!({}),
-            &[],
-        ),
-        definition(
-            "vw_workspace_scan",
-            "Scan workspace files and their state hash.",
-            json!({}),
-            &[],
-        ),
-        definition(
-            "vw_list_dir",
-            "List workspace files and directories without the 40-file sample cap.",
-            json!({
-                "path": string,
-                "recursive": boolean,
-                "max_entries": {"type": "integer", "minimum": 1, "maximum": 50000}
-            }),
-            &[],
-        ),
-        definition(
-            "vw_canvas_read",
-            "Read the workspace canvas.json.",
-            json!({}),
-            &[],
-        ),
-        definition(
-            "vw_legacy_scan",
-            "Scan legacy Video Workbench assets and methods.",
-            json!({"home_dir": string}),
-            &[],
-        ),
-        definition(
-            "vw_export_status",
-            "Inspect the render queue or a single job.",
-            json!({"job_id": string}),
-            &[],
-        ),
-        definition(
-            "vw_node_read",
-            "Read a project file with its hash, mtime and node type.",
-            json!({"path": string, "start": line, "end": line}),
-            &["path"],
-        ),
-        definition(
-            "vw_node_write",
-            "Create or update a project file with text or a patch.",
-            json!({
-                "path": string, "text": string, "expected_hash": string, "revision": string,
-                "base_mtime": {"type": "number"}, "create_if_missing": {"type": "boolean"},
-                "patch": text_patch
-            }),
-            &["path"],
-        ),
-        definition(
-            "vw_composition_write",
-            "Validate and atomically write a .composition.json timeline document.",
-            json!({
-                "path": string,
-                "text": string,
-                "composition": {"type": "object"},
-                "expected_hash": string,
-                "revision": string,
-                "base_mtime": {"type": "number"},
-                "create_if_missing": {"type": "boolean"}
-            }),
-            &["path"],
-        ),
-        definition(
-            "vw_voice_update",
-            "Update a voice script with optional revision checking.",
-            json!({
-                "path": string, "text": string, "revision": string, "expected_hash": string,
-                "base_mtime": {"type": "number"}, "create_if_missing": {"type": "boolean"},
-                "patch": {"oneOf": [{
-                    "type": "object", "additionalProperties": false, "properties": {
-                        "title": string, "voice": {"type": ["string", "null"]},
-                        "sentences": {"type": "array", "items": {
-                            "type": "object", "additionalProperties": false,
-                            "properties": {"id": string, "text": string, "voice": string, "gapAfter": {"type": "number"}},
-                            "required": ["id", "text"]
-                        }}
-                    }
-                }, text_patch]}
-            }),
-            &["path"],
-        ),
-        definition(
-            "vw_file_ops",
-            "Create directories, rename, move, soft-delete, or restore workspace entries via ManagedTrashStore.",
-            json!({
-                "action": {"type": "string", "enum": ["mkdir", "rename", "move", "delete", "restore"]},
-                "path": string,
-                "target_path": string,
-                "trash_id": string,
-                "overwrite": boolean
-            }),
-            &["action"],
-        ),
-        definition(
-            "vw_export_render",
-            "Enqueue a bounded render and optionally wait for completion.",
-            json!({"composition_id": string, "output_rel_path": string, "deliverable_id": string,
-                "job_id": string, "wait": boolean}),
-            &["output_rel_path"],
-        ),
-        definition(
-            "vw_export_cancel",
-            "Cancel a queued or running render job in this workspace.",
-            json!({"job_id": string}),
-            &["job_id"],
-        ),
-        definition(
-            "vw_scan_legacy_library",
-            "Strictly read-only scan of ~/.video-workbench/assets and methods with SHA-256 deduplication and DSH metadata stripping.",
-            json!({
-                "legacy_root_dir": string,
-                "legacyRootDir": string,
-                "home_dir": string,
-                "dedupe_by_hash": boolean,
-                "dedupeByHash": boolean,
-            }),
-            &[],
-        ),
-        definition(
-            "vw_import_legacy_item",
-            "Safely copy a validated, metadata-stripped legacy asset or method into Meridian dedicated import storage (never inside project directories), skipping SHA-256 duplicates.",
-            json!({
-                "legacy_root_dir": string,
-                "legacyRootDir": string,
-                "home_dir": string,
-                "item_id": string,
-                "itemId": string,
-                "rel_path": string,
-                "relPath": string,
-                "sha256": string,
-                "target_dir": string,
-                "targetDir": string,
-                "project_root_dir": string,
-                "projectRootDir": string,
-                "dedupe_by_hash": boolean,
-                "dedupeByHash": boolean,
-            }),
-            &[],
-        ),
-        definition(
-            "vw_probe_qa_metrics",
-            "Probe rendered or source media file for Auto-QA metrics (duration, resolution, fps, loudness, black frames, subtitle coverage) with offline fallback.",
-            json!({
-                "media_path": string,
-                "mediaPath": string,
-                "root_path": string,
-                "rootPath": string,
-                "min_width": number,
-                "minWidth": number,
-                "min_height": number,
-                "minHeight": number,
-                "expected_width": number,
-                "expectedWidth": number,
-                "expected_height": number,
-                "expectedHeight": number,
-                "sidecar_path": string,
-                "sidecarPath": string,
-                "use_ffprobe": boolean,
-                "useFfprobe": boolean,
-            }),
-            &[],
-        ),
-    ]
+    TOOLS.iter().map(|tool| {
+        let mut schema = json!({"type":"object", "properties":(tool.properties)(), "additionalProperties":false});
+        if !tool.required.is_empty() {
+            schema["required"] = json!(tool.required);
+        }
+        ToolDef {
+            name: tool.name.into(),
+            description: tool.description.into(),
+            parameters_schema: schema,
+            is_write: tool.kind.is_write(),
+            is_concurrency_safe: !tool.kind.is_write(),
+        }
+    }).collect()
 }
 
-/// True when `name` is a known Video Studio tool.
 pub fn is_known_tool(name: &str) -> bool {
-    TOOL_NAMES.contains(&name)
+    descriptor(name).is_some()
 }
-
-/// True when `name` mutates the workspace.
 pub fn is_write_tool(name: &str) -> bool {
     WRITE_TOOLS.contains(&name)
 }
-
-/// True when `name` must acquire a render slot.
 pub fn is_render_tool(name: &str) -> bool {
     RENDER_TOOLS.contains(&name)
 }
@@ -287,17 +389,16 @@ pub fn arg_object(args: &Value, key: &str) -> Result<Value, String> {
 /// - `vw_export_render` locks the output artifact;
 /// - everything else is read-only and needs no lease.
 pub fn lease_keys(tool: &str, args: &Value) -> Vec<String> {
+    let kind = descriptor(tool).map(|d| d.kind);
     if let Some(node) = arg_str_opt(args, "node") {
         return vec![format!("video:node:{node}")];
     }
-    match tool {
-        "vw_node_write" | "vw_voice_update" | "vw_composition_write" => {
-            match arg_str_opt(args, "path") {
-                Some(path) => vec![format!("video:file:{path}")],
-                None => Vec::new(),
-            }
-        }
-        "vw_file_ops" => {
+    match kind {
+        Some(ToolKind::FileWrite) => match arg_str_opt(args, "path") {
+            Some(path) => vec![format!("video:file:{path}")],
+            None => Vec::new(),
+        },
+        Some(ToolKind::FileOps) => {
             let mut keys = Vec::new();
             if let Some(path) = arg_str_opt(args, "path") {
                 keys.push(format!("video:file:{path}"));
@@ -315,15 +416,24 @@ pub fn lease_keys(tool: &str, args: &Value) -> Vec<String> {
             }
             keys
         }
-        "vw_export_render" => match arg_str_opt(args, "output_rel_path") {
+        Some(ToolKind::Render) => match arg_str_opt(args, "output_rel_path") {
             Some(path) => vec![format!("video:export:{path}")],
             None => Vec::new(),
         },
-        "vw_export_cancel" => match arg_str_opt(args, "job_id") {
+        Some(ToolKind::Cancel) => match arg_str_opt(args, "job_id") {
             Some(job_id) => vec![format!("video:export-cancel:{job_id}")],
             None => Vec::new(),
         },
         _ => Vec::new(),
+    }
+}
+
+/// The native host also serializes publication into its shared import library.
+pub(crate) fn host_lease_keys(tool: &str, args: &Value) -> Vec<String> {
+    if matches!(descriptor(tool).map(|d| d.kind), Some(ToolKind::Import)) {
+        vec!["video:legacy-imports".into()]
+    } else {
+        lease_keys(tool, args)
     }
 }
 
@@ -354,60 +464,110 @@ pub(crate) fn tool_call_params(
     Ok(studio_call_params(ctx, call_id, tool, args.clone()))
 }
 
-pub(crate) fn validate_call(tool: &str, args: &Value) -> Result<(), String> {
-    if !is_known_tool(tool) {
-        return Err(format!("unknown video tool: {tool}"));
-    }
+/// Validates the tool's required arguments and tool-specific constraints.
+pub fn validate_call(tool: &str, args: &Value) -> Result<(), String> {
+    validated_kind(tool, args).map(|_| ())
+}
+
+pub(crate) fn validated_kind(name: &str, args: &Value) -> Result<ToolKind, String> {
+    let tool = descriptor(name).ok_or_else(|| format!("unknown video tool: {name}"))?;
     if !args.is_object() {
         return Err("expected a tool arguments object".into());
     }
-    match tool {
-        "vw_node_read" | "vw_node_write" | "vw_voice_update" => {
-            arg_str(args, "path")?;
-        }
-        "vw_composition_write" => {
-            arg_str(args, "path")?;
-            if args.get("text").is_some() == args.get("composition").is_some() {
-                return Err("provide exactly one of `text` and `composition`".into());
-            }
-        }
-        "vw_list_dir" => {
-            if let Some(path) = args.get("path")
-                && !path.is_null()
-                && !path.is_string()
-            {
-                return Err("expected string for `path`".into());
-            }
-        }
-        "vw_file_ops" => {
-            let action = arg_str(args, "action")?;
-            match action.as_str() {
-                "mkdir" | "delete" => {
-                    arg_str(args, "path")?;
-                }
-                "rename" | "move" => {
-                    arg_str(args, "path")?;
-                    arg_str(args, "target_path")?;
-                }
-                "restore" => {
-                    if arg_str_opt(args, "trash_id").is_none() && arg_str_opt(args, "path").is_none()
-                    {
-                        return Err("expected `trash_id` or `path` for restore".into());
-                    }
-                }
-                _ => {
-                    return Err(format!("unsupported vw_file_ops action: {action}"));
-                }
-            }
-        }
-        "vw_export_render" => {
-            arg_str(args, "output_rel_path")?;
-        }
-        "vw_export_cancel" => {
-            arg_str(args, "job_id")?;
-        }
-        _ => {}
+    for key in tool.required {
+        arg_str(args, key)?;
     }
+    (tool.validate)(args)?;
+    Ok(tool.kind)
+}
+
+fn validate_composition_write(args: &Value) -> Result<(), String> {
+    if args.get("text").is_some() == args.get("composition").is_some() {
+        return Err("provide exactly one of `text` and `composition`".into());
+    }
+    Ok(())
+}
+
+fn validate_list_dir(args: &Value) -> Result<(), String> {
+    if let Some(path) = args.get("path")
+        && !path.is_null()
+        && !path.is_string()
+    {
+        return Err("expected string for `path`".into());
+    }
+    Ok(())
+}
+
+fn validate_file_ops(args: &Value) -> Result<(), String> {
+    match args["action"].as_str().unwrap_or_default() {
+        "mkdir" | "delete" => {
+            arg_str(args, "path")?;
+        }
+        "move" | "rename" => {
+            arg_str(args, "path")?;
+            arg_str(args, "target_path")?;
+        }
+        "restore" => {
+            if arg_str_opt(args, "trash_id").is_none() && arg_str_opt(args, "path").is_none() {
+                return Err("expected `trash_id` or `path` for restore".into());
+            }
+        }
+        action => return Err(format!("unsupported vw_file_ops action: {action}")),
+    }
+    Ok(())
+}
+
+/// The renderer selects its muxer from the extension of its staging file.
+pub(crate) fn export_format(args: &Value) -> Result<&'static str, String> {
+    let codec = args
+        .get("codec")
+        .map(|v| v.as_str().ok_or("expected string for `codec`"))
+        .transpose()?;
+    let extension = std::path::Path::new(args["output_rel_path"].as_str().unwrap_or_default())
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let encoding = if let Some(format) = args.get("format") {
+        ENCODINGS
+            .iter()
+            .find(|(name, _)| Some(*name) == format.as_str())
+            .ok_or_else(|| format!("unsupported render format: {format}"))?
+    } else {
+        ENCODINGS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(extension))
+            .or_else(|| {
+                ENCODINGS
+                    .iter()
+                    .find(|(_, codecs)| codec.is_some_and(|c| codecs.contains(&c)))
+            })
+            .unwrap_or(&ENCODINGS[0])
+    };
+    if let Some(codec) = codec
+        && !encoding.1.contains(&codec)
+    {
+        return Err(format!("unsupported codec `{codec}` for {}", encoding.0));
+    }
+    Ok(encoding.0)
+}
+
+pub(crate) fn render_dimension(value: &Value) -> Option<u64> {
+    let n = value.as_f64()?;
+    (n >= 16.0 && n <= 9_007_199_254_740_991.0 && n.fract() == 0.0).then_some(n as u64)
+}
+
+fn validate_render(args: &Value) -> Result<(), String> {
+    for key in ["width", "height"] {
+        if args.get(key).is_some_and(|v| render_dimension(v).is_none()) {
+            return Err(format!("expected integer >= 16 for `{key}`"));
+        }
+    }
+    if let Some(fps) = args.get("fps")
+        && !fps.as_f64().is_some_and(|n| n > 0.0)
+    {
+        return Err("expected positive number for `fps`".into());
+    }
+    export_format(args)?;
     Ok(())
 }
 
@@ -462,7 +622,10 @@ mod tests {
             ["video:file:b.voice.json"]
         );
         assert_eq!(
-            lease_keys("vw_composition_write", &json!({"path":"main.composition.json"})),
+            lease_keys(
+                "vw_composition_write",
+                &json!({"path":"main.composition.json"})
+            ),
             ["video:file:main.composition.json"]
         );
         assert_eq!(
@@ -478,6 +641,42 @@ mod tests {
         );
         assert!(lease_keys("vw_node_read", &json!({"path":"a.txt"})).is_empty());
         assert!(lease_keys("vw_list_dir", &json!({})).is_empty());
+        assert_eq!(lease_keys("vw_import_legacy_item", &json!({"node":"n"})), ["video:node:n"]);
+        assert_eq!(host_lease_keys("vw_import_legacy_item", &json!({"node":"n"})), ["video:legacy-imports"]);
+    }
+
+    #[test]
+    fn export_schema_and_validation_accept_supported_parameters() {
+        let schema = tool_defs()
+            .into_iter()
+            .find(|tool| tool.name == "vw_export_render")
+            .unwrap()
+            .parameters_schema;
+        let props = &schema["properties"];
+        assert_eq!(props["width"]["minimum"], 16);
+        assert_eq!(props["height"]["type"], "integer");
+        assert_eq!(props["fps"]["exclusiveMinimum"], 0);
+        assert_eq!(props["format"]["enum"], json!(["mp4", "mov", "webm"]));
+        assert_eq!(props["codec"]["enum"].as_array().unwrap().len(), 5);
+        let mut args = json!({"output_rel_path":"film.mov", "width":16.0, "height":32, "fps":23.976, "codec":"h264"});
+        validate_call("vw_export_render", &args).unwrap();
+        for (key, invalid) in [
+            ("width", json!(15)),
+            ("height", json!(16.5)),
+            ("fps", json!(0)),
+            ("fps", Value::Null),
+            ("format", json!("avi")),
+            ("codec", json!("vp9")),
+        ] {
+            let old = args[key].take();
+            args[key] = invalid;
+            assert!(validate_call("vw_export_render", &args).is_err());
+            if old.is_null() {
+                args.as_object_mut().unwrap().remove(key);
+            } else {
+                args[key] = old;
+            }
+        }
     }
 
     #[test]
@@ -509,10 +708,7 @@ mod tests {
                 "vw_voice_update",
                 json!({"path":"a.voice.json","revision":"r","patch":{"voice":null}}),
             ),
-            (
-                "vw_file_ops",
-                json!({"action":"mkdir","path":"clips"}),
-            ),
+            ("vw_file_ops", json!({"action":"mkdir","path":"clips"})),
             (
                 "vw_file_ops",
                 json!({"action":"restore","trash_id":"t_00000000000000000000000000000001"}),
@@ -529,8 +725,22 @@ mod tests {
             );
         }
         assert!(tool_params("vw_node_read", &ctx, &json!({})).is_err());
-        assert!(tool_params("vw_composition_write", &ctx, &json!({"path":"a.composition.json"})).is_err());
-        assert!(tool_params("vw_file_ops", &ctx, &json!({"action":"rename","path":"a.txt"})).is_err());
+        assert!(
+            tool_params(
+                "vw_composition_write",
+                &ctx,
+                &json!({"path":"a.composition.json"})
+            )
+            .is_err()
+        );
+        assert!(
+            tool_params(
+                "vw_file_ops",
+                &ctx,
+                &json!({"action":"rename","path":"a.txt"})
+            )
+            .is_err()
+        );
         assert!(tool_params("vw_file_ops", &ctx, &json!({"action":"restore"})).is_err());
         assert!(tool_params("vw_render_export", &ctx, &json!({})).is_err());
     }

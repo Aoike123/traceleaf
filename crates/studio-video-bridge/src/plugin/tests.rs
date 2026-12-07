@@ -233,7 +233,9 @@ async fn export_writes_targets_only_after_completion() {
                 name: "vw_export_render".into(),
                 arguments: json!({
                     "job_id": "waited_job",
-                    "output_rel_path": "out/two.mp4",
+                    "output_rel_path": "out/two.webm",
+                    "width": 640, "height": 360, "fps": 23.976,
+                    "format": "webm", "codec": "vp8",
                     "wait": true
                 }),
             },
@@ -241,7 +243,7 @@ async fn export_writes_targets_only_after_completion() {
         .await
         .unwrap();
     assert!(completed.ok, "{:?}", completed.content);
-    assert_eq!(completed.wrote_targets, vec!["out/two.mp4"]);
+    assert_eq!(completed.wrote_targets, vec!["out/two.webm"]);
     assert_eq!(completed.content[0]["job"]["status"], json!("completed"));
 
     let calls = runner.calls.lock().unwrap();
@@ -254,7 +256,14 @@ async fn export_writes_targets_only_after_completion() {
         );
         let staging = PathBuf::from(spec.staging_output_path.as_deref().unwrap());
         assert!(staging.starts_with(&staging_dir));
-        assert!(staging.to_string_lossy().ends_with(".mp4.tmp"));
+        if spec.job_id.as_deref() == Some("waited_job") {
+            assert_eq!((spec.width, spec.height, spec.fps), (Some(640), Some(360), Some(23.976)));
+            assert_eq!((spec.format.as_deref(), spec.codec.as_deref()), (Some("webm"), Some("vp8")));
+            assert!(staging.ends_with("waited_job.tmp.webm"));
+        } else {
+            assert_eq!((spec.width, spec.height, spec.fps), (None, None, None));
+            assert!(staging.ends_with("queued_job.tmp.mp4"));
+        }
         assert!(!staging.starts_with(&root));
     }
     fs::remove_dir_all(&root).unwrap();
@@ -420,9 +429,13 @@ async fn timeout_terminates_the_job_and_records_failure() {
 
 #[tokio::test]
 async fn ping_reflects_node_and_runner_presence() {
-    let bridge = VideoStudioBridge::new(config(1));
+    let bridge = VideoStudioBridge::new(VideoWorkerConfig {
+        worker_entry: scratch().join("missing.ts").to_string_lossy().into_owned(),
+        ..config(1)
+    });
     let health = bridge.ping().await.unwrap();
-    assert!(health.ok, "node and runner should exist in the test environment");
+    assert!(!health.ok);
+    assert!(health.diagnostics.iter().any(|issue| issue.contains("missing.ts")));
     assert!(health.node.as_deref().unwrap().starts_with('v'));
     assert_eq!(health.driver_ids.len(), 8);
 
@@ -433,6 +446,7 @@ async fn ping_reflects_node_and_runner_presence() {
     let health = missing.ping().await.unwrap();
     assert!(!health.ok);
     assert!(health.node.is_none());
+    assert!(health.diagnostics.iter().any(|issue| issue.contains("__nonexistent_node_binary__")));
 }
 
 #[test]

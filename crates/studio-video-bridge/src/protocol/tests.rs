@@ -154,6 +154,11 @@ fn payload_types_roundtrip_against_the_typescript_shapes() {
         root_path: "D:/proj".into(),
         composition_id: Some("Main".into()),
         output_rel_path: "out/final.mp4".into(),
+        width: Some(640),
+        height: Some(360),
+        fps: Some(23.976),
+        format: Some("mp4".into()),
+        codec: Some("h265".into()),
         deliverable_id: Some("del_1".into()),
         staging_output_path: Some("D:/data/render-staging/ren_1.mp4.tmp".into()),
     };

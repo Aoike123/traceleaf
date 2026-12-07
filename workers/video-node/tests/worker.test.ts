@@ -15,6 +15,7 @@ import {
   createRemotionExecutor,
   RenderOutputConflictError,
   RenderQueue,
+  resolveEncoding,
 } from '../src/render-queue.ts';
 import {
   parseRunnerRequest,
@@ -236,6 +237,8 @@ test('createRemotionExecutor passes { composition: doc } as inputProps to select
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-inputprops-'));
   try {
     const bundleDir = createPrebuiltBundleDir(tmp);
+    fs.mkdirSync(path.join(tmp, 'assets'));
+    fs.writeFileSync(path.join(tmp, 'assets', 'bg.png'), 'fixture');
     fs.writeFileSync(
       path.join(tmp, 'main.composition.json'),
       JSON.stringify(compositionDocument),
@@ -286,6 +289,65 @@ test('createRemotionExecutor passes { composition: doc } as inputProps to select
   }
 });
 
+test('one-shot document export applies dimensions and fractional fps to both renderer calls', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-export-options-'));
+  try {
+    const doc = {
+      ...compositionDocument, name: '片头 / Title',
+      sources: { title: { kind: 'text', text: 'Hello' } },
+      tracks: [{ id: 'v1', label: 'Titles', kind: 'overlay', order: 1 }],
+      layers: [{ id: 'title', name: 'Title', trackId: 'v1', source: 'title', time: { start: 0, duration: 5 } }],
+    };
+    fs.writeFileSync(path.join(root, 'main.composition.json'), JSON.stringify(doc));
+    const options = { width: 854, height: 480, fps: 23.976 };
+    const inputProps = { composition: { ...doc, ...options } };
+    const executor = createRemotionExecutor({
+      resolveBundle: async () => createPrebuiltBundleDir(root),
+      loadRenderer: async () => ({
+        selectComposition: async (args) => {
+          assert.equal(args.id, 'Main');
+          assert.deepEqual(args.inputProps, inputProps);
+          return { id: args.id, width: 1920, height: 1080, fps: 30, durationInFrames: 150 };
+        },
+        renderMedia: async (args) => {
+          assert.deepEqual(args.inputProps, inputProps);
+          assert.deepEqual(args.composition, { id: 'Main', ...options, durationInFrames: 120 });
+          assert.equal(args.codec, 'vp8');
+          assert.equal(path.extname(args.outputLocation), '.webm');
+          fs.writeFileSync(args.outputLocation, 'webm fixture');
+        },
+      }),
+    });
+    const result = await runOneShotExport({
+      protocol_version: 1, workspace_id: 'ws', root_path: root, output_rel_path: 'film.webm',
+      ...options, format: 'webm', codec: 'vp8',
+    }, { executor });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'main.composition.json'), 'utf8')), doc);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('container defaults, codec selection and invalid render parameters', () => {
+  const base = { protocol_version: 1, root_path: 'ws', workspace_id: 'w', output_rel_path: 'export' };
+  for (const [params, expected] of [
+    [{}, ['mp4', 'h264']],
+    [{ format: 'mov' }, ['mov', 'prores']],
+    [{ output_rel_path: 'x.WEBM' }, ['webm', 'vp9']],
+    [{ codec: 'vp8' }, ['webm', 'vp8']],
+    [{ format: 'mov', codec: 'h264' }, ['mov', 'h264']],
+    [{ format: 'mp4', codec: 'h265' }, ['mp4', 'h265']],
+  ] as const) {
+    const { format, codec } = resolveEncoding(parseRunnerRequest({ ...base, ...params }));
+    assert.deepEqual([format, codec], expected);
+  }
+  for (const invalid of [
+    { width: 15 }, { width: '16' }, { width: null }, { height: 16.5 }, { fps: 0 }, { fps: Infinity },
+    { format: 'avi' }, { codec: 'av1' }, { format: 'webm', codec: 'h265' }, { output_rel_path: 'file.mov', codec: 'vp9' },
+  ]) assert.throws(() => parseRunnerRequest({ ...base, ...invalid }), RunnerInputError);
+});
+
 test('runOneShotExport renders into staging_output_path and returns that path with protocol_version', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-staging-'));
   const ws = path.join(base, 'ws');
@@ -303,7 +365,10 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
           fps: 30,
           durationInFrames: 30,
         }),
-        renderMedia: async ({ outputLocation }) => {
+        renderMedia: async ({ outputLocation, codec, composition }) => {
+          assert.equal(path.extname(outputLocation), '.mov');
+          assert.equal(codec, 'prores');
+          assert.deepEqual(composition, { id: 'dist-bundle', width: 640, height: 720, fps: 24, durationInFrames: 24 });
           fs.writeFileSync(outputLocation, Buffer.from('ftypmp42-staged'));
         },
       }),
@@ -317,6 +382,7 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
         composition_id: 'dist-bundle',
         output_rel_path: 'out/final.mp4',
         staging_output_path: staging,
+        width: 640, fps: 24, format: 'mov',
       },
       { executor },
     );
@@ -497,11 +563,13 @@ test('RenderQueue clamps concurrency to 1..=2 and caps peak active jobs without 
   }
 });
 
-test('RenderQueue default executor reports a descriptive failure when the renderer is absent', async () => {
+test('RenderQueue reports a descriptive failure when the renderer is absent', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-remotion-'));
   try {
     createPrebuiltBundleDir(tmp);
-    const queue = new RenderQueue(2);
+    const queue = new RenderQueue(2, createRemotionExecutor({
+      loadRenderer: async () => { throw new Error('fixture: missing renderer'); },
+    }));
     const { completion } = queue.enqueue({
       job_id: 'ren_real_runtime',
       workspace_id: 'ws_rt',

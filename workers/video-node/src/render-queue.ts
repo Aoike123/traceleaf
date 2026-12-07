@@ -1,11 +1,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import type { RenderJobRecord, RenderJobSpec, RenderQueueStats } from './protocol.ts';
 import {
-  PathGuardError,
-  resolveSafeWorkspacePath,
-} from './path-guard.ts';
+  DEFAULT_COMPOSITION_ID,
+  documentCompositionId,
+  RENDER_ENCODINGS,
+  readRenderOptions,
+  type RenderCodec,
+  type RenderFormat,
+  type RenderJobRecord,
+  type RenderJobSpec,
+  type RenderQueueStats,
+} from './protocol.ts';
+import { PathGuardError, resolveSafeWorkspacePath } from './path-guard.ts';
 import {
   chromeExecutable,
   chromiumAttempts,
@@ -13,7 +21,12 @@ import {
   rendererFingerprint,
   type ChromiumOptions,
 } from './host/export/remotion/runtime.ts';
-import { parseComposition } from '../nodes/composition/shared/document.ts';
+import {
+  parseComposition,
+  type Composition,
+  type CompositionLayer,
+} from '../nodes/composition/shared/document.ts';
+import { compositionFrames } from '../nodes/composition/shared/clock.ts';
 
 export type RenderJobExecutor = (job: RenderJobRecord) => Promise<{ outputPath: string }>;
 
@@ -37,7 +50,7 @@ export interface RemotionRendererModule {
   renderMedia: (opts: {
     composition: RemotionCompositionInfo;
     serveUrl: string;
-    codec: string;
+    codec: RenderCodec;
     outputLocation: string;
     inputProps?: Record<string, unknown>;
     chromiumOptions?: ChromiumOptions;
@@ -70,6 +83,53 @@ interface QueueItem {
 export function clampRenderLimit(limit: number | undefined): number {
   const n = typeof limit === 'number' && Number.isFinite(limit) ? Math.trunc(limit) : 2;
   return Math.max(1, Math.min(2, n));
+}
+
+export function resolveEncoding(spec: Pick<RenderJobSpec, 'format' | 'codec' | 'output_rel_path'>) {
+  const formats = Object.keys(RENDER_ENCODINGS) as RenderFormat[];
+  const extension = path.extname(spec.output_rel_path).slice(1).toLowerCase();
+  const supports = (format: RenderFormat, codec: RenderCodec) =>
+    (RENDER_ENCODINGS[format] as readonly RenderCodec[]).includes(codec);
+  const format =
+    spec.format ??
+    formats.find((f) => f === extension) ??
+    formats.find((f) => spec.codec && supports(f, spec.codec)) ??
+    'mp4';
+  if (!Object.hasOwn(RENDER_ENCODINGS, format))
+    throw new Error(`unsupported render format: ${format}`);
+  const codec = spec.codec ?? RENDER_ENCODINGS[format][0];
+  if (!supports(format, codec)) throw new Error(`unsupported codec "${codec}" for ${format}`);
+  return { format, codec };
+}
+
+export function createJobRecord(spec: RenderJobSpec, relPath: string): RenderJobRecord {
+  return {
+    ...spec,
+    job_id: spec.job_id?.trim() || `ren_${crypto.randomUUID()}`,
+    composition_id: spec.composition_id?.trim() || DEFAULT_COMPOSITION_ID,
+    output_rel_path: relPath,
+    status: 'queued',
+    created_at_ms: Date.now(),
+  };
+}
+
+export async function executeRecord(
+  record: RenderJobRecord,
+  resolvedOutput: string,
+  executor: RenderJobExecutor,
+) {
+  record.status = 'running';
+  record.started_at_ms = Date.now();
+  try {
+    verifyExportParentBeforeWrite(record.root_path, record.output_rel_path, resolvedOutput);
+    record.output_path = (await executor({ ...record })).outputPath;
+    record.status = 'completed';
+  } catch (error) {
+    record.status = 'failed';
+    record.error = error instanceof Error && error.message ? error.message : String(error);
+  }
+  record.finished_at_ms = Date.now();
+  return record;
 }
 
 function outputPathKey(absPath: string): string {
@@ -113,7 +173,10 @@ function verifyExportParentBeforeWrite(
 function resolveWorkspaceEntry(
   rootPath: string,
   compositionId: string,
-): { kind: 'composition'; abs: string; rel: string } | { kind: 'bundle-entry'; abs: string } | null {
+):
+  | { kind: 'composition'; abs: string; rel: string }
+  | { kind: 'bundle-entry'; abs: string }
+  | null {
   const candidates = [
     compositionId,
     `${compositionId}.composition.json`,
@@ -138,6 +201,54 @@ function resolveWorkspaceEntry(
   return null;
 }
 
+// Remotion serves a bundle directory over HTTP. Give this job a private copy
+// containing only the media it uses, even when the installed bundle is read-only.
+async function withDocumentAssets<T>(
+  bundle: string,
+  doc: Composition | undefined,
+  root: string,
+  render: (serveUrl: string, inputProps?: Record<string, unknown>) => Promise<T>,
+): Promise<T> {
+  if (!doc) return render(bundle);
+  const paths = new Set<string>();
+  const sources = doc.sources;
+  const hiddenTracks = new Set(doc.tracks?.filter((t) => t.hidden).map((t) => t.id));
+  function collect(layers: CompositionLayer[]) {
+    for (const layer of layers) {
+      if (layer.hidden || (layer.trackId && hiddenTracks.has(layer.trackId))) continue;
+      const source = layer.source && sources[layer.source];
+      if (
+        source &&
+        (source.kind === 'image' || source.kind === 'audio' || source.kind === 'video')
+      ) {
+        paths.add(source.path);
+      }
+      if (layer.children) collect(layer.children);
+    }
+  }
+  collect(doc.layers);
+  if (!paths.size) return render(bundle, { composition: doc });
+
+  const scratch = process.env.MERIDIAN_RENDER_SCRATCH || os.tmpdir();
+  const dir = fs.mkdtempSync(path.join(scratch, 'meridian-render-assets-'));
+  try {
+    fs.cpSync(bundle, dir, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
+    const media = fs.mkdtempSync(path.join(dir, 'media-'));
+    const assets: Record<string, string> = Object.create(null);
+    let index = 0;
+    for (const rel of paths) {
+      const { absPath } = resolveSafeWorkspacePath(root, rel);
+      if (!fs.statSync(absPath).isFile()) throw new Error(`Invalid media source: ${rel}`);
+      const name = `${index++}${path.extname(rel)}`;
+      fs.copyFileSync(absPath, path.join(media, name), fs.constants.COPYFILE_FICLONE);
+      assets[rel] = `/${path.basename(media)}/${encodeURIComponent(name)}`;
+    }
+    return await render(dir, { composition: doc, assets });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJobExecutor {
   const resolveBundle = deps.resolveBundle ?? getBundle;
   const loadRenderer =
@@ -150,10 +261,9 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
   return async (job) => {
     const initial = resolveSafeExportOutput(job.root_path, job.output_rel_path);
     const finalAbs = initial.absPath;
-    const stagingAbs = job.staging_output_path
-      ? path.resolve(job.staging_output_path)
-      : undefined;
+    const stagingAbs = job.staging_output_path ? path.resolve(job.staging_output_path) : undefined;
     const outAbs = stagingAbs ?? finalAbs;
+    const { format, codec } = resolveEncoding(job);
 
     const entry = resolveWorkspaceEntry(job.root_path, job.composition_id);
     if (!entry) {
@@ -164,18 +274,18 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
 
     let serveUrl: string;
     let targetCompositionId = job.composition_id;
-    let inputProps: Record<string, unknown> | undefined;
+    let doc: Composition | undefined;
 
     if (entry.kind === 'composition') {
       const raw = JSON.parse(fs.readFileSync(entry.abs, 'utf8').replace(/^\uFEFF/, '')) as unknown;
-      const doc = parseComposition(raw);
+      doc = parseComposition(raw);
       if (!(doc.duration > 0) || doc.layers.length === 0) {
         throw new Error(`Composition "${entry.rel}" has invalid duration or empty layers`);
       }
-      targetCompositionId = doc.name || job.composition_id;
-      // Timeline edits live in the composition document, not in the bundle.
-      // Passing it as inputProps is what makes them reach Remotion.
-      inputProps = { composition: doc };
+      if (job.width !== undefined) doc.width = job.width;
+      if (job.height !== undefined) doc.height = job.height;
+      if (job.fps !== undefined) doc.fps = job.fps;
+      targetCompositionId = documentCompositionId(doc.name);
       serveUrl = await resolveBundle();
     } else {
       serveUrl = await resolveBundle(entry.abs);
@@ -192,10 +302,8 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
         }`,
       );
     }
-    if (
-      typeof renderer.selectComposition !== 'function' ||
-      typeof renderer.renderMedia !== 'function'
-    ) {
+    const { selectComposition, renderMedia } = renderer;
+    if (typeof selectComposition !== 'function' || typeof renderMedia !== 'function') {
       throw new Error(
         'Remotion renderer package "@remotion/renderer" missing selectComposition/renderMedia exports',
       );
@@ -224,43 +332,76 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
     const browserExecutable = chromeExecutable();
     const attempts = chromiumAttempts();
 
-    let lastError: unknown;
-    for (const opts of attempts) {
+    return withDocumentAssets(serveUrl, doc, job.root_path, async (serveUrl, inputProps) => {
+      // Older hosts pass a .tmp staging path. FFmpeg needs the actual container
+      // extension; publish back to exactly the path specified in the request.
+      const temp =
+        path.extname(outAbs).toLowerCase() === `.${format}`
+          ? undefined
+          : fs.mkdtempSync(path.join(path.dirname(outAbs), '.render-'));
+      const renderPath = temp ? path.join(temp, `output.${format}`) : outAbs;
       try {
-        const composition = await renderer.selectComposition({
-          serveUrl,
-          id: targetCompositionId,
-          ...(inputProps ? { inputProps } : {}),
-          chromiumOptions: opts,
-          ...(browserExecutable ? { browserExecutable } : {}),
-        });
-        // Re-verify resolved parent & output path immediately before invoking renderer.renderMedia
-        verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
-        await renderer.renderMedia({
-          composition,
-          serveUrl,
-          codec: 'h264',
-          outputLocation: outAbs,
-          ...(inputProps ? { inputProps } : {}),
-          chromiumOptions: opts,
-          ...(browserExecutable ? { browserExecutable } : {}),
-        });
-        const outStat = fs.lstatSync(outAbs, { throwIfNoEntry: false });
-        if (!outStat || outStat.isSymbolicLink() || !outStat.isFile()) {
-          throw new Error(`Rendered output missing or unsafe at "${job.output_rel_path}"`);
+        let lastError: unknown;
+        for (const opts of attempts) {
+          try {
+            const selected = await selectComposition({
+              serveUrl,
+              id: targetCompositionId,
+              ...(inputProps ? { inputProps } : {}),
+              chromiumOptions: opts,
+              ...(browserExecutable ? { browserExecutable } : {}),
+            });
+            // Re-verify resolved parent & output path immediately before invoking renderer.renderMedia
+            verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
+            const fps = doc?.fps ?? job.fps ?? selected.fps;
+            let durationInFrames = selected.durationInFrames;
+            if (doc) durationInFrames = compositionFrames(doc);
+            else if (job.fps !== undefined) {
+              durationInFrames = Math.max(
+                1,
+                Math.round((selected.durationInFrames * fps) / selected.fps),
+              );
+            }
+            const composition = {
+              ...selected,
+              width: doc?.width ?? job.width ?? selected.width,
+              height: doc?.height ?? job.height ?? selected.height,
+              fps,
+              durationInFrames,
+            };
+            await renderMedia({
+              composition,
+              serveUrl,
+              codec,
+              outputLocation: renderPath,
+              ...(inputProps ? { inputProps } : {}),
+              chromiumOptions: opts,
+              ...(browserExecutable ? { browserExecutable } : {}),
+            });
+            const outStat = fs.lstatSync(renderPath, { throwIfNoEntry: false });
+            if (!outStat || outStat.isSymbolicLink() || !outStat.isFile()) {
+              throw new Error(`Rendered output missing or unsafe at "${job.output_rel_path}"`);
+            }
+            if (outStat.size === 0) {
+              throw new Error(`Rendered output is empty at "${job.output_rel_path}"`);
+            }
+            if (temp) {
+              verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
+              fs.renameSync(renderPath, outAbs);
+            }
+            return { outputPath: outAbs };
+          } catch (err) {
+            if (err instanceof PathGuardError) {
+              throw err;
+            }
+            lastError = err;
+          }
         }
-        if (outStat.size === 0) {
-          throw new Error(`Rendered output is empty at "${job.output_rel_path}"`);
-        }
-        return { outputPath: outAbs };
-      } catch (err) {
-        if (err instanceof PathGuardError) {
-          throw err;
-        }
-        lastError = err;
+        throw lastError instanceof Error ? lastError : new Error(String(lastError));
+      } finally {
+        if (temp) fs.rmSync(temp, { recursive: true, force: true });
       }
-    }
-    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+    });
   };
 }
 
@@ -268,7 +409,7 @@ export const defaultRemotionExecutor: RenderJobExecutor = createRemotionExecutor
 
 /**
  * Bounded Semaphore(1..=2) Remotion render queue.
- * Ensures heavy MP4 export never starves concurrent agent I/O or 60fps UI preview.
+ * Reserves output paths for queued and running renders.
  */
 export class RenderQueue {
   readonly limit: number;
@@ -290,10 +431,13 @@ export class RenderQueue {
     spec: RenderJobSpec,
     executor: RenderJobExecutor = this.defaultExecutor,
   ): { record: RenderJobRecord; completion: Promise<RenderJobRecord> } {
+    readRenderOptions(spec);
+    resolveEncoding(spec);
     const { absPath, relPath } = resolveSafeExportOutput(spec.root_path, spec.output_rel_path);
     const outputKey = outputPathKey(absPath);
 
-    const jobId = spec.job_id?.trim() || `ren_${crypto.randomUUID()}`;
+    const record = createJobRecord(spec, relPath);
+    const jobId = record.job_id;
     if (this.jobs.has(jobId)) {
       throw new Error(`duplicate render job_id: ${jobId}`);
     }
@@ -305,17 +449,6 @@ export class RenderQueue {
       );
     }
 
-    const record: RenderJobRecord = {
-      job_id: jobId,
-      workspace_id: spec.workspace_id,
-      root_path: spec.root_path,
-      composition_id: spec.composition_id?.trim() || 'Main',
-      output_rel_path: relPath,
-      deliverable_id: spec.deliverable_id,
-      staging_output_path: spec.staging_output_path,
-      status: 'queued',
-      created_at_ms: Date.now(),
-    };
     this.jobs.set(jobId, record);
     this.inFlightOutputs.set(outputKey, jobId);
 
@@ -361,34 +494,17 @@ export class RenderQueue {
       if (this.active > this.peakActive) {
         this.peakActive = this.active;
       }
-      next.record.status = 'running';
-      next.record.started_at_ms = Date.now();
       void this.runItem(next);
     }
   }
 
   private async runItem(item: QueueItem): Promise<void> {
-    try {
-      verifyExportParentBeforeWrite(
-        item.record.root_path,
-        item.record.output_rel_path,
-        item.resolvedOutputAbs,
-      );
-      const res = await item.executor({ ...item.record });
-      item.record.status = 'completed';
-      item.record.output_path = res.outputPath;
-      item.record.finished_at_ms = Date.now();
-      this.completed += 1;
-    } catch (err) {
-      item.record.status = 'failed';
-      item.record.error = err instanceof Error ? err.message : String(err);
-      item.record.finished_at_ms = Date.now();
-      this.failed += 1;
-    } finally {
-      this.inFlightOutputs.delete(item.outputKey);
-      this.active -= 1;
-      item.resolve({ ...item.record });
-      this.pump();
-    }
+    await executeRecord(item.record, item.resolvedOutputAbs, item.executor);
+    if (item.record.status === 'completed') this.completed += 1;
+    else this.failed += 1;
+    this.inFlightOutputs.delete(item.outputKey);
+    this.active -= 1;
+    item.resolve({ ...item.record });
+    this.pump();
   }
 }

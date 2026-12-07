@@ -7,8 +7,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-declare const __VW_RELEASE__: boolean | undefined;
-
 export interface ChromiumOptions {
   gl?: 'angle' | 'angle-egl' | 'egl' | 'swiftshader' | 'swangle' | 'vulkan' | 'desktop' | null;
   ignoreCertificateErrors?: boolean;
@@ -20,14 +18,22 @@ interface RemotionBundlerModule {
   bundle: (options: {
     entryPoint: string;
     onProgress?: (progress: number) => void;
+    enableCaching?: boolean;
   }) => Promise<string>;
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ENTRY = path.join(
-  HERE,
-  typeof __VW_RELEASE__ !== 'undefined' && __VW_RELEASE__ ? 'bundle' : 'entry.tsx',
-);
+const ENTRY = path.join(HERE, 'entry.tsx');
+const BUNDLE = path.resolve(HERE, '../../../../dist/bundle');
+const STAGED_BUNDLE = path.resolve(HERE, '../../../../bundle/dist/bundle');
+
+function defaultEntry(): string {
+  return (
+    process.env.VW_REMOTION_BUNDLE?.trim() ||
+    [BUNDLE, STAGED_BUNDLE].find((p) => fs.existsSync(p)) ||
+    ENTRY
+  );
+}
 const bundles = new Map<string, Promise<string>>(); // 入口 + 源码 hash → Promise<serveUrl>
 
 const read = (f: string): string => fs.readFileSync(f, 'utf8');
@@ -54,7 +60,7 @@ function bundleFiles(dir: string): string[] {
 }
 
 /** 源码或预构建目录的内容 hash；发布目录移动不影响缓存，内容变化会使缓存失效。 */
-export function sourceHash(files: string[] = [ENTRY]): string {
+export function sourceHash(files: string[] = [defaultEntry()]): string {
   const hash = crypto.createHash('sha256');
   for (const f of files) {
     const directory = fs.statSync(f).isDirectory();
@@ -69,11 +75,11 @@ export function sourceHash(files: string[] = [ENTRY]): string {
 }
 
 /** 打包一个 Remotion 入口；sources = 进 hash 的源码（缺省只有入口本身）。 */
-export function getBundle(entry: string = ENTRY, sources: string[] = [entry]): Promise<string> {
-  const envBundle = process.env.VW_REMOTION_BUNDLE?.trim();
-  const effectiveEntry =
-    entry === ENTRY && !fs.existsSync(ENTRY) && envBundle ? envBundle : entry;
-  const entryPoint = path.resolve(String(effectiveEntry));
+export function getBundle(
+  entry: string = defaultEntry(),
+  sources: string[] = [entry],
+): Promise<string> {
+  const entryPoint = path.resolve(entry);
   const entryStat = fs.lstatSync(entryPoint, { throwIfNoEntry: false });
   if (entryStat?.isSymbolicLink()) {
     throw new Error(`Remotion 入口/产物目录不能是符号链接：${entryPoint}`);
@@ -82,48 +88,91 @@ export function getBundle(entry: string = ENTRY, sources: string[] = [entry]): P
     bundleFiles(entryPoint);
     return Promise.resolve(entryPoint);
   }
-  if (typeof __VW_RELEASE__ !== 'undefined' && __VW_RELEASE__) {
-    throw new Error(`发布版 Remotion 只接受预构建目录：${entryPoint}；请重新构建并安装插件。`);
-  } else {
-    if (!fs.existsSync(entryPoint))
-      throw new Error(`Remotion 入口缺失：${entryPoint}；请重新构建并安装插件。`);
-    const key = `${entryPoint}\0${sourceHash(sources === undefined || (entry === ENTRY && effectiveEntry !== entry) ? [entryPoint] : sources)}`;
-    let p = bundles.get(key);
-    if (!p) {
-      p = (async () => {
-        const bundlerPkg = '@remotion/bundler';
-        let mod: Partial<RemotionBundlerModule>;
-        try {
-          mod = (await import(bundlerPkg)) as Partial<RemotionBundlerModule>;
-        } catch (cause) {
-          throw new Error(
-            `Remotion bundler package "@remotion/bundler" is not installed: ${
-              cause instanceof Error ? cause.message : String(cause)
-            }`,
-          );
-        }
-        if (typeof mod.bundle !== 'function') {
-          throw new Error(
-            'Remotion bundler package "@remotion/bundler" did not export a valid bundle() function.',
-          );
-        }
-        return mod.bundle({
-          entryPoint,
-          onProgress: () => {},
-        });
-      })();
-      p.catch(() => {
-        bundles.delete(key);
-      });
-      bundles.set(key, p);
-      // 只留最近的几份，避免开发时源码频繁变动把旧 bundle 全留在内存里
-      if (bundles.size > 4) {
-        const oldestKey = bundles.keys().next().value;
-        if (oldestKey !== undefined) bundles.delete(oldestKey);
+  if (!entryStat?.isFile())
+    throw new Error(`Remotion 入口缺失：${entryPoint}；请重新构建并安装插件。`);
+  const key = `${entryPoint}\0${sourceHash(sources)}`;
+  let p = bundles.get(key);
+  if (!p) {
+    p = (async () => {
+      const bundlerPkg = '@remotion/bundler';
+      let mod: Partial<RemotionBundlerModule>;
+      try {
+        mod = (await import(bundlerPkg)) as Partial<RemotionBundlerModule>;
+      } catch (cause) {
+        throw new Error(
+          `Remotion bundler package "@remotion/bundler" is not installed: ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`,
+        );
       }
+      if (typeof mod.bundle !== 'function') {
+        throw new Error(
+          'Remotion bundler package "@remotion/bundler" did not export a valid bundle() function.',
+        );
+      }
+      return mod.bundle({
+        entryPoint,
+        enableCaching: false,
+        onProgress: () => {},
+      });
+    })();
+    p.catch(() => {
+      bundles.delete(key);
+    });
+    bundles.set(key, p);
+    // 只留最近的几份，避免开发时源码频繁变动把旧 bundle 全留在内存里
+    if (bundles.size > 4) {
+      const oldestKey = bundles.keys().next().value;
+      if (oldestKey !== undefined) bundles.delete(oldestKey);
     }
-    return p;
   }
+  return p;
+}
+
+/** Probe modules from the worker's own location, using the same entry as rendering. */
+export async function runtimeDiagnostics(): Promise<string[]> {
+  const diagnostics: string[] = [];
+  const entry = path.resolve(defaultEntry());
+  const source = fs.lstatSync(entry, { throwIfNoEntry: false });
+  try {
+    if (source?.isDirectory()) bundleFiles(entry);
+    else if (!source?.isFile()) throw new Error(`Missing Remotion entry or bundle: ${entry}`);
+  } catch (error) {
+    diagnostics.push(String(error));
+  }
+  const packages: Record<string, string[]> = {
+    '@remotion/renderer': ['selectComposition', 'renderMedia'],
+  };
+  if (!source?.isDirectory()) {
+    Object.assign(packages, {
+      '@remotion/bundler': ['bundle'],
+      remotion: ['registerRoot'],
+      react: ['createElement'],
+      'react-dom': ['createPortal'],
+    });
+  }
+  for (const [pkg, required] of Object.entries(packages)) {
+    try {
+      const module = await import(pkg);
+      for (const name of required) {
+        if (typeof module[name] !== 'function') throw new Error(`missing export ${name}`);
+      }
+      if (pkg === '@remotion/renderer' && module.RenderInternals?.callFf) {
+        // Use the pinned renderer's own platform binary resolution and DLL path.
+        await module.RenderInternals.callFf({
+          bin: 'ffmpeg',
+          args: ['-version'],
+          binariesDirectory: null,
+          indent: false,
+          logLevel: 'error',
+          options: { timeout: 3000, windowsHide: true },
+        });
+      }
+    } catch (error) {
+      diagnostics.push(`${pkg}: ${String(error)}`);
+    }
+  }
+  return diagnostics;
 }
 
 export function chromeExecutable() {

@@ -242,9 +242,10 @@ impl RenderJobs {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(&config.data_dir)
         };
+        let format = tools::export_format(args).map_err(StudioError::Validation)?;
         let staging_output_path = data_dir
             .join("render-staging")
-            .join(format!("{id}.mp4.tmp"));
+            .join(format!("{id}.tmp.{format}"));
         if staging_output_path.starts_with(&output.real_root) {
             return Err(StudioError::Validation(
                 "render staging must live outside the user project root".into(),
@@ -262,6 +263,11 @@ impl RenderJobs {
             composition_id: tools::arg_str_opt(args, "composition_id").map(|s| s.trim().to_owned()),
             deliverable_id: tools::arg_str_opt(args, "deliverable_id"),
             output_rel_path: output.rel_path,
+            width: tools::render_dimension(&args["width"]),
+            height: tools::render_dimension(&args["height"]),
+            fps: args["fps"].as_f64(),
+            format: tools::arg_str_opt(args, "format"),
+            codec: tools::arg_str_opt(args, "codec"),
             staging_output_path: Some(staging_output_path.to_string_lossy().into_owned()),
         };
         let token = CancellationToken::new();

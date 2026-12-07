@@ -1,5 +1,4 @@
-//! JSON-RPC 2.0 newline-delimited codec, strictly mirroring
-//! `workers/video-node/src/protocol.ts`.
+//! Historical JSON-RPC 2.0 codec and payloads for the current one-shot render protocol.
 //!
 //! Wire contract (from the Node worker):
 //! - every frame is a single JSON object terminated by `\n` (NDJSON over stdio);
