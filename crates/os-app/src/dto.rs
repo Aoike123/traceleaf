@@ -1,4 +1,5 @@
 use os_governance::{AttentionItem, RoleBindingLevel, RoleRoute};
+pub use os_pool::RoutingStrategy;
 use os_pool::{
     CliDriverSpec, EndpointKind, PoolEndpoint,
 };
@@ -14,6 +15,7 @@ use serde_json::Value;
 
 pub const EVENT_ATTENTION_UPDATED: &str = "os://attention-updated";
 pub const EVENT_RUNTIME_EVENT: &str = "os://runtime-event";
+pub const EVENT_RUNTIME_LAGGED: &str = "os://runtime-lagged";
 pub const EVENT_TELEMETRY_UPDATED: &str = "os://telemetry-updated";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -611,6 +613,15 @@ pub struct BrowserSessionSnapshot {
     pub cursor: Option<BrowserCursorState>,
     pub pending_approval: Option<BrowserPendingApproval>,
     pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserCaptureResult {
+    pub summary: String,
+    pub image_path: String,
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

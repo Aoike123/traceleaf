@@ -8,7 +8,10 @@ use os_studio_sdk::{
     StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult, WorkspaceHandle,
 };
 use serde_json::{Value, json};
-use studio_video::tools::path_guard::RegisteredProjectRoots;
+use studio_video::tools::{
+    path_guard::RegisteredProjectRoots, resolve_safe_workspace_path, validate_composition,
+    validate_voice,
+};
 use tokio::process::Command;
 
 use crate::protocol::{RenderStatusEnvelope, WorkerHealth, WorkspaceScanSummary};
@@ -318,6 +321,32 @@ impl StudioPlugin for VideoStudioBridge {
 
     fn resolve_lease_keys(&self, tool: &str, args: &Value) -> Vec<String> {
         tools::host_lease_keys(tool, args)
+    }
+
+    fn normalize_lease_key(&self, root_path: &Path, key: &str) -> Result<String, StudioError> {
+        if key == "video:legacy-imports" {
+            return Ok("global:legacy-imports".into());
+        }
+        for prefix in ["video:file:", "video:export:"] {
+            if let Some(path) = key.strip_prefix(prefix) {
+                let path = resolve_safe_workspace_path(root_path, path).map_err(native::error)?;
+                let name = path.rel_path;
+                #[cfg(windows)]
+                let name = name.to_lowercase();
+                return Ok(format!("{prefix}{name}"));
+            }
+        }
+        Ok(key.to_owned())
+    }
+
+    fn validate_asset(&self, category: &str, payload: &Value) -> Result<(), StudioError> {
+        match category {
+            "voice" => validate_voice(payload),
+            "template" => validate_composition(payload),
+            _ => return Ok(()),
+        }
+        .map(|_| ())
+        .map_err(native::error)
     }
 
     async fn verify_edits(

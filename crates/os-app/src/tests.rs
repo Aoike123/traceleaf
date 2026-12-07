@@ -11,7 +11,10 @@ use os_runtime::{
     CreateThreadSpec, ExecutionTrack, TurnFinishStatus, TurnInput,
     wire::{WireBody, WireError, WireRequest, WireTransport},
 };
-use os_studio_sdk::{StudioSessionCtx, ToolCall};
+use os_studio_sdk::{
+    ConcurrencyMode, PrepareWorkspaceReq, StudioContextBlock, StudioError, StudioManifest,
+    StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult, WorkspaceHandle,
+};
 use serde_json::{Value, json};
 use studio_video_bridge::{RenderJobSpec, RenderRunner, VideoWorkerConfig};
 use tokio::sync::Notify;
@@ -177,14 +180,234 @@ async fn studio_call_tool_validates_schema_and_isolates_leases_per_workspace() {
     );
     assert!(
         app.studio_leases
-            .acquire("video:file:notes.txt", "thr_1b", "video", 30_000)
+            .acquire("video:file:./notes.txt", "thr_1b", "video", 30_000)
             .await
             .is_err()
     );
+    let shared = app
+        .studio_leases
+        .acquire("video:legacy-imports", "thr_1", "video", 30_000)
+        .await
+        .unwrap();
+    assert_eq!(shared.lease_key, "video:legacy-imports");
+    assert!(matches!(
+        app.studio_leases
+            .acquire("video:legacy-imports", "thr_2", "video", 30_000)
+            .await,
+        Err(os_core::OsError::Conflict(_))
+    ));
 
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&ws1_root);
     let _ = std::fs::remove_dir_all(&ws2_root);
+}
+
+struct DesignStudio {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl StudioPlugin for DesignStudio {
+    fn manifest(&self) -> StudioManifest {
+        StudioManifest {
+            id: "design".into(),
+            label: "Design".into(),
+            icon: "brush".into(),
+            concurrency_mode: ConcurrencyMode::ResourceLease,
+            cost_unit_label: None,
+        }
+    }
+
+    fn normalize_lease_key(
+        &self,
+        root: &std::path::Path,
+        key: &str,
+    ) -> Result<String, StudioError> {
+        assert_eq!(root, self.root);
+        Ok(key.to_ascii_lowercase())
+    }
+
+    fn validate_asset(&self, category: &str, payload: &Value) -> Result<(), StudioError> {
+        assert_eq!(category, "voice");
+        assert_eq!(payload["title"], "Narration");
+        Err(StudioError::Validation("design rejects narration".into()))
+    }
+
+    async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+        Ok(vec![ToolDef {
+            name: "publish_cover".into(),
+            description: "Publish the cover".into(),
+            parameters_schema: json!({"type": "object"}),
+            is_write: true,
+            is_concurrency_safe: false,
+        }])
+    }
+
+    fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+        vec!["Board:Cover".into(), "board:cover".into()]
+    }
+
+    async fn call_tool(
+        &self,
+        _: &StudioSessionCtx,
+        _: ToolCall,
+    ) -> Result<ToolResult, StudioError> {
+        Ok(ToolResult {
+            ok: true,
+            ..Default::default()
+        })
+    }
+
+    async fn render_context(
+        &self,
+        _: &StudioSessionCtx,
+    ) -> Result<StudioContextBlock, StudioError> {
+        unreachable!()
+    }
+
+    async fn verify_edits(
+        &self,
+        _: &StudioSessionCtx,
+        _: &[String],
+    ) -> Result<Vec<String>, StudioError> {
+        Ok(vec![])
+    }
+
+    async fn prepare_workspace(
+        &self,
+        _: PrepareWorkspaceReq,
+    ) -> Result<WorkspaceHandle, StudioError> {
+        unreachable!()
+    }
+
+    async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn extra_studio_normalizes_leases_validates_assets_and_scopes_methods() {
+    let root = temp_dir("design");
+    let studio = DesignStudio {
+        root: os_core::path_guard::resolve_real_root(&root).unwrap(),
+    };
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            extra_studios: vec![Arc::new(studio)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bootstrap = app.get_bootstrap_state().await.unwrap();
+    assert_eq!(
+        bootstrap
+            .studios
+            .iter()
+            .map(|studio| studio.id.as_str())
+            .collect::<Vec<_>>(),
+        ["video", "code", "design"],
+    );
+    let ws = app
+        .register_workspace("design", root.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let spec = CreateThreadSpec {
+        workspace_id: ws.id.clone(),
+        studio_id: "design".into(),
+        role_id: "designer".into(),
+        title: "Cover".into(),
+        track: ExecutionTrack::Native {
+            pool_id: "api".into(),
+            model: "test".into(),
+            reasoning_effort: None,
+        },
+        parent_thread_id: None,
+    };
+    let a = app.create_thread(spec.clone()).await.unwrap().thread_id;
+    let b = app.create_thread(spec).await.unwrap().thread_id;
+    let lease = app
+        .studio_leases
+        .acquire("Board:Cover", &a, "design", 30_000)
+        .await
+        .unwrap();
+    assert_eq!(lease.lease_key, format!("design:{}:board:cover", ws.id));
+    let publish_cover = || {
+        app.studio_call_tool(
+            "design",
+            StudioSessionCtx {
+                studio_id: "design".into(),
+                workspace_id: ws.id.clone(),
+                root_path: ws.root_path.clone().into(),
+                thread_id: b.clone(),
+                role_id: "designer".into(),
+                focus_json: None,
+            },
+            ToolCall {
+                call_id: "publish".into(),
+                name: "publish_cover".into(),
+                arguments: json!({}),
+            },
+        )
+    };
+    assert!(matches!(publish_cover().await, Err(AppError::Conflict(_))));
+    app.studio_leases.release("Board:Cover", &a).await.unwrap();
+    assert!(publish_cover().await.unwrap().ok);
+
+    let request = crate::dto::UpsertUnifiedMethodRequest {
+        id: None,
+        scope: "design".into(),
+        title: "Review cover".into(),
+        summary: None,
+        steps_json: json!([{"id": "review", "title": "Review", "owner_role": "designer"}]),
+        gates_json: None,
+    };
+    let method = app.upsert_unified_method(request.clone()).await.unwrap();
+    assert_eq!(method.scope, "design");
+    let bound = app
+        .bind_project_method(&ws.id, Some(method.id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(bound.method_id, Some(method.id));
+    assert!(matches!(
+        app.upsert_unified_method(crate::dto::UpsertUnifiedMethodRequest {
+            scope: "unknown".into(),
+            ..request
+        })
+        .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+
+    let asset = app
+        .upsert_global_asset(voice_asset("narration", "Narration"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        app.apply_asset_to_project(&asset.id, &ws.id).await,
+        Err(AppError::InvalidArgument(message)) if message.contains("design rejects narration")
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bootstrap_reports_corrupt_thread_track() {
+    let root = temp_dir("corrupt-track");
+    let app = MeridianApp::in_memory().unwrap();
+    register_workspace_and_thread(&app, "ws", "thread", &root);
+    app.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE threads SET track_json = '{}' WHERE id = 'thread'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        app.get_bootstrap_state().await,
+        Err(AppError::Runtime(message)) if message.contains("corrupt thread track_json")
+    ));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1116,12 +1339,24 @@ async fn queued_codex_turn_uses_updated_guardrails_and_times_out() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
+const PIXEL_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwdgkFAAF6AM0Ec3WuAAAAAElFTkSuQmCC";
+
 #[tokio::test]
 async fn phase2_browser_session_lifecycle_cleanup_and_cycle_drill() {
     use crate::dto::{BrowserMode, ExecuteCleanupRequest};
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     let ws_root = temp_dir("phase2-browser-ws");
-    let app = MeridianApp::in_memory().unwrap();
+    let data = ws_root.join("data");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     register_workspace_and_thread(&app, "ws_br", "thr_idle", &ws_root);
     register_workspace_and_thread(&app, "ws_br", "thr_running", &ws_root);
     app.db()
@@ -1147,13 +1382,33 @@ async fn phase2_browser_session_lifecycle_cleanup_and_cycle_drill() {
     assert_eq!(took.mode, BrowserMode::HumanTakeover);
     assert!(took.interactive);
 
-    assert!(app.browser_capture_to_thread("thr_idle").await.is_err());
+    assert!(matches!(
+        app.browser_capture_to_thread("thr_idle").await,
+        Err(AppError::NotFound(_))
+    ));
     app.db().with_conn(|conn| {
-        conn.execute("UPDATE browser_sessions SET frame_data_url = 'data:image/png;base64,AQ==' WHERE thread_id = 'thr_idle'", [])?;
+        conn.execute(
+            "UPDATE browser_sessions SET frame_data_url = ?1, frame_width = 1, frame_height = 1 WHERE thread_id = 'thr_idle'",
+            [format!("data:image/png;base64,{PIXEL_PNG}")],
+        )?;
         Ok(())
     }).unwrap();
     let capture = app.browser_capture_to_thread("thr_idle").await.unwrap();
-    assert!(capture.contains("https://example.org/demo"));
+    assert_eq!(capture.url, nav.url);
+    assert_eq!((capture.width, capture.height), (1, 1));
+    assert_eq!(capture.summary, "网页画面（https://example.org/demo，1×1）");
+    let image = PathBuf::from(capture.image_path);
+    assert_eq!(
+        image.parent().unwrap(),
+        data.join("browser_captures").join("thr_idle")
+    );
+    assert_eq!(image.extension().unwrap(), "png");
+    assert_eq!(
+        std::fs::read(&image).unwrap(),
+        STANDARD.decode(PIXEL_PNG).unwrap()
+    );
+    let next = app.browser_capture_to_thread("thr_idle").await.unwrap();
+    assert_ne!(PathBuf::from(next.image_path), image);
 
     let resumed = app.browser_resume("thr_idle").await.unwrap();
     assert_eq!(resumed.mode, BrowserMode::Agent);
@@ -1195,6 +1450,55 @@ async fn phase2_browser_session_lifecycle_cleanup_and_cycle_drill() {
     assert_eq!(drill.segments.len(), 1);
 
     let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
+async fn browser_capture_rejects_invalid_frames_and_contains_legacy_thread_ids() {
+    let root = temp_dir("browser-capture");
+    let data = root.join("data");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut directories = Vec::new();
+    for id in ["../legacy/thread", r"..\legacy\thread"] {
+        register_workspace_and_thread(&app, "ws", id, &root);
+        app.browser_navigate(id, "about:blank").await.unwrap();
+        let set_frame = |frame: &str| {
+            app.db()
+                .with_conn(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE browser_sessions SET frame_data_url = ?1 WHERE thread_id = ?2",
+                        [frame, id],
+                    )?)
+                })
+                .unwrap()
+        };
+        for bad in [
+            "data:text/plain;base64,YQ==",
+            "data:image/png;base64,!",
+            "data:image/png;base64,",
+        ] {
+            set_frame(bad);
+            assert!(matches!(
+                app.browser_capture_to_thread(id).await,
+                Err(AppError::InvalidArgument(_))
+            ));
+        }
+        set_frame(&format!("data:image/png;base64,{PIXEL_PNG}"));
+        let capture = app.browser_capture_to_thread(id).await.unwrap();
+        let path = PathBuf::from(capture.image_path);
+        assert!(path.is_file());
+        let directory = path.parent().unwrap();
+        assert_eq!(directory.parent().unwrap(), data.join("browser_captures"));
+        directories.push(directory.to_path_buf());
+    }
+    assert_ne!(directories[0], directories[1]);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn voice_asset(id: &str, title: &str) -> crate::dto::UpsertGlobalAssetRequest {
@@ -1276,14 +1580,26 @@ async fn empty_template_source_creates_a_composition_and_missing_source_preserve
         (&json!(30), &json!(15), &json!([]))
     );
 
-    template.source_rel_path = Some("missing.composition.json".into());
-    app.upsert_global_asset(template).await.unwrap();
     fs::create_dir_all(data.join("assets")).unwrap();
+    let source = data.join("assets/source.composition.json");
+    template.source_rel_path = Some("source.composition.json".into());
+    app.upsert_global_asset(template).await.unwrap();
     assert!(matches!(
         app.apply_asset_to_project("template", "ws").await,
         Err(AppError::NotFound(_))
     ));
-    assert_eq!(fs::read(target).unwrap(), original);
+    assert_eq!(fs::read(&target).unwrap(), original);
+    fs::write(&source, br#"{"version":1}"#).unwrap();
+    assert!(matches!(
+        app.apply_asset_to_project("template", "ws").await,
+        Err(AppError::InvalidArgument(_))
+    ));
+    assert_eq!(fs::read(&target).unwrap(), original);
+    let mut supplied = original;
+    supplied.push(b'\n');
+    fs::write(&source, &supplied).unwrap();
+    app.apply_asset_to_project("template", "ws").await.unwrap();
+    assert_eq!(fs::read(target).unwrap(), supplied);
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(data).unwrap();
 }

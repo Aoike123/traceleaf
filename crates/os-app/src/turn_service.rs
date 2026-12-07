@@ -12,7 +12,7 @@ use crate::{
     error::AppError,
 };
 
-fn thread_summary_from_db(row: os_db::Thread) -> Result<ThreadSummary, AppError> {
+pub(super) fn thread_summary_from_db(row: os_db::Thread) -> Result<ThreadSummary, AppError> {
     let track: ExecutionTrack = serde_json::from_str(&row.track_json)
         .map_err(|e| AppError::Runtime(format!("corrupt thread track_json: {e}")))?;
     Ok(ThreadSummary {

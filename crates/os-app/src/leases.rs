@@ -8,13 +8,16 @@ use std::{
 use os_core::OsError;
 use os_db::{OsDb, rusqlite::OptionalExtension};
 use os_governance::{LeaseManager, ResourceLease, SqliteLeaseManager, scoped_lease_key};
-use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolResult};
+use os_studio_sdk::{
+    StudioError, StudioPlugin, StudioRegistry, StudioSessionCtx, ToolCall, ToolResult,
+};
 use tokio::sync::Mutex;
 
 use crate::error::AppError;
 
 pub(crate) struct StudioLeases {
     sqlite: Arc<SqliteLeaseManager>,
+    studios: Arc<StudioRegistry>,
     runtime_leases: Mutex<HashMap<(String, String), os_db::ResourceLease>>,
 }
 
@@ -41,9 +44,10 @@ fn domain_lease(lease: os_db::ResourceLease) -> ResourceLease {
 }
 
 impl StudioLeases {
-    pub fn new(sqlite: Arc<SqliteLeaseManager>) -> Self {
+    pub fn new(sqlite: Arc<SqliteLeaseManager>, studios: Arc<StudioRegistry>) -> Self {
         Self {
             sqlite,
+            studios,
             runtime_leases: Mutex::new(HashMap::new()),
         }
     }
@@ -52,10 +56,12 @@ impl StudioLeases {
         self.sqlite.db()
     }
 
-    async fn resolve_resource_key(&self, key: &str, holder: &str) -> Result<String, OsError> {
-        if key == "video:legacy-imports" {
-            return Ok(key.to_owned());
-        }
+    async fn resolve_resource_key(
+        &self,
+        key: &str,
+        holder: &str,
+        studio: &str,
+    ) -> Result<String, OsError> {
         let holder_owned = holder.to_owned();
         let row = self
             .db()
@@ -84,43 +90,37 @@ impl StudioLeases {
                 "thread `{holder}` workspace not found"
             )));
         };
+        if studio != studio_id {
+            return Err(OsError::InvalidArgument(format!(
+                "thread `{holder}` belongs to studio `{studio_id}`"
+            )));
+        }
 
-        let normalized = if let Some((prefix, rel)) = key
-            .strip_prefix("video:file:")
-            .map(|p| ("video:file", p))
-            .or_else(|| key.strip_prefix("video:export:").map(|p| ("video:export", p)))
-        {
-            if studio_id != "video" {
-                return Err(OsError::InvalidArgument(format!(
-                    "video resource key `{key}` used outside video workspace"
-                )));
-            }
-            let safe = studio_video::tools::resolve_safe_workspace_path(PathBuf::from(root_path), rel)
-                .map_err(|e| match e {
-                    studio_video::tools::ToolError::Path(err) => err,
-                    studio_video::tools::ToolError::Io(err) => OsError::Storage(err.to_string()),
-                    other => OsError::InvalidArgument(other.to_string()),
-                })?;
-            #[cfg(windows)]
-            let name = safe.rel_path.to_lowercase();
-            #[cfg(not(windows))]
-            let name = safe.rel_path;
-            format!("{prefix}:{name}")
-        } else {
-            key.to_owned()
-        };
-
-        Ok(scoped_lease_key(&studio_id, &workspace_id, &normalized))
+        let plugin = self
+            .studios
+            .get(&studio_id)
+            .ok_or_else(|| OsError::NotFound(format!("unknown studio `{studio_id}`")))?;
+        let normalized = plugin
+            .normalize_lease_key(&PathBuf::from(root_path), key)
+            .map_err(|err| match err {
+                StudioError::Validation(message) => OsError::InvalidArgument(message),
+                StudioError::LeaseConflict(message) => OsError::Conflict(message),
+                StudioError::Message(message) => OsError::Storage(message),
+            })?;
+        // A normalized global:<resource> uses one lease per studio across all its workspaces.
+        match normalized.strip_prefix("global:") {
+            Some(resource) => Ok(format!("{studio_id}:{resource}")),
+            None => Ok(scoped_lease_key(&studio_id, &workspace_id, &normalized)),
+        }
     }
 
     async fn claim(
         &self,
-        raw_key: &str,
+        scoped_key: String,
         holder: &str,
         studio: &str,
         ttl: i64,
     ) -> Result<ResourceLease, OsError> {
-        let scoped_key = self.resolve_resource_key(raw_key, holder).await?;
         let now = os_governance::now_ms();
         let ttl = if ttl > 0 {
             ttl
@@ -219,7 +219,8 @@ impl LeaseManager for StudioLeases {
         ttl: i64,
     ) -> Result<ResourceLease, OsError> {
         let mut held = self.runtime_leases.lock().await;
-        let lease = self.claim(key, holder, studio, ttl).await?;
+        let scoped_key = self.resolve_resource_key(key, holder, studio).await?;
+        let lease = self.claim(scoped_key, holder, studio, ttl).await?;
         held.insert((holder.into(), key.into()), stored_lease(&lease));
         Ok(lease)
     }
@@ -396,10 +397,13 @@ impl StudioLeases {
         ctx: &StudioSessionCtx,
         call: ToolCall,
     ) -> Result<ToolResult, AppError> {
-        let keys: BTreeSet<_> = studio
-            .resolve_lease_keys(&call.name, &call.arguments)
-            .into_iter()
-            .collect();
+        let mut keys = BTreeSet::new();
+        for key in studio.resolve_lease_keys(&call.name, &call.arguments) {
+            keys.insert(
+                self.resolve_resource_key(&key, &ctx.thread_id, &ctx.studio_id)
+                    .await?,
+            );
+        }
         if keys.is_empty() {
             return Err(AppError::InvalidArgument(
                 "write tool supplied no resource lease keys".into(),
@@ -414,9 +418,7 @@ impl StudioLeases {
         };
         let admission = self.runtime_leases.lock().await;
         for key in keys {
-            let lease = self
-                .claim(&key, &ctx.thread_id, &ctx.studio_id, ttl)
-                .await?;
+            let lease = self.claim(key, &ctx.thread_id, &ctx.studio_id, ttl).await?;
             held.leases.push(stored_lease(&lease));
         }
         drop(admission);

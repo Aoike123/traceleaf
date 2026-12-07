@@ -1,5 +1,7 @@
 //! Thin Tauri IPC wrappers delegating to [`os_app::MeridianApp`].
 
+use std::collections::HashMap;
+
 use os_governance::{AttentionItem, AttentionKind};
 use os_runtime::{CreateThreadSpec, SteerMessage, ThreadHandle, TurnInput};
 use os_studio_sdk::{StudioSessionCtx, ToolCall, ToolResult};
@@ -10,16 +12,16 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use crate::state::AppState;
 
 pub use os_app::dto::{
-    AccountView, ApplyAssetResult, BootstrapState, BrowserSessionSnapshot, CleanupCandidateView,
-    CliDriverPresetView, CycleDrillView, DepartmentDigest, EVENT_ATTENTION_UPDATED,
-    EVENT_RUNTIME_EVENT, EVENT_TELEMETRY_UPDATED, EvaluateQaRequest, ExecuteCleanupRequest,
-    ExecuteCleanupResult, ExecutionGuardrails, GlobalAssetRecord, ListGlobalAssetsQuery,
-    PlaybookLaunchRequest, PlaybookRun, PoolEndpointView, ProfileTier, ProjectMethodBinding,
-    QaReportView, RenderJobView, ResolveRoleRequest, ResolvedBinding, RoleRouteView,
-    RolloutAction, SendTurnResult, SessionTelemetry, SetRoleRouteRequest, TelemetryOverview,
-    ThreadHistoryView, ThreadNodeView, ThreadSummary, TicketView, UnifiedMethod,
-    UpsertGlobalAssetRequest, UpsertPoolEndpointRequest, UpsertUnifiedMethodRequest,
-    WorkspaceSummary,
+    AccountView, ApplyAssetResult, BootstrapState, BrowserCaptureResult, BrowserSessionSnapshot,
+    CleanupCandidateView, CliDriverPresetView, CycleDrillView, DepartmentDigest,
+    EVENT_ATTENTION_UPDATED, EVENT_RUNTIME_EVENT, EVENT_RUNTIME_LAGGED, EVENT_TELEMETRY_UPDATED,
+    EvaluateQaRequest, ExecuteCleanupRequest, ExecuteCleanupResult, ExecutionGuardrails,
+    GlobalAssetRecord, ListGlobalAssetsQuery, PlaybookLaunchRequest, PlaybookRun, PoolEndpointView,
+    ProfileTier, ProjectMethodBinding, QaReportView, RenderJobView, ResolveRoleRequest,
+    ResolvedBinding, RoleRouteView, RolloutAction, RoutingStrategy, SendTurnResult,
+    SessionTelemetry, SetRoleRouteRequest, TelemetryOverview, ThreadHistoryView, ThreadNodeView,
+    ThreadSummary, TicketView, UnifiedMethod, UpsertGlobalAssetRequest, UpsertPoolEndpointRequest,
+    UpsertUnifiedMethodRequest, WorkspaceSummary,
 };
 pub use os_app::error::AppError as CommandError;
 
@@ -77,6 +79,25 @@ pub async fn list_pool_endpoints(
     state: State<'_, AppState>,
 ) -> Result<Vec<PoolEndpointView>, CommandError> {
     state.app.list_pool_endpoints().await
+}
+
+#[tauri::command]
+pub fn list_pool_strategies(
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, RoutingStrategy>, CommandError> {
+    state.app.list_pool_strategies()
+}
+
+#[tauri::command]
+pub async fn set_pool_strategy(
+    state: State<'_, AppState>,
+    pool_id: String,
+    strategy: RoutingStrategy,
+) -> Result<HashMap<String, RoutingStrategy>, CommandError> {
+    let app = state.app.clone();
+    tauri::async_runtime::spawn_blocking(move || app.set_pool_strategy(&pool_id, strategy))
+        .await
+        .map_err(|err| CommandError::Runtime(format!("set pool strategy failed: {err}")))?
 }
 
 #[tauri::command]
@@ -458,7 +479,7 @@ pub async fn browser_resume(
 pub async fn browser_capture_to_thread(
     state: State<'_, AppState>,
     thread_id: String,
-) -> Result<String, CommandError> {
+) -> Result<BrowserCaptureResult, CommandError> {
     state.app.browser_capture_to_thread(&thread_id).await
 }
 
