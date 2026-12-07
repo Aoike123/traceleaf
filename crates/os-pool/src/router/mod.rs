@@ -28,8 +28,9 @@ use self::endpoint_state::EndpointState;
 use self::health::exponential_delay_ms;
 use crate::util::{clamp_fraction, lock, now_ms, saturating_add_ms};
 use crate::{
-    DispatchIntent, DispatchLedgerEntry, PoolEndpoint, PoolEndpointStore, PoolError,
-    QuotaWindowKind, RoutingStrategy, pool_db,
+    DEFAULT_SUBMIT_LEASE_TTL_MS, DispatchIntent, DispatchIntentOptions, DispatchLeaseMeta,
+    DispatchLedgerEntry, DispatchSlotDecision, EndpointOutcome, PoolEndpoint, PoolEndpointStore,
+    PoolError, QuotaWindowKind, RoutingStrategy, pool_db,
 };
 
 pub use self::health::{AmbiguousAlert, EndpointHealth, EndpointStatus};
@@ -51,6 +52,11 @@ struct PoolStrategies {
     by_pool: HashMap<String, RoutingStrategy>,
 }
 
+#[derive(Default)]
+pub(super) struct OutcomeFence {
+    pub last_cooldown: Option<(u64, u64)>,
+}
+
 struct PoolInner {
     endpoints: Mutex<Vec<EndpointState>>,
     /// (pool_id, thread_id) -> endpoint_id
@@ -59,6 +65,8 @@ struct PoolInner {
     ambiguities_db_gate: tokio::sync::Mutex<()>,
     strategies: Mutex<PoolStrategies>,
     dispatches: Mutex<HashMap<String, DispatchLedgerEntry>>,
+    outcome_fences: Mutex<HashMap<String, OutcomeFence>>,
+    attempt_seq: AtomicU64,
     rr_cursor: AtomicU64,
     vault: Option<Arc<dyn CredentialVault>>,
 }
@@ -123,6 +131,8 @@ impl ManagedPoolRouter {
                 ambiguities_db_gate: tokio::sync::Mutex::new(()),
                 strategies: Mutex::default(),
                 dispatches: Mutex::default(),
+                outcome_fences: Mutex::default(),
+                attempt_seq: AtomicU64::new(0),
                 rr_cursor: AtomicU64::new(0),
                 vault,
             }),
@@ -315,6 +325,23 @@ impl ManagedPoolRouter {
 
     pub fn endpoint_status(&self, endpoint_id: &str) -> Result<Option<EndpointStatus>, PoolError> {
         self.refresh_breakers_sync()?;
+        Ok(self.endpoint_status_snapshot(endpoint_id))
+    }
+
+    /// Async variant of [`Self::endpoint_status`] that runs breaker SQLite queries via `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if refreshing breaker state fails.
+    pub async fn endpoint_status_async(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Option<EndpointStatus>, PoolError> {
+        self.refresh_breakers_async().await?;
+        Ok(self.endpoint_status_snapshot(endpoint_id))
+    }
+
+    fn endpoint_status_snapshot(&self, endpoint_id: &str) -> Option<EndpointStatus> {
         let breakers = lock(&self.inner.ambiguities);
         let alert = breakers
             .open()
@@ -327,10 +354,10 @@ impl ManagedPoolRouter {
         for state in endpoints.iter_mut() {
             state.refresh(now);
         }
-        Ok(endpoints
+        endpoints
             .iter()
             .find(|state| state.endpoint.id == endpoint_id)
-            .map(|s| s.status(alert.as_ref())))
+            .map(|s| s.status(alert.as_ref()))
     }
 
     pub fn endpoint_health(&self, endpoint_id: &str) -> Result<Option<EndpointHealth>, PoolError> {
@@ -339,9 +366,38 @@ impl ManagedPoolRouter {
             .map(|status| status.health))
     }
 
+    /// Async variant of [`Self::endpoint_health`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if refreshing breaker state fails.
+    pub async fn endpoint_health_async(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Option<EndpointHealth>, PoolError> {
+        Ok(self
+            .endpoint_status_async(endpoint_id)
+            .await?
+            .map(|status| status.health))
+    }
+
     /// Snapshot all endpoints in routing order. Index open alerts under the breaker lock before releasing either lock.
     pub fn statuses(&self) -> Result<Vec<EndpointStatus>, PoolError> {
         self.refresh_breakers_sync()?;
+        Ok(self.statuses_snapshot())
+    }
+
+    /// Async snapshot of all endpoints that offloads SQLite breaker refresh onto `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if refreshing breaker state fails.
+    pub async fn statuses_async(&self) -> Result<Vec<EndpointStatus>, PoolError> {
+        self.refresh_breakers_async().await?;
+        Ok(self.statuses_snapshot())
+    }
+
+    fn statuses_snapshot(&self) -> Vec<EndpointStatus> {
         let latest: HashMap<String, AmbiguousAlert> = {
             let breakers = lock(&self.inner.ambiguities);
             breakers
@@ -354,10 +410,10 @@ impl ManagedPoolRouter {
         for state in endpoints.iter_mut() {
             state.refresh(now);
         }
-        Ok(endpoints
+        endpoints
             .iter()
             .map(|s| s.status(latest.get(s.endpoint.id.as_str())))
-            .collect())
+            .collect()
     }
 
     /// Endpoints currently eligible for the pool, ignoring capacity pressure.
@@ -365,6 +421,27 @@ impl ManagedPoolRouter {
         let now = now_ms();
         Ok(self
             .statuses()?
+            .into_iter()
+            .filter(|s| {
+                s.endpoint.pool_id == pool_id && s.endpoint.enabled && s.health.is_available_at(now)
+            })
+            .map(|s| s.endpoint.id)
+            .collect())
+    }
+
+    /// Async variant of [`Self::available_endpoint_ids`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if refreshing breaker state fails.
+    pub async fn available_endpoint_ids_async(
+        &self,
+        pool_id: &str,
+    ) -> Result<Vec<String>, PoolError> {
+        let now = now_ms();
+        Ok(self
+            .statuses_async()
+            .await?
             .into_iter()
             .filter(|s| {
                 s.endpoint.pool_id == pool_id && s.endpoint.enabled && s.health.is_available_at(now)
@@ -445,6 +522,16 @@ impl ManagedPoolRouter {
         Ok(lock(&self.inner.ambiguities).alerts())
     }
 
+    /// Async variant of [`Self::ambiguous_alerts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if refreshing breaker state fails.
+    pub async fn ambiguous_alerts_async(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
+        self.refresh_breakers_async().await?;
+        Ok(lock(&self.inner.ambiguities).alerts())
+    }
+
     pub fn alerts(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
         self.ambiguous_alerts()
     }
@@ -518,6 +605,9 @@ impl ManagedPoolRouter {
                             && !breakers.open().any(|a| a.job_id == entry.job_id)
                         {
                             entry.status = "resolved".to_owned();
+                            entry.lease_meta.ambiguous_ever = true;
+                            entry.lease_meta.owner_lease_id = None;
+                            entry.lease_meta.lease_expires_at_ms = None;
                         }
                     }
                 }
@@ -590,6 +680,8 @@ impl ManagedPoolRouter {
 
     /// Persists a media dispatch intent (`status = 'submitting'`) BEFORE outbound HTTP submit.
     ///
+    /// Automatically assigns a fresh `owner_lease_id` and `lease_expires_at_ms`.
+    ///
     /// # Errors
     ///
     /// Returns [`PoolError::Storage`] if `intent` fails validation or violates `job_id`/`request_key` uniqueness.
@@ -597,9 +689,22 @@ impl ManagedPoolRouter {
         &self,
         intent: DispatchIntent,
     ) -> Result<DispatchLedgerEntry, PoolError> {
+        self.record_dispatch_intent_with_options(intent, DispatchIntentOptions::default())
+    }
+
+    /// Persists a media dispatch intent (`status = 'submitting'`) with explicit lease and fingerprint options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if `intent` fails validation or violates `job_id`/`request_key` uniqueness.
+    pub fn record_dispatch_intent_with_options(
+        &self,
+        intent: DispatchIntent,
+        options: DispatchIntentOptions,
+    ) -> Result<DispatchLedgerEntry, PoolError> {
         let now = now_ms();
         if let Some(db) = self.attached_db() {
-            return pool_db::record_dispatch_intent(&db, &intent, now);
+            return pool_db::record_dispatch_intent_with_options(&db, &intent, &options, now);
         }
         if intent.job_id.trim().is_empty()
             || intent.pool_id.trim().is_empty()
@@ -627,6 +732,17 @@ impl ManagedPoolRouter {
                 "duplicate dispatch request_key `{rk}`"
             )));
         }
+        let owner_lease_id = options
+            .owner_lease_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| os_core::id::next_id("dlease"), str::to_owned);
+        let ttl_ms = options
+            .lease_ttl_ms
+            .unwrap_or(DEFAULT_SUBMIT_LEASE_TTL_MS)
+            .max(1);
+        let lease_expires_at_ms = now.saturating_add(ttl_ms);
         let entry = DispatchLedgerEntry {
             job_id: intent.job_id.clone(),
             request_key: intent.request_key,
@@ -640,6 +756,14 @@ impl ManagedPoolRouter {
             output_rel_path: intent.output_rel_path,
             created_at_ms: now,
             updated_at_ms: now,
+            lease_meta: Box::new(DispatchLeaseMeta {
+                owner_lease_id: Some(owner_lease_id),
+                lease_expires_at_ms: Some(lease_expires_at_ms),
+                ambiguous_ever: false,
+                upstream_unbilled_proof: false,
+                resolution_proof_json: None,
+                request_fingerprint: options.request_fingerprint,
+            }),
         };
         dispatches.insert(intent.job_id, entry.clone());
         Ok(entry)
@@ -656,12 +780,28 @@ impl ManagedPoolRouter {
         dispatch_epoch: i64,
         remote_job_id: &str,
     ) -> Result<(), PoolError> {
+        self.record_dispatch_accepted_with_lease(job_id, dispatch_epoch, None, remote_job_id)
+    }
+
+    /// Atomically records upstream acceptance while validating `owner_lease_id` when supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the dispatch row is missing, epoch/lease mismatches, or is terminal.
+    pub fn record_dispatch_accepted_with_lease(
+        &self,
+        job_id: &str,
+        dispatch_epoch: i64,
+        owner_lease_id: Option<&str>,
+        remote_job_id: &str,
+    ) -> Result<(), PoolError> {
         let now = now_ms();
         if let Some(db) = self.attached_db() {
-            return pool_db::record_dispatch_accepted(
+            return pool_db::record_dispatch_accepted_with_lease(
                 &db,
                 job_id,
                 dispatch_epoch,
+                owner_lease_id,
                 remote_job_id,
                 now,
             );
@@ -675,7 +815,9 @@ impl ManagedPoolRouter {
         let Some(entry) = dispatches.get_mut(job_id) else {
             return Err(PoolError::Storage(format!("dispatch `{job_id}` not found")));
         };
+        let lease_matches = owner_lease_id.is_none_or(|lid| entry.owner_lease_id() == Some(lid));
         if entry.dispatch_epoch != dispatch_epoch
+            || !lease_matches
             || !matches!(entry.status.as_str(), "submitting" | "accepted")
         {
             return Err(PoolError::Storage(format!(
@@ -684,11 +826,14 @@ impl ManagedPoolRouter {
         }
         entry.remote_job_id = Some(remote_job_id.to_owned());
         entry.status = "accepted".to_owned();
+        entry.lease_meta.lease_expires_at_ms = None;
         entry.updated_at_ms = now;
         Ok(())
     }
 
     /// Transitions a dispatch ledger row to `'completed'` and optionally updates `output_rel_path`.
+    ///
+    /// Allows transitioning from `'submitting'`, `'accepted'`, or `'resolved'`.
     ///
     /// # Errors
     ///
@@ -699,12 +844,28 @@ impl ManagedPoolRouter {
         dispatch_epoch: i64,
         output_rel_path: Option<&str>,
     ) -> Result<(), PoolError> {
+        self.record_dispatch_completed_with_lease(job_id, dispatch_epoch, None, output_rel_path)
+    }
+
+    /// Transitions a dispatch ledger row to `'completed'` while validating `owner_lease_id` when supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the dispatch row is missing, epoch/lease mismatches, or is terminal.
+    pub fn record_dispatch_completed_with_lease(
+        &self,
+        job_id: &str,
+        dispatch_epoch: i64,
+        owner_lease_id: Option<&str>,
+        output_rel_path: Option<&str>,
+    ) -> Result<(), PoolError> {
         let now = now_ms();
         if let Some(db) = self.attached_db() {
-            return pool_db::record_dispatch_completed(
+            return pool_db::record_dispatch_completed_with_lease(
                 &db,
                 job_id,
                 dispatch_epoch,
+                owner_lease_id,
                 output_rel_path,
                 now,
             );
@@ -713,19 +874,333 @@ impl ManagedPoolRouter {
         let Some(entry) = dispatches.get_mut(job_id) else {
             return Err(PoolError::Storage(format!("dispatch `{job_id}` not found")));
         };
-        if entry.dispatch_epoch != dispatch_epoch
-            || !matches!(entry.status.as_str(), "submitting" | "accepted")
-        {
+        let lease_matches = match entry.status.as_str() {
+            "resolved" => true,
+            "submitting" | "accepted" => owner_lease_id.is_none_or(|lid| {
+                entry.owner_lease_id().is_none() || entry.owner_lease_id() == Some(lid)
+            }),
+            _ => false,
+        };
+        if entry.dispatch_epoch != dispatch_epoch || !lease_matches {
             return Err(PoolError::Storage(format!(
                 "cannot complete dispatch `{job_id}` (epoch {dispatch_epoch})"
             )));
         }
         entry.status = "completed".to_owned();
+        entry.lease_meta.lease_expires_at_ms = None;
         if let Some(path) = output_rel_path {
             entry.output_rel_path = Some(path.to_owned());
         }
         entry.updated_at_ms = now;
         Ok(())
+    }
+
+    /// Atomically marks a `'submitting'` row as `'failed'` only if `owner_lease_id` matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the backing SQLite update fails.
+    pub fn mark_dispatch_failed_if_submitting_with_lease(
+        &self,
+        job_id: &str,
+        dispatch_epoch: i64,
+        owner_lease_id: Option<&str>,
+    ) -> Result<bool, PoolError> {
+        let now = now_ms();
+        if let Some(db) = self.attached_db() {
+            return pool_db::mark_dispatch_failed_if_submitting_with_lease(
+                &db,
+                job_id,
+                dispatch_epoch,
+                owner_lease_id,
+                now,
+            );
+        }
+        let mut dispatches = lock(&self.inner.dispatches);
+        let Some(entry) = dispatches.get_mut(job_id) else {
+            return Ok(false);
+        };
+        let lease_matches = owner_lease_id.is_none_or(|lid| entry.owner_lease_id() == Some(lid));
+        if entry.dispatch_epoch == dispatch_epoch && entry.status == "submitting" && lease_matches {
+            entry.status = "failed".to_owned();
+            entry.lease_meta.owner_lease_id = None;
+            entry.lease_meta.lease_expires_at_ms = None;
+            entry.updated_at_ms = now;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Atomically transitions an expired `'submitting'` lease to `'ambiguous'` (`ambiguous_ever = 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if the backing SQLite update fails.
+    pub fn expire_submitting_dispatch_lease(
+        &self,
+        job_id: &str,
+        dispatch_epoch: i64,
+        expected_owner_lease_id: Option<&str>,
+        now: i64,
+    ) -> Result<bool, PoolError> {
+        if let Some(db) = self.attached_db() {
+            return pool_db::expire_submitting_dispatch_lease(
+                &db,
+                job_id,
+                dispatch_epoch,
+                expected_owner_lease_id,
+                now,
+            );
+        }
+        let mut dispatches = lock(&self.inner.dispatches);
+        let Some(entry) = dispatches.get_mut(job_id) else {
+            return Ok(false);
+        };
+        if entry.dispatch_epoch == dispatch_epoch
+            && entry.status == "submitting"
+            && entry.owner_lease_id() == expected_owner_lease_id
+            && entry.lease_expires_at_ms().unwrap_or(0) <= now
+        {
+            entry.status = "ambiguous".to_owned();
+            entry.lease_meta.ambiguous_ever = true;
+            entry.lease_meta.owner_lease_id = None;
+            entry.lease_meta.lease_expires_at_ms = None;
+            entry.updated_at_ms = now;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Probes all `#rN` dispatch slots under `base_key` using strict precedence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if querying or updating the dispatch ledger fails.
+    pub fn probe_dispatch_slot(
+        &self,
+        base_key: &str,
+        explicit_idempotency: bool,
+        max_probes: usize,
+    ) -> Result<DispatchSlotDecision, PoolError> {
+        self.probe_dispatch_slot_at(base_key, explicit_idempotency, max_probes, now_ms())
+    }
+
+    /// Deterministic time-parameterized variant of [`Self::probe_dispatch_slot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] if querying or updating the dispatch ledger fails.
+    pub fn probe_dispatch_slot_at(
+        &self,
+        base_key: &str,
+        explicit_idempotency: bool,
+        max_probes: usize,
+        now: i64,
+    ) -> Result<DispatchSlotDecision, PoolError> {
+        let entries = if let Some(db) = self.attached_db() {
+            pool_db::lookup_dispatches_by_base_key(&db, base_key)?
+        } else {
+            let dispatches = lock(&self.inner.dispatches);
+            dispatches
+                .values()
+                .filter(|entry| {
+                    entry.request_key.as_deref().is_some_and(|rk| {
+                        rk == base_key || parse_slot_index(base_key, rk).is_some()
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+
+        let mut by_slot: HashMap<usize, DispatchLedgerEntry> = HashMap::new();
+        for entry in entries {
+            if let Some(ref rk) = entry.request_key
+                && let Some(idx) = parse_slot_index(base_key, rk)
+                && idx < max_probes
+            {
+                by_slot.insert(idx, entry);
+            }
+        }
+
+        let mut first_free: Option<usize> = None;
+        let mut replay_candidate: Option<DispatchLedgerEntry> = None;
+        let mut resume_candidate: Option<DispatchLedgerEntry> = None;
+
+        for attempt in 0..max_probes {
+            let Some(entry) = by_slot.get(&attempt).cloned() else {
+                if first_free.is_none() {
+                    first_free = Some(attempt);
+                }
+                continue;
+            };
+
+            match entry.status.as_str() {
+                "ambiguous" => {
+                    return Ok(DispatchSlotDecision::FrozenAmbiguous {
+                        job_id: entry.job_id,
+                        reason: "media generation entered ambiguous fail-closed state".into(),
+                    });
+                }
+                "submitting" => {
+                    if let Some(expires_at) = entry.lease_expires_at_ms()
+                        && expires_at > now
+                    {
+                        return Ok(DispatchSlotDecision::InProgress {
+                            job_id: entry.job_id,
+                            lease_expires_at_ms: expires_at,
+                        });
+                    }
+                    let transitioned = self.expire_submitting_dispatch_lease(
+                        &entry.job_id,
+                        entry.dispatch_epoch,
+                        entry.owner_lease_id(),
+                        now,
+                    )?;
+                    if transitioned {
+                        let detail =
+                            "previous submit lease expired before reaching a confirmed state";
+                        self.try_record_outcome_for_dispatch(
+                            &entry.job_id,
+                            entry.dispatch_epoch,
+                            EndpointOutcome::Ambiguous {
+                                job_id: entry.job_id.clone(),
+                                detail: detail.to_string(),
+                            },
+                        )?;
+                        return Ok(DispatchSlotDecision::FrozenAmbiguous {
+                            job_id: entry.job_id,
+                            reason: detail.to_owned(),
+                        });
+                    }
+                    // Concurrent owner finished updating the row right at expiry; re-evaluate it.
+                    if let Some(fresh) = self.lookup_dispatch_by_job_id(&entry.job_id)? {
+                        match fresh.status.as_str() {
+                            "ambiguous" => {
+                                return Ok(DispatchSlotDecision::FrozenAmbiguous {
+                                    job_id: fresh.job_id,
+                                    reason: "media generation entered ambiguous fail-closed state"
+                                        .into(),
+                                });
+                            }
+                            "accepted" => {
+                                if fresh
+                                    .remote_job_id
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                {
+                                    if resume_candidate.is_none() {
+                                        resume_candidate = Some(fresh);
+                                    }
+                                } else {
+                                    return Ok(DispatchSlotDecision::FrozenAmbiguous {
+                                        job_id: fresh.job_id,
+                                        reason: "accepted dispatch row is missing remote_job_id"
+                                            .into(),
+                                    });
+                                }
+                            }
+                            "completed" if explicit_idempotency && replay_candidate.is_none() => {
+                                replay_candidate = Some(fresh);
+                            }
+                            "completed" | "failed" => {}
+                            "resolved" => {
+                                if fresh
+                                    .remote_job_id
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                {
+                                    if resume_candidate.is_none() {
+                                        resume_candidate = Some(fresh);
+                                    }
+                                } else if !fresh.upstream_unbilled_proof() {
+                                    return Ok(DispatchSlotDecision::FrozenAmbiguous {
+                                        job_id: fresh.job_id,
+                                        reason:
+                                            "dispatch frozen: prior ambiguity lacks unbilled proof"
+                                                .into(),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "accepted" => {
+                    if entry
+                        .remote_job_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        if resume_candidate.is_none() {
+                            resume_candidate = Some(entry);
+                        }
+                    } else {
+                        let detail = "accepted dispatch ledger row is missing remote_job_id";
+                        self.try_record_outcome_for_dispatch(
+                            &entry.job_id,
+                            entry.dispatch_epoch,
+                            EndpointOutcome::Ambiguous {
+                                job_id: entry.job_id.clone(),
+                                detail: detail.to_string(),
+                            },
+                        )?;
+                        return Ok(DispatchSlotDecision::FrozenAmbiguous {
+                            job_id: entry.job_id,
+                            reason: detail.to_owned(),
+                        });
+                    }
+                }
+                "resolved" => {
+                    if entry
+                        .remote_job_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        if resume_candidate.is_none() {
+                            resume_candidate = Some(entry);
+                        }
+                    } else if !entry.upstream_unbilled_proof() {
+                        return Ok(DispatchSlotDecision::FrozenAmbiguous {
+                            job_id: entry.job_id,
+                            reason: "dispatch frozen: prior ambiguity lacks unbilled proof".into(),
+                        });
+                    }
+                }
+                "completed" => {
+                    if explicit_idempotency && replay_candidate.is_none() {
+                        replay_candidate = Some(entry);
+                    }
+                }
+                "failed" => {}
+                other => {
+                    return Err(PoolError::Storage(format!(
+                        "unsupported dispatch ledger status `{other}` for job `{}`",
+                        entry.job_id
+                    )));
+                }
+            }
+        }
+
+        if let Some(entry) = resume_candidate {
+            return Ok(DispatchSlotDecision::Resume { entry });
+        }
+        if let Some(entry) = replay_candidate {
+            return Ok(DispatchSlotDecision::Replay { entry });
+        }
+        if let Some(attempt_index) = first_free {
+            let request_key = if attempt_index == 0 {
+                base_key.to_owned()
+            } else {
+                format!("{base_key}#r{attempt_index}")
+            };
+            return Ok(DispatchSlotDecision::Fresh {
+                request_key,
+                attempt_index,
+            });
+        }
+        Err(PoolError::Storage(
+            "exceeded dispatch ledger attempt probe limit for request_key".into(),
+        ))
     }
 
     pub(super) fn is_job_latched_in_ledger_sync(&self, job_id: &str) -> Result<bool, PoolError> {
@@ -751,4 +1226,15 @@ fn sticky_key(pool_id: &str, thread_id: &str) -> String {
 fn key_matches_thread(key: &str, thread_id: &str) -> bool {
     key.strip_suffix(thread_id)
         .is_some_and(|prefix| prefix.ends_with('\u{1f}'))
+}
+
+fn parse_slot_index(base_key: &str, request_key: &str) -> Option<usize> {
+    if request_key == base_key {
+        return Some(0);
+    }
+    let rest = request_key.strip_prefix(base_key)?.strip_prefix("#r")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok().filter(|&n| n > 0)
 }

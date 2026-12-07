@@ -402,3 +402,129 @@ async fn unknown_llm_protocol_is_preserved_in_sqlite_and_rejected_on_acquire() {
         "expected UnsupportedProtocol, got {err:?}"
     );
 }
+
+#[test]
+fn dispatch_ledger_lease_cas_and_resolved_to_completed_transition() {
+    let db = OsDb::open_in_memory().unwrap();
+    let intent = crate::DispatchIntent {
+        job_id: "job-lease-1".into(),
+        request_key: Some("rk-lease-1".into()),
+        dispatch_epoch: 1,
+        pool_id: "media".into(),
+        endpoint_id: "ep-1".into(),
+        endpoint_generation: 2,
+        driver_id: "fal".into(),
+        output_rel_path: Some("out/img.png".into()),
+    };
+    let opts = crate::DispatchIntentOptions {
+        owner_lease_id: Some("lease-owner-a".into()),
+        lease_ttl_ms: Some(1_000),
+        request_fingerprint: Some("fp-sha256".into()),
+    };
+    let created =
+        dispatch::record_dispatch_intent_with_options(&db, &intent, &opts, 10_000).unwrap();
+    assert_eq!(created.status, "submitting");
+    assert_eq!(created.owner_lease_id(), Some("lease-owner-a"));
+    assert_eq!(created.lease_expires_at_ms(), Some(11_000));
+    assert_eq!(created.request_fingerprint(), Some("fp-sha256"));
+    assert!(!created.ambiguous_ever());
+
+    // Wrong owner_lease_id cannot accept, fail, poison, or expire an active lease.
+    assert!(
+        dispatch::record_dispatch_accepted_with_lease(
+            &db,
+            "job-lease-1",
+            1,
+            Some("wrong-owner"),
+            "remote-1",
+            10_200,
+        )
+        .is_err()
+    );
+    assert!(
+        !dispatch::mark_dispatch_failed_if_submitting_with_lease(
+            &db,
+            "job-lease-1",
+            1,
+            Some("wrong-owner"),
+            10_200,
+        )
+        .unwrap()
+    );
+    assert!(
+        !dispatch::mark_dispatch_ambiguous_with_lease(
+            &db,
+            "job-lease-1",
+            1,
+            Some("wrong-owner"),
+            10_200,
+        )
+        .unwrap()
+    );
+    assert!(
+        !dispatch::expire_submitting_dispatch_lease(
+            &db,
+            "job-lease-1",
+            1,
+            Some("lease-owner-a"),
+            10_999,
+        )
+        .unwrap()
+    );
+
+    // Expired lease CAS succeeds only at >= lease_expires_at_ms and sets ambiguous_ever = true.
+    assert!(
+        !dispatch::expire_submitting_dispatch_lease(
+            &db,
+            "job-lease-1",
+            1,
+            Some("wrong-owner"),
+            11_000,
+        )
+        .unwrap()
+    );
+    assert!(
+        dispatch::expire_submitting_dispatch_lease(
+            &db,
+            "job-lease-1",
+            1,
+            Some("lease-owner-a"),
+            11_000,
+        )
+        .unwrap()
+    );
+    let expired = dispatch::lookup_dispatch_by_job_id(&db, "job-lease-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired.status, "ambiguous");
+    assert!(expired.ambiguous_ever());
+    assert_eq!(expired.owner_lease_id(), None);
+
+    // Simulate resolved state (as set by 0008 trigger) and verify `'resolved' -> 'completed'` succeeds!
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE job_dispatch_ledger SET status = 'resolved', remote_job_id = 'remote-recovered' WHERE job_id = 'job-lease-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    dispatch::record_dispatch_completed_with_lease(
+        &db,
+        "job-lease-1",
+        1,
+        Some("any-resumer"),
+        Some("out/recovered.png"),
+        12_000,
+    )
+    .unwrap();
+    let completed = dispatch::lookup_dispatch_by_job_id(&db, "job-lease-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.status, "completed");
+    assert!(completed.ambiguous_ever());
+    assert_eq!(
+        completed.output_rel_path.as_deref(),
+        Some("out/recovered.png")
+    );
+}

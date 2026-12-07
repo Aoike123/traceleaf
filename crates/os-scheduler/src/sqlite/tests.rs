@@ -278,10 +278,18 @@ fn scheduled_dispatch_uses_its_utc_tick_for_daily_and_monthly_rollover() {
     })
     .unwrap();
     let scheduler = SqliteScheduler::new(db.clone());
-    assert!(scheduler.claim_due_job(FEBRUARY - 1).unwrap().is_none());
-    assert_eq!(
-        scheduler.claim_due_job(FEBRUARY).unwrap().unwrap().job_id,
-        "monthly"
+    assert!(
+        scheduler
+            .claim_due_dispatch(FEBRUARY - 1)
+            .unwrap()
+            .is_none()
+    );
+    let (claimed, dispatch) = scheduler.claim_due_dispatch(FEBRUARY).unwrap().unwrap();
+    assert_eq!(claimed.job_id, "monthly");
+    assert!(
+        scheduler
+            .ack_dispatched_job_at(&dispatch.dispatch_id, FEBRUARY + 10)
+            .unwrap()
     );
     let rolled = db.account("a").unwrap().unwrap();
     assert_eq!((rolled.spent_today_usd, rolled.spent_month_usd), (0.0, 0.0));
@@ -317,12 +325,15 @@ fn due_jobs_respect_utc_cron_and_governance_budget_before_advancing() {
             123,
         )
         .unwrap();
-    assert!(scheduler.claim_due_job(299_999).unwrap().is_none());
-    assert_eq!(
-        scheduler.claim_due_job(601_000).unwrap().unwrap().job_id,
-        "ready"
+    assert!(scheduler.claim_due_dispatch(299_999).unwrap().is_none());
+    let (claimed, dispatch) = scheduler.claim_due_dispatch(601_000).unwrap().unwrap();
+    assert_eq!(claimed.job_id, "ready");
+    assert!(
+        scheduler
+            .ack_dispatched_job_at(&dispatch.dispatch_id, 601_050)
+            .unwrap()
     );
-    assert!(scheduler.claim_due_job(601_000).unwrap().is_none());
+    assert!(scheduler.claim_due_dispatch(601_000).unwrap().is_none());
     let ready = db.scheduled_job("ready").unwrap().unwrap();
     assert_eq!(
         (ready.last_run_at, ready.next_run_at),
@@ -598,9 +609,10 @@ fn claim_due_job_writes_pending_dispatch_atomically_and_recovers_before_ack() {
         .unwrap();
 
     // Claiming at 300_000 advances `next_run_at` to 600_000 AND inserts a `pending` dispatch.
-    let claimed = scheduler.claim_due_job(300_000).unwrap().unwrap();
+    let (claimed, dispatch) = scheduler.claim_due_dispatch(300_000).unwrap().unwrap();
     assert_eq!(claimed.job_id, "daily-brief");
     assert_eq!(claimed.next_run_at, Some(300_000));
+    assert_eq!(dispatch.status, "pending");
     let updated_job = db.scheduled_job("daily-brief").unwrap().unwrap();
     assert_eq!(updated_job.next_run_at, Some(600_000));
 
@@ -638,4 +650,41 @@ fn claim_due_job_writes_pending_dispatch_atomically_and_recovers_before_ack() {
 
     drop(recovered_scheduler);
     std::fs::remove_file(cfg.path).unwrap();
+}
+
+#[test]
+fn normal_execution_acks_directly_via_dispatch_id_without_recovery_scan() {
+    let db = OsDb::open_in_memory().unwrap();
+    let scheduler = SqliteScheduler::new(db);
+    scheduler
+        .schedule_job(
+            ScheduledJob {
+                job_id: "normal-brief".into(),
+                name: "Normal Brief".into(),
+                dept: "research".into(),
+                cron_expr: "*/5 * * * *".into(),
+                method_id: Some(METHOD.into()),
+                account_id: None,
+                enabled: true,
+                last_run_at: None,
+                next_run_at: None,
+                created_at: 0,
+            },
+            0,
+        )
+        .unwrap();
+
+    let (job, dispatch) = scheduler.claim_due_dispatch(300_000).unwrap().unwrap();
+    assert_eq!(job.job_id, "normal-brief");
+    assert_eq!(dispatch.job_id, "normal-brief");
+    assert_eq!(dispatch.occurrence_ms, 300_000);
+    assert_eq!(dispatch.status, "pending");
+
+    // Normal execution acknowledges using the returned dispatch_id directly, leaving zero pending rows.
+    assert!(
+        scheduler
+            .ack_dispatched_job_at(&dispatch.dispatch_id, 300_120)
+            .unwrap()
+    );
+    assert!(scheduler.list_unacked_dispatches().unwrap().is_empty());
 }

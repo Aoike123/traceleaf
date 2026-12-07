@@ -44,13 +44,6 @@ impl SqliteScheduler {
         Ok(self.db.save_scheduled_job(&job)?)
     }
 
-    /// Claim one due occurrence. Missed ticks coalesce into one dispatch. The returned
-    /// occurrence retains its scheduled time, and the database advances past `now_ms`
-    /// while atomically recording a `pending` row in `scheduler_dispatches`.
-    pub fn claim_due_job(&self, now_ms: i64) -> Result<Option<ScheduledJob>, OsError> {
-        Ok(self.claim_due_dispatch(now_ms)?.map(|(job, _)| job))
-    }
-
     /// Claim one due occurrence and return both the job and its durable `pending` dispatch record.
     ///
     /// # Errors

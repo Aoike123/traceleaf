@@ -168,6 +168,37 @@ pub fn resolve_attention_and_apply(
     db.with_conn(|conn| resolve_on(conn, db, id, resolution))?
 }
 
+/// Resolve an attention item while attaching optional remote job recovery or unbilled proof metadata.
+///
+/// # Errors
+///
+/// Returns [`OsError::InvalidArgument`] if `id` is empty, `remote_job_id` is blank, or
+/// `upstream_unbilled_proof` is `true` without non-empty `proof` metadata.
+pub fn resolve_attention_with_proof(
+    db: &OsDb,
+    id: &str,
+    mut resolution: Value,
+    remote_job_id: Option<&str>,
+    upstream_unbilled_proof: bool,
+    proof: Option<Value>,
+) -> Result<(AttentionItem, Option<String>), OsError> {
+    let Some(obj) = resolution.as_object_mut() else {
+        return Err(OsError::InvalidArgument(
+            "attention resolution must be a JSON object".into(),
+        ));
+    };
+    if let Some(rid) = remote_job_id {
+        obj.insert("remote_job_id".into(), Value::String(rid.to_owned()));
+    }
+    if upstream_unbilled_proof {
+        obj.insert("upstream_unbilled_proof".into(), Value::Bool(true));
+    }
+    if let Some(proof_val) = proof {
+        obj.insert("proof".into(), proof_val);
+    }
+    resolve_attention_and_apply(db, id, resolution)
+}
+
 fn validate_resolution_id(id: &str) -> Result<(), OsError> {
     if id.trim().is_empty() {
         return Err(OsError::InvalidArgument(
@@ -196,7 +227,7 @@ fn resolve_on(
 fn apply_resolution(
     tx: &Transaction<'_>,
     id: &str,
-    resolution: Value,
+    mut resolution: Value,
 ) -> Result<(AttentionItem, Option<String>), OsError> {
     let stored = tx
         .query_row(
@@ -223,6 +254,9 @@ fn apply_resolution(
         return Err(OsError::InvalidArgument(
             "ambiguous alert requires a human decision".into(),
         ));
+    }
+    if ambiguous {
+        validate_ambiguous_resolution_proof(&mut resolution)?;
     }
 
     // A retry returns the first resolution without reapplying its effects.
@@ -265,6 +299,51 @@ fn apply_resolution(
     }
     item.status = ATTENTION_STATUS_RESOLVED.into();
     Ok((item, job_id))
+}
+
+fn validate_ambiguous_resolution_proof(resolution: &mut Value) -> Result<(), OsError> {
+    if let Some(remote_id) = resolution.get("remote_job_id").filter(|v| !v.is_null()) {
+        let Some(raw) = remote_id.as_str() else {
+            return Err(OsError::InvalidArgument(
+                "resolution.remote_job_id must be a string".into(),
+            ));
+        };
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(OsError::InvalidArgument(
+                "resolution.remote_job_id must not be blank".into(),
+            ));
+        }
+        if let Some(obj) = resolution.as_object_mut() {
+            obj.insert("remote_job_id".into(), Value::String(trimmed));
+        }
+    }
+
+    let claims_unbilled = match resolution.get("upstream_unbilled_proof") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) if n.as_i64() == Some(1) => true,
+        Some(Value::Number(n)) if n.as_i64() == Some(0) => false,
+        Some(_) => {
+            return Err(OsError::InvalidArgument(
+                "resolution.upstream_unbilled_proof must be a boolean or 0/1".into(),
+            ));
+        }
+    };
+    if claims_unbilled {
+        let has_proof = match resolution.get("proof") {
+            Some(Value::Object(map)) => !map.is_empty(),
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            _ => false,
+        };
+        if !has_proof {
+            return Err(OsError::InvalidArgument(
+                "resolution.upstream_unbilled_proof requires verifiable proof metadata in resolution.proof".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn apply_sop_approval(tx: &Transaction<'_>, payload: &Value) -> Result<(), OsError> {
@@ -399,5 +478,109 @@ impl AttentionQueue for SqliteAttentionQueue {
             .into_iter()
             .map(|item| item.into_item(false))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_resolution_requires_proof_for_unbilled_and_propagates_to_dispatch_ledger() {
+        let db = OsDb::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workspaces (id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+                 VALUES ('ws-1', 'video', '/tmp/ws-1', 'WS', 1, 1)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO job_dispatch_ledger
+                 (job_id, request_key, dispatch_epoch, pool_id, endpoint_id, endpoint_generation, driver_id, status, ambiguous_ever, created_at_ms, updated_at_ms)
+                 VALUES ('job-p1', 'rk-p1', 1, 'media', 'ep-1', 1, 'fal', 'ambiguous', 1, 10, 10),
+                        ('job-p2', 'rk-p2', 1, 'media', 'ep-1', 1, 'fal', 'ambiguous', 1, 10, 10)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO attention_queue
+                 (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+                 VALUES ('alert-p1', 'video', 'ws-1', NULL, 'ambiguous_alert', 3, 'Ambiguous 1', json_object('job_id', 'job-p1'), 'pending', 10),
+                        ('alert-p2', 'video', 'ws-1', NULL, 'ambiguous_alert', 3, 'Ambiguous 2', json_object('job_id', 'job-p2'), 'pending', 10)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Claiming upstream_unbilled_proof without proof must fail validation.
+        let err = resolve_attention_with_proof(
+            &db,
+            "alert-p1",
+            json!({"decision": "confirmed_not_billed"}),
+            None,
+            true,
+            None,
+        )
+        .expect_err("unbilled proof flag without proof payload must fail");
+        assert!(matches!(err, OsError::InvalidArgument(_)));
+
+        // Blank remote_job_id must fail validation.
+        let blank_err = resolve_attention_with_proof(
+            &db,
+            "alert-p1",
+            json!({"decision": "confirmed_succeeded"}),
+            Some("   "),
+            false,
+            None,
+        )
+        .expect_err("blank remote_job_id must fail");
+        assert!(matches!(blank_err, OsError::InvalidArgument(_)));
+
+        // Resolving with verifiable proof sets upstream_unbilled_proof=1 and resolution_proof_json via 0008 trigger.
+        resolve_attention_with_proof(
+            &db,
+            "alert-p1",
+            json!({"decision": "confirmed_not_billed"}),
+            None,
+            true,
+            Some(json!({"provider_status": "not_found", "checked_at": 123})),
+        )
+        .unwrap();
+
+        let (status1, unbilled1, proof1): (String, i64, Option<String>) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status, upstream_unbilled_proof, resolution_proof_json FROM job_dispatch_ledger WHERE job_id='job-p1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(status1, "resolved");
+        assert_eq!(unbilled1, 1);
+        assert!(proof1.as_deref().is_some_and(|p| p.contains("not_found")));
+
+        // Resolving with remote_job_id populates remote_job_id via 0008 trigger.
+        resolve_attention_with_proof(
+            &db,
+            "alert-p2",
+            json!({"decision": "confirmed_succeeded"}),
+            Some("  remote-42  "),
+            false,
+            None,
+        )
+        .unwrap();
+        let (status2, remote2, unbilled2): (String, Option<String>, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status, remote_job_id, upstream_unbilled_proof FROM job_dispatch_ledger WHERE job_id='job-p2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(status2, "resolved");
+        assert_eq!(remote2.as_deref(), Some("remote-42"));
+        assert_eq!(unbilled2, 0);
     }
 }

@@ -961,3 +961,96 @@ async fn cancellable_db_helpers_and_active_resource_lease_check() -> Result<(), 
     assert_eq!(db.thread("a")?.unwrap().title, "a");
     Ok(())
 }
+
+#[tokio::test]
+async fn write_cancellable_rolls_back_mid_flight_at_barrier_without_leaking_leases()
+-> Result<(), DbError> {
+    let db = database()?;
+    let entered = std::sync::Arc::new(Barrier::new(2));
+    let release = std::sync::Arc::new(Barrier::new(2));
+    let entered_task = std::sync::Arc::clone(&entered);
+    let release_task = std::sync::Arc::clone(&release);
+
+    let token = CancellationToken::new();
+    let db_for_task = db.clone();
+    let token_for_task = token.clone();
+    let handle = tokio::spawn(async move {
+        db_for_task
+            .write_cancellable(&token_for_task, move |tx| {
+                ResourceLease {
+                    lease_key: "lease:midflight".into(),
+                    holder_thread: "a".into(),
+                    studio_id: "s".into(),
+                    acquired_at_ms: 100,
+                    heartbeat_at_ms: 100,
+                    expires_at_ms: 200,
+                }
+                .write(tx, "")?;
+                tx.execute("UPDATE threads SET title='mid-flight' WHERE id='a'", [])?;
+                entered_task.wait();
+                release_task.wait();
+                Ok(42usize)
+            })
+            .await
+    });
+
+    // Wait until the blocking transaction has written uncommitted rows inside `f(&tx)`.
+    tokio::task::spawn_blocking(move || entered.wait())
+        .await
+        .map_err(std::io::Error::other)?;
+    token.cancel();
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .map_err(std::io::Error::other)?;
+
+    let err = handle
+        .await
+        .map_err(std::io::Error::other)?
+        .expect_err("mid-flight cancellation before commit must roll back");
+    assert!(matches!(err, DbError::Cancelled));
+    assert!(db.resource_lease("lease:midflight")?.is_none());
+    assert!(!db.has_active_resource_lease("a", 150)?);
+    assert_eq!(db.thread("a")?.unwrap().title, "a");
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_cancellable_preserves_committed_result_when_cancelled_post_commit()
+-> Result<(), DbError> {
+    let db = database()?;
+    let wakeup = db.subscribe_attention_wakeup();
+    let token = CancellationToken::new();
+    let db_for_task = db.clone();
+    let token_for_task = token.clone();
+
+    let handle = tokio::spawn(async move {
+        db_for_task
+            .write_cancellable(&token_for_task, |tx| {
+                attention("post-commit-item", 2, 50).write(tx, "")?;
+                Ok("committed-value")
+            })
+            .await
+    });
+
+    // `attention_wakeup` fires strictly AFTER `tx.commit()` has succeeded.
+    tokio::time::timeout(std::time::Duration::from_secs(2), wakeup.notified())
+        .await
+        .expect("attention wakeup must fire after tx.commit()");
+    token.cancel();
+
+    let value = handle.await.map_err(std::io::Error::other)?.expect(
+        "committed write_cancellable must return committed result even if cancelled post-commit",
+    );
+    assert_eq!(value, "committed-value");
+    assert!(db.attention_item("post-commit-item")?.is_some());
+    let _ = db.drain_attention_outbox()?;
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "reentrant OsDb call")]
+fn with_conn_rejects_reentrant_call_on_same_instance() {
+    let db = database().unwrap();
+    let _ = db.with_conn(|_| db.with_conn(|_| Ok(())));
+}
