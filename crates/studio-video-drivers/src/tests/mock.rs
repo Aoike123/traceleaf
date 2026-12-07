@@ -185,6 +185,7 @@ pub(super) fn config() -> HttpConfig {
         request_timeout: Duration::from_secs(3),
         poll_timeout: Duration::from_secs(3),
         max_poll_attempts: 5,
+        allow_local_test_endpoint: true,
         ..HttpConfig::default()
     }
 }

@@ -565,3 +565,74 @@ async fn minimax_images_hex_speech_and_async_speech_files() {
     assert_eq!(seen[2].json()["audio_setting"]["audio_sample_rate"], 24000);
     assert_eq!(seen[3].path, "/v1/query/t2a_async_query_v2?task_id=t1");
 }
+
+#[tokio::test]
+async fn custom_driver_validates_and_strips_config_rules() {
+    let mock = Mock::start(vec![Reply::Json(json!({"job_id":"c1"}))]).await;
+    let http = mock.client();
+
+    // Invalid config rules fail closed with zero HTTP requests.
+    let bad = driver("custom")
+        .submit(
+            &http,
+            &req(
+                Operation::Image,
+                None,
+                json!({
+                    "prompt": "sunlit",
+                    "options": { "allowPrivateHttp": "not-bool" }
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad, DriverError::Permanent { .. }), "{bad:?}");
+
+    let bad_hdr = driver("custom")
+        .submit(
+            &http,
+            &req(
+                Operation::Image,
+                None,
+                json!({
+                    "prompt": "sunlit",
+                    "options": { "customHeaders": { "host": "evil.invalid" } }
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bad_hdr, DriverError::Permanent { .. }),
+        "{bad_hdr:?}"
+    );
+
+    // Valid config rules are stripped from wire payload and transforms from options apply.
+    let r = driver("custom")
+        .submit(
+            &http,
+            &req(
+                Operation::Image,
+                None,
+                json!({
+                    "prompt": "sunlit",
+                    "options": {
+                        "allowPrivateHttp": true,
+                        "allowNoKey": false,
+                        "base": "http://127.0.0.1:18982",
+                        "customHeaders": { "x-custom": "ok" },
+                        "quality": "hd"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.remote_job_id.as_deref(), Some("c1"));
+    let seen = mock.received().await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].json(),
+        json!({"tool":"generate_image","arguments":{"prompt":"sunlit","quality":"hd"}})
+    );
+}

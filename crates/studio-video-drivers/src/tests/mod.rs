@@ -190,4 +190,20 @@ fn extensible_media_driver_registry_supports_ninth_custom_driver() {
         ninth.default_base_url(Operation::Video),
         "https://api.luma.invalid/v1"
     );
+    assert_eq!(
+        ninth.descriptor().voice_timbre_capability(),
+        VoiceTimbreCapability::Unsupported
+    );
+    assert_eq!(
+        driver("openrouter").descriptor().voice_timbre_capability(),
+        VoiceTimbreCapability::PresetVoice {
+            default_preset: "alloy"
+        }
+    );
+    assert_eq!(
+        driver("openai-compatible")
+            .descriptor()
+            .voice_timbre_capability(),
+        VoiceTimbreCapability::ManagedVoice
+    );
 }

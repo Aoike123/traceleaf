@@ -1,7 +1,12 @@
 //! A client belongs to one provider account and one origin. Only the initial POST
 //! can return a pre-write retry. Every GET for an accepted job carries its ID.
 use crate::types::{DriverError, MediaDriverResult, RemoteJob};
-use os_core::RedactionDfa;
+use os_core::{
+    OsError, RedactionDfa,
+    net::{
+        OutboundPolicy, ValidatedTarget, parse_outbound_url, validate_ip, validate_outbound_url,
+    },
+};
 use reqwest::{
     Client, Method, RequestBuilder, Url,
     header::{HeaderName, HeaderValue},
@@ -90,6 +95,7 @@ pub struct HttpConfig {
     pub max_poll_attempts: usize,
     pub max_response_bytes: usize,
     pub allow_private_http: bool,
+    pub allow_local_test_endpoint: bool,
 }
 
 impl Default for HttpConfig {
@@ -102,6 +108,7 @@ impl Default for HttpConfig {
             max_poll_attempts: 120,
             max_response_bytes: 32 * 1024 * 1024,
             allow_private_http: false,
+            allow_local_test_endpoint: false,
         }
     }
 }
@@ -145,6 +152,7 @@ pub struct HttpClient {
     client: Client,
     credentials: Credentials,
     config: HttpConfig,
+    dns_pinned: bool,
     pub(crate) provider: ProviderSettings,
 }
 
@@ -218,60 +226,111 @@ fn validate_http_config(config: &HttpConfig) -> Result<(), DriverError> {
     Ok(())
 }
 
-fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        other => other,
+fn map_outbound_err(err: OsError, is_download: bool) -> DriverError {
+    match err {
+        OsError::Unauthorized(msg) | OsError::InvalidArgument(msg) => DriverError::permanent(msg),
+        OsError::Storage(msg) => {
+            if is_download {
+                DriverError::ambiguous(msg, None)
+            } else {
+                DriverError::Retryable { message: msg }
+            }
+        }
+        other => DriverError::permanent(other.to_string()),
     }
 }
 
-fn is_disallowed_ip(ip: IpAddr) -> bool {
-    match normalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
+fn is_localhost_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
 }
 
-fn validate_origin_url(
+fn check_url_syntax_and_scheme(
     raw: &str,
     allow_query: bool,
-    config: &HttpConfig,
+    policy: OutboundPolicy,
     invalid_msg: &str,
     insecure_msg: &str,
-) -> Result<(Url, bool), DriverError> {
+) -> Result<(Url, os_core::net::ParsedOutboundUrl, Option<IpAddr>, bool), DriverError> {
     let url = Url::parse(raw).map_err(|_| DriverError::permanent(invalid_msg))?;
-    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
-    let ip = host.parse::<IpAddr>().ok().map(normalize_ip);
-    if ip.is_some_and(is_disallowed_ip) {
-        return Err(DriverError::permanent(insecure_msg));
-    }
-    let loopback = host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|v| v.is_loopback());
-    let private = match ip {
-        Some(IpAddr::V4(v)) => v.is_private(),
-        Some(IpAddr::V6(v)) => v.is_unique_local(),
-        None => host.ends_with(".local") || !host.contains('.'),
-    };
-    if host.is_empty()
-        || !url.username().is_empty()
+    if !url.username().is_empty()
         || url.password().is_some()
         || (!allow_query && url.query().is_some())
         || url.fragment().is_some()
-        || !(url.scheme() == "https"
-            || url.scheme() == "http" && (loopback || config.allow_private_http && private))
     {
         return Err(DriverError::permanent(insecure_msg));
     }
-    Ok((url, loopback))
+    let parsed = parse_outbound_url(raw).map_err(|_| DriverError::permanent(invalid_msg))?;
+    let ip = parsed.host.parse::<IpAddr>().ok();
+    let loopback = is_localhost_host(&parsed.host) || ip.is_some_and(|v| v.is_loopback());
+
+    match policy {
+        OutboundPolicy::AssetCdnDownload => {
+            if parsed.scheme != "https" || loopback {
+                return Err(DriverError::permanent(insecure_msg));
+            }
+        }
+        OutboundPolicy::TrustedProviderApi {
+            allow_local_test_endpoint,
+        } => {
+            if loopback && !allow_local_test_endpoint {
+                return Err(DriverError::permanent(insecure_msg));
+            }
+            let scheme_ok = parsed.scheme == "https"
+                || (parsed.scheme == "http" && loopback && allow_local_test_endpoint);
+            if !scheme_ok {
+                return Err(DriverError::permanent(insecure_msg));
+            }
+        }
+    }
+
+    if let Some(ip_addr) = ip {
+        validate_ip(ip_addr, policy).map_err(|_| DriverError::permanent(insecure_msg))?;
+    }
+
+    Ok((url, parsed, ip, loopback))
+}
+
+async fn resolve_and_pin_target(
+    raw: &str,
+    allow_query: bool,
+    policy: OutboundPolicy,
+    invalid_msg: &str,
+    insecure_msg: &str,
+) -> Result<(Url, ValidatedTarget, bool), DriverError> {
+    let is_download = matches!(policy, OutboundPolicy::AssetCdnDownload);
+    let (url, _, _, _) =
+        check_url_syntax_and_scheme(raw, allow_query, policy, invalid_msg, insecure_msg)?;
+    let target = validate_outbound_url(raw, policy)
+        .await
+        .map_err(|err| map_outbound_err(err, is_download))?;
+    let all_loopback =
+        !target.addrs.is_empty() && target.addrs.iter().all(|a| a.ip().is_loopback());
+
+    match policy {
+        OutboundPolicy::AssetCdnDownload => {
+            if url.scheme() != "https" || all_loopback {
+                return Err(DriverError::permanent(insecure_msg));
+            }
+        }
+        OutboundPolicy::TrustedProviderApi {
+            allow_local_test_endpoint,
+        } => {
+            let scheme_ok = url.scheme() == "https"
+                || (url.scheme() == "http" && allow_local_test_endpoint && all_loopback);
+            if !scheme_ok {
+                return Err(DriverError::permanent(insecure_msg));
+            }
+        }
+    }
+
+    Ok((url, target, all_loopback))
 }
 
 fn build_reqwest_client(
     builder: reqwest::ClientBuilder,
     config: &HttpConfig,
     loopback: bool,
+    pin: Option<&ValidatedTarget>,
     init_err_msg: &str,
 ) -> Result<Client, DriverError> {
     let mut builder = builder
@@ -279,6 +338,11 @@ fn build_reqwest_client(
         .timeout(config.request_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
+    if let Some(target) = pin
+        && !target.addrs.is_empty()
+    {
+        builder = builder.resolve_to_addrs(&target.host, &target.addrs);
+    }
     if loopback {
         builder = builder.no_proxy();
     }
@@ -306,24 +370,32 @@ impl HttpClient {
         Self::with_builder(base_url, credentials, config, Client::builder())
     }
 
-    pub(crate) fn with_builder(
+    /// Validates, resolves DNS once, pins resolved addresses, and constructs an [`HttpClient`].
+    ///
+    /// # Errors
+    /// Returns [`DriverError`] if `base_url` fails `TrustedProviderApi` validation or DNS resolution.
+    pub async fn new_async(
         base_url: &str,
         credentials: Credentials,
         config: HttpConfig,
-        builder: reqwest::ClientBuilder,
     ) -> Result<Self, DriverError> {
         validate_http_config(&config)?;
-        let (base, loopback) = validate_origin_url(
+        let policy = OutboundPolicy::TrustedProviderApi {
+            allow_local_test_endpoint: config.allow_local_test_endpoint,
+        };
+        let (base, target, loopback) = resolve_and_pin_target(
             base_url,
             false,
-            &config,
+            policy,
             "invalid provider base URL",
             "invalid or insecure provider base URL",
-        )?;
+        )
+        .await?;
         let client = build_reqwest_client(
-            builder,
+            Client::builder(),
             &config,
             loopback,
+            Some(&target),
             "could not initialize HTTP client",
         )?;
         Ok(Self {
@@ -331,6 +403,41 @@ impl HttpClient {
             client,
             credentials,
             config,
+            dns_pinned: true,
+            provider: ProviderSettings::default(),
+        })
+    }
+
+    pub(crate) fn with_builder(
+        base_url: &str,
+        credentials: Credentials,
+        config: HttpConfig,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, DriverError> {
+        validate_http_config(&config)?;
+        let policy = OutboundPolicy::TrustedProviderApi {
+            allow_local_test_endpoint: config.allow_local_test_endpoint,
+        };
+        let (base, _, ip, loopback) = check_url_syntax_and_scheme(
+            base_url,
+            false,
+            policy,
+            "invalid provider base URL",
+            "invalid or insecure provider base URL",
+        )?;
+        let client = build_reqwest_client(
+            builder,
+            &config,
+            loopback,
+            None,
+            "could not initialize HTTP client",
+        )?;
+        Ok(Self {
+            base,
+            client,
+            credentials,
+            config,
+            dns_pinned: ip.is_some(),
             provider: ProviderSettings::default(),
         })
     }
@@ -472,7 +579,34 @@ impl HttpClient {
         let request = request
             .build()
             .map_err(|_| DriverError::permanent("invalid HTTP request"))?;
-        let mut response = self.client.execute(request).await.map_err(|e| {
+        let mut response = if self.dns_pinned {
+            self.client.execute(request).await
+        } else {
+            let policy = OutboundPolicy::TrustedProviderApi {
+                allow_local_test_endpoint: self.config.allow_local_test_endpoint,
+            };
+            let (_, target, loopback) = resolve_and_pin_target(
+                self.base.as_str(),
+                false,
+                policy,
+                "invalid provider base URL",
+                "invalid or insecure provider base URL",
+            )
+            .await
+            .map_err(|err| match phase {
+                Phase::Submit => err,
+                Phase::Poll(id) => err.with_job(id),
+            })?;
+            let pinned_client = build_reqwest_client(
+                Client::builder(),
+                &self.config,
+                loopback,
+                Some(&target),
+                "could not initialize HTTP client",
+            )?;
+            pinned_client.execute(request).await
+        }
+        .map_err(|e| {
             if matches!(phase, Phase::Submit) && e.is_connect() && !e.is_timeout() {
                 DriverError::Retryable {
                     message: "connection failed before dispatch".into(),
@@ -563,7 +697,7 @@ impl HttpClient {
         credentials: Credentials,
         config: HttpConfig,
     ) -> Result<(u16, String), DriverError> {
-        let http = Self::new(base_url, credentials, config)?;
+        let http = Self::new_async(base_url, credentials, config).await?;
         let request = http
             .request(Method::GET, http.base.clone(), Auth::Bearer)?
             .build()
@@ -581,28 +715,11 @@ impl HttpClient {
         Ok((status, ok_msg))
     }
 
-    /// Downloads an asset from a validated remote URL using SSRF protections and bounded size.
-    ///
-    /// # Errors
-    /// Returns [`DriverError`] if `url` is unsafe, exceeds `max_response_bytes`, or fails transfer.
-    pub async fn download_asset_url(
-        url: &str,
+    async fn download_with_client(
+        client: &Client,
+        parsed: Url,
         config: &HttpConfig,
     ) -> Result<(Option<String>, Vec<u8>), DriverError> {
-        validate_http_config(config)?;
-        let (parsed, loopback) = validate_origin_url(
-            url,
-            true,
-            config,
-            "invalid asset download URL",
-            "invalid or insecure asset download URL",
-        )?;
-        let client = build_reqwest_client(
-            Client::builder(),
-            config,
-            loopback,
-            "could not initialize download HTTP client",
-        )?;
         let mut response = client
             .get(parsed)
             .send()
@@ -627,6 +744,37 @@ impl HttpClient {
         }
         Ok((mime, bytes))
     }
+
+    /// Downloads an asset from a validated remote URL using SSRF protections and bounded size.
+    ///
+    /// Strictly enforces [`OutboundPolicy::AssetCdnDownload`] (denies loopback, RFC1918,
+    /// link-local, CG-NAT, ULA, and non-HTTPS schemes) and pins resolved DNS addresses
+    /// at the socket layer.
+    ///
+    /// # Errors
+    /// Returns [`DriverError`] if `url` is unsafe, exceeds `max_response_bytes`, or fails transfer.
+    pub async fn download_asset_url(
+        url: &str,
+        config: &HttpConfig,
+    ) -> Result<(Option<String>, Vec<u8>), DriverError> {
+        validate_http_config(config)?;
+        let (parsed, target, loopback) = resolve_and_pin_target(
+            url,
+            true,
+            OutboundPolicy::AssetCdnDownload,
+            "invalid asset download URL",
+            "invalid or insecure asset download URL",
+        )
+        .await?;
+        let client = build_reqwest_client(
+            Client::builder(),
+            config,
+            loopback,
+            Some(&target),
+            "could not initialize download HTTP client",
+        )?;
+        Self::download_with_client(&client, parsed, config).await
+    }
 }
 
 #[cfg(test)]
@@ -650,11 +798,19 @@ mod tests {
 
     #[tokio::test]
     async fn probe_endpoint_handles_reachable_status_and_redacts_transport_errors() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf).await;
             let _ = stream
@@ -663,16 +819,37 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{}", addr.port());
-        let (status, msg) = HttpClient::probe_endpoint(
+
+        // Production default denies loopback before TCP connect.
+        let blocked = HttpClient::probe_endpoint(
             &url,
             Credentials::bearer(Zeroizing::new("secret-token".into())),
             HttpConfig::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(blocked, DriverError::Permanent { .. }),
+            "{blocked:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Explicit local test opt-in allows loopback probe.
+        let local_cfg = HttpConfig {
+            allow_local_test_endpoint: true,
+            ..HttpConfig::default()
+        };
+        let (status, msg) = HttpClient::probe_endpoint(
+            &url,
+            Credentials::bearer(Zeroizing::new("secret-token".into())),
+            local_cfg.clone(),
         )
         .await
         .unwrap();
         assert_eq!(status, 200);
         assert_eq!(msg, "HTTP 200 reachable");
         server.await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
@@ -681,7 +858,7 @@ mod tests {
         let err = HttpClient::probe_endpoint(
             &closed_url,
             Credentials::bearer(Zeroizing::new("secret-token".into())),
-            HttpConfig::default(),
+            local_cfg,
         )
         .await
         .unwrap_err();
@@ -691,17 +868,45 @@ mod tests {
 
     #[tokio::test]
     async fn download_asset_url_enforces_ssrf_and_maps_post_submit_failures_to_ambiguous() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let cfg = HttpConfig {
-            allow_private_http: false,
+            allow_private_http: true,
+            allow_local_test_endpoint: true,
             max_response_bytes: 16,
             ..HttpConfig::default()
         };
 
+        // Even with allow_local_test_endpoint + allow_private_http, AssetCdnDownload strictly denies
+        // loopback, RFC1918, link-local, CG-NAT, ULA, and non-HTTPS schemes before TCP connect.
+        let canary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary_listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_srv = canary_hits.clone();
+        let canary_server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = canary_listener.accept().await {
+                canary_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let loopback_http = format!("http://127.0.0.1:{}/ssrf.png", canary_addr.port());
+        let loopback_https = format!("https://127.0.0.1:{}/ssrf.png", canary_addr.port());
+        let localhost_https = format!("https://localhost:{}/ssrf.png", canary_addr.port());
         for unsafe_url in [
+            loopback_http.as_str(),
+            loopback_https.as_str(),
+            localhost_https.as_str(),
             "ftp://cdn.example/a.png",
             "http://public.example/a.png",
             "http://10.0.0.1/a.png",
+            "https://10.0.0.1/a.png",
+            "https://100.64.0.1/a.png",
+            "https://[fc00::1]/a.png",
+            "https://[::1]/a.png",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/latest/meta-data",
             "https://[::ffff:169.254.169.254]/latest/meta-data",
@@ -717,6 +922,8 @@ mod tests {
             );
             assert!(!err.can_retry_across_accounts());
         }
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+        canary_server.abort();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -734,17 +941,33 @@ mod tests {
             }
         });
 
+        let client = build_reqwest_client(
+            Client::builder(),
+            &cfg,
+            true,
+            None,
+            "could not initialize test client",
+        )
+        .unwrap();
         let base = format!("http://127.0.0.1:{}", addr.port());
-        let (mime, bytes) = HttpClient::download_asset_url(&format!("{base}/ok.png?token=1"), &cfg)
-            .await
-            .unwrap();
+        let (mime, bytes) = HttpClient::download_with_client(
+            &client,
+            Url::parse(&format!("{base}/ok.png?token=1")).unwrap(),
+            &cfg,
+        )
+        .await
+        .unwrap();
         assert_eq!(mime.as_deref(), Some("image/png"));
         assert_eq!(bytes, b"PNG!");
 
         for path in ["/err.png", "/empty.png", "/oversize.png"] {
-            let err = HttpClient::download_asset_url(&format!("{base}{path}"), &cfg)
-                .await
-                .unwrap_err();
+            let err = HttpClient::download_with_client(
+                &client,
+                Url::parse(&format!("{base}{path}")).unwrap(),
+                &cfg,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -763,8 +986,9 @@ mod tests {
         let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
-        let err = HttpClient::download_asset_url(
-            &format!("http://127.0.0.1:{}/down.png", closed_addr.port()),
+        let err = HttpClient::download_with_client(
+            &client,
+            Url::parse(&format!("http://127.0.0.1:{}/down.png", closed_addr.port())).unwrap(),
             &cfg,
         )
         .await

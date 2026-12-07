@@ -5,6 +5,17 @@ use thiserror::Error;
 
 pub type DriverCapabilities = BTreeMap<String, Vec<String>>;
 
+/// Declarative voice/timbre synthesis capability derived from a [`DriverDescriptor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceTimbreCapability {
+    /// Driver requires a managed voice reference payload (`{"kind": "managed-voice", ...}`).
+    ManagedVoice,
+    /// Driver accepts preset voice identifiers with an optional default preset name.
+    PresetVoice { default_preset: &'static str },
+    /// Driver does not declare speech synthesis capability.
+    Unsupported,
+}
+
 /// Wire representation of the worker's `summarizeDriver`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverDescriptor {
@@ -18,6 +29,30 @@ pub struct DriverDescriptor {
     pub default_models: BTreeMap<String, Vec<String>>,
     pub supports_managed_voice: bool,
     pub inline_assets: bool,
+}
+
+impl DriverDescriptor {
+    /// Returns the declarative voice/timbre synthesis capability for this driver.
+    #[must_use]
+    pub fn voice_timbre_capability(&self) -> VoiceTimbreCapability {
+        let supports_speech = self.supports.contains_key(Operation::Speech.tool())
+            || self
+                .categories
+                .iter()
+                .any(|c| c == Operation::Speech.tool())
+            || self
+                .default_models
+                .contains_key(Operation::Speech.category());
+        if self.supports_managed_voice {
+            VoiceTimbreCapability::ManagedVoice
+        } else if supports_speech {
+            VoiceTimbreCapability::PresetVoice {
+                default_preset: "alloy",
+            }
+        } else {
+            VoiceTimbreCapability::Unsupported
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 //! Host-owned render history and output reservations shared by all video sessions.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicU64, Ordering},
@@ -10,10 +10,13 @@ use std::time::Duration;
 
 use os_studio_sdk::{StudioError, StudioSessionCtx, ToolResult};
 use serde_json::{Value, json};
+use studio_video::tools::path_guard::RegisteredProjectRoots;
+use studio_video::tools::{is_within_normalized, resolve_canonical_path};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::RenderStatusEnvelope;
+use crate::runner::{RenderCommitGate, RenderCommitOutcome};
 use crate::{
     RenderGate, RenderJobRecord, RenderJobSpec, RenderJobStatus, VideoWorkerConfig, runner, tools,
 };
@@ -36,6 +39,7 @@ struct JobIndex {
 struct JobControl {
     cancel: CancellationToken,
     done: Arc<Notify>,
+    commit_gate: RenderCommitGate,
 }
 
 enum RenderEnd {
@@ -143,7 +147,9 @@ impl RenderJobs {
         self.stop.send_replace(true);
         let controls: Vec<JobControl> = lock_recover(&self.controls).values().cloned().collect();
         for control in controls {
-            control.cancel.cancel();
+            if control.commit_gate.try_cancel() != RenderCommitOutcome::Committed {
+                control.cancel.cancel();
+            }
         }
         let _ = tokio::time::timeout(Duration::from_secs(30), self.stop.closed()).await;
     }
@@ -173,7 +179,9 @@ impl RenderJobs {
                     StudioError::Message(format!("render job has no cancellation handle: {job_id}"))
                 })?
         };
-        control.cancel.cancel();
+        if control.commit_gate.try_cancel() != RenderCommitOutcome::Committed {
+            control.cancel.cancel();
+        }
         let wait = async {
             loop {
                 let notified = control.done.notified();
@@ -200,6 +208,7 @@ impl RenderJobs {
         &self,
         config: &VideoWorkerConfig,
         gate: &Arc<RenderGate>,
+        roots: &RegisteredProjectRoots,
         ctx: &StudioSessionCtx,
         args: &Value,
     ) -> Result<ToolResult, StudioError> {
@@ -240,15 +249,32 @@ impl RenderJobs {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(&config.data_dir)
         };
+        let canonical_data_dir = resolve_canonical_path(&data_dir).map_err(super::native::error)?;
         let format = tools::export_format(args).map_err(StudioError::Validation)?;
-        let staging_output_path = data_dir
-            .join("render-staging")
-            .join(format!("{id}.tmp.{format}"));
-        if staging_output_path.starts_with(&output.real_root) {
-            return Err(StudioError::Validation(
-                "render staging must live outside the user project root".into(),
-            ));
+        let render_staging_root = canonical_data_dir.join("render-staging");
+        let job_staging_dir = render_staging_root.join(&id);
+        let staging_output_path = job_staging_dir.join(format!("{id}.tmp.{format}"));
+
+        // Validate data_dir and per-job staging path against canonical physical paths
+        // of ALL registered workspace roots (plus current session root).
+        {
+            let registered = roots.read();
+            for protected_root in std::iter::once(&output.real_root).chain(registered.iter()) {
+                let canonical_root =
+                    resolve_canonical_path(protected_root).map_err(super::native::error)?;
+                if is_within_normalized(&canonical_root, &canonical_data_dir)
+                    || is_within_normalized(&canonical_data_dir, &canonical_root)
+                    || is_within_normalized(&canonical_root, &staging_output_path)
+                    || is_within_normalized(&staging_output_path, &canonical_root)
+                {
+                    return Err(StudioError::Validation(
+                        "render staging must live outside all registered workspace roots".into(),
+                    ));
+                }
+            }
         }
+
+        ensure_private_staging_dir(&render_staging_root, &job_staging_dir)?;
         let spec = RenderJobSpec {
             protocol_version: crate::protocol::RENDER_PROTOCOL_VERSION,
             job_id: Some(id.clone()),
@@ -271,6 +297,7 @@ impl RenderJobs {
         let recorder = lock_checked(&self.recorder, "recorder")?.clone();
         let token = CancellationToken::new();
         let done = Arc::new(Notify::new());
+        let commit_gate = RenderCommitGate::new();
         let (initial, ready, waiting, initial_stats) = {
             let mut records = lock_checked(&self.records, "records")?;
             let mut index = lock_checked(&self.index, "index")?;
@@ -324,6 +351,7 @@ impl RenderJobs {
                 JobControl {
                     cancel: token.clone(),
                     done: done.clone(),
+                    commit_gate: commit_gate.clone(),
                 },
             );
             prune_locked(&mut records, &mut index);
@@ -338,13 +366,16 @@ impl RenderJobs {
         let cancel = token;
         let initial_for_task = initial.clone();
         let output_key_for_task = output_key;
+        let job_staging_dir_for_task = job_staging_dir;
         let job_id = id;
         let render = tokio::spawn(async move {
             let permit = match waiting {
                 Some(slot) => tokio::select! {
                     biased;
                     _ = stop.changed() => {
-                        cancel.cancel();
+                        if commit_gate.try_cancel() != RenderCommitOutcome::Committed {
+                            cancel.cancel();
+                        }
                         None
                     }
                     _ = cancel.cancelled() => None,
@@ -360,26 +391,36 @@ impl RenderJobs {
                         job.started_at_ms.get_or_insert_with(now_ms);
                     }
                 }
-                if cancel.is_cancelled() {
+                if commit_gate.state() == RenderCommitOutcome::Cancelled || cancel.is_cancelled() {
+                    let _ = commit_gate.try_cancel();
                     RenderEnd::Cancelled
                 } else {
-                    match tokio::time::timeout(render_timeout, runner.run(&spec, &cancel)).await {
+                    match tokio::time::timeout(
+                        render_timeout,
+                        runner.run_with_commit_gate(&spec, &cancel, &commit_gate),
+                    )
+                    .await
+                    {
                         Ok(Ok(path)) => {
-                            if cancel.is_cancelled() {
-                                RenderEnd::Cancelled
-                            } else {
+                            if commit_gate.state() == RenderCommitOutcome::Committed {
                                 RenderEnd::Completed(path)
+                            } else {
+                                RenderEnd::Cancelled
                             }
                         }
                         Ok(Err(error)) => {
-                            if cancel.is_cancelled() {
+                            if commit_gate.state() == RenderCommitOutcome::Cancelled
+                                || cancel.is_cancelled()
+                            {
                                 RenderEnd::Cancelled
                             } else {
                                 RenderEnd::Failed(error)
                             }
                         }
                         Err(_) => {
-                            cancel.cancel();
+                            if commit_gate.try_cancel() != RenderCommitOutcome::Committed {
+                                cancel.cancel();
+                            }
                             RenderEnd::Failed(format!(
                                 "render timed out after {} seconds",
                                 render_timeout.as_secs()
@@ -427,6 +468,8 @@ impl RenderJobs {
                     {
                         let _ = std::fs::remove_file(staging);
                     }
+                    // Best-effort removal only when empty so test sidecars are not clobbered.
+                    let _ = std::fs::remove_dir(&job_staging_dir_for_task);
                     job.clone()
                 } else {
                     drop(permit);
@@ -466,6 +509,52 @@ impl RenderJobs {
             content: vec![json!({"job":job, "stats":stats})],
             workspace_released: false,
         })
+    }
+}
+
+fn ensure_private_staging_dir(
+    render_staging_root: &Path,
+    job_staging_dir: &Path,
+) -> Result<(), StudioError> {
+    std::fs::create_dir_all(render_staging_root).map_err(|err| {
+        StudioError::Message(format!(
+            "cannot create render staging root {}: {err}",
+            render_staging_root.display()
+        ))
+    })?;
+    let root_meta = std::fs::symlink_metadata(render_staging_root).map_err(|err| {
+        StudioError::Message(format!(
+            "stat render staging root {}: {err}",
+            render_staging_root.display()
+        ))
+    })?;
+    if os_core::path_guard::is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+        return Err(StudioError::Validation(format!(
+            "render staging root is unsafe or not a directory: {}",
+            render_staging_root.display()
+        )));
+    }
+    match std::fs::create_dir(job_staging_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(job_staging_dir).map_err(|e| {
+                StudioError::Message(format!(
+                    "stat per-job render staging directory {}: {e}",
+                    job_staging_dir.display()
+                ))
+            })?;
+            if os_core::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(StudioError::Validation(format!(
+                    "per-job render staging directory is unsafe: {}",
+                    job_staging_dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(StudioError::Message(format!(
+            "cannot create per-job render staging directory {}: {err}",
+            job_staging_dir.display()
+        ))),
     }
 }
 
@@ -555,6 +644,7 @@ mod tests {
             .export(
                 &cfg,
                 &gate,
+                &RegisteredProjectRoots::default(),
                 &ctx,
                 &json!({"job_id": "j1", "output_rel_path": "out/a.mp4"}),
             )
@@ -590,10 +680,12 @@ mod tests {
         let gate = RenderGate::new(1);
         let ctx = test_ctx(root.clone());
 
+        let roots = RegisteredProjectRoots::default();
         let first = jobs
             .export(
                 &cfg,
                 &gate,
+                &roots,
                 &ctx,
                 &json!({"job_id": "job_running", "output_rel_path": "out/one.mp4", "wait": false}),
             )
@@ -606,6 +698,7 @@ mod tests {
             .export(
                 &cfg,
                 &gate,
+                &roots,
                 &ctx,
                 &json!({"job_id": "job_queued", "output_rel_path": "out/two.mp4", "wait": false}),
             )
@@ -624,6 +717,7 @@ mod tests {
             .export(
                 &cfg,
                 &gate,
+                &roots,
                 &ctx,
                 &json!({"job_id": "job_queued_2", "output_rel_path": "out/two.mp4", "wait": false}),
             )
@@ -659,6 +753,7 @@ mod tests {
             .export(
                 &cfg,
                 &gate,
+                &RegisteredProjectRoots::default(),
                 &ctx,
                 &json!({"job_id": "after_shutdown", "output_rel_path": "out/a.mp4"}),
             )

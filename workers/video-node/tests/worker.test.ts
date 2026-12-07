@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseComposition } from '../nodes/composition/shared/document.ts';
 import {
   assertPathWithinRoot,
+  openVerifiedRegularFile,
   PathGuardError,
   resolveSafeWorkspacePath,
 } from '../src/path-guard.ts';
@@ -250,6 +251,7 @@ test('Gate 4: path guard accepts in-root paths and blocks traversal, NUL, UNC, a
     assert.equal(safe.relPath, 'exports/final.mp4');
 
     assert.throws(() => assertPathWithinRoot(tmp, '../escape.txt'), PathGuardError);
+    assert.throws(() => assertPathWithinRoot(tmp, 'out/../out/final.mp4'), PathGuardError);
     assert.throws(() => assertPathWithinRoot(tmp, 'bad\0file.txt'), PathGuardError);
     assert.throws(() => assertPathWithinRoot(tmp, '\\\\server\\share\\file.mp4'), PathGuardError);
     assert.throws(() => resolveSafeWorkspacePath(tmp, '.meridian/state.mp4'), PathGuardError);
@@ -293,6 +295,23 @@ test('protocol_version, request validation, and staging parsing follow the Rust 
   assert.ok(valid.staging_output_path?.endsWith('job_1.mp4.tmp'));
 });
 
+const MP4_INPUTPROPS = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x18]),
+  Buffer.from('ftypmp42'),
+  Buffer.from([0x00, 0x00, 0x00, 0x00]),
+  Buffer.from('mp42isom-inputprops'),
+]);
+const WEBM_FIXTURE = Buffer.concat([
+  Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01]),
+  Buffer.from('webm'),
+]);
+const MP4_STAGED = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x18]),
+  Buffer.from('ftypmp42'),
+  Buffer.from([0x00, 0x00, 0x00, 0x00]),
+  Buffer.from('mp42isom-staged'),
+]);
+
 test('createRemotionExecutor passes { composition: doc } as inputProps to selectComposition and renderMedia', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-inputprops-'));
   try {
@@ -321,7 +340,7 @@ test('createRemotionExecutor passes { composition: doc } as inputProps to select
         },
         renderMedia: async (opts) => {
           rendered = opts as unknown as Record<string, unknown>;
-          fs.writeFileSync(opts.outputLocation, Buffer.from('ftypmp42-inputprops'));
+          fs.writeFileSync(opts.outputLocation, MP4_INPUTPROPS);
         },
       }),
     });
@@ -343,7 +362,7 @@ test('createRemotionExecutor passes { composition: doc } as inputProps to select
     assert.equal(selectedProps.composition.name, 'Main');
     assert.equal(selectedProps.composition.duration, 5);
     assert.deepEqual(renderedProps, selectedProps);
-    assert.equal(fs.readFileSync(path.join(tmp, 'out', 'main.mp4'), 'utf8'), 'ftypmp42-inputprops');
+    assert.deepEqual(fs.readFileSync(path.join(tmp, 'out', 'main.mp4')), MP4_INPUTPROPS);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -374,7 +393,7 @@ test('one-shot document export applies dimensions and fractional fps to both ren
           assert.deepEqual(args.composition, { id: 'Main', ...options, durationInFrames: 120 });
           assert.equal(args.codec, 'vp8');
           assert.equal(path.extname(args.outputLocation), '.webm');
-          fs.writeFileSync(args.outputLocation, 'webm fixture');
+          fs.writeFileSync(args.outputLocation, WEBM_FIXTURE);
         },
       }),
     });
@@ -411,7 +430,7 @@ test('container defaults, codec selection and invalid render parameters', () => 
 test('runOneShotExport renders into staging_output_path and returns that path with protocol_version', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-staging-'));
   const ws = path.join(base, 'ws');
-  const staging = path.join(base, '.meridian', 'render-staging', 'job_stage.mp4.tmp');
+  const staging = path.join(base, '.meridian', 'render-staging', 'job_stage', 'job_stage.mp4.tmp');
   fs.mkdirSync(ws, { recursive: true });
   try {
     createPrebuiltBundleDir(ws);
@@ -429,7 +448,7 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
           assert.equal(path.extname(outputLocation), '.mov');
           assert.equal(codec, 'prores');
           assert.deepEqual(composition, { id: 'dist-bundle', width: 640, height: 720, fps: 24, durationInFrames: 24 });
-          fs.writeFileSync(outputLocation, Buffer.from('ftypmp42-staged'));
+          fs.writeFileSync(outputLocation, MP4_STAGED);
         },
       }),
     });
@@ -453,7 +472,7 @@ test('runOneShotExport renders into staging_output_path and returns that path wi
     const stat = fs.lstatSync(staging);
     assert.equal(stat.isFile(), true);
     assert.equal(stat.isSymbolicLink(), false);
-    assert.equal(fs.readFileSync(staging, 'utf8'), 'ftypmp42-staged');
+    assert.deepEqual(fs.readFileSync(staging), MP4_STAGED);
     assert.equal(fs.existsSync(path.join(ws, 'out', 'final.mp4')), false);
     assert.equal(fs.existsSync(path.join(ws, 'out')), false);
     assert.equal(fs.readdirSync(ws).includes('.meridian'), false);
@@ -466,7 +485,7 @@ test('runOneShotExport rejects a symlinked staging leaf without writing the work
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-staging-link-'));
   const ws = path.join(base, 'ws');
   const outside = path.join(base, 'outside');
-  const staging = path.join(base, 'staging', 'linked.mp4.tmp');
+  const staging = path.join(base, 'staging', 'job_link', 'linked.mp4.tmp');
   fs.mkdirSync(ws, { recursive: true });
   fs.mkdirSync(path.dirname(staging), { recursive: true });
   fs.mkdirSync(outside, { recursive: true });
@@ -497,7 +516,7 @@ test('runOneShotExport rejects a symlinked staging leaf without writing the work
 test('one-shot runner subprocess exits cleanly with a single protocol_version 1 line', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-cli-'));
   const ws = path.join(base, 'ws');
-  const staging = path.join(base, 'staging', 'cli.mp4.tmp');
+  const staging = path.join(base, 'staging', 'ren_cli_stage', 'cli.mp4.tmp');
   fs.mkdirSync(ws, { recursive: true });
   try {
     createPrebuiltBundleDir(ws);
@@ -525,7 +544,8 @@ test('one-shot runner subprocess exits cleanly with a single protocol_version 1 
         '            return { id, width: 1920, height: 1080, fps: 30, durationInFrames: 90, inputProps };',
         '          }',
         '          export async function renderMedia({ outputLocation }) {',
-        "            fs.writeFileSync(outputLocation, 'ftypmp42-cli-staged');",
+        "            const hdr = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypmp42'), Buffer.from([0,0,0,0]), Buffer.from('mp42isom-cli-staged')]);",
+        "            fs.writeFileSync(outputLocation, hdr);",
         '          }',
         '        `,',
         '      };',
@@ -754,7 +774,7 @@ test('RenderQueue rejects concurrent duplicate outputPath and allows sequential 
           job_id: 'job_second',
           workspace_id: 'ws_dup',
           root_path: tmp,
-          output_rel_path: './out/../out/final.mp4',
+          output_rel_path: './out/./final.mp4',
         }),
       RenderOutputConflictError,
     );
@@ -781,5 +801,105 @@ test('RenderQueue rejects concurrent duplicate outputPath and allows sequential 
     assert.equal(fs.readFileSync(path.join(tmp, 'out', 'final.mp4'), 'utf8'), 'second');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('path guard rejects in-root symlink leaf on raw path before realpath and copies via verified handle', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-sym-leaf-'));
+  const ws = path.join(base, 'ws');
+  fs.mkdirSync(path.join(ws, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'assets', 'real.png'), 'real-png-bytes');
+  const linkPath = path.join(ws, 'assets', 'leaf-link.png');
+  try {
+    try {
+      fs.symlinkSync(path.join(ws, 'assets', 'real.png'), linkPath, 'file');
+    } catch {
+      // On Windows without Developer Mode, file symlinks may require elevated privilege;
+      // fall back to directory junction inside root to still verify pre-realpath leaf check.
+      const realDir = path.join(ws, 'assets', 'real-dir');
+      fs.mkdirSync(realDir, { recursive: true });
+      fs.symlinkSync(realDir, path.join(ws, 'assets', 'dir-leaf'), 'junction');
+      assert.throws(
+        () => resolveSafeWorkspacePath(ws, 'assets/dir-leaf', { allowSymlinkLeaf: false }),
+        PathGuardError,
+      );
+      const opened = await openVerifiedRegularFile(ws, 'assets/real.png');
+      try {
+        assert.deepEqual(await opened.handle.readFile(), Buffer.from('real-png-bytes'));
+      } finally {
+        await opened.handle.close();
+      }
+      return;
+    }
+
+    // In-root symlink leaf MUST be rejected when allowSymlinkLeaf: false (default).
+    assert.throws(
+      () => resolveSafeWorkspacePath(ws, 'assets/leaf-link.png', { allowSymlinkLeaf: false }),
+      PathGuardError,
+    );
+    await assert.rejects(() => openVerifiedRegularFile(ws, 'assets/leaf-link.png'), PathGuardError);
+
+    const opened = await openVerifiedRegularFile(ws, 'assets/real.png');
+    try {
+      assert.deepEqual(await opened.handle.readFile(), Buffer.from('real-png-bytes'));
+    } finally {
+      await opened.handle.close();
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('remotion executor rejects non-per-job staging paths and invalid rendered container headers', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-stage-container-'));
+  const ws = path.join(base, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  try {
+    createPrebuiltBundleDir(ws);
+
+    // Staging outside a per-job private subdir is rejected.
+    const sharedStaging = await runOneShotExport({
+      protocol_version: 1,
+      job_id: 'job_priv',
+      workspace_id: 'ws_priv',
+      root_path: ws,
+      composition_id: 'dist-bundle',
+      output_rel_path: 'out/final.mp4',
+      staging_output_path: path.join(base, 'shared', 'job_priv.mp4'),
+    });
+    assert.equal(sharedStaging.ok, false);
+    assert.ok(sharedStaging.error && sharedStaging.error.includes('per-job private'));
+
+    // Non-container garbage bytes are rejected by container header validation.
+    const garbageExecutor = createRemotionExecutor({
+      resolveBundle: async () => path.join(ws, 'dist-bundle'),
+      loadRenderer: async () => ({
+        selectComposition: async ({ id }) => ({
+          id,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          durationInFrames: 30,
+        }),
+        renderMedia: async ({ outputLocation }) => {
+          fs.writeFileSync(outputLocation, 'not-a-valid-mp4-container');
+        },
+      }),
+    });
+    const invalidMedia = await runOneShotExport(
+      {
+        protocol_version: 1,
+        job_id: 'job_bad_hdr',
+        workspace_id: 'ws_bad_hdr',
+        root_path: ws,
+        composition_id: 'dist-bundle',
+        output_rel_path: 'out/bad.mp4',
+      },
+      { executor: garbageExecutor },
+    );
+    assert.equal(invalidMedia.ok, false);
+    assert.ok(invalidMedia.error && invalidMedia.error.includes('ISO BMFF'));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });

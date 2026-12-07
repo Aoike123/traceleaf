@@ -13,7 +13,14 @@ import {
   type RenderJobSpec,
   type RenderQueueStats,
 } from './protocol.ts';
-import { PathGuardError, resolveSafeWorkspacePath } from './path-guard.ts';
+import {
+  assertNoSymlinkAncestors,
+  isWithinNormalized,
+  openVerifiedRegularFile,
+  PathGuardError,
+  resolveCanonicalPath,
+  resolveSafeWorkspacePath,
+} from './path-guard.ts';
 import {
   chromeExecutable,
   chromiumAttempts,
@@ -201,6 +208,85 @@ function resolveWorkspaceEntry(
   return null;
 }
 
+export function validateStagingOutputPath(
+  rawStaging: string,
+  rootPath: string,
+  jobId: string,
+): string {
+  if (!path.isAbsolute(rawStaging)) {
+    throw new PathGuardError('staging_output_path must be an absolute path');
+  }
+  const canonicalStaging = resolveCanonicalPath(rawStaging);
+  const canonicalRoot = resolveCanonicalPath(rootPath);
+  if (
+    isWithinNormalized(canonicalRoot, canonicalStaging) ||
+    isWithinNormalized(canonicalStaging, canonicalRoot)
+  ) {
+    throw new PathGuardError('staging_output_path must live outside workspace root');
+  }
+  const abs = path.resolve(rawStaging);
+  assertNoSymlinkAncestors(abs);
+  const parent = path.dirname(abs);
+  const parentName = path.basename(parent);
+  const cleanJobId = jobId.trim();
+  const isJobPrivateDir =
+    cleanJobId.length > 0 &&
+    (parentName === cleanJobId ||
+      parentName.startsWith(`${cleanJobId}-`) ||
+      parentName.startsWith(`${cleanJobId}_`));
+  if (!isJobPrivateDir) {
+    throw new PathGuardError(
+      `staging_output_path must reside inside a per-job private subdirectory for "${cleanJobId}"`,
+    );
+  }
+  const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
+  if (parentStat?.isSymbolicLink()) {
+    throw new PathGuardError(`Staging output parent must not be a symbolic link: "${abs}"`);
+  }
+  if (parentStat && !parentStat.isDirectory()) {
+    throw new PathGuardError(`Staging output parent is not a directory: "${abs}"`);
+  }
+  const leafStat = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (leafStat?.isSymbolicLink()) {
+    throw new PathGuardError(`Staging output must not be a symbolic link: "${abs}"`);
+  }
+  if (leafStat && !leafStat.isFile()) {
+    throw new PathGuardError(`Staging output is not a regular file: "${abs}"`);
+  }
+  return abs;
+}
+
+async function validateRenderedContainer(
+  handle: fs.promises.FileHandle,
+  format: RenderFormat,
+  outputRelPath: string,
+): Promise<void> {
+  const header = Buffer.alloc(12);
+  const { bytesRead } = await handle.read(header, 0, header.length, 0);
+  if (format === 'mp4' || format === 'mov') {
+    if (bytesRead < 12) {
+      throw new Error(`Rendered ${format} output is too small for ISO BMFF header at "${outputRelPath}"`);
+    }
+    const boxSize = header.readUInt32BE(0);
+    const boxType = header.subarray(4, 8).toString('ascii');
+    if (boxSize < 8 || boxType !== 'ftyp') {
+      throw new Error(`Rendered ${format} output has invalid ISO BMFF header at "${outputRelPath}"`);
+    }
+    return;
+  }
+  if (format === 'webm') {
+    if (
+      bytesRead < 4 ||
+      header[0] !== 0x1a ||
+      header[1] !== 0x45 ||
+      header[2] !== 0xdf ||
+      header[3] !== 0xa3
+    ) {
+      throw new Error(`Rendered webm output has invalid EBML header at "${outputRelPath}"`);
+    }
+  }
+}
+
 // Remotion serves a bundle directory over HTTP. Give this job a private copy
 // containing only the media it uses, even when the installed bundle is read-only.
 async function withDocumentAssets<T>(
@@ -237,10 +323,22 @@ async function withDocumentAssets<T>(
     const assets: Record<string, string> = Object.create(null);
     let index = 0;
     for (const rel of paths) {
-      const { absPath } = resolveSafeWorkspacePath(root, rel);
-      if (!fs.statSync(absPath).isFile()) throw new Error(`Invalid media source: ${rel}`);
+      const opened = await openVerifiedRegularFile(root, rel);
       const name = `${index++}${path.extname(rel)}`;
-      fs.copyFileSync(absPath, path.join(media, name), fs.constants.COPYFILE_FICLONE);
+      const destPath = path.join(media, name);
+      let dstHandle: fs.promises.FileHandle | undefined;
+      try {
+        const bytes = await opened.handle.readFile();
+        dstHandle = await fs.promises.open(
+          destPath,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+          0o600,
+        );
+        await dstHandle.writeFile(bytes);
+      } finally {
+        await dstHandle?.close().catch(() => {});
+        await opened.handle.close().catch(() => {});
+      }
       assets[rel] = `/${path.basename(media)}/${encodeURIComponent(name)}`;
     }
     return await render(dir, { composition: doc, assets });
@@ -261,7 +359,9 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
   return async (job) => {
     const initial = resolveSafeExportOutput(job.root_path, job.output_rel_path);
     const finalAbs = initial.absPath;
-    const stagingAbs = job.staging_output_path ? path.resolve(job.staging_output_path) : undefined;
+    const stagingAbs = job.staging_output_path
+      ? validateStagingOutputPath(job.staging_output_path, job.root_path, job.job_id)
+      : undefined;
     const outAbs = stagingAbs ?? finalAbs;
     const { format, codec } = resolveEncoding(job);
 
@@ -277,7 +377,14 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
     let doc: Composition | undefined;
 
     if (entry.kind === 'composition') {
-      const raw = JSON.parse(fs.readFileSync(entry.abs, 'utf8').replace(/^\uFEFF/, '')) as unknown;
+      const openedComp = await openVerifiedRegularFile(job.root_path, entry.rel);
+      let rawText: string;
+      try {
+        rawText = await openedComp.handle.readFile('utf8');
+      } finally {
+        await openedComp.handle.close().catch(() => {});
+      }
+      const raw = JSON.parse(rawText.replace(/^\uFEFF/, '')) as unknown;
       doc = parseComposition(raw);
       if (!(doc.duration > 0) || doc.layers.length === 0) {
         throw new Error(`Composition "${entry.rel}" has invalid duration or empty layers`);
@@ -310,22 +417,12 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
     }
 
     verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
-    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-
     if (stagingAbs) {
-      const parentStat = fs.lstatSync(path.dirname(outAbs), { throwIfNoEntry: false });
-      if (parentStat?.isSymbolicLink()) {
-        throw new Error(`Staging output parent must not be a symbolic link: "${stagingAbs}"`);
-      }
-      const existing = fs.lstatSync(outAbs, { throwIfNoEntry: false });
-      if (existing?.isSymbolicLink()) {
-        throw new Error(`Staging output must not be a symbolic link: "${stagingAbs}"`);
-      }
-      if (existing && !existing.isFile()) {
-        throw new Error(`Staging output is not a regular file: "${stagingAbs}"`);
-      }
+      validateStagingOutputPath(stagingAbs, job.root_path, job.job_id);
+      fs.mkdirSync(path.dirname(outAbs), { recursive: true });
       fs.rmSync(outAbs, { force: true });
     } else {
+      fs.mkdirSync(path.dirname(outAbs), { recursive: true });
       verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
     }
 
@@ -378,12 +475,23 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
               chromiumOptions: opts,
               ...(browserExecutable ? { browserExecutable } : {}),
             });
-            const outStat = fs.lstatSync(renderPath, { throwIfNoEntry: false });
-            if (!outStat || outStat.isSymbolicLink() || !outStat.isFile()) {
+            const rawOutStat = fs.lstatSync(renderPath, { throwIfNoEntry: false });
+            if (!rawOutStat || rawOutStat.isSymbolicLink() || !rawOutStat.isFile()) {
               throw new Error(`Rendered output missing or unsafe at "${job.output_rel_path}"`);
             }
-            if (outStat.size === 0) {
+            if (rawOutStat.size === 0) {
               throw new Error(`Rendered output is empty at "${job.output_rel_path}"`);
+            }
+            const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+            const outHandle = await fs.promises.open(renderPath, fs.constants.O_RDONLY | noFollow);
+            try {
+              const handleStat = await outHandle.stat();
+              if (!handleStat.isFile() || handleStat.size === 0) {
+                throw new Error(`Rendered output invalid at "${job.output_rel_path}"`);
+              }
+              await validateRenderedContainer(outHandle, format, job.output_rel_path);
+            } finally {
+              await outHandle.close().catch(() => {});
             }
             if (temp) {
               verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);

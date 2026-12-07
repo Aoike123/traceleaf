@@ -1,10 +1,30 @@
 use super::*;
 use crate::{http::Auth, transform::Transform};
-use serde_json::{Value, json};
+use reqwest::header::HeaderName;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// Validated configuration rules for [`CustomDriver`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomDriverConfig {
+    /// Allows private-network HTTP endpoints when configured explicitly.
+    pub allow_private_http: bool,
+    /// Allows keyless requests against loopback endpoints.
+    pub allow_no_key: bool,
+    /// Optional base URL override for validation.
+    pub base: Option<String>,
+    /// Optional static request headers (`name -> value`).
+    pub custom_headers: Map<String, Value>,
+    /// Optional declarative transform applied to outgoing arguments.
+    pub request_transform: Option<Transform>,
+    /// Optional declarative transform applied to gateway responses.
+    pub response_transform: Option<Transform>,
+}
 
 /// Optional declarative mappings receive the gateway arguments and the raw reply,
 /// respectively. The response mapping is also applied to status replies.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CustomDriver {
     pub(crate) request_transform: Option<Transform>,
     pub(crate) response_transform: Option<Transform>,
@@ -14,6 +34,104 @@ pub(super) static GATEWAY: CustomDriver = CustomDriver {
     request_transform: None,
     response_transform: None,
 };
+
+const CONFIG_KEYS: [&str; 11] = [
+    "allowPrivateHttp",
+    "allow_private_http",
+    "allowNoKey",
+    "allow_no_key",
+    "base",
+    "customHeaders",
+    "custom_headers",
+    "requestTransform",
+    "request_transform",
+    "responseTransform",
+    "response_transform",
+];
+
+fn parse_config_rules(options: &mut Value) -> Result<CustomDriverConfig, DriverError> {
+    let Some(obj) = options.as_object_mut() else {
+        return Err(DriverError::permanent("provider options must be an object"));
+    };
+
+    let mut config = CustomDriverConfig::default();
+
+    for key in ["allowPrivateHttp", "allow_private_http"] {
+        if let Some(val) = obj.remove(key) {
+            config.allow_private_http = val
+                .as_bool()
+                .ok_or_else(|| DriverError::permanent(format!("{key} must be a boolean")))?;
+        }
+    }
+    for key in ["allowNoKey", "allow_no_key"] {
+        if let Some(val) = obj.remove(key) {
+            config.allow_no_key = val
+                .as_bool()
+                .ok_or_else(|| DriverError::permanent(format!("{key} must be a boolean")))?;
+        }
+    }
+    if let Some(val) = obj.remove("base") {
+        let base = val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DriverError::permanent("custom base must be a non-empty string"))?;
+        os_core::net::parse_outbound_url(base)
+            .map_err(|_| DriverError::permanent("invalid custom base URL"))?;
+        config.base = Some(base.to_owned());
+    }
+    for key in ["customHeaders", "custom_headers"] {
+        if let Some(val) = obj.remove(key) {
+            let map = val
+                .as_object()
+                .ok_or_else(|| DriverError::permanent(format!("{key} must be an object")))?;
+            for (hname, hval) in map {
+                let name = HeaderName::from_bytes(hname.as_bytes())
+                    .map_err(|_| DriverError::permanent("invalid header name in customHeaders"))?;
+                if matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "proxy-authorization"
+                ) {
+                    return Err(DriverError::permanent(
+                        "reserved transport header in customHeaders",
+                    ));
+                }
+                let text = hval.as_str().ok_or_else(|| {
+                    DriverError::permanent("customHeaders values must be strings")
+                })?;
+                if text.chars().any(char::is_control) {
+                    return Err(DriverError::permanent(
+                        "customHeaders values must not contain control characters",
+                    ));
+                }
+            }
+            config.custom_headers = map.clone();
+        }
+    }
+    for key in ["requestTransform", "request_transform"] {
+        if let Some(val) = obj.remove(key) {
+            let parsed: Transform = serde_json::from_value(val)
+                .map_err(|e| DriverError::permanent(format!("invalid {key} configuration: {e}")))?;
+            config.request_transform = Some(parsed);
+        }
+    }
+    for key in ["responseTransform", "response_transform"] {
+        if let Some(val) = obj.remove(key) {
+            let parsed: Transform = serde_json::from_value(val)
+                .map_err(|e| DriverError::permanent(format!("invalid {key} configuration: {e}")))?;
+            config.response_transform = Some(parsed);
+        }
+    }
+    for extra in CONFIG_KEYS {
+        let _ = obj.remove(extra);
+    }
+
+    Ok(config)
+}
 
 fn gateway_asset(v: &Value, id: Option<&str>) -> Result<GeneratedAsset, DriverError> {
     let kind = match v["kind"].as_str() {
@@ -51,16 +169,26 @@ fn gateway_asset(v: &Value, id: Option<&str>) -> Result<GeneratedAsset, DriverEr
 }
 
 impl CustomDriver {
-    fn result(
+    /// Creates a [`CustomDriver`] from validated declarative configuration rules.
+    #[must_use]
+    pub fn from_config(config: CustomDriverConfig) -> Self {
+        Self {
+            request_transform: config.request_transform,
+            response_transform: config.response_transform,
+        }
+    }
+
+    fn result_with_transform(
         &self,
         http: &HttpClient,
         wire: &Value,
         existing: Option<&RemoteJob>,
+        response_transform: Option<&Transform>,
     ) -> Result<MediaDriverResult, DriverError> {
         let raw_id = id_at(wire, "/job_id");
         let known_id = existing.map(|j| j.id.as_str()).or(raw_id.as_deref());
         let mapped;
-        let v = if let Some(transform) = &self.response_transform {
+        let v = if let Some(transform) = response_transform.or(self.response_transform.as_ref()) {
             mapped = transform
                 .apply(wire)
                 .map_err(|_| DriverError::ambiguous("gateway response mapping failed", known_id))?;
@@ -111,7 +239,8 @@ impl MediaDriver for CustomDriver {
         http: &HttpClient,
         request: &MediaDriverRequest,
     ) -> Result<MediaDriverResult, DriverError> {
-        let options = request.options("custom")?;
+        let mut options = request.options("custom")?;
+        let config_rules = parse_config_rules(&mut options)?;
         let mut args = request.args.clone();
         let fields = args
             .as_object_mut()
@@ -145,20 +274,31 @@ impl MediaDriver for CustomDriver {
             }
         }
         merge(&mut args, &options);
-        if request.operation == Operation::Speech {
-            super::openai_compat::validate_voice_options(&args, false)?;
-            if let Some(sample) = args.get("voice").cloned() {
-                let (mime, bytes, text) = super::openai_compat::managed_voice(&sample)?;
-                if let Some(obj) = args.as_object_mut() {
-                    obj.remove("voice");
-                }
-                args["references"] = json!([{"audio_base64":crate::base64_util::encode(&bytes),"transcript":text,"mime":mime}]);
+        match request.operation {
+            Operation::Image | Operation::Video => {
+                required(&args, "prompt")?;
             }
+            Operation::Speech => {
+                required(&args, "text")?;
+                super::openai_compat::validate_voice_options(&args, false)?;
+                if let Some(sample) = args.get("voice").cloned() {
+                    let (mime, bytes, text) = super::openai_compat::managed_voice(&sample)?;
+                    if let Some(obj) = args.as_object_mut() {
+                        obj.remove("voice");
+                    }
+                    args["references"] = json!([{"audio_base64":crate::base64_util::encode(&bytes),"transcript":text,"mime":mime}]);
+                }
+            }
+            Operation::TranscribeAudio => {}
         }
         if let Some(model) = &request.model {
             args["model"] = model.clone().into();
         }
-        if let Some(mapping) = &self.request_transform {
+        if let Some(mapping) = config_rules
+            .request_transform
+            .as_ref()
+            .or(self.request_transform.as_ref())
+        {
             args = mapping
                 .apply(&args)
                 .map_err(|e| DriverError::permanent(e.to_string()))?;
@@ -175,7 +315,12 @@ impl MediaDriver for CustomDriver {
                 &json!({"tool":request.operation,"arguments":args}),
             )
             .await?;
-        self.result(http, &response, None)
+        self.result_with_transform(
+            http,
+            &response,
+            None,
+            config_rules.response_transform.as_ref(),
+        )
     }
 
     async fn poll(
@@ -186,6 +331,6 @@ impl MediaDriver for CustomDriver {
         let mut url = http.append("v1/media/jobs", &[&job.id])?;
         url.query_pairs_mut().append_pair("wait_seconds", "0");
         let v = http.poll(url, Auth::Bearer, &job.id).await?;
-        self.result(http, &v, Some(job))
+        self.result_with_transform(http, &v, Some(job), None)
     }
 }

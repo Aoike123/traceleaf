@@ -63,8 +63,18 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
                 }
             }
             while (fs.existsSync(hold)) await setTimeout(10);
-            const bytes = outputLocation.endsWith('.webm') ? JSON.stringify({composition, codec}) : 'fixture export';
-            fs.writeFileSync(outputLocation, bytes);
+            if (outputLocation.endsWith('.webm')) {
+                const header = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
+                const payload = Buffer.from(JSON.stringify({composition, codec}));
+                fs.writeFileSync(outputLocation, Buffer.concat([header, payload]));
+            } else {
+                const header = Buffer.concat([
+                    Buffer.from([0, 0, 0, 24]),
+                    Buffer.from('ftypmp42'),
+                    Buffer.from([0, 0, 0, 0]),
+                ]);
+                fs.writeFileSync(outputLocation, Buffer.concat([header, Buffer.from('fixture export')]));
+            }
         }
     "#,
     );
@@ -94,10 +104,11 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
     })
 }
 
-/// Host staging file for an MP4 job.
+/// Host staging file for an MP4 job inside its per-job private subdirectory.
 fn staging_path(f: &Fixture, job_id: &str) -> PathBuf {
     f.0.join(".meridian")
         .join("render-staging")
+        .join(job_id)
         .join(format!("{job_id}.tmp.mp4"))
 }
 
@@ -118,8 +129,9 @@ async fn export_options_reach_render_media_in_the_shipped_runner() {
     .await;
     assert!(result.ok, "{:?}", result.content);
     let bytes = fs::read(ctx.root_path.join("out/title.webm")).unwrap();
+    assert_eq!(&bytes[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
     assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        serde_json::from_slice::<Value>(&bytes[4..]).unwrap(),
         json!({
             "codec": "vp8", "composition": {
                 "id": "bundle", "width": 854, "height": 480, "fps": 23.976, "durationInFrames": 48
@@ -385,10 +397,9 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
     .await;
     assert_eq!(r["content"][0]["job"]["status"], "completed");
     assert_eq!(r["wrote_targets"], json!(["out/next.mp4"]));
-    assert_eq!(
-        fs::read(ctx.root_path.join("out/next.mp4")).unwrap(),
-        b"fixture export"
-    );
+    let published = fs::read(ctx.root_path.join("out/next.mp4")).unwrap();
+    assert!(published.starts_with(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"));
+    assert!(published.ends_with(b"fixture export"));
     assert!(
         !staging_path(&f, "second").exists(),
         "staging file must be published"

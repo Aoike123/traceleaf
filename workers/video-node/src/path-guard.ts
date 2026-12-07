@@ -10,10 +10,63 @@ export class PathGuardError extends Error {
   }
 }
 
+const WINDOWS_DEVICE_NAMES = new Set([
+  'NUL',
+  'CON',
+  'PRN',
+  'AUX',
+  'CONIN$',
+  'CONOUT$',
+]);
+
+function isWindowsReservedName(segment: string): boolean {
+  if (process.platform !== 'win32') return false;
+  if (segment.endsWith(' ') || segment.endsWith('.')) return true;
+  if (/[:*?<>|"]/.test(segment)) return true;
+  const stem = segment.split('.')[0]?.trimEnd().toUpperCase() ?? '';
+  if (WINDOWS_DEVICE_NAMES.has(stem)) return true;
+  if (/^(COM|LPT)[1-9¹²³]$/.test(stem)) return true;
+  return false;
+}
+
 function containsUncOrControl(raw: string): boolean {
   if (raw.includes('\0')) return true;
   if (raw.startsWith('\\\\') || raw.startsWith('//')) return true;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) < 0x20) return true;
+  }
   return false;
+}
+
+function hasTildePrefix(raw: string): boolean {
+  const trimmed = raw.trimStart();
+  return trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\');
+}
+
+function hasParentTraversalSegment(raw: string): boolean {
+  return raw.split(/[/\\]/).some((seg) => seg === '..');
+}
+
+function validateSpelling(raw: string, allowAbsolutePrefix: boolean): void {
+  if (!raw || !raw.trim()) {
+    throw new PathGuardError('invalid path: empty');
+  }
+  if (containsUncOrControl(raw) || hasTildePrefix(raw) || hasParentTraversalSegment(raw)) {
+    throw new PathGuardError(`unsafe path spelling blocked: ${raw}`);
+  }
+  const normalized = raw.replaceAll('\\', '/');
+  const segments = normalized.split('/');
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg || seg === '.') continue;
+    // Allow Windows drive prefix like "C:" on the very first segment when absolute paths are permitted.
+    if (allowAbsolutePrefix && i === 0 && /^[A-Za-z]:$/.test(seg)) {
+      continue;
+    }
+    if (/[:*?<>|"]/.test(seg) || isWindowsReservedName(seg)) {
+      throw new PathGuardError(`unsafe path segment blocked: ${raw}`);
+    }
+  }
 }
 
 export function isWithinNormalized(rootResolved: string, candidateResolved: string): boolean {
@@ -28,15 +81,32 @@ export function isSameResolvedPath(a: string, b: string): boolean {
   return path.relative(a, b) === '';
 }
 
-function resolveRealRoot(rootDir: string): string {
-  if (!rootDir || containsUncOrControl(rootDir)) {
-    throw new PathGuardError('invalid root_path: empty, NUL byte, or UNC path');
+export function assertNoSymlinkAncestors(rawPath: string): void {
+  let cursor = path.resolve(rawPath);
+  while (true) {
+    const lstat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (lstat?.isSymbolicLink()) {
+      throw new PathGuardError(`symlink/reparse ancestor blocked: ${rawPath}`);
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
   }
+}
+
+function resolveRealRoot(rootDir: string): string {
+  validateSpelling(rootDir, true);
   const absRoot = path.resolve(rootDir);
   if (!fs.existsSync(absRoot)) {
     throw new PathGuardError(`workspace root does not exist: ${absRoot}`);
   }
-  return fs.realpathSync.native(absRoot);
+  assertNoSymlinkAncestors(absRoot);
+  const realRoot = fs.realpathSync.native(absRoot);
+  const stat = fs.statSync(realRoot);
+  if (!stat.isDirectory()) {
+    throw new PathGuardError(`workspace root is not a directory: ${absRoot}`);
+  }
+  return realRoot;
 }
 
 function resolveExistingAncestorRealpath(
@@ -67,12 +137,10 @@ function resolveExistingAncestorRealpath(
 
 /**
  * Resolves the canonical filesystem path of `rawTarget` (realpath of nearest existing ancestor
- * plus remaining relative segments), rejecting empty, NUL, UNC, and dangling symlink paths.
+ * plus remaining relative segments), rejecting empty, NUL, UNC, traversal, and dangling symlink paths.
  */
 export function resolveCanonicalPath(rawTarget: string): string {
-  if (!rawTarget || containsUncOrControl(rawTarget)) {
-    throw new PathGuardError('invalid path: empty, NUL byte, or UNC path');
-  }
+  validateSpelling(rawTarget, true);
   const absTarget = path.resolve(rawTarget);
   const targetLstat = fs.lstatSync(absTarget, { throwIfNoEntry: false });
   if (targetLstat) {
@@ -95,28 +163,80 @@ export function assertNoHiddenMetadataSegments(relPath: string): void {
   }
 }
 
+function resolveRelativeSegments(
+  realRoot: string,
+  absRoot: string,
+  rawTarget: string,
+): string[] {
+  let rel: string;
+  if (path.isAbsolute(rawTarget)) {
+    const absTarget = path.resolve(rawTarget);
+    if (isWithinNormalized(realRoot, absTarget)) {
+      rel = path.relative(realRoot, absTarget);
+    } else if (isWithinNormalized(absRoot, absTarget)) {
+      rel = path.relative(absRoot, absTarget);
+    } else {
+      throw new PathGuardError(`path traversal blocked: ${rawTarget}`);
+    }
+  } else {
+    rel = rawTarget;
+  }
+  return rel
+    .replaceAll('\\', '/')
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.');
+}
+
 /**
  * Validates that `targetPath` resolves strictly inside `rootDir`, rejecting NUL bytes,
  * UNC paths, `..` traversal, dangling symlinks, and symlinks pointing outside the workspace root.
  */
-export function assertPathWithinRoot(rootDir: string, targetPath: string): string {
-  if (!targetPath || containsUncOrControl(targetPath)) {
-    throw new PathGuardError('invalid target path: empty, NUL byte, or UNC path');
-  }
+export function assertPathWithinRoot(
+  rootDir: string,
+  targetPath: string,
+  options: { allowSymlinkLeaf?: boolean } = {},
+): string {
+  validateSpelling(targetPath, path.isAbsolute(targetPath));
 
   const realRoot = resolveRealRoot(rootDir);
-  const absTarget = path.isAbsolute(targetPath)
-    ? path.resolve(targetPath)
-    : path.resolve(realRoot, targetPath);
+  const absRoot = path.resolve(rootDir);
+  const segments = resolveRelativeSegments(realRoot, absRoot, targetPath);
 
+  let rawCursor = realRoot;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const isLeaf = i === segments.length - 1;
+    rawCursor = path.join(rawCursor, seg);
+    const lstat = fs.lstatSync(rawCursor, { throwIfNoEntry: false });
+    if (lstat?.isSymbolicLink()) {
+      if (isLeaf && !options.allowSymlinkLeaf) {
+        throw new PathGuardError(`symlink target blocked: ${targetPath}`);
+      }
+      if (!fs.existsSync(rawCursor)) {
+        throw new PathGuardError(`dangling symlink blocked: ${targetPath}`);
+      }
+      const realStep = fs.realpathSync.native(rawCursor);
+      if (!isWithinNormalized(realRoot, realStep)) {
+        throw new PathGuardError(`symlink escape blocked: ${targetPath}`);
+      }
+      rawCursor = realStep;
+    }
+  }
+
+  const absTarget = path.join(realRoot, ...segments);
   if (!isWithinNormalized(realRoot, absTarget)) {
     throw new PathGuardError(`path traversal blocked: ${targetPath}`);
   }
 
   const targetLstat = fs.lstatSync(absTarget, { throwIfNoEntry: false });
   if (targetLstat) {
-    if (targetLstat.isSymbolicLink() && !fs.existsSync(absTarget)) {
-      throw new PathGuardError(`dangling symlink blocked: ${targetPath}`);
+    if (targetLstat.isSymbolicLink()) {
+      if (!options.allowSymlinkLeaf) {
+        throw new PathGuardError(`symlink target blocked: ${targetPath}`);
+      }
+      if (!fs.existsSync(absTarget)) {
+        throw new PathGuardError(`dangling symlink blocked: ${targetPath}`);
+      }
     }
     const realTarget = fs.realpathSync.native(absTarget);
     if (!isWithinNormalized(realRoot, realTarget)) {
@@ -137,22 +257,22 @@ export function assertPathWithinRoot(rootDir: string, targetPath: string): strin
 }
 
 /**
- * Resolves `rawTarget` inside `rootPath` after symlink resolution, rejects `.meridian` / `.vw`
- * segments on both relative inputs and resolved paths, and rejects symlink leaf targets.
+ * Resolves `rawTarget` inside `rootPath` after checking symlink leaf policy on the raw path
+ * BEFORE `realpath`, and rejects `.meridian` / `.vw` segments on both raw and resolved paths.
  */
 export function resolveSafeWorkspacePath(
   rootPath: string,
   rawTarget: string,
   options: { allowRoot?: boolean; allowSymlinkLeaf?: boolean } = {},
 ): { realRoot: string; absPath: string; relPath: string } {
-  if (!rawTarget || containsUncOrControl(rawTarget)) {
-    throw new PathGuardError('invalid target path: empty, NUL byte, or UNC path');
-  }
+  validateSpelling(rawTarget, path.isAbsolute(rawTarget));
   if (!path.isAbsolute(rawTarget)) {
     assertNoHiddenMetadataSegments(rawTarget);
   }
-  const realRoot = assertPathWithinRoot(rootPath, '.');
-  const absPath = assertPathWithinRoot(rootPath, rawTarget);
+  const realRoot = assertPathWithinRoot(rootPath, '.', { allowSymlinkLeaf: false });
+  const absPath = assertPathWithinRoot(rootPath, rawTarget, {
+    allowSymlinkLeaf: options.allowSymlinkLeaf ?? false,
+  });
   const relPath = path.relative(realRoot, absPath).replaceAll('\\', '/');
   if (!options.allowRoot && (!relPath || relPath === '.')) {
     throw new PathGuardError('target path must point inside workspace');
@@ -160,11 +280,56 @@ export function resolveSafeWorkspacePath(
   if (relPath && relPath !== '.') {
     assertNoHiddenMetadataSegments(relPath);
   }
-  if (!options.allowSymlinkLeaf) {
-    const leafStat = fs.lstatSync(absPath, { throwIfNoEntry: false });
-    if (leafStat?.isSymbolicLink()) {
+  return { realRoot, absPath, relPath };
+}
+
+/**
+ * Opens an existing regular non-symlink workspace file via `fs.promises.open` with `O_NOFOLLOW`
+ * and re-verifies the opened handle before returning.
+ */
+export async function openVerifiedRegularFile(
+  rootPath: string,
+  rawTarget: string,
+): Promise<{ handle: fs.promises.FileHandle; absPath: string; relPath: string; realRoot: string }> {
+  const resolved = resolveSafeWorkspacePath(rootPath, rawTarget, {
+    allowRoot: false,
+    allowSymlinkLeaf: false,
+  });
+  const rawCandidate = path.isAbsolute(rawTarget)
+    ? path.resolve(rawTarget)
+    : path.resolve(resolved.realRoot, rawTarget);
+  const rawLstat = fs.lstatSync(rawCandidate, { throwIfNoEntry: false });
+  if (rawLstat?.isSymbolicLink()) {
+    throw new PathGuardError(`symlink target blocked: ${rawTarget}`);
+  }
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(resolved.absPath, fs.constants.O_RDONLY | noFollow);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
       throw new PathGuardError(`symlink target blocked: ${rawTarget}`);
     }
+    throw err;
   }
-  return { realRoot, absPath, relPath };
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new PathGuardError(`target is not a regular file: ${rawTarget}`);
+    }
+    const postLstat = fs.lstatSync(resolved.absPath);
+    if (postLstat.isSymbolicLink()) {
+      throw new PathGuardError(`symlink target blocked: ${rawTarget}`);
+    }
+    return {
+      handle,
+      absPath: resolved.absPath,
+      relPath: resolved.relPath,
+      realRoot: resolved.realRoot,
+    };
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
 }
