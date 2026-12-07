@@ -1,5 +1,6 @@
 # Rust & Tauri build artifacts
 target/
+.cargo-target/
 apps/desktop/src-tauri/gen/
 
 # Dependencies and JS build output
