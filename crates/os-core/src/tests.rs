@@ -348,3 +348,273 @@ fn sealed_file_vault_persists_with_0600_permissions_and_rejects_corruption() {
     assert!(ready(reopened.unset(KEY)).unwrap());
     assert!(!ready(reopened.unset(KEY)).unwrap());
 }
+
+#[test]
+fn mask_secret_and_debug_impls_redact_secrets() {
+    assert_eq!(mask_secret(""), "");
+    assert_eq!(mask_secret("   "), "");
+    assert_eq!(mask_secret("12345678"), "****");
+    assert_eq!(mask_secret("🔑密碼é1234"), "****");
+    assert_eq!(mask_secret("🔑密碼é12345"), "🔑密碼é****2345");
+    assert_eq!(mask_secret("abcdefghijkl"), "abcd****ijkl");
+
+    let mut dfa = RedactionDfa::new(vec![Zeroizing::new("super-secret-literal".into())]);
+    let _ = dfa.push_chunk("super-secret");
+    let dfa_dbg = format!("{dfa:?}");
+    assert!(!dfa_dbg.contains("super-secret"));
+
+    let vault = MemoryCredentialVault::new();
+    ready(vault.set("k", Zeroizing::new("vault-top-secret".into()))).unwrap();
+    let vault_dbg = format!("{vault:?}");
+    assert!(!vault_dbg.contains("vault-top-secret"));
+}
+
+#[test]
+fn vault_enforces_key_length_and_hex_encodes_traversal_keys() {
+    let dir = TempDir::new();
+    let vault = FileCredentialVault::new(&dir.0);
+
+    assert!(matches!(
+        ready(vault.set("", Zeroizing::new("val".into()))),
+        Err(OsError::InvalidArgument(_))
+    ));
+    let too_long = "k".repeat(126);
+    assert!(matches!(
+        ready(vault.set(&too_long, Zeroizing::new("val".into()))),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let exact_125 = "x".repeat(125);
+    ready(vault.set(&exact_125, Zeroizing::new("exact-secret".into()))).unwrap();
+    assert_eq!(
+        ready(vault.resolve(&exact_125)).unwrap().unwrap().as_str(),
+        "exact-secret"
+    );
+
+    let traversal_key = "../../escape\0key";
+    ready(vault.set(traversal_key, Zeroizing::new("safe-secret".into()))).unwrap();
+    assert_eq!(
+        ready(vault.resolve(traversal_key))
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "safe-secret"
+    );
+    assert!(!ready(vault.unset("non-existent-key")).unwrap());
+}
+
+#[test]
+fn path_guard_edge_cases_and_prefix_boundaries() {
+    use crate::path_guard::{
+        PathPolicy, assert_within_root, is_within, normalize_and_validate_with_policy,
+        normalize_lexical, paths_overlap,
+    };
+
+    assert_eq!(
+        normalize_lexical(Path::new("a/./b/../c")),
+        PathBuf::from("a/c")
+    );
+    assert_eq!(
+        normalize_lexical(Path::new("../a/../b")),
+        PathBuf::from("../b")
+    );
+
+    let dir = TempDir::new();
+    let ws = dir.0.join("ws");
+    let ws_other = dir.0.join("ws-other");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ws_other).unwrap();
+
+    assert!(!is_within(&ws, &ws_other));
+    assert!(!paths_overlap(&ws, &ws_other).unwrap());
+    assert!(assert_within_root(&ws, "").is_err());
+    assert!(assert_within_root(&ws, "   ").is_err());
+    assert_eq!(
+        assert_within_root(&ws, ".").unwrap(),
+        crate::path_guard::plain_path(&ws.canonicalize().unwrap()).into_owned()
+    );
+
+    let strict = PathPolicy {
+        reject_reserved_dirs: true,
+        reject_windows_illegal_chars: true,
+    };
+    assert!(normalize_and_validate_with_policy(&ws, Path::new("bad<name"), strict).is_err());
+    assert!(normalize_and_validate_with_policy(&ws, Path::new(".git/HEAD"), strict).is_err());
+
+    #[cfg(windows)]
+    for bad in [
+        "CON", "nul.txt", "COM1", "LPT1", "file ", "file.", "a:stream",
+    ] {
+        assert!(
+            assert_within_root(&ws, bad).is_err(),
+            "expected Windows reserved/illegal name to be rejected: {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_bounded_line_handles_chunks_crlf_and_limits() {
+    use crate::process::read_bounded_line;
+    use tokio::io::BufReader;
+
+    let data = b"alpha\r\nbeta\ngamma";
+    let mut reader = BufReader::with_capacity(3, &data[..]);
+    assert_eq!(
+        read_bounded_line(&mut reader, 16).await.unwrap().as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        read_bounded_line(&mut reader, 16).await.unwrap().as_deref(),
+        Some("beta")
+    );
+    assert_eq!(
+        read_bounded_line(&mut reader, 16).await.unwrap().as_deref(),
+        Some("gamma")
+    );
+    assert_eq!(read_bounded_line(&mut reader, 16).await.unwrap(), None);
+
+    // Line exceeding max_bytes with newline
+    let mut too_long = BufReader::with_capacity(4, b"123456789\n".as_slice());
+    let err = read_bounded_line(&mut too_long, 8).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Line exceeding max_bytes without newline
+    let mut too_long_eof = BufReader::with_capacity(4, b"123456789".as_slice());
+    let err = read_bounded_line(&mut too_long_eof, 8).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Invalid UTF-8
+    let mut bad_utf8 = BufReader::new([0xff, 0xfe, b'\n'].as_slice());
+    let err = read_bounded_line(&mut bad_utf8, 16).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Zero limit: empty is None, non-empty is InvalidData
+    let mut empty = BufReader::new([].as_slice());
+    assert_eq!(read_bounded_line(&mut empty, 0).await.unwrap(), None);
+    let mut one_byte = BufReader::new(b"\n".as_slice());
+    assert_eq!(
+        read_bounded_line(&mut one_byte, 0)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[tokio::test]
+async fn read_bounded_to_end_truncates_and_drains_large_streams() {
+    use crate::process::read_bounded_to_end;
+    use tokio::io::AsyncReadExt;
+
+    let exact = vec![b'a'; 100];
+    let (bytes, truncated) = read_bounded_to_end(&mut exact.as_slice(), 100)
+        .await
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(bytes.len(), 100);
+
+    // Multi-chunk stream (> 8 KiB) exceeding bound
+    let large = vec![b'x'; 20_000];
+    let mut reader = large.as_slice();
+    let (bytes, truncated) = read_bounded_to_end(&mut reader, 10_000).await.unwrap();
+    assert!(truncated);
+    assert_eq!(bytes.len(), 10_000);
+    // Verify entire stream was drained to EOF
+    let mut leftover = Vec::new();
+    assert_eq!(reader.read_to_end(&mut leftover).await.unwrap(), 0);
+
+    let (bytes, truncated) = read_bounded_to_end(&mut [].as_slice(), 0).await.unwrap();
+    assert!(!truncated);
+    assert!(bytes.is_empty());
+
+    let (bytes, truncated) = read_bounded_to_end(&mut b"abc".as_slice(), 0)
+        .await
+        .unwrap();
+    assert!(truncated);
+    assert!(bytes.is_empty());
+}
+
+fn sleep_std_command() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        cmd
+    }
+}
+
+fn sleep_tokio_command() -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        cmd
+    }
+}
+
+#[test]
+fn sync_process_tree_terminates_spawned_process() {
+    use crate::process::ProcessTree;
+
+    let mut cmd = sleep_std_command();
+    let (mut child, tree) = ProcessTree::spawn(&mut cmd).unwrap();
+    tree.terminate(Some(&mut child));
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+}
+
+#[tokio::test]
+async fn async_process_tree_kills_and_waits_cleanly() {
+    use crate::process::AsyncProcessTree;
+
+    let mut cmd = sleep_tokio_command();
+    let mut tree = AsyncProcessTree::spawn(&mut cmd).await.unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), tree.kill_and_wait())
+        .await
+        .expect("kill_and_wait should complete promptly")
+        .unwrap();
+    assert!(!status.success());
+}
+
+#[test]
+fn async_process_tree_drop_during_runtime_shutdown_does_not_panic() {
+    use crate::process::AsyncProcessTree;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut tree = rt.block_on(async {
+        let mut cmd = sleep_tokio_command();
+        AsyncProcessTree::spawn(&mut cmd).await.unwrap()
+    });
+    // Shut down the runtime while `tree` is still alive, then invoke nonblocking kill
+    // and drop outside any active Tokio runtime.
+    drop(rt);
+    tree.start_kill_nonblocking();
+    drop(tree);
+
+    // Also verify dropping inside an active runtime right as the runtime shuts down.
+    let rt2 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt2.block_on(async {
+        let mut cmd = sleep_tokio_command();
+        let _tree = AsyncProcessTree::spawn(&mut cmd).await.unwrap();
+    });
+    rt2.shutdown_timeout(std::time::Duration::from_secs(2));
+}

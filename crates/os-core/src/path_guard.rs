@@ -187,9 +187,9 @@ pub fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
 
 /// Policy knobs for workspace path validation.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct PathPolicy {
-    pub reject_reserved_dirs: bool,
-    pub reject_windows_illegal_chars: bool,
+pub(crate) struct PathPolicy {
+    pub(crate) reject_reserved_dirs: bool,
+    pub(crate) reject_windows_illegal_chars: bool,
 }
 
 fn check_spelling(path: &Path) -> Result<(), OsError> {
@@ -265,7 +265,7 @@ pub fn normalize_and_validate_path(root: &Path, candidate: &Path) -> Result<Path
     normalize_and_validate_with_policy(root, candidate, PathPolicy::default())
 }
 
-pub fn normalize_and_validate_with_policy(
+pub(crate) fn normalize_and_validate_with_policy(
     root: &Path,
     candidate: &Path,
     policy: PathPolicy,

@@ -115,6 +115,16 @@ pub struct RedactionDfa {
     masking: bool,
 }
 
+impl std::fmt::Debug for RedactionDfa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactionDfa")
+            .field("secret_count", &self.secrets.len())
+            .field("lookahead", &self.lookahead)
+            .field("masking", &self.masking)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for RedactionDfa {
     fn default() -> Self {
         Self::new(Vec::new())

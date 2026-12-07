@@ -19,6 +19,15 @@ pub struct MemoryCredentialVault {
     values: Mutex<HashMap<String, Zeroizing<String>>>,
 }
 
+impl std::fmt::Debug for MemoryCredentialVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.values.lock().map(|guard| guard.len()).ok();
+        f.debug_struct("MemoryCredentialVault")
+            .field("entry_count", &count)
+            .finish_non_exhaustive()
+    }
+}
+
 impl MemoryCredentialVault {
     pub fn new() -> Self {
         Self::default()
@@ -58,8 +67,25 @@ impl CredentialVault for MemoryCredentialVault {
 }
 
 /// One protected file per key in a caller-owned, private vault directory.
+#[derive(Debug)]
 pub struct FileCredentialVault {
     directory: PathBuf,
+}
+
+fn vault_entry_path(directory: &Path, key_ref: &str) -> Result<PathBuf, OsError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if key_ref.is_empty() || key_ref.len() > 125 {
+        return Err(OsError::InvalidArgument(
+            "vault key must contain 1 to 125 UTF-8 bytes".into(),
+        ));
+    }
+    let mut name = String::with_capacity(key_ref.len() * 2 + 4);
+    for b in key_ref.bytes() {
+        name.push(char::from(HEX[usize::from(b >> 4)]));
+        name.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    name.push_str(".enc");
+    Ok(directory.join(name))
 }
 
 impl FileCredentialVault {
@@ -75,7 +101,6 @@ mod posix {
     use super::*;
     use crate::path_guard::{is_reparse_or_symlink, resolve_canonical_or_ancestor};
     use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
     use std::fs::{self, File, OpenOptions};
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -274,16 +299,7 @@ mod posix {
         }
 
         fn file(&self, key_ref: &str) -> Result<PathBuf, OsError> {
-            if key_ref.is_empty() || key_ref.len() > 125 {
-                return Err(OsError::InvalidArgument(
-                    "vault key must contain 1 to 125 UTF-8 bytes".into(),
-                ));
-            }
-            let mut name = String::new();
-            for b in key_ref.bytes() {
-                write!(name, "{b:02x}").expect("writing to String");
-            }
-            Ok(self.directory.join(name + ".enc"))
+            vault_entry_path(&self.directory, key_ref)
         }
 
         fn store(&self, path: &Path, ciphertext: &[u8]) -> Result<(), OsError> {
@@ -368,7 +384,6 @@ mod posix {
 mod windows {
     use super::*;
     use std::ffi::c_void;
-    use std::fmt::Write as _;
     use std::fs::{self, File};
     use std::io::{ErrorKind, Write};
     use std::ptr::{null, null_mut};
@@ -472,16 +487,7 @@ mod windows {
 
     impl FileCredentialVault {
         fn file(&self, key_ref: &str) -> Result<PathBuf, OsError> {
-            if key_ref.is_empty() || key_ref.len() > 125 {
-                return Err(OsError::InvalidArgument(
-                    "vault key must contain 1 to 125 UTF-8 bytes".into(),
-                ));
-            }
-            let mut name = String::new();
-            for b in key_ref.bytes() {
-                write!(name, "{b:02x}").expect("writing to String");
-            }
-            Ok(self.directory.join(name + ".enc"))
+            vault_entry_path(&self.directory, key_ref)
         }
 
         fn store(&self, path: &Path, ciphertext: &[u8]) -> Result<(), OsError> {
