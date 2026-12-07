@@ -61,7 +61,12 @@ export interface UseTauriKernelSyncParams {
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }
 
-const TERMINAL_TURN_STATUSES = new Set<ThreadTurnMessage['status']>(['completed', 'failed', 'cancelled']);
+const TERMINAL_TURN_STATUSES = new Set<ThreadTurnMessage['status']>([
+  'completed',
+  'failed',
+  'cancelled',
+  'interrupted',
+]);
 
 export function toThreadRecord(summary: ThreadSummary): ThreadRecord {
   const status: ThreadRecord['status'] =

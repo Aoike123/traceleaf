@@ -483,7 +483,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setPoolStrategies,
     setQuotaCycles,
     setResolvedApprovals,
-    setOperationsRevision: () => refreshOperations(),
+    setOperationsRevision: refreshOperations,
     setCeoLog,
     setCodeLog,
   });
@@ -506,6 +506,10 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
         }),
         onThreadCreated: (threadId, ctx) => {
           const now = Date.now();
+          const requestedWorktree =
+            typeof ctx.focus_json?.worktree === 'string' && ctx.focus_json.worktree.trim().length > 0
+              ? ctx.focus_json.worktree
+              : null;
           const newThread: ThreadRecord = {
             id: threadId,
             workspace_id: ctx.workspace_id,
@@ -521,7 +525,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
               reasoning_effort: effortRef.current.toLowerCase(),
             },
             ext_session_id: null,
-            isolation_ref: activeWorktreeIdRef.current,
+            isolation_ref: requestedWorktree ?? activeWorktreeIdRef.current,
             status: 'idle',
             archived: false,
             created_at_ms: now,
@@ -536,8 +540,10 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
               return list.some((t) => t.id === threadId) ? list : [newThread, ...list];
             });
           }
-          activeThreadIdRef.current = threadId;
-          setActiveThreadId(threadId);
+          if (requestedWorktree === null || activeWorktreeIdRef.current === requestedWorktree) {
+            activeThreadIdRef.current = threadId;
+            setActiveThreadId(threadId);
+          }
         },
       }),
     [bridge.kernelConnected, bridge.mode],

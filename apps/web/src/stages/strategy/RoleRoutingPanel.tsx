@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { RoleRoute, StudioId } from '../../contracts/os.ts';
+import type { RoleProfile, RoleRoute, RoleViewData, StudioId } from '../../contracts/os.ts';
 import { detectBridgeMode, formatBridgeError, listRoleRoutes } from '../../lib/bridge.ts';
 import { humanizePoolId, humanizeRoleId, humanizeTier } from '../../lib/humanize.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
-import type { StrategyStageProps } from './StrategyStage.tsx';
 
-type RoutingProps = Pick<
-  StrategyStageProps, 'profiles' | 'routes' | 'roles' | 'poolOptions' | 'onChangeRoute' | 'onChange' | 'error'
->;
+interface RoutingProps {
+  profiles: RoleProfile[];
+  routes: RoleRoute[];
+  roles: RoleViewData[];
+  poolOptions: string[];
+  onChangeRoute: (roleId: string, poolId: string, studioId?: StudioId) => void | Promise<void>;
+  onChange: () => void;
+  error?: string;
+}
 type DraftRoutes = Record<string, string>;
 
 interface RouteRow {

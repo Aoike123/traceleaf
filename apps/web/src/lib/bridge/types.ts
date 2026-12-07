@@ -171,7 +171,7 @@ export interface TurnInput {
 }
 
 export type DeltaChannel = 'text' | 'reasoning';
-export type TurnFinishStatus = 'completed' | 'cancelled' | 'failed';
+export type TurnFinishStatus = 'completed' | 'cancelled' | 'failed' | 'interrupted';
 
 export type RuntimeEvent =
   | {

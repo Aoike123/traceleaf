@@ -78,5 +78,5 @@ export interface AssistantMessage {
   costUsd?: number;
   tokensSummary?: string;
   streaming?: boolean;
-  status?: 'streaming' | 'completed' | 'cancelled' | 'failed';
+  status?: 'streaming' | 'completed' | 'cancelled' | 'failed' | 'interrupted';
 }

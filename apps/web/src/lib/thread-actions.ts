@@ -289,7 +289,9 @@ export function parseThreadNodeView(view: ThreadNodeView): {
 
   const rawStatus = typeof raw.status === 'string' ? raw.status : 'completed';
   const status: ThreadTurnMessage['status'] =
-    rawStatus === 'cancelled' || rawStatus === 'failed' ? rawStatus : 'completed';
+    rawStatus === 'cancelled' || rawStatus === 'failed' || rawStatus === 'interrupted'
+      ? rawStatus
+      : 'completed';
 
   const turnMessage: ThreadTurnMessage = {
     id: view.id,

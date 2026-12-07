@@ -1150,3 +1150,65 @@ test('bridge error decoding & TauriVideoStudioAdapter.enqueueExport forwards ren
   assert.equal(toolCall.arguments.format, 'webm');
   assert.equal(toolCall.arguments.output_rel_path, 'exports/demo-4k.webm');
 });
+
+test('interrupted turn status stays terminal across history hydration and live reconciliation', () => {
+  const parsed = historyViewToTurnMessages({
+    thread: {
+      id: 'thr_int',
+      workspace_id: 'ws_1',
+      studio_id: 'code',
+      parent_thread_id: null,
+      role_id: 'rust_architect',
+      title: 'Interrupted Turn',
+      active_leaf_id: 'n_int',
+      track: { track: 'native', pool_id: 'pool_api_sticky', model: 'gpt-5.4', reasoning_effort: 'high' },
+      ext_session_id: null,
+      isolation_ref: 'wt-1',
+      status: 'idle',
+      archived: false,
+      created_at_ms: 1000,
+      updated_at_ms: 2000,
+    },
+    nodes: [
+      {
+        id: 'n_int',
+        thread_id: 'thr_int',
+        parent_node_id: null,
+        turn_seq: 1,
+        kind: 'message',
+        payload_json: JSON.stringify({
+          role: 'assistant',
+          turn_id: 'turn_int',
+          text: 'turn interrupted by process restart',
+          status: 'interrupted',
+        }),
+        created_at_ms: 2000,
+      },
+    ],
+    branch_leaves: ['n_int'],
+  });
+
+  assert.equal(parsed.activeMessages.length, 1);
+  assert.equal(parsed.activeMessages[0].status, 'interrupted');
+
+  const afterLateStart = reconcileTurnMessage(
+    { thr_int: parsed.activeMessages },
+    'thr_int',
+    'turn_int',
+    'Track A',
+    (m) => ({ ...m, streaming: true, status: 'streaming' }),
+  );
+  assert.equal(afterLateStart.thr_int[0].status, 'interrupted');
+  assert.equal(afterLateStart.thr_int[0].streaming, false);
+
+  const kernelCtxRaw = fs.readFileSync(
+    path.join(SRC_ROOT, 'app', 'contexts', 'KernelSessionContext.tsx'),
+    'utf8',
+  );
+  assert.equal(kernelCtxRaw.includes('setOperationsRevision: () =>'), false);
+  const routingPanelRaw = fs.readFileSync(
+    path.join(SRC_ROOT, 'stages', 'strategy', 'RoleRoutingPanel.tsx'),
+    'utf8',
+  );
+  assert.equal(routingPanelRaw.includes('./StrategyStage.tsx'), false);
+});
