@@ -139,6 +139,12 @@ fn ticket_row(t: &DeptTicket) -> os_db::DeptTicket {
 
 impl TicketStore for SqliteTicketStore {
     fn insert(&self, ticket: DeptTicket) -> Result<(), TicketError> {
+        if ticket.id.trim().is_empty() {
+            return Err(TicketError::MissingField("id"));
+        }
+        if ticket.title.trim().is_empty() {
+            return Err(TicketError::MissingField("title"));
+        }
         match self.db.save_dept_ticket(&ticket_row(&ticket), None) {
             Ok(_) => Ok(()),
             Err(os_db::DbError::Conflict(_)) => Err(TicketError::DuplicateTicket(ticket.id)),

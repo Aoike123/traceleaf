@@ -139,7 +139,8 @@ impl SopMethodRecord {
         self.method_json
             .get("redactions_count")
             .and_then(Value::as_u64)
-            .unwrap_or(0) as usize
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0)
     }
 }
 

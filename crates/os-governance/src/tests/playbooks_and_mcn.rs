@@ -914,3 +914,48 @@ fn bulk_budget_rollover_persists_all_batches_and_preserves_manual_freezes() {
     );
     assert_eq!(rows, db.list_accounts(None).unwrap());
 }
+
+#[test]
+fn role_binding_and_playbook_publication_enforce_boundary_invariants() {
+    let db = test_db();
+    assert!(matches!(
+        resolve_role_binding(
+            &db,
+            &RoleBindingRequest {
+                role_id: "   ",
+                ..Default::default()
+            }
+        ),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let mismatched = RoleOverride {
+        profile_id: Some("writer:flagship".into()),
+        tier: Some("budget".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        resolve_role_binding(
+            &db,
+            &RoleBindingRequest {
+                role_id: "writer",
+                run_override: Some(&mismatched),
+                ..Default::default()
+            }
+        ),
+        Err(OsError::NotFound(_))
+    ));
+
+    let valid = definition("edge-sop", 1, vec![step("s1", "writer")]);
+    assert!(matches!(
+        publish_method_version(&db, &valid, "init", "   "),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let mut bad_steps = valid;
+    bad_steps["steps"] = json!("not-an-array");
+    assert!(matches!(
+        publish_method_version(&db, &bad_steps, "init", "author"),
+        Err(OsError::InvalidArgument(_))
+    ));
+}

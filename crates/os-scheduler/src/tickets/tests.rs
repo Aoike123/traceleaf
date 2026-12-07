@@ -168,3 +168,40 @@ fn cross_department_handoff_envelopes() {
         None
     );
 }
+
+#[test]
+fn ticket_store_rejects_empty_worker_even_when_empty_and_empty_ids() {
+    let store = InMemoryTicketStore::new();
+    assert!(matches!(
+        store.claim_next(Department::Video, "   ", 1_000),
+        Err(TicketError::MissingField("claimed_by"))
+    ));
+
+    let empty_id = DeptTicket::new(
+        "  ",
+        Department::Research,
+        Department::Video,
+        "acc-1",
+        "Title",
+        2_000,
+        1_000,
+    );
+    assert!(matches!(
+        store.insert(empty_id),
+        Err(TicketError::MissingField("id"))
+    ));
+
+    let empty_title = DeptTicket::new(
+        "tk-1",
+        Department::Research,
+        Department::Video,
+        "acc-1",
+        " ",
+        2_000,
+        1_000,
+    );
+    assert!(matches!(
+        store.insert(empty_title),
+        Err(TicketError::MissingField("title"))
+    ));
+}

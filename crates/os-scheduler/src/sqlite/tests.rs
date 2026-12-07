@@ -447,7 +447,7 @@ fn stored_canary_version_gates_release_and_records_a_rollback_recommendation() {
         .canary_outcome(METHOD, 1, 2, CanaryPolicy::default(), &[])
         .unwrap();
     assert_eq!(
-        (outcome.status, outcome.failure_count),
+        (outcome.status(), outcome.failure_count()),
         (CanaryStatus::RolledBack, 2)
     );
     assert_eq!(db.sop_method(METHOD).unwrap().unwrap().version, 1);
@@ -496,7 +496,7 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
             .unwrap()
     };
     assert_eq!(
-        (guard().status, guard().trial_run_count),
+        (guard().status(), guard().trial_run_count()),
         (CanaryStatus::Active, 2)
     );
     // A report from a second account for the same run does not consume another slot.
@@ -543,7 +543,7 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
         )
         .unwrap();
     assert_eq!(
-        (guard().status, guard().success_count),
+        (guard().status(), guard().success_count()),
         (CanaryStatus::Promoted, 3)
     );
     assert!(
@@ -557,7 +557,7 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
         scheduler
             .canary_outcome(METHOD, 1, 2, CanaryPolicy::default(), &["other".into()])
             .unwrap()
-            .trial_run_count,
+            .trial_run_count(),
         0
     );
     drop(scheduler);
@@ -567,7 +567,7 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
         reopened
             .canary_outcome(METHOD, 1, 2, CanaryPolicy::default(), &[])
             .unwrap()
-            .status,
+            .status(),
         CanaryStatus::Promoted
     );
     drop(reopened);

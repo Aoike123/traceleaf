@@ -41,13 +41,47 @@ pub enum CronError {
 
 /// UTC date and time with second precision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawUtcDateTime", into = "RawUtcDateTime")]
 pub struct UtcDateTime {
-    pub year: i32,
-    pub month: u8,
-    pub day: u8,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawUtcDateTime {
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+impl TryFrom<RawUtcDateTime> for UtcDateTime {
+    type Error = CronError;
+
+    fn try_from(raw: RawUtcDateTime) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.year, raw.month, raw.day, raw.hour, raw.minute, raw.second,
+        )
+    }
+}
+
+impl From<UtcDateTime> for RawUtcDateTime {
+    fn from(dt: UtcDateTime) -> Self {
+        Self {
+            year: dt.year,
+            month: dt.month,
+            day: dt.day,
+            hour: dt.hour,
+            minute: dt.minute,
+            second: dt.second,
+        }
+    }
 }
 
 impl UtcDateTime {
@@ -95,9 +129,68 @@ impl UtcDateTime {
         })
     }
 
-    fn from_cycle(time: DateTime<Utc>, cycles: i64) -> Self {
+    #[must_use]
+    pub fn year(&self) -> i32 {
+        self.year
+    }
+
+    #[must_use]
+    pub fn month(&self) -> u8 {
+        self.month
+    }
+
+    #[must_use]
+    pub fn day(&self) -> u8 {
+        self.day
+    }
+
+    #[must_use]
+    pub fn hour(&self) -> u8 {
+        self.hour
+    }
+
+    #[must_use]
+    pub fn minute(&self) -> u8 {
+        self.minute
+    }
+
+    #[must_use]
+    pub fn second(&self) -> u8 {
+        self.second
+    }
+
+    fn try_from_cycle(time: DateTime<Utc>, cycles: i64) -> Result<Self, CronError> {
+        let full_year = cycles
+            .checked_mul(CYCLE_YEARS)
+            .and_then(|offset| i64::from(time.year()).checked_add(offset))
+            .ok_or_else(|| CronError::InvalidDateTime("year overflow".into()))?;
+        let year = i32::try_from(full_year).map_err(|_| {
+            CronError::InvalidDateTime(format!("year {full_year} out of i32 range"))
+        })?;
+        Ok(Self {
+            year,
+            month: time.month() as u8,
+            day: time.day() as u8,
+            hour: time.hour() as u8,
+            minute: time.minute() as u8,
+            second: time.second() as u8,
+        })
+    }
+
+    /// Convert Unix epoch seconds into [`UtcDateTime`], returning an error if
+    /// the resulting proleptic Gregorian year exceeds `i32` bounds.
+    pub fn try_from_epoch_secs(epoch_secs: i64) -> Result<Self, CronError> {
+        Self::try_from_cycle(cycle_utc(epoch_secs), epoch_secs.div_euclid(CYCLE_SECONDS))
+    }
+
+    pub fn from_epoch_secs(epoch_secs: i64) -> Self {
+        let time = cycle_utc(epoch_secs);
+        let cycles = epoch_secs.div_euclid(CYCLE_SECONDS);
+        let full_year = i64::from(time.year()).saturating_add(cycles.saturating_mul(CYCLE_YEARS));
+        let year = i32::try_from(full_year.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+            .unwrap_or(if full_year < 0 { i32::MIN } else { i32::MAX });
         Self {
-            year: (i64::from(time.year()) + cycles * CYCLE_YEARS) as i32,
+            year,
             month: time.month() as u8,
             day: time.day() as u8,
             hour: time.hour() as u8,
@@ -106,16 +199,18 @@ impl UtcDateTime {
         }
     }
 
-    pub fn from_epoch_secs(epoch_secs: i64) -> Self {
-        Self::from_cycle(cycle_utc(epoch_secs), epoch_secs.div_euclid(CYCLE_SECONDS))
-    }
-
     pub fn to_epoch_secs(&self) -> i64 {
         let days = days_from_civil(self.year.into(), self.month.into(), self.day.into());
         days * SECONDS_PER_DAY
             + i64::from(self.hour) * 3_600
             + i64::from(self.minute) * 60
             + i64::from(self.second)
+    }
+
+    /// Convert Unix epoch milliseconds into [`UtcDateTime`], returning an error
+    /// if the resulting proleptic Gregorian year exceeds `i32` bounds.
+    pub fn try_from_epoch_ms(epoch_ms: i64) -> Result<Self, CronError> {
+        Self::try_from_epoch_secs(epoch_ms.div_euclid(1_000))
     }
 
     pub fn from_epoch_ms(epoch_ms: i64) -> Self {
@@ -306,12 +401,11 @@ impl CronExpr {
         cron.pattern.years.max = (start.year() + MAX_SEARCH_YEARS) as u16;
         let next = cron.find_next_occurrence(&start, true).ok()?;
         let cycles = start_secs.div_euclid(CYCLE_SECONDS);
-        (i64::from(next.year()) + cycles * CYCLE_YEARS <= i64::from(i32::MAX))
-            .then(|| UtcDateTime::from_cycle(next, cycles))
+        UtcDateTime::try_from_cycle(next, cycles).ok()
     }
 
     pub fn next_after_ms(&self, after_ms: i64) -> Option<i64> {
-        let dt = UtcDateTime::from_epoch_ms(after_ms);
+        let dt = UtcDateTime::try_from_epoch_ms(after_ms).ok()?;
         self.next_after(&dt)?.to_epoch_secs().checked_mul(1_000)
     }
 }
@@ -450,5 +544,59 @@ mod tests {
         // Impossible date Feb 31 returns None
         let impossible = CronExpr::parse("0 0 31 2 *").unwrap();
         assert_eq!(impossible.next_after(&after_2024), None);
+    }
+
+    #[test]
+    fn clock_extremes_and_cycle_boundaries_never_overflow_or_wrap() {
+        let every_min = CronExpr::parse("* * * * *").unwrap();
+        assert_eq!(every_min.next_after_ms(i64::MAX), None);
+        let after_min = every_min
+            .next_after_ms(i64::MIN)
+            .expect("next minute after i64::MIN");
+        assert!(after_min > i64::MIN);
+        assert_eq!(after_min.rem_euclid(60_000), 0);
+
+        assert!(UtcDateTime::try_from_epoch_secs(i64::MAX).is_err());
+        assert!(UtcDateTime::try_from_epoch_secs(i64::MIN).is_err());
+        let max_year = UtcDateTime::new(i32::MAX, 12, 31, 23, 59, 30).unwrap();
+        assert_eq!(every_min.next_after(&max_year), None);
+
+        // Gregorian 400-year cycle boundary: 2369-12-31T23:59:30Z -> 2370-01-01T00:00:00Z
+        let end_of_cycle = UtcDateTime::new(2369, 12, 31, 23, 59, 30).unwrap();
+        let next = every_min.next_after(&end_of_cycle).unwrap();
+        assert_eq!(next, UtcDateTime::new(2370, 1, 1, 0, 0, 0).unwrap());
+
+        // Non-leap century year 2100 skips Feb 29.
+        assert!(!is_leap_year(2100));
+        assert_eq!(days_in_month(2100, 2), 28);
+        let feb_28 = UtcDateTime::new(2100, 2, 28, 23, 59, 0).unwrap();
+        let daily_midnight = CronExpr::parse("0 0 * * *").unwrap();
+        assert_eq!(
+            daily_midnight.next_after(&feb_28),
+            Some(UtcDateTime::new(2100, 3, 1, 0, 0, 0).unwrap())
+        );
+
+        // JSON wire roundtrip preserves format and rejects invalid dates.
+        let json = serde_json::to_value(end_of_cycle).unwrap();
+        assert_eq!(json["year"], 2369);
+        assert_eq!(json["month"], 12);
+        let roundtrip: UtcDateTime = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, end_of_cycle);
+        assert_eq!(roundtrip.year(), 2369);
+        assert_eq!(roundtrip.month(), 12);
+        assert_eq!(roundtrip.day(), 31);
+        assert_eq!(roundtrip.hour(), 23);
+        assert_eq!(roundtrip.minute(), 59);
+        assert_eq!(roundtrip.second(), 30);
+
+        let bad_json = serde_json::json!({
+            "year": 2026,
+            "month": 2,
+            "day": 30,
+            "hour": 0,
+            "minute": 0,
+            "second": 0
+        });
+        assert!(serde_json::from_value::<UtcDateTime>(bad_json).is_err());
     }
 }

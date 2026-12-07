@@ -5,6 +5,7 @@
 //! `AttentionSummary` items with zero LLM token consumption.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use os_governance::AttentionKind;
 use serde::{Deserialize, Serialize};
@@ -190,12 +191,13 @@ pub struct CeoDigestReport {
 impl CeoDigestReport {
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("# Meridian CEO Digest\n\n{}\n\n", self.headline));
+        let _ = writeln!(out, "# Meridian CEO Digest\n\n{}\n", self.headline);
         if !self.department_stats.is_empty() {
             out.push_str("## Department Summary\n");
             for s in &self.department_stats {
-                out.push_str(&format!(
-                    "- **{}**: open={} claimed={} in_progress={} blocked={} escalated={} overdue_tickets={} overdue_slots={} qa_failures={} circuit_broken={}\n",
+                let _ = writeln!(
+                    out,
+                    "- **{}**: open={} claimed={} in_progress={} blocked={} escalated={} overdue_tickets={} overdue_slots={} qa_failures={} circuit_broken={}",
                     s.department,
                     s.open_tickets,
                     s.claimed_tickets,
@@ -206,17 +208,18 @@ impl CeoDigestReport {
                     s.overdue_slots,
                     s.qa_failures,
                     s.circuit_broken_accounts
-                ));
+                );
             }
             out.push('\n');
         }
         if !self.attention_items.is_empty() {
             out.push_str("## Prioritized Attention Items\n");
             for item in &self.attention_items {
-                out.push_str(&format!(
-                    "- [P{}] ({}) {} — {}\n",
+                let _ = writeln!(
+                    out,
+                    "- [P{}] ({}) {} — {}",
                     item.priority, item.department, item.summary, item.recommended_action
-                ));
+                );
             }
         }
         out
@@ -462,8 +465,12 @@ impl DepartmentHeadLoop {
             let stats = stats_map
                 .entry(budget.department)
                 .or_insert_with(|| DepartmentStats::empty(budget.department));
-            let over_daily = budget.daily_spend_usd >= budget.daily_budget_usd;
-            let over_monthly = budget.monthly_spend_usd >= budget.monthly_budget_usd;
+            let over_daily = !budget.daily_spend_usd.is_finite()
+                || !budget.daily_budget_usd.is_finite()
+                || budget.daily_spend_usd >= budget.daily_budget_usd;
+            let over_monthly = !budget.monthly_spend_usd.is_finite()
+                || !budget.monthly_budget_usd.is_finite()
+                || budget.monthly_spend_usd >= budget.monthly_budget_usd;
             if budget.circuit_broken || over_daily || over_monthly {
                 stats.circuit_broken_accounts += 1;
                 items.push(AttentionSummary {
