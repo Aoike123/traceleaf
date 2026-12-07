@@ -2,7 +2,6 @@
  * View-model interfaces and identifiers for the calibrated agy-monochrome preview fixtures.
  */
 import type {
-  ApprovalCardFixture,
   CodeDiffFile,
   HistoryFixture,
   HistoryModelRow,
@@ -16,7 +15,6 @@ import type {
 } from '../../contracts/os.ts';
 
 export type {
-  ApprovalCardFixture,
   HistoryFixture,
   HistoryModelRow,
   HistoryPeriodId,
@@ -75,47 +73,6 @@ export interface LeftRailFixture {
   codeProjects: CodeProjectGroup[];
   cacheLabel: string;
   cacheBytes: number;
-}
-
-/* ------------------------------ CEO inbox ------------------------------ */
-
-export interface BrowserHandoffFixture {
-  sessionLabel: string;
-  url: string;
-  bannerText: string;
-  pageTitle: string;
-  pageDetail: string;
-  cursorLabel: string;
-  metrics: Array<{ label: string; value: string; tone?: 'ok' }>;
-  confirmTitle: string;
-  confirmDetail: string;
-}
-
-export interface RunningTaskFixture {
-  id: string;
-  title: string;
-  subtitle: string;
-  space: SpaceId;
-  elapsed: string;
-  costUsd: number;
-  state: 'running' | 'review';
-  source: 'codex' | 'dsh' | 'team';
-}
-
-export interface DockLineFixture {
-  id: string;
-  label: string;
-  meta: string;
-  detail: string[];
-}
-
-export interface CeoFixture {
-  subtitle: string;
-  approvals: ApprovalCardFixture[];
-  browser: BrowserHandoffFixture;
-  running: RunningTaskFixture[];
-  dock: DockLineFixture[];
-  queueSeed: string;
 }
 
 /* ------------------------------ Overview ------------------------------ */
@@ -300,7 +257,6 @@ export interface CleanupItemFixture {
 
 export interface WorkspaceFixtures {
   leftRail: LeftRailFixture;
-  ceo: CeoFixture;
   overview: OverviewFixture;
   quota: QuotaFixture;
   history: HistoryFixture;

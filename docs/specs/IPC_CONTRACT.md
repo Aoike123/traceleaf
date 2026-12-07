@@ -1,7 +1,7 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
 > 状态：LOCKED（Phase 0 最终产品架构对齐 · 对应 Constitution v2.1.0）  
-> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0006` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **6 个** SQLite 迁移文件实现 100% 三方对齐。
+> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0007` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **7 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---
 
@@ -124,13 +124,14 @@ pub struct PoolEndpointView {
 
 ## 二、Phase 2 净室新增契约（4 组领域能力，20 条 IPC：#34–#53）
 
-> 存储迁移清单（`crates/os-db/migrations/` 共 **6 个**幂等迁移，禁止修改已落盘历史迁移）：
+> 存储迁移清单（`crates/os-db/migrations/` 共 **7 个**幂等迁移，禁止修改已落盘历史迁移）：
 > - `0001_schema.sql`：核心 13+ 张表与基础视图
 > - `0002_seed_defaults.sql`：默认角色档位与内置做法种子
 > - `0003_assets_browser_guardrails.sql`：`global_assets`、`execution_guardrails`、`archived_sop_methods`、`browser_sessions`
 > - `0004_pool_strategies_and_turn_recovery.sql`：`pool_strategies`（持久化的流量池路由策略表）
 > - `0005_departments_and_employees.sql`：`departments`、`employees`、`combo_hubs`、`method_combo_bindings`（N:M 做法 ↔ 组合 Hub）、`threads.combo_hub_id` / `threads.usage_priority_json` / `threads.pinned_pool_id` 列扩展及 `role_profiles` / 初始员工组合种子
 > - `0006_extensible_studios_and_integrity.sql`：放开 `employees.view_kind` 为任意非空工作室 ID、新增 `threads.employee_id` / `threads.usage_priority_explicit`、将 `attention_queue.thread_id` 设为可空并清理历史合成 `'ceo'` 收件箱线程、新增 `config_notices` 持久化缺失 ComboHub 降级告警
+> - `0007_runtime_dispatch_and_scheduler_ledger.sql`：持久化媒体派发幂等账本 `job_dispatch_ledger`、联动解除 `ambiguous_alert` 的触发器 `os_pool_resolve_dispatch_ambiguity`，以及调度出站幂等账本 `scheduler_dispatches`
 
 ### Group A · 全局资产库（AssetHub）与跨项目复用（5 条：#34–#38）
 

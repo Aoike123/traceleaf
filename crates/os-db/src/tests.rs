@@ -187,6 +187,17 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
         (7, "0007_runtime_dispatch_and_scheduler_ledger.sql")
     );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
+    let fk_violations: Vec<(String, i64, String, i64)> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })?;
+    assert!(
+        fk_violations.is_empty(),
+        "unexpected foreign key violations after fresh migration: {fk_violations:?}"
+    );
     assert!(db.role_profile("writer:budget")?.is_some());
     assert!(db.role_profile("rust_architect:flagship")?.is_some());
     assert!(db.role_profile("video_director:balanced")?.is_some());

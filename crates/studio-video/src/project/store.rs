@@ -15,6 +15,106 @@ use thiserror::Error;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum retry attempts for transient Windows sharing or access-denied errors.
+///
+/// Twelve attempts with capped exponential backoff (`5 ms` up to `250 ms`) provide roughly
+/// `1.8 s` of total wait budget so antivirus scanners, search indexers, and concurrent
+/// processes can release short-lived file handles without stalling indefinitely.
+const WINDOWS_TRANSIENT_MAX_RETRIES: u32 = 12;
+
+/// Initial backoff delay in milliseconds for transient Windows I/O retries.
+const WINDOWS_TRANSIENT_BASE_DELAY_MS: u64 = 5;
+
+/// Maximum single-step backoff delay in milliseconds for transient Windows I/O retries.
+const WINDOWS_TRANSIENT_MAX_DELAY_MS: u64 = 250;
+
+fn is_transient_windows_io_error(err: &std::io::Error) -> bool {
+    cfg!(windows)
+        && (err.kind() == ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+fn transient_backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(10);
+    let delay_ms = (WINDOWS_TRANSIENT_BASE_DELAY_MS << shift).min(WINDOWS_TRANSIENT_MAX_DELAY_MS);
+    Duration::from_millis(delay_ms)
+}
+
+fn retry_transient_io<T, F>(mut op: F) -> Result<T, std::io::Error>
+where
+    F: FnMut() -> Result<T, std::io::Error>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if attempt < WINDOWS_TRANSIENT_MAX_RETRIES
+                    && is_transient_windows_io_error(&err) =>
+            {
+                std::thread::sleep(transient_backoff_delay(attempt));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_ntfs_deleted_path(path: &Path) -> bool {
+    let mut prev_extend = false;
+    for component in path.components() {
+        if let Component::Normal(seg) = component {
+            let text = seg.to_string_lossy();
+            if prev_extend && text.eq_ignore_ascii_case("$deleted") {
+                return true;
+            }
+            prev_extend = text.eq_ignore_ascii_case("$extend");
+        } else {
+            prev_extend = false;
+        }
+    }
+    false
+}
+
+fn canonicalize_with_retry(path: &Path) -> Result<PathBuf, std::io::Error> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::canonicalize(path) {
+            #[cfg(windows)]
+            Ok(resolved) if is_ntfs_deleted_path(&resolved) => {
+                if attempt < WINDOWS_TRANSIENT_MAX_RETRIES {
+                    std::thread::sleep(transient_backoff_delay(attempt));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "path resolved to transient NTFS deleted entry",
+                ));
+            }
+            Ok(resolved) => return Ok(resolved),
+            Err(err)
+                if attempt < WINDOWS_TRANSIENT_MAX_RETRIES
+                    && is_transient_windows_io_error(&err) =>
+            {
+                std::thread::sleep(transient_backoff_delay(attempt));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_bytes_with_retry(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    retry_transient_io(|| fs::read(path))
+}
+
+fn read_to_string_with_retry(path: &Path) -> Result<String, std::io::Error> {
+    let bytes = read_bytes_with_retry(path)?;
+    String::from_utf8(bytes).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+}
+
 fn append_normalized_suffix(mut base: PathBuf, suffix: &Path) -> Result<PathBuf, StoreError> {
     for component in suffix.components() {
         match component {
@@ -37,7 +137,7 @@ fn append_normalized_suffix(mut base: PathBuf, suffix: &Path) -> Result<PathBuf,
 fn physical_path(path: &Path) -> Result<PathBuf, StoreError> {
     let absolute = std::path::absolute(path)?;
     for parent in absolute.ancestors() {
-        match fs::canonicalize(parent) {
+        match canonicalize_with_retry(parent) {
             Ok(base) => {
                 let Ok(suffix) = absolute.strip_prefix(parent) else {
                     continue;
@@ -78,13 +178,38 @@ fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
-    let handle = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)?;
+    let mut attempt = 0u32;
+    let handle = loop {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+        {
+            Ok(handle) => break handle,
+            Err(err)
+                if err.kind() == ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5)) =>
+            {
+                return Ok(());
+            }
+            Err(err)
+                if attempt < WINDOWS_TRANSIENT_MAX_RETRIES
+                    && matches!(err.raw_os_error(), Some(32 | 33)) =>
+            {
+                std::thread::sleep(transient_backoff_delay(attempt));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     match handle.sync_all() {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => Ok(()),
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                || matches!(err.raw_os_error(), Some(5)) =>
+        {
+            Ok(())
+        }
         Err(err) => Err(err),
     }
 }
@@ -190,18 +315,55 @@ impl TargetLockMap {
     }
 
     fn key_from_resolved(resolved: &Path) -> String {
-        let raw = resolved.to_string_lossy();
         #[cfg(windows)]
         {
-            raw.replace('/', "\\").to_lowercase()
+            let raw = resolved.to_string_lossy().replace('/', "\\");
+            let stripped = if raw
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("\\\\?\\unc\\"))
+            {
+                format!("\\\\{}", &raw[8..])
+            } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+                rest.to_string()
+            } else {
+                raw
+            };
+            let mut normalized = PathBuf::new();
+            let mut has_root = false;
+            let mut normal_depth = 0usize;
+            for component in Path::new(&stripped).components() {
+                match component {
+                    Component::Prefix(prefix) => {
+                        normalized.push(prefix.as_os_str());
+                    }
+                    Component::RootDir => {
+                        normalized.push(component.as_os_str());
+                        has_root = true;
+                    }
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if normal_depth > 0 {
+                            normalized.pop();
+                            normal_depth -= 1;
+                        } else if !has_root {
+                            normalized.push(component.as_os_str());
+                        }
+                    }
+                    Component::Normal(seg) => {
+                        normalized.push(seg);
+                        normal_depth += 1;
+                    }
+                }
+            }
+            normalized.to_string_lossy().to_lowercase()
         }
         #[cfg(target_os = "macos")]
         {
-            raw.to_lowercase()
+            resolved.to_string_lossy().to_lowercase()
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            raw.into_owned()
+            resolved.to_string_lossy().into_owned()
         }
     }
 
@@ -228,12 +390,14 @@ impl TargetLockMap {
     }
 
     fn open_lock_file(lock_path: &Path) -> Result<File, StoreError> {
-        Ok(OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?)
+        Ok(retry_transient_io(|| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)
+        })?)
     }
 
     /// Acquires an exclusive in-process and cross-process advisory lock for `path`.
@@ -258,9 +422,9 @@ impl TargetLockMap {
             exclusive: true,
         };
 
-        fs::create_dir_all(&parent)?;
+        retry_transient_io(|| fs::create_dir_all(&parent))?;
         let file = Self::open_lock_file(&lock_path)?;
-        file.lock()?;
+        retry_transient_io(|| file.lock())?;
 
         Ok(TargetLockGuard {
             _file_lock: Some(AdvisoryFileLock(file)),
@@ -290,9 +454,9 @@ impl TargetLockMap {
             exclusive: false,
         };
 
-        let file_lock = if parent.exists() {
+        let file_lock = if matches!(retry_transient_io(|| parent.try_exists()), Ok(true)) {
             let file = Self::open_lock_file(&lock_path)?;
-            file.lock_shared()?;
+            retry_transient_io(|| file.lock_shared())?;
             Some(AdvisoryFileLock(file))
         } else {
             None
@@ -326,7 +490,7 @@ impl TargetLockMap {
             exclusive: true,
         };
 
-        fs::create_dir_all(&parent)?;
+        retry_transient_io(|| fs::create_dir_all(&parent))?;
         let file = Self::open_lock_file(&lock_path)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(TargetLockGuard {
@@ -380,22 +544,7 @@ fn temp_sibling_path(target: &Path) -> Result<(PathBuf, PathBuf), StoreError> {
 }
 
 fn retry_transient_rename(from: &Path, to: &Path) -> Result<(), std::io::Error> {
-    let mut attempt = 0u32;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if cfg!(windows)
-                    && attempt < 4
-                    && (err.kind() == ErrorKind::PermissionDenied
-                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
-            {
-                std::thread::sleep(Duration::from_millis(10u64 << attempt));
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    retry_transient_io(|| fs::rename(from, to))
 }
 
 /// Atomically writes `bytes` to `target` using temp file, `sync_all`, rename, and `sync_dir`.
@@ -406,26 +555,31 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), StoreError>
     if target.as_os_str().is_empty() {
         return Err(StoreError::InvalidPath("empty target path".to_string()));
     }
-    let (parent, tmp_path) = temp_sibling_path(target)?;
-    fs::create_dir_all(&parent)?;
+    let (parent, _) = temp_sibling_path(target)?;
+    retry_transient_io(|| fs::create_dir_all(&parent))?;
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
+    let tmp_path = retry_transient_io(|| {
+        let (_, candidate_tmp) = temp_sibling_path(target)
+            .map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err.to_string()))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_tmp)?;
 
-    let write_res = (|| -> Result<(), std::io::Error> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+        let write_res = (|| -> Result<(), std::io::Error> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
 
-    drop(file);
+        drop(file);
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StoreError::Io(err));
-    }
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&candidate_tmp);
+            return Err(err);
+        }
+        Ok(candidate_tmp)
+    })?;
 
     if let Err(err) = retry_transient_rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
@@ -445,13 +599,13 @@ pub fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Result<(), S
 }
 
 pub fn read_json<T: DeserializeOwned>(target: &Path) -> Result<T, StoreError> {
-    let raw = fs::read_to_string(target)?;
+    let raw = read_to_string_with_retry(target)?;
     let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     Ok(serde_json::from_str(stripped)?)
 }
 
 pub fn read_json_or_default<T: DeserializeOwned + Default>(target: &Path) -> Result<T, StoreError> {
-    match fs::read_to_string(target) {
+    match read_to_string_with_retry(target) {
         Ok(raw) => {
             let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
             Ok(serde_json::from_str(stripped)?)
@@ -495,7 +649,7 @@ where
     F: FnOnce(&mut T) -> Result<R, StoreError>,
 {
     locks.with_lock(target, || {
-        let mut current: T = match fs::read_to_string(target) {
+        let mut current: T = match read_to_string_with_retry(target) {
             Ok(raw) => {
                 let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
                 serde_json::from_str(stripped)?
@@ -531,7 +685,7 @@ pub fn read_versioned_json<T: DeserializeOwned + Default>(
     locks: &TargetLockMap,
     target: &Path,
 ) -> Result<VersionedDoc<T>, StoreError> {
-    locks.with_shared_lock(target, || match fs::read_to_string(target) {
+    locks.with_shared_lock(target, || match read_to_string_with_retry(target) {
         Ok(raw) => {
             let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
             let doc: VersionedDoc<T> = serde_json::from_str(stripped)?;
@@ -554,7 +708,7 @@ pub fn write_versioned_json<T: Serialize + DeserializeOwned + Default>(
     next_data: T,
 ) -> Result<VersionedDoc<T>, StoreError> {
     locks.with_lock(target, || {
-        let current: VersionedDoc<T> = match fs::read_to_string(target) {
+        let current: VersionedDoc<T> = match read_to_string_with_retry(target) {
             Ok(raw) => {
                 let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
                 serde_json::from_str(stripped)?
@@ -574,4 +728,66 @@ pub fn write_versioned_json<T: Serialize + DeserializeOwned + Default>(
         atomic_write_json(target, &next)?;
         Ok(next)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn store_windows_key_normalization_strips_verbatim_dots_and_case() {
+        let verbatim = Path::new(r"\\?\C:\Users\Studio\Project\State\Counter.json");
+        let standard = Path::new(r"c:/Users/studio/./Project/sub/../State/counter.json");
+        assert_eq!(
+            TargetLockMap::key_from_resolved(verbatim),
+            r"c:\users\studio\project\state\counter.json"
+        );
+        assert_eq!(
+            TargetLockMap::key_from_resolved(verbatim),
+            TargetLockMap::key_from_resolved(standard)
+        );
+
+        let verbatim_unc = Path::new(r"\\?\UNC\MediaHost\Share\sub\..\Clip.json");
+        let standard_unc = Path::new("//mediahost/share/./clip.json");
+        assert_eq!(
+            TargetLockMap::key_from_resolved(verbatim_unc),
+            r"\\mediahost\share\clip.json"
+        );
+        assert_eq!(
+            TargetLockMap::key_from_resolved(verbatim_unc),
+            TargetLockMap::key_from_resolved(standard_unc)
+        );
+    }
+
+    #[test]
+    fn store_transient_error_predicate_and_sync_dir() {
+        let not_found = std::io::Error::from(ErrorKind::NotFound);
+        assert!(!is_transient_windows_io_error(&not_found));
+
+        #[cfg(windows)]
+        {
+            for code in [5, 32, 33] {
+                let err = std::io::Error::from_raw_os_error(code);
+                assert!(
+                    is_transient_windows_io_error(&err),
+                    "Windows OS error {code} must be treated as transient"
+                );
+            }
+            let perm = std::io::Error::from(ErrorKind::PermissionDenied);
+            assert!(is_transient_windows_io_error(&perm));
+            assert!(is_ntfs_deleted_path(Path::new(
+                r"\\?\C:\$Extend\$Deleted\0004000000012345"
+            )));
+            assert!(!is_ntfs_deleted_path(Path::new(
+                r"\\?\C:\Users\Studio\Project\state\counter.json"
+            )));
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("meridian-store-sync-dir-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp sync dir");
+        sync_dir(&dir).expect("sync_dir should succeed on existing directory");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

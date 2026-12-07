@@ -18,6 +18,7 @@ import type {
   UsagePriority,
 } from '../../contracts/os.ts';
 import {
+  bindProjectMethod,
   deleteComboHub,
   deleteDepartment,
   deleteEmployee,
@@ -66,6 +67,7 @@ export interface UseApprovalAndPoolActionsParams {
   setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
   setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
   setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
+  setProjectMethodBindings?: Dispatch<SetStateAction<Record<string, string | null>>>;
   setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
   setTauriThreads: Dispatch<SetStateAction<ThreadSummary[] | null>>;
   refreshOperations: () => void;
@@ -86,6 +88,7 @@ export function useApprovalAndPoolActions({
   setEmployees,
   setComboHubs,
   setMethodComboBindings,
+  setProjectMethodBindings,
   setThreads,
   setTauriThreads,
   refreshOperations,
@@ -445,6 +448,16 @@ export function useApprovalAndPoolActions({
     return next;
   };
 
+  const handleBindProjectMethod = async (workspaceId: string, methodId: string | null) => {
+    const saved = await bindProjectMethod(workspaceId, methodId);
+    setProjectMethodBindings?.((prev) => ({
+      ...prev,
+      [saved.workspace_id]: saved.method_id ?? null,
+    }));
+    refreshOperations();
+    return saved;
+  };
+
   return {
     handleResolveApproval,
     handleChangeRoute,
@@ -464,5 +477,6 @@ export function useApprovalAndPoolActions({
     handleUpsertComboHub,
     handleDeleteComboHub,
     handleLinkMethodComboHub,
+    handleBindProjectMethod,
   };
 }

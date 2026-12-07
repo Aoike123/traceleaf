@@ -58,6 +58,30 @@ test('check-ui-feel AST catches CSS transition shorthand, gap, grid-template-*, 
       content: `<div style={{ transitionProperty: 'opacity, gap' }} />`,
       expectMatch: /forbidden inline transitionProperty \(gap\)/,
     },
+    {
+      name: 'inline TSX ternary transition smuggling layout left',
+      relPath: 'shell/BadTernary.tsx',
+      content: `<div style={{ transition: cond ? 'left 150ms ease' : 'none' }} />`,
+      expectMatch: /forbidden layout transition 'left'/,
+    },
+    {
+      name: 'inline TSX multiline ternary transition defaulting to all',
+      relPath: 'shell/BadMultiline.tsx',
+      content: `<div\n  style={{\n    transition: active\n      ? '150ms ease'\n      : 'none',\n  }}\n/>`,
+      expectMatch: /defaults to 'all'/,
+    },
+    {
+      name: 'inline TSX ternary transitionProperty smuggling width',
+      relPath: 'shell/BadTernaryProp.tsx',
+      content: `<div style={{ transitionProperty: cond ? 'opacity, width' : 'opacity' }} />`,
+      expectMatch: /forbidden inline transitionProperty \(width\)/,
+    },
+    {
+      name: 'inline TSX template literal transition smuggling top',
+      relPath: 'shell/BadTemplate.tsx',
+      content: `<div style={{ transition: \`top \${dur}ms ease\` }} />`,
+      expectMatch: /forbidden layout transition 'top'/,
+    },
   ];
 
   for (const c of bypassCases) {
@@ -92,4 +116,8 @@ test('check-ui-feel AST allows GPU-composited opacity/transform/border-color tra
   const cleanTsx = `<div style={{ transition: 'opacity 150ms ease, transform 150ms ease' }} />`;
   const tsxViolations = lintUiFeelContent({ relPath: 'shell/Clean.tsx', content: cleanTsx });
   assert.deepEqual(tsxViolations, []);
+
+  const cleanTernaryTsx = `<div style={{ transition: cond ? 'opacity 150ms ease' : 'none' }} />`;
+  const ternaryViolations = lintUiFeelContent({ relPath: 'shell/CleanTernary.tsx', content: cleanTernaryTsx });
+  assert.deepEqual(ternaryViolations, []);
 });

@@ -7,7 +7,7 @@
 - [Meridian 项目宪法（v2.1.0）](specs/CONSTITUTION.md)（同步镜像：[`.specify/memory/constitution.md`](../.specify/memory/constitution.md)）— 4 条不可妥协架构红线、单一 D65 暗房视觉宪章、平等三栏组织模型、6 项作用域边界与治理修订流程。
 - [统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）](specs/IA_AND_UI_DESIGN.md) — 四方基线（Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot）、动态「部门 → 员工 (Bot)」×「N:M 做法 ↔ ComboHub」、`WorkspaceViewRegistry` 三栏双向槽位与顶栏双悬浮面板（`Overview` + `agy-lens`）、WCAG 2.2 AA 与 D65 令牌/四级按钮文法。
 - [三路手感与物理交互参数冻结规范（FEEL_SPEC）](specs/FEEL_SPEC.md) — 冻结的动效曲线/时长、画布/导演台物理参数、流内浏览器视口与顶栏悬浮遥测点阵交互契约。
-- [净室前后端通信契约（IPC_CONTRACT）](specs/IPC_CONTRACT.md) — 69 条已注册 Tauri IPC 命令、4 个 `os://*` 事件通道与 5 个 SQLite 迁移文件（`0001`–`0005`）三方对齐清单。
+- [净室前后端通信契约（IPC_CONTRACT）](specs/IPC_CONTRACT.md) — 69 条已注册 Tauri IPC 命令、4 个 `os://*` 事件通道与 7 个 SQLite 迁移文件（`0001`–`0007`）三方对齐清单。
 
 ## 系统架构与工程台账
 

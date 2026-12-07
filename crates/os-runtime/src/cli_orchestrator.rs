@@ -380,19 +380,21 @@ impl CliOrchestrator {
             let released = g.release().await;
             let wrote_already = g.has_writes() || has_written.load(Ordering::Acquire);
             if let Err(e) = &result
-                && let Some(action) = self.classify_cli_failure(
-                    e,
-                    pool,
-                    &ep.id,
-                    model,
-                    &excluded,
-                    quota_guards,
-                    guardrails.auto_substitute,
-                    wrote_already,
-                    turn,
-                    released.is_ok() && server_closed.is_ok(),
-                    adaptive_single_pool,
-                )
+                && let Some(action) = self
+                    .classify_cli_failure(
+                        e,
+                        pool,
+                        &ep.id,
+                        model,
+                        &excluded,
+                        quota_guards,
+                        guardrails.auto_substitute,
+                        wrote_already,
+                        turn,
+                        released.is_ok() && server_closed.is_ok(),
+                        adaptive_single_pool,
+                    )
+                    .await
             {
                 for text in steers {
                     history.user(turn.redactor.text(&text));
@@ -427,7 +429,7 @@ impl CliOrchestrator {
         clippy::too_many_arguments,
         reason = "evaluates CLI failure outcome and cross-pool rotation eligibility"
     )]
-    fn classify_cli_failure(
+    async fn classify_cli_failure(
         &self,
         e: &CliError,
         pool: &str,
@@ -465,7 +467,7 @@ impl CliOrchestrator {
                 check_excluded.insert(endpoint_id.to_owned());
                 let no_more_in_pool = self
                     .pool
-                    .resolve_adaptive_candidate_for_thread(
+                    .resolve_adaptive_candidate_for_thread_async(
                         &[pool.to_owned()],
                         None,
                         model,
@@ -475,6 +477,7 @@ impl CliOrchestrator {
                         Some(&turn.ctx.thread_id),
                         false,
                     )
+                    .await
                     .is_err();
                 if no_more_in_pool {
                     guards.mark_exhausted(pool, e.resets_at_ms, QuotaWindowKind::Unknown);

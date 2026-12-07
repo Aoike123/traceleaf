@@ -18,7 +18,7 @@ use studio_video::tools::{
 };
 use studio_video_drivers::{
     Credentials, DriverError, HttpClient, JobState, MediaDriver, MediaDriverResult, Operation,
-    RemoteJob, driver_by_id,
+    RemoteJob,
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -38,12 +38,17 @@ use super::voice::{commit_voice_synthesis_with_guard, replace_audio_extension};
 const MAX_DISPATCH_ATTEMPT_PROBES: usize = 1024;
 
 enum DispatchSlot {
-    Fresh { request_key: String },
-    Resume { entry: DispatchLedgerEntry },
+    Fresh {
+        request_key: String,
+        attempt_index: usize,
+    },
+    Resume {
+        entry: DispatchLedgerEntry,
+    },
 }
 
 struct LeaseTransport {
-    driver: &'static dyn MediaDriver,
+    driver: Arc<dyn MediaDriver>,
     canonical_driver_id: String,
     endpoint_id: String,
     endpoint_pool_id: String,
@@ -104,7 +109,10 @@ fn find_dispatch_slot(
             .lookup_dispatch_by_request_key(&key)
             .map_err(|err| StudioError::Message(err.to_string()))?
         else {
-            return Ok(DispatchSlot::Fresh { request_key: key });
+            return Ok(DispatchSlot::Fresh {
+                request_key: key,
+                attempt_index: attempt,
+            });
         };
 
         match entry.status.as_str() {
@@ -160,9 +168,22 @@ fn find_dispatch_slot(
                     return Ok(DispatchSlot::Resume { entry });
                 }
                 if explicit_idempotency {
-                    return Ok(DispatchSlot::Fresh {
-                        request_key: format!("{base_key}#r{}", attempt + 1),
-                    });
+                    for next_attempt in (attempt + 1)..MAX_DISPATCH_ATTEMPT_PROBES {
+                        let next_key = format!("{base_key}#r{next_attempt}");
+                        if pool_router
+                            .lookup_dispatch_by_request_key(&next_key)
+                            .map_err(|err| StudioError::Message(err.to_string()))?
+                            .is_none()
+                        {
+                            return Ok(DispatchSlot::Fresh {
+                                request_key: next_key,
+                                attempt_index: next_attempt,
+                            });
+                        }
+                    }
+                    return Err(StudioError::Message(
+                        "exceeded dispatch ledger attempt probe limit for request_key".into(),
+                    ));
                 }
             }
             "completed" => {
@@ -269,7 +290,7 @@ fn resolve_lease_transport(
         }
     }
 
-    let Some(driver) = driver_by_id(canonical_driver_id) else {
+    let Some(driver) = media_ctx.driver_registry.get_arc(canonical_driver_id) else {
         return Err(StudioError::Validation(format!(
             "unknown media driver `{ep_driver_id}`"
         )));
@@ -393,7 +414,7 @@ pub(crate) async fn execute_media_tool(
         args,
     );
 
-    let request_key =
+    let (request_key, initial_attempt_index) =
         match find_dispatch_slot(pool_router, &base_request_key, explicit_idempotency)? {
             DispatchSlot::Resume { entry } => {
                 return resume_accepted_dispatch(
@@ -413,7 +434,10 @@ pub(crate) async fn execute_media_tool(
                 )
                 .await;
             }
-            DispatchSlot::Fresh { request_key } => request_key,
+            DispatchSlot::Fresh {
+                request_key,
+                attempt_index,
+            } => (request_key, attempt_index),
         };
 
     let candidate_pools = resolve_candidate_pools(
@@ -424,7 +448,8 @@ pub(crate) async fn execute_media_tool(
     )?;
 
     let mut excluded_endpoints = HashSet::new();
-    let mut attempt_index = 0usize;
+    let mut pending_request_key = Some(request_key);
+    let mut next_probe_index = initial_attempt_index + 1;
 
     'pool_loop: for pool_id in &candidate_pools {
         loop {
@@ -506,12 +531,33 @@ pub(crate) async fn execute_media_tool(
                 }
             };
 
-            let attempt_request_key = if attempt_index == 0 {
-                request_key.clone()
+            let attempt_request_key = if let Some(initial_key) = pending_request_key.take() {
+                initial_key
             } else {
-                format!("{base_request_key}#r{attempt_index}")
+                let mut found = None;
+                while next_probe_index < MAX_DISPATCH_ATTEMPT_PROBES {
+                    let candidate = format!("{base_request_key}#r{next_probe_index}");
+                    next_probe_index += 1;
+                    match pool_router.lookup_dispatch_by_request_key(&candidate) {
+                        Ok(None) => {
+                            found = Some(candidate);
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(err) => {
+                            drop(lease);
+                            return Err(StudioError::Message(err.to_string()));
+                        }
+                    }
+                }
+                let Some(key) = found else {
+                    drop(lease);
+                    return Err(StudioError::Message(
+                        "exceeded dispatch ledger attempt probe limit for request_key".into(),
+                    ));
+                };
+                key
             };
-            attempt_index += 1;
 
             telemetry
                 .record_media_job(job_record.clone())
@@ -748,6 +794,43 @@ async fn resume_accepted_dispatch(
             "cannot resume accepted dispatch `{}`: original endpoint `{}` is unavailable",
             entry.job_id, entry.endpoint_id
         )));
+    }
+    if lease.generation != entry.endpoint_generation {
+        let current_generation = lease.generation;
+        drop(lease);
+        let job_record = MediaJobTelemetry {
+            job_id: entry.job_id.clone(),
+            workspace_id: workspace_id.to_string(),
+            studio_id: studio_id.to_string(),
+            thread_id,
+            deliverable_id: None,
+            node_id: None,
+            pack: pack.to_string(),
+            operation: operation.tool().to_string(),
+            pool_id: entry.pool_id.clone(),
+            endpoint_id: entry.endpoint_id.clone(),
+            driver_id: canonical_media_driver_id(&entry.driver_id).to_string(),
+            model: requested_model.map(str::to_string),
+            status: "running".to_string(),
+            duration_ms: None,
+            cost_usd: None,
+            output_rel_path: Some(targets.target_rel.clone()),
+            created_at_ms: entry.created_at_ms,
+            finished_at_ms: None,
+        };
+        return Err(fail_closed_ambiguous(
+            pool_router,
+            telemetry,
+            job_record,
+            &entry.job_id,
+            entry.dispatch_epoch,
+            0,
+            format!(
+                "cannot resume accepted dispatch `{}`: endpoint `{}` generation changed from {} to {}",
+                entry.job_id, entry.endpoint_id, entry.endpoint_generation, current_generation
+            ),
+        )
+        .await);
     }
 
     let transport = match resolve_lease_transport(

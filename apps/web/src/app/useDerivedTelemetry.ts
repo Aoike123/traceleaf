@@ -76,6 +76,7 @@ export interface UseDerivedTelemetryParams {
   codeRuns: Record<string, PlaybookRun>;
   accountsData: McnAccount[] | undefined;
   methodsData: UnifiedMethod[] | undefined;
+  activeProjectMethodId?: string | null;
   cleanedIds: string[];
   refreshTick: number;
 }
@@ -223,6 +224,7 @@ export function useDerivedTelemetry({
   codeRuns,
   accountsData,
   methodsData,
+  activeProjectMethodId,
   cleanedIds,
   refreshTick,
 }: UseDerivedTelemetryParams) {
@@ -414,9 +416,10 @@ export function useDerivedTelemetry({
   }, [accountsData, activeVideoProject.id]);
 
   const currentRun = lastStudio === 'code' ? codeRuns[worktree] : videoRun;
+  const resolvedMethodId = currentRun?.method_id ?? activeProjectMethodId ?? null;
   const currentMethod = useMemo(
-    () => methodsData?.find((m) => m.id === currentRun?.method_id),
-    [methodsData, currentRun?.method_id],
+    () => (resolvedMethodId ? methodsData?.find((m) => m.id === resolvedMethodId) : undefined),
+    [methodsData, resolvedMethodId],
   );
   const currentVersion = useMemo(
     () => currentMethod?.versions.find((v) => v.version === currentRun?.version),

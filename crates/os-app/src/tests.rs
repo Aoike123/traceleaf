@@ -4815,7 +4815,7 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
     use std::collections::VecDeque;
 
     enum Step {
-        QuotaExhausted { resets_at_ms: i64 },
+        QuotaExhausted { ttl_ms: i64 },
         Ok(&'static str),
     }
 
@@ -4823,6 +4823,7 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
     struct QuotaTransport {
         steps: Mutex<VecDeque<Step>>,
         seen_urls: Mutex<Vec<String>>,
+        recorded_resets_at: std::sync::atomic::AtomicI64,
     }
 
     #[async_trait]
@@ -4836,10 +4837,15 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
                 .pop_front()
                 .unwrap_or(Step::Ok("default"));
             match step {
-                Step::QuotaExhausted { resets_at_ms } => Err(WireError::QuotaExhausted {
-                    resets_at_ms: Some(resets_at_ms),
-                    window: QuotaWindowKind::FiveHour,
-                }),
+                Step::QuotaExhausted { ttl_ms } => {
+                    let resets_at_ms = os_core::time::now_ms() + ttl_ms;
+                    self.recorded_resets_at
+                        .store(resets_at_ms, std::sync::atomic::Ordering::Release);
+                    Err(WireError::QuotaExhausted {
+                        resets_at_ms: Some(resets_at_ms),
+                        window: QuotaWindowKind::FiveHour,
+                    })
+                }
                 Step::Ok(text) => {
                     let sse = format!(
                         "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":3}}}}\n\ndata: [DONE]\n\n"
@@ -4928,12 +4934,9 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
 
     // Phase 2: Reopen from disk and verify MeridianApp::build seeds guards + BootstrapState.recent_media_jobs + Adaptive turns.
     let transport = Arc::new(QuotaTransport::default());
-    let resets_at = os_core::time::now_ms() + 140;
     {
         let mut steps = transport.steps.lock().unwrap();
-        steps.push_back(Step::QuotaExhausted {
-            resets_at_ms: resets_at,
-        });
+        steps.push_back(Step::QuotaExhausted { ttl_ms: 1_500 });
         steps.push_back(Step::Ok("t1-fb"));
         steps.push_back(Step::Ok("t2-skip-pri"));
         steps.push_back(Step::Ok("t3-recovered"));
@@ -5130,7 +5133,17 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
     );
 
     // Wait past resets_at_ms -> QuotaGuard auto-recovers to adhoc_sub on Turn 3.
-    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let resets_at = transport
+        .recorded_resets_at
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(resets_at > 0);
+    while os_core::time::now_ms() < resets_at {
+        let remaining_ms = resets_at.saturating_sub(os_core::time::now_ms()).max(1);
+        tokio::time::sleep(std::time::Duration::from_millis(
+            u64::try_from(remaining_ms + 25).unwrap_or(25),
+        ))
+        .await;
+    }
     assert_eq!(
         app.quota_guards().select_pool("adhoc_sub"),
         Some(PoolSelection::Subscription {

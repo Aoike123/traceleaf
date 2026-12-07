@@ -1179,6 +1179,220 @@ async fn third_studio_plugin_registers_persists_employee_across_reopen_creates_m
 }
 
 #[tokio::test]
+async fn app_extra_media_drivers_execute_end_to_end_through_video_studio_bridge() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use studio_video_drivers::{
+        AssetKind, DriverDescriptor, DriverError, GeneratedAsset, HttpClient, JobState,
+        MediaDriver, MediaDriverRequest, MediaDriverResult, Operation, RemoteJob,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct NinthAppDriver {
+        descriptor: DriverDescriptor,
+        default_url: String,
+    }
+
+    #[async_trait]
+    impl MediaDriver for NinthAppDriver {
+        fn descriptor(&self) -> &DriverDescriptor {
+            &self.descriptor
+        }
+
+        fn default_base_url(&self, _op: Operation) -> &str {
+            &self.default_url
+        }
+
+        async fn submit(
+            &self,
+            http: &HttpClient,
+            req: &MediaDriverRequest,
+        ) -> Result<MediaDriverResult, DriverError> {
+            let reply = http.submit_json(&["ninth-app"], &req.args).await?;
+            let bytes = reply["payload"]
+                .as_str()
+                .unwrap_or("ok")
+                .as_bytes()
+                .to_vec();
+            Ok(MediaDriverResult {
+                state: JobState::Succeeded,
+                remote_job_id: Some("app_ninth_1".into()),
+                handle: Some("app_ninth_1".into()),
+                assets: vec![GeneratedAsset {
+                    kind: AssetKind::Image,
+                    mime: Some("image/png".into()),
+                    ext: Some(".png".into()),
+                    media: None,
+                    url: None,
+                    data: Some(bytes),
+                    remote_id: None,
+                }],
+                warnings: vec![],
+                error: None,
+                info: serde_json::Value::Null,
+            })
+        }
+
+        async fn poll(
+            &self,
+            _http: &HttpClient,
+            _job: &RemoteJob,
+        ) -> Result<MediaDriverResult, DriverError> {
+            Ok(MediaDriverResult {
+                state: JobState::Succeeded,
+                remote_job_id: None,
+                handle: None,
+                assets: vec![],
+                warnings: vec![],
+                error: None,
+                info: serde_json::Value::Null,
+            })
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits_req = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                hits_req.fetch_add(1, Ordering::SeqCst);
+                let body = if head.starts_with("POST /ninth-app ") {
+                    r#"{"payload":"ninth-image-bytes"}"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let data = temp_dir("ninth-bridge-data");
+    let ws_root = temp_dir("ninth-bridge-ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+
+    let driver = Arc::new(NinthAppDriver {
+        descriptor: DriverDescriptor {
+            id: "app_ninth_driver".into(),
+            label: "App Ninth Driver".into(),
+            description: Some("End-to-end 9th driver through MeridianApp".into()),
+            categories: vec!["image".into()],
+            supports: BTreeMap::from([("generate_image".into(), vec!["prompt".into()])]),
+            fields: vec![],
+            default_models: BTreeMap::from([("image".into(), vec!["ninth-model".into()])]),
+            supports_managed_voice: false,
+            inline_assets: true,
+        },
+        default_url: base_url.clone(),
+    }) as Arc<dyn MediaDriver>;
+
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            allow_local_test_endpoint: true,
+            extra_media_drivers: vec![driver],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ws = app
+        .register_workspace("video", &ws_root.to_string_lossy(), None)
+        .await
+        .unwrap();
+    let thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws.id.clone(),
+            studio_id: "video".into(),
+            role_id: "director".into(),
+            title: "Ninth Driver Test".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "pool_app_ninth".into(),
+                model: "ninth-model".into(),
+                reasoning_effort: None,
+            },
+            employee_id: None,
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_app_ninth".into(),
+        pool_id: "pool_app_ninth".into(),
+        endpoint_kind: EndpointKind::MediaDriver {
+            driver_id: "app_ninth_driver".into(),
+            base_url: Some(base_url.clone()),
+        },
+        credential_ref: "cred_app_ninth".into(),
+        models: vec!["ninth-model".into()],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: Some("sk-ninth".into()),
+    })
+    .await
+    .unwrap();
+
+    let (probe_code, _) = app
+        .video_studio()
+        .probe_media_endpoint("app_ninth_driver", Some(&base_url), Some("sk-ninth"))
+        .await
+        .unwrap();
+    assert_eq!(probe_code, 200);
+
+    let out = app
+        .studio_call_tool(
+            "video",
+            StudioSessionCtx {
+                studio_id: "video".into(),
+                workspace_id: ws.id,
+                root_path: ws_root.clone(),
+                thread_id: thr.thread_id,
+                role_id: "director".into(),
+                focus_json: None,
+            },
+            ToolCall {
+                call_id: "call_app_ninth".into(),
+                name: "vw_generate_image".into(),
+                arguments: serde_json::json!({
+                    "prompt": "ninth driver artwork",
+                    "output_rel_path": "assets/app_ninth.png",
+                    "driver_id": "app_ninth_driver"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out.ok, "{:?}", out.content);
+    assert_eq!(out.content[0]["driver_id"], "app_ninth_driver");
+    assert_eq!(
+        std::fs::read(ws_root.join("assets/app_ninth.png")).unwrap(),
+        b"ninth-image-bytes"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server.abort();
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
 async fn delete_combo_hub_records_missing_notice_on_thread_and_threadless_employee() {
     let data = temp_dir("del-hub-notice-data");
     let ws_root = temp_dir("del-hub-notice-ws");

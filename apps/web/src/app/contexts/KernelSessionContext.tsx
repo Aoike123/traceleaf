@@ -32,6 +32,11 @@ import type { ComposerQueueItem } from '../../shell/Composer.tsx';
 import type { AssistantMessage } from '../../shell/right-rail/formatters.ts';
 import type { CodeStudioPort } from '../../studios/code/ports/codeStudioPort.ts';
 import {
+  applyProjectMethodBindingCache,
+  resolveActiveWorkspaceId,
+  syncProjectMethodBindingForWorkspace,
+} from '../hooks/projectMethodBinding.ts';
+import {
   deriveAvailableModels,
   resolveConfigCascade,
   type ResolvedCascadeResult,
@@ -58,6 +63,8 @@ export interface KernelSessionContextValue {
   branchLeavesByThread: Record<string, string[]>;
   activeThreadId: string | null;
   activeWorktreeId: string | null;
+  activeWorkspaceId: string | null;
+  projectMethodId: string | null;
   worktree: string;
   selectThread: (threadId: string, studioId?: StudioId | SpaceId) => void;
   jumpToTarget: (target: AtomicJumpTarget) => void;
@@ -216,6 +223,57 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   });
 
   const worktree = activeWorktreeId ?? 'wt-os-pool';
+  const activeStudioId: StudioId = activeEmployee?.view_kind ?? nav.lastStudio;
+  const selectedThreadForWorkspace = useMemo(
+    () => (activeThreadId ? threads.find((t) => t.id === activeThreadId) ?? null : null),
+    [activeThreadId, threads],
+  );
+  const activeVideoProjectForWorkspace = useMemo(
+    () =>
+      ops.videoProjects.find((p) => p.id === video.activeVideoProjectId) ??
+      ops.videoProjects[0] ??
+      null,
+    [ops.videoProjects, video.activeVideoProjectId],
+  );
+  const activeWorkspaceId = useMemo(
+    () =>
+      resolveActiveWorkspaceId({
+        studioId: activeStudioId,
+        activeThread: selectedThreadForWorkspace,
+        activeEmployee,
+        activeVideoProject: activeVideoProjectForWorkspace,
+        worktreeLabel: worktree,
+        codeProjects: ops.codeProjects,
+        tauriWorkspaces: ops.tauriWorkspaces,
+      }),
+    [
+      activeEmployee,
+      activeStudioId,
+      activeVideoProjectForWorkspace,
+      ops.codeProjects,
+      ops.tauriWorkspaces,
+      selectedThreadForWorkspace,
+      worktree,
+    ],
+  );
+  const projectMethodId = activeWorkspaceId
+    ? (ops.projectMethodBindings[activeWorkspaceId] ?? null)
+    : null;
+
+  useEffect(() => {
+    if (!activeWorkspaceId) return;
+    let cancelled = false;
+    void syncProjectMethodBindingForWorkspace(activeWorkspaceId).then((res) => {
+      if (cancelled || !res) return;
+      ops.setProjectMethodBindings((prev) =>
+        applyProjectMethodBindingCache(prev, res.workspaceId, res.methodId),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspaceId, ops.operationsRevision, ops.setProjectMethodBindings]);
+
   const migrateQueueScopeRef = useRef<(fromScopeKey: string, threadId: string) => void>(() => {});
   const onThreadCreatedMigrateQueue = useCallback(
     (fromScopeKey: string, threadId: string) => migrateQueueScopeRef.current(fromScopeKey, threadId),
@@ -234,6 +292,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
 
   const baseActions = useWorkbenchActions({
     ...ops,
+    projectMethodId,
     activeEmployee,
     preferredTrackMode: nav.preferredTrackMode,
     pendingComboHubId: nav.pendingComboHubId,
@@ -271,6 +330,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
 
   const derived = useDerivedTelemetry({
     ...ops,
+    activeProjectMethodId: projectMethodId,
     threads,
     tauriTelemetry,
     tauriThreads,
@@ -293,11 +353,13 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
 
   const activeThread = useMemo<ThreadRecord | null>(() => {
     if (activeThreadId) {
-      const hit = threads.find((t) => t.id === activeThreadId);
-      if (hit) return hit;
+      const hit = threads.find((t) => t.id === activeThreadId && !t.archived);
+      if (hit && hit.studio_id === activeStudioId) return hit;
     }
-    return nav.space === 'video' ? derived.activeVideoThread : derived.activeCodeThread;
-  }, [activeThreadId, derived.activeCodeThread, derived.activeVideoThread, nav.space, threads]);
+    if (activeStudioId === 'video') return derived.activeVideoThread;
+    if (activeStudioId === 'code') return derived.activeCodeThread;
+    return threads.find((t) => !t.archived && t.studio_id === activeStudioId) ?? null;
+  }, [activeStudioId, activeThreadId, derived.activeCodeThread, derived.activeVideoThread, threads]);
 
   const cascadeThreadInput = useMemo(() => {
     if (activeThread) return activeThread;
@@ -331,6 +393,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
         thread: null,
         employee: activeEmployee,
         methodId: activeEmployee?.method_id ?? derived.currentRun?.method_id ?? null,
+        projectMethodId,
         comboHubs: ops.comboHubs,
         methodComboBindings: ops.methodComboBindings,
         endpoints: ops.endpoints,
@@ -345,6 +408,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
       ops.endpoints,
       ops.methodComboBindings,
       ops.roleRoutes,
+      projectMethodId,
     ],
   );
 
@@ -354,6 +418,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
         thread: cascadeThreadInput,
         employee: activeEmployee,
         methodId: activeEmployee?.method_id ?? derived.currentRun?.method_id ?? null,
+        projectMethodId,
         comboHubs: ops.comboHubs,
         methodComboBindings: ops.methodComboBindings,
         endpoints: ops.endpoints,
@@ -373,6 +438,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
       ops.endpoints,
       ops.methodComboBindings,
       ops.roleRoutes,
+      projectMethodId,
     ],
   );
 
@@ -427,6 +493,8 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     branchLeavesByThread,
     activeThreadId,
     activeWorktreeId,
+    activeWorkspaceId,
+    projectMethodId,
     worktree,
     ...catalog,
     forkThread: baseActions.handleForkThread,
@@ -449,7 +517,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     inheritedCascade,
     actions: baseActions,
     derived,
-  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, inheritedCascade, selectEmployee, tauriThreads, threads, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
+  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorkspaceId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, inheritedCascade, projectMethodId, selectEmployee, tauriThreads, threads, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
 
   return <KernelSessionContext.Provider value={value}>{children}</KernelSessionContext.Provider>;
 }

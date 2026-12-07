@@ -50,6 +50,7 @@ export interface UseWorkbenchActionsParams {
   setPoolStrategies: Dispatch<SetStateAction<Record<string, RoutingStrategy>>>;
   comboHubs?: ComboHubRecord[];
   methodComboBindings?: MethodComboBinding[];
+  projectMethodId?: string | null;
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   pendingComboHubId?: string | null;
@@ -60,6 +61,7 @@ export interface UseWorkbenchActionsParams {
   setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
   setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
   setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
+  setProjectMethodBindings?: Dispatch<SetStateAction<Record<string, string | null>>>;
   threads: ThreadRecord[];
   setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
   threadNodes: ThreadNode[];

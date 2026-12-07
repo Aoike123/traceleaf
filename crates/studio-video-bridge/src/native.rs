@@ -34,8 +34,8 @@ async fn blocking<T: Send + 'static>(
         .map_err(error)
 }
 
-pub(super) fn drivers() -> Value {
-    json!(studio_video_drivers::list_driver_descriptors())
+pub(super) fn drivers(driver_registry: &studio_video_drivers::MediaDriverRegistry) -> Value {
+    json!(driver_registry.descriptors())
 }
 
 pub(super) async fn context(ctx: &StudioSessionCtx) -> Result<StudioContextBlock, StudioError> {

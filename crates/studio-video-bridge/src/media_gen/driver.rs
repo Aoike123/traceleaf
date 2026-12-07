@@ -5,7 +5,7 @@ use os_studio_sdk::StudioError;
 use os_telemetry::TelemetryStore;
 #[cfg(test)]
 use studio_video_drivers::DriverError;
-use studio_video_drivers::{Credentials, HttpClient, HttpConfig, Operation, driver_by_id};
+use studio_video_drivers::{Credentials, HttpClient, HttpConfig, MediaDriverRegistry, Operation};
 use zeroize::Zeroizing;
 
 use super::voice::VoiceAssetResolver;
@@ -23,14 +23,29 @@ pub(crate) trait AssetDownloader: Send + Sync {
 }
 
 /// Host runtime collaborators for `ToolKind::MediaGen`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct MediaGenContext {
+    pub driver_registry: Arc<MediaDriverRegistry>,
     pub pool_router: Option<Arc<ManagedPoolRouter>>,
     pub telemetry: Option<Arc<dyn TelemetryStore>>,
     pub voice_resolver: Option<Arc<dyn VoiceAssetResolver>>,
     pub http_config: HttpConfig,
     #[cfg(test)]
     pub asset_downloader: Option<Arc<dyn AssetDownloader>>,
+}
+
+impl Default for MediaGenContext {
+    fn default() -> Self {
+        Self {
+            driver_registry: Arc::new(MediaDriverRegistry::with_builtins()),
+            pool_router: None,
+            telemetry: None,
+            voice_resolver: None,
+            http_config: HttpConfig::default(),
+            #[cfg(test)]
+            asset_downloader: None,
+        }
+    }
 }
 
 /// Canonicalizes legacy or UI driver identifiers to `studio-video-drivers` IDs.
@@ -42,13 +57,15 @@ pub(super) fn canonical_media_driver_id(raw: &str) -> &str {
 }
 
 pub(crate) async fn probe_media_endpoint(
+    driver_registry: &MediaDriverRegistry,
     driver_id: &str,
     base_url: Option<&str>,
     secret: Option<&str>,
     http_config: &HttpConfig,
 ) -> Result<(u16, String), StudioError> {
     let canonical = canonical_media_driver_id(driver_id);
-    let driver = driver_by_id(canonical)
+    let driver = driver_registry
+        .get(canonical)
         .ok_or_else(|| StudioError::Validation(format!("unknown media driver: {driver_id}")))?;
     let resolved_url = base_url
         .map(str::trim)

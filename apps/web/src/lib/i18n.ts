@@ -6,7 +6,6 @@ export type Locale = 'zh' | 'en';
 
 export const TRANSLATIONS = {
   zh: {
-    'nav.ceo': '总览',
     'nav.video': '视频项目',
     'nav.code': '代码项目',
     'nav.assets': '片库',
@@ -76,7 +75,6 @@ export const TRANSLATIONS = {
     'video.inspectorApply': '应用属性修改',
   },
   en: {
-    'nav.ceo': 'Overview',
     'nav.video': 'Video Projects',
     'nav.code': 'Code Projects',
     'nav.assets': 'Asset Hub',

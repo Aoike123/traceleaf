@@ -28,6 +28,7 @@ import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import {
   EFFORT_LADDER,
   resolveComposerTrackSwitch,
+  resolveConfigCascade,
   type ComposerTrackModeId,
 } from '../app/hooks/trackResolution.ts';
 import {
@@ -177,7 +178,25 @@ export function Composer({
         : wb?.activeThread ?? null,
     [threadIdProp, wb?.activeThread, wb?.threads],
   );
-  const cascade = wb?.activeCascade ?? null;
+  const cascade = useMemo(() => {
+    if (!wb) return null;
+    if (!thread || thread.id === wb.activeThread?.id) {
+      return wb.activeCascade;
+    }
+    return resolveConfigCascade({
+      thread,
+      employee: wb.activeEmployee,
+      methodId: wb.activeEmployee?.method_id ?? wb.derived.currentRun?.method_id ?? null,
+      projectMethodId: wb.projectMethodId,
+      comboHubs: wb.comboHubs,
+      methodComboBindings: wb.methodComboBindings,
+      endpoints: wb.endpoints,
+      roleRoutes: wb.roleRoutes,
+      globalExecutionBaseline: wb.executionBaseline,
+      requestedModel: model || null,
+      requestedEffort: effort,
+    });
+  }, [effort, model, thread, wb]);
   const inheritedCascade = wb?.inheritedCascade ?? cascade;
   const comboHubs = wb?.comboHubs ?? [];
   const endpoints = wb?.endpoints ?? [];

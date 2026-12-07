@@ -52,6 +52,13 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
     1,
     true,
     () => {
+      if (
+        document.querySelector(
+          '.dk-select-menu, .vw-context-menu, .vw-pop[role="listbox"], .cmd-palette',
+        )
+      ) {
+        return false;
+      }
       if (!busy) onClose();
       return true;
     },
@@ -113,6 +120,13 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
     if (hasShellNav) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      if (
+        document.querySelector(
+          '.dk-select-menu, .vw-context-menu, .vw-pop[role="listbox"], .cmd-palette',
+        )
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!busy) onClose();

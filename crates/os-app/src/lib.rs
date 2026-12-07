@@ -487,6 +487,12 @@ impl MeridianApp {
             db: db.clone(),
             data_dir: data_dir.clone(),
         });
+        let mut media_registry = studio_video_drivers::MediaDriverRegistry::with_builtins();
+        for driver in options.extra_media_drivers {
+            media_registry.register(driver);
+        }
+        let media_drivers = Arc::new(media_registry);
+
         let video_bridge = match options.render_runner {
             Some(runner) => VideoStudioBridge::with_runner(video_config, runner),
             None => VideoStudioBridge::new(video_config),
@@ -494,7 +500,12 @@ impl MeridianApp {
         .with_media_job_recorder(recorder)
         .with_pool_router(pool_router.clone())
         .with_telemetry_store(telemetry.clone())
-        .with_voice_resolver(voice_resolver);
+        .with_voice_resolver(voice_resolver)
+        .with_driver_registry(media_drivers.clone())
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: options.allow_local_test_endpoint,
+            ..Default::default()
+        });
         let video_studio = Arc::new(video_bridge);
 
         let worktree_root = options.worktree_root.unwrap_or_else(default_worktree_root);
@@ -516,11 +527,6 @@ impl MeridianApp {
             registry.register(plugin);
         }
         let studios = Arc::new(registry);
-        let mut media_registry = studio_video_drivers::MediaDriverRegistry::with_builtins();
-        for driver in options.extra_media_drivers {
-            media_registry.register(driver);
-        }
-        let media_drivers = Arc::new(media_registry);
         let thread_config_locks = Arc::new(StdMutex::new(HashMap::new()));
         let studio_leases = Arc::new(StudioLeases::new(sqlite_leases, studios.clone()));
 

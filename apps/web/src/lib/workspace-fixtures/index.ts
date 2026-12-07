@@ -4,7 +4,6 @@
 export * from './types.ts';
 import type { WorkspaceFixtures } from './types.ts';
 import {
-  createCeoFixture,
   createCodeFixture,
   createLeftRailFixture,
   createOverviewFixture,
@@ -21,7 +20,6 @@ export function createWorkspaceFixtures(): WorkspaceFixtures {
   const system = createSystemFixtures();
   return {
     leftRail: createLeftRailFixture(),
-    ceo: createCeoFixture(),
     overview: createOverviewFixture(),
     quota: createQuotaFixture(),
     history: createHistoryFixture(),

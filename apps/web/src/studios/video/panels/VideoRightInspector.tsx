@@ -286,8 +286,16 @@ export function VideoRightInspector({
                       aria-pressed={wb.derived.currentMethod?.id === m.id}
                       onClick={() => {
                         if (workspaceId) {
-                          void bindProjectMethod(workspaceId, m.id).then(() => {
-                            wb.refreshOperations();
+                          const bindAction = wb.actions.handleBindProjectMethod
+                            ? wb.actions.handleBindProjectMethod(workspaceId, m.id)
+                            : bindProjectMethod(workspaceId, m.id).then((saved) => {
+                                wb.setProjectMethodBindings((prev) => ({
+                                  ...prev,
+                                  [saved.workspace_id]: saved.method_id ?? null,
+                                }));
+                                wb.refreshOperations();
+                              });
+                          void bindAction.then(() => {
                             setDrawerMode('none');
                           });
                         }

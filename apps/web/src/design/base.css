@@ -564,21 +564,7 @@ details.worked-block[open]::details-content {
   .hit-24 {
     transition: none;
   }
-  .btn-cta-final,
-.btn-ink,
-.btn-accent-xs,
-.btn-inst,
-.btn-xs,
-.btn-ghost,
-.quiet-btn,
-.btn-danger,
-.pill,
-.seg-btn,
-.icon-btn,
-.hit-24 {
-  transition: transform var(--dur-fast) var(--ease);
-}
-.btn-cta-final:active:not(:disabled),
+  .btn-cta-final:active:not(:disabled),
   .btn-ink:active:not(:disabled),
   .btn-accent-xs:active:not(:disabled),
   .btn-inst:active:not(:disabled),

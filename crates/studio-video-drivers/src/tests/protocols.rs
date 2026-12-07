@@ -27,6 +27,7 @@ async fn custom_declarative_transforms_on_live_request_and_reply() {
         response_transform:Some(serde_json::from_value(json!({"fields":{
             "state":{"literal":"succeeded"},"artifacts":{"expand":{"pointer":"/files","each":{"fields":{"url":{"pointer":""},"kind":{"literal":"image"}}}}}
         }})).unwrap()),
+        config: None,
     };
     let mock = Mock::start(vec![Reply::Json(
         json!({"files":["https://cdn.example/a.png","https://cdn.example/b.png"]}),
@@ -607,7 +608,7 @@ async fn custom_driver_validates_and_strips_config_rules() {
         "{bad_hdr:?}"
     );
 
-    // Valid config rules are stripped from wire payload and transforms from options apply.
+    // Valid config rules are stripped from wire payload and applied to the outgoing request.
     let r = driver("custom")
         .submit(
             &http,
@@ -619,7 +620,7 @@ async fn custom_driver_validates_and_strips_config_rules() {
                     "options": {
                         "allowPrivateHttp": true,
                         "allowNoKey": false,
-                        "base": "http://127.0.0.1:18982",
+                        "base": mock.base,
                         "customHeaders": { "x-custom": "ok" },
                         "quality": "hd"
                     }
@@ -631,8 +632,110 @@ async fn custom_driver_validates_and_strips_config_rules() {
     assert_eq!(r.remote_job_id.as_deref(), Some("c1"));
     let seen = mock.received().await;
     assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].headers["x-custom"], "ok");
     assert_eq!(
         seen[0].json(),
         json!({"tool":"generate_image","arguments":{"prompt":"sunlit","quality":"hd"}})
     );
+}
+
+#[tokio::test]
+async fn custom_driver_honors_base_allow_private_http_and_allow_no_key() {
+    use zeroize::Zeroizing;
+
+    // 1. Keyless client fails closed when allowNoKey is false/omitted, or on non-loopback even when true.
+    let prod_http = HttpClient::new(
+        "https://gateway.example.invalid",
+        Credentials::default(),
+        HttpConfig::default(),
+    )
+    .unwrap();
+    let missing_key = driver("custom")
+        .submit(
+            &prod_http,
+            &req(Operation::Image, None, json!({"prompt": "sunlit"})),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing_key, DriverError::Permanent { .. }),
+        "{missing_key:?}"
+    );
+
+    let non_loopback_no_key = driver("custom")
+        .submit(
+            &prod_http,
+            &req(
+                Operation::Image,
+                None,
+                json!({
+                    "prompt": "sunlit",
+                    "options": { "allowNoKey": true }
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(non_loopback_no_key, DriverError::Permanent { .. }),
+        "{non_loopback_no_key:?}"
+    );
+
+    // 2. Private HTTP `base` override is rejected unless `allowPrivateHttp: true`.
+    let blocked_private = driver("custom")
+        .submit(
+            &HttpClient::new(
+                "https://gateway.example.invalid",
+                Credentials::bearer(Zeroizing::new("secret".into())),
+                HttpConfig::default(),
+            )
+            .unwrap(),
+            &req(
+                Operation::Image,
+                None,
+                json!({
+                    "prompt": "sunlit",
+                    "options": { "base": "http://192.168.1.50:18982" }
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(blocked_private, DriverError::Permanent { .. }),
+        "{blocked_private:?}"
+    );
+
+    // 3. `base` override + `allowPrivateHttp: true` + `allowNoKey: true` routes keyless loopback request to mock.
+    let mock = Mock::start(vec![Reply::Json(json!({"job_id":"c2"}))]).await;
+    let keyless_default = HttpClient::new(
+        "https://unused-default.invalid",
+        Credentials::default(),
+        HttpConfig::default(),
+    )
+    .unwrap();
+    let ok = driver("custom")
+        .submit(
+            &keyless_default,
+            &req(
+                Operation::Image,
+                None,
+                json!({
+                    "prompt": "from-base",
+                    "options": {
+                        "allowPrivateHttp": true,
+                        "allowNoKey": true,
+                        "base": mock.base,
+                        "customHeaders": { "x-gateway": "local" }
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.remote_job_id.as_deref(), Some("c2"));
+    let seen = mock.received().await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].headers["x-gateway"], "local");
+    assert!(!seen[0].headers.contains_key("authorization"));
 }

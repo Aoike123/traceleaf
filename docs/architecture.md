@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | ADR-01 | **仓库形态** | 独立净室 Monorepo（**Meridian**），零历史仓库整目录拷贝、零 symlink/junction/NTFS reparse point、零外部 `file:` 路径依赖。 |
 | ADR-02 | **运行与技术栈** | **Tauri v2 + 14 个模块化 Rust Crate（`tokio` + `rusqlite`）+ 单一套 Vite / React 18 / TS（单一 D65 黑曜石暗房）统一前端**；仅 Video Studio 的 Remotion 导出通过按需单次拉起的 Node 24 子进程（`workers/video-node/src/remotion-runner.ts`）执行。 |
-| ADR-03 | **存储与会话模型** | 全量 `rusqlite` WAL（5 个幂等迁移 `0001_schema.sql`–`0005_departments_and_employees.sql`）统一存储会话树、部门与员工（`departments` / `employees`）、N:M 组合矩阵（`combo_hubs` / `method_combo_bindings`）、遥测账本、配额周期、计划/租约、全局片库、浏览器会话与流池策略；原生支持 `pi` 风格树形会话分叉（Fork/Tree）；用户代码/视频项目目录保持 100% 纯净（零 `.meridian/` / `.vw/`，且 `data_dir` 与工作区严格互不包含）。 |
+| ADR-03 | **存储与会话模型** | 全量 `rusqlite` WAL（7 个幂等迁移 `0001_schema.sql`–`0007_runtime_dispatch_and_scheduler_ledger.sql`）统一存储会话树、部门与员工（`departments` / `employees`）、N:M 组合矩阵（`combo_hubs` / `method_combo_bindings`）、可扩展工作室、媒体派发幂等账本与调度出站账本、遥测账本、配额周期、计划/租约、全局片库、浏览器会话与流池策略；原生支持 `pi` 风格树形会话分叉（Fork/Tree）；用户代码/视频项目目录保持 100% 纯净（零 `.meridian/` / `.vw/`，且 `data_dir` 与工作区严格互不包含）。 |
 | ADR-04 | **三态执行内核（Track A / B / `Adaptive`）** | **轨道 A（内部专项 Loop）**：纯 Rust 双层 `NativeLoop` + 4 协议直连；**轨道 B（外部泛化 CLI Loop）**：支持 **Codex CLI（`codex app-server` 多账号 OAuth 池）**、**Gemini / Antigravity CLI**、**Minimal Headless DSH CLI**，通过 Rust 内置 `Scoped MCP Gate` + Turn 末自动 `steer` 实现全治理保真；**`ExecutionTrack::Adaptive`**：在协议兼容 `pool_chain` 间动态轮转，借助 `CanonicalTranscript::handoff()` 剥离源协议签名 `native` 块并执行流式脱敏后无损跨轨接力。 |
 | ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A/`Adaptive` 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；跨平台 `FileCredentialVault` 加密保管密钥 + 流式跨 chunk 脱敏 DFA。 |
 | ADR-06 | **高并发与行内人机闸门** | `tokio` 异步调度 + 分端点并发槽位（`Semaphore`）+ 分部门隔离（代码部自动 Git Worktree / 视频部节点级 `ResourceLease` + Remotion `1–2` 路渲染限流）+ `os-scheduler` 账号硬预算熔断 / Auto-QA 门禁 / 部门工单；所有运行时审批、人工问答、`phase_gate`、`merge_conflict`、浏览器接管 `paused_handoff` 与 `ambiguous` 锁死告警 **100% 行内呈现在触发它的员工视窗与对话流中**（后端 `os-governance` 与 `attention_queue` 保持完整降级防护）。 |
@@ -25,7 +25,7 @@
 ```mermaid
 flowchart TD
   CORE["os-core<br/>(ID / 错误 / FileCredentialVault / 脱敏 DFA / process 树)"]
-  DB["os-db<br/>(rusqlite WAL / 0001..0006 迁移 / DAO / org)"]
+  DB["os-db<br/>(rusqlite WAL / 0001..0007 迁移 / DAO / org)"]
   POOL["os-pool<br/>(router + pool_db / 5 策略 / QuotaGuard / ambiguous 闭锁)"]
   TEL["os-telemetry<br/>(context / pricing / LOOCV calibration / CycleDrill / store)"]
   GOV["os-governance<br/>(活计划 / gates / SOP diff / ResourceLease / attention)"]
@@ -162,5 +162,5 @@ flowchart LR
 - [Meridian 项目宪法（v2.1.0）](specs/CONSTITUTION.md)（同步镜像：[`.specify/memory/constitution.md`](../.specify/memory/constitution.md)）
 - [统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）](specs/IA_AND_UI_DESIGN.md)
 - [三路手感与物理交互参数冻结规范（FEEL_SPEC）](specs/FEEL_SPEC.md)
-- [净室前后端通信契约（IPC_CONTRACT · 69 IPC + 4 事件 + 5 迁移）](specs/IPC_CONTRACT.md)
+- [净室前后端通信契约（IPC_CONTRACT · 69 IPC + 4 事件 + 7 迁移）](specs/IPC_CONTRACT.md)
 - [全仓 14-Crate / 前端模块拓扑与次级文件边界台账](design/architecture-overview.md)

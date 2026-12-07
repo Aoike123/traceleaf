@@ -107,6 +107,8 @@ export interface OperationsCatalogContextValue {
   setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
   recentMediaJobs: MediaJobTelemetry[];
   setRecentMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
+  projectMethodBindings: Record<string, string | null>;
+  setProjectMethodBindings: Dispatch<SetStateAction<Record<string, string | null>>>;
 
   rolesCatalog: RoleViewData[];
   setRolesCatalog: Dispatch<SetStateAction<RoleViewData[]>>;
@@ -179,6 +181,7 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   const [comboHubs, setComboHubs] = useState<ComboHubRecord[]>([]);
   const [methodComboBindings, setMethodComboBindings] = useState<MethodComboBinding[]>([]);
   const [recentMediaJobs, setRecentMediaJobs] = useState<MediaJobTelemetry[]>([]);
+  const [projectMethodBindings, setProjectMethodBindings] = useState<Record<string, string | null>>({});
 
   const [rolesCatalog, setRolesCatalog] = useState<RoleViewData[]>([]);
   const [cleanupItems, setCleanupItems] = useState<CleanupItemViewData[]>([]);
@@ -254,6 +257,8 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       setMethodComboBindings,
       recentMediaJobs,
       setRecentMediaJobs,
+      projectMethodBindings,
+      setProjectMethodBindings,
       rolesCatalog,
       setRolesCatalog,
       cleanupItems,
@@ -316,6 +321,7 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       comboHubs,
       methodComboBindings,
       recentMediaJobs,
+      projectMethodBindings,
       rolesCatalog,
       cleanupItems,
       baseCacheBytes,

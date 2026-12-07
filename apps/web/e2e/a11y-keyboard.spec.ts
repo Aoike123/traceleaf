@@ -373,12 +373,30 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     ).toBe(true);
     await page.keyboard.press('Shift+Tab');
 
-    // B. Composer bottom quick-switch capsules & Esc dismissal
+    // B. Composer bottom quick-switch capsules, thread override revert target >= 24px, & Esc dismissal
     const hubBtn = page.locator('.composer button[title^="切换当前对话组合配置"]');
     await hubBtn.click();
     const hubPopover = page.locator('.composer-popover[aria-label="组合配置快速切换"]');
     await expect(hubPopover).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'composer-hub-popover');
+    const altHubItem = hubPopover.locator('.composer-popover-item:not(.is-active)').first();
+    if ((await altHubItem.count()) > 0) {
+      await altHubItem.click();
+      await expect(hubPopover).toHaveCount(0);
+      await hubBtn.click();
+      await expect(hubPopover).toBeVisible();
+      const revertBtn = hubPopover.locator('.composer-revert-btn');
+      await expect(revertBtn).toBeVisible();
+      const revertBox = await revertBtn.boundingBox();
+      expect(revertBox).not.toBeNull();
+      expect(revertBox?.width ?? 0).toBeGreaterThanOrEqual(23.5);
+      expect(revertBox?.height ?? 0).toBeGreaterThanOrEqual(23.5);
+      await assertSpaceA11yAndGeometry(page, testInfo, 'composer-hub-popover-overridden');
+      await revertBtn.click();
+      await expect(hubPopover).toHaveCount(0);
+      await hubBtn.click();
+      await expect(hubPopover).toBeVisible();
+    }
     await hubPopover.locator('button:not(:disabled)').first().focus();
     await page.keyboard.press('Escape');
     await expect(hubPopover).toHaveCount(0);
@@ -593,6 +611,12 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.mouse.move(boxBeforeDrag!.x + 40, boxBeforeDrag!.y + 20);
     await page.mouse.down();
     await page.mouse.move(boxBeforeDrag!.x + 120, boxBeforeDrag!.y + 70, { steps: 4 });
+    const boxDuringDrag = await docNode.boundingBox();
+    expect(boxDuringDrag).not.toBeNull();
+    expect(
+      Math.abs((boxDuringDrag?.x ?? 0) - (boxBeforeDrag?.x ?? 0)) > 20 ||
+        Math.abs((boxDuringDrag?.y ?? 0) - (boxBeforeDrag?.y ?? 0)) > 20,
+    ).toBe(true);
     await page.keyboard.press('Escape');
     await page.mouse.up();
     const boxAfterEscDrag = await docNode.boundingBox();
@@ -612,11 +636,57 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(docNode).not.toHaveClass(/is-sel/);
 
-    // Tier 1 Esc closes FloatingEditor (NodeDocumentModal text + subtitle + VoiceStudioEditor)
+    // Tier 1 Esc closes FloatingEditor (NodeDocumentModal media + text failed-save draft preservation + subtitle + VoiceStudioEditor)
     await docNode.dblclick();
     const floatingEditor = page.locator('.vw-floating-editor[role="dialog"]');
     await expect(floatingEditor).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-media');
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
+
+    const scriptNode = page.locator('.vw-node', { hasText: '定稿脚本' }).first();
+    await expect(scriptNode).toBeVisible();
+    await scriptNode.dblclick();
+    await expect(floatingEditor).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-text');
+
+    // Failed save preserves edited draft and keeps FloatingEditor open with alert
+    const docTextarea = floatingEditor.locator('textarea');
+    await expect(docTextarea).toBeVisible();
+    const originalDocText = await docTextarea.inputValue();
+    const draftDocText = `${originalDocText}\n\n[草稿保留校验]`;
+    await docTextarea.fill(draftDocText);
+    await page.evaluate(() => {
+      const subtleObj = window.crypto?.subtle as unknown as {
+        digest: (...args: unknown[]) => Promise<ArrayBuffer>;
+        __origDigest?: (...args: unknown[]) => Promise<ArrayBuffer>;
+      };
+      if (subtleObj && !subtleObj.__origDigest) {
+        subtleObj.__origDigest = subtleObj.digest.bind(subtleObj);
+        subtleObj.digest = async () => {
+          throw new Error('模拟写入校验失败');
+        };
+      }
+    });
+    await floatingEditor.getByRole('button', { name: '保存更改' }).click();
+    await expect(floatingEditor.locator('[role="alert"]')).toContainText('模拟写入校验失败');
+    await expect(floatingEditor).toBeVisible();
+    await expect(docTextarea).toHaveValue(draftDocText);
+    await page.evaluate(() => {
+      const subtleObj = window.crypto?.subtle as unknown as {
+        digest: (...args: unknown[]) => Promise<ArrayBuffer>;
+        __origDigest?: (...args: unknown[]) => Promise<ArrayBuffer>;
+      };
+      if (subtleObj && subtleObj.__origDigest) {
+        subtleObj.digest = subtleObj.__origDigest;
+        delete subtleObj.__origDigest;
+      }
+    });
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
+    await scriptNode.dblclick();
+    await expect(floatingEditor).toBeVisible();
+    await expect(floatingEditor.locator('textarea')).toHaveValue(draftDocText);
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 
@@ -638,6 +708,17 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await voiceEditor.getByRole('button', { name: '+ 新增句' }).click();
     await voiceEditor.locator('.vw-voice-row').last().getByRole('button', { name: '试听' }).click();
     await expect(floatingEditor.locator('[role="alert"]')).toContainText('尚未合成真实音频文件');
+
+    // Open DarkroomSelect inside VoiceStudioEditor: 1st Esc dismisses ONLY the dropdown; 2nd Esc closes VoiceStudioEditor
+    const timbreTrigger = voiceEditor.locator('button.dk-select-btn[aria-haspopup="listbox"]').first();
+    await timbreTrigger.click();
+    const timbreMenu = voiceEditor.locator('.dk-select-menu[role="listbox"]').first();
+    await expect(timbreMenu).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(timbreMenu).toHaveCount(0);
+    await expect(floatingEditor).toBeVisible();
+    await expect(timbreTrigger).toBeFocused();
+
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 
@@ -702,6 +783,13 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     expect(offOpacity).toBe('1');
     await expect(offTrack.locator('.vw-dir-track-status-badge')).toContainText('已静音');
     await assertSpaceA11yAndGeometry(page, testInfo, 'director-muted-track');
+
+    // Positive control: Delete removes selected clip when DirectorStage is focused
+    const lastClip = page.locator('.vw-dir-clip').last();
+    await lastClip.click();
+    await expect(lastClip).toHaveClass(/is-sel/);
+    await page.keyboard.press('Delete');
+    await expect(page.locator('.vw-dir-clip')).toHaveCount(clipsCount - 1);
 
     // ExportDialog focus-in, strict axe, and Esc focus restore
     const exportBtn = page.locator('.titlebar button', { hasText: '导出成片' });

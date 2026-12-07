@@ -69,6 +69,7 @@ export interface UseThreadStreamingParams {
   roleRoutes: RoleRoute[];
   comboHubs?: ComboHubRecord[];
   methodComboBindings?: MethodComboBinding[];
+  projectMethodId?: string | null;
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   pendingComboHubId?: string | null;
@@ -107,6 +108,7 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
     ...p,
     comboHubs: p.comboHubs ?? [],
     methodComboBindings: p.methodComboBindings ?? [],
+    projectMethodId: p.projectMethodId ?? null,
   };
 
   const handleForkThread = (threadId: string, fromNodeId: string, title?: string) =>

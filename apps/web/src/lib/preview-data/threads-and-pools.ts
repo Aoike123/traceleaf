@@ -272,7 +272,7 @@ export function createWorkspacesAndThreads(nowMs: number): {
         kind: 'message',
         payload: {
           role: 'assistant',
-          text: '等待 CEO 对 `wt-telemetry-loocv` 合流前的 Ridge 正则系数变更进行最终拍板。',
+          text: '等待节点合流审批：对 `wt-telemetry-loocv` 合流前的 Ridge 正则系数变更进行最终确认。',
           track_label: 'Track B · Codex app-server (gpt-6.2-astra)',
         },
         created_at_ms: nowMs - 15 * 60_000,

@@ -14,7 +14,7 @@ use studio_video::tools::{
     path_guard::RegisteredProjectRoots, resolve_safe_workspace_path, validate_composition,
     validate_voice,
 };
-use studio_video_drivers::HttpConfig;
+use studio_video_drivers::{HttpConfig, MediaDriverRegistry};
 use tokio::process::Command;
 
 use crate::media_gen::{MediaGenContext, VoiceAssetResolver, execute_media_tool};
@@ -107,6 +107,12 @@ impl VideoStudioBridge {
         self
     }
 
+    /// Attaches an extensible [`MediaDriverRegistry`] (built-ins plus host-registered drivers).
+    pub fn with_driver_registry(mut self, registry: Arc<MediaDriverRegistry>) -> Self {
+        self.media_gen.driver_registry = registry;
+        self
+    }
+
     /// Overrides the HTTP configuration used by media generation tools and probes (e.g. local tests).
     pub fn with_http_config(mut self, http_config: HttpConfig) -> Self {
         self.media_gen.http_config = http_config;
@@ -130,6 +136,7 @@ impl VideoStudioBridge {
         secret: Option<&str>,
     ) -> Result<(u16, String), StudioError> {
         crate::media_gen::probe_media_endpoint(
+            &self.media_gen.driver_registry,
             driver_id,
             base_url,
             secret,
@@ -217,7 +224,10 @@ impl VideoStudioBridge {
             worker: "studio-video".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             node,
-            driver_ids: studio_video_drivers::builtin_drivers()
+            driver_ids: self
+                .media_gen
+                .driver_registry
+                .drivers()
                 .iter()
                 .map(|d| d.descriptor().id.clone())
                 .collect(),
@@ -250,9 +260,9 @@ impl VideoStudioBridge {
             .map_err(|e| StudioError::Message(format!("invalid WorkspaceScanSummary: {e}")))
     }
 
-    /// Built-in driver listing.
+    /// Registered media driver listing.
     pub async fn list_drivers(&self) -> Result<Value, StudioError> {
-        Ok(native::drivers())
+        Ok(native::drivers(&self.media_gen.driver_registry))
     }
 
     /// Render queue status.
@@ -282,7 +292,9 @@ impl VideoStudioBridge {
             ctx.workspace_id.as_str()
         };
         let payload = match kind {
-            ToolKind::Drivers => json!({"drivers": native::drivers()}),
+            ToolKind::Drivers => {
+                json!({"drivers": native::drivers(&self.media_gen.driver_registry)})
+            }
             ToolKind::Status => {
                 let id = call
                     .arguments

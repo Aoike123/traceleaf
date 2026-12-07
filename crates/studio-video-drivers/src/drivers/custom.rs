@@ -1,6 +1,6 @@
 use super::*;
 use crate::{http::Auth, transform::Transform};
-use reqwest::header::HeaderName;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -28,11 +28,13 @@ pub struct CustomDriverConfig {
 pub struct CustomDriver {
     pub(crate) request_transform: Option<Transform>,
     pub(crate) response_transform: Option<Transform>,
+    pub(crate) config: Option<CustomDriverConfig>,
 }
 
 pub(super) static GATEWAY: CustomDriver = CustomDriver {
     request_transform: None,
     response_transform: None,
+    config: None,
 };
 
 const CONFIG_KEYS: [&str; 11] = [
@@ -108,6 +110,8 @@ fn parse_config_rules(options: &mut Value) -> Result<CustomDriverConfig, DriverE
                         "customHeaders values must not contain control characters",
                     ));
                 }
+                HeaderValue::from_str(text)
+                    .map_err(|_| DriverError::permanent("invalid header value in customHeaders"))?;
             }
             config.custom_headers = map.clone();
         }
@@ -168,13 +172,55 @@ fn gateway_asset(v: &Value, id: Option<&str>) -> Result<GeneratedAsset, DriverEr
     Ok(asset)
 }
 
+fn collect_custom_headers(
+    base_headers: Option<&Map<String, Value>>,
+    override_headers: &Map<String, Value>,
+) -> Result<Vec<(HeaderName, HeaderValue)>, DriverError> {
+    let mut merged: Vec<(HeaderName, HeaderValue)> = Vec::new();
+    for map in base_headers
+        .into_iter()
+        .chain(std::iter::once(override_headers))
+    {
+        for (hname, hval) in map {
+            let name = HeaderName::from_bytes(hname.as_bytes())
+                .map_err(|_| DriverError::permanent("invalid header name in customHeaders"))?;
+            if matches!(
+                name.as_str(),
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "proxy-authorization"
+            ) {
+                return Err(DriverError::permanent(
+                    "reserved transport header in customHeaders",
+                ));
+            }
+            let text = hval
+                .as_str()
+                .ok_or_else(|| DriverError::permanent("customHeaders values must be strings"))?;
+            if text.chars().any(char::is_control) {
+                return Err(DriverError::permanent(
+                    "customHeaders values must not contain control characters",
+                ));
+            }
+            let value = HeaderValue::from_str(text)
+                .map_err(|_| DriverError::permanent("invalid header value in customHeaders"))?;
+            merged.retain(|(existing, _)| *existing != name);
+            merged.push((name, value));
+        }
+    }
+    Ok(merged)
+}
+
 impl CustomDriver {
     /// Creates a [`CustomDriver`] from validated declarative configuration rules.
     #[must_use]
     pub fn from_config(config: CustomDriverConfig) -> Self {
         Self {
-            request_transform: config.request_transform,
-            response_transform: config.response_transform,
+            request_transform: config.request_transform.clone(),
+            response_transform: config.response_transform.clone(),
+            config: Some(config),
         }
     }
 
@@ -241,6 +287,31 @@ impl MediaDriver for CustomDriver {
     ) -> Result<MediaDriverResult, DriverError> {
         let mut options = request.options("custom")?;
         let config_rules = parse_config_rules(&mut options)?;
+        let allow_private_http = config_rules.allow_private_http
+            || self.config.as_ref().is_some_and(|c| c.allow_private_http);
+        let allow_no_key =
+            config_rules.allow_no_key || self.config.as_ref().is_some_and(|c| c.allow_no_key);
+        let effective_base = config_rules
+            .base
+            .as_deref()
+            .or_else(|| self.config.as_ref().and_then(|c| c.base.as_deref()));
+        let extra_headers = collect_custom_headers(
+            self.config.as_ref().map(|c| &c.custom_headers),
+            &config_rules.custom_headers,
+        )?;
+        let effective_target = effective_base.unwrap_or_else(|| http.base_url().as_str());
+        if !http.has_credentials() {
+            if !allow_no_key {
+                return Err(DriverError::permanent(
+                    "custom driver requires credentials unless allowNoKey is enabled",
+                ));
+            }
+            if !HttpClient::is_loopback_url(effective_target) {
+                return Err(DriverError::permanent(
+                    "allowNoKey is only permitted for loopback endpoints",
+                ));
+            }
+        }
         let mut args = request.args.clone();
         let fields = args
             .as_object_mut()
@@ -308,15 +379,20 @@ impl MediaDriver for CustomDriver {
                 ));
             }
         }
-        let response = http
-            .submit(
+        let overridden_http = http
+            .custom_override(effective_base, allow_private_http)
+            .await?;
+        let active_http = overridden_http.as_ref().unwrap_or(http);
+        let response = active_http
+            .submit_with_headers(
                 "v1/media/jobs",
                 Auth::Bearer,
                 &json!({"tool":request.operation,"arguments":args}),
+                &extra_headers,
             )
             .await?;
         self.result_with_transform(
-            http,
+            active_http,
             &response,
             None,
             config_rules.response_transform.as_ref(),
@@ -328,9 +404,42 @@ impl MediaDriver for CustomDriver {
         http: &HttpClient,
         job: &RemoteJob,
     ) -> Result<MediaDriverResult, DriverError> {
-        let mut url = http.append("v1/media/jobs", &[&job.id])?;
+        let (allow_private_http, allow_no_key, effective_base, extra_headers) =
+            if let Some(cfg) = self.config.as_ref() {
+                (
+                    cfg.allow_private_http,
+                    cfg.allow_no_key,
+                    cfg.base.as_deref(),
+                    collect_custom_headers(Some(&cfg.custom_headers), &Map::new())?,
+                )
+            } else {
+                (false, false, None, Vec::new())
+            };
+        let effective_target = effective_base.unwrap_or_else(|| http.base_url().as_str());
+        if !http.has_credentials() {
+            if !allow_no_key {
+                return Err(DriverError::permanent(
+                    "custom driver requires credentials unless allowNoKey is enabled",
+                )
+                .with_job(&job.id));
+            }
+            if !HttpClient::is_loopback_url(effective_target) {
+                return Err(DriverError::permanent(
+                    "allowNoKey is only permitted for loopback endpoints",
+                )
+                .with_job(&job.id));
+            }
+        }
+        let overridden_http = http
+            .custom_override(effective_base, allow_private_http)
+            .await
+            .map_err(|e| e.with_job(&job.id))?;
+        let active_http = overridden_http.as_ref().unwrap_or(http);
+        let mut url = active_http.append("v1/media/jobs", &[&job.id])?;
         url.query_pairs_mut().append_pair("wait_seconds", "0");
-        let v = http.poll(url, Auth::Bearer, &job.id).await?;
-        self.result_with_transform(http, &v, Some(job), None)
+        let v = active_http
+            .poll_with_headers(url, Auth::Bearer, &job.id, &extra_headers)
+            .await?;
+        self.result_with_transform(active_http, &v, Some(job), None)
     }
 }

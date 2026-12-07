@@ -7,6 +7,7 @@ import type {
   ExecutionTrack,
   LegacyInventory,
   MediaJobTelemetry,
+  MethodComboBinding,
   PoolEndpoint,
   QaGateReport,
   RenderJob,
@@ -60,6 +61,8 @@ export interface TauriVideoAdapterOptions {
   endpoints?: readonly PoolEndpoint[];
   roleRoutes?: readonly RoleRoute[];
   comboHubs?: readonly ComboHubRecord[];
+  methodComboBindings?: readonly MethodComboBinding[];
+  projectMethodId?: string | null;
   activeEmployee?: EmployeeRecord | null;
   model?: string;
   effort?: string;
@@ -83,8 +86,10 @@ export function resolveDefaultVideoTrack(
           track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
         },
         employee: options.activeEmployee ?? null,
-        methodId: options.activeEmployee?.method_id ?? null,
+        methodId: options.activeEmployee?.method_id ?? options.projectMethodId ?? null,
+        projectMethodId: options.projectMethodId ?? null,
         comboHubs: options.comboHubs ?? [],
+        methodComboBindings: options.methodComboBindings ?? [],
         endpoints,
         roleRoutes: options.roleRoutes ?? [],
         requestedModel: options.model || null,

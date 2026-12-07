@@ -437,7 +437,7 @@ impl NativeLoopDriver {
                             check_excluded.insert(endpoint_id.clone());
                             let no_more_in_pool = self
                                 .pool
-                                .resolve_adaptive_candidate_for_thread(
+                                .resolve_adaptive_candidate_for_thread_async(
                                     &[pool_id.to_owned()],
                                     None,
                                     model_filter,
@@ -447,6 +447,7 @@ impl NativeLoopDriver {
                                     Some(&turn.ctx.thread_id),
                                     vision,
                                 )
+                                .await
                                 .is_err();
                             if no_more_in_pool {
                                 let resets = retry_after_ms.map(|ms| {

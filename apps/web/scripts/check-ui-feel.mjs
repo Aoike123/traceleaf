@@ -412,6 +412,202 @@ function analyzeTransitionValueString(rawStr) {
   return analyzeTransitionLayers(tokens, rawStr.trim());
 }
 
+function collectExpressionStringLiterals(expr) {
+  const literals = [];
+  let i = 0;
+  const len = expr.length;
+  while (i < len) {
+    const ch = expr[i];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      let val = '';
+      while (i < len) {
+        const c = expr[i];
+        if (c === '\\' && i + 1 < len) {
+          val += expr[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+        val += c;
+      }
+      literals.push(val);
+      continue;
+    }
+    if (ch === '`') {
+      i += 1;
+      let val = '';
+      while (i < len) {
+        const c = expr[i];
+        if (c === '\\' && i + 1 < len) {
+          val += expr[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '$' && expr[i + 1] === '{') {
+          i += 2;
+          let depth = 1;
+          while (i < len && depth > 0) {
+            if (expr[i] === '{') depth += 1;
+            else if (expr[i] === '}') depth -= 1;
+            i += 1;
+          }
+          val += '0ms';
+          continue;
+        }
+        i += 1;
+        if (c === '`') break;
+        val += c;
+      }
+      literals.push(val);
+      continue;
+    }
+    i += 1;
+  }
+  return literals;
+}
+
+function lintInlineTransitions(stripped, relPath, violations) {
+  let i = 0;
+  let line = 1;
+  const len = stripped.length;
+
+  const skipQuoted = (quote) => {
+    i += 1;
+    while (i < len) {
+      const c = stripped[i];
+      if (c === '\n') line += 1;
+      if (c === '\\' && i + 1 < len) {
+        if (stripped[i + 1] === '\n') line += 1;
+        i += 2;
+        continue;
+      }
+      if (quote === '`' && c === '$' && stripped[i + 1] === '{') {
+        i += 2;
+        let depth = 1;
+        while (i < len && depth > 0) {
+          const inner = stripped[i];
+          if (inner === '\n') line += 1;
+          if (inner === "'" || inner === '"' || inner === '`') {
+            skipQuoted(inner);
+            continue;
+          }
+          if (inner === '{') depth += 1;
+          else if (inner === '}') depth -= 1;
+          i += 1;
+        }
+        continue;
+      }
+      i += 1;
+      if (c === quote) break;
+    }
+  };
+
+  while (i < len) {
+    const ch = stripped[i];
+    if (ch === '\n') {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      skipQuoted(ch);
+      continue;
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      const prevCh = i > 0 ? stripped[i - 1] : '';
+      const start = i;
+      const startLine = line;
+      while (i < len && /[a-zA-Z0-9_$]/.test(stripped[i])) {
+        i += 1;
+      }
+      const word = stripped.slice(start, i);
+      if (prevCh === '.' || (word !== 'transition' && word !== 'transitionProperty')) {
+        continue;
+      }
+      let j = i;
+      let jLine = line;
+      while (j < len && /\s/.test(stripped[j])) {
+        if (stripped[j] === '\n') jLine += 1;
+        j += 1;
+      }
+      if (stripped[j] !== ':' || stripped[j + 1] === ':') {
+        continue;
+      }
+      j += 1;
+      const exprStart = j;
+      let parenDepth = 0;
+      let bracketDepth = 0;
+      let braceDepth = 0;
+      while (j < len) {
+        const cur = stripped[j];
+        if (cur === '\n') jLine += 1;
+        if (cur === "'" || cur === '"' || cur === '`') {
+          const q = cur;
+          j += 1;
+          while (j < len) {
+            if (stripped[j] === '\n') jLine += 1;
+            if (stripped[j] === '\\' && j + 1 < len) {
+              if (stripped[j + 1] === '\n') jLine += 1;
+              j += 2;
+              continue;
+            }
+            if (q === '`' && stripped[j] === '$' && stripped[j + 1] === '{') {
+              j += 2;
+              let tDepth = 1;
+              while (j < len && tDepth > 0) {
+                if (stripped[j] === '\n') jLine += 1;
+                if (stripped[j] === '{') tDepth += 1;
+                else if (stripped[j] === '}') tDepth -= 1;
+                j += 1;
+              }
+              continue;
+            }
+            j += 1;
+            if (stripped[j - 1] === q) break;
+          }
+          continue;
+        }
+        if (cur === '(') parenDepth += 1;
+        else if (cur === ')' && parenDepth > 0) parenDepth -= 1;
+        else if (cur === '[') bracketDepth += 1;
+        else if (cur === ']' && bracketDepth > 0) bracketDepth -= 1;
+        else if (cur === '{') braceDepth += 1;
+        else if (cur === '}') {
+          if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) break;
+          if (braceDepth > 0) braceDepth -= 1;
+        } else if ((cur === ',' || cur === ';') && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+          break;
+        }
+        j += 1;
+      }
+      const expr = stripped.slice(exprStart, j);
+      const literals = collectExpressionStringLiterals(expr);
+      for (const lit of literals) {
+        if (word === 'transitionProperty') {
+          for (const p of lit.split(',').map((s) => s.trim().toLowerCase())) {
+            if (isForbiddenLayoutProp(p)) {
+              violations.push(
+                `${relPath}:${startLine}: forbidden inline transitionProperty (${p})`,
+              );
+            }
+          }
+        } else {
+          for (const issue of analyzeTransitionValueString(lit)) {
+            violations.push(`${relPath}:${startLine}: inline ${issue}`);
+          }
+        }
+      }
+      i = j;
+      line = jLine;
+      continue;
+    }
+    i += 1;
+  }
+}
+
 function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
   const inKf =
     insideKeyframes ||
@@ -472,6 +668,8 @@ export function lintUiFeelContent({ relPath, content }) {
   if (ext === '.css') {
     const ast = parseCssAst(stripped);
     checkCssAstNode(ast, normalizedRel, violations, false);
+  } else {
+    lintInlineTransitions(stripped, normalizedRel, violations);
   }
 
   lines.forEach((line, idx) => {
@@ -535,26 +733,8 @@ export function lintUiFeelContent({ relPath, content }) {
       violations.push(`${normalizedRel}:${lineNo}: forbidden legacy shim/stage reference -> ${trimmed}`);
     }
 
-    // 5. Inline transitions & forbidden native controls in JS/TS/TSX
+    // 5. Forbidden native controls in JS/TS/TSX (inline transitions checked via lintInlineTransitions)
     if (ext !== '.css') {
-      const tsTransProp = line.match(/\btransitionProperty\s*:\s*['"`]([^'"`]+)['"`]/i);
-      if (tsTransProp) {
-        for (const p of tsTransProp[1].split(',').map((s) => s.trim().toLowerCase())) {
-          if (isForbiddenLayoutProp(p)) {
-            violations.push(
-              `${normalizedRel}:${lineNo}: forbidden inline transitionProperty (${p})`,
-            );
-          }
-        }
-      }
-
-      const tsTrans = line.match(/\btransition\s*:\s*['"`]([^'"`]+)['"`]/i);
-      if (tsTrans) {
-        for (const issue of analyzeTransitionValueString(tsTrans[1])) {
-          violations.push(`${normalizedRel}:${lineNo}: inline ${issue}`);
-        }
-      }
-
       if (/<select(?:\s|>|\/|$)/i.test(line)) {
         violations.push(
           `${normalizedRel}:${lineNo}: raw <select> forbidden on D65 surfaces -> use DarkroomSelect`,

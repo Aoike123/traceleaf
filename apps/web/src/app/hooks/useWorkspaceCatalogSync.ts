@@ -270,7 +270,13 @@ export function useWorkspaceCatalogSync({
         setThreadNodes(hydratedNodes);
         setBranchLeavesByThread(leafMap);
         setMessagesByThread(msgMap);
-        setActiveThreadId((prev) => prev ?? hydratedThreads[0]?.id ?? null);
+        setActiveThreadId(
+          (prev) =>
+            prev ??
+            hydratedThreads.find((th) => th.studio_id === 'code')?.id ??
+            hydratedThreads[0]?.id ??
+            null,
+        );
 
         setLlmCalls(
           shellSeed.llmCalls.map((c) => ({

@@ -142,7 +142,7 @@ export function createHistoryFixture(): HistoryFixture {
       {
         id: 'hs_4',
         title: '浏览器接管 · 额度同步',
-        meta: 'CEO 部门 · paused_handoff',
+        meta: '研发主管审批 · paused_handoff',
         tokens: 94_000,
         costUsd: 0.82,
       },

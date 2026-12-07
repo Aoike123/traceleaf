@@ -82,6 +82,8 @@ export function ExportDialog({
   const titleId = useId();
   const sheetRef = useRef<HTMLElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const hasShellNav = Boolean(useOptionalShellNavigation());
 
   const closeAndRestoreFocus = useCallback(() => {
@@ -92,7 +94,7 @@ export function ExportDialog({
       active === null ||
       active.tagName === 'BODY' ||
       Boolean(sheetRef.current?.contains(active));
-    onClose();
+    onCloseRef.current();
     if (ownedBySheet) {
       requestAnimationFrame(() => {
         if (opener && opener.isConnected) {
@@ -105,7 +107,7 @@ export function ExportDialog({
         }
       });
     }
-  }, [onClose]);
+  }, []);
 
   useEscapeLayer(
     2,
@@ -129,22 +131,31 @@ export function ExportDialog({
 
   useEffect(() => {
     if (!open) return;
-    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (active && !sheetRef.current?.contains(active)) {
+      openerRef.current = active;
+    }
     const raf = requestAnimationFrame(() => {
       const closeBtn = sheetRef.current?.querySelector<HTMLElement>(
         'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
       );
       (closeBtn ?? sheetRef.current)?.focus({ preventScroll: true });
     });
+    return () => {
+      cancelAnimationFrame(raf);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || hasShellNav) return;
     const escape = (event: KeyboardEvent) => {
-      if (hasShellNav || event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       event.preventDefault();
       if (impactOpen) setImpactOpen(false);
       else closeAndRestoreFocus();
     };
     window.addEventListener('keydown', escape);
     return () => {
-      cancelAnimationFrame(raf);
       window.removeEventListener('keydown', escape);
     };
   }, [open, impactOpen, hasShellNav, closeAndRestoreFocus]);

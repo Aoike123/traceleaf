@@ -1753,6 +1753,23 @@ async fn circuit_broken_account_fails_closed_at_acquire_and_on_storage_error() {
     assert_eq!(lease.endpoint.id, "ep_cli_ok");
     drop(lease);
 
+    // Async adaptive resolution honors DB circuit breakers without blocking the runtime thread.
+    let empty_excl = HashSet::new();
+    let adaptive_pick = router
+        .resolve_adaptive_candidate_for_thread_async(
+            &["pool_fixed_cli".into(), "pool_mixed_cli".into()],
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+            Some("thr_async"),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(adaptive_pick.endpoint_id, "ep_cli_ok");
+
     // Storage failure reading `accounts` must fail-closed with `PoolError::Storage`, never empty set.
     db.with_conn(|conn| {
         conn.pragma_update(None, "foreign_keys", "OFF")?;
@@ -1768,6 +1785,20 @@ async fn circuit_broken_account_fails_closed_at_acquire_and_on_storage_error() {
         .await
         .expect_err("DB failure reading accounts must fail closed");
     assert!(matches!(db_err, PoolError::Storage(_)));
+    let adaptive_db_err = router
+        .resolve_adaptive_candidate_for_thread_async(
+            &["pool_mixed_cli".into()],
+            None,
+            Some("gpt-5.4"),
+            &empty_excl,
+            None,
+            None,
+            Some("thr_async"),
+            false,
+        )
+        .await
+        .expect_err("async adaptive resolution must fail closed on DB storage error");
+    assert!(matches!(adaptive_db_err, PoolError::Storage(_)));
 }
 
 #[tokio::test]

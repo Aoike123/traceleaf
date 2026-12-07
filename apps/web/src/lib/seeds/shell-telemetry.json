@@ -1,100 +1,13 @@
 {
   "leftRail": {
     "topNav": [
-      { "space": "ceo", "label": "总览", "badge": { "kind": "count" } },
+      { "space": "code", "label": "代码工作区", "badge": { "kind": "count" } },
       { "space": "roles", "label": "组织与做法", "badge": { "kind": "none" } },
       { "space": "engines", "label": "模型池", "badge": { "kind": "none" } },
       { "space": "settings", "label": "设置", "badge": { "kind": "none" } }
     ],
     "cacheLabel": "754 MB",
     "cacheBytes": 754
-  },
-  "ceo": {
-    "subtitle": "需要你拍板的事项、进行中的任务与全局派活",
-    "approvals": [
-      {
-        "id": "att_broll_03",
-        "title": "「春季发布会 60s」分镜 03 生成结果未确认",
-        "waitedLabel": "2 分钟前 · 视频制作",
-        "department": "视频制作",
-        "reason": "视频生成服务未返回明确结果，已暂停自动重试以防重复扣费。请先去服务商后台确认是否扣费成功。",
-        "command": "driver: ark  ·  project: 春季发布会 60s  ·  job: job_ark_ambiguous  ·  state: ambiguous",
-        "primaryLabel": "我已人工核对，确认已完成",
-        "primarySpace": "video",
-        "secondaryLabel": "我已人工核对，确认未生效作废"
-      }
-    ],
-    "browser": {
-      "sessionLabel": "OpenAI 账号用量同步",
-      "url": "https://platform.openai.com/usage",
-      "bannerText": "需要你手动登录或完成二次验证",
-      "pageTitle": "OpenAI 账单与额度页面",
-      "pageDetail": "本月已用 $42.18 / 上限 $120.00 · 完成后点右侧按钮即可同步最新额度",
-      "cursorLabel": "等待你接管操作",
-      "metrics": [
-        { "label": "本月累计花费", "value": "$42.18" },
-        { "label": "本月预算上限", "value": "$120.00" },
-        { "label": "当前速率状态", "value": "正常 · 剩余 65%", "tone": "ok" }
-      ],
-      "confirmTitle": "已经登录并验证好了吗？点击右侧同步最新官方额度",
-      "confirmDetail": "仅读取页面显示的额度数字，不会保存你的登录密码或 Cookie。"
-    },
-    "running": [
-      {
-        "id": "run_voice",
-        "title": "正在合成开场配音（3 句）",
-        "subtitle": "视频制作 · 春季发布会 60s · 正在生成第 2 句旁白",
-        "space": "video",
-        "elapsed": "00:18",
-        "costUsd": 0.05,
-        "state": "running",
-        "source": "team"
-      },
-      {
-        "id": "run_ospool",
-        "title": "优化并发池路由与账号粘性策略",
-        "subtitle": "代码项目 · wt-os-pool · 已修改 70 行 · 等待验证",
-        "space": "code",
-        "elapsed": "01:42",
-        "costUsd": 0.14,
-        "state": "running",
-        "source": "codex"
-      },
-      {
-        "id": "run_loocv",
-        "title": "校准额度估算模型准确度",
-        "subtitle": "代码项目 · wt-loocv · 已完成，等你确认合并",
-        "space": "code",
-        "elapsed": "00:54",
-        "costUsd": 0.08,
-        "state": "review",
-        "source": "codex"
-      }
-    ],
-    "dock": [
-      {
-        "id": "dock_subagents",
-        "label": "正在协作的助手 3 位 · 配音助手 / 代码开发 / 代码审查",
-        "meta": "2 工作中 · 1 待确认",
-        "detail": [
-          "配音助手 · 正在编辑「春季发布会 60s」开场旁白",
-          "代码开发 · 正在 wt-os-pool 分支编写信号量策略",
-          "代码审查 · 已完成 wt-loocv 分支检查，等待你确认合并"
-        ]
-      },
-      {
-        "id": "dock_files",
-        "label": "本次涉及修改的文件 4 个",
-        "meta": "+101 -10",
-        "detail": [
-          "crates/os-pool/src/router.rs  +42 -6",
-          "crates/os-pool/tests/sticky.rs  +28 -0",
-          "crates/os-telemetry/src/calibration.rs  +31 -4",
-          "crates/os-telemetry/src/lib.rs  +0 -0（仅查看）"
-        ]
-      }
-    ],
-    "queueSeed": "以上 3 项完成后，汇总今天各个引擎的总花费"
   },
   "overview": {
     "modelLabel": "Claude Opus 4.6 (Thinking)",
@@ -464,7 +377,7 @@
       { "id": "hs_1", "title": "os-pool 粘性信号量与租约续期", "meta": "代码开发 · wt-os-pool · Codex", "tokens": 482000, "costUsd": 6.12 },
       { "id": "hs_2", "title": "春季发布会 60s · 主成片混剪", "meta": "视频生产 · 画布 + 配音", "tokens": 356000, "costUsd": 4.38 },
       { "id": "hs_3", "title": "周期权重校准与 LOOCV 校验", "meta": "代码开发 · wt-loocv · 待审", "tokens": 271000, "costUsd": 3.05 },
-      { "id": "hs_4", "title": "浏览器接管 · 额度同步", "meta": "CEO 部门 · paused_handoff", "tokens": 94000, "costUsd": 0.82 }
+      { "id": "hs_4", "title": "浏览器接管 · 额度同步", "meta": "研发主管审批 · paused_handoff", "tokens": 94000, "costUsd": 0.82 }
     ]
   },
   "live": [
@@ -823,7 +736,7 @@
       "offsetMinutes": -15,
       "payload": {
         "role": "assistant",
-        "text": "等待 CEO 对 wt-loocv 合流前的 Ridge 正则系数变更进行最终拍板。",
+        "text": "等待节点合流审批：对 wt-loocv 合流前的 Ridge 正则系数变更进行最终确认。",
         "track_label": "Track B · Codex app-server (gpt-6.2-sol)"
       }
     }

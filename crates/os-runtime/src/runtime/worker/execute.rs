@@ -254,7 +254,7 @@ impl AgentRuntimeImpl {
                 .inner
                 .native
                 .pool
-                .resolve_adaptive_candidate_for_thread(
+                .resolve_adaptive_candidate_for_thread_async(
                     pool_chain,
                     cfg.quota_guards.as_deref(),
                     model,
@@ -264,6 +264,7 @@ impl AgentRuntimeImpl {
                     Some(&turn.ctx.thread_id),
                     vision,
                 )
+                .await
                 .map_err(error)?;
 
             if let Some((from_ep, reason)) = prev_endpoint.take() {

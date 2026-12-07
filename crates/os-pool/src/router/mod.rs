@@ -479,6 +479,14 @@ impl ManagedPoolRouter {
             .collect())
     }
 
+    pub(super) async fn open_ambiguous_pools_async(&self) -> Result<HashSet<String>, PoolError> {
+        self.refresh_breakers_async().await?;
+        Ok(lock(&self.inner.ambiguities)
+            .open()
+            .map(|a| a.pool_id.clone())
+            .collect())
+    }
+
     pub fn is_job_fail_closed(&self, job_id: &str) -> bool {
         let in_breakers = self
             .has_open_ambiguity(|a| a.job_id == job_id)

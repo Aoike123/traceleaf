@@ -13,7 +13,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fmt, future::Future, net::IpAddr, time::Duration};
+use std::{fmt, future::Future, net::IpAddr, str::FromStr, time::Duration};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Default)]
@@ -70,6 +70,17 @@ impl Credentials {
         let mut text = dfa.push_chunk(input);
         text.push_str(&dfa.flush());
         text
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.key.is_empty() && self.headers.is_empty()
+    }
+
+    fn clone_internal(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            headers: self.headers.clone(),
+        }
     }
 }
 
@@ -156,7 +167,7 @@ pub struct HttpClient {
     pub(crate) provider: ProviderSettings,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProviderSettings {
     /// Resolved OpenAPI/Cog input schema for this model, if supplied by discovery.
@@ -169,7 +180,7 @@ pub struct ProviderSettings {
     pub app_name: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceCloneProtocol {
     #[default]
@@ -178,7 +189,7 @@ pub enum VoiceCloneProtocol {
     PromptAudio,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VoiceCloneEncoding {
     #[default]
@@ -244,10 +255,39 @@ fn is_localhost_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
 }
 
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                mapped.is_private()
+            } else {
+                (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        }
+    }
+}
+
+fn validate_api_ip(
+    ip: IpAddr,
+    allow_local_test_endpoint: bool,
+    allow_private_http: bool,
+    insecure_msg: &str,
+) -> Result<(), DriverError> {
+    if allow_private_http && (ip.is_loopback() || is_private_ip(ip)) {
+        return Ok(());
+    }
+    let policy = OutboundPolicy::TrustedProviderApi {
+        allow_local_test_endpoint: allow_local_test_endpoint || allow_private_http,
+    };
+    validate_ip(ip, policy).map_err(|_| DriverError::permanent(insecure_msg))
+}
+
 fn check_url_syntax_and_scheme(
     raw: &str,
     allow_query: bool,
     policy: OutboundPolicy,
+    allow_private_http: bool,
     invalid_msg: &str,
     insecure_msg: &str,
 ) -> Result<(Url, os_core::net::ParsedOutboundUrl, Option<IpAddr>, bool), DriverError> {
@@ -268,23 +308,34 @@ fn check_url_syntax_and_scheme(
             if parsed.scheme != "https" || loopback {
                 return Err(DriverError::permanent(insecure_msg));
             }
+            if let Some(ip_addr) = ip {
+                validate_ip(ip_addr, policy).map_err(|_| DriverError::permanent(insecure_msg))?;
+            }
         }
         OutboundPolicy::TrustedProviderApi {
             allow_local_test_endpoint,
         } => {
-            if loopback && !allow_local_test_endpoint {
+            let allow_loopback = allow_local_test_endpoint || allow_private_http;
+            if loopback && !allow_loopback {
                 return Err(DriverError::permanent(insecure_msg));
             }
+            let private = ip.is_some_and(is_private_ip);
             let scheme_ok = parsed.scheme == "https"
-                || (parsed.scheme == "http" && loopback && allow_local_test_endpoint);
+                || (parsed.scheme == "http"
+                    && ((loopback && allow_loopback)
+                        || (allow_private_http && (private || ip.is_none()))));
             if !scheme_ok {
                 return Err(DriverError::permanent(insecure_msg));
             }
+            if let Some(ip_addr) = ip {
+                validate_api_ip(
+                    ip_addr,
+                    allow_local_test_endpoint,
+                    allow_private_http,
+                    insecure_msg,
+                )?;
+            }
         }
-    }
-
-    if let Some(ip_addr) = ip {
-        validate_ip(ip_addr, policy).map_err(|_| DriverError::permanent(insecure_msg))?;
     }
 
     Ok((url, parsed, ip, loopback))
@@ -294,17 +345,64 @@ async fn resolve_and_pin_target(
     raw: &str,
     allow_query: bool,
     policy: OutboundPolicy,
+    allow_private_http: bool,
     invalid_msg: &str,
     insecure_msg: &str,
 ) -> Result<(Url, ValidatedTarget, bool), DriverError> {
     let is_download = matches!(policy, OutboundPolicy::AssetCdnDownload);
-    let (url, _, _, _) =
-        check_url_syntax_and_scheme(raw, allow_query, policy, invalid_msg, insecure_msg)?;
-    let target = validate_outbound_url(raw, policy)
-        .await
-        .map_err(|err| map_outbound_err(err, is_download))?;
+    let (url, parsed, maybe_ip, _) = check_url_syntax_and_scheme(
+        raw,
+        allow_query,
+        policy,
+        allow_private_http,
+        invalid_msg,
+        insecure_msg,
+    )?;
+
+    let target = match policy {
+        OutboundPolicy::TrustedProviderApi {
+            allow_local_test_endpoint,
+        } if allow_private_http => {
+            if let Some(ip) = maybe_ip {
+                validate_api_ip(ip, allow_local_test_endpoint, true, insecure_msg)?;
+                ValidatedTarget {
+                    host: parsed.host,
+                    port: parsed.port,
+                    addrs: vec![std::net::SocketAddr::new(ip, parsed.port)],
+                }
+            } else {
+                let resolved: Vec<std::net::SocketAddr> =
+                    tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+                        .await
+                        .map_err(|err| DriverError::Retryable {
+                            message: format!("DNS lookup failed for `{}`: {err}", parsed.host),
+                        })?
+                        .collect();
+                if resolved.is_empty() {
+                    return Err(DriverError::permanent(format!(
+                        "DNS lookup for `{}` returned no addresses",
+                        parsed.host
+                    )));
+                }
+                for addr in &resolved {
+                    validate_api_ip(addr.ip(), allow_local_test_endpoint, true, insecure_msg)?;
+                }
+                ValidatedTarget {
+                    host: parsed.host,
+                    port: parsed.port,
+                    addrs: resolved,
+                }
+            }
+        }
+        _ => validate_outbound_url(raw, policy)
+            .await
+            .map_err(|err| map_outbound_err(err, is_download))?,
+    };
+
     let all_loopback =
         !target.addrs.is_empty() && target.addrs.iter().all(|a| a.ip().is_loopback());
+    let all_private =
+        !target.addrs.is_empty() && target.addrs.iter().all(|a| is_private_ip(a.ip()));
 
     match policy {
         OutboundPolicy::AssetCdnDownload => {
@@ -315,8 +413,11 @@ async fn resolve_and_pin_target(
         OutboundPolicy::TrustedProviderApi {
             allow_local_test_endpoint,
         } => {
+            let allow_loopback = allow_local_test_endpoint || allow_private_http;
             let scheme_ok = url.scheme() == "https"
-                || (url.scheme() == "http" && allow_local_test_endpoint && all_loopback);
+                || (url.scheme() == "http"
+                    && ((allow_loopback && all_loopback)
+                        || (allow_private_http && (all_loopback || all_private))));
             if !scheme_ok {
                 return Err(DriverError::permanent(insecure_msg));
             }
@@ -387,6 +488,7 @@ impl HttpClient {
             base_url,
             false,
             policy,
+            config.allow_private_http,
             "invalid provider base URL",
             "invalid or insecure provider base URL",
         )
@@ -422,6 +524,7 @@ impl HttpClient {
             base_url,
             false,
             policy,
+            config.allow_private_http,
             "invalid provider base URL",
             "invalid or insecure provider base URL",
         )?;
@@ -444,6 +547,68 @@ impl HttpClient {
 
     pub fn redact(&self, input: &str) -> String {
         self.credentials.redact(input)
+    }
+
+    pub(crate) fn has_credentials(&self) -> bool {
+        !self.credentials.is_empty()
+    }
+
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base
+    }
+
+    pub(crate) fn is_loopback_url(raw: &str) -> bool {
+        let Ok(parsed) = parse_outbound_url(raw) else {
+            return false;
+        };
+        is_localhost_host(&parsed.host)
+            || IpAddr::from_str(&parsed.host).is_ok_and(|ip| ip.is_loopback())
+    }
+
+    pub(crate) async fn custom_override(
+        &self,
+        base_override: Option<&str>,
+        allow_private_http: bool,
+    ) -> Result<Option<Self>, DriverError> {
+        let effective_allow_private = self.config.allow_private_http || allow_private_http;
+        if base_override.is_none() && effective_allow_private == self.config.allow_private_http {
+            return Ok(None);
+        }
+        let mut effective_config = self.config.clone();
+        effective_config.allow_private_http = effective_allow_private;
+        if effective_allow_private {
+            effective_config.allow_local_test_endpoint = true;
+        }
+        let target_url = base_override.unwrap_or(self.base.as_str());
+        let policy = OutboundPolicy::TrustedProviderApi {
+            allow_local_test_endpoint: effective_config.allow_local_test_endpoint,
+        };
+        let (parsed, _, _, _) = check_url_syntax_and_scheme(
+            target_url,
+            false,
+            policy,
+            effective_config.allow_private_http,
+            "invalid provider base URL",
+            "invalid or insecure provider base URL",
+        )?;
+        if parsed.origin() == self.base.origin() {
+            return Ok(Some(Self {
+                base: parsed,
+                client: self.client.clone(),
+                credentials: self.credentials.clone_internal(),
+                config: effective_config,
+                dns_pinned: self.dns_pinned,
+                provider: self.provider.clone(),
+            }));
+        }
+        let mut client = Self::new_async(
+            target_url,
+            self.credentials.clone_internal(),
+            effective_config,
+        )
+        .await?;
+        client.provider = self.provider.clone();
+        Ok(Some(client))
     }
 
     /// Submit JSON to this account. Each element is an unescaped path segment.
@@ -504,10 +669,23 @@ impl HttpClient {
         url: Url,
         auth: Auth,
     ) -> Result<RequestBuilder, DriverError> {
+        self.request_with_headers(method, url, auth, &[])
+    }
+
+    pub(crate) fn request_with_headers(
+        &self,
+        method: Method,
+        url: Url,
+        auth: Auth,
+        extra_headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<RequestBuilder, DriverError> {
         if !self.same_origin(&url) {
             return Err(DriverError::permanent("credential origin mismatch"));
         }
         let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in extra_headers {
+            headers.insert(name.clone(), value.clone());
+        }
         for (name, value) in &self.credentials.headers {
             headers.insert(name.clone(), sensitive(value)?);
         }
@@ -542,15 +720,35 @@ impl HttpClient {
         auth: Auth,
         body: &Value,
     ) -> Result<Value, DriverError> {
+        self.submit_with_headers(path, auth, body, &[]).await
+    }
+
+    pub(crate) async fn submit_with_headers(
+        &self,
+        path: &str,
+        auth: Auth,
+        body: &Value,
+        extra_headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<Value, DriverError> {
         let request = self
-            .request(Method::POST, self.endpoint(path), auth)?
+            .request_with_headers(Method::POST, self.endpoint(path), auth, extra_headers)?
             .json(body);
         self.json(request, Phase::Submit).await
     }
 
     pub(crate) async fn poll(&self, url: Url, auth: Auth, id: &str) -> Result<Value, DriverError> {
+        self.poll_with_headers(url, auth, id, &[]).await
+    }
+
+    pub(crate) async fn poll_with_headers(
+        &self,
+        url: Url,
+        auth: Auth,
+        id: &str,
+        extra_headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<Value, DriverError> {
         let request = self
-            .request(Method::GET, url, auth)
+            .request_with_headers(Method::GET, url, auth, extra_headers)
             .map_err(|e| e.with_job(id))?;
         self.json(request, Phase::Poll(id))
             .await
@@ -589,6 +787,7 @@ impl HttpClient {
                 self.base.as_str(),
                 false,
                 policy,
+                self.config.allow_private_http,
                 "invalid provider base URL",
                 "invalid or insecure provider base URL",
             )
@@ -762,6 +961,7 @@ impl HttpClient {
             url,
             true,
             OutboundPolicy::AssetCdnDownload,
+            false,
             "invalid asset download URL",
             "invalid or insecure asset download URL",
         )

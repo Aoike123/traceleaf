@@ -220,7 +220,14 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
   });
 
   const bind = (id: string | null) => mutate(async () => {
-    setBinding(await bindProjectMethod(workspaceId, id));
+    const nextBinding = session?.actions.handleBindProjectMethod
+      ? await session.actions.handleBindProjectMethod(workspaceId, id)
+      : await bindProjectMethod(workspaceId, id);
+    setBinding(nextBinding);
+    ops?.setProjectMethodBindings((prev) => ({
+      ...prev,
+      [nextBinding.workspace_id]: nextBinding.method_id ?? null,
+    }));
     return id ? '已绑定到项目' : '已解除项目绑定';
   });
 

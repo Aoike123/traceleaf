@@ -927,7 +927,10 @@ details[open] > summary .chev {
 .composer-revert-btn {
   display: inline-flex;
   align-items: center;
-  height: 22px;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  height: 24px;
   padding: 0 7px;
   border-radius: var(--r-sm);
   border: 1px solid var(--line);

@@ -530,6 +530,115 @@ impl ManagedPoolRouter {
         )
     }
 
+    /// Asynchronously selects a healthy dialogue endpoint (`LlmApi | CliOAuth | CliDriver`) across `pool_chain`.
+    ///
+    /// Offloads SQLite breaker and account-circuit checks onto the blocking thread pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::NoHealthyEndpoint`] when no eligible dialogue endpoint exists across
+    /// `pool_chain`, or [`PoolError::Storage`] if fail-closed breaker state cannot be refreshed.
+    pub async fn resolve_adaptive_candidate_async(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        self.resolve_adaptive_candidate_for_thread_async(
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Async context-aware variant honoring sticky thread affinity and vision capability requirements.
+    ///
+    /// Offloads SQLite breaker and account-circuit checks onto the blocking thread pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::NoHealthyEndpoint`] when no eligible dialogue endpoint exists across
+    /// `pool_chain`, or [`PoolError::Storage`] if fail-closed breaker state cannot be refreshed.
+    #[expect(clippy::too_many_arguments, reason = "matches adaptive router context")]
+    pub async fn resolve_adaptive_candidate_for_thread_async(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        self.resolve_adaptive_candidate_at_async(
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            thread_id,
+            require_vision,
+            now_ms(),
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "deterministic time-aware adaptive resolution"
+    )]
+    pub(crate) async fn resolve_adaptive_candidate_at_async(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+        now: i64,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        if pool_chain.is_empty() {
+            return Err(PoolError::NoHealthyEndpoint("adaptive".into()));
+        }
+
+        let effective_pools = expand_pool_chain_at(pool_chain, quota_guards, now);
+        if effective_pools.is_empty() {
+            return Err(PoolError::NoHealthyEndpoint(pool_chain[0].clone()));
+        }
+
+        let ambiguous_pools = self.open_ambiguous_pools_async().await?;
+        let circuit_broken_accounts = self.circuit_broken_accounts_async().await?;
+        let wrapper = budget_check.map(|f| move |id: &str| f(id));
+        let sync_check = wrapper.as_ref().map(|w| w as &dyn Fn(&str) -> bool);
+        self.resolve_adaptive_candidate_with_state(
+            pool_chain,
+            &effective_pools,
+            &ambiguous_pools,
+            &circuit_broken_accounts,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            sync_check,
+            thread_id,
+            require_vision,
+            now,
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "deterministic time-aware adaptive resolution"
@@ -557,6 +666,41 @@ impl ManagedPoolRouter {
 
         let ambiguous_pools = self.open_ambiguous_pools()?;
         let circuit_broken_accounts = self.circuit_broken_accounts()?;
+        self.resolve_adaptive_candidate_with_state(
+            pool_chain,
+            &effective_pools,
+            &ambiguous_pools,
+            &circuit_broken_accounts,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            thread_id,
+            require_vision,
+            now,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared pure in-memory adaptive endpoint selection"
+    )]
+    fn resolve_adaptive_candidate_with_state(
+        &self,
+        pool_chain: &[String],
+        effective_pools: &[String],
+        ambiguous_pools: &HashSet<String>,
+        circuit_broken_accounts: &HashSet<String>,
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&dyn Fn(&str) -> bool>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+        now: i64,
+    ) -> Result<AdaptiveCandidate, PoolError> {
         // Evaluate user-supplied budget closures outside `self.inner.endpoints` to prevent lock inversion.
         let budget_denied = if let Some(check) = budget_check {
             let account_ids: Vec<String> = {
@@ -617,7 +761,7 @@ impl ManagedPoolRouter {
                             state.is_available(&req, now)
                                 && account_budget_ok(
                                     &state.endpoint,
-                                    &circuit_broken_accounts,
+                                    circuit_broken_accounts,
                                     &budget_denied,
                                 )
                                 && (!require_free_permit || state.has_free_permit())
@@ -820,6 +964,52 @@ impl PoolRouter for ManagedPoolRouter {
             thread_id,
             require_vision,
         )
+    }
+
+    async fn resolve_adaptive_candidate_async(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        ManagedPoolRouter::resolve_adaptive_candidate_async(
+            self,
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+        )
+        .await
+    }
+
+    async fn resolve_adaptive_candidate_for_thread_async(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        ManagedPoolRouter::resolve_adaptive_candidate_for_thread_async(
+            self,
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            thread_id,
+            require_vision,
+        )
+        .await
     }
 
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome) {

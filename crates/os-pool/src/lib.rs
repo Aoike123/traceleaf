@@ -625,6 +625,69 @@ pub trait PoolRouter: Send + Sync {
         )
     }
 
+    /// Asynchronously selects a healthy dialogue endpoint across `pool_chain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::NoHealthyEndpoint`] when no eligible dialogue endpoint exists across
+    /// `pool_chain`, or [`PoolError::Storage`] if fail-closed breaker state cannot be refreshed.
+    async fn resolve_adaptive_candidate_async(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        self.resolve_adaptive_candidate_for_thread_async(
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            budget_check,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Async context-aware variant honoring sticky thread affinity and vision requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::NoHealthyEndpoint`] when no eligible dialogue endpoint exists across
+    /// `pool_chain`, or [`PoolError::Storage`] if fail-closed breaker state cannot be refreshed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "trait signature matches adaptive router thread context"
+    )]
+    async fn resolve_adaptive_candidate_for_thread_async(
+        &self,
+        pool_chain: &[String],
+        quota_guards: Option<&QuotaGuardRegistry>,
+        model: Option<&str>,
+        exclude_endpoint_ids: &HashSet<String>,
+        preferred_cli_backend: Option<&CliBackend>,
+        budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+        thread_id: Option<&str>,
+        require_vision: bool,
+    ) -> Result<AdaptiveCandidate, PoolError> {
+        let wrapper = budget_check.map(|f| move |id: &str| f(id));
+        let sync_check = wrapper.as_ref().map(|w| w as &dyn Fn(&str) -> bool);
+        self.resolve_adaptive_candidate_for_thread(
+            pool_chain,
+            quota_guards,
+            model,
+            exclude_endpoint_ids,
+            preferred_cli_backend,
+            sync_check,
+            thread_id,
+            require_vision,
+        )
+    }
+
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome);
 }
 
