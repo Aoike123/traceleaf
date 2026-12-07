@@ -173,7 +173,9 @@ async fn video(
         }
     }
     let mut opts = data.options.clone();
-    let opts = opts.as_object_mut().unwrap();
+    let opts = opts
+        .as_object_mut()
+        .ok_or_else(|| DriverError::permanent("provider options must be an object"))?;
     if let Some(extra) = opts.remove("input") {
         merge(&mut input, &extra);
     }
@@ -225,7 +227,7 @@ async fn video(
             let tier = tiers
                 .iter()
                 .min_by_key(|s| (rank(s) - rank(r)).abs())
-                .unwrap();
+                .ok_or_else(|| DriverError::permanent("no video resolutions configured"))?;
             if raw["strictParameters"] == true && !tier.eq_ignore_ascii_case(r) {
                 return Err(DriverError::permanent("unsupported video resolution"));
             }
@@ -238,12 +240,11 @@ async fn video(
             parameters["ratio"] = r.into();
         }
     }
-    parameters
-        .as_object_mut()
-        .unwrap()
-        .extend(std::mem::take(opts));
+    if let Some(param_obj) = parameters.as_object_mut() {
+        param_obj.extend(std::mem::take(opts));
+    }
     let mut body = json!({"model":model,"input":input});
-    if !parameters.as_object().unwrap().is_empty() {
+    if parameters.as_object().is_some_and(|m| !m.is_empty()) {
         body["parameters"] = parameters;
     }
     async_task(

@@ -179,3 +179,50 @@ fn qa_decimal_rounding_matches_number_to_fixed() {
         assert_eq!(probe.fields.fps, Some(expected));
     }
 }
+
+#[test]
+fn qa_wave_malformed_odd_and_overflow_chunks_do_not_panic() {
+    let t = Tree::new();
+    let opts = probe_opts(&t.0);
+
+    // Odd-sized JUNK chunk (3 bytes + 1 pad byte) followed by valid fmt and truncated data header.
+    let mut odd_wav = Vec::new();
+    odd_wav.extend_from_slice(b"RIFF");
+    odd_wav.extend_from_slice(&0u32.to_le_bytes());
+    odd_wav.extend_from_slice(b"WAVE");
+    odd_wav.extend_from_slice(b"JUNK");
+    odd_wav.extend_from_slice(&3u32.to_le_bytes());
+    odd_wav.extend_from_slice(b"abc\0"); // 3 bytes + 1 pad
+    odd_wav.extend_from_slice(b"fmt ");
+    odd_wav.extend_from_slice(&16u32.to_le_bytes());
+    odd_wav.extend_from_slice(&[0u8; 8]);
+    odd_wav.extend_from_slice(&16_000u32.to_le_bytes()); // byte_rate at offset 16
+    odd_wav.extend_from_slice(&[0u8; 4]);
+    odd_wav.extend_from_slice(b"data");
+    odd_wav.extend_from_slice(&32_000u32.to_le_bytes());
+    t.write("odd.wav", &odd_wav);
+    let odd = probe_qa_metrics(Path::new("odd.wav"), &opts, None).unwrap();
+    assert_eq!(odd.fields.duration_sec, Some(2.0));
+
+    // Malformed u32::MAX chunk size and trailing short bytes (< 8) must break cleanly without panic.
+    let mut overflow_wav = vec![0u8; 49];
+    overflow_wav[..4].copy_from_slice(b"RIFF");
+    overflow_wav[8..12].copy_from_slice(b"WAVE");
+    overflow_wav[12..16].copy_from_slice(b"JUNK");
+    overflow_wav[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    t.write("overflow.wav", &overflow_wav);
+    let overflow = probe_qa_metrics(Path::new("overflow.wav"), &opts, None).unwrap();
+    assert_eq!(overflow.fields.duration_sec, None);
+
+    // Truncated fmt chunk (len < 24 in remaining slice after JUNK) must not panic or read byte_rate.
+    let mut short_fmt = vec![0u8; 44];
+    short_fmt[..4].copy_from_slice(b"RIFF");
+    short_fmt[8..12].copy_from_slice(b"WAVE");
+    short_fmt[12..16].copy_from_slice(b"JUNK");
+    short_fmt[16..20].copy_from_slice(&16u32.to_le_bytes());
+    short_fmt[36..40].copy_from_slice(b"fmt ");
+    short_fmt[40..44].copy_from_slice(&16u32.to_le_bytes());
+    t.write("short_fmt.wav", &short_fmt);
+    let short_fmt_qa = probe_qa_metrics(Path::new("short_fmt.wav"), &opts, None).unwrap();
+    assert_eq!(short_fmt_qa.fields.duration_sec, None);
+}

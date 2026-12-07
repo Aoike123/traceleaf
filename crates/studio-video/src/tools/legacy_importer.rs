@@ -243,8 +243,8 @@ fn asset(root: &Path, rel: String, record: bool) -> Result<LegacyItem> {
         .filter(|v| v.is_object())
         .unwrap_or(&Value::Null);
     let record = record && meta.is_object();
-    let rel_base = rel.strip_prefix("assets/").unwrap();
-    let dir = rel.rsplit_once('/').unwrap().0;
+    let rel_base = rel.strip_prefix("assets/").unwrap_or(&rel);
+    let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
     let default_category = if let Some((dir, _)) = rel_base.split_once('/') {
         dir.to_owned()
     } else if record {
@@ -355,8 +355,7 @@ fn method(root: &Path, rel: String) -> Result<LegacyItem> {
         };
         let gates = body
             .as_object_mut()
-            .unwrap()
-            .remove("gates")
+            .and_then(|obj| obj.remove("gates"))
             .filter(|v| !v.is_null())
             .unwrap_or_else(|| json!([]));
         (body, order, title, gates, version)
@@ -476,7 +475,7 @@ pub fn scan_legacy_library(
         let mut handled = HashSet::new();
         for rel in walk_files(&assets, 12, 2000, skip).0 {
             let full = format!("assets/{rel}");
-            let (parent, name) = full.rsplit_once('/').unwrap();
+            let (parent, name) = full.rsplit_once('/').unwrap_or(("", &full));
             if handled.contains(parent) {
                 continue;
             }

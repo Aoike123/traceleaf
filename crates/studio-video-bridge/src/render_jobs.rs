@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -58,6 +58,19 @@ fn now_ms() -> i64 {
     os_core::time::now_ms()
 }
 
+fn lock_checked<'a, T>(
+    mutex: &'a Mutex<T>,
+    label: &'static str,
+) -> Result<MutexGuard<'a, T>, StudioError> {
+    mutex
+        .lock()
+        .map_err(|_| StudioError::Message(format!("render job {label} lock poisoned")))
+}
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn prune_locked(records: &mut HashMap<String, RenderJobRecord>, index: &mut JobIndex) {
     while index.order.len() > MAX_HISTORY {
         let Some(position) = index
@@ -75,7 +88,7 @@ fn prune_locked(records: &mut HashMap<String, RenderJobRecord>, index: &mut JobI
 impl Drop for RenderJobs {
     fn drop(&mut self) {
         self.stop.send_replace(true);
-        for control in self.controls.lock().unwrap().values() {
+        for control in lock_recover(&self.controls).values() {
             control.cancel.cancel();
         }
     }
@@ -94,7 +107,7 @@ impl RenderJobs {
     }
 
     pub fn set_recorder(&self, recorder: MediaJobRecorder) {
-        *self.recorder.lock().unwrap() = Some(recorder);
+        *lock_recover(&self.recorder) = Some(recorder);
     }
 
     /// Reads queue state, optionally restricted to one workspace.
@@ -104,7 +117,7 @@ impl RenderJobs {
         gate: &RenderGate,
         workspace_id: Option<&str>,
     ) -> RenderStatusEnvelope {
-        let records = self.records.lock().unwrap();
+        let records = lock_recover(&self.records);
         let matches = |record: &RenderJobRecord| {
             workspace_id.is_none_or(|workspace| record.workspace_id == workspace)
         };
@@ -114,9 +127,7 @@ impl RenderJobs {
                 .filter(|record| matches(record))
                 .cloned(),
             jobs: id.is_none().then(|| {
-                self.index
-                    .lock()
-                    .unwrap()
+                lock_recover(&self.index)
                     .order
                     .iter()
                     .filter_map(|id| records.get(id))
@@ -130,7 +141,7 @@ impl RenderJobs {
 
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
-        let controls: Vec<JobControl> = self.controls.lock().unwrap().values().cloned().collect();
+        let controls: Vec<JobControl> = lock_recover(&self.controls).values().cloned().collect();
         for control in controls {
             control.cancel.cancel();
         }
@@ -144,7 +155,7 @@ impl RenderJobs {
         job_id: &str,
     ) -> Result<RenderJobRecord, StudioError> {
         let control = {
-            let records = self.records.lock().unwrap();
+            let records = lock_checked(&self.records, "records")?;
             let record = records
                 .get(job_id)
                 .filter(|record| {
@@ -155,9 +166,7 @@ impl RenderJobs {
             if record.status.is_terminal() {
                 return Ok(record);
             }
-            self.controls
-                .lock()
-                .unwrap()
+            lock_checked(&self.controls, "controls")?
                 .get(job_id)
                 .cloned()
                 .ok_or_else(|| {
@@ -170,10 +179,10 @@ impl RenderJobs {
                 let notified = control.done.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if let Some(record) = self.records.lock().unwrap().get(job_id).cloned()
+                if let Some(record) = lock_checked(&self.records, "records")?.get(job_id).cloned()
                     && record.status.is_terminal()
                 {
-                    return record;
+                    return Ok(record);
                 }
                 notified.await;
             }
@@ -184,7 +193,7 @@ impl RenderJobs {
                 StudioError::Message(format!(
                     "render cancellation did not finish in time: {job_id}"
                 ))
-            })
+            })?
     }
 
     pub async fn export(
@@ -252,18 +261,20 @@ impl RenderJobs {
             composition_id: tools::arg_str_opt(args, "composition_id").map(|s| s.trim().to_owned()),
             deliverable_id: tools::arg_str_opt(args, "deliverable_id"),
             output_rel_path: output.rel_path,
-            width: tools::render_dimension(&args["width"]),
-            height: tools::render_dimension(&args["height"]),
-            fps: args["fps"].as_f64(),
+            width: args.get("width").and_then(tools::render_dimension),
+            height: args.get("height").and_then(tools::render_dimension),
+            fps: args.get("fps").and_then(Value::as_f64),
             format: tools::arg_str_opt(args, "format"),
             codec: tools::arg_str_opt(args, "codec"),
             staging_output_path: Some(staging_output_path.to_string_lossy().into_owned()),
         };
+        let recorder = lock_checked(&self.recorder, "recorder")?.clone();
         let token = CancellationToken::new();
         let done = Arc::new(Notify::new());
         let (initial, ready, waiting, initial_stats) = {
-            let mut records = self.records.lock().unwrap();
-            let mut index = self.index.lock().unwrap();
+            let mut records = lock_checked(&self.records, "records")?;
+            let mut index = lock_checked(&self.index, "index")?;
+            let mut controls = lock_checked(&self.controls, "controls")?;
             if records.contains_key(&id) {
                 return Err(StudioError::Validation(format!(
                     "duplicate render job_id: {id}"
@@ -308,27 +319,26 @@ impl RenderJobs {
             };
             index.order.push(id.clone());
             records.insert(id.clone(), record.clone());
+            controls.insert(
+                id.clone(),
+                JobControl {
+                    cancel: token.clone(),
+                    done: done.clone(),
+                },
+            );
             prune_locked(&mut records, &mut index);
             (record, ready, waiting, gate.stats())
         };
-        self.controls.lock().unwrap().insert(
-            id.clone(),
-            JobControl {
-                cancel: token.clone(),
-                done: done.clone(),
-            },
-        );
 
         let records = self.records.clone();
         let index = self.index.clone();
         let controls = self.controls.clone();
-        let config = config.clone();
+        let render_timeout = config.render_timeout;
         let runner = self.runner.clone();
-        let recorder = self.recorder.lock().unwrap().clone();
-        let cancel = token.clone();
+        let cancel = token;
         let initial_for_task = initial.clone();
         let output_key_for_task = output_key;
-        let job_id = id.clone();
+        let job_id = id;
         let render = tokio::spawn(async move {
             let permit = match waiting {
                 Some(slot) => tokio::select! {
@@ -344,7 +354,7 @@ impl RenderJobs {
             };
             let result = if permit.is_some() {
                 {
-                    let mut records = records.lock().unwrap();
+                    let mut records = lock_recover(&records);
                     if let Some(job) = records.get_mut(&job_id) {
                         job.status = RenderJobStatus::Running;
                         job.started_at_ms.get_or_insert_with(now_ms);
@@ -353,9 +363,7 @@ impl RenderJobs {
                 if cancel.is_cancelled() {
                     RenderEnd::Cancelled
                 } else {
-                    match tokio::time::timeout(config.render_timeout, runner.run(&spec, &cancel))
-                        .await
-                    {
+                    match tokio::time::timeout(render_timeout, runner.run(&spec, &cancel)).await {
                         Ok(Ok(path)) => {
                             if cancel.is_cancelled() {
                                 RenderEnd::Cancelled
@@ -374,7 +382,7 @@ impl RenderJobs {
                             cancel.cancel();
                             RenderEnd::Failed(format!(
                                 "render timed out after {} seconds",
-                                config.render_timeout.as_secs()
+                                render_timeout.as_secs()
                             ))
                         }
                     }
@@ -384,55 +392,57 @@ impl RenderJobs {
             };
 
             let record = {
-                let mut records = records.lock().unwrap();
-                let Some(job) = records.get_mut(&job_id) else {
-                    return initial_for_task;
-                };
-                job.finished_at_ms = Some(now_ms());
-                match result {
-                    RenderEnd::Completed(path) => {
-                        job.status = RenderJobStatus::Completed;
-                        job.output_path = Some(path);
-                        if let Some(permit) = permit {
-                            permit.complete();
-                        }
-                    }
-                    RenderEnd::Failed(error) => {
-                        job.status = RenderJobStatus::Failed;
-                        job.error = Some(error);
-                        if let Some(permit) = permit {
-                            permit.fail();
-                        }
-                    }
-                    RenderEnd::Cancelled => {
-                        job.status = RenderJobStatus::Cancelled;
-                        job.error = Some(if job.started_at_ms.is_some() {
-                            "render cancelled".into()
-                        } else {
-                            "render cancelled while queued".into()
-                        });
-                        drop(permit);
-                    }
-                }
-                if job.status != RenderJobStatus::Completed
-                    && let Some(staging) = &spec.staging_output_path
-                {
-                    let _ = std::fs::remove_file(staging);
-                }
-                let record = job.clone();
-                let mut index = index.lock().unwrap();
+                let mut records = lock_recover(&records);
+                let mut index = lock_recover(&index);
                 index.in_flight.remove(&output_key_for_task);
+                let record = if let Some(job) = records.get_mut(&job_id) {
+                    job.finished_at_ms = Some(now_ms());
+                    match result {
+                        RenderEnd::Completed(path) => {
+                            job.status = RenderJobStatus::Completed;
+                            job.output_path = Some(path);
+                            if let Some(permit) = permit {
+                                permit.complete();
+                            }
+                        }
+                        RenderEnd::Failed(error) => {
+                            job.status = RenderJobStatus::Failed;
+                            job.error = Some(error);
+                            if let Some(permit) = permit {
+                                permit.fail();
+                            }
+                        }
+                        RenderEnd::Cancelled => {
+                            job.status = RenderJobStatus::Cancelled;
+                            job.error = Some(if job.started_at_ms.is_some() {
+                                "render cancelled".into()
+                            } else {
+                                "render cancelled while queued".into()
+                            });
+                            drop(permit);
+                        }
+                    }
+                    if job.status != RenderJobStatus::Completed
+                        && let Some(staging) = &spec.staging_output_path
+                    {
+                        let _ = std::fs::remove_file(staging);
+                    }
+                    job.clone()
+                } else {
+                    drop(permit);
+                    initial_for_task
+                };
                 prune_locked(&mut records, &mut index);
                 record
             };
-            controls.lock().unwrap().remove(&job_id);
+            lock_recover(&controls).remove(&job_id);
             if let Some(recorder) = recorder {
                 recorder(record.clone());
             }
             done.notify_waiters();
             record
         });
-        let (job, stats) = if args["wait"] == true {
+        let (job, stats) = if args.get("wait") == Some(&Value::Bool(true)) {
             (
                 render
                     .await
@@ -456,5 +466,208 @@ impl RenderJobs {
             content: vec![json!({"job":job, "stats":stats})],
             workspace_released: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicU64;
+
+    struct BlockingRunner {
+        started: Arc<Notify>,
+        cancelled: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl runner::RenderRunner for BlockingRunner {
+        async fn run(
+            &self,
+            _spec: &RenderJobSpec,
+            cancel: &CancellationToken,
+        ) -> Result<String, String> {
+            self.started.notify_waiters();
+            cancel.cancelled().await;
+            self.cancelled.notify_waiters();
+            Err("render cancelled".into())
+        }
+    }
+
+    fn test_dir() -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-render-jobs-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_ctx(root: PathBuf) -> StudioSessionCtx {
+        StudioSessionCtx {
+            studio_id: "video".into(),
+            workspace_id: "ws-1".into(),
+            root_path: root,
+            thread_id: "thr-1".into(),
+            role_id: "director".into(),
+            focus_json: None,
+        }
+    }
+
+    fn test_config(data_dir: PathBuf) -> VideoWorkerConfig {
+        VideoWorkerConfig {
+            data_dir,
+            render_concurrency_limit: 1,
+            render_timeout: Duration::from_secs(10),
+            ..VideoWorkerConfig::default()
+        }
+    }
+
+    fn poison_mutex<T: Send + 'static>(mutex: Arc<Mutex<T>>) {
+        let _ = std::thread::spawn(move || {
+            let _guard = mutex.lock().unwrap();
+            panic!("intentional lock poison for test");
+        })
+        .join();
+    }
+
+    #[tokio::test]
+    async fn poisoned_locks_fail_closed_without_panicking_or_aborting_on_drop() {
+        let root = test_dir();
+        let data = test_dir();
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        let runner = Arc::new(BlockingRunner {
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+        });
+        let jobs = RenderJobs::new(runner);
+        let cfg = test_config(data.clone());
+        let gate = RenderGate::new(1);
+        let ctx = test_ctx(root.clone());
+
+        poison_mutex(jobs.records.clone());
+        poison_mutex(jobs.controls.clone());
+
+        let export_err = jobs
+            .export(
+                &cfg,
+                &gate,
+                &ctx,
+                &json!({"job_id": "j1", "output_rel_path": "out/a.mp4"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(export_err.to_string().contains("poisoned"));
+
+        let cancel_err = jobs.cancel(Some("ws-1"), "j1").await.unwrap_err();
+        assert!(cancel_err.to_string().contains("poisoned"));
+
+        let envelope = jobs.status(None, &gate, None);
+        assert!(envelope.jobs.unwrap().is_empty());
+
+        jobs.shutdown().await;
+        drop(jobs);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn queued_cancellation_releases_in_flight_output_and_drop_cancels_running_jobs() {
+        let root = test_dir();
+        let data = test_dir();
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        let runner = Arc::new(BlockingRunner {
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+        });
+        let jobs = RenderJobs::new(runner);
+        let cfg = test_config(data.clone());
+        let gate = RenderGate::new(1);
+        let ctx = test_ctx(root.clone());
+
+        let first = jobs
+            .export(
+                &cfg,
+                &gate,
+                &ctx,
+                &json!({"job_id": "job_running", "output_rel_path": "out/one.mp4", "wait": false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.content[0]["job"]["status"], json!("running"));
+        started.notified().await;
+
+        let second = jobs
+            .export(
+                &cfg,
+                &gate,
+                &ctx,
+                &json!({"job_id": "job_queued", "output_rel_path": "out/two.mp4", "wait": false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.content[0]["job"]["status"], json!("queued"));
+
+        let cancelled_record = jobs.cancel(Some("ws-1"), "job_queued").await.unwrap();
+        assert_eq!(cancelled_record.status, RenderJobStatus::Cancelled);
+        assert_eq!(
+            cancelled_record.error.as_deref(),
+            Some("render cancelled while queued")
+        );
+
+        let requeued = jobs
+            .export(
+                &cfg,
+                &gate,
+                &ctx,
+                &json!({"job_id": "job_queued_2", "output_rel_path": "out/two.mp4", "wait": false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(requeued.content[0]["job"]["status"], json!("queued"));
+
+        // Dropping RenderJobs cancels active and queued jobs without panicking.
+        drop(jobs);
+        tokio::time::timeout(Duration::from_secs(2), cancelled.notified())
+            .await
+            .expect("drop cancels active runner");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn export_after_shutdown_fails_closed() {
+        let root = test_dir();
+        let data = test_dir();
+        let runner = Arc::new(BlockingRunner {
+            started: Arc::new(Notify::new()),
+            cancelled: Arc::new(Notify::new()),
+        });
+        let jobs = RenderJobs::new(runner);
+        let cfg = test_config(data.clone());
+        let gate = RenderGate::new(1);
+        let ctx = test_ctx(root.clone());
+
+        jobs.shutdown().await;
+        let err = jobs
+            .export(
+                &cfg,
+                &gate,
+                &ctx,
+                &json!({"job_id": "after_shutdown", "output_rel_path": "out/a.mp4"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("shutting down"));
+        assert!(jobs.status(None, &gate, None).jobs.unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

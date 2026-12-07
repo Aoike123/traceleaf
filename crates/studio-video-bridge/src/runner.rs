@@ -90,7 +90,11 @@ impl RunnerChild {
         line: impl Future<Output = io::Result<usize>>,
     ) -> io::Result<ExitStatus> {
         #[cfg(windows)]
-        let launcher = self.tree.child().id().expect("running launcher");
+        let launcher = self
+            .tree
+            .child()
+            .id()
+            .ok_or_else(|| io::Error::other("Remotion launcher process has no pid"))?;
         tokio::pin!(line);
         let missing = || {
             io::Error::new(
@@ -344,21 +348,25 @@ async fn run_process(
     }
 
     let staging = spec.staging_output_path.as_deref().map(PathBuf::from);
-    let render_path = staging.clone().unwrap_or_else(|| expected.clone());
-    let staging_guard = StagingFile(staging.clone());
-    if staging.is_some()
+    let staging_guard = StagingFile(staging);
+    let render_path = staging_guard.0.as_deref().unwrap_or(&expected);
+    if staging_guard.0.is_some()
         && let Some(parent) = render_path.parent()
     {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create render staging directory: {e}"))?;
-        let _ = fs::remove_file(&render_path);
+        let _ = fs::remove_file(render_path);
     }
 
     let script = runner_script(&config.worker_entry);
     let mut request = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
     request.push(b'\n');
     let mut command = Command::new(&config.node_bin);
-    let scratch = staging.as_deref().map(RenderScratch::beside).transpose()?;
+    let scratch = staging_guard
+        .0
+        .as_deref()
+        .map(RenderScratch::beside)
+        .transpose()?;
     if let Some(scratch) = &scratch {
         command.env("MERIDIAN_RENDER_SCRATCH", &scratch.0);
     }
@@ -487,7 +495,7 @@ async fn run_process(
     if spec.staging_output_path.is_some() {
         let published = publish_staging(
             Path::new(&spec.root_path),
-            &render_path,
+            render_path,
             &spec.output_rel_path,
         )?;
         drop(staging_guard);

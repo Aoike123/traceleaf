@@ -22,12 +22,17 @@ impl RegisteredProjectRoots {
         if self.read().contains(&root) {
             return Ok(());
         }
-        self.0.write().unwrap().insert(root);
+        self.0
+            .write()
+            .map_err(|_| ToolError::Invalid("registered project roots lock poisoned".into()))?
+            .insert(root);
         Ok(())
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, HashSet<PathBuf>> {
-        self.0.read().unwrap()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -144,7 +149,9 @@ pub fn resolve_canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     for ancestor in abs.ancestors() {
         if let Some(meta) = lstat(ancestor)? {
             let mut real = native_realpath(ancestor)?; // A dangling link is an error.
-            let suffix = abs.strip_prefix(ancestor).expect("ancestor of abs");
+            let Ok(suffix) = abs.strip_prefix(ancestor) else {
+                continue;
+            };
             if !suffix.as_os_str().is_empty() {
                 if !meta.is_dir() && !real.is_dir() {
                     return Err(unsafe_path(ancestor));

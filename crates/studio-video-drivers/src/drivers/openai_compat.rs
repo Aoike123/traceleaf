@@ -97,7 +97,9 @@ pub(super) async fn speech(
             VoiceCloneEncoding::Base64 => b64,
             VoiceCloneEncoding::DataUri => format!("data:{mime};base64,{b64}"),
         };
-        body.as_object_mut().unwrap().remove("voice");
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("voice");
+        }
         match http.provider.voice_clone_protocol {
             VoiceCloneProtocol::References => {
                 body["references"] = json!([{"audio":audio,"text":transcript}])
@@ -166,9 +168,11 @@ pub(super) async fn transcribe(
     if let Some(language) = args["language"].as_str() {
         form.text("language", language)?;
     }
-    for (k, v) in options.as_object().unwrap() {
-        if k != "model" && k != "file" {
-            form.text(k, &scalar_text(v)?)?;
+    if let Some(map) = options.as_object() {
+        for (k, v) in map {
+            if k != "model" && k != "file" {
+                form.text(k, &scalar_text(v)?)?;
+            }
         }
     }
     form.file(
@@ -212,8 +216,10 @@ async fn image(http: &HttpClient, input: Input<'_>) -> Result<MediaDriverResult,
             .await?
     } else {
         let mut form = Multipart::default();
-        for (k, v) in body.as_object().unwrap() {
-            form.text(k, &scalar_text(v)?)?;
+        if let Some(map) = body.as_object() {
+            for (k, v) in map {
+                form.text(k, &scalar_text(v)?)?;
+            }
         }
         for (i, v) in references.iter().enumerate() {
             let (mime, bytes) = input_bytes(v)?;

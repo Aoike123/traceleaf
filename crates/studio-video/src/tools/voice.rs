@@ -428,7 +428,9 @@ fn edited(old: &Value, patch: &Value, order: &Order) -> Result<(Value, Order)> {
     check_voice(old)?;
     object(patch, &["title", "voice", "sentences"])?;
     let voice = patch.get("voice").unwrap_or(&old["voice"]);
-    let old_rows = old["sentences"].as_array().unwrap();
+    let old_rows = old["sentences"]
+        .as_array()
+        .ok_or_else(|| invalid("expected voice sentences array"))?;
     let keys = ["id", "text", "voice", "gapAfter"];
     let patch_rows = patch
         .get("sentences")
@@ -466,8 +468,8 @@ fn edited(old: &Value, patch: &Value, order: &Order) -> Result<(Value, Order)> {
             if let Some(v) = row.get(key) {
                 next[key] = v.clone();
                 ord.set(key, Order::Scalar);
-            } else {
-                next.as_object_mut().unwrap().remove(key);
+            } else if let Some(obj) = next.as_object_mut() {
+                obj.remove(key);
             }
         }
         if let Some(i) = prev {
@@ -477,8 +479,10 @@ fn edited(old: &Value, patch: &Value, order: &Order) -> Result<(Value, Order)> {
                     != row.get("voice").unwrap_or(voice)
             {
                 next["state"] = json!("stale");
-                for k in ["error", "recognized", "diff"] {
-                    next.as_object_mut().unwrap().remove(k);
+                if let Some(obj) = next.as_object_mut() {
+                    for k in ["error", "recognized", "diff"] {
+                        obj.remove(k);
+                    }
                 }
             }
         }
@@ -524,7 +528,11 @@ pub fn voice_update(root: &Path, args: &Value) -> Result<Value> {
             let (old, order) = match current {
                 Some(text) => parse(text)?,
                 None => {
-                    let name = target.rel_path.rsplit('/').next().unwrap();
+                    let name = target
+                        .rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(target.rel_path.as_str());
                     let title = args["patch"]["title"]
                         .as_str()
                         .filter(|s| !s.trim().is_empty())

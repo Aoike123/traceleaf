@@ -154,7 +154,8 @@ impl<'a> VerifiedDir<'a> {
                 ) -> c_int;
             }
             let name = |path: &Path| {
-                CString::new(path.file_name().unwrap().as_bytes()).map_err(|_| unsafe_path(path))
+                let file_name = path.file_name().ok_or_else(|| unsafe_path(path))?;
+                CString::new(file_name.as_bytes()).map_err(|_| unsafe_path(path))
             };
             let (from, to) = (name(from)?, name(to)?);
             let fd = self.handle.as_raw_fd();

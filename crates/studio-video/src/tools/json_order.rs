@@ -107,7 +107,9 @@ impl<'de> Deserialize<'de> for Order {
 }
 
 fn js_number(n: &serde_json::Number) -> String {
-    let value = n.as_f64().unwrap();
+    let Some(value) = n.as_f64() else {
+        return n.to_string();
+    };
     if value == 0.0 {
         return "0".into();
     }
@@ -115,7 +117,9 @@ fn js_number(n: &serde_json::Number) -> String {
         return value.to_string();
     }
     let exp = format!("{value:e}");
-    let (mantissa, exponent) = exp.split_once('e').unwrap();
+    let Some((mantissa, exponent)) = exp.split_once('e') else {
+        return exp;
+    };
     if exponent.starts_with('-') {
         exp
     } else {
@@ -149,7 +153,9 @@ pub(super) fn stringify(value: &Value, order: &Order, pretty: bool) -> String {
                         out.push(',');
                     }
                     sep(out, depth + 1, pretty);
-                    out.push_str(&serde_json::to_string(key).unwrap());
+                    if let Ok(encoded) = serde_json::to_string(key) {
+                        out.push_str(&encoded);
+                    }
                     out.push_str(if pretty { ": " } else { ":" });
                     emit(val, child, pretty, depth + 1, out);
                 }
