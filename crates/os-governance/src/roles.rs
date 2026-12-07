@@ -53,7 +53,11 @@ pub struct RoleBindingRequest<'a> {
 }
 
 impl RoleOverride {
-    fn validate(&self) -> Result<(), OsError> {
+    /// Validate override fields so blank identifiers and negative token caps are rejected.
+    ///
+    /// # Errors
+    /// Returns [`OsError::InvalidArgument`] on empty/whitespace string fields or negative `daily_token_cap`.
+    pub fn validate(&self) -> Result<(), OsError> {
         let names = [
             &self.role_id,
             &self.profile_id,
@@ -77,6 +81,11 @@ impl RoleOverride {
             ));
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 
     fn overlay(&mut self, patch: Self) {
@@ -112,7 +121,7 @@ pub(crate) fn method_overrides(
     let Some(value) = definition.get("role_overrides").filter(|v| !v.is_null()) else {
         return Ok(BTreeMap::new());
     };
-    let parsed = serde_json::from_value(value.clone())
+    let parsed = MethodOverrides::deserialize(value)
         .map_err(|e| OsError::InvalidArgument(format!("invalid method role_overrides: {e}")))?;
     let overrides = match parsed {
         MethodOverrides::ByRole(map) => map,
@@ -167,6 +176,9 @@ pub fn resolve_role_binding(
     request: &RoleBindingRequest<'_>,
 ) -> Result<ResolvedRoleBinding, OsError> {
     let role = request.role_id;
+    if role.trim().is_empty() {
+        return Err(OsError::InvalidArgument("role_id must not be empty".into()));
+    }
     let rows = db.role_binding_rows(
         role,
         request.workspace_id,

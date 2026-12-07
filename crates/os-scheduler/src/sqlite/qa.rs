@@ -4,7 +4,7 @@ use os_core::OsError;
 use os_db::QaReport;
 use os_db::rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::{SqliteScheduler, invalid_column, rows};
 use crate::{
@@ -130,15 +130,14 @@ impl SqliteScheduler {
     ) -> Result<SopCanaryGuard, OsError> {
         let keys = serde_json::json!([[method, canary_version]]).to_string();
         let samples = self.db.with_conn(|conn| trial_samples(conn, &keys))?;
-        let targets: HashSet<_> = target_accounts.iter().map(String::as_str).collect();
         let mut guard = SopCanaryGuard::new(method, baseline_version, canary_version, policy, 0)
             .with_target_accounts(target_accounts.to_vec());
         for row in samples {
-            if guard.status != CanaryStatus::Active {
+            if guard.status() != CanaryStatus::Active {
                 break;
             }
             let sample = row.sample;
-            if targets.is_empty() || targets.contains(sample.account_id.as_str()) {
+            if guard.applies_to_account(&sample.account_id) {
                 guard.record_outcome(sample);
             }
         }
@@ -167,12 +166,12 @@ impl SqliteScheduler {
             let keys = serde_json::json!(guards.keys().collect::<Vec<_>>()).to_string();
             for row in trial_samples(&tx, &keys)? {
                 if let Some(guard) = guards.get_mut(&row.revision)
-                    && guard.status == CanaryStatus::Active
+                    && guard.status() == CanaryStatus::Active
                 {
                     guard.record_outcome(row.sample);
                 }
             }
-            guards.retain(|_, guard| guard.status == CanaryStatus::Active);
+            guards.retain(|_, guard| guard.status() == CanaryStatus::Active);
             let active = serde_json::json!(guards.keys().collect::<Vec<_>>()).to_string();
             let sql = format!(
                 "{WANTED_TRIALS}

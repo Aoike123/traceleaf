@@ -143,3 +143,28 @@ fn digest_includes_overdue_slot_and_deterministic_ordering() {
     assert_eq!(r1.attention_items[0].source_id, "slot-a");
     assert_eq!(r1.attention_items[1].source_id, "slot-b");
 }
+
+#[test]
+fn non_finite_account_budget_trips_circuit_break_fail_closed() {
+    let report = generate_ceo_digest(&DigestInput {
+        generated_at_ms: 50_000,
+        tickets: Vec::new(),
+        content_slots: Vec::new(),
+        qa_failures: Vec::new(),
+        account_budgets: vec![AccountBudgetStatus {
+            account_id: "acc-nan".into(),
+            department: Department::Video,
+            daily_spend_usd: f64::NAN,
+            daily_budget_usd: 10.0,
+            monthly_spend_usd: 0.0,
+            monthly_budget_usd: 100.0,
+            circuit_broken: false,
+            reason: None,
+        }],
+    });
+    assert_eq!(report.attention_items.len(), 1);
+    assert_eq!(
+        report.attention_items[0].category,
+        DigestCategory::BudgetCircuitBreak
+    );
+}

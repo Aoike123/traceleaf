@@ -482,5 +482,52 @@ fn explicit_tracks_replace_metadata_and_pool_only_edits_stay_scoped() {
     assert_eq!(stored("video"), legacy_track);
 }
 
+#[test]
+fn lease_exact_expiry_boundary_and_attention_validation() {
+    let db = test_db();
+    seed_workspace(&db, "ws-boundary", "studio-boundary");
+    seed_thread(&db, "ws-boundary", "thread-a", "studio-boundary");
+    seed_thread(&db, "ws-boundary", "thread-b", "studio-boundary");
+
+    let manager = SqliteLeaseManager::new(db.clone());
+    let lease = block_on(manager.acquire("lease:edge", "thread-a", "studio-boundary", 5_000))
+        .expect("acquire initial lease");
+    assert!(!lease.is_expired_at(lease.expires_at_ms - 1));
+    assert!(lease.is_expired_at(lease.expires_at_ms));
+
+    // Set expires_at_ms strictly in the past relative to now_ms() and verify exact boundary semantics.
+    let now = now_ms();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE resource_leases SET expires_at_ms = ?1 WHERE lease_key = ?2",
+            (now, "lease:edge"),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // At or past expires_at_ms, heartbeat fails and another thread can take over.
+    assert!(matches!(
+        block_on(manager.heartbeat("lease:edge", "thread-a", 5_000)),
+        Err(OsError::Conflict(_))
+    ));
+    let reclaimed = block_on(manager.acquire("lease:edge", "thread-b", "studio-boundary", 5_000))
+        .expect("expired lease takeover");
+    assert_eq!(reclaimed.holder_thread, "thread-b");
+
+    // Attention queue rejects invalid status and blank ids.
+    let queue = SqliteAttentionQueue::new(db);
+    let mut bad_status = attention_item("bad-status", AttentionKind::Approval, 1, 1);
+    bad_status.status = "unknown_status".into();
+    assert!(matches!(
+        block_on(queue.enqueue(bad_status)),
+        Err(OsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        block_on(queue.resolve("   ", json!({}))),
+        Err(OsError::InvalidArgument(_))
+    ));
+}
+
 mod sop;
 mod workflow;

@@ -176,7 +176,7 @@ impl GateEvaluator {
     }
 }
 
-fn validate_gate_specs(gates: &[GateSpec]) -> Result<(), OsError> {
+pub(super) fn validate_gate_specs(gates: &[GateSpec]) -> Result<(), OsError> {
     let mut phases = HashSet::new();
     for gate in gates {
         let phase = gate.phase.trim();

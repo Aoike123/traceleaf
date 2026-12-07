@@ -243,3 +243,58 @@ fn concurrent_plan_roll_and_gate_ready_preserve_both_updates() {
     drop((gate, plan));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn workflow_rejects_negative_turn_sequences_and_non_positive_versions() {
+    let db = test_db();
+    seed_workspace(&db, "ws-invalid", "video");
+    let engine = WorkflowEngine::new(db);
+
+    let bad_ready = WorkflowRecord {
+        workspace_id: "ws-invalid".into(),
+        studio_id: "video".into(),
+        ready_turn_seq: -1,
+        steps: make_steps(2),
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.save_workflow(&bad_ready),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let bad_current = WorkflowRecord {
+        workspace_id: "ws-invalid".into(),
+        studio_id: "video".into(),
+        current_turn_seq: -1,
+        steps: make_steps(2),
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.save_workflow(&bad_current),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let bad_version = WorkflowRecord {
+        workspace_id: "ws-invalid".into(),
+        studio_id: "video".into(),
+        version: Some(0),
+        steps: make_steps(2),
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.save_workflow(&bad_version),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    let valid = WorkflowRecord {
+        workspace_id: "ws-invalid".into(),
+        studio_id: "video".into(),
+        steps: make_steps(2),
+        ..Default::default()
+    };
+    engine.save_workflow(&valid).unwrap();
+    assert!(matches!(
+        engine.mark_gate_ready("ws-invalid", -5),
+        Err(OsError::InvalidArgument(_))
+    ));
+}

@@ -192,8 +192,18 @@ pub fn validate_workflow_record(record: &WorkflowRecord) -> Result<(), OsError> 
             "WORKFLOW_STUDIO_ID: studio_id must not be empty".to_string(),
         ));
     }
+    if record.ready_turn_seq < 0 || record.current_turn_seq < 0 {
+        return Err(OsError::InvalidArgument(
+            "WORKFLOW_TURN_SEQ: turn sequences must be non-negative".to_string(),
+        ));
+    }
+    if record.version.is_some_and(|version| version < 1) {
+        return Err(OsError::InvalidArgument(
+            "WORKFLOW_VERSION: version must be positive".to_string(),
+        ));
+    }
     validate_live_plan(&record.steps)?;
-    let _ = GateEvaluator::new(record.gates.clone())?;
+    gates::validate_gate_specs(&record.gates)?;
     Ok(())
 }
 
@@ -435,6 +445,11 @@ impl WorkflowEngine {
         workspace_id: &str,
         ready_turn_seq: i64,
     ) -> Result<WorkflowRecord, OsError> {
+        if ready_turn_seq < 0 {
+            return Err(OsError::InvalidArgument(
+                "WORKFLOW_TURN_SEQ: ready_turn_seq must be non-negative".to_string(),
+            ));
+        }
         self.update_workflow(workspace_id, |record| {
             record.ready_turn_seq = record.ready_turn_seq.max(ready_turn_seq);
         })
@@ -466,13 +481,19 @@ impl WorkflowEngine {
         available_packs: &[String],
         human_confirmed: bool,
     ) -> Result<WorkflowGateDecision, OsError> {
-        let evaluator = GateEvaluator::new(record.gates.clone())?;
-        Ok(evaluator.evaluate(
-            phase,
-            record.ready_turn_seq,
-            record.current_turn_seq,
-            available_packs,
-            human_confirmed,
-        ))
+        gates::validate_gate_specs(&record.gates)?;
+        let decision = match record.gates.iter().find(|gate| gate.phase == phase) {
+            Some(gate) => evaluate_gate_decision(
+                gate,
+                record.ready_turn_seq,
+                record.current_turn_seq,
+                available_packs,
+                human_confirmed,
+            ),
+            None => WorkflowGateDecision::Blocked {
+                reason: format!("GATE_NOT_FOUND: no gate declared for phase `{phase}`"),
+            },
+        };
+        Ok(decision)
     }
 }

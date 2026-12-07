@@ -77,6 +77,12 @@ fn read_failure(row: &Row<'_>) -> rusqlite::Result<QaFailureSummary> {
         "escalate_ceo" => QaVerdict::EscalateCeo,
         _ => return Err(invalid_column(row, "verdict", verdict)),
     };
+    let raw_score: f64 = row.get("score")?;
+    let score = if raw_score.is_finite() {
+        raw_score.round().clamp(0.0, 100.0) as u8
+    } else {
+        0
+    };
     Ok(QaFailureSummary {
         deliverable_id: rubric
             .get("deliverable_id")
@@ -86,7 +92,7 @@ fn read_failure(row: &Row<'_>) -> rusqlite::Result<QaFailureSummary> {
         account_id: row.get("account_id")?,
         method_id: row.get("method_id")?,
         department: Department::Qa,
-        score: row.get::<_, f64>("score")?.round().clamp(0.0, 100.0) as u8,
+        score,
         verdict,
         reasons: rubric["failure_reasons"]
             .as_array()

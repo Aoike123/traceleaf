@@ -84,7 +84,8 @@ fn append_lcs_ops(old: &[&str], new: &[&str], offset: usize, operations: &mut Ve
         .count();
     let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
     let mut trace = Capture::new();
-    lcs::diff_deadline_raw(&mut trace, old, 0..old_end, new, 0..new_end, None).unwrap();
+    lcs::diff_deadline_raw(&mut trace, old, 0..old_end, new, 0..new_end, None)
+        .expect("Capture trace with no deadline is infallible");
     let (mut i, mut j) = (0, 0);
     for op in trace.ops() {
         if i == old_end || j == new_end {

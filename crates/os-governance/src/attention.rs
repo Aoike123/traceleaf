@@ -301,7 +301,14 @@ impl AttentionQueue for SqliteAttentionQueue {
         let status = if item.status.trim().is_empty() {
             ATTENTION_STATUS_PENDING.to_string()
         } else {
-            item.status.trim().to_ascii_lowercase()
+            let normalized = item.status.trim().to_ascii_lowercase();
+            if normalized != ATTENTION_STATUS_PENDING && normalized != ATTENTION_STATUS_RESOLVED {
+                return Err(OsError::InvalidArgument(format!(
+                    "attention item status must be `pending` or `resolved`, got `{}`",
+                    item.status
+                )));
+            }
+            normalized
         };
         let kind = item.kind.as_db_str();
         let payload_json = serde_json::to_string(&item.payload_json)

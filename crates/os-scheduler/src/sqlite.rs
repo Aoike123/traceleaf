@@ -95,9 +95,13 @@ fn rows<T>(
 }
 
 fn invalid_column(row: &Row<'_>, name: &str, message: impl std::fmt::Display) -> rusqlite::Error {
+    let column_index = row.as_ref().column_index(name).unwrap_or(0);
+    let data_type = row
+        .get_ref(name)
+        .map_or(rusqlite::types::Type::Null, |value| value.data_type());
     rusqlite::Error::FromSqlConversionFailure(
-        row.as_ref().column_index(name).expect("selected column"),
-        row.get_ref_unwrap(name).data_type(),
+        column_index,
+        data_type,
         format!("invalid {name}: {message}").into(),
     )
 }

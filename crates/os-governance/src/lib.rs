@@ -16,6 +16,14 @@ pub struct ResourceLease {
     pub expires_at_ms: i64,
 }
 
+impl ResourceLease {
+    /// Returns `true` when the lease has reached or passed `now_ms`.
+    #[must_use]
+    pub fn is_expired_at(&self, now_ms: i64) -> bool {
+        self.expires_at_ms <= now_ms
+    }
+}
+
 #[async_trait]
 pub trait LeaseManager: Send + Sync {
     async fn acquire(

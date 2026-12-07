@@ -509,6 +509,12 @@ impl InMemoryTicketStore {
 
 impl TicketStore for InMemoryTicketStore {
     fn insert(&self, ticket: DeptTicket) -> Result<(), TicketError> {
+        if ticket.id.trim().is_empty() {
+            return Err(TicketError::MissingField("id"));
+        }
+        if ticket.title.trim().is_empty() {
+            return Err(TicketError::MissingField("title"));
+        }
         let mut guard = self
             .tickets
             .lock()
@@ -586,6 +592,9 @@ impl TicketStore for InMemoryTicketStore {
         worker_id: &str,
         now_ms: i64,
     ) -> Result<Option<DeptTicket>, TicketError> {
+        if worker_id.trim().is_empty() {
+            return Err(TicketError::MissingField("claimed_by"));
+        }
         let mut guard = self
             .tickets
             .lock()

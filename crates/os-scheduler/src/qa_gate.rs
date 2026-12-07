@@ -3,6 +3,7 @@
 //! Evaluates rendered video deliverables against deterministic quality and
 //! compliance thresholds without relying on LLM self-approval.
 
+use os_core::OsError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -129,6 +130,53 @@ pub struct QaRubricConfig {
     pub revision_score_threshold: u8,
 }
 
+impl QaRubricConfig {
+    /// Validate rubric thresholds so non-finite or inverted ranges fail closed.
+    ///
+    /// # Errors
+    /// Returns [`OsError::InvalidArgument`] when any threshold is non-finite, out of
+    /// domain, or inverted (`lufs_min > lufs_max`, `max_black_frame_ratio > hard_black_frame_ratio`,
+    /// `revision_score_threshold > pass_score_threshold`).
+    pub fn validate(&self) -> Result<(), OsError> {
+        if !self.min_hook_quality.is_finite() || !(0.0..=1.0).contains(&self.min_hook_quality) {
+            return Err(OsError::InvalidArgument(
+                "min_hook_quality must be within 0.0..=1.0".into(),
+            ));
+        }
+        if !self.lufs_min.is_finite() || !self.lufs_max.is_finite() || self.lufs_min > self.lufs_max
+        {
+            return Err(OsError::InvalidArgument(
+                "lufs_min and lufs_max must be finite with lufs_min <= lufs_max".into(),
+            ));
+        }
+        if !self.max_black_frame_ratio.is_finite()
+            || !self.hard_black_frame_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.max_black_frame_ratio)
+            || !(0.0..=1.0).contains(&self.hard_black_frame_ratio)
+            || self.max_black_frame_ratio > self.hard_black_frame_ratio
+        {
+            return Err(OsError::InvalidArgument(
+                "black frame thresholds must be within 0.0..=1.0 with max <= hard".into(),
+            ));
+        }
+        if !self.min_subtitle_coverage.is_finite()
+            || !(0.0..=1.0).contains(&self.min_subtitle_coverage)
+        {
+            return Err(OsError::InvalidArgument(
+                "min_subtitle_coverage must be within 0.0..=1.0".into(),
+            ));
+        }
+        if self.revision_score_threshold > self.pass_score_threshold
+            || self.pass_score_threshold > 100
+        {
+            return Err(OsError::InvalidArgument(
+                "score thresholds must satisfy revision <= pass <= 100".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for QaRubricConfig {
     fn default() -> Self {
         Self {
@@ -179,11 +227,19 @@ pub fn evaluate_qa_gate_with_config(
     } else {
         0.0
     };
-    let hook_quality_pts = hook * 20.0;
-    if !metrics.hook_quality_score.is_finite() || hook < config.min_hook_quality {
+    let hook_valid = metrics.hook_quality_score.is_finite()
+        && (0.0..=1.0).contains(&metrics.hook_quality_score)
+        && config.min_hook_quality.is_finite()
+        && hook >= config.min_hook_quality;
+    let hook_quality_pts = if metrics.hook_quality_score.is_finite() {
+        hook * 20.0
+    } else {
+        0.0
+    };
+    if !hook_valid {
         reasons.push(QaFailureReason {
             code: QaCheckCode::ScriptHookWeak,
-            severity: if hook < 0.40 {
+            severity: if hook < 0.40 || !config.min_hook_quality.is_finite() {
                 QaSeverity::Major
             } else {
                 QaSeverity::Minor
@@ -200,12 +256,20 @@ pub fn evaluate_qa_gate_with_config(
     }
 
     // 2. Integrated audio loudness -18.0..-12.0 LUFS (15 pts)
-    let audio_loudness_pts = if !metrics.integrated_lufs.is_finite() {
+    let audio_loudness_pts = if !metrics.integrated_lufs.is_finite()
+        || !config.lufs_min.is_finite()
+        || !config.lufs_max.is_finite()
+        || config.lufs_min > config.lufs_max
+    {
         reasons.push(QaFailureReason {
             code: QaCheckCode::AudioLoudnessOutOfRange,
             severity: QaSeverity::HardBlock,
             field: "integrated_lufs".to_string(),
-            actual: "unmeasured".into(),
+            actual: if metrics.integrated_lufs.is_finite() {
+                format!("{:.2} LUFS", metrics.integrated_lufs)
+            } else {
+                "unmeasured".into()
+            },
             expected: format!("{:.1}..={:.1} LUFS", config.lufs_min, config.lufs_max),
             message: "Integrated audio loudness measurement unavailable".to_string(),
         });
@@ -237,40 +301,43 @@ pub fn evaluate_qa_gate_with_config(
     };
 
     // 3. Black frame ratio <= 0.02 (20 pts)
-    let black_frame_pts =
-        if !metrics.black_frame_ratio.is_finite() || metrics.black_frame_ratio < 0.0 {
-            reasons.push(QaFailureReason {
-                code: QaCheckCode::BlackFrameRatioExceeded,
-                severity: QaSeverity::HardBlock,
-                field: "black_frame_ratio".to_string(),
-                actual: if metrics.black_frame_ratio.is_finite() {
-                    metrics.black_frame_ratio.to_string()
-                } else {
-                    "unmeasured".into()
-                },
-                expected: format!("0.00..={:.2}", config.max_black_frame_ratio),
-                message: "Black frame ratio is invalid".to_string(),
-            });
-            0.0
-        } else if metrics.black_frame_ratio <= config.max_black_frame_ratio {
-            20.0
-        } else {
-            let severity = if metrics.black_frame_ratio >= config.hard_black_frame_ratio {
-                QaSeverity::HardBlock
+    let black_frame_pts = if !metrics.black_frame_ratio.is_finite()
+        || !(0.0..=1.0).contains(&metrics.black_frame_ratio)
+        || !config.max_black_frame_ratio.is_finite()
+        || !config.hard_black_frame_ratio.is_finite()
+    {
+        reasons.push(QaFailureReason {
+            code: QaCheckCode::BlackFrameRatioExceeded,
+            severity: QaSeverity::HardBlock,
+            field: "black_frame_ratio".to_string(),
+            actual: if metrics.black_frame_ratio.is_finite() {
+                metrics.black_frame_ratio.to_string()
             } else {
-                QaSeverity::Major
-            };
-            reasons.push(QaFailureReason {
-                code: QaCheckCode::BlackFrameRatioExceeded,
-                severity,
-                field: "black_frame_ratio".to_string(),
-                actual: format!("{:.4}", metrics.black_frame_ratio),
-                expected: format!("<= {:.2}", config.max_black_frame_ratio),
-                message: "Black frame ratio exceeds maximum allowed threshold".to_string(),
-            });
-            let excess = (metrics.black_frame_ratio - config.max_black_frame_ratio) / 0.18;
-            20.0 * (1.0 - excess.clamp(0.0, 1.0))
+                "unmeasured".into()
+            },
+            expected: format!("0.00..={:.2}", config.max_black_frame_ratio),
+            message: "Black frame ratio is invalid".to_string(),
+        });
+        0.0
+    } else if metrics.black_frame_ratio <= config.max_black_frame_ratio {
+        20.0
+    } else {
+        let severity = if metrics.black_frame_ratio >= config.hard_black_frame_ratio {
+            QaSeverity::HardBlock
+        } else {
+            QaSeverity::Major
         };
+        reasons.push(QaFailureReason {
+            code: QaCheckCode::BlackFrameRatioExceeded,
+            severity,
+            field: "black_frame_ratio".to_string(),
+            actual: format!("{:.4}", metrics.black_frame_ratio),
+            expected: format!("<= {:.2}", config.max_black_frame_ratio),
+            message: "Black frame ratio exceeds maximum allowed threshold".to_string(),
+        });
+        let excess = (metrics.black_frame_ratio - config.max_black_frame_ratio) / 0.18;
+        20.0 * (1.0 - excess.clamp(0.0, 1.0))
+    };
 
     // 4. Subtitle coverage >= 0.85 (15 pts)
     let sub_cov = if metrics.subtitle_coverage.is_finite() {
@@ -278,38 +345,39 @@ pub fn evaluate_qa_gate_with_config(
     } else {
         0.0
     };
-    let subtitle_coverage_pts = if !metrics.subtitle_coverage.is_finite() {
-        reasons.push(QaFailureReason {
-            code: QaCheckCode::SubtitleCoverageInsufficient,
-            severity: QaSeverity::HardBlock,
-            field: "subtitle_coverage".to_string(),
-            actual: "unmeasured".into(),
-            expected: format!(">= {:.2}", config.min_subtitle_coverage),
-            message: "Subtitle coverage measurement unavailable".to_string(),
-        });
-        0.0
-    } else if sub_cov >= config.min_subtitle_coverage {
-        15.0
-    } else {
-        reasons.push(QaFailureReason {
-            code: QaCheckCode::SubtitleCoverageInsufficient,
-            severity: if sub_cov < 0.50 {
-                QaSeverity::Major
-            } else {
-                QaSeverity::Minor
-            },
-            field: "subtitle_coverage".to_string(),
-            actual: format!("{sub_cov:.2}"),
-            expected: format!(">= {:.2}", config.min_subtitle_coverage),
-            message: "Subtitle coverage is below required ratio".to_string(),
-        });
-        let ratio = if config.min_subtitle_coverage > 0.0 {
-            (sub_cov / config.min_subtitle_coverage).clamp(0.0, 1.0)
-        } else {
+    let subtitle_coverage_pts =
+        if !metrics.subtitle_coverage.is_finite() || !config.min_subtitle_coverage.is_finite() {
+            reasons.push(QaFailureReason {
+                code: QaCheckCode::SubtitleCoverageInsufficient,
+                severity: QaSeverity::HardBlock,
+                field: "subtitle_coverage".to_string(),
+                actual: "unmeasured".into(),
+                expected: format!(">= {:.2}", config.min_subtitle_coverage),
+                message: "Subtitle coverage measurement unavailable".to_string(),
+            });
             0.0
+        } else if sub_cov >= config.min_subtitle_coverage {
+            15.0
+        } else {
+            reasons.push(QaFailureReason {
+                code: QaCheckCode::SubtitleCoverageInsufficient,
+                severity: if sub_cov < 0.50 {
+                    QaSeverity::Major
+                } else {
+                    QaSeverity::Minor
+                },
+                field: "subtitle_coverage".to_string(),
+                actual: format!("{sub_cov:.2}"),
+                expected: format!(">= {:.2}", config.min_subtitle_coverage),
+                message: "Subtitle coverage is below required ratio".to_string(),
+            });
+            let ratio = if config.min_subtitle_coverage > 0.0 {
+                (sub_cov / config.min_subtitle_coverage).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            13.0 * ratio
         };
-        13.0 * ratio
-    };
 
     // 5. Resolution parity (15 pts)
     let resolution_parity_pts = if let Some(passed) = metrics.probe_resolution_ok
@@ -395,7 +463,11 @@ pub fn evaluate_qa_gate_with_config(
 
     // Optional budget cap gate
     if let (Some(cost), Some(max_cost)) = (metrics.cost_usd, metrics.max_cost_usd)
-        && (!cost.is_finite() || cost > max_cost)
+        && (!cost.is_finite()
+            || !max_cost.is_finite()
+            || cost < 0.0
+            || max_cost < 0.0
+            || cost > max_cost)
     {
         reasons.push(QaFailureReason {
             code: QaCheckCode::CostBudgetExceeded,
@@ -418,14 +490,17 @@ pub fn evaluate_qa_gate_with_config(
         });
     }
 
-    let raw_score = (hook_quality_pts
+    let raw_sum = hook_quality_pts
         + audio_loudness_pts
         + black_frame_pts
         + subtitle_coverage_pts
         + resolution_parity_pts
-        + metadata_clean_pts)
-        .round()
-        .clamp(0.0, 100.0) as u8;
+        + metadata_clean_pts;
+    let raw_score = if raw_sum.is_finite() {
+        raw_sum.round().clamp(0.0, 100.0) as u8
+    } else {
+        0
+    };
 
     let has_hard_block = reasons.iter().any(|r| r.severity == QaSeverity::HardBlock);
 
@@ -552,5 +627,44 @@ mod tests {
                 .iter()
                 .any(|r| r.code == QaCheckCode::ResolutionParityMismatch)
         );
+    }
+
+    #[test]
+    fn non_finite_or_out_of_range_inputs_and_configs_fail_closed() {
+        let mut nan_cost = passing_metrics();
+        nan_cost.max_cost_usd = Some(f64::NAN);
+        let report = evaluate_qa_gate(&nan_cost);
+        assert_eq!(report.verdict, QaVerdict::EscalateCeo);
+        assert!(
+            report
+                .failure_reasons
+                .iter()
+                .any(|r| r.code == QaCheckCode::CostBudgetExceeded)
+        );
+
+        let mut neg_cost = passing_metrics();
+        neg_cost.cost_usd = Some(-0.5);
+        assert_eq!(evaluate_qa_gate(&neg_cost).verdict, QaVerdict::EscalateCeo);
+
+        let mut over_one_black = passing_metrics();
+        over_one_black.black_frame_ratio = 1.5;
+        let black_report = evaluate_qa_gate(&over_one_black);
+        assert_eq!(black_report.verdict, QaVerdict::EscalateCeo);
+        assert_eq!(black_report.dimensions.black_frame_pts, 0.0);
+
+        let unmeasured = VideoQaMetrics::unmeasured("deliv-unmeasured");
+        let unmeasured_report = evaluate_qa_gate(&unmeasured);
+        assert_eq!(unmeasured_report.verdict, QaVerdict::EscalateCeo);
+        assert_eq!(unmeasured_report.score, 0);
+
+        let bad_config = QaRubricConfig {
+            min_hook_quality: f64::NAN,
+            lufs_min: -10.0,
+            lufs_max: -18.0,
+            ..QaRubricConfig::default()
+        };
+        assert!(bad_config.validate().is_err());
+        let cfg_report = evaluate_qa_gate_with_config(&passing_metrics(), &bad_config);
+        assert_eq!(cfg_report.verdict, QaVerdict::EscalateCeo);
     }
 }
