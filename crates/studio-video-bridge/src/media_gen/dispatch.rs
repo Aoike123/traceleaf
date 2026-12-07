@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -6,8 +6,9 @@ use os_core::id::next_id;
 use os_core::net::parse_outbound_url;
 use os_core::time::now_ms;
 use os_pool::{
-    DispatchLedgerEntry, EndpointKind, EndpointKindFilter, EndpointOutcome, ManagedPoolRouter,
-    NewDispatchIntent, PoolAcquireRequest, PoolLease, RoutingStrategy,
+    DispatchIntentOptions, DispatchLedgerEntry, DispatchSlotDecision, EndpointKind,
+    EndpointKindFilter, EndpointOutcome, ManagedPoolRouter, NewDispatchIntent, PoolAcquireRequest,
+    PoolLease, RoutingStrategy,
 };
 use os_studio_sdk::{StudioError, StudioSessionCtx, ToolCall, ToolResult};
 use os_telemetry::{MediaJobTelemetry, TelemetryStore};
@@ -28,6 +29,7 @@ use crate::tools::arg_str_opt;
 use super::driver::{MediaGenContext, canonical_media_driver_id, resolve_candidate_pools};
 use super::request::{
     DriverRequestBuild, MediaTargets, build_driver_request, validate_and_extract_targets,
+    validate_provider_options,
 };
 use super::voice::{commit_voice_synthesis_with_guard, replace_audio_extension};
 
@@ -36,16 +38,6 @@ use super::voice::{commit_voice_synthesis_with_guard, replace_audio_extension};
 /// Prevents infinite scans over `job_dispatch_ledger` while supporting repeated
 /// regenerations or pre-submit failover attempts on the same target arguments.
 const MAX_DISPATCH_ATTEMPT_PROBES: usize = 1024;
-
-enum DispatchSlot {
-    Fresh {
-        request_key: String,
-        attempt_index: usize,
-    },
-    Resume {
-        entry: DispatchLedgerEntry,
-    },
-}
 
 struct LeaseTransport {
     driver: Arc<dyn MediaDriver>,
@@ -57,156 +49,106 @@ struct LeaseTransport {
     http: HttpClient,
 }
 
-fn compute_base_request_key(
+fn canonicalize_json_value(value: &Value, strip_top_level_transient: bool) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                if strip_top_level_transient
+                    && matches!(
+                        k.as_str(),
+                        "idempotency_key"
+                            | "expected_doc_rev"
+                            | "doc_rev"
+                            | "request_id"
+                            | "call_id"
+                            | "timestamp"
+                            | "created_at"
+                            | "created_at_ms"
+                    )
+                {
+                    continue;
+                }
+                sorted.insert(k.clone(), canonicalize_json_value(v, false));
+            }
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| canonicalize_json_value(item, false))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn routing_strategy_label(strategy: RoutingStrategy) -> &'static str {
+    match strategy {
+        RoutingStrategy::StickyPriority => "sticky_priority",
+        RoutingStrategy::MostRemaining => "most_remaining",
+        RoutingStrategy::ExpiringSoon => "expiring_soon",
+        RoutingStrategy::WeightedRoundRobin => "weighted_round_robin",
+        RoutingStrategy::LowestLatency => "lowest_latency",
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "captures every canonical identity and parameter axis for request fingerprinting"
+)]
+fn compute_base_request_key_and_fingerprint(
+    thread_id: Option<&str>,
     workspace_id: &str,
     studio_id: &str,
     operation: Operation,
     requested_driver: Option<&str>,
+    explicit_pool: Option<&str>,
+    pool_strategy: RoutingStrategy,
     targets: &MediaTargets,
     requested_model: Option<&str>,
     args: &Value,
-) -> (String, bool) {
-    if let Some(idem) = arg_str_opt(args, "idempotency_key") {
-        let digest = sha256_hex(idem.trim().as_bytes());
-        return (
-            format!(
-                "idem:{workspace_id}:{studio_id}:{}:{digest}",
-                operation.tool()
-            ),
-            true,
-        );
-    }
-
+) -> (String, bool, String) {
     let canonical_req_driver = requested_driver
         .map(canonical_media_driver_id)
         .unwrap_or("");
-    let canonical = json!([
+    let canonical_params = canonicalize_json_value(args, true);
+    let params_hash = sha256_hex(canonical_params.to_string().as_bytes());
+    let fingerprint_payload = json!([
+        thread_id.unwrap_or(""),
         workspace_id,
         studio_id,
         operation.tool(),
         canonical_req_driver,
+        explicit_pool.map(str::trim).unwrap_or(""),
+        routing_strategy_label(pool_strategy),
+        requested_model.unwrap_or(""),
         targets.target_rel,
         targets.sentence_id.as_deref().unwrap_or(""),
-        requested_model.unwrap_or(""),
+        targets.timbre_id.as_deref().unwrap_or(""),
         targets.prompt_or_text,
+        params_hash,
     ]);
-    let digest = sha256_hex(canonical.to_string().as_bytes());
-    (format!("rk:{digest}"), false)
-}
+    let request_fingerprint = sha256_hex(fingerprint_payload.to_string().as_bytes());
 
-fn find_dispatch_slot(
-    pool_router: &ManagedPoolRouter,
-    base_key: &str,
-    explicit_idempotency: bool,
-) -> Result<DispatchSlot, StudioError> {
-    for attempt in 0..MAX_DISPATCH_ATTEMPT_PROBES {
-        let key = if attempt == 0 {
-            base_key.to_string()
-        } else {
-            format!("{base_key}#r{attempt}")
-        };
-        let Some(entry) = pool_router
-            .lookup_dispatch_by_request_key(&key)
-            .map_err(|err| StudioError::Message(err.to_string()))?
-        else {
-            return Ok(DispatchSlot::Fresh {
-                request_key: key,
-                attempt_index: attempt,
-            });
-        };
-
-        match entry.status.as_str() {
-            "ambiguous" => {
-                return Err(StudioError::Message(format!(
-                    "media generation entered ambiguous fail-closed state (job_id={})",
-                    entry.job_id
-                )));
-            }
-            "submitting" => {
-                let detail = "previous submit did not reach a confirmed state before exit";
-                let _ = pool_router.try_record_outcome_for_dispatch(
-                    &entry.job_id,
-                    entry.dispatch_epoch,
-                    EndpointOutcome::Ambiguous {
-                        job_id: entry.job_id.clone(),
-                        detail: detail.to_string(),
-                    },
-                );
-                return Err(StudioError::Message(format!(
-                    "media generation entered ambiguous fail-closed state (job_id={}): {detail}",
-                    entry.job_id
-                )));
-            }
-            "accepted" => {
-                if entry
-                    .remote_job_id
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    return Ok(DispatchSlot::Resume { entry });
-                }
-                let detail = "accepted dispatch ledger row is missing remote_job_id";
-                let _ = pool_router.try_record_outcome_for_dispatch(
-                    &entry.job_id,
-                    entry.dispatch_epoch,
-                    EndpointOutcome::Ambiguous {
-                        job_id: entry.job_id.clone(),
-                        detail: detail.to_string(),
-                    },
-                );
-                return Err(StudioError::Message(format!(
-                    "media generation entered ambiguous fail-closed state (job_id={}): {detail}",
-                    entry.job_id
-                )));
-            }
-            "resolved" => {
-                if entry
-                    .remote_job_id
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    return Ok(DispatchSlot::Resume { entry });
-                }
-                if explicit_idempotency {
-                    for next_attempt in (attempt + 1)..MAX_DISPATCH_ATTEMPT_PROBES {
-                        let next_key = format!("{base_key}#r{next_attempt}");
-                        if pool_router
-                            .lookup_dispatch_by_request_key(&next_key)
-                            .map_err(|err| StudioError::Message(err.to_string()))?
-                            .is_none()
-                        {
-                            return Ok(DispatchSlot::Fresh {
-                                request_key: next_key,
-                                attempt_index: next_attempt,
-                            });
-                        }
-                    }
-                    return Err(StudioError::Message(
-                        "exceeded dispatch ledger attempt probe limit for request_key".into(),
-                    ));
-                }
-            }
-            "completed" => {
-                if explicit_idempotency {
-                    return Err(StudioError::Validation(format!(
-                        "idempotency_key already completed (job_id={})",
-                        entry.job_id
-                    )));
-                }
-            }
-            "failed" => {}
-            other => {
-                return Err(StudioError::Message(format!(
-                    "unsupported dispatch ledger status `{other}` for job `{}`",
-                    entry.job_id
-                )));
-            }
-        }
+    if let Some(idem) = arg_str_opt(args, "idempotency_key") {
+        let digest = sha256_hex(idem.trim().as_bytes());
+        return (
+            format!(
+                "idem:{workspace_id}:{studio_id}:{}:{}:{digest}",
+                thread_id.unwrap_or(""),
+                operation.tool()
+            ),
+            true,
+            request_fingerprint,
+        );
     }
 
-    Err(StudioError::Message(
-        "exceeded dispatch ledger attempt probe limit for request_key".into(),
-    ))
+    (
+        format!("rk:{request_fingerprint}"),
+        false,
+        request_fingerprint,
+    )
 }
 
 fn encode_remote_job_token(job: &RemoteJob) -> String {
@@ -381,6 +323,7 @@ pub(crate) async fn execute_media_tool(
     };
 
     let args = &call.arguments;
+    validate_provider_options(args)?;
     let workspace_id = if ctx.workspace_id.trim().is_empty() {
         "ws_default"
     } else {
@@ -403,42 +346,89 @@ pub(crate) async fn execute_media_tool(
     let explicit_pool = arg_str_opt(args, "pool_id");
     let requested_driver = arg_str_opt(args, "driver_id");
     let requested_model = arg_str_opt(args, "model");
+    let pool_strategy = RoutingStrategy::StickyPriority;
 
-    let (base_request_key, explicit_idempotency) = compute_base_request_key(
-        workspace_id,
-        studio_id,
-        operation,
-        requested_driver.as_deref(),
-        &targets,
-        requested_model.as_deref(),
-        args,
-    );
+    let (base_request_key, explicit_idempotency, request_fingerprint) =
+        compute_base_request_key_and_fingerprint(
+            thread_id.as_deref(),
+            workspace_id,
+            studio_id,
+            operation,
+            requested_driver.as_deref(),
+            explicit_pool.as_deref(),
+            pool_strategy,
+            &targets,
+            requested_model.as_deref(),
+            args,
+        );
 
-    let (request_key, initial_attempt_index) =
-        match find_dispatch_slot(pool_router, &base_request_key, explicit_idempotency)? {
-            DispatchSlot::Resume { entry } => {
-                return resume_accepted_dispatch(
-                    ctx,
-                    media_ctx,
-                    pool_router,
-                    telemetry,
-                    operation,
-                    workspace_id,
-                    studio_id,
-                    thread_id,
-                    pack,
-                    &targets,
-                    requested_driver.as_deref(),
-                    requested_model.as_deref(),
-                    entry,
-                )
-                .await;
+    let (request_key, initial_attempt_index) = match pool_router
+        .probe_dispatch_slot(
+            &base_request_key,
+            explicit_idempotency,
+            MAX_DISPATCH_ATTEMPT_PROBES,
+        )
+        .map_err(|err| StudioError::Message(err.to_string()))?
+    {
+        DispatchSlotDecision::Resume { entry } => {
+            return resume_accepted_dispatch(
+                ctx,
+                media_ctx,
+                pool_router,
+                telemetry,
+                operation,
+                workspace_id,
+                studio_id,
+                thread_id,
+                pack,
+                &targets,
+                requested_driver.as_deref(),
+                requested_model.as_deref(),
+                entry,
+            )
+            .await;
+        }
+        DispatchSlotDecision::Replay { entry } => {
+            if let Some(stored_fp) = entry.request_fingerprint()
+                && stored_fp != request_fingerprint
+            {
+                return Err(StudioError::Validation(format!(
+                    "idempotency_key parameters do not match completed job `{}`",
+                    entry.job_id
+                )));
             }
-            DispatchSlot::Fresh {
-                request_key,
-                attempt_index,
-            } => (request_key, attempt_index),
-        };
+            let payload = json!({
+                "job_id": entry.job_id,
+                "status": "completed",
+                "driver_id": canonical_media_driver_id(&entry.driver_id),
+                "pool_id": entry.pool_id,
+                "endpoint_id": entry.endpoint_id,
+                "output_rel_path": entry.output_rel_path,
+                "remote_job_id": entry.remote_job_id,
+                "replayed": true,
+            });
+            return Ok(ToolResult {
+                ok: true,
+                content: vec![payload],
+                wrote_targets: Vec::new(),
+                workspace_released: false,
+            });
+        }
+        DispatchSlotDecision::InProgress { job_id, .. } => {
+            return Err(StudioError::Message(format!(
+                "media job already submitting (job_id={job_id})"
+            )));
+        }
+        DispatchSlotDecision::FrozenAmbiguous { job_id, reason } => {
+            return Err(StudioError::Message(format!(
+                "media generation frozen fail-closed (job_id={job_id}): {reason}"
+            )));
+        }
+        DispatchSlotDecision::Fresh {
+            request_key,
+            attempt_index,
+        } => (request_key, attempt_index),
+    };
 
     let candidate_pools = resolve_candidate_pools(
         pool_router,
@@ -462,7 +452,7 @@ pub(crate) async fn execute_media_tool(
                 model: requested_model.clone(),
                 thread_id: thread_id.clone(),
                 require_vision: false,
-                strategy: RoutingStrategy::StickyPriority,
+                strategy: pool_strategy,
                 exclude_endpoint_ids: excluded_endpoints.clone(),
             };
             let lease = match pool_router
@@ -564,20 +554,46 @@ pub(crate) async fn execute_media_tool(
                 .await
                 .map_err(|err| StudioError::Message(err.to_string()))?;
 
-            if let Err(err) = pool_router.record_dispatch_intent(NewDispatchIntent {
-                job_id: job_id.clone(),
-                request_key: Some(attempt_request_key),
-                dispatch_epoch,
-                pool_id: transport.endpoint_pool_id.clone(),
-                endpoint_id: transport.endpoint_id.clone(),
-                endpoint_generation: transport.endpoint_generation,
-                driver_id: transport.canonical_driver_id.to_string(),
-                output_rel_path: Some(targets.target_rel.clone()),
-            }) {
-                record_failed_job(telemetry, job_record, 0).await;
-                drop(lease);
-                return Err(StudioError::Message(err.to_string()));
-            }
+            let owner_lease_id = next_id("dlease");
+            let ledger_entry = match pool_router.record_dispatch_intent_with_options(
+                NewDispatchIntent {
+                    job_id: job_id.clone(),
+                    request_key: Some(attempt_request_key),
+                    dispatch_epoch,
+                    pool_id: transport.endpoint_pool_id.clone(),
+                    endpoint_id: transport.endpoint_id.clone(),
+                    endpoint_generation: transport.endpoint_generation,
+                    driver_id: transport.canonical_driver_id.to_string(),
+                    output_rel_path: Some(targets.target_rel.clone()),
+                },
+                DispatchIntentOptions {
+                    owner_lease_id: Some(owner_lease_id.clone()),
+                    lease_ttl_ms: None,
+                    request_fingerprint: Some(request_fingerprint.clone()),
+                },
+            ) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    record_failed_job(telemetry, job_record, 0).await;
+                    drop(lease);
+                    if let Ok(DispatchSlotDecision::InProgress {
+                        job_id: active_id, ..
+                    }) = pool_router.probe_dispatch_slot(
+                        &base_request_key,
+                        explicit_idempotency,
+                        MAX_DISPATCH_ATTEMPT_PROBES,
+                    ) {
+                        return Err(StudioError::Message(format!(
+                            "media job already submitting (job_id={active_id})"
+                        )));
+                    }
+                    return Err(StudioError::Message(err.to_string()));
+                }
+            };
+            let lease_token = ledger_entry
+                .owner_lease_id()
+                .map(str::to_owned)
+                .or(Some(owner_lease_id));
 
             let call_started = Instant::now();
             let submit_outcome = transport.driver.submit(&transport.http, &request).await;
@@ -586,9 +602,12 @@ pub(crate) async fn execute_media_tool(
                 Ok(submitted) => {
                     if let Some(remote_job) = submitted.remote_job(operation) {
                         let token = encode_remote_job_token(&remote_job);
-                        if let Err(err) =
-                            pool_router.record_dispatch_accepted(&job_id, dispatch_epoch, &token)
-                        {
+                        if let Err(err) = pool_router.record_dispatch_accepted_with_lease(
+                            &job_id,
+                            dispatch_epoch,
+                            lease_token.as_deref(),
+                            &token,
+                        ) {
                             let latency_ms = u64::try_from(call_started.elapsed().as_millis())
                                 .unwrap_or(u64::MAX);
                             drop(lease);
@@ -598,6 +617,7 @@ pub(crate) async fn execute_media_tool(
                                 job_record,
                                 &job_id,
                                 dispatch_epoch,
+                                lease_token.as_deref(),
                                 latency_ms,
                                 format!("failed to persist accepted remote job handle: {err}"),
                             )
@@ -642,6 +662,7 @@ pub(crate) async fn execute_media_tool(
                         transport,
                         job_id,
                         dispatch_epoch,
+                        lease_token,
                         job_record,
                         latency_ms,
                         result,
@@ -650,11 +671,14 @@ pub(crate) async fn execute_media_tool(
                 }
                 Err(DriverError::Retryable { message }) if !accepted_remote_job => {
                     let _ = message;
-                    let _ = pool_router.try_record_outcome_for_dispatch(
-                        &job_id,
-                        dispatch_epoch,
-                        EndpointOutcome::ServerError { status: 503 },
-                    );
+                    pool_router
+                        .try_record_outcome_for_dispatch_with_lease(
+                            &job_id,
+                            dispatch_epoch,
+                            lease_token.as_deref(),
+                            EndpointOutcome::ServerError { status: 503 },
+                        )
+                        .map_err(|err| StudioError::Message(err.to_string()))?;
                     record_failed_job(telemetry, job_record, latency_ms).await;
                     excluded_endpoints.insert(transport.endpoint_id);
                     continue;
@@ -666,6 +690,7 @@ pub(crate) async fn execute_media_tool(
                         job_record,
                         &job_id,
                         dispatch_epoch,
+                        lease_token.as_deref(),
                         latency_ms,
                         format!("polling failed after remote job acceptance: {message}"),
                     )
@@ -678,8 +703,24 @@ pub(crate) async fn execute_media_tool(
                 }) => {
                     if !accepted_remote_job
                         && let Some(rid) = remote_job_id.as_deref().filter(|s| !s.trim().is_empty())
+                        && let Err(err) = pool_router.record_dispatch_accepted_with_lease(
+                            &job_id,
+                            dispatch_epoch,
+                            lease_token.as_deref(),
+                            rid,
+                        )
                     {
-                        let _ = pool_router.record_dispatch_accepted(&job_id, dispatch_epoch, rid);
+                        return Err(fail_closed_ambiguous(
+                            pool_router,
+                            telemetry,
+                            job_record,
+                            &job_id,
+                            dispatch_epoch,
+                            lease_token.as_deref(),
+                            latency_ms,
+                            format!("{message} (remote_job_id={rid}; failed to persist remote handle: {err})"),
+                        )
+                        .await);
                     }
                     let detail = match remote_job_id {
                         Some(ref rid) => format!("{message} (remote_job_id={rid})"),
@@ -691,6 +732,7 @@ pub(crate) async fn execute_media_tool(
                         job_record,
                         &job_id,
                         dispatch_epoch,
+                        lease_token.as_deref(),
                         latency_ms,
                         detail,
                     )
@@ -705,11 +747,14 @@ pub(crate) async fn execute_media_tool(
                     } else {
                         EndpointOutcome::ServerError { status: 400 }
                     };
-                    let _ = pool_router.try_record_outcome_for_dispatch(
-                        &job_id,
-                        dispatch_epoch,
-                        ep_outcome,
-                    );
+                    pool_router
+                        .try_record_outcome_for_dispatch_with_lease(
+                            &job_id,
+                            dispatch_epoch,
+                            lease_token.as_deref(),
+                            ep_outcome,
+                        )
+                        .map_err(|err| StudioError::Message(err.to_string()))?;
                     record_failed_job(telemetry, job_record, latency_ms).await;
                     return Err(StudioError::Message(message));
                 }
@@ -720,6 +765,7 @@ pub(crate) async fn execute_media_tool(
                         job_record,
                         &job_id,
                         dispatch_epoch,
+                        lease_token.as_deref(),
                         latency_ms,
                         message,
                     )
@@ -818,12 +864,14 @@ async fn resume_accepted_dispatch(
             created_at_ms: entry.created_at_ms,
             finished_at_ms: None,
         };
+        let owner_lease_id = entry.owner_lease_id().map(str::to_owned);
         return Err(fail_closed_ambiguous(
             pool_router,
             telemetry,
             job_record,
             &entry.job_id,
             entry.dispatch_epoch,
+            owner_lease_id.as_deref(),
             0,
             format!(
                 "cannot resume accepted dispatch `{}`: endpoint `{}` generation changed from {} to {}",
@@ -833,6 +881,7 @@ async fn resume_accepted_dispatch(
         .await);
     }
 
+    let owner_lease_id = entry.owner_lease_id().map(str::to_owned);
     let transport = match resolve_lease_transport(
         &lease,
         requested_driver.or(Some(entry.driver_id.as_str())),
@@ -885,6 +934,7 @@ async fn resume_accepted_dispatch(
                 transport,
                 entry.job_id,
                 entry.dispatch_epoch,
+                owner_lease_id,
                 job_record,
                 latency_ms,
                 result,
@@ -899,6 +949,7 @@ async fn resume_accepted_dispatch(
             job_record,
             &entry.job_id,
             entry.dispatch_epoch,
+            owner_lease_id.as_deref(),
             latency_ms,
             format!(
                 "resume wait failed (remote_job_id={}): {message}",
@@ -923,6 +974,7 @@ async fn commit_media_result(
     transport: LeaseTransport,
     job_id: String,
     dispatch_epoch: i64,
+    owner_lease_id: Option<String>,
     mut job_record: MediaJobTelemetry,
     latency_ms: u64,
     result: MediaDriverResult,
@@ -931,11 +983,14 @@ async fn commit_media_result(
         let detail = result.error.unwrap_or_else(|| {
             format!("media driver finished in {:?} without assets", result.state)
         });
-        let _ = pool_router.try_record_outcome_for_dispatch(
-            &job_id,
-            dispatch_epoch,
-            EndpointOutcome::ServerError { status: 500 },
-        );
+        pool_router
+            .try_record_outcome_for_dispatch_with_lease(
+                &job_id,
+                dispatch_epoch,
+                owner_lease_id.as_deref(),
+                EndpointOutcome::ServerError { status: 500 },
+            )
+            .map_err(|err| StudioError::Message(err.to_string()))?;
         record_failed_job(telemetry, job_record, latency_ms).await;
         return Err(StudioError::Message(detail));
     }
@@ -961,6 +1016,7 @@ async fn commit_media_result(
                     job_record,
                     &job_id,
                     dispatch_epoch,
+                    owner_lease_id.as_deref(),
                     latency_ms,
                     detail,
                 )
@@ -980,6 +1036,7 @@ async fn commit_media_result(
             job_record,
             &job_id,
             dispatch_epoch,
+            owner_lease_id.as_deref(),
             latency_ms,
             detail,
         )
@@ -1095,12 +1152,22 @@ async fn commit_media_result(
         payload["doc_rev"] = json!(doc_rev);
     }
 
-    let _ = pool_router.record_dispatch_completed(&job_id, dispatch_epoch, Some(&saved_rel));
-    let _ = pool_router.try_record_outcome_for_dispatch(
-        &job_id,
-        dispatch_epoch,
-        EndpointOutcome::Ok { latency_ms },
-    );
+    pool_router
+        .record_dispatch_completed_with_lease(
+            &job_id,
+            dispatch_epoch,
+            owner_lease_id.as_deref(),
+            Some(&saved_rel),
+        )
+        .map_err(|err| StudioError::Message(err.to_string()))?;
+    pool_router
+        .try_record_outcome_for_dispatch_with_lease(
+            &job_id,
+            dispatch_epoch,
+            owner_lease_id.as_deref(),
+            EndpointOutcome::Ok { latency_ms },
+        )
+        .map_err(|err| StudioError::Message(err.to_string()))?;
 
     job_record.status = "completed".to_string();
     job_record.output_rel_path = Some(saved_rel);
@@ -1119,18 +1186,24 @@ async fn commit_media_result(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper recording fail-closed ambiguous outcome"
+)]
 async fn fail_closed_ambiguous(
     pool_router: &Arc<ManagedPoolRouter>,
     telemetry: &Arc<dyn TelemetryStore>,
     mut job_record: MediaJobTelemetry,
     job_id: &str,
     dispatch_epoch: i64,
+    owner_lease_id: Option<&str>,
     latency_ms: u64,
     detail: String,
 ) -> StudioError {
-    if let Err(err) = pool_router.try_record_outcome_for_dispatch(
+    if let Err(err) = pool_router.try_record_outcome_for_dispatch_with_lease(
         job_id,
         dispatch_epoch,
+        owner_lease_id,
         EndpointOutcome::Ambiguous {
             job_id: job_id.to_string(),
             detail: detail.clone(),

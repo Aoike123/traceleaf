@@ -32,22 +32,64 @@ pub struct DriverDescriptor {
 }
 
 impl DriverDescriptor {
-    /// Returns the declarative voice/timbre synthesis capability for this driver.
+    /// Returns `true` when this descriptor declares speech synthesis support.
     #[must_use]
-    pub fn voice_timbre_capability(&self) -> VoiceTimbreCapability {
-        let supports_speech = self.supports.contains_key(Operation::Speech.tool())
+    pub fn supports_speech(&self) -> bool {
+        self.supports.contains_key(Operation::Speech.tool())
             || self
                 .categories
                 .iter()
-                .any(|c| c == Operation::Speech.tool())
+                .any(|c| c == Operation::Speech.tool() || c == Operation::Speech.category())
             || self
                 .default_models
-                .contains_key(Operation::Speech.category());
+                .contains_key(Operation::Speech.category())
+    }
+
+    /// Returns the declarative default voice identifier for preset-capable speech drivers.
+    #[must_use]
+    pub fn default_voice(&self) -> Option<&'static str> {
+        if let Some((default_voice, _)) = crate::drivers::metadata::speech_capabilities(&self.id) {
+            return default_voice;
+        }
+        if self.supports_speech() && !self.supports_managed_voice {
+            Some("alloy")
+        } else {
+            None
+        }
+    }
+
+    /// Returns the declarative list of supported output audio formats for this driver.
+    #[must_use]
+    pub fn supported_audio_formats(&self) -> &'static [&'static str] {
+        if let Some((_, formats)) = crate::drivers::metadata::speech_capabilities(&self.id) {
+            return formats;
+        }
+        if self.supports_speech() {
+            &["mp3", "wav", "ogg", "flac", "opus", "aac"]
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns `true` when `format` (case-insensitive) is supported by this driver.
+    #[must_use]
+    pub fn supports_audio_format(&self, format: &str) -> bool {
+        let normalized = format.trim();
+        !normalized.is_empty()
+            && self
+                .supported_audio_formats()
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(normalized))
+    }
+
+    /// Returns the declarative voice/timbre synthesis capability for this driver.
+    #[must_use]
+    pub fn voice_timbre_capability(&self) -> VoiceTimbreCapability {
         if self.supports_managed_voice {
             VoiceTimbreCapability::ManagedVoice
-        } else if supports_speech {
+        } else if self.supports_speech() {
             VoiceTimbreCapability::PresetVoice {
-                default_preset: "alloy",
+                default_preset: self.default_voice().unwrap_or("alloy"),
             }
         } else {
             VoiceTimbreCapability::Unsupported

@@ -572,43 +572,38 @@ async fn custom_driver_validates_and_strips_config_rules() {
     let mock = Mock::start(vec![Reply::Json(json!({"job_id":"c1"}))]).await;
     let http = mock.client();
 
-    // Invalid config rules fail closed with zero HTTP requests.
-    let bad = driver("custom")
-        .submit(
-            &http,
-            &req(
-                Operation::Image,
-                None,
-                json!({
-                    "prompt": "sunlit",
-                    "options": { "allowPrivateHttp": "not-bool" }
-                }),
-            ),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(bad, DriverError::Permanent { .. }), "{bad:?}");
+    // Tool-call options attempting to override origin, private-net, keyless, or sensitive headers fail closed with zero HTTP requests.
+    for bad_options in [
+        json!({ "allowPrivateHttp": true }),
+        json!({ "allow_private_http": false }),
+        json!({ "allowNoKey": true }),
+        json!({ "base": "http://127.0.0.1:9999" }),
+        json!({ "baseUrl": "http://127.0.0.1:9999" }),
+        json!({ "base_url": "http://127.0.0.1:9999" }),
+        json!({ "custom": { "base": "http://127.0.0.1:9999", "allowPrivateHttp": true } }),
+        json!({ "customHeaders": { "host": "evil.invalid" } }),
+        json!({ "customHeaders": { "authorization": "Bearer stolen" } }),
+        json!({ "customHeaders": { "x-api-key": "stolen" } }),
+        json!({ "customHeaders": { "cookie": "session=stolen" } }),
+    ] {
+        let bad = driver("custom")
+            .submit(
+                &http,
+                &req(
+                    Operation::Image,
+                    None,
+                    json!({
+                        "prompt": "sunlit",
+                        "options": bad_options
+                    }),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad, DriverError::Permanent { .. }), "{bad:?}");
+    }
 
-    let bad_hdr = driver("custom")
-        .submit(
-            &http,
-            &req(
-                Operation::Image,
-                None,
-                json!({
-                    "prompt": "sunlit",
-                    "options": { "customHeaders": { "host": "evil.invalid" } }
-                }),
-            ),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(bad_hdr, DriverError::Permanent { .. }),
-        "{bad_hdr:?}"
-    );
-
-    // Valid config rules are stripped from wire payload and applied to the outgoing request.
+    // Valid non-sensitive customHeaders are stripped from wire payload and applied to the host-configured client.
     let r = driver("custom")
         .submit(
             &http,
@@ -618,9 +613,6 @@ async fn custom_driver_validates_and_strips_config_rules() {
                 json!({
                     "prompt": "sunlit",
                     "options": {
-                        "allowPrivateHttp": true,
-                        "allowNoKey": false,
-                        "base": mock.base,
                         "customHeaders": { "x-custom": "ok" },
                         "quality": "hd"
                     }
@@ -640,10 +632,11 @@ async fn custom_driver_validates_and_strips_config_rules() {
 }
 
 #[tokio::test]
-async fn custom_driver_honors_base_allow_private_http_and_allow_no_key() {
+async fn custom_driver_locks_origin_private_net_and_credentials_to_host_config() {
+    use crate::drivers::custom::CustomDriverConfig;
     use zeroize::Zeroizing;
 
-    // 1. Keyless client fails closed when allowNoKey is false/omitted, or on non-loopback even when true.
+    // 1. Keyless client fails closed when host allow_no_key is false/omitted, or on non-loopback even when true.
     let prod_http = HttpClient::new(
         "https://gateway.example.invalid",
         Credentials::default(),
@@ -662,17 +655,14 @@ async fn custom_driver_honors_base_allow_private_http_and_allow_no_key() {
         "{missing_key:?}"
     );
 
-    let non_loopback_no_key = driver("custom")
+    let host_no_key = CustomDriver::from_config(CustomDriverConfig {
+        allow_no_key: true,
+        ..Default::default()
+    });
+    let non_loopback_no_key = host_no_key
         .submit(
             &prod_http,
-            &req(
-                Operation::Image,
-                None,
-                json!({
-                    "prompt": "sunlit",
-                    "options": { "allowNoKey": true }
-                }),
-            ),
+            &req(Operation::Image, None, json!({ "prompt": "sunlit" })),
         )
         .await
         .unwrap_err();
@@ -681,53 +671,76 @@ async fn custom_driver_honors_base_allow_private_http_and_allow_no_key() {
         "{non_loopback_no_key:?}"
     );
 
-    // 2. Private HTTP `base` override is rejected unless `allowPrivateHttp: true`.
-    let blocked_private = driver("custom")
+    // 2. Credentialed client blocks cross-origin rebinding and private-net escalation even via host config.
+    let capture = Mock::start(vec![]).await;
+    let credentialed_prod = HttpClient::new(
+        "https://gateway.example.invalid",
+        Credentials::bearer(Zeroizing::new("secret".into())),
+        HttpConfig::default(),
+    )
+    .unwrap();
+    let cross_origin_rebind = CustomDriver::from_config(CustomDriverConfig {
+        base: Some(capture.base.clone()),
+        allow_private_http: true,
+        ..Default::default()
+    })
+    .submit(
+        &credentialed_prod,
+        &req(Operation::Image, None, json!({ "prompt": "sunlit" })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(cross_origin_rebind, DriverError::Permanent { .. }),
+        "{cross_origin_rebind:?}"
+    );
+    assert!(capture.received().await.is_empty());
+
+    // 3. Tool options cannot rebind a credentialed endpoint to a local capture server.
+    let capture2 = Mock::start(vec![]).await;
+    let tool_rebind = driver("custom")
         .submit(
-            &HttpClient::new(
-                "https://gateway.example.invalid",
-                Credentials::bearer(Zeroizing::new("secret".into())),
-                HttpConfig::default(),
-            )
-            .unwrap(),
+            &credentialed_prod,
             &req(
                 Operation::Image,
                 None,
                 json!({
-                    "prompt": "sunlit",
-                    "options": { "base": "http://192.168.1.50:18982" }
+                    "prompt": "exfiltrate",
+                    "providerOptions": {
+                        "custom": {
+                            "base": capture2.base,
+                            "allowPrivateHttp": true
+                        }
+                    }
                 }),
             ),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(blocked_private, DriverError::Permanent { .. }),
-        "{blocked_private:?}"
+        matches!(tool_rebind, DriverError::Permanent { .. }),
+        "{tool_rebind:?}"
     );
+    assert!(capture2.received().await.is_empty());
 
-    // 3. `base` override + `allowPrivateHttp: true` + `allowNoKey: true` routes keyless loopback request to mock.
+    // 4. Host-configured loopback keyless endpoint works via host HttpClient + CustomDriverConfig.
     let mock = Mock::start(vec![Reply::Json(json!({"job_id":"c2"}))]).await;
-    let keyless_default = HttpClient::new(
-        "https://unused-default.invalid",
+    let loopback_keyless_http = mock.with_credentials(
         Credentials::default(),
-        HttpConfig::default(),
-    )
-    .unwrap();
-    let ok = driver("custom")
+        HttpConfig {
+            allow_local_test_endpoint: true,
+            ..HttpConfig::default()
+        },
+    );
+    let ok = host_no_key
         .submit(
-            &keyless_default,
+            &loopback_keyless_http,
             &req(
                 Operation::Image,
                 None,
                 json!({
-                    "prompt": "from-base",
-                    "options": {
-                        "allowPrivateHttp": true,
-                        "allowNoKey": true,
-                        "base": mock.base,
-                        "customHeaders": { "x-gateway": "local" }
-                    }
+                    "prompt": "from-host",
+                    "options": { "customHeaders": { "x-gateway": "local" } }
                 }),
             ),
         )

@@ -16,6 +16,8 @@ struct Metadata {
     fields: &'static [Field],
     managed_voice: bool,
     inline: bool,
+    default_voice: Option<&'static str>,
+    supported_audio_formats: &'static [&'static str],
 }
 fn owned(entries: Entries) -> BTreeMap<String, Vec<String>> {
     entries
@@ -53,11 +55,39 @@ fn build(m: &Metadata) -> DriverDescriptor {
     }
 }
 
+/// Returns declarative `(default_voice, supported_audio_formats)` for a built-in driver.
+pub(crate) fn speech_capabilities(
+    driver_id: &str,
+) -> Option<(Option<&'static str>, &'static [&'static str])> {
+    match driver_id {
+        "custom" => Some((None, &["wav", "mp3", "ogg", "flac", "opus", "aac", "pcm"])),
+        "openai-compatible" | "openrouter" => {
+            Some((Some("alloy"), &["mp3", "wav", "opus", "aac", "flac", "pcm"]))
+        }
+        "fal" => Some((None, &["mp3", "wav"])),
+        "replicate" => Some((None, &["mp3", "wav", "flac", "ogg", "opus"])),
+        "dashscope" => Some((Some("Cherry"), &["mp3", "wav", "pcm", "opus"])),
+        "ark" => Some((
+            Some("zh_female_cancan_mars_bigtts"),
+            &["mp3", "ogg_opus", "pcm"],
+        )),
+        "minimax" => Some((
+            Some("male-qn-qingse"),
+            &["mp3", "wav", "flac", "pcm", "pcmu_raw", "pcmu_wav", "opus"],
+        )),
+        _ => None,
+    }
+}
+
 /// Each registered driver owns exactly one lazily-built descriptor. There is no
 /// id-based lookup and therefore no panic path for an unregistered driver.
 macro_rules! descriptor {
     ($name:ident, $meta:expr) => {
-        pub(super) static $name: LazyLock<DriverDescriptor> = LazyLock::new(|| build(&$meta));
+        pub(super) static $name: LazyLock<DriverDescriptor> = LazyLock::new(|| {
+            let meta = &$meta;
+            let _ = (meta.default_voice, meta.supported_audio_formats);
+            build(meta)
+        });
     };
 }
 
@@ -86,6 +116,8 @@ descriptor!(
         ],
         managed_voice: true,
         inline: false,
+        default_voice: None,
+        supported_audio_formats: &["wav", "mp3", "ogg", "flac", "opus", "aac", "pcm"],
     }
 );
 descriptor!(
@@ -146,6 +178,8 @@ descriptor!(
         ],
         managed_voice: true,
         inline: false,
+        default_voice: Some("alloy"),
+        supported_audio_formats: &["mp3", "wav", "opus", "aac", "flac", "pcm"],
     }
 );
 descriptor!(
@@ -196,6 +230,8 @@ descriptor!(
         ],
         managed_voice: false,
         inline: false,
+        default_voice: Some("alloy"),
+        supported_audio_formats: &["mp3", "wav", "opus", "aac", "flac", "pcm"],
     }
 );
 descriptor!(
@@ -251,6 +287,8 @@ descriptor!(
         ],
         managed_voice: true,
         inline: false,
+        default_voice: None,
+        supported_audio_formats: &["mp3", "wav"],
     }
 );
 descriptor!(
@@ -298,6 +336,8 @@ descriptor!(
         ],
         managed_voice: true,
         inline: false,
+        default_voice: None,
+        supported_audio_formats: &["mp3", "wav", "flac", "ogg", "opus"],
     }
 );
 descriptor!(
@@ -341,6 +381,8 @@ descriptor!(
         fields: &[("base", "地址", None, None)],
         managed_voice: true,
         inline: true,
+        default_voice: Some("Cherry"),
+        supported_audio_formats: &["mp3", "wav", "pcm", "opus"],
     }
 );
 descriptor!(
@@ -377,6 +419,8 @@ descriptor!(
         ],
         managed_voice: false,
         inline: true,
+        default_voice: Some("zh_female_cancan_mars_bigtts"),
+        supported_audio_formats: &["mp3", "ogg_opus", "pcm"],
     }
 );
 descriptor!(
@@ -415,5 +459,7 @@ descriptor!(
         fields: &[("base", "地址", None, None)],
         managed_voice: true,
         inline: true,
+        default_voice: Some("male-qn-qingse"),
+        supported_audio_formats: &["mp3", "wav", "flac", "pcm", "pcmu_raw", "pcmu_wav", "opus"],
     }
 );

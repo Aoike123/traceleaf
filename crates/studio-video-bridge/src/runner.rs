@@ -1,7 +1,7 @@
 //! One NDJSON request and one terminal response per Remotion process.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use os_core::process::AsyncProcessTree;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::fd::AsRawFd as PipeHandle;
 #[cfg(windows)]
@@ -414,6 +414,39 @@ fn validate_staging(path: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_crosses_devices(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PublishJournal {
+    pub(crate) state: String,
+    pub(crate) target: String,
+}
+
+pub(crate) fn publish_journal_path(staging: &Path) -> PathBuf {
+    let mut os = staging.as_os_str().to_os_string();
+    os.push(".publish-journal.json");
+    PathBuf::from(os)
+}
+
+fn persist_publish_journal(journal_path: &Path, target: &Path) -> io::Result<()> {
+    let payload = serde_json::to_vec(&PublishJournal {
+        state: "renamed_pending_dir_sync".to_owned(),
+        target: target.to_string_lossy().into_owned(),
+    })
+    .map_err(|err| io::Error::other(err.to_string()))?;
+    fs::write(journal_path, payload)
+}
+
 fn sync_parent_dir_best_effort(parent: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -437,16 +470,17 @@ fn create_exclusive_temp_file(parent: &Path, target_name: &str) -> io::Result<(P
     static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
     loop {
         let seq = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(".{target_name}.{}.{seq}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let temp_name = format!(".{target_name}.{}.{seq}.tmp", std::process::id());
+        let temp = parent.join(&temp_name);
+        match os_core::path_guard::create_workspace_file(parent, &temp_name) {
             Ok(file) => return Ok((temp, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(os_core::OsError::Conflict(_)) => continue,
+            Err(err) => return Err(io::Error::other(err.to_string())),
         }
     }
 }
 
-fn atomic_replace_over_target(temp: &Path, target: &Path, parent: &Path) -> io::Result<()> {
+fn atomic_rename_with_retry(temp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         for delay in [10, 20, 40] {
@@ -454,19 +488,28 @@ fn atomic_replace_over_target(temp: &Path, target: &Path, parent: &Path) -> io::
                 Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 170)) => {
                     std::thread::sleep(Duration::from_millis(delay));
                 }
-                result => {
-                    result?;
-                    return sync_parent_dir_best_effort(parent);
-                }
+                result => return result,
             }
         }
     }
-    fs::rename(temp, target)?;
-    sync_parent_dir_best_effort(parent)
+    fs::rename(temp, target)
 }
 
 fn copy_verified_staging(staging: &Path, temp_file: &mut File) -> io::Result<()> {
-    let mut src = OpenOptions::new().read(true).open(staging)?;
+    let staging_parent = staging
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "staging path has no parent"))?;
+    let staging_name = staging
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging path has invalid or missing file name",
+            )
+        })?;
+    let mut src = os_core::path_guard::open_workspace_file(staging_parent, staging_name)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
     let meta = src.metadata()?;
     if !meta.is_file() || os_core::path_guard::is_reparse_or_symlink(&meta) {
         return Err(io::Error::new(
@@ -485,9 +528,9 @@ fn copy_verified_staging(staging: &Path, temp_file: &mut File) -> io::Result<()>
     Ok(())
 }
 
-/// Publishes a verified staging file to the workspace target. Renames when the
-/// filesystem allows it; otherwise copies into an exclusive same-parent temp file
-/// and atomically replaces the target without deleting any prior deliverable first.
+/// Publishes a verified staging file to the workspace target. Renames when on the
+/// same volume; falls back to copying into an exclusive same-parent temp file ONLY
+/// on `ErrorKind::CrossesDevices` (`ERROR_NOT_SAME_DEVICE`).
 pub(crate) fn publish_staging_with_hooks(
     root: &Path,
     staging: &Path,
@@ -496,6 +539,31 @@ pub(crate) fn publish_staging_with_hooks(
     commit_gate: Option<&RenderCommitGate>,
     force_cross_volume: bool,
     copy_fn: impl FnOnce(&Path, &mut File) -> io::Result<()>,
+) -> Result<String, String> {
+    publish_staging_with_all_hooks(
+        root,
+        staging,
+        rel,
+        cancel,
+        commit_gate,
+        force_cross_volume,
+        |src, dst| fs::rename(src, dst),
+        copy_fn,
+        sync_parent_dir_best_effort,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_staging_with_all_hooks(
+    root: &Path,
+    staging: &Path,
+    rel: &str,
+    cancel: Option<&CancellationToken>,
+    commit_gate: Option<&RenderCommitGate>,
+    force_cross_volume: bool,
+    rename_fn: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    copy_fn: impl FnOnce(&Path, &mut File) -> io::Result<()>,
+    sync_fn: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<String, String> {
     validate_staging(staging, rel)?;
     let fresh = resolve_safe_workspace_path(root, rel).map_err(|e| e.to_string())?;
@@ -507,6 +575,7 @@ pub(crate) fn publish_staging_with_hooks(
         .map_err(|e| format!("cannot create render output directory: {e}"))?;
     let target = os_core::path_guard::assert_within_root(root, rel)
         .map_err(|e| format!("render output escaped workspace root: {e}"))?;
+    let journal_path = publish_journal_path(staging);
 
     let is_cancelled = || {
         cancel.is_some_and(CancellationToken::is_cancelled)
@@ -517,22 +586,60 @@ pub(crate) fn publish_staging_with_hooks(
     }
 
     if !force_cross_volume {
-        let same_vol_result = if let Some(gate) = commit_gate {
-            let token = cancel.cloned().unwrap_or_default();
-            gate.try_commit(&token, || {
-                fs::rename(staging, &target)?;
-                sync_parent_dir_best_effort(parent)
-            })
-        } else {
-            fs::rename(staging, &target)
-                .and_then(|()| sync_parent_dir_best_effort(parent))
-                .map_err(|e| e.to_string())
-        };
-        if same_vol_result.is_ok() {
-            return Ok(target.to_string_lossy().into_owned());
+        enum SameVolumeAttempt {
+            Renamed,
+            CrossesDevices,
+            Failed(String),
         }
-        if is_cancelled() {
-            return Err("render cancelled".into());
+
+        let attempt = if let Some(gate) = commit_gate {
+            let token = cancel.cloned().unwrap_or_default();
+            let mut crosses_devices = false;
+            let commit_res = gate.try_commit(&token, || match rename_fn(staging, &target) {
+                Ok(()) => {
+                    let _ = persist_publish_journal(&journal_path, &target);
+                    Ok::<(), io::Error>(())
+                }
+                Err(err) if is_crosses_devices(&err) => {
+                    crosses_devices = true;
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            });
+            match commit_res {
+                Ok(()) => SameVolumeAttempt::Renamed,
+                Err(_) if crosses_devices => SameVolumeAttempt::CrossesDevices,
+                Err(msg) => SameVolumeAttempt::Failed(msg),
+            }
+        } else {
+            match rename_fn(staging, &target) {
+                Ok(()) => {
+                    let _ = persist_publish_journal(&journal_path, &target);
+                    SameVolumeAttempt::Renamed
+                }
+                Err(err) if is_crosses_devices(&err) => SameVolumeAttempt::CrossesDevices,
+                Err(err) => SameVolumeAttempt::Failed(err.to_string()),
+            }
+        };
+
+        match attempt {
+            SameVolumeAttempt::Renamed => {
+                if sync_fn(parent).is_ok() {
+                    let _ = fs::remove_file(&journal_path);
+                }
+                return Ok(target.to_string_lossy().into_owned());
+            }
+            SameVolumeAttempt::Failed(msg) => {
+                if is_cancelled() {
+                    return Err("render cancelled".into());
+                }
+                return Err(format!("cannot publish render output: {msg}"));
+            }
+            SameVolumeAttempt::CrossesDevices => {
+                if is_cancelled() {
+                    return Err("render cancelled".into());
+                }
+            }
         }
     }
 
@@ -558,12 +665,18 @@ pub(crate) fn publish_staging_with_hooks(
     let replaced = if let Some(gate) = commit_gate {
         let token = cancel.cloned().unwrap_or_default();
         gate.try_commit(&token, || {
-            atomic_replace_over_target(&temp, &target, parent)
+            atomic_rename_with_retry(&temp, &target)?;
+            let _ = persist_publish_journal(&journal_path, &target);
+            Ok::<(), io::Error>(())
         })
     } else if is_cancelled() {
         Err("render cancelled".into())
     } else {
-        atomic_replace_over_target(&temp, &target, parent).map_err(|e| e.to_string())
+        atomic_rename_with_retry(&temp, &target)
+            .map(|()| {
+                let _ = persist_publish_journal(&journal_path, &target);
+            })
+            .map_err(|e| e.to_string())
     };
 
     if let Err(error) = replaced {
@@ -574,6 +687,9 @@ pub(crate) fn publish_staging_with_hooks(
         return Err(format!("cannot publish render output: {error}"));
     }
 
+    if sync_fn(parent).is_ok() {
+        let _ = fs::remove_file(&journal_path);
+    }
     let _ = fs::remove_file(staging);
     Ok(target.to_string_lossy().into_owned())
 }
@@ -791,5 +907,103 @@ fn format_duration(duration: Duration) -> String {
         format!("{} minutes", duration.as_secs() / 60)
     } else {
         format!("{duration:?}")
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(os_core::id::next_id(name));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn publish_staging_falls_back_only_on_cross_device_and_journals_dir_sync_error() {
+        let root = temp_dir("pub_root");
+        let stage_dir = temp_dir("pub_stage");
+        fs::create_dir_all(root.join("out")).unwrap();
+
+        // 1) Non-CrossesDevices rename error must NOT enter cross-volume copy fallback.
+        let stage_a = stage_dir.join("a.tmp.mp4");
+        fs::write(&stage_a, b"video-a").unwrap();
+        let copy_calls = Arc::new(AtomicUsize::new(0));
+        let copy_calls_ref = copy_calls.clone();
+        let err = publish_staging_with_all_hooks(
+            &root,
+            &stage_a,
+            "out/a.mp4",
+            None,
+            None,
+            false,
+            |_, _| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            move |_, _| {
+                copy_calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("denied"), "unexpected error: {err}");
+        assert_eq!(copy_calls.load(Ordering::SeqCst), 0);
+        assert!(!root.join("out/a.mp4").exists());
+
+        // 2) Explicit CrossesDevices error triggers cross-volume copy fallback.
+        let copy_calls2 = Arc::new(AtomicUsize::new(0));
+        let copy_calls2_ref = copy_calls2.clone();
+        let ok_path = publish_staging_with_all_hooks(
+            &root,
+            &stage_a,
+            "out/b.mp4",
+            None,
+            None,
+            false,
+            |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
+            move |src, dst| {
+                copy_calls2_ref.fetch_add(1, Ordering::SeqCst);
+                copy_verified_staging(src, dst)
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(copy_calls2.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&ok_path).unwrap(), b"video-a");
+        assert!(!publish_journal_path(&stage_a).exists());
+
+        // 3) If parent dir.sync_all() fails after fs::rename succeeds, commit gate stays
+        //    Committed, Ok(target) is returned, journal stays `renamed_pending_dir_sync`,
+        //    and cross-volume copy fallback runs 0 times.
+        let stage_c = stage_dir.join("c.tmp.mp4");
+        fs::write(&stage_c, b"video-c").unwrap();
+        let gate = RenderCommitGate::new();
+        let copy_calls3 = Arc::new(AtomicUsize::new(0));
+        let copy_calls3_ref = copy_calls3.clone();
+        let published_c = publish_staging_with_all_hooks(
+            &root,
+            &stage_c,
+            "out/c.mp4",
+            None,
+            Some(&gate),
+            false,
+            |src, dst| fs::rename(src, dst),
+            move |_, _| {
+                copy_calls3_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_| Err(io::Error::other("simulated parent dir sync failure")),
+        )
+        .unwrap();
+        assert_eq!(gate.state(), RenderCommitOutcome::Committed);
+        assert_eq!(copy_calls3.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(&published_c).unwrap(), b"video-c");
+        let journal: PublishJournal =
+            serde_json::from_slice(&fs::read(publish_journal_path(&stage_c)).unwrap()).unwrap();
+        assert_eq!(journal.state, "renamed_pending_dir_sync");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&stage_dir);
     }
 }

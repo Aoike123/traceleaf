@@ -5,9 +5,13 @@
 //! control-plane RPCs (canvas reads, driver listings) or the 60fps preview path —
 //! those never touch this gate.
 
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
+use os_core::locks::{GateSlotGuard, try_acquire_gate_slot};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Lower bound of the render concurrency clamp.
@@ -39,6 +43,7 @@ impl Drop for Waiting {
 /// Dropping the permit releases the slot immediately, so a panicking or cancelled
 /// export can never leak capacity (the "crash = zero deadlock" invariant).
 pub struct RenderPermit {
+    _slot_guard: Option<GateSlotGuard>,
     _permit: OwnedSemaphorePermit,
     gate: Arc<RenderGate>,
 }
@@ -76,11 +81,13 @@ impl Drop for RenderPermit {
     }
 }
 
-/// Isolated render semaphore plus live counters.
+/// Isolated render semaphore plus live counters and optional cross-process lock dir.
 #[derive(Debug)]
 pub struct RenderGate {
     semaphore: Arc<Semaphore>,
     limit: usize,
+    lock_dir: Option<PathBuf>,
+    gate_name: String,
     active: AtomicU32,
     queued: AtomicU32,
     completed: AtomicU32,
@@ -92,10 +99,21 @@ pub struct RenderGate {
 impl RenderGate {
     /// Creates a gate with the given requested limit, clamped into `1..=2`.
     pub fn new(requested_limit: usize) -> Arc<Self> {
+        Self::build(requested_limit, None)
+    }
+
+    /// Creates a cross-process gate backed by `os_core::locks::GateSlotGuard` files under `lock_dir`.
+    pub fn with_lock_dir(requested_limit: usize, lock_dir: PathBuf) -> Arc<Self> {
+        Self::build(requested_limit, Some(lock_dir))
+    }
+
+    fn build(requested_limit: usize, lock_dir: Option<PathBuf>) -> Arc<Self> {
         let limit = clamp_render_limit(requested_limit);
         Arc::new(Self {
             semaphore: Arc::new(Semaphore::new(limit)),
             limit,
+            lock_dir,
+            gate_name: "render_gate".to_owned(),
             active: AtomicU32::new(0),
             queued: AtomicU32::new(0),
             completed: AtomicU32::new(0),
@@ -103,6 +121,11 @@ impl RenderGate {
             peak_active: AtomicU32::new(0),
             acquired_total: AtomicU64::new(0),
         })
+    }
+
+    /// Configured cross-process lock directory, if any.
+    pub fn lock_dir(&self) -> Option<&Path> {
+        self.lock_dir.as_deref()
     }
 
     /// Clamped limit.
@@ -141,7 +164,7 @@ impl RenderGate {
         self.failed.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Waits for a render slot.
+    /// Waits for a render slot (including the cross-process gate slot when configured).
     ///
     /// The returned [`RenderPermit`] releases the slot on drop, and the caller is
     /// expected to call [`RenderPermit::complete`] or [`RenderPermit::fail`].
@@ -158,42 +181,99 @@ impl RenderGate {
                 .acquire_owned()
                 .await
                 .map_err(|_| RenderGateError::Closed)?;
-            let held = waiting.0.hold(permit);
+            let slot_guard = if let Some(lock_dir) = waiting.0.lock_dir.clone() {
+                let gate_name = waiting.0.gate_name.clone();
+                let limit = waiting.0.limit;
+                Some(acquire_cross_process_slot(lock_dir, gate_name, limit).await?)
+            } else {
+                None
+            };
+            let held = waiting.0.hold(permit, slot_guard);
             drop(waiting);
             Ok(held)
         }
     }
 
-    /// Non-blocking variant; returns `None` when no slot is free.
+    /// Non-blocking variant; returns `None` when no slot is free or lock creation fails.
     ///
     /// Not counted as `queued` because the caller never waited.
     pub fn try_acquire(self: &Arc<Self>) -> Option<RenderPermit> {
         let permit = Arc::clone(&self.semaphore).try_acquire_owned().ok()?;
-        Some(self.hold(permit))
+        let slot_guard = if let Some(lock_dir) = self.lock_dir.as_deref() {
+            match try_acquire_gate_slot(lock_dir, &self.gate_name, self.limit) {
+                Ok(Some(guard)) => Some(guard),
+                Ok(None) | Err(_) => {
+                    drop(permit);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        Some(self.hold(permit, slot_guard))
     }
 
-    fn hold(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> RenderPermit {
+    fn hold(
+        self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        slot_guard: Option<GateSlotGuard>,
+    ) -> RenderPermit {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak_active.fetch_max(active, Ordering::SeqCst);
         self.acquired_total.fetch_add(1, Ordering::SeqCst);
         RenderPermit {
+            _slot_guard: slot_guard,
             _permit: permit,
             gate: Arc::clone(self),
         }
     }
 }
 
+async fn acquire_cross_process_slot(
+    lock_dir: PathBuf,
+    gate_name: String,
+    limit: usize,
+) -> Result<GateSlotGuard, RenderGateError> {
+    let poll_interval = Duration::from_millis(25);
+    loop {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let dir = lock_dir.clone();
+            let name = gate_name.clone();
+            let attempt = handle
+                .spawn_blocking(move || try_acquire_gate_slot(&dir, &name, limit))
+                .await
+                .map_err(|err| {
+                    RenderGateError::LockFailed(format!("gate lock task failed: {err}"))
+                })?;
+            match attempt {
+                Ok(Some(guard)) => return Ok(guard),
+                Ok(None) => tokio::time::sleep(poll_interval).await,
+                Err(err) => return Err(RenderGateError::LockFailed(err.to_string())),
+            }
+        } else {
+            match try_acquire_gate_slot(&lock_dir, &gate_name, limit) {
+                Ok(Some(guard)) => return Ok(guard),
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(err) => return Err(RenderGateError::LockFailed(err.to_string())),
+            }
+        }
+    }
+}
+
 /// Render gate failures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderGateError {
     /// The semaphore was closed while waiting for a slot.
     Closed,
+    /// Cross-process lock acquisition failed.
+    LockFailed(String),
 }
 
 impl std::fmt::Display for RenderGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => write!(f, "render gate closed while waiting for a slot"),
+            Self::LockFailed(reason) => write!(f, "render gate lock failed: {reason}"),
         }
     }
 }
@@ -340,5 +420,82 @@ mod tests {
             RenderGateError::Closed.to_string(),
             "render gate closed while waiting for a slot"
         );
+        assert!(
+            RenderGateError::LockFailed("denied".to_owned())
+                .to_string()
+                .contains("denied")
+        );
+    }
+
+    #[test]
+    fn cross_process_render_gate_enforces_limit_across_processes() {
+        const CHILD_LOCK_DIR_ENV: &str = "MERIDIAN_TEST_RENDER_GATE_LOCK_DIR";
+        const CHILD_READY_FILE_ENV: &str = "MERIDIAN_TEST_RENDER_GATE_READY_FILE";
+        const CHILD_RELEASE_FILE_ENV: &str = "MERIDIAN_TEST_RENDER_GATE_RELEASE_FILE";
+
+        if let (Ok(lock_dir), Ok(ready_file), Ok(release_file)) = (
+            std::env::var(CHILD_LOCK_DIR_ENV),
+            std::env::var(CHILD_READY_FILE_ENV),
+            std::env::var(CHILD_RELEASE_FILE_ENV),
+        ) {
+            let gate = RenderGate::with_lock_dir(1, PathBuf::from(lock_dir));
+            let _permit = gate
+                .try_acquire()
+                .expect("child must acquire cross-process slot");
+            std::fs::write(&ready_file, b"held").expect("write ready marker");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !Path::new(&release_file).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for parent release signal"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(os_core::id::next_id("gate_test"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let lock_dir = dir.join("locks").join("render_gate");
+        let ready_file = dir.join("ready");
+        let release_file = dir.join("release");
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("render_gate::tests::cross_process_render_gate_enforces_limit_across_processes")
+            .arg("--nocapture")
+            .env(CHILD_LOCK_DIR_ENV, &lock_dir)
+            .env(CHILD_READY_FILE_ENV, &ready_file)
+            .env(CHILD_RELEASE_FILE_ENV, &release_file)
+            .spawn()
+            .expect("spawn child process");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for child gate lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let parent_gate = RenderGate::with_lock_dir(1, lock_dir);
+        assert!(
+            parent_gate.try_acquire().is_none(),
+            "second process must not acquire slot while first process holds limit=1"
+        );
+
+        std::fs::write(&release_file, b"go").expect("write release marker");
+        let status = child.wait().expect("wait child");
+        assert!(status.success(), "child failed with {status}");
+
+        let acquired = parent_gate
+            .try_acquire()
+            .expect("parent must acquire slot after child releases");
+        acquired.complete();
+        assert_eq!(parent_gate.stats().completed, 1);
+        drop(parent_gate);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

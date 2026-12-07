@@ -8,9 +8,9 @@ use os_core::path_guard::open_workspace_file;
 use os_studio_sdk::{StudioError, StudioSessionCtx};
 use serde_json::{Map, Value, json};
 use studio_video::tools::{
-    VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit, commit_voice_synthesis_bytes,
-    ensure_distinct_voice_audio_paths, hash::sha256_hex, read_voice_sentence_snapshot,
-    validate_voice,
+    VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit,
+    audio::commit_voice_synthesis_versioned_bytes, ensure_distinct_voice_audio_paths,
+    hash::sha256_hex, read_voice_sentence_snapshot, validate_voice,
 };
 use studio_video_drivers::{DriverDescriptor, VoiceTimbreCapability, base64_util};
 
@@ -207,13 +207,31 @@ pub(super) async fn build_speech_driver_args(
     voice_resolver: Option<&Arc<dyn VoiceAssetResolver>>,
 ) -> Result<(), StudioError> {
     driver_args.insert("text".to_string(), json!(prompt_or_text));
-    for key in ["speed", "format", "language"] {
+    if let Some(raw_fmt) = args.get("format").filter(|v| !v.is_null()) {
+        let fmt = raw_fmt
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                StudioError::Validation("expected non-empty string for `format`".into())
+            })?;
+        if !descriptor.supports_audio_format(fmt) {
+            return Err(StudioError::Validation(format!(
+                "driver `{}` does not support audio format `{fmt}` (supported: {})",
+                descriptor.id,
+                descriptor.supported_audio_formats().join(", ")
+            )));
+        }
+        driver_args.insert("format".to_string(), json!(fmt));
+    }
+    for key in ["speed", "language"] {
         if let Some(val) = args.get(key).filter(|v| !v.is_null()) {
             driver_args.insert(key.to_string(), val.clone());
         }
     }
     match descriptor.voice_timbre_capability() {
         VoiceTimbreCapability::PresetVoice { default_preset } => {
+            let fallback_voice = descriptor.default_voice().unwrap_or(default_preset);
             if let Some(timbre) = timbre_id {
                 let resolver = voice_resolver.ok_or_else(|| {
                     StudioError::Message(
@@ -223,10 +241,25 @@ pub(super) async fn build_speech_driver_args(
                 let sample = resolver.resolve_voice_timbre(timbre).await?;
                 let preset = sample
                     .preset_id
-                    .unwrap_or_else(|| default_preset.to_string());
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_voice);
+                if preset.is_empty() {
+                    return Err(StudioError::Validation(format!(
+                        "driver `{}` requires a non-empty preset voice",
+                        descriptor.id
+                    )));
+                }
                 driver_args.insert("voice".to_string(), json!(preset));
             } else {
-                driver_args.insert("voice".to_string(), json!(default_preset));
+                if fallback_voice.trim().is_empty() {
+                    return Err(StudioError::Validation(format!(
+                        "driver `{}` requires a voice identifier and has no default voice",
+                        descriptor.id
+                    )));
+                }
+                driver_args.insert("voice".to_string(), json!(fallback_voice));
             }
         }
         VoiceTimbreCapability::ManagedVoice => {
@@ -242,6 +275,11 @@ pub(super) async fn build_speech_driver_args(
                 )
             })?;
             let sample = resolver.resolve_voice_timbre(timbre).await?;
+            if sample.data.is_empty() || !sample.mime.starts_with("audio/") {
+                return Err(StudioError::Validation(format!(
+                    "resolved managed voice `{timbre}` lacks valid non-empty audio payload"
+                )));
+            }
             let digest = sha256_hex(&sample.data);
             let b64 = base64_util::encode(&sample.data);
             let transcript = sample
@@ -277,7 +315,7 @@ pub(super) fn commit_voice_synthesis_with_guard(
     bytes: &[u8],
     snapshot: &VoiceSentenceSnapshot,
 ) -> Result<VoiceSynthesisCommit, StudioError> {
-    commit_voice_synthesis_bytes(
+    commit_voice_synthesis_versioned_bytes(
         root_path,
         voice_rel,
         sentence_id,

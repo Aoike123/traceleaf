@@ -37,12 +37,16 @@ pub(super) static GATEWAY: CustomDriver = CustomDriver {
     config: None,
 };
 
-const CONFIG_KEYS: [&str; 11] = [
+const CONFIG_KEYS: [&str; 15] = [
     "allowPrivateHttp",
     "allow_private_http",
+    "allowLocalTestEndpoint",
+    "allow_local_test_endpoint",
     "allowNoKey",
     "allow_no_key",
     "base",
+    "baseUrl",
+    "base_url",
     "customHeaders",
     "custom_headers",
     "requestTransform",
@@ -51,37 +55,88 @@ const CONFIG_KEYS: [&str; 11] = [
     "response_transform",
 ];
 
-fn parse_config_rules(options: &mut Value) -> Result<CustomDriverConfig, DriverError> {
+const FORBIDDEN_TOOL_ROUTING_KEYS: [&str; 9] = [
+    "allowPrivateHttp",
+    "allow_private_http",
+    "allowLocalTestEndpoint",
+    "allow_local_test_endpoint",
+    "allowNoKey",
+    "allow_no_key",
+    "base",
+    "baseUrl",
+    "base_url",
+];
+
+fn is_forbidden_tool_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "proxy-authorization"
+            | "authorization"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-goog-api-key"
+            | "cookie"
+            | "set-cookie"
+            | "x-amz-security-token"
+            | "forwarded"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-real-ip"
+    )
+}
+
+fn reject_forbidden_tool_routing_keys(value: &Value) -> Result<(), DriverError> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if FORBIDDEN_TOOL_ROUTING_KEYS.contains(&k.as_str()) {
+                    return Err(DriverError::permanent(format!(
+                        "tool option `{k}` cannot override host endpoint or network policy"
+                    )));
+                }
+                if matches!(k.as_str(), "customHeaders" | "custom_headers") {
+                    let hdrs = v
+                        .as_object()
+                        .ok_or_else(|| DriverError::permanent(format!("{k} must be an object")))?;
+                    for hname in hdrs.keys() {
+                        let parsed = HeaderName::from_bytes(hname.as_bytes()).map_err(|_| {
+                            DriverError::permanent("invalid header name in customHeaders")
+                        })?;
+                        if is_forbidden_tool_header(parsed.as_str()) {
+                            return Err(DriverError::permanent(format!(
+                                "security-sensitive header `{}` is forbidden in tool customHeaders",
+                                parsed.as_str()
+                            )));
+                        }
+                    }
+                }
+                reject_forbidden_tool_routing_keys(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                reject_forbidden_tool_routing_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_tool_options(options: &mut Value) -> Result<CustomDriverConfig, DriverError> {
     let Some(obj) = options.as_object_mut() else {
         return Err(DriverError::permanent("provider options must be an object"));
     };
+    reject_forbidden_tool_routing_keys(&Value::Object(obj.clone()))?;
 
     let mut config = CustomDriverConfig::default();
 
-    for key in ["allowPrivateHttp", "allow_private_http"] {
-        if let Some(val) = obj.remove(key) {
-            config.allow_private_http = val
-                .as_bool()
-                .ok_or_else(|| DriverError::permanent(format!("{key} must be a boolean")))?;
-        }
-    }
-    for key in ["allowNoKey", "allow_no_key"] {
-        if let Some(val) = obj.remove(key) {
-            config.allow_no_key = val
-                .as_bool()
-                .ok_or_else(|| DriverError::permanent(format!("{key} must be a boolean")))?;
-        }
-    }
-    if let Some(val) = obj.remove("base") {
-        let base = val
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| DriverError::permanent("custom base must be a non-empty string"))?;
-        os_core::net::parse_outbound_url(base)
-            .map_err(|_| DriverError::permanent("invalid custom base URL"))?;
-        config.base = Some(base.to_owned());
-    }
     for key in ["customHeaders", "custom_headers"] {
         if let Some(val) = obj.remove(key) {
             let map = val
@@ -90,17 +145,11 @@ fn parse_config_rules(options: &mut Value) -> Result<CustomDriverConfig, DriverE
             for (hname, hval) in map {
                 let name = HeaderName::from_bytes(hname.as_bytes())
                     .map_err(|_| DriverError::permanent("invalid header name in customHeaders"))?;
-                if matches!(
-                    name.as_str(),
-                    "host"
-                        | "content-length"
-                        | "transfer-encoding"
-                        | "connection"
-                        | "proxy-authorization"
-                ) {
-                    return Err(DriverError::permanent(
-                        "reserved transport header in customHeaders",
-                    ));
+                if is_forbidden_tool_header(name.as_str()) {
+                    return Err(DriverError::permanent(format!(
+                        "security-sensitive header `{}` is forbidden in customHeaders",
+                        name.as_str()
+                    )));
                 }
                 let text = hval.as_str().ok_or_else(|| {
                     DriverError::permanent("customHeaders values must be strings")
@@ -285,20 +334,26 @@ impl MediaDriver for CustomDriver {
         http: &HttpClient,
         request: &MediaDriverRequest,
     ) -> Result<MediaDriverResult, DriverError> {
+        if let Some(raw_opts) = request.args.get("options") {
+            reject_forbidden_tool_routing_keys(raw_opts)?;
+        }
+        if let Some(raw_provider_opts) = request.args.get("providerOptions") {
+            reject_forbidden_tool_routing_keys(raw_provider_opts)?;
+        }
         let mut options = request.options("custom")?;
-        let config_rules = parse_config_rules(&mut options)?;
-        let allow_private_http = config_rules.allow_private_http
-            || self.config.as_ref().is_some_and(|c| c.allow_private_http);
-        let allow_no_key =
-            config_rules.allow_no_key || self.config.as_ref().is_some_and(|c| c.allow_no_key);
-        let effective_base = config_rules
-            .base
-            .as_deref()
-            .or_else(|| self.config.as_ref().and_then(|c| c.base.as_deref()));
-        let extra_headers = collect_custom_headers(
-            self.config.as_ref().map(|c| &c.custom_headers),
-            &config_rules.custom_headers,
-        )?;
+        let tool_rules = parse_tool_options(&mut options)?;
+        let (allow_private_http, allow_no_key, effective_base, host_headers) =
+            if let Some(cfg) = self.config.as_ref() {
+                (
+                    cfg.allow_private_http,
+                    cfg.allow_no_key,
+                    cfg.base.as_deref(),
+                    Some(&cfg.custom_headers),
+                )
+            } else {
+                (false, false, None, None)
+            };
+        let extra_headers = collect_custom_headers(host_headers, &tool_rules.custom_headers)?;
         let effective_target = effective_base.unwrap_or_else(|| http.base_url().as_str());
         if !http.has_credentials() {
             if !allow_no_key {
@@ -365,7 +420,7 @@ impl MediaDriver for CustomDriver {
         if let Some(model) = &request.model {
             args["model"] = model.clone().into();
         }
-        if let Some(mapping) = config_rules
+        if let Some(mapping) = tool_rules
             .request_transform
             .as_ref()
             .or(self.request_transform.as_ref())
@@ -395,7 +450,7 @@ impl MediaDriver for CustomDriver {
             active_http,
             &response,
             None,
-            config_rules.response_transform.as_ref(),
+            tool_rules.response_transform.as_ref(),
         )
     }
 

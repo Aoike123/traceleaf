@@ -207,3 +207,121 @@ fn extensible_media_driver_registry_supports_ninth_custom_driver() {
         VoiceTimbreCapability::ManagedVoice
     );
 }
+
+#[test]
+fn registry_rejects_duplicate_driver_id_unless_explicitly_replaced_with_version_bump() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct DummyDriver {
+        descriptor: DriverDescriptor,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaDriver for DummyDriver {
+        fn descriptor(&self) -> &DriverDescriptor {
+            &self.descriptor
+        }
+
+        fn default_base_url(&self, _operation: Operation) -> &str {
+            "https://dummy.invalid/v1"
+        }
+
+        async fn submit(
+            &self,
+            _http: &HttpClient,
+            _request: &MediaDriverRequest,
+        ) -> Result<MediaDriverResult, DriverError> {
+            Ok(MediaDriverResult::state(JobState::Succeeded))
+        }
+
+        async fn poll(
+            &self,
+            _http: &HttpClient,
+            _job: &RemoteJob,
+        ) -> Result<MediaDriverResult, DriverError> {
+            Ok(MediaDriverResult::state(JobState::Succeeded))
+        }
+    }
+
+    let make = |label: &str| {
+        Arc::new(DummyDriver {
+            descriptor: DriverDescriptor {
+                id: "openai-compatible".into(),
+                label: label.into(),
+                description: None,
+                categories: vec!["image".into()],
+                supports: BTreeMap::new(),
+                fields: vec![],
+                default_models: BTreeMap::new(),
+                supports_managed_voice: false,
+                inline_assets: false,
+            },
+        }) as Arc<dyn MediaDriver>
+    };
+
+    let mut reg = MediaDriverRegistry::with_builtins();
+    assert_eq!(reg.driver_version("openai-compatible"), Some(1));
+
+    let dup_err = reg.try_register(make("Duplicate")).unwrap_err();
+    assert!(matches!(dup_err, DriverError::Permanent { .. }));
+
+    // Replacement without strict version bump fails.
+    let same_ver = reg.replace_driver(make("SameVer"), 1).unwrap_err();
+    assert!(matches!(same_ver, DriverError::Permanent { .. }));
+
+    // Replacement with version bump succeeds and updates label & version.
+    assert_eq!(reg.replace_driver(make("ReplacedV2"), 2).unwrap(), 2);
+    assert_eq!(reg.driver_version("openai-compatible"), Some(2));
+    assert_eq!(
+        reg.get("openai-compatible").unwrap().descriptor().label,
+        "ReplacedV2"
+    );
+
+    // Reusing version 2 is rejected; bumping to 3 succeeds.
+    assert!(reg.replace_driver(make("StaleV2"), 2).is_err());
+    assert_eq!(reg.replace_driver(make("ReplacedV3"), 3).unwrap(), 3);
+}
+
+#[test]
+fn all_eight_builtin_drivers_declare_default_voice_and_audio_formats() {
+    for id in [
+        "custom",
+        "openai-compatible",
+        "openrouter",
+        "fal",
+        "replicate",
+        "dashscope",
+        "ark",
+        "minimax",
+    ] {
+        let desc = driver(id).descriptor();
+        assert!(
+            !desc.supported_audio_formats().is_empty(),
+            "driver `{id}` must declare supported audio formats"
+        );
+        assert!(
+            desc.supports_audio_format("mp3"),
+            "driver `{id}` should support mp3"
+        );
+        assert!(
+            !desc.supports_audio_format("invalid_fmt"),
+            "driver `{id}` must reject unsupported audio formats"
+        );
+        if !desc.supports_managed_voice {
+            assert!(
+                desc.default_voice().is_some(),
+                "preset speech driver `{id}` must declare default_voice"
+            );
+        }
+    }
+    assert_eq!(
+        driver("openrouter").descriptor().default_voice(),
+        Some("alloy")
+    );
+    assert_eq!(
+        driver("minimax").descriptor().default_voice(),
+        Some("male-qn-qingse")
+    );
+    assert!(!driver("ark").descriptor().supports_audio_format("flac"));
+}

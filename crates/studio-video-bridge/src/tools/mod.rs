@@ -116,9 +116,25 @@ mod tests {
         let props = &schema["properties"];
         assert_eq!(props["width"]["minimum"], 16);
         assert_eq!(props["height"]["type"], "integer");
-        assert_eq!(props["fps"]["exclusiveMinimum"], 0);
+        assert_eq!(props["fps"]["minimum"], 0.001);
+        assert!(props["fps"].get("exclusiveMinimum").is_none());
         assert_eq!(props["format"]["enum"], json!(["mp4", "mov", "webm"]));
         assert_eq!(props["codec"]["enum"].as_array().unwrap().len(), 5);
+
+        for def in tool_defs() {
+            os_studio_sdk::validate_tool_schema(&def.parameters_schema)
+                .unwrap_or_else(|err| panic!("schema for `{}` failed validation: {err}", def.name));
+            if matches!(
+                def.name.as_str(),
+                "vw_generate_image" | "vw_generate_video" | "vw_synthesize_voice"
+            ) {
+                assert_eq!(
+                    def.parameters_schema["properties"]["idempotency_key"]["type"], "string",
+                    "chargeable tool `{}` must expose optional idempotency_key",
+                    def.name
+                );
+            }
+        }
         let mut args = json!({"output_rel_path":"film.mov", "width":16.0, "height":32, "fps":23.976, "codec":"h264"});
         validate_call("vw_export_render", &args).unwrap();
         for (key, invalid) in [
