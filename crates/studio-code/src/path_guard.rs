@@ -235,9 +235,12 @@ impl FileParent {
                 }
                 dir = unsafe { fs::File::from_raw_fd(fd) };
             }
+            let leaf = rel
+                .file_name()
+                .ok_or_else(|| CodeError::InvalidArgument("expected a file path".into()))?;
             Ok(Self {
                 dir,
-                leaf: name(rel.file_name().unwrap())?,
+                leaf: name(leaf)?,
             })
         }
     }

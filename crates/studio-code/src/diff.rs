@@ -448,7 +448,10 @@ impl DiffEngine {
             ));
         }
         let (cwd, abs) = writable_path(repo_path, &literal)?;
-        let rel = crate::path_guard::to_posix(abs.strip_prefix(&cwd).unwrap());
+        let rel = crate::path_guard::to_posix(
+            abs.strip_prefix(&cwd)
+                .map_err(|_| CodeError::PathViolation("file outside workspace".into()))?,
+        );
         if rel.is_empty() || rel.starts_with(':') || abs.is_dir() {
             return Err(CodeError::InvalidArgument(
                 "revert requires one file".into(),

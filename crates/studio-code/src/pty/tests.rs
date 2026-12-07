@@ -168,3 +168,89 @@ fn truncation_cap_is_enforced() {
     assert_eq!(text, "abc");
     assert!(truncated);
 }
+
+#[test]
+fn spawn_and_kill_joins_threads_and_clears_live_sessions() {
+    let cwd = temp_cwd("spawn-kill");
+    let (program, flags) = default_shell();
+    #[cfg(windows)]
+    let script = "ping -n 30 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let script = "sleep 30";
+
+    let mut args = flags;
+    args.push(script.to_string());
+    let spec = PtySpawnSpec::new(program, &cwd)
+        .with_args(args)
+        .with_timeout(Duration::from_secs(30));
+
+    let runner = CommandPtyRunner::new();
+    let (session, rx) = runner.spawn(&spec).unwrap();
+    assert_eq!(runner.live_sessions(), 1);
+
+    runner.kill(&session.id).unwrap();
+    assert_eq!(runner.live_sessions(), 0);
+    assert_eq!(runner.kill(&session.id).unwrap_err().kind(), "not_found");
+
+    let (_out, _err, _code, timed_out) = drain_events(&rx, Duration::from_secs(2));
+    assert!(!timed_out);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn runner_drop_terminates_live_session_with_stdin_and_closes_stream() {
+    let cwd = temp_cwd("drop-join");
+    let (program, flags) = default_shell();
+    #[cfg(windows)]
+    let script = "ping -n 30 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let script = "sleep 30";
+
+    let mut args = flags;
+    args.push(script.to_string());
+    let spec = PtySpawnSpec::new(program, &cwd)
+        .with_args(args)
+        .with_stdin("hello stdin\n")
+        .with_timeout(Duration::from_secs(30));
+
+    let rx = {
+        let runner = CommandPtyRunner::new();
+        let (_session, rx) = runner.spawn(&spec).unwrap();
+        assert_eq!(runner.live_sessions(), 1);
+        rx
+        // Dropping `runner` terminates the live process and joins waiter/reader/stdin threads.
+    };
+
+    let (_out, _err, _code, timed_out) = drain_events(&rx, Duration::from_secs(2));
+    assert!(!timed_out);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn poisoned_cancellation_lock_returns_error_on_check_and_does_not_panic_on_cancel() {
+    let cancel = Arc::new(PtyCancellation::default());
+    let cloned = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        let _guard = cloned.0.lock().unwrap();
+        panic!("intentional poison");
+    });
+    assert!(handle.join().is_err());
+
+    let err = cancel.check().unwrap_err();
+    assert_eq!(err.kind(), "process_failed");
+    cancel.cancel();
+    assert_eq!(cancel.check().unwrap_err().kind(), "process_failed");
+}
+
+#[test]
+fn cancelled_token_rejects_run_cancellable_before_spawning() {
+    let cwd = temp_cwd("pre-cancel");
+    let cancel = PtyCancellation::default();
+    cancel.cancel();
+    let spec = PtySpawnSpec::new("meridian-unused", &cwd);
+    let err = CommandPtyRunner::new()
+        .run_cancellable(&spec, &cancel)
+        .unwrap_err();
+    assert_eq!(err.kind(), "process_failed");
+    let _ = std::fs::remove_dir_all(&cwd);
+}

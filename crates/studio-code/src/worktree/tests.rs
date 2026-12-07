@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::*;
 
 #[test]
@@ -94,5 +96,119 @@ fn user_visible_entries_skip_git_bookkeeping() {
         list_user_visible_entries(&base),
         vec!["README.md".to_string()]
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hidden_state_scanner_finds_vw_skips_git_and_honors_depth_and_entry_caps() {
+    let base = std::env::temp_dir().join(format!(
+        "meridian-hidden-edge-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    // Nested `.vw` inside depth <= 6 is discovered and sorted alongside `.meridian`.
+    std::fs::create_dir_all(base.join("sub/.vw")).unwrap();
+    std::fs::create_dir_all(base.join("a/.meridian")).unwrap();
+    // `.git` internals are ignored even if named `.meridian`.
+    std::fs::create_dir_all(base.join(".git/.meridian")).unwrap();
+    // Depth > 6 is not traversed (0=base, 1=d1, ..., 7=d7/.vw).
+    let deep = base.join("d1/d2/d3/d4/d5/d6/d7/.vw");
+    std::fs::create_dir_all(&deep).unwrap();
+
+    let found = scan_for_hidden_state(&base, 200);
+    assert_eq!(found.len(), 2, "found: {found:?}");
+    assert!(found[0].ends_with("a/.meridian"));
+    assert!(found[1].ends_with("sub/.vw"));
+
+    // Tiny max_entries cap bounds traversal without panicking.
+    let capped = scan_for_hidden_state(&base, 1);
+    assert!(capped.len() <= 1);
+
+    // Missing root returns empty cleanly.
+    assert!(scan_for_hidden_state(&base.join("does-not-exist"), 100).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn user_visible_entries_exclude_all_git_well_known_and_handle_missing_root() {
+    let base = std::env::temp_dir().join(format!(
+        "meridian-visible-edge-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    for name in [
+        ".git",
+        ".gitattributes",
+        ".gitignore",
+        ".gitmodules",
+        ".mailmap",
+        ".hgignore",
+    ] {
+        std::fs::write(base.join(name), b"").unwrap();
+    }
+    std::fs::write(base.join("Cargo.toml"), b"").unwrap();
+    assert_eq!(
+        list_user_visible_entries(&base),
+        vec!["Cargo.toml".to_string(), "src".to_string()]
+    );
+    assert!(list_user_visible_entries(&base.join("missing")).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn merge_and_check_merge_reject_invalid_targets_unknown_handles_and_unborn_worktrees() {
+    let base = std::env::temp_dir().join(format!(
+        "meridian-merge-edge-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let repo_dir = base.join("repo");
+    let wt_root = base.join("wt-root");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&wt_root).unwrap();
+
+    let git = crate::git::GitRunner::default();
+    git.run_ok(&repo_dir, ["init"]).unwrap();
+    let sup = WorktreeSupervisor::new(
+        git,
+        WorktreeConfig {
+            root: wt_root,
+            ..Default::default()
+        },
+    );
+
+    // Invalid target branches fail before touching git.
+    assert_eq!(
+        sup.merge("code:missing", "   ").unwrap_err().kind(),
+        "invalid_argument"
+    );
+    assert_eq!(
+        sup.merge("code:missing", "--no-ff").unwrap_err().kind(),
+        "invalid_argument"
+    );
+    assert_eq!(
+        sup.merge("code:missing", "main").unwrap_err().kind(),
+        "not_found"
+    );
+    assert_eq!(
+        sup.check_merge("code:missing", "main").unwrap_err().kind(),
+        "not_found"
+    );
+
+    // Unborn repository worktree cannot merge and rejects merging into itself.
+    let req = os_studio_sdk::PrepareWorkspaceReq {
+        workspace_id: "ws-edge".into(),
+        root_path: repo_dir.clone(),
+        thread_id: "thr-unborn".into(),
+        role_id: "architect".into(),
+    };
+    let handle = sup.prepare(&req).unwrap();
+    assert_eq!(
+        sup.merge(&handle.handle_id, "main").unwrap_err().kind(),
+        "conflict"
+    );
+
+    let _ = sup.release_all();
     let _ = std::fs::remove_dir_all(&base);
 }
