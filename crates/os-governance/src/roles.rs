@@ -171,6 +171,11 @@ fn scope_override(binding: &ScopeRoleBinding) -> Result<RoleOverride, OsError> {
 /// Balanced is the company default. At level two, higher priority wins and
 /// the account wins ties. An account also supplies its workspace and optional
 /// default tier. The returned source identifies the highest effective override.
+///
+/// # Errors
+/// Returns [`OsError::InvalidArgument`] for blank identifiers or invalid overrides,
+/// [`OsError::NotFound`] when the account, SOP method, or matching role profile is missing,
+/// or [`OsError::Storage`] when stored JSON is malformed or SQLite fails.
 pub fn resolve_role_binding(
     db: &OsDb,
     request: &RoleBindingRequest<'_>,
@@ -256,54 +261,7 @@ pub fn resolve_role_binding(
         apply(patch.clone(), RoleBindingLevel::Run)?;
     }
     let profile = if rows.profiles.is_empty() {
-        let is_employee_role = db
-            .with_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM employees WHERE role_id = ?1)",
-                    [role],
-                    |row| row.get::<_, bool>(0),
-                )?)
-            })
-            .map_err(OsError::from)?;
-        if !is_employee_role {
-            return Err(OsError::NotFound(format!(
-                "no profile for role {role}, profile_id {:?}, tier {:?}",
-                settings.profile_id, settings.tier
-            )));
-        }
-        let tier = settings
-            .tier
-            .clone()
-            .unwrap_or_else(|| "balanced".into())
-            .to_ascii_lowercase();
-        let expected_profile_id = format!("{role}:{tier}");
-        if settings
-            .profile_id
-            .as_ref()
-            .is_some_and(|id| id != &expected_profile_id)
-        {
-            return Err(OsError::NotFound(format!(
-                "no profile for role {role}, profile_id {:?}, tier {:?}",
-                settings.profile_id, settings.tier
-            )));
-        }
-        let (model, reasoning_effort, daily_token_cap) = match tier.as_str() {
-            "flagship" => ("gpt-5.4", "high", 1_000_000),
-            "budget" => ("gpt-5.4-mini", "low", 50_000),
-            _ => ("gpt-5.4-mini", "medium", 250_000),
-        };
-        os_db::RoleProfile {
-            profile_id: expected_profile_id,
-            role_id: role.to_owned(),
-            tier,
-            name: format!("{role} / fallback"),
-            pool_endpoint_id: None,
-            model: Some(model.to_owned()),
-            reasoning_effort: Some(reasoning_effort.to_owned()),
-            daily_token_cap: Some(daily_token_cap),
-            created_at: 0,
-            updated_at: 0,
-        }
+        resolve_dynamic_employee_fallback_profile(db, role, &settings)?
     } else {
         rows.profiles
             .into_iter()
@@ -333,5 +291,74 @@ pub fn resolve_role_binding(
         model: settings.model.or(profile.model),
         reasoning_effort: settings.reasoning_effort.or(profile.reasoning_effort),
         daily_token_cap: settings.daily_token_cap.or(profile.daily_token_cap),
+    })
+}
+
+fn missing_profile_error(role: &str, settings: &RoleOverride) -> OsError {
+    OsError::NotFound(format!(
+        "no profile for role {role}, profile_id {:?}, tier {:?}",
+        settings.profile_id, settings.tier
+    ))
+}
+
+fn resolve_dynamic_employee_fallback_profile(
+    db: &OsDb,
+    role: &str,
+    settings: &RoleOverride,
+) -> Result<os_db::RoleProfile, OsError> {
+    let is_employee_role = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM employees WHERE role_id = ?1)",
+                [role],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .map_err(OsError::from)?;
+    if !is_employee_role {
+        return Err(missing_profile_error(role, settings));
+    }
+
+    let tier = match (&settings.tier, &settings.profile_id) {
+        (Some(tier), _) => tier.to_ascii_lowercase(),
+        (None, Some(profile_id)) => {
+            let Some(suffix) = profile_id
+                .strip_prefix(role)
+                .and_then(|rest| rest.strip_prefix(':'))
+            else {
+                return Err(missing_profile_error(role, settings));
+            };
+            suffix.to_ascii_lowercase()
+        }
+        (None, None) => "balanced".to_owned(),
+    };
+
+    let (model, reasoning_effort, daily_token_cap) = match tier.as_str() {
+        "flagship" => ("gpt-5.4", "high", 1_000_000),
+        "balanced" => ("gpt-5.4-mini", "medium", 250_000),
+        "budget" => ("gpt-5.4-mini", "low", 50_000),
+        _ => return Err(missing_profile_error(role, settings)),
+    };
+
+    let expected_profile_id = format!("{role}:{tier}");
+    if settings
+        .profile_id
+        .as_ref()
+        .is_some_and(|id| id != &expected_profile_id)
+    {
+        return Err(missing_profile_error(role, settings));
+    }
+
+    Ok(os_db::RoleProfile {
+        profile_id: expected_profile_id,
+        role_id: role.to_owned(),
+        tier,
+        name: format!("{role} / fallback"),
+        pool_endpoint_id: None,
+        model: Some(model.to_owned()),
+        reasoning_effort: Some(reasoning_effort.to_owned()),
+        daily_token_cap: Some(daily_token_cap),
+        created_at: 0,
+        updated_at: 0,
     })
 }
