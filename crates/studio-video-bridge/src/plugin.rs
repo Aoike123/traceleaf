@@ -113,6 +113,15 @@ impl VideoStudioBridge {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_asset_downloader(
+        mut self,
+        downloader: Arc<dyn crate::media_gen::AssetDownloader>,
+    ) -> Self {
+        self.media_gen.asset_downloader = Some(downloader);
+        self
+    }
+
     /// Performs a non-billable HTTP readiness probe against a configured media driver endpoint.
     pub async fn probe_media_endpoint(
         &self,
@@ -296,7 +305,13 @@ impl VideoStudioBridge {
             ToolKind::Render => {
                 return self
                     .jobs
-                    .export(&self.config, &self.render_gate, ctx, &call.arguments)
+                    .export(
+                        &self.config,
+                        &self.render_gate,
+                        &self.roots,
+                        ctx,
+                        &call.arguments,
+                    )
                     .await;
             }
             ToolKind::MediaGen => {

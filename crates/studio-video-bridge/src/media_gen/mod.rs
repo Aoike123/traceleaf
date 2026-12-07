@@ -7,5 +7,7 @@ mod request;
 mod voice;
 
 pub(crate) use dispatch::execute_media_tool;
+#[cfg(test)]
+pub(crate) use driver::AssetDownloader;
 pub(crate) use driver::{MediaGenContext, probe_media_endpoint};
 pub use voice::{VoiceAssetResolver, VoiceAssetSample};

@@ -1,9 +1,14 @@
 //! One NDJSON request and one terminal response per Remotion process.
 
 use std::{
-    fs, io,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,6 +31,102 @@ use crate::{
 
 const MAX_RUNNER_PIPE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Terminal commit state shared between [`RenderJobs`] and [`ProcessRenderRunner`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderCommitOutcome {
+    Pending,
+    Committed,
+    Cancelled,
+}
+
+/// Synchronizes cancellation with the atomic replace commit point of a render export.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct RenderCommitGate {
+    state: Arc<Mutex<RenderCommitOutcome>>,
+}
+
+impl Default for RenderCommitGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderCommitGate {
+    /// Creates a new commit gate in [`RenderCommitOutcome::Pending`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RenderCommitOutcome::Pending)),
+        }
+    }
+
+    /// Returns the current commit adjudication state.
+    #[must_use]
+    pub fn state(&self) -> RenderCommitOutcome {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Transitions [`RenderCommitOutcome::Pending`] to [`RenderCommitOutcome::Cancelled`].
+    ///
+    /// If the atomic replace already committed, preserves [`RenderCommitOutcome::Committed`].
+    pub fn try_cancel(&self) -> RenderCommitOutcome {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == RenderCommitOutcome::Pending {
+            *guard = RenderCommitOutcome::Cancelled;
+        }
+        *guard
+    }
+
+    /// Executes `op` under the commit lock unless already cancelled.
+    pub fn try_commit<T, E>(
+        &self,
+        cancel: &CancellationToken,
+        op: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, String>
+    where
+        E: std::fmt::Display,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == RenderCommitOutcome::Cancelled || cancel.is_cancelled() {
+            *guard = RenderCommitOutcome::Cancelled;
+            return Err("render cancelled".into());
+        }
+        let value = op().map_err(|err| err.to_string())?;
+        *guard = RenderCommitOutcome::Committed;
+        Ok(value)
+    }
+
+    /// Adjudicates a completed non-process runner when no explicit rename commit hook ran.
+    pub fn mark_committed_if_not_cancelled(
+        &self,
+        cancel: &CancellationToken,
+    ) -> RenderCommitOutcome {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == RenderCommitOutcome::Pending {
+            if cancel.is_cancelled() {
+                *guard = RenderCommitOutcome::Cancelled;
+            } else {
+                *guard = RenderCommitOutcome::Committed;
+            }
+        }
+        *guard
+    }
+}
+
 /// Injectable execution seam: production uses [`ProcessRenderRunner`], tests
 /// can supply a deterministic runner without spawning Node.
 #[async_trait]
@@ -33,6 +134,23 @@ pub trait RenderRunner: Send + Sync {
     /// Renders one job and returns the published absolute output path.
     async fn run(&self, spec: &RenderJobSpec, cancel: &CancellationToken)
     -> Result<String, String>;
+
+    /// Executes one job while adjudicating cancellation vs completion at the atomic replace point.
+    #[doc(hidden)]
+    async fn run_with_commit_gate(
+        &self,
+        spec: &RenderJobSpec,
+        cancel: &CancellationToken,
+        commit_gate: &RenderCommitGate,
+    ) -> Result<String, String> {
+        let result = self.run(spec, cancel).await;
+        if result.is_ok()
+            && commit_gate.mark_committed_if_not_cancelled(cancel) == RenderCommitOutcome::Cancelled
+        {
+            return Err("render cancelled".into());
+        }
+        result
+    }
 }
 
 /// Production runner: one `node remotion-runner.ts` process per job.
@@ -53,7 +171,16 @@ impl RenderRunner for ProcessRenderRunner {
         spec: &RenderJobSpec,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
-        run_process(&self.config, spec, cancel).await
+        run_process(&self.config, spec, cancel, None).await
+    }
+
+    async fn run_with_commit_gate(
+        &self,
+        spec: &RenderJobSpec,
+        cancel: &CancellationToken,
+        commit_gate: &RenderCommitGate,
+    ) -> Result<String, String> {
+        run_process(&self.config, spec, cancel, Some(commit_gate)).await
     }
 }
 
@@ -287,9 +414,89 @@ fn validate_staging(path: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn sync_parent_dir_best_effort(parent: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        match File::open(parent) {
+            Ok(dir) => match dir.sync_all() {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+                Err(err) => Err(err),
+            },
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn create_exclusive_temp_file(parent: &Path, target_name: &str) -> io::Result<(PathBuf, File)> {
+    static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let seq = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{target_name}.{}.{seq}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn atomic_replace_over_target(temp: &Path, target: &Path, parent: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for delay in [10, 20, 40] {
+            match fs::rename(temp, target) {
+                Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 170)) => {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                result => {
+                    result?;
+                    return sync_parent_dir_best_effort(parent);
+                }
+            }
+        }
+    }
+    fs::rename(temp, target)?;
+    sync_parent_dir_best_effort(parent)
+}
+
+fn copy_verified_staging(staging: &Path, temp_file: &mut File) -> io::Result<()> {
+    let mut src = OpenOptions::new().read(true).open(staging)?;
+    let meta = src.metadata()?;
+    if !meta.is_file() || os_core::path_guard::is_reparse_or_symlink(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staging source is not a regular file",
+        ));
+    }
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        temp_file.write_all(&buf[..n])?;
+    }
+    Ok(())
+}
+
 /// Publishes a verified staging file to the workspace target. Renames when the
-/// filesystem allows it; otherwise copies beside the target and replaces it.
-fn publish_staging(root: &Path, staging: &Path, rel: &str) -> Result<String, String> {
+/// filesystem allows it; otherwise copies into an exclusive same-parent temp file
+/// and atomically replaces the target without deleting any prior deliverable first.
+pub(crate) fn publish_staging_with_hooks(
+    root: &Path,
+    staging: &Path,
+    rel: &str,
+    cancel: Option<&CancellationToken>,
+    commit_gate: Option<&RenderCommitGate>,
+    force_cross_volume: bool,
+    copy_fn: impl FnOnce(&Path, &mut File) -> io::Result<()>,
+) -> Result<String, String> {
     validate_staging(staging, rel)?;
     let fresh = resolve_safe_workspace_path(root, rel).map_err(|e| e.to_string())?;
     let target = fresh.abs_path;
@@ -301,38 +508,99 @@ fn publish_staging(root: &Path, staging: &Path, rel: &str) -> Result<String, Str
     let target = os_core::path_guard::assert_within_root(root, rel)
         .map_err(|e| format!("render output escaped workspace root: {e}"))?;
 
-    if fs::rename(staging, &target).is_ok() {
-        return Ok(target.to_string_lossy().into_owned());
+    let is_cancelled = || {
+        cancel.is_some_and(CancellationToken::is_cancelled)
+            || commit_gate.is_some_and(|g| g.state() == RenderCommitOutcome::Cancelled)
+    };
+    if is_cancelled() {
+        return Err("render cancelled".into());
     }
 
-    // Windows refuses to rename over an existing file, and a staging directory
-    // may live on another volume. Copy beside the target first so the existing
-    // artifact survives a failed copy, then replace it atomically.
+    if !force_cross_volume {
+        let same_vol_result = if let Some(gate) = commit_gate {
+            let token = cancel.cloned().unwrap_or_default();
+            gate.try_commit(&token, || {
+                fs::rename(staging, &target)?;
+                sync_parent_dir_best_effort(parent)
+            })
+        } else {
+            fs::rename(staging, &target)
+                .and_then(|()| sync_parent_dir_best_effort(parent))
+                .map_err(|e| e.to_string())
+        };
+        if same_vol_result.is_ok() {
+            return Ok(target.to_string_lossy().into_owned());
+        }
+        if is_cancelled() {
+            return Err("render cancelled".into());
+        }
+    }
+
+    // Cross-volume fallback: create exclusive temp file beside target, copy + sync_all,
+    // then atomically replace over target WITHOUT deleting the existing deliverable beforehand.
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "render.mp4".into());
-    let temp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&temp);
-    let copied = fs::copy(staging, &temp).and_then(|_| {
-        fs::File::open(&temp)?.sync_all()?;
-        if target.exists() {
-            fs::remove_file(&target)?;
-        }
-        fs::rename(&temp, &target)
+    let (temp, mut temp_file) = create_exclusive_temp_file(parent, &name)
+        .map_err(|e| format!("cannot create exclusive publish temp file: {e}"))?;
+
+    let prepared = copy_fn(staging, &mut temp_file).and_then(|()| {
+        temp_file.flush()?;
+        temp_file.sync_all()
     });
-    if let Err(error) = copied {
+    drop(temp_file);
+    if let Err(error) = prepared {
         let _ = fs::remove_file(&temp);
         return Err(format!("cannot publish render output: {error}"));
     }
+
+    let replaced = if let Some(gate) = commit_gate {
+        let token = cancel.cloned().unwrap_or_default();
+        gate.try_commit(&token, || {
+            atomic_replace_over_target(&temp, &target, parent)
+        })
+    } else if is_cancelled() {
+        Err("render cancelled".into())
+    } else {
+        atomic_replace_over_target(&temp, &target, parent).map_err(|e| e.to_string())
+    };
+
+    if let Err(error) = replaced {
+        let _ = fs::remove_file(&temp);
+        if is_cancelled() {
+            return Err("render cancelled".into());
+        }
+        return Err(format!("cannot publish render output: {error}"));
+    }
+
     let _ = fs::remove_file(staging);
     Ok(target.to_string_lossy().into_owned())
+}
+
+fn publish_staging(
+    root: &Path,
+    staging: &Path,
+    rel: &str,
+    cancel: &CancellationToken,
+    commit_gate: Option<&RenderCommitGate>,
+) -> Result<String, String> {
+    publish_staging_with_hooks(
+        root,
+        staging,
+        rel,
+        Some(cancel),
+        commit_gate,
+        false,
+        copy_verified_staging,
+    )
 }
 
 async fn run_process(
     config: &VideoWorkerConfig,
     spec: &RenderJobSpec,
     cancel: &CancellationToken,
+    commit_gate: Option<&RenderCommitGate>,
 ) -> Result<String, String> {
     if cancel.is_cancelled() {
         return Err("render cancelled on shutdown".into());
@@ -489,14 +757,13 @@ async fn run_process(
         ));
     }
 
-    if cancel.is_cancelled() {
-        return Err("render cancelled".into());
-    }
     if spec.staging_output_path.is_some() {
         let published = publish_staging(
             Path::new(&spec.root_path),
             render_path,
             &spec.output_rel_path,
+            cancel,
+            commit_gate,
         )?;
         drop(staging_guard);
         Ok(published)
@@ -506,8 +773,16 @@ async fn run_process(
             spec.output_rel_path
         ))
     } else {
+        let ok = if let Some(gate) = commit_gate {
+            gate.try_commit(cancel, || Ok::<(), String>(()))
+                .map(|()| output.clone())
+        } else if cancel.is_cancelled() {
+            Err("render cancelled".into())
+        } else {
+            Ok(output)
+        }?;
         drop(staging_guard);
-        Ok(output)
+        Ok(ok)
     }
 }
 

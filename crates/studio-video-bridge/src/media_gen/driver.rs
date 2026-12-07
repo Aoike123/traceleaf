@@ -3,10 +3,24 @@ use std::sync::Arc;
 use os_pool::{EndpointKind, ManagedPoolRouter};
 use os_studio_sdk::StudioError;
 use os_telemetry::TelemetryStore;
+#[cfg(test)]
+use studio_video_drivers::DriverError;
 use studio_video_drivers::{Credentials, HttpClient, HttpConfig, Operation, driver_by_id};
 use zeroize::Zeroizing;
 
 use super::voice::VoiceAssetResolver;
+
+/// Test-only hook for exercising asset download behavior against local test doubles
+/// without relaxing [`os_core::net::OutboundPolicy::AssetCdnDownload`] in production.
+#[cfg(test)]
+#[async_trait::async_trait]
+pub(crate) trait AssetDownloader: Send + Sync {
+    async fn download(
+        &self,
+        url: &str,
+        config: &HttpConfig,
+    ) -> Result<(Option<String>, Vec<u8>), DriverError>;
+}
 
 /// Host runtime collaborators for `ToolKind::MediaGen`.
 #[derive(Clone, Default)]
@@ -15,6 +29,8 @@ pub(crate) struct MediaGenContext {
     pub telemetry: Option<Arc<dyn TelemetryStore>>,
     pub voice_resolver: Option<Arc<dyn VoiceAssetResolver>>,
     pub http_config: HttpConfig,
+    #[cfg(test)]
+    pub asset_downloader: Option<Arc<dyn AssetDownloader>>,
 }
 
 /// Canonicalizes legacy or UI driver identifiers to `studio-video-drivers` IDs.
@@ -84,8 +100,13 @@ pub(super) fn resolve_candidate_pools(
 
     if !preferred.is_empty() {
         Ok(preferred)
-    } else if !fallback.is_empty() {
+    } else if wanted_driver.is_none() && !fallback.is_empty() {
         Ok(fallback)
+    } else if wanted_driver.is_some() {
+        Err(StudioError::Validation(format!(
+            "no enabled MediaDriver endpoint configured for requested driver `{}`",
+            requested_driver.unwrap_or_default()
+        )))
     } else {
         Ok(vec!["pool_media_default".to_string()])
     }

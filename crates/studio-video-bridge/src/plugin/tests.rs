@@ -242,7 +242,9 @@ async fn export_writes_targets_only_after_completion() {
 
     let calls = runner.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    let staging_dir = bridge.config.data_dir.join("render-staging");
+    let staging_dir = studio_video::tools::resolve_canonical_path(&bridge.config.data_dir)
+        .unwrap()
+        .join("render-staging");
     for spec in calls.iter() {
         assert_eq!(
             spec.protocol_version,
@@ -259,9 +261,23 @@ async fn export_writes_targets_only_after_completion() {
                 (spec.format.as_deref(), spec.codec.as_deref()),
                 (Some("webm"), Some("vp8"))
             );
+            assert_eq!(
+                staging
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str()),
+                Some("waited_job")
+            );
             assert!(staging.ends_with("waited_job.tmp.webm"));
         } else {
             assert_eq!((spec.width, spec.height, spec.fps), (None, None, None));
+            assert_eq!(
+                staging
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str()),
+                Some("queued_job")
+            );
             assert!(staging.ends_with("queued_job.tmp.mp4"));
         }
         assert!(!staging.starts_with(&root));
@@ -651,6 +667,83 @@ where
     (format!("http://127.0.0.1:{}", addr.port()), task)
 }
 
+struct LocalTestAssetDownloader {
+    expected_prefix: String,
+}
+
+#[async_trait]
+impl crate::media_gen::AssetDownloader for LocalTestAssetDownloader {
+    async fn download(
+        &self,
+        url: &str,
+        _config: &studio_video_drivers::HttpConfig,
+    ) -> Result<(Option<String>, Vec<u8>), studio_video_drivers::DriverError> {
+        use studio_video_drivers::DriverError;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Some(rest) = url.strip_prefix(&self.expected_prefix) else {
+            return Err(DriverError::Permanent {
+                message: "unexpected asset URL host in test downloader".into(),
+            });
+        };
+        let authority = self
+            .expected_prefix
+            .strip_prefix("http://")
+            .ok_or_else(|| DriverError::Permanent {
+                message: "invalid prefix".into(),
+            })?;
+        let mut stream = tokio::net::TcpStream::connect(authority)
+            .await
+            .map_err(|e| DriverError::Ambiguous {
+                message: format!("connect failed: {e}"),
+                remote_job_id: None,
+                after_write: false,
+            })?;
+        let path = if rest.is_empty() { "/" } else { rest };
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| DriverError::Ambiguous {
+                message: format!("write failed: {e}"),
+                remote_job_id: None,
+                after_write: false,
+            })?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| DriverError::Ambiguous {
+                message: format!("read failed: {e}"),
+                remote_job_id: None,
+                after_write: false,
+            })?;
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| DriverError::Ambiguous {
+                message: "malformed HTTP response".into(),
+                remote_job_id: None,
+                after_write: false,
+            })?;
+        let header = String::from_utf8_lossy(&raw[..sep]);
+        let status: u16 = header
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500);
+        if !(200..300).contains(&status) {
+            return Err(DriverError::Ambiguous {
+                message: format!("asset download returned HTTP {status}"),
+                remote_job_id: None,
+                after_write: false,
+            });
+        }
+        let body = raw[sep + 4..].to_vec();
+        Ok((None, body))
+    }
+}
+
 #[tokio::test]
 async fn vw_generate_image_downloads_url_atomically_and_records_telemetry() {
     let base_holder = Arc::new(Mutex::new(String::new()));
@@ -684,7 +777,7 @@ async fn vw_generate_image_downloads_url_atomically_and_records_telemetry() {
             pool_id: "pool_media_image".into(),
             endpoint_kind: os_pool::EndpointKind::MediaDriver {
                 driver_id: "openai-compatible".into(),
-                base_url: Some(base_url),
+                base_url: Some(base_url.clone()),
             },
             credential_ref: "cred-media".into(),
             models: vec!["gpt-image-1".into()],
@@ -697,8 +790,11 @@ async fn vw_generate_image_downloads_url_atomically_and_records_telemetry() {
     let bridge = VideoStudioBridge::new(config(1))
         .with_pool_router(router)
         .with_telemetry_store(telemetry.clone())
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
         .with_http_config(studio_video_drivers::HttpConfig {
-            allow_private_http: true,
+            allow_local_test_endpoint: true,
             ..Default::default()
         });
 
@@ -781,7 +877,7 @@ async fn vw_synthesize_voice_uses_managed_timbre_real_wav_duration_and_atomic_vo
         .with_telemetry_store(telemetry.clone())
         .with_voice_resolver(resolver)
         .with_http_config(studio_video_drivers::HttpConfig {
-            allow_private_http: true,
+            allow_local_test_endpoint: true,
             ..Default::default()
         });
 
@@ -936,7 +1032,7 @@ async fn vw_generate_video_polls_downloads_remote_url_and_records_telemetry() {
                 pool_id: "pool_media_video".into(),
                 endpoint_kind: os_pool::EndpointKind::MediaDriver {
                     driver_id: "openai-compatible".into(),
-                    base_url: Some(base_url),
+                    base_url: Some(base_url.clone()),
                 },
                 credential_ref: "cred-video".into(),
                 models: vec!["sora-2".into()],
@@ -951,8 +1047,11 @@ async fn vw_generate_video_polls_downloads_remote_url_and_records_telemetry() {
     let bridge = VideoStudioBridge::new(config(1))
         .with_pool_router(router)
         .with_telemetry_store(telemetry.clone())
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
         .with_http_config(studio_video_drivers::HttpConfig {
-            allow_private_http: true,
+            allow_local_test_endpoint: true,
             poll_interval: Duration::from_millis(5),
             ..Default::default()
         });
@@ -1057,7 +1156,7 @@ async fn vw_synthesize_voice_supports_mp3_and_preflight_blocks_missing_sentence(
         .with_telemetry_store(telemetry)
         .with_voice_resolver(resolver)
         .with_http_config(studio_video_drivers::HttpConfig {
-            allow_private_http: true,
+            allow_local_test_endpoint: true,
             ..Default::default()
         });
 
@@ -1175,7 +1274,7 @@ async fn vw_generate_image_fails_closed_on_ambiguous_download_bound_to_thread() 
                 pool_id: "pool_media_ambig".into(),
                 endpoint_kind: os_pool::EndpointKind::MediaDriver {
                     driver_id: "openai-compatible".into(),
-                    base_url: Some(base_url),
+                    base_url: Some(base_url.clone()),
                 },
                 credential_ref: "cred-media".into(),
                 models: vec!["gpt-image-1".into()],
@@ -1190,8 +1289,11 @@ async fn vw_generate_image_fails_closed_on_ambiguous_download_bound_to_thread() 
     let bridge = VideoStudioBridge::new(config(1))
         .with_pool_router(router.clone())
         .with_telemetry_store(telemetry.clone())
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
         .with_http_config(studio_video_drivers::HttpConfig {
-            allow_private_http: true,
+            allow_local_test_endpoint: true,
             ..Default::default()
         });
 
@@ -1260,4 +1362,879 @@ async fn vw_generate_image_fails_closed_on_ambiguous_download_bound_to_thread() 
 
     server_task.abort();
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn mixed_pool_driver_mismatch_rejects_before_credentials_with_zero_http() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, _path| {
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        (200, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-fal".into(),
+            pool_id: "pool_a".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "fal".into(),
+                base_url: None,
+            },
+            credential_ref: "sec-A".into(),
+            models: vec![],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+        os_pool::PoolEndpoint {
+            id: "ep-oai".into(),
+            pool_id: "pool_b".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "sec-B".into(),
+            models: vec![],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]));
+    let telemetry = Arc::new(MockTelemetryStore::default());
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(telemetry.clone())
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    // Explicit pool_a (driver=fal) + caller driver_id=replicate MUST reject with zero HTTP calls.
+    let mismatch_explicit = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "drv-mismatch-1".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "heron",
+                    "output_rel_path": "assets/heron.png",
+                    "pool_id": "pool_a",
+                    "driver_id": "replicate"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!mismatch_explicit.ok);
+    let err1 = mismatch_explicit.content[0]["error"].as_str().unwrap();
+    assert!(err1.contains("does not match"), "{err1}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(telemetry.media_jobs.lock().unwrap().is_empty());
+
+    // Explicit pool_b (openai-compatible with local mock server) + caller driver_id=replicate MUST reject with zero HTTP calls.
+    let mismatch_local = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "drv-mismatch-2".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "heron",
+                    "output_rel_path": "assets/heron.png",
+                    "pool_id": "pool_b",
+                    "driver_id": "replicate"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!mismatch_local.ok);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Unspecified pool + requested driver_id=replicate (not present) MUST NOT fall back to pool_a/pool_b.
+    let missing_drv = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "drv-missing".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "heron",
+                    "output_rel_path": "assets/heron.png",
+                    "driver_id": "replicate"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!missing_drv.ok);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn media_cdn_download_blocks_loopback_and_link_local_before_tcp_connect() {
+    use std::sync::atomic::AtomicUsize;
+
+    let canary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let canary_addr = canary_listener.local_addr().unwrap();
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let canary_hits_srv = canary_hits.clone();
+    let canary_server = tokio::spawn(async move {
+        while let Ok((_stream, _)) = canary_listener.accept().await {
+            canary_hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let target_url = Arc::new(Mutex::new(format!(
+        "http://127.0.0.1:{}/ssrf.png",
+        canary_addr.port()
+    )));
+    let target_url_srv = target_url.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        if path.ends_with("/images/generations") {
+            let url = target_url_srv.lock().unwrap().clone();
+            let payload = json!({
+                "id": "img_ssrf",
+                "data": [{ "url": url }]
+            });
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&payload).unwrap(),
+            );
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+
+    let telemetry = Arc::new(RecordingSqliteTelemetryStore::open_in_memory());
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-ssrf".into(),
+                pool_id: "pool_ssrf".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "openai-compatible".into(),
+                    base_url: Some(base_url),
+                },
+                credential_ref: "cred".into(),
+                models: vec!["gpt-image-1".into()],
+                weight: 100,
+                max_concurrency: 1,
+                enabled: true,
+            }],
+            telemetry.sqlite.db().clone(),
+        )
+        .unwrap(),
+    );
+    // No test asset_downloader: exercises production HttpClient::download_asset_url with AssetCdnDownload.
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(telemetry)
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let blocked_loopback = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "ssrf-1".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "loopback ssrf",
+                    "output_rel_path": "assets/a.png",
+                    "model": "gpt-image-1"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!blocked_loopback.ok);
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert!(router.resolve_ambiguous(&alerts[0].job_id));
+
+    *target_url.lock().unwrap() = "http://169.254.169.254/latest/meta-data".to_string();
+    let blocked_meta = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "ssrf-2".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "metadata ssrf",
+                    "output_rel_path": "assets/b.png",
+                    "model": "gpt-image-1"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!blocked_meta.ok);
+    let err = blocked_meta.content[0]["error"].as_str().unwrap();
+    assert!(err.contains("insecure") || err.contains("blocked"), "{err}");
+
+    canary_server.abort();
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn accepted_remote_job_resumes_wait_and_download_without_resubmitting() {
+    use std::sync::atomic::AtomicUsize;
+
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let submit_count_srv = submit_count.clone();
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let poll_count_srv = poll_count.clone();
+    let fail_download = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_download_srv = fail_download.clone();
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_srv = base_holder.clone();
+    let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom-recovered".to_vec();
+    let mp4_srv = mp4_bytes.clone();
+
+    let (base_url, server_task) = spawn_http_double(move |method, path| {
+        if method == "POST" && path.ends_with("/videos") {
+            submit_count_srv.fetch_add(1, Ordering::SeqCst);
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({ "id": "vid_rec_1", "status": "queued" })).unwrap(),
+            );
+        }
+        if method == "GET" && path.ends_with("/videos/vid_rec_1") {
+            poll_count_srv.fetch_add(1, Ordering::SeqCst);
+            let base = base_holder_srv.lock().unwrap().clone();
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({
+                    "id": "vid_rec_1",
+                    "status": "completed",
+                    "url": format!("{base}/assets/recovered.mp4")
+                }))
+                .unwrap(),
+            );
+        }
+        if method == "GET" && path == "/assets/recovered.mp4" {
+            if fail_download_srv.load(Ordering::SeqCst) {
+                return (500, "text/plain", b"transient cdn error".to_vec());
+            }
+            return (200, "video/mp4", mp4_srv.clone());
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let ep = os_pool::PoolEndpoint {
+        id: "ep-rec".into(),
+        pool_id: "pool_rec".into(),
+        endpoint_kind: os_pool::EndpointKind::MediaDriver {
+            driver_id: "openai-compatible".into(),
+            base_url: Some(base_url.clone()),
+        },
+        credential_ref: "cred-rec".into(),
+        models: vec!["sora-2".into()],
+        weight: 100,
+        max_concurrency: 1,
+        enabled: true,
+    };
+    let router =
+        Arc::new(os_pool::ManagedPoolRouter::with_db(vec![ep.clone()], db.clone()).unwrap());
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(telemetry.clone())
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url.clone(),
+        }))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let args = json!({
+        "prompt": "recovering harbor clip",
+        "output_rel_path": "clips/recovered.mp4",
+        "model": "sora-2"
+    });
+
+    // Attempt 1: submit returns remote_job_id, download fails -> ambiguous, submit_count == 1.
+    let first = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "rec-1".into(),
+                name: "vw_generate_video".into(),
+                arguments: args.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!first.ok);
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert!(router.resolve_ambiguous(&alerts[0].job_id));
+
+    // Reopen DB & router; allow download to succeed -> recovery resumes wait+download with submit_count == 1!
+    fail_download.store(false, Ordering::SeqCst);
+    drop((bridge, router, telemetry, db));
+
+    let telemetry2 = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db2 = telemetry2.db().clone();
+    let router2 = Arc::new(os_pool::ManagedPoolRouter::with_db(vec![ep], db2).unwrap());
+    let bridge2 = VideoStudioBridge::new(config(1))
+        .with_pool_router(router2)
+        .with_telemetry_store(telemetry2)
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+
+    let recovered = bridge2
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "rec-2".into(),
+                name: "vw_generate_video".into(),
+                arguments: args,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(recovered.ok, "{:?}", recovered.content);
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(poll_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fs::read(root.join("clips/recovered.mp4")).unwrap(),
+        mp4_bytes
+    );
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn deleted_endpoint_persists_ambiguous_across_router_reopen() {
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    let ep_primary = os_pool::PoolEndpoint {
+        id: "ep-del-1".into(),
+        pool_id: "pool_del".into(),
+        endpoint_kind: os_pool::EndpointKind::MediaDriver {
+            driver_id: "openai-compatible".into(),
+            base_url: Some("http://127.0.0.1:9".into()),
+        },
+        credential_ref: "cred-del".into(),
+        models: vec!["gpt-image-1".into()],
+        weight: 100,
+        max_concurrency: 1,
+        enabled: true,
+    };
+    let ep_backup = os_pool::PoolEndpoint {
+        id: "ep-del-2".into(),
+        ..ep_primary.clone()
+    };
+
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![ep_primary.clone(), ep_backup.clone()],
+            db.clone(),
+        )
+        .unwrap(),
+    );
+
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_srv = base_holder.clone();
+    let router_for_srv = router.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        if path.ends_with("/images/generations") {
+            // Simulate operator removing the endpoint while submit is in flight!
+            router_for_srv.remove_endpoint("ep-del-1");
+            let base = base_holder_srv.lock().unwrap().clone();
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({
+                    "id": "img_deleted_ep",
+                    "data": [{ "url": format!("{base}/assets/missing.png") }]
+                }))
+                .unwrap(),
+            );
+        }
+        (500, "text/plain", b"broken".to_vec())
+    })
+    .await;
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let mut ep_live = ep_primary;
+    ep_live.endpoint_kind = os_pool::EndpointKind::MediaDriver {
+        driver_id: "openai-compatible".into(),
+        base_url: Some(base_url.clone()),
+    };
+    router.upsert_endpoint(ep_live);
+
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(telemetry)
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let res = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "del-ep".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "deleted endpoint test",
+                    "output_rel_path": "assets/del.png",
+                    "pool_id": "pool_del",
+                    "model": "gpt-image-1"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!res.ok);
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    let job_id = alerts[0].job_id.clone();
+    assert!(router.is_job_fail_closed(&job_id));
+    drop((bridge, router, db));
+
+    let telemetry2 = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let reopened =
+        os_pool::ManagedPoolRouter::with_db(vec![ep_backup], telemetry2.db().clone()).unwrap();
+    assert!(reopened.is_job_fail_closed(&job_id));
+    assert!(reopened.is_pool_fail_closed("pool_del"));
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn tts_rejects_alias_paths_pre_http_and_stale_rev_mid_flight_and_uses_capability() {
+    use std::sync::atomic::AtomicUsize;
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let voice_file = root.join("script.voice.json");
+    let wav = minimal_pcm_wav(16_000, 4_000);
+    let wav_srv = wav.clone();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let mutate_on_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mutate_srv = mutate_on_hit.clone();
+    let voice_file_srv = voice_file.clone();
+
+    let (base_url, server_task) = spawn_http_double(move |_method, path| {
+        if path.ends_with("/audio/speech") {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            if mutate_srv.load(Ordering::SeqCst) {
+                let current = fs::read_to_string(&voice_file_srv).unwrap();
+                let mutated = current.replace("Line one.", "Line one edited mid-flight.");
+                fs::write(&voice_file_srv, mutated).unwrap();
+            }
+            return (200, "audio/wav", wav_srv.clone());
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+
+    // OpenRouter uses PresetVoice capability (no VoiceAssetResolver needed, no hardcoded string branching).
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-or-tts".into(),
+            pool_id: "pool_or_tts".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openrouter".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred-or".into(),
+            models: vec!["openai/gpt-4o-mini-tts".into()],
+            weight: 100,
+            max_concurrency: 1,
+            enabled: true,
+        },
+    ]));
+    let telemetry = Arc::new(MockTelemetryStore::default());
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(telemetry)
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let voice_doc = json!({
+        "version": 1,
+        "title": "TTS Guards",
+        "voice": Value::Null,
+        "sentences": [{ "id": "s1", "text": "Line one.", "state": "empty" }],
+        "audio": Value::Null,
+        "updatedAt": "2026-12-07T00:00:00Z"
+    });
+    fs::write(
+        &voice_file,
+        serde_json::to_string_pretty(&voice_doc).unwrap(),
+    )
+    .unwrap();
+
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    // 1. Same path & alias rejection MUST happen BEFORE billing/HTTP.
+    for alias in ["script.voice.json", "./script.voice.json"] {
+        let alias_err = bridge
+            .call_tool(
+                &session,
+                ToolCall {
+                    call_id: "tts-alias".into(),
+                    name: "vw_synthesize_voice".into(),
+                    arguments: json!({
+                        "path": "script.voice.json",
+                        "sentence_id": "s1",
+                        "text": "Line one.",
+                        "output_rel_path": alias
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!alias_err.ok);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Stale sentence text rejected BEFORE billing/HTTP.
+    let stale_pre = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-stale-pre".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "script.voice.json",
+                    "sentence_id": "s1",
+                    "text": "Outdated text"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!stale_pre.ok);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 3. Mid-flight .voice.json mutation rejected at commit without writing audio or corrupting .voice.json.
+    mutate_on_hit.store(true, Ordering::SeqCst);
+    let mid_conflict = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-mid-conflict".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "script.voice.json",
+                    "sentence_id": "s1",
+                    "text": "Line one.",
+                    "output_rel_path": "audio/s1.wav"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!mid_conflict.ok);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(!root.join("audio/s1.wav").exists());
+
+    // 4. Matching updated sentence succeeds via PresetVoice capability without VoiceAssetResolver.
+    mutate_on_hit.store(false, Ordering::SeqCst);
+    let ok = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-ok".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "script.voice.json",
+                    "sentence_id": "s1",
+                    "text": "Line one edited mid-flight.",
+                    "output_rel_path": "audio/s1.wav",
+                    "format": "wav"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ok.ok, "{:?}", ok.content);
+    assert_eq!(fs::read(root.join("audio/s1.wav")).unwrap(), wav);
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn cross_volume_publish_failure_and_cancel_at_commit_and_multi_root_staging_guards() {
+    use crate::runner::{RenderCommitGate, RenderCommitOutcome, publish_staging_with_hooks};
+    use std::io::Write;
+
+    let root = scratch();
+    let other_root = scratch();
+    let staging_dir = scratch();
+    fs::create_dir_all(root.join("out")).unwrap();
+    fs::create_dir_all(&other_root).unwrap();
+    fs::create_dir_all(&staging_dir).unwrap();
+
+    // 1. Existing deliverable survives cross-volume copy failure intact.
+    let target = root.join("out/final.mp4");
+    fs::write(&target, b"old-deliverable").unwrap();
+    let staging = staging_dir.join("new.mp4.tmp");
+    fs::write(&staging, b"new-deliverable").unwrap();
+
+    let err = publish_staging_with_hooks(
+        &root,
+        &staging,
+        "out/final.mp4",
+        None,
+        None,
+        true,
+        |_src, dst| {
+            dst.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated cross-volume write error"))
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("simulated cross-volume write error"), "{err}");
+    assert_eq!(fs::read(&target).unwrap(), b"old-deliverable");
+    assert_eq!(fs::read_dir(root.join("out")).unwrap().count(), 1);
+
+    // 2. Cancel BEFORE commit aborts replace and keeps old deliverable intact.
+    let cancel_before = CancellationToken::new();
+    let gate_before = RenderCommitGate::new();
+    assert_eq!(gate_before.try_cancel(), RenderCommitOutcome::Cancelled);
+    cancel_before.cancel();
+    let cancel_err = publish_staging_with_hooks(
+        &root,
+        &staging,
+        "out/final.mp4",
+        Some(&cancel_before),
+        Some(&gate_before),
+        true,
+        |src, dst| {
+            let bytes = fs::read(src)?;
+            dst.write_all(&bytes)
+        },
+    )
+    .unwrap_err();
+    assert!(cancel_err.contains("cancelled"), "{cancel_err}");
+    assert_eq!(fs::read(&target).unwrap(), b"old-deliverable");
+
+    // 3. Commit BEFORE late cancel adjudicates Completed and replaces deliverable atomically.
+    let cancel_after = CancellationToken::new();
+    let gate_after = RenderCommitGate::new();
+    let published = publish_staging_with_hooks(
+        &root,
+        &staging,
+        "out/final.mp4",
+        Some(&cancel_after),
+        Some(&gate_after),
+        true,
+        |src, dst| {
+            let bytes = fs::read(src)?;
+            dst.write_all(&bytes)
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read(&published).unwrap(), b"new-deliverable");
+    assert_eq!(gate_after.try_cancel(), RenderCommitOutcome::Committed);
+    assert_eq!(gate_after.state(), RenderCommitOutcome::Committed);
+
+    // 4. data_dir overlapping ANY registered workspace root (not just current session) is rejected.
+    let mut cfg = config(1);
+    cfg.data_dir = other_root.join(".meridian-inside-other");
+    let bridge = VideoStudioBridge::with_runner(cfg, ScriptedRunner::new());
+    let mut session_other = ctx();
+    session_other.workspace_id = "ws-other".into();
+    session_other.root_path = other_root.clone();
+    let _ = bridge.list_tools(&session_other).await.unwrap();
+
+    let mut session_main = ctx();
+    session_main.workspace_id = "ws-main".into();
+    session_main.root_path = root.clone();
+    let bad_export = bridge
+        .call_tool(
+            &session_main,
+            ToolCall {
+                call_id: "bad-stage-root".into(),
+                name: "vw_export_render".into(),
+                arguments: json!({
+                    "job_id": "bad_stage_job",
+                    "output_rel_path": "out/export.mp4",
+                    "wait": true
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!bad_export.ok);
+    let stage_err = bad_export.content[0]["error"].as_str().unwrap();
+    assert!(
+        stage_err.contains("registered workspace roots"),
+        "{stage_err}"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&other_root).unwrap();
+    fs::remove_dir_all(&staging_dir).unwrap();
+}
+
+#[tokio::test]
+async fn i2v_source_image_rejects_empty_or_symlink_target_before_http() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, _path| {
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        (200, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-i2v".into(),
+            pool_id: "pool_i2v".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred".into(),
+            models: vec!["sora-2".into()],
+            weight: 100,
+            max_concurrency: 1,
+            enabled: true,
+        },
+    ]));
+    let telemetry = Arc::new(MockTelemetryStore::default());
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(telemetry)
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    let outside = scratch();
+    fs::create_dir_all(root.join("frames")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(root.join("frames/empty.png"), b"").unwrap();
+    fs::write(outside.join("secret.png"), b"secret").unwrap();
+
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let empty_err = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "i2v-empty".into(),
+                name: "vw_generate_video".into(),
+                arguments: json!({
+                    "prompt": "pan",
+                    "output_rel_path": "clips/out.mp4",
+                    "source_image_rel_path": "frames/empty.png"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!empty_err.ok);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    #[cfg(unix)]
+    let link_res =
+        std::os::unix::fs::symlink(outside.join("secret.png"), root.join("frames/link.png"));
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(
+        outside.join("secret.png"),
+        root.join("frames/link.png"),
+    );
+    if link_res.is_ok() {
+        let sym_err = bridge
+            .call_tool(
+                &session,
+                ToolCall {
+                    call_id: "i2v-sym".into(),
+                    name: "vw_generate_video".into(),
+                    arguments: json!({
+                        "prompt": "pan",
+                        "output_rel_path": "clips/out.mp4",
+                        "source_image_rel_path": "frames/link.png"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!sym_err.ok);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&outside).unwrap();
 }

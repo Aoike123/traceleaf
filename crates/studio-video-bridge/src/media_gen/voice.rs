@@ -1,15 +1,18 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use os_core::path_guard::open_workspace_file;
 use os_studio_sdk::{StudioError, StudioSessionCtx};
 use serde_json::{Map, Value, json};
 use studio_video::tools::{
-    hash::sha256_hex, inspect_audio_duration, inspect_audio_sample_rate,
-    resolve_safe_workspace_path, validate_voice, write_voice_synthesis_update,
+    VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit, commit_voice_synthesis_bytes,
+    ensure_distinct_voice_audio_paths, hash::sha256_hex, read_voice_sentence_snapshot,
+    validate_voice,
 };
-use studio_video_drivers::base64_util;
+use studio_video_drivers::{DriverDescriptor, VoiceTimbreCapability, base64_util};
 
 use crate::tools::{arg_str, arg_str_opt};
 
@@ -38,37 +41,62 @@ pub(super) fn validate_voice_targets(
     args: &Value,
 ) -> Result<MediaTargets, StudioError> {
     let path = arg_str(args, "path").map_err(StudioError::Validation)?;
-    let voice_target = resolve_safe_workspace_path(&ctx.root_path, &path)
-        .map_err(|err| StudioError::Validation(err.to_string()))?;
-    if !voice_target.rel_path.ends_with(".voice.json") {
-        return Err(StudioError::Validation(
-            "vw_synthesize_voice `path` must end with `.voice.json`".into(),
-        ));
-    }
-    if !voice_target.abs_path.is_file() {
-        return Err(StudioError::Validation(format!(
-            "voice script `{}` does not exist",
-            voice_target.rel_path
-        )));
-    }
     let sentence_id = arg_str(args, "sentence_id").map_err(StudioError::Validation)?;
     let text = arg_str(args, "text").map_err(StudioError::Validation)?;
 
     let explicit_out = arg_str_opt(args, "output_rel_path");
     let explicit_output_rel = explicit_out.is_some();
+    let voice_pre = studio_video::tools::resolve_safe_workspace_path(&ctx.root_path, &path)
+        .map_err(|err| StudioError::Validation(err.to_string()))?;
+    if !voice_pre.rel_path.ends_with(".voice.json") {
+        return Err(StudioError::Validation(
+            "vw_synthesize_voice `path` must end with `.voice.json`".into(),
+        ));
+    }
+    if !voice_pre.abs_path.is_file() {
+        return Err(StudioError::Validation(format!(
+            "voice script `{}` does not exist",
+            voice_pre.rel_path
+        )));
+    }
     let out_rel = match explicit_out {
         Some(rel) => rel,
-        None => default_voice_audio_rel_path(&voice_target.rel_path, &sentence_id, args),
+        None => default_voice_audio_rel_path(&voice_pre.rel_path, &sentence_id, args),
     };
-    let out_target = resolve_safe_workspace_path(&ctx.root_path, &out_rel)
-        .map_err(|err| StudioError::Validation(err.to_string()))?;
+    let (voice_target, out_target) =
+        ensure_distinct_voice_audio_paths(&ctx.root_path, &voice_pre.rel_path, &out_rel)
+            .map_err(|err| StudioError::Validation(err.to_string()))?;
 
-    let raw = std::fs::read_to_string(&voice_target.abs_path).map_err(|err| {
-        StudioError::Validation(format!("read {}: {err}", voice_target.abs_path.display()))
-    })?;
+    let snapshot =
+        read_voice_sentence_snapshot(&ctx.root_path, &voice_target.rel_path, &sentence_id)
+            .map_err(|err| StudioError::Validation(err.to_string()))?;
+
+    if let Some(expected_rev) =
+        arg_str_opt(args, "expected_doc_rev").or_else(|| arg_str_opt(args, "doc_rev"))
+        && !expected_rev.trim().eq_ignore_ascii_case(&snapshot.doc_rev)
+    {
+        return Err(StudioError::Validation(format!(
+            "voice document revision conflict for {}",
+            voice_target.rel_path
+        )));
+    }
+    if snapshot.sentence_text != text {
+        return Err(StudioError::Validation(format!(
+            "sentence `{sentence_id}` text does not match voice script `{}`",
+            voice_target.rel_path
+        )));
+    }
+
+    let mut raw = String::new();
+    open_workspace_file(&voice_target.real_root, &voice_target.rel_path)
+        .and_then(|mut file| {
+            file.read_to_string(&mut raw)
+                .map_err(|err| os_core::OsError::Storage(err.to_string()))
+        })
+        .map_err(|err| StudioError::Validation(format!("read {}: {err}", voice_target.rel_path)))?;
     let trimmed = raw.trim_start_matches('\u{feff}');
     let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
-        StudioError::Validation(format!("parse {}: {err}", voice_target.abs_path.display()))
+        StudioError::Validation(format!("parse {}: {err}", voice_target.rel_path))
     })?;
     validate_voice(&parsed).map_err(|err| StudioError::Validation(err.to_string()))?;
 
@@ -119,6 +147,7 @@ pub(super) fn validate_voice_targets(
         target_rel: out_target.rel_path,
         voice_path: Some(voice_target.rel_path),
         sentence_id: Some(sentence_id),
+        voice_snapshot: Some(snapshot),
         timbre_id,
         explicit_output_rel,
         other_sentence_audio_files,
@@ -171,7 +200,7 @@ pub(super) fn replace_audio_extension(rel_path: &str, new_ext_with_dot: &str) ->
 
 pub(super) async fn build_speech_driver_args(
     driver_args: &mut Map<String, Value>,
-    canonical_driver_id: &str,
+    descriptor: &DriverDescriptor,
     args: &Value,
     timbre_id: Option<&str>,
     prompt_or_text: &str,
@@ -183,17 +212,36 @@ pub(super) async fn build_speech_driver_args(
             driver_args.insert(key.to_string(), val.clone());
         }
     }
-    if let Some(timbre) = timbre_id {
-        let resolver = voice_resolver.ok_or_else(|| {
-            StudioError::Message(
-                "voice_timbre_id provided but VoiceAssetResolver is not configured".into(),
-            )
-        })?;
-        let sample = resolver.resolve_voice_timbre(timbre).await?;
-        if canonical_driver_id == "openrouter" {
-            let preset = sample.preset_id.unwrap_or_else(|| "alloy".to_string());
-            driver_args.insert("voice".to_string(), json!(preset));
-        } else {
+    match descriptor.voice_timbre_capability() {
+        VoiceTimbreCapability::PresetVoice { default_preset } => {
+            if let Some(timbre) = timbre_id {
+                let resolver = voice_resolver.ok_or_else(|| {
+                    StudioError::Message(
+                        "voice_timbre_id provided but VoiceAssetResolver is not configured".into(),
+                    )
+                })?;
+                let sample = resolver.resolve_voice_timbre(timbre).await?;
+                let preset = sample
+                    .preset_id
+                    .unwrap_or_else(|| default_preset.to_string());
+                driver_args.insert("voice".to_string(), json!(preset));
+            } else {
+                driver_args.insert("voice".to_string(), json!(default_preset));
+            }
+        }
+        VoiceTimbreCapability::ManagedVoice => {
+            let Some(timbre) = timbre_id else {
+                return Err(StudioError::Validation(
+                    "vw_synthesize_voice requires `voice_timbre_id` (or `.voice.json` voice timbre binding) for managed voice drivers"
+                        .into(),
+                ));
+            };
+            let resolver = voice_resolver.ok_or_else(|| {
+                StudioError::Message(
+                    "voice_timbre_id provided but VoiceAssetResolver is not configured".into(),
+                )
+            })?;
+            let sample = resolver.resolve_voice_timbre(timbre).await?;
             let digest = sha256_hex(&sample.data);
             let b64 = base64_util::encode(&sample.data);
             let transcript = sample
@@ -211,41 +259,34 @@ pub(super) async fn build_speech_driver_args(
                 }),
             );
         }
-    } else if canonical_driver_id == "openrouter" {
-        driver_args.insert("voice".to_string(), json!("alloy"));
-    } else {
-        return Err(StudioError::Validation(
-            "vw_synthesize_voice requires `voice_timbre_id` (or `.voice.json` voice timbre binding) for managed voice drivers"
-                .into(),
-        ));
+        VoiceTimbreCapability::Unsupported => {
+            return Err(StudioError::Validation(format!(
+                "driver `{}` does not declare speech synthesis capability",
+                descriptor.id
+            )));
+        }
     }
     Ok(())
 }
 
-pub(super) fn finalize_voice_update(
+pub(super) fn commit_voice_synthesis_with_guard(
     root_path: &Path,
     voice_rel: &str,
     sentence_id: &str,
-    saved_rel: &str,
-    sha256: &str,
+    output_rel_path: &str,
     bytes: &[u8],
-) -> Result<(f64, Value), StudioError> {
-    let Some(duration_sec) = inspect_audio_duration(bytes) else {
-        return Err(StudioError::Message(
-            "synthesized audio is not a recognized WAV or MP3 stream; cannot compute real duration"
-                .to_string(),
-        ));
-    };
-    let sample_rate = inspect_audio_sample_rate(bytes);
-    let voice_doc = write_voice_synthesis_update(
+    snapshot: &VoiceSentenceSnapshot,
+) -> Result<VoiceSynthesisCommit, StudioError> {
+    commit_voice_synthesis_bytes(
         root_path,
         voice_rel,
         sentence_id,
-        saved_rel,
-        duration_sec,
-        sha256,
-        sample_rate,
+        output_rel_path,
+        bytes,
+        VoiceSentenceGuard {
+            expected_text: &snapshot.sentence_text,
+            expected_doc_rev: &snapshot.doc_rev,
+        },
     )
-    .map_err(|err| StudioError::Validation(err.to_string()))?;
-    Ok((duration_sec, voice_doc))
+    .map_err(|err| StudioError::Validation(err.to_string()))
 }

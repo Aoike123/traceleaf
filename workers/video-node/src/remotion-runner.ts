@@ -16,6 +16,7 @@ import {
   createJobRecord,
   executeRecord,
   resolveEncoding,
+  validateStagingOutputPath,
   type RenderJobExecutor,
 } from './render-queue.ts';
 
@@ -89,31 +90,18 @@ export function parseRunnerRequest(raw: unknown): RemotionRunnerRequest {
 }
 
 /**
- * Prepares a host-owned staging file outside the workspace. The Rust bridge
- * owns publication to the final output and removes this file on failure.
+ * Prepares a host-owned staging file inside a per-job private subdirectory outside the workspace.
+ * The Rust bridge owns publication to the final output and removes this directory on failure.
  */
-function prepareStagingOutput(raw: string | undefined): string | undefined {
+function prepareStagingOutput(
+  raw: string | undefined,
+  rootPath: string,
+  jobId: string,
+): string | undefined {
   if (raw === undefined) return undefined;
-  if (!path.isAbsolute(raw)) {
-    throw new RunnerInputError('staging_output_path must be an absolute path');
-  }
-  const abs = path.resolve(raw);
+  const abs = validateStagingOutputPath(raw, rootPath, jobId);
   const parent = path.dirname(abs);
-  const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
-  if (parentStat?.isSymbolicLink()) {
-    throw new RunnerInputError(`staging_output_path parent must not be a symlink: ${parent}`);
-  }
-  if (parentStat && !parentStat.isDirectory()) {
-    throw new RunnerInputError(`staging_output_path parent is not a directory: ${parent}`);
-  }
   fs.mkdirSync(parent, { recursive: true });
-  const leaf = fs.lstatSync(abs, { throwIfNoEntry: false });
-  if (leaf?.isSymbolicLink()) {
-    throw new RunnerInputError(`staging_output_path must not be a symlink: ${abs}`);
-  }
-  if (leaf && !leaf.isFile()) {
-    throw new RunnerInputError(`staging_output_path is not a regular file: ${abs}`);
-  }
   fs.rmSync(abs, { force: true });
   return abs;
 }
@@ -203,8 +191,13 @@ export async function runOneShotExport(
       allowRoot: false,
       allowSymlinkLeaf: false,
     });
-    stagingOutputPath = prepareStagingOutput(spec.staging_output_path);
-    const record = createJobRecord({ ...spec, staging_output_path: stagingOutputPath }, relPath);
+    const record = createJobRecord(spec, relPath);
+    stagingOutputPath = prepareStagingOutput(
+      spec.staging_output_path,
+      spec.root_path,
+      record.job_id,
+    );
+    record.staging_output_path = stagingOutputPath;
     const finalJob = await executeRecord(
       record,
       absPath,

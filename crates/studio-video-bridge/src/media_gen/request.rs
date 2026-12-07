@@ -1,20 +1,29 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::sync::Arc;
 
+use os_core::path_guard::{is_reparse_or_symlink, open_workspace_file};
 use os_studio_sdk::{StudioError, StudioSessionCtx};
 use serde_json::{Map, Value, json};
-use studio_video::tools::resolve_safe_workspace_path;
-use studio_video_drivers::{MediaDriverRequest, Operation, base64_util};
+use studio_video::tools::{VoiceSentenceSnapshot, resolve_safe_workspace_path};
+use studio_video_drivers::{DriverDescriptor, MediaDriverRequest, Operation, base64_util};
 
 use crate::tools::{arg_str, arg_str_opt};
 
 use super::voice::{VoiceAssetResolver, build_speech_driver_args, validate_voice_targets};
+
+/// Maximum i2v first-frame image size read into memory (32 MiB).
+///
+/// Matches the default HTTP response ceiling (`HttpConfig::max_response_bytes`)
+/// to prevent oversized local files from exhausting bridge memory before upload.
+const MAX_I2V_FRAME_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) struct MediaTargets {
     pub prompt_or_text: String,
     pub target_rel: String,
     pub voice_path: Option<String>,
     pub sentence_id: Option<String>,
+    pub voice_snapshot: Option<VoiceSentenceSnapshot>,
     pub timbre_id: Option<String>,
     pub explicit_output_rel: bool,
     pub other_sentence_audio_files: HashSet<String>,
@@ -38,6 +47,7 @@ pub(super) fn validate_and_extract_targets(
         target_rel: resolved.rel_path,
         voice_path: None,
         sentence_id: None,
+        voice_snapshot: None,
         timbre_id: None,
         explicit_output_rel: true,
         other_sentence_audio_files: HashSet::new(),
@@ -48,6 +58,7 @@ pub(super) struct DriverRequestBuild<'a> {
     pub ctx: &'a StudioSessionCtx,
     pub operation: Operation,
     pub canonical_driver_id: &'a str,
+    pub driver_descriptor: &'a DriverDescriptor,
     pub model: Option<&'a str>,
     pub args: &'a Value,
     pub timbre_id: Option<&'a str>,
@@ -62,6 +73,7 @@ pub(super) async fn build_driver_request(
         ctx,
         operation,
         canonical_driver_id,
+        driver_descriptor,
         model,
         args,
         timbre_id,
@@ -98,12 +110,46 @@ pub(super) async fn build_driver_request(
             {
                 let img_target = resolve_safe_workspace_path(&ctx.root_path, &src_img)
                     .map_err(|err| StudioError::Validation(err.to_string()))?;
-                let bytes = std::fs::read(&img_target.abs_path).map_err(|err| {
+                let file = open_workspace_file(&img_target.real_root, &img_target.rel_path)
+                    .map_err(|err| {
+                        StudioError::Validation(format!(
+                            "open source_image_rel_path `{}`: {err}",
+                            img_target.rel_path
+                        ))
+                    })?;
+                let meta = file.metadata().map_err(|err| {
                     StudioError::Validation(format!(
-                        "read source_image_rel_path {}: {err}",
-                        img_target.abs_path.display()
+                        "stat source_image_rel_path `{}`: {err}",
+                        img_target.rel_path
                     ))
                 })?;
+                if !meta.is_file() || is_reparse_or_symlink(&meta) {
+                    return Err(StudioError::Validation(format!(
+                        "source_image_rel_path `{}` is not a regular file",
+                        img_target.rel_path
+                    )));
+                }
+                if meta.len() > MAX_I2V_FRAME_BYTES {
+                    return Err(StudioError::Validation(format!(
+                        "source_image_rel_path `{}` exceeds {} byte limit",
+                        img_target.rel_path, MAX_I2V_FRAME_BYTES
+                    )));
+                }
+                let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+                file.take(MAX_I2V_FRAME_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|err| {
+                        StudioError::Validation(format!(
+                            "read source_image_rel_path `{}`: {err}",
+                            img_target.rel_path
+                        ))
+                    })?;
+                if bytes.len() as u64 > MAX_I2V_FRAME_BYTES {
+                    return Err(StudioError::Validation(format!(
+                        "source_image_rel_path `{}` exceeds {} byte limit",
+                        img_target.rel_path, MAX_I2V_FRAME_BYTES
+                    )));
+                }
                 if bytes.is_empty() {
                     return Err(StudioError::Validation(format!(
                         "source_image_rel_path `{}` is empty",
@@ -126,7 +172,7 @@ pub(super) async fn build_driver_request(
         Operation::Speech => {
             build_speech_driver_args(
                 &mut driver_args,
-                canonical_driver_id,
+                driver_descriptor,
                 args,
                 timbre_id,
                 prompt_or_text,
