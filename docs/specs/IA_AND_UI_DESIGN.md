@@ -1,6 +1,6 @@
 # Meridian 统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）
 
-> 状态：FROZEN（Phase 0 深度重设计对齐 · 对应 Constitution v1.2.1）  
+> 状态：FROZEN（Phase 0 深度重设计对齐 · 对应 Constitution v1.2.2）  
 > 四方参考基线：**Claude Code Desktop**（克制对话流与渐进披露）· **Figma**（无限画布与贴边轨密度）· **DaVinci Resolve**（暗房监视器与时间线导演台）· **Grok Bot**（高信噪比流式节律与内嵌实时视口）。
 
 ---

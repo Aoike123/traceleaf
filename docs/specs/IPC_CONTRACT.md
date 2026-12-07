@@ -1,6 +1,6 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
-> 状态：FROZEN（Phase 0 对齐更新 · 对应 Constitution v1.2.1）  
+> 状态：FROZEN（Phase 0 对齐更新 · 对应 Constitution v1.2.2）  
 > 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0004` 与 `apps/web/src/lib/bridge/` 全部 **53 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **4 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---

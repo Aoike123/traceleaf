@@ -1,4 +1,4 @@
-# Meridian OS 架构概览
+# Meridian OS 全仓模块拓扑与边界台账
 
 > **核心定位**：Meridian 是个人 AI 公司 OS 的宿主与运行时内核，由根 Cargo Workspace 统一管理的 **14 个模块化 Rust Crate + 按需单次 Remotion 渲染 Runner + 模块化 React/Tauri v2 D65 暗房前端**构成，所有持久化状态落盘于宿主受控 `data_dir` 下的本地 SQLite 与加密凭据库。
 
@@ -31,7 +31,39 @@
 
 ---
 
-## 3. 不可协商的退出门槛（Exit Gates）
+## 3. 次级模块边界台账与未来拆分阈值（Secondary Module Ledger）
+
+> 下表盘点前后端已拆分架构之外留存的 **24–34 KB 次级单文件**（不含纯测试文件如 `crates/os-app/src/tests.rs`、`ipc_tests.rs`、`cli_sessions.rs`），明确区分**Rust 生产代码 vs 内联 `#[cfg(test)]` 体积**、内聚边界及未来触发二次拆分的客观阈值。
+
+### 3.1 Rust 次级模块边界台账
+
+| 文件路径 | 磁盘大小 / 总行数 | 生产行 vs `#[cfg(test)]` | 当前内聚职责边界 | 显式拆分触发条件 |
+| :--- | :---: | :---: | :--- | :--- |
+| `crates/studio-code/src/pty.rs` | `27.4 KB` / `865` 行 | `863` 生产 / 外置 `pty/tests.rs` | 嵌入式伪终端进程组创建、尺寸同步、有界缓冲读取与关闭清理 | 生产代码超过 `1,000` 行，或拆分 Windows ConPTY 与 Unix PTY 双后端时拆为 `pty/{mod,conpty,unix,sessions}.rs` |
+| `crates/os-app/src/browser_service.rs` | `25.5 KB` / `687` 行 | `687` 生产（单测在 `os-app/src/tests.rs`） | `BrowserDriver` trait、`HostChromiumBrowserDriver` 无头导航/截帧与 `browser_sessions` 持久化 | 新增双向 CDP 输入转发或 DOM 实时检查协议时拆为 `browser/{mod,driver,chromium,session}.rs` |
+| `crates/os-app/src/leases.rs` | `25.4 KB` / `719` 行 | `559` 生产 + `160` 内联测试 | `StudioLeases`、`HeldWrites` 与租约心跳续期 RAII 守卫 | 生产代码超过 `750` 行或测试扩充时将内联测试迁至 `leases/tests.rs` |
+| `crates/os-scheduler/src/qa_gate.rs` | `24.8 KB` / `670` 行 | `530` 生产 + `140` 内联测试 | 6 项视频 Auto-QA Rubric 评分、证据完整性校验与 CEO 升级判定 | 接入 Code/Research 等非视频多工作室 Rubric 时拆为 `qa_gate/{mod,video,code,tests}.rs` |
+| `crates/studio-video-bridge/src/render_jobs.rs` | `24.1 KB` / `673` 行 | `471` 生产 + `202` 内联测试 | `RenderQueue` 排队、`RenderGate(1..=2)` 并发限流与 staging 原子发布 | 生产代码超过 `650` 行或接入远端渲染节点时拆为 `render_jobs/{mod,queue,publish,tests}.rs` |
+| `crates/os-runtime/src/runtime/worker.rs` | `23.8 KB` / `571` 行 | `571` 生产 | 单线程 actor 轮次消费、超时宽限与 `FinishedTurn::persist` 队列推进 | 超过 `750` 行时拆为 `worker/{mod,execute,finalize}.rs` |
+| `crates/os-runtime/src/delegation.rs` | `22.6 KB` / `670` 行 | `670` 生产 | 子线程派发、父级取消传播与受控等待汇总 | 超过 `800` 行或新增跨部门委托策略时拆为 `delegation/{mod,dispatch,await_turn}.rs` |
+
+*(注：另有 `os-runtime/src/cli_orchestrator/launch.rs` `22.2 KB` 实为 `28` 行生产 + `636` 行测试、`studio-video/src/project/trash.rs` `21.7 KB` 实为 `9` 行生产 + `626` 行测试、`os-runtime/src/mcp_http.rs` `21.5 KB` 实为 `55` 行生产 + `557` 行测试，均属内联测试占比极高的薄生产模块。)*
+
+### 3.2 前端次级模块边界台账
+
+| 文件路径 | 磁盘大小 / 总行数 | 当前内聚职责边界 | 显式拆分触发条件 |
+| :--- | :---: | :--- | :--- |
+| `apps/web/src/app/hooks/useThreadStreaming.ts` | `33.8 KB` / `967` 行 | `RuntimeEvent` 流式增量归约、`worked-blocks` 状态聚合与顺序排队持久化 | 超过 `1,100` 行或需在单元测试中独立复用事件归约器时，抽离纯函数 `threadStreamingReducer.ts` |
+| `apps/web/src/lib/bridge/platform.ts` | `26.3 KB` / `709` 行 | Group A–D 20 条 IPC 桥接包装 + 无内核同构预览内存存储 | 新增 Phase 3+ 领域命令或预览存储超过 `350` 行时，拆出 `platformPreviewStore.ts` |
+| `apps/web/src/studios/video/editors/VoiceStudioEditor.tsx` | `25.8 KB` / `686` 行 | 逐句配音编辑器、音色绑定与 Canvas2D 波形试听渲染 | 超过 `750` 行或波形交互扩展时，抽离 `VoiceWaveformCanvas.tsx` |
+| `apps/web/src/studios/video/canvas/useCanvasGestures.ts` | `25.7 KB` / `760` 行 | 画布框选、边缘自动漫游、边/中线吸附、8 向缩放与连线拖拽状态机 | 新增多选对齐/分布工具时，抽离纯几何算法 `canvasSnapMath.ts` |
+| `apps/web/src/studios/video/director/MultiTrackTimeline.tsx` | `25.5 KB` / `714` 行 | 时间线标尺拖洗、轨道头、`150px` 拖拽调整与片段分割/移动 | 超过 `800` 行时拆出 `TimelineRuler.tsx` 与 `TimelineTrackRow.tsx` |
+| `apps/web/src/shell/right-rail/QuotaPane.tsx` | `25.3 KB` / `644` 行 | 20 点额度健康条、自动唤醒与 `10×3` `.cy-stage` / `.cy-drill` 原地展开 | 超过 `750` 行时拆出 `QuotaCycleMatrix.tsx` |
+| `apps/web/src/app/useTauriKernelSync.ts` | `24.9 KB` / `726` 行 | 启动水合、`os://*` 事件订阅与 `ThreadHistoryView` 消息转换 | 超过 `800` 行时抽离纯转换函数 `kernelMessageMapper.ts` |
+
+---
+
+## 4. 不可协商的退出门槛（Exit Gates）
 
 1. **零 `@deepseek-ai/*` / `cordis`**：外部 CLI 调度统一走 `os-runtime` 的 ACP / Codex / DSH 协议适配与 `ManagedPoolRouter`。
 2. **零本地反代 / 零端口**：Track A 进程内直连官方 API；Track B 隔离各 CLI Home；视频导出为一次性 stdio NDJSON `remotion-runner.ts` 子进程，无常驻控制监听端口。

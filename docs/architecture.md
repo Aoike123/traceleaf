@@ -1,22 +1,26 @@
-# Meridian — 个人 Super-Agent 公司 OS 系统架构与接口契约（v1.0）
+# Meridian — 个人 Super-Agent 公司 OS 系统架构、分层调优与实机验收清单
+
+> 本文档与 [`docs/design/architecture-overview.md`](design/architecture-overview.md) 及 [`docs/specs/`](specs/CONSTITUTION.md) 构成 Meridian 唯一架构真源，覆盖运行决策、14-Crate 单向依赖 DAG、双轨执行与调度模型、3A/3B UI 分层调优边界及桌面端实机冒烟清单。
+
+---
 
 ## 0. 已锁定架构决策总表（ADR）
 
 | # | 决策维度 | 已拍板结论 |
 | :--- | :--- | :--- |
-| ADR-01 | **仓库形态** | 新建独立 Monorepo（目标品牌 **Meridian**），干净迁入重构，保持原 `video-workbench` / `agy-hub` / `agy-lens` 不受破坏；旧版 TS 草案保留在 `archive/v0-ts-draft` 分支 |
-| ADR-02 | **运行与技术栈** | **Tauri v2 + 重 Rust OS 底座（`tokio` + `rusqlite`）+ 单一套 Vite / React 18 / TS（D65 暗房）统一前端**；仅 Video Studio 的 Remotion 与存量 TS 节点包/驱动以**按需拉起的薄 Node 24 Worker** 挂接 |
-| ADR-03 | **存储与会话模型** | 全量 `rusqlite` WAL 统一存储会话树、遥测账本、配额周期、计划/租约与索引；原生支持 **`pi` 风格树形会话分叉（Fork/Tree）**；用户代码/视频项目目录保持 100% 纯净（零隐藏状态目录） |
-| ADR-04 | **双轨执行引擎** | **轨道 A（内部专项 Loop）**：纯 Rust 双层 `NativeLoop` + 4 协议直连；**轨道 B（外部泛化 CLI Loop）**：首批支持 **Codex CLI（`codex app-server` 多账号 OAuth 池）**、**Gemini / Antigravity CLI**、**Minimal Headless DSH CLI**，通过 Rust 内置 `Scoped MCP Gate` + Turn 末自动 `steer` 实现全治理保真 |
-| ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；跨平台 `FileCredentialVault` 加密保管密钥 + 流式跨 chunk 脱敏 DFA |
-| ADR-06 | **高并发三层治理** | `tokio` 异步调度 + 分端点并发槽位（`Semaphore` 放大多号池吞吐）+ 分部门隔离（代码部自动 Git Worktree / 视频部节点级 `ResourceLease` + Remotion 独立 1–2 路渲染限流队列）+ 顶部 **CEO 待办收件箱（Attention Queue）** |
-| ADR-07 | **CFO 精确看板** | 仅统计本 OS 内部发起的任务消耗（API 池 + 托管 CLI + 视频媒体作业），数据 100% 自洽隔离；外部占用由 `agy-lens` 外部用量过滤器自动剔除以保证周期估值精度 |
-| ADR-08 | **统一 UI 范式** | 单一套 React + D65 黑曜石暗房设计系统（见 [宪法](specs/CONSTITUTION.md)、[UI 规范](specs/IA_AND_UI_DESIGN.md) 与 [手感规范](specs/FEEL_SPEC.md)），对齐 Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot 四方基线与 8 大模块化工作空间（`worked-blocks` 折叠、诚实顺序排队、子员工/Diff 托盘、`BrowserDriver` 支撑的流内吸顶浏览器、非模态编辑浮窗、遥测点阵），彻底淘汰双套 UI 与 DSH 宿主 |
-| ADR-09 | **Phase 1 MVP** | Rust OS 底座 + 完整 Video Studio + 最小可用 Code Studio（Worktree 并发 + Diff 审查 + PTY 终端）同步落地 |
+| ADR-01 | **仓库形态** | 独立净室 Monorepo（**Meridian**），零历史仓库整目录拷贝、零 symlink/junction/NTFS reparse point、零外部 `file:` 路径依赖。 |
+| ADR-02 | **运行与技术栈** | **Tauri v2 + 14 个模块化 Rust Crate（`tokio` + `rusqlite`）+ 单一套 Vite / React 18 / TS（单一 D65 黑曜石暗房）统一前端**；仅 Video Studio 的 Remotion 导出通过按需单次拉起的 Node 24 子进程（`workers/video-node/src/remotion-runner.ts`）执行。 |
+| ADR-03 | **存储与会话模型** | 全量 `rusqlite` WAL（4 个幂等迁移 `0001_schema.sql`–`0004_pool_strategies_and_turn_recovery.sql`）统一存储会话树、遥测账本、配额周期、计划/租约、全局片库、浏览器会话与流池策略；原生支持 `pi` 风格树形会话分叉（Fork/Tree）；用户代码/视频项目目录保持 100% 纯净（零 `.meridian/` / `.vw/`，且 `data_dir` 与工作区严格互不包含）。 |
+| ADR-04 | **双轨执行引擎** | **轨道 A（内部专项 Loop）**：纯 Rust 双层 `NativeLoop` + 4 协议直连；**轨道 B（外部泛化 CLI Loop）**：支持 **Codex CLI（`codex app-server` 多账号 OAuth 池）**、**Gemini / Antigravity CLI**、**Minimal Headless DSH CLI**，通过 Rust 内置 `Scoped MCP Gate` + Turn 末自动 `steer` 实现全治理保真。 |
+| ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；跨平台 `FileCredentialVault` 加密保管密钥 + 流式跨 chunk 脱敏 DFA。 |
+| ADR-06 | **高并发与 MCN 人机闸门** | `tokio` 异步调度 + 分端点并发槽位（`Semaphore`）+ 分部门隔离（代码部自动 Git Worktree / 视频部节点级 `ResourceLease` + Remotion `1–2` 路渲染限流）+ `os-scheduler` 账号硬预算熔断 / Auto-QA 门禁 / 部门工单与 **CEO 待办收件箱 4 道人工硬闸门**（选题立项、低分/`ambiguous`/超预算成片、浏览器人工接管 `paused_handoff`、预算上限与做法版本升级）。 |
+| ADR-07 | **正交模型与 CFO 精算核** | 以抽象岗位 `role_id` 解耦做法（Method）与算力池（Pool），按「全局档位 → 账号/工作区绑定 → 做法级覆盖 → 单次运行覆盖」4 级解析；`os-telemetry` 严格分离 `output_tokens` 与 `reasoning_tokens`，按 `dedupe_key` 唯一落账并剔除外部用量校准周期估值。 |
+| ADR-08 | **统一 UI 范式** | 单一套 React + D65 黑曜石暗房设计系统（见 [宪法](specs/CONSTITUTION.md)、[UI 规范](specs/IA_AND_UI_DESIGN.md) 与 [手感规范](specs/FEEL_SPEC.md)），对齐 Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot 四方基线与 8 大模块化工作空间（`worked-blocks` 折叠、诚实顺序排队、子员工/Diff 托盘、`BrowserDriver` 支撑的流内吸顶浏览器、非模态编辑浮窗、遥测点阵），彻底淘汰双套 UI 与 DSH 宿主。 |
+| ADR-09 | **双工作室并发落地** | Rust OS 底座 + 完整 Video Studio（无限画布 + 导演台时间线 + 跨项目片库 + 做法库）+ Code Studio（Worktree 并发 + Diff 审阅/单文件还原 + PTY 终端）同步落地。 |
 
 ---
 
-## 1. Crate 依赖 DAG（编译期单向约束）
+## 1. 14-Crate 依赖 DAG（编译期单向约束）
 
 ```mermaid
 flowchart TD
@@ -120,27 +124,49 @@ flowchart LR
 
 ---
 
-## 4. 三仓资产迁移地图
+## 4. UI 分层调优指南（3A 静态视觉层 vs 3B 物理动效层）
 
-| 原仓库资产 | 处置策略 | 落入 Meridian 位置 |
+后续任何界面调优或缺陷修复必须严格保持 **3A 视觉/密度层** 与 **3B 物理动效/交互层** 的边界分离，且严禁在未履行 `CONSTITUTION.md` §4.2 修订程序前改动 `docs/specs/FEEL_SPEC.md` 中的冻结硬参数：
+
+| 层次 | 负责域与文件边界 | 调优准绳与禁区 |
 | :--- | :--- | :--- |
-| `video-workbench`: `agent/{workflow,guidance,worker-registry,guards}`, `workshop/conversion` | 上提泛化为 Rust 治理层 | `crates/os-governance/` |
-| `video-workbench`: `project`, `assets`, `providers`, `packages`, `nodes/`, `drivers/`, `export/remotion` | 保留为按需 Node 24 Worker 复用，彻底剥离 38 个 DSH 包 | `workers/video-node/` + `crates/studio-video-bridge/` |
-| `video-workbench`: `client/{ui,workspace,editor,workshop}`, `DESIGN.md` | 迁入统一 Vite/React D65 前端 | `apps/web/src/design/` + `apps/web/src/studios/video/` |
-| `video-workbench`: `plugin.ts`, `adapter/dsh.ts`, `cordis.patch.yml`, `dsh-core-runtime.ts`, `dsh-shell.ts` | **彻底抛弃** | — |
-| `agy-hub`: `codex-accounts`, `codex-quota`, `quota-guard`, `codex-wake`, `gateways`, `redact-dfa`, `responsibilities` | 转写升级为 Rust 并发模块（补齐粘性池 + `Semaphore` + Keychain） | `crates/os-pool/` + `crates/os-governance/` |
-| `agy-hub`: `backends/{codex,dsh}`, `chrome-mcp-gate` | 升级为 `codex app-server` + `Scoped MCP Gate` + Gemini/DSH 适配 | `crates/os-runtime/` |
-| `agy-hub`: `web/`（worked-blocks、追问队列、子员工托盘、Diff 抽屉、多号配置页） | 算法与交互范式用 React + D65 令牌统一重现 | `apps/web/src/shell/` + `apps/web/src/studios/code/` + `apps/web/src/stages/engines/` |
-| `agy-lens`: `lib/{calibration,pricing,quota,context}`, `web/format.js` | 转写核心算法进 Rust（仅算本 OS 自洽账本）+ React 渲染看板 | `crates/os-telemetry/` + `apps/web/src/shell/right-rail/` |
+| **3A · 静态视觉、令牌与结构密度层** | `apps/web/src/design/{tokens,base,shell,stages,studios,telemetry,video-canvas,video-director,video-editors}.css`、`stages/**`、`shell/**`、`studios/**`（DOM 结构、按钮层级、空/错/载态、上下文菜单、文案、ARIA 标签） | 1. 全站色值唯一真源为 `tokens.css`（仅 `telemetry.css` 与 `quota-fixtures.ts` 允许 `--t-agent` `#4c8df6`）；报错前景使用 `--crit-soft`（`#F27D75` >= 4.5:1），非遥测开关用 `.dk-switch-track`（`--accent` `#E59A38`）。<br>2. 严格遵守 4 级按钮（`.btn-cta-final[.is-compact]` / `.btn-ink` / `.btn-inst` / `.btn-ghost` & `.btn-danger`）、`.dk-input`、`DarkroomSelect`、无框中盒、无 `border-left: 2\|3\|4px` 竖条、无全大写眉标、交互靶区 `>= 24×24px`。<br>3. 静态 DOM 与数值逻辑：`worked-blocks` 折叠结构、`.cy-stage` 双层 grid 叠放、`100-dot` / `20-dot` 非零保底与 `< 99.95%` 防假 `100%`、3 态 `safeGuide`（`关 \| 16:9 \| 9:16`）、`8+16` / `16+32` 无页码分页。<br>4. **严禁**在此层引入手势 rAF 循环、缓动曲线或布局过渡属性。 |
+| **3B · 物理动效、GPU 合成与交互手感层** | `stages.css` / `telemetry.css` / `shell.css` / `video-*.css` 中的动效规则，及 `InfiniteCanvas.tsx`、`useCanvasGestures.ts`、`MultiTrackTimeline.tsx`、`QuotaPane.tsx`、`ShellNavigationContext.tsx`、`VideoStudioStage.tsx`、`FloatingEditor.tsx` | 1. **只允许 GPU 合成属性过渡**（`transform` / `opacity` / `color` / `border-color` / `background-color`）；禁止 `all`、`width`、`height`、`left`、`top`、`grid-template-*` 过渡（例如 `.browser-live-cursor` 与 `.switch-track::after` 必须使用 `translate3d` / `translateX`）。<br>2. **物理曲线与可打断性**：空间/暗房严格采用 `cubic-bezier(0.16, 1, 0.3, 1)`（`130/150/220ms`）与 `240ms` `::details-content`；遥测采用 `cubic-bezier(0.22, 1, 0.36, 1)`（`150ms` / `220–280ms`）；画布 `fitToScreen()` 必须在 `pointerdown`/`wheel` 时瞬时打断并归还控制权。<br>3. **画布/时间线/壳层手感**：`rAF` 合帧缩放/平移/标尺拖洗、`>= 3px` 框选、`44px` 边缘漫游（`14px/frame`）、`6/vp.k` 边+中线吸附（`Alt` 屏蔽）、时间线 `150px` 拖拽底限、`.cy-drill` `--ox` `scaleX(0.18)->scaleX(1)` 零高度跳动（`<= 1px`）+ `Esc` 归还焦点、`Shift+\` 记忆双侧栏开关、5 级 `Esc` 退栈及 `@media (prefers-reduced-motion: reduce)` 降级。<br>4. **严禁**在此层私自更改色值、字号、静态间距或放宽 `FEEL_SPEC.md` 数值阈值。 |
 
 ---
 
-## 5. 规范与契约索引
+## 5. 自动化门禁与实机桌面端 E2E 冒烟边界清单
+
+### 5.1 自动化门禁边界（CI / CLI 可全自动复现）
+
+| 门禁层 | 执行命令 | 覆盖范围（已自动化） | 明确未覆盖（需实机冒烟） |
+| :--- | :--- | :--- | :--- |
+| **Rust 后端静态与单测** | `$env:PATH = "C:\Users\LAPTOP\.cargo\bin;$env:PATH"; cargo fmt --all -- --check; cargo machete; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace` | 14 个 Crate 编译期格式/零警告/零未使用依赖、DAG 单向性、`FileCredentialVault`、`os_core::path_guard`、`data_dir` 互不包含、53 IPC 与伪故障注入、mock `BrowserDriver` 与 one-shot runner 契约测试 | 真实宿主机外部 `codex` / `dsh` / `gemini` CLI 长连接响应与真实 Chrome/Edge 渲染页面 |
+| **前端静态与 TS/Worker 门禁** | `npm --workspace=apps/web run check:ui-feel; npm run verify:ts` | 零 `tokens.css` 外硬编码 Hex、零布局过渡、零外部 `invokeKernel`/`__TAURI_INTERNALS__`、零原生 `<select>`/`<dialog>`、零 `.vw-topbar`、TS 类型检查、Bridge 53 命令契约单测与 Vite 构建 | WebView2 真实原生渲染管线与 `asset://` 协议本地媒体解码 |
+| **Playwright + Axe-Core E2E** | `npm --workspace=apps/web run test:feel` | `1440×900` 与 `1280×800` 下 8 大工作空间 WCAG 2.2 AA（`axe-core`）、`>= 24×24px` 命中区、`Tab`/焦点陷阱、`DarkroomSelect` 键盘、`Shift+\`、5 级 `Esc`、`.cy-drill` 高度变化 `<= 1px`、IME `isComposing` 与零横向溢出（**运行于 Web Preview 同构适配器**） | 真实 Tauri 窗口缩放/托盘、Windows Media Foundation/Remotion 真实 MP4 编码导出与多路子进程抢占 |
+
+### 5.2 实机 Tauri 桌面端手工冒烟清单（发版前必跑）
+
+1. **冷启动与宿主数据目录隔离**：
+   - 运行 `cargo tauri dev`（或构建产物启动）；核对 `MERIDIAN_DATA_DIR` / `%LOCALAPPDATA%\Meridian` 下生成 `meridian.db` 与 `vault/`，且用户项目根目录零 `.meridian/`、`.vw/`、`.meridian-data/`。
+   - 尝试注册 `data_dir` 本身或其父目录为工作区，确认被前端提示拒绝（互不包含拦截生效）。
+2. **跨重启加密凭据与真实链路**：
+   - 在 `引擎与模型` 添加并编辑带密钥的服务节点、触发 `测速` 或真实对话请求；重启桌面端确认密钥从 `FileCredentialVault` 正常恢复且界面无明文泄露。
+   - 跑通 1 条 Track A 直连或 Track B（Codex/DSH）对话：验证 `worked-blocks` 实时流、`Composer` 运行中排队（「本轮完成后自动发出」）及右侧遥测 `概览` / `额度` / `历史` 账本更新（`output_tokens` 与 `reasoning_tokens` 分列）。
+3. **Video Studio 实机导演台与 Remotion MP4 导出**：
+   - 打开一个包含音视频/字幕的本地视频项目，验证 `convertFileSrc` / `asset_protocol_scope` 下本地素材预览正常播放与 3 态 `safeGuide`（`关 | 16:9 | 9:16`）切换。
+   - 触发「导出成片」与连续 2 路导出排队（验证 `RenderGate(1..=2)` 与 `cancel_queued_render`），确认 `workers/video-node/src/remotion-runner.ts` 产出的 MP4 原子落盘至工作区输出路径且子进程用完即退（任务管理器无残留 Node 守护进程）。
+4. **流内浏览器与 Code Worktree 真实隔离**：
+   - 若本机已安装 Edge/Chrome（或配置 `MERIDIAN_BROWSER_BIN`），在对话内触发 `browser_navigate` / `browser_capture_to_thread` 验证真实截图回传；在 Code Studio 创建 Worktree 会话执行命令与单文件 Diff 还原，确认主工作区未被污染。
+
+---
+
+## 6. 规范与契约索引
 
 > 详细红线、UI/手感规范与 53 条 IPC 接口定义见 `docs/specs/` 冻结规范族：
 
-- [Meridian 项目宪法（v1.2.2）](specs/CONSTITUTION.md)
+- [Meridian 项目宪法（v1.2.2）](specs/CONSTITUTION.md)（同步镜像：[`.specify/memory/constitution.md`](../.specify/memory/constitution.md)）
 - [统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）](specs/IA_AND_UI_DESIGN.md)
 - [三路手感与物理交互参数冻结规范（FEEL_SPEC）](specs/FEEL_SPEC.md)
 - [净室前后端通信契约（IPC_CONTRACT · 53 IPC + 4 事件 + 4 迁移）](specs/IPC_CONTRACT.md)
-- [全仓架构总览（14 Rust Crates）](design/architecture-overview.md)
+- [全仓 14-Crate / 前端模块拓扑与次级文件边界台账](design/architecture-overview.md)
