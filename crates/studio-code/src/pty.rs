@@ -227,6 +227,29 @@ pub trait PtyBackend: Send + Sync {
 
     /// Terminates any remaining sessions and joins background worker threads.
     fn shutdown(&self) {}
+
+    /// Terminates any remaining sessions and drains pipe/waiter threads within `timeout`,
+    /// reporting any un-reaped sessions or threads on timeout.
+    fn shutdown_bounded(&self, timeout: Duration) -> CodeResult<()> {
+        let _ = timeout;
+        self.shutdown();
+        Ok(())
+    }
+}
+
+/// Default bounded reap/pipe-drain deadline after terminating a child process tree.
+const DEFAULT_PTY_REAP_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn join_until(handle: JoinHandle<()>, deadline: Instant) -> bool {
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+        true
+    } else {
+        false
+    }
 }
 
 /// Pipes-based backend built on `std::process::Command`.
@@ -242,12 +265,15 @@ pub struct CommandPtyRunner {
 
 #[derive(Debug)]
 struct SessionEntry {
+    id: String,
+    pid: u32,
     process: Arc<Mutex<RunningProcess>>,
     waiter: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug)]
 struct RunningProcess {
+    pid: u32,
     child: Child,
     tree: Arc<ProcessTree>,
     stdin_writer: Option<JoinHandle<()>>,
@@ -259,6 +285,7 @@ impl RunningProcess {
         let mut cmd = CommandPtyRunner::build_command(spec)?;
         let (mut child, tree) = ProcessTree::spawn(&mut cmd)
             .map_err(|e| CodeError::Process(format!("cannot spawn `{}`: {e}", spec.program)))?;
+        let pid = child.id();
         let stdin_writer = if let (Some(payload), Some(mut stdin)) =
             (spec.stdin_payload.clone(), child.stdin.take())
         {
@@ -269,8 +296,7 @@ impl RunningProcess {
                         let _ = stdin.write_all(payload.as_bytes());
                     })
                     .map_err(|e| {
-                        tree.terminate(Some(&mut child));
-                        let _ = child.wait();
+                        let _ = tree.terminate_and_reap(&mut child, DEFAULT_PTY_REAP_TIMEOUT);
                         CodeError::Process(format!("cannot spawn stdin writer: {e}"))
                     })?,
             )
@@ -278,6 +304,7 @@ impl RunningProcess {
             None
         };
         Ok(Self {
+            pid,
             child,
             tree: Arc::new(tree),
             stdin_writer,
@@ -301,15 +328,26 @@ impl RunningProcess {
         Ok(status)
     }
 
-    fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(status)
+    fn wait_with_deadline(&mut self, deadline: Instant) -> std::io::Result<bool> {
+        if self.reaped {
+            return Ok(true);
+        }
+        loop {
+            if self.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
-    fn join_stdin(&mut self) {
+    fn join_stdin_until(&mut self, deadline: Instant) -> bool {
         if let Some(handle) = self.stdin_writer.take() {
-            let _ = handle.join();
+            join_until(handle, deadline)
+        } else {
+            true
         }
     }
 }
@@ -318,10 +356,9 @@ impl Drop for RunningProcess {
     fn drop(&mut self) {
         if !self.reaped {
             self.tree.terminate(None);
-            let _ = self.child.wait();
-            self.reaped = true;
+            let _ = self.wait_with_deadline(Instant::now() + Duration::from_millis(250));
         }
-        self.join_stdin();
+        let _ = self.join_stdin_until(Instant::now() + Duration::from_millis(100));
     }
 }
 
@@ -339,7 +376,10 @@ pub struct PtyCancellation(Mutex<CallState>);
 enum CallState {
     #[default]
     Pending,
-    Running(Weak<ProcessTree>),
+    Running {
+        pid: u32,
+        tree: Weak<ProcessTree>,
+    },
     Cancelled,
 }
 
@@ -356,9 +396,23 @@ impl PtyCancellation {
         Ok(())
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .map(|g| matches!(*g, CallState::Cancelled))
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn active_pid(&self) -> Option<u32> {
+        self.0.lock().ok().and_then(|g| match *g {
+            CallState::Running { pid, .. } => Some(pid),
+            _ => None,
+        })
+    }
+
     pub(crate) fn cancel(&self) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let CallState::Running(tree) = &*state
+        if let CallState::Running { ref tree, .. } = *state
             && let Some(tree) = tree.upgrade()
         {
             tree.terminate(None);
@@ -366,7 +420,7 @@ impl PtyCancellation {
         *state = CallState::Cancelled;
     }
 
-    fn attach(&self, tree: &Arc<ProcessTree>) -> CodeResult<()> {
+    fn attach(&self, pid: u32, tree: &Arc<ProcessTree>) -> CodeResult<()> {
         let mut state = match self.0.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -380,7 +434,10 @@ impl PtyCancellation {
             // Cancellation raced spawn. The blocking runner still owns and reaps the child.
             tree.terminate(None);
         } else {
-            *state = CallState::Running(Arc::downgrade(tree));
+            *state = CallState::Running {
+                pid,
+                tree: Arc::downgrade(tree),
+            };
         }
         Ok(())
     }
@@ -390,10 +447,14 @@ fn wait_for_pipes(
     started: Instant,
     timeout: Duration,
     readers: &[JoinHandle<()>],
+    cancel: Option<&PtyCancellation>,
     mut poll: impl FnMut() -> std::io::Result<Option<ExitStatus>>,
 ) -> std::io::Result<Option<ExitStatus>> {
     let mut status = None;
     loop {
+        if cancel.is_some_and(PtyCancellation::is_cancelled) {
+            return Ok(status);
+        }
         if status.is_none() {
             status = poll()?;
         }
@@ -422,9 +483,21 @@ impl CommandPtyRunner {
             .len()
     }
 
-    /// Terminates all active sessions and joins all background reader/waiter threads.
+    /// Terminates all active sessions and joins all background reader/waiter threads
+    /// within a bounded default reap deadline.
     pub fn shutdown(&self) {
+        let _ = self.shutdown_with_timeout(DEFAULT_PTY_REAP_TIMEOUT);
+    }
+
+    /// Terminates all active sessions and joins reader/waiter threads up to `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodeError::Process`] listing any un-reaped session IDs/PIDs if `timeout`
+    /// elapses before pipe drain or process reaping finishes.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> CodeResult<()> {
         self.closed.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
         let entries: Vec<SessionEntry> = {
             let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard).into_values().collect()
@@ -433,9 +506,20 @@ impl CommandPtyRunner {
             let mut proc_guard = entry.process.lock().unwrap_or_else(PoisonError::into_inner);
             proc_guard.terminate();
         }
+        let mut un_reaped: Vec<String> = Vec::new();
         for entry in entries {
-            if let Some(waiter) = entry.waiter {
-                let _ = waiter.join();
+            let drained = if let Some(waiter) = entry.waiter {
+                join_until(waiter, deadline)
+            } else {
+                true
+            };
+            if !drained {
+                un_reaped.push(format!("{} (pid={})", entry.id, entry.pid));
+            } else {
+                let mut proc_guard = entry.process.lock().unwrap_or_else(PoisonError::into_inner);
+                if !proc_guard.reaped && !matches!(proc_guard.try_wait(), Ok(Some(_))) {
+                    un_reaped.push(format!("{} (pid={})", entry.id, entry.pid));
+                }
             }
         }
         let finished: Vec<JoinHandle<()>> = {
@@ -446,8 +530,17 @@ impl CommandPtyRunner {
             std::mem::take(&mut *guard)
         };
         for waiter in finished {
-            let _ = waiter.join();
+            if !join_until(waiter, deadline) {
+                un_reaped.push("finished-waiter".to_string());
+            }
         }
+        if !un_reaped.is_empty() {
+            return Err(CodeError::Process(format!(
+                "pty shutdown timed out draining pipes/reaping processes: {}",
+                un_reaped.join(", ")
+            )));
+        }
+        Ok(())
     }
 
     fn reap_finished_waiters(&self) {
@@ -543,7 +636,7 @@ impl PtyBackend for CommandPtyRunner {
         }
         cancel.check()?;
         let mut process = RunningProcess::start(spec)?;
-        cancel.attach(&process.tree)?;
+        cancel.attach(process.pid, &process.tree)?;
         let cap = spec.max_output_bytes.max(1024);
         let stdout_pipe = process
             .child
@@ -560,24 +653,40 @@ impl PtyBackend for CommandPtyRunner {
             Ok(pair) => pair,
             Err(err) => {
                 process.terminate();
-                let _ = process.wait();
-                process.join_stdin();
-                let _ = stdout_reader.join();
+                let reap_deadline = Instant::now() + DEFAULT_PTY_REAP_TIMEOUT;
+                let _ = process.wait_with_deadline(reap_deadline);
+                let _ = process.join_stdin_until(reap_deadline);
+                let _ = join_until(stdout_reader, reap_deadline);
                 return Err(err);
             }
         };
         let readers = [stdout_reader, stderr_reader];
-        let status = wait_for_pipes(started, spec.timeout, &readers, || process.try_wait());
+        let status = wait_for_pipes(started, spec.timeout, &readers, Some(cancel), || {
+            process.try_wait()
+        });
         // Terminate the entire process group / job object on both normal exit
-        // (to reap detached/redirected helpers) and timeout.
+        // (to reap detached/redirected helpers) and timeout/cancellation.
         process.terminate();
-        let wait_res = process.wait();
-        process.join_stdin();
+        let reap_deadline = Instant::now() + DEFAULT_PTY_REAP_TIMEOUT;
+        let reaped = process.wait_with_deadline(reap_deadline)?;
+        let stdin_drained = process.join_stdin_until(reap_deadline);
+        let mut readers_drained = true;
         for reader in readers {
-            let _ = reader.join();
+            readers_drained &= join_until(reader, reap_deadline);
         }
-        wait_res?;
         cancel.check()?;
+        if !reaped {
+            return Err(CodeError::Process(format!(
+                "shell process did not terminate within reap deadline (un-reaped PID: {})",
+                process.pid
+            )));
+        }
+        if !stdin_drained || !readers_drained {
+            return Err(CodeError::Process(format!(
+                "shell pipe drain timed out after termination (pid={})",
+                process.pid
+            )));
+        }
         let status = status?;
         let timed_out = status.is_none();
         let (stdout, stdout_truncated) = stdout
@@ -634,9 +743,10 @@ impl PtyBackend for CommandPtyRunner {
             Ok(handle) => handle,
             Err(e) => {
                 process.terminate();
-                let _ = process.wait();
-                process.join_stdin();
-                let _ = stdout_reader.join();
+                let reap_deadline = Instant::now() + DEFAULT_PTY_REAP_TIMEOUT;
+                let _ = process.wait_with_deadline(reap_deadline);
+                let _ = process.join_stdin_until(reap_deadline);
+                let _ = join_until(stdout_reader, reap_deadline);
                 return Err(CodeError::Process(format!(
                     "cannot spawn stderr reader: {e}"
                 )));
@@ -656,13 +766,14 @@ impl PtyBackend for CommandPtyRunner {
             .map_err(|_| CodeError::Process("pty sessions registry poisoned".into()))?;
         if self.closed.load(Ordering::Acquire) {
             drop(sessions_guard);
+            let reap_deadline = Instant::now() + DEFAULT_PTY_REAP_TIMEOUT;
             let mut proc_guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
             proc_guard.terminate();
-            let _ = proc_guard.wait();
-            proc_guard.join_stdin();
+            let _ = proc_guard.wait_with_deadline(reap_deadline);
+            let _ = proc_guard.join_stdin_until(reap_deadline);
             drop(proc_guard);
             for reader in readers {
-                let _ = reader.join();
+                let _ = join_until(reader, reap_deadline);
             }
             return Err(CodeError::Process("pty backend is shutting down".into()));
         }
@@ -672,7 +783,7 @@ impl PtyBackend for CommandPtyRunner {
         let waiter = match std::thread::Builder::new()
             .name(format!("pty-waiter-{pid}"))
             .spawn(move || {
-                let status = wait_for_pipes(started, timeout, &readers, || {
+                let status = wait_for_pipes(started, timeout, &readers, None, || {
                     shared_waiter
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -680,15 +791,16 @@ impl PtyBackend for CommandPtyRunner {
                 })
                 .ok()
                 .flatten();
+                let reap_deadline = Instant::now() + DEFAULT_PTY_REAP_TIMEOUT;
                 {
                     let mut proc_guard =
                         shared_waiter.lock().unwrap_or_else(PoisonError::into_inner);
                     proc_guard.terminate();
-                    let _ = proc_guard.wait();
-                    proc_guard.join_stdin();
+                    let _ = proc_guard.wait_with_deadline(reap_deadline);
+                    let _ = proc_guard.join_stdin_until(reap_deadline);
                 }
                 for reader in readers {
-                    let _ = reader.join();
+                    let _ = join_until(reader, reap_deadline);
                 }
                 let _ = tx.send(PtyEvent::Exit(status.and_then(|s| s.code())));
                 // Hold `sessions` while pushing into `finished_waiters` so `shutdown()`
@@ -708,10 +820,11 @@ impl PtyBackend for CommandPtyRunner {
             Ok(handle) => handle,
             Err(e) => {
                 drop(sessions_guard);
+                let reap_deadline = Instant::now() + DEFAULT_PTY_REAP_TIMEOUT;
                 let mut proc_guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 proc_guard.terminate();
-                let _ = proc_guard.wait();
-                proc_guard.join_stdin();
+                let _ = proc_guard.wait_with_deadline(reap_deadline);
+                let _ = proc_guard.join_stdin_until(reap_deadline);
                 // Waiter did not spawn; process is terminated so readers observe EOF.
                 return Err(CodeError::Process(format!("cannot spawn pty waiter: {e}")));
             }
@@ -720,6 +833,8 @@ impl PtyBackend for CommandPtyRunner {
         sessions_guard.insert(
             id.clone(),
             SessionEntry {
+                id: id.clone(),
+                pid,
                 process: shared,
                 waiter: Some(waiter),
             },
@@ -751,14 +866,23 @@ impl PtyBackend for CommandPtyRunner {
             let mut proc_guard = entry.process.lock().unwrap_or_else(PoisonError::into_inner);
             proc_guard.terminate();
         }
-        if let Some(waiter) = entry.waiter {
-            let _ = waiter.join();
+        if let Some(waiter) = entry.waiter
+            && !join_until(waiter, Instant::now() + DEFAULT_PTY_REAP_TIMEOUT)
+        {
+            return Err(CodeError::Process(format!(
+                "timed out waiting for pty session `{}` (pid={}) to reap",
+                entry.id, entry.pid
+            )));
         }
         Ok(())
     }
 
     fn shutdown(&self) {
         CommandPtyRunner::shutdown(self);
+    }
+
+    fn shutdown_bounded(&self, timeout: Duration) -> CodeResult<()> {
+        CommandPtyRunner::shutdown_with_timeout(self, timeout)
     }
 }
 

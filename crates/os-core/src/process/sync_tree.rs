@@ -1,5 +1,11 @@
-use std::io;
-use std::process::{Child, Command};
+use std::io::{self, Read};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const DEFAULT_REAP_GRACE: Duration = Duration::from_secs(2);
 
 /// Process-tree guard for synchronous `std::process::Command` spawns (e.g. PTY/shell).
 #[cfg(unix)]
@@ -188,5 +194,342 @@ impl ProcessTree {
         unsafe {
             TerminateJobObject(self.0.as_raw_handle(), 1);
         }
+    }
+
+    /// Queries currently active process IDs assigned to this Job Object.
+    #[must_use]
+    pub fn live_pids(&self) -> Vec<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+
+        // Allocate space for header + up to 64 process IDs.
+        #[repr(C)]
+        struct ProcessIdListBuf {
+            header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+            extra: [usize; 63],
+        }
+
+        let mut buf = ProcessIdListBuf {
+            header: JOBOBJECT_BASIC_PROCESS_ID_LIST::default(),
+            extra: [0usize; 63],
+        };
+        let mut returned = 0u32;
+        // SAFETY: `self.0` is a valid Job Object handle and `buf` is properly aligned and
+        // sized for `size_of::<ProcessIdListBuf>()` bytes.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                (&raw mut buf).cast(),
+                size_of::<ProcessIdListBuf>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let count = usize::try_from(buf.header.NumberOfProcessIdsInList)
+            .unwrap_or(0)
+            .min(64);
+        let mut pids = Vec::with_capacity(count);
+        if count >= 1
+            && let Ok(pid) = u32::try_from(buf.header.ProcessIdList[0])
+            && pid != 0
+        {
+            pids.push(pid);
+        }
+        for &raw in buf.extra.iter().take(count.saturating_sub(1)) {
+            if let Ok(pid) = u32::try_from(raw)
+                && pid != 0
+            {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+}
+
+#[cfg(unix)]
+impl ProcessTree {
+    /// Returns the process group ID as active if `kill(-pgid, 0)` indicates live members.
+    #[must_use]
+    pub fn live_pids(&self) -> Vec<u32> {
+        // SAFETY: Signal 0 probes process-group existence without sending a signal.
+        let rc = unsafe { libc::kill(-self.pgid, 0) };
+        if rc == 0 {
+            u32::try_from(self.pgid).into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl ProcessTree {
+    /// Terminates the process tree and waits up to `reap_timeout` for the child and
+    /// descendant processes to exit, returning any un-reaped PIDs on timeout.
+    pub fn terminate_and_reap(&self, child: &mut Child, reap_timeout: Duration) -> Vec<u32> {
+        self.terminate(Some(child));
+        let deadline = Instant::now() + reap_timeout;
+        let mut child_reaped = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    child_reaped = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut remaining = self.live_pids();
+        if !child_reaped && !remaining.contains(&child.id()) {
+            remaining.insert(0, child.id());
+        }
+        while !remaining.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            remaining = self.live_pids();
+            if !child_reaped {
+                if let Ok(Some(_)) = child.try_wait() {
+                    child_reaped = true;
+                } else if !remaining.contains(&child.id()) {
+                    remaining.insert(0, child.id());
+                }
+            }
+        }
+        remaining
+    }
+
+    /// Runs `cmd` inside a [`ProcessTree`] with bounded stdout/stderr capture, enforcing
+    /// `timeout` and optional `cancel` flag, and terminating/reaping hung process trees.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] with [`io::ErrorKind::TimedOut`] or [`io::ErrorKind::Interrupted`]
+    /// if the deadline elapses or cancellation is triggered (reporting any un-reaped PIDs),
+    /// or propagates spawn/stream I/O errors.
+    pub fn run_bounded_with_deadline(
+        cmd: &mut Command,
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Output> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "command cancelled before spawn",
+            ));
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let (mut child, tree) = Self::spawn(cmd)?;
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stdout pipe"))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stderr pipe"))?;
+
+        let (stdout_buf, stdout_reader) =
+            spawn_bounded_reader("sync-stdout", stdout_pipe, max_output_bytes)?;
+        let (stderr_buf, stderr_reader) =
+            match spawn_bounded_reader("sync-stderr", stderr_pipe, max_output_bytes) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = tree.terminate_and_reap(&mut child, DEFAULT_REAP_GRACE);
+                    join_reader_until(stdout_reader, Instant::now() + Duration::from_millis(250));
+                    return Err(err);
+                }
+            };
+
+        let deadline = Instant::now() + timeout;
+        let mut exit_status: Option<ExitStatus> = None;
+        let mut timed_out = false;
+        let mut cancelled = false;
+
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                cancelled = true;
+                break;
+            }
+            if exit_status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(status)) => exit_status = Some(status),
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = tree.terminate_and_reap(&mut child, DEFAULT_REAP_GRACE);
+                        join_reader_until(
+                            stdout_reader,
+                            Instant::now() + Duration::from_millis(250),
+                        );
+                        join_reader_until(
+                            stderr_reader,
+                            Instant::now() + Duration::from_millis(250),
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+            if exit_status.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+
+        if cancelled || timed_out {
+            let un_reaped = tree.terminate_and_reap(&mut child, DEFAULT_REAP_GRACE);
+            let reader_deadline = Instant::now() + Duration::from_millis(250);
+            join_reader_until(stdout_reader, reader_deadline);
+            join_reader_until(stderr_reader, reader_deadline);
+            let kind = if cancelled {
+                io::ErrorKind::Interrupted
+            } else {
+                io::ErrorKind::TimedOut
+            };
+            let label = if cancelled { "cancelled" } else { "timed out" };
+            let detail = if un_reaped.is_empty() {
+                format!("command {label} and process tree reaped")
+            } else {
+                format!("command {label}; un-reaped PIDs: {un_reaped:?}")
+            };
+            return Err(io::Error::new(kind, detail));
+        }
+
+        // Reap any lingering descendant helpers in the Job Object / process group cleanly.
+        tree.terminate(None);
+        let reader_deadline = Instant::now() + DEFAULT_REAP_GRACE;
+        join_reader_until(stdout_reader, reader_deadline);
+        join_reader_until(stderr_reader, reader_deadline);
+
+        let status = match exit_status {
+            Some(status) => status,
+            None => child.wait()?,
+        };
+        let stdout = stdout_buf.lock().map_or_else(
+            |e| std::mem::take(&mut *e.into_inner()),
+            |mut g| std::mem::take(&mut *g),
+        );
+        let stderr = stderr_buf.lock().map_or_else(
+            |e| std::mem::take(&mut *e.into_inner()),
+            |mut g| std::mem::take(&mut *g),
+        );
+
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+type BoundedReaderOutput = (Arc<Mutex<Vec<u8>>>, JoinHandle<()>);
+
+fn spawn_bounded_reader(
+    name: &str,
+    mut pipe: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> io::Result<BoundedReaderOutput> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&buf);
+    let handle = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let Ok(mut guard) = writer.lock() else {
+                    break;
+                };
+                let remaining = max_bytes.saturating_sub(guard.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    guard.extend_from_slice(&chunk[..take]);
+                }
+            }
+        })?;
+    Ok((buf, handle))
+}
+
+fn join_reader_until(handle: JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sleep_cmd() -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30"]);
+            cmd
+        }
+    }
+
+    #[test]
+    fn run_bounded_with_deadline_terminates_hung_process_and_reports_timeout() {
+        let mut cmd = sleep_cmd();
+        let started = Instant::now();
+        let err = ProcessTree::run_bounded_with_deadline(
+            &mut cmd,
+            Duration::from_millis(100),
+            64 * 1024,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_bounded_with_deadline_honors_cancellation_flag() {
+        let mut cmd = sleep_cmd();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let err = ProcessTree::run_bounded_with_deadline(
+            &mut cmd,
+            Duration::from_secs(30),
+            64 * 1024,
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 }

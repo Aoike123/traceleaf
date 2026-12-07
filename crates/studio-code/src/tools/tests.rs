@@ -333,3 +333,21 @@ fn edit_and_overwrite_write_abort_on_concurrent_modification() {
     assert_eq!(entries, vec!["race.txt".to_string()]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn read_enforces_streaming_max_bytes_limit_on_large_files() {
+    let root = temp_root("read-stream-cap");
+    let big_path = root.join("large.txt");
+    let chunk = "0123456789abcdef\n";
+    let mut big = String::with_capacity(chunk.len() * 16_384);
+    for _ in 0..16_384 {
+        big.push_str(chunk);
+    }
+    std::fs::write(&big_path, &big).unwrap();
+
+    let out = read_file(&root, "large.txt", None, None, Some(128)).unwrap();
+    assert!(out.truncated);
+    assert!(out.content.len() <= 128);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

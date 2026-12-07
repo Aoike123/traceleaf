@@ -681,6 +681,17 @@ pub fn create_workspace_file(root: &Path, target: &str) -> CodeResult<fs::File> 
     Ok(FileParent::new(&root, &path, false)?.open(FileAccess::CreateNew)?)
 }
 
+/// Acquires a cross-process exclusive OS file lock keyed by canonical
+/// `(physical_parent_dir_id, case_folded_leaf_name)` inside `locks_dir`.
+pub(crate) fn acquire_target_file_lock(
+    locks_dir: &Path,
+    abs_path: &Path,
+) -> CodeResult<os_core::locks::HostFileLock> {
+    let lock_path =
+        os_core::locks::lock_path_for_target(locks_dir, abs_path).map_err(map_core_path_err)?;
+    os_core::locks::acquire_file_lock(&lock_path).map_err(map_core_path_err)
+}
+
 /// Renders a path with forward slashes for stable, cross-platform tool payloads.
 pub fn to_posix(path: &Path) -> String {
     plain_path(path).to_string_lossy().replace('\\', "/")

@@ -6,6 +6,7 @@ mod shell_calls;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use os_studio_sdk::{
@@ -23,8 +24,11 @@ use crate::tools;
 use crate::worktree::{WorktreeConfig, WorktreeRecord, WorktreeSupervisor};
 
 use self::shell_calls::{
-    ShellCall, ShellCalls, ShutdownGate, cancel_all_registered, cancel_registered,
+    ShellCall, ShellCalls, ShutdownGate, active_shell_summary, cancel_all_registered,
+    cancel_registered,
 };
+
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn run_blocking<T: Send + 'static>(
     label: &str,
@@ -106,6 +110,43 @@ impl CodeStudio {
     /// Backend id of the installed PTY implementation.
     pub fn pty_backend_id(&self) -> &'static str {
         self.pty.id()
+    }
+
+    /// Cancels in-flight calls and drains PTY sessions up to `timeout`.
+    ///
+    /// If draining or process reaping times out, worktree locks are intentionally retained
+    /// and an error reporting the un-reaped processes is returned.
+    pub async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<(), StudioError> {
+        // 1. Close admission immediately so no new tool/shell/workspace calls enter.
+        self.gate.begin_shutdown();
+
+        // 2. Cancel & drain all in-flight one-shot `code_shell` tasks and other admitted calls,
+        //    then terminate any spawned PTY sessions, and ONLY THEN release worktrees.
+        let gate = self.gate.clone();
+        let shells = self.shells.clone();
+        let pty = self.pty.clone();
+        let supervisor = self.supervisor.clone();
+        run_blocking("code shutdown task", move || {
+            let deadline = Instant::now() + timeout;
+            cancel_all_registered(&shells)?;
+            if let Err(remaining) = gate.wait_all_drained_timeout(timeout) {
+                let active = active_shell_summary(&shells);
+                return Err(StudioError::Message(format!(
+                    "code studio shutdown timed out draining {remaining} in-flight call(s); worktree locks retained; active shells: [{}]",
+                    active.join(", ")
+                )));
+            }
+            let pty_budget = deadline.saturating_duration_since(Instant::now());
+            if let Err(err) = pty.shutdown_bounded(pty_budget) {
+                return Err(StudioError::Message(format!(
+                    "code studio shutdown timed out draining PTY sessions; worktree locks retained: {err}"
+                )));
+            }
+            supervisor.release_all();
+            Ok::<(), StudioError>(())
+        })
+        .await??;
+        Ok(())
     }
 
     fn effective_cwd(&self, ctx: &StudioSessionCtx) -> PathBuf {
@@ -277,24 +318,8 @@ impl StudioPlugin for CodeStudio {
     }
 
     async fn shutdown(&self) -> Result<(), StudioError> {
-        // 1. Close admission immediately so no new tool/shell/workspace calls enter.
-        self.gate.begin_shutdown();
-
-        // 2. Cancel & drain all in-flight one-shot `code_shell` tasks and other admitted calls,
-        //    then terminate any spawned PTY sessions, and ONLY THEN release worktrees.
-        let gate = self.gate.clone();
-        let shells = self.shells.clone();
-        let pty = self.pty.clone();
-        let supervisor = self.supervisor.clone();
-        run_blocking("code shutdown task", move || {
-            cancel_all_registered(&shells)?;
-            gate.wait_all_drained();
-            pty.shutdown();
-            supervisor.release_all();
-            Ok::<(), StudioError>(())
-        })
-        .await??;
-        Ok(())
+        self.shutdown_with_timeout(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT)
+            .await
     }
 }
 
@@ -787,6 +812,99 @@ mod tests {
         assert!(studio.supervisor.records().is_empty());
         assert!(!handle.effective_cwd.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_expired_deadline_retains_worktree_lock_and_reports_unreaped_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-code-shutdown-timeout-{}-{}",
+            std::process::id(),
+            crate::worktree::now_ms()
+        ));
+        let repo_dir = dir.join("repo");
+        let wt_root = dir.join("wt-root");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        let git = GitRunner::default();
+        git.run_ok(&repo_dir, ["init"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "user.email", "t@example.invalid"])
+            .unwrap();
+        git.run_ok(&repo_dir, ["config", "user.name", "T"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+        git.run_ok(&repo_dir, ["add", "-A"]).unwrap();
+        git.run_ok(&repo_dir, ["commit", "-m", "init"]).unwrap();
+
+        let studio = CodeStudio::with_config(
+            git,
+            WorktreeConfig {
+                root: wt_root,
+                ..Default::default()
+            },
+        );
+        let ctx = StudioSessionCtx {
+            studio_id: "code".into(),
+            workspace_id: "ws-timeout".into(),
+            root_path: repo_dir.clone(),
+            thread_id: "thr-timeout".into(),
+            role_id: "architect".into(),
+            focus_json: None,
+        };
+        let handle = studio
+            .prepare_workspace(PrepareWorkspaceReq {
+                workspace_id: ctx.workspace_id.clone(),
+                root_path: repo_dir,
+                thread_id: ctx.thread_id.clone(),
+                role_id: ctx.role_id.clone(),
+            })
+            .await
+            .unwrap();
+
+        #[cfg(windows)]
+        let cmd = "ping -n 30 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let cmd = "sleep 30";
+
+        let studio_shell = studio.clone();
+        let ctx_shell = ctx.clone();
+        let shell_task = tokio::spawn(async move {
+            studio_shell
+                .call_tool(
+                    &ctx_shell,
+                    ToolCall {
+                        call_id: "timeout-blocking".into(),
+                        name: "code_shell".into(),
+                        arguments: json!({ "command": cmd, "timeout_secs": 30 }),
+                    },
+                )
+                .await
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while studio.shells.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let err = studio
+            .shutdown_with_timeout(std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("un-reaped") || err.to_string().contains("retained"),
+            "unexpected shutdown timeout error: {err}"
+        );
+        assert!(studio.supervisor.has_active_lock(&handle.handle_id));
+        assert!(handle.effective_cwd.exists());
+
+        // Now perform full bounded shutdown to clean up child and release worktree.
+        let _ = studio
+            .shutdown_with_timeout(std::time::Duration::from_secs(10))
+            .await;
+        let _ = shell_task.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

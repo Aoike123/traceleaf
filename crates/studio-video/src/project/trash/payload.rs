@@ -17,6 +17,34 @@ pub(super) struct StagingDir {
 }
 
 impl StagingDir {
+    pub(super) fn at_path(path: &Path) -> Result<Self, TrashError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| TrashError::UnsafePath(path.display().to_string()))?;
+        let parent_handle = VerifiedDir::open(parent)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        parent_handle.verify()?;
+        match builder.create(path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // Allow reusing an already-created empty staging directory at this exact path.
+            }
+            result => result?,
+        }
+        let identity =
+            file_identity(path)?.ok_or_else(|| TrashError::NotFound(path.display().to_string()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            identity,
+            keep: Cell::new(false),
+        })
+    }
+
     pub(super) fn new(parent: &Path) -> Result<Self, TrashError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let parent_handle = VerifiedDir::open(parent)?;
@@ -232,19 +260,38 @@ pub(super) fn move_with_fallback(
     dst: &Path,
     overwrite: bool,
 ) -> Result<(), TrashError> {
+    move_with_fallback_staged(src, dst, overwrite, None)
+}
+
+pub(super) fn move_with_fallback_staged(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    source_staging_path: Option<&Path>,
+) -> Result<(), TrashError> {
     no_symlinks(src)?;
     match publish(src, dst, overwrite) {
         Err(TrashError::Io(e)) if e.kind() == ErrorKind::CrossesDevices => {
-            copy_across_volumes(src, dst, overwrite)
+            copy_across_volumes_staged(src, dst, overwrite, source_staging_path)
         }
         result => result,
     }
 }
 
+#[cfg(test)]
 pub(super) fn copy_across_volumes(
     src: &Path,
     dst: &Path,
     overwrite: bool,
+) -> Result<(), TrashError> {
+    copy_across_volumes_staged(src, dst, overwrite, None)
+}
+
+fn copy_across_volumes_staged(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+    source_staging_path: Option<&Path>,
 ) -> Result<(), TrashError> {
     check_destination(dst, overwrite)?;
     let dst_parent = dst
@@ -260,8 +307,14 @@ pub(super) fn copy_across_volumes(
     let src_parent = src
         .parent()
         .ok_or_else(|| TrashError::UnsafePath(src.display().to_string()))?;
-    let source_stage = StagingDir::new(src_parent)?;
-    let saved = source_stage.path.join("original");
+    let source_stage = match source_staging_path.and_then(Path::parent) {
+        Some(dir) => StagingDir::at_path(dir)?,
+        None => StagingDir::new(src_parent)?,
+    };
+    let saved = match source_staging_path {
+        Some(path) => path.to_path_buf(),
+        None => source_stage.path.join("original"),
+    };
     if file_identity(src)? != Some(original) {
         return Err(TrashError::Conflict(format!(
             "source changed: {}",

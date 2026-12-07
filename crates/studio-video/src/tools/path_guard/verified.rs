@@ -28,11 +28,14 @@ fn metadata_options() -> OpenOptions {
 fn handle_id(file: &File) -> io::Result<(u64, u64)> {
     let handle: HANDLE = file.as_raw_handle();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns an open OS `HANDLE` that remains valid and non-dangling for the
+    // duration of this call, and `&mut info` points to an aligned, properly sized, writable
+    // `BY_HANDLE_FILE_INFORMATION` structure on the stack.
     if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok((
-        info.dwVolumeSerialNumber.into(),
+        u64::from(info.dwVolumeSerialNumber),
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
 }
@@ -159,7 +162,9 @@ impl<'a> VerifiedDir<'a> {
             };
             let (from, to) = (name(from)?, name(to)?);
             let fd = self.handle.as_raw_fd();
-            // Both single-component names are relative to the same pinned directory.
+            // SAFETY: `fd` is a valid open directory descriptor owned by `self.handle`,
+            // and `from.as_ptr()` / `to.as_ptr()` are valid NUL-terminated C strings whose
+            // lifetimes span the `renameat` syscall.
             if unsafe { renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
                 return Err(io::Error::last_os_error().into());
             }

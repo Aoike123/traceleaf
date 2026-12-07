@@ -17,6 +17,27 @@ import {
 const WORKER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNNER_ENTRY = path.join(WORKER_ROOT, 'src', 'remotion-runner.ts');
 
+const COMP_FIXTURE = {
+  version: 1,
+  id: 'main',
+  name: 'Main',
+  width: 1280,
+  height: 720,
+  fps: 30,
+  duration: 2,
+  sources: {
+    title: { kind: 'text', text: 'Hello' },
+  },
+  layers: [
+    {
+      id: 'title',
+      name: 'Title',
+      time: { start: 0, duration: 2 },
+      source: 'title',
+    },
+  ],
+};
+
 function createPrebuiltBundleDir(rootDir: string, name = 'dist-bundle'): string {
   const bundleDir = path.join(rootDir, name);
   fs.mkdirSync(bundleDir, { recursive: true });
@@ -35,10 +56,16 @@ interface SubprocessOutcome {
 
 async function runRunnerSubprocess(
   args: string[],
-  options: { stdinText?: string; closeStdinImmediately?: boolean; timeoutMs?: number } = {},
+  options: {
+    stdinText?: string;
+    closeStdinImmediately?: boolean;
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<SubprocessOutcome> {
   const child: ChildProcess = spawn(process.execPath, args, {
     cwd: WORKER_ROOT,
+    env: options.env ? { ...process.env, ...options.env } : process.env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -134,12 +161,16 @@ const MP4_INPROC_FIXTURE = Buffer.concat([
   Buffer.from('mp42isom-oneshot-inproc'),
 ]);
 
-test('runOneShotExport completes real bundle export via local custom executor fixture (limit=1)', async () => {
+test('runOneShotExport completes declarative export via host-trusted bundle fixture (limit=1)', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-inproc-'));
+  const ws = path.join(tmp, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
   try {
-    createPrebuiltBundleDir(tmp, 'dist-bundle');
+    const hostBundle = createPrebuiltBundleDir(tmp, 'host-bundle');
+    fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(COMP_FIXTURE));
 
     const executor = createRemotionExecutor({
+      resolveBundle: async () => hostBundle,
       loadRenderer: async () => ({
         selectComposition: async ({ id }) => ({
           id,
@@ -159,8 +190,8 @@ test('runOneShotExport completes real bundle export via local custom executor fi
         protocol_version: 1,
         job_id: 'ren_inproc_1',
         workspace_id: 'ws_inproc',
-        root_path: tmp,
-        composition_id: 'dist-bundle',
+        root_path: ws,
+        composition_id: 'main',
         output_rel_path: 'exports/final.mp4',
         deliverable_id: 'deliv_inproc',
       },
@@ -183,7 +214,7 @@ test('runOneShotExport completes real bundle export via local custom executor fi
   }
 });
 
-test('subprocess CLI completes real bundle export via local custom executor fixture and exits cleanly', async () => {
+test('subprocess CLI completes declarative export via host-trusted bundle fixture and exits cleanly', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-cli-ok-'));
   const ws = path.join(tmp, 'ws');
   fs.mkdirSync(ws, { recursive: true });
@@ -194,7 +225,8 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
     Buffer.from('mp42isom-cli-fixture'),
   ]);
   try {
-    createPrebuiltBundleDir(ws, 'dist-bundle');
+    const hostBundle = createPrebuiltBundleDir(tmp, 'host-bundle');
+    fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(COMP_FIXTURE));
 
     const hookPath = path.join(tmp, 'remotion-fixture-hook.mjs');
     fs.writeFileSync(
@@ -220,7 +252,7 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
         '            return { id, width: 1920, height: 1080, fps: 30, durationInFrames: 90 };',
         '          }',
         '          export async function renderMedia({ outputLocation }) {',
-        "            const hdr = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypmp42'), Buffer.from([0,0,0,0]), Buffer.from('mp42isom-cli-fixture')]);",
+        "            const hdr = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from(\'ftypmp42\'), Buffer.from([0,0,0,0]), Buffer.from(\'mp42isom-cli-fixture\')]);",
         '            fs.writeFileSync(outputLocation, hdr);',
         '          }',
         '        `,',
@@ -237,12 +269,13 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
       job_id: 'ren_cli_ok',
       workspace_id: 'ws_cli',
       root_path: ws,
-      composition_id: 'dist-bundle',
+      composition_id: 'main',
       output_rel_path: 'exports/cli-final.mp4',
     });
 
     const outcome = await runRunnerSubprocess(
       ['--import', pathToFileURL(hookPath).href, RUNNER_ENTRY, '--request', requestJson],
+      { env: { VW_REMOTION_BUNDLE: hostBundle } },
     );
 
     assert.equal(outcome.exitCode, 0, `expected exit 0, stderr=${outcome.stderr}`);
@@ -263,17 +296,21 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
 
 test('in-process and subprocess CLI report clean structured failed state when Remotion renderer is absent', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-absent-'));
+  const ws = path.join(tmp, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
   try {
-    createPrebuiltBundleDir(tmp, 'dist-bundle');
+    const hostBundle = createPrebuiltBundleDir(tmp, 'host-bundle');
+    fs.writeFileSync(path.join(ws, 'main.composition.json'), JSON.stringify(COMP_FIXTURE));
 
     const inProc = await runOneShotExport({
       protocol_version: 1,
       job_id: 'ren_absent_inproc',
       workspace_id: 'ws_abs',
-      root_path: tmp,
-      composition_id: 'dist-bundle',
+      root_path: ws,
+      composition_id: 'main',
       output_rel_path: 'out/final.mp4',
     }, { executor: createRemotionExecutor({
+      resolveBundle: async () => hostBundle,
       loadRenderer: async () => { throw new Error('fixture: missing renderer'); },
     }) });
     assert.equal(inProc.ok, false);
@@ -288,8 +325,8 @@ test('in-process and subprocess CLI report clean structured failed state when Re
         protocol_version: 1,
         job_id: 'ren_absent_cli',
         workspace_id: 'ws_abs',
-        root_path: tmp,
-        composition_id: 'dist-bundle',
+        root_path: ws,
+        composition_id: 'main',
         output_rel_path: 'out/cli-absent.mp4',
       }) + '\n';
 
@@ -304,6 +341,7 @@ test('in-process and subprocess CLI report clean structured failed state when Re
     const outcome = await runRunnerSubprocess(['--import', pathToFileURL(hook).href, RUNNER_ENTRY], {
       stdinText: stdinPayload,
       closeStdinImmediately: false,
+      env: { VW_REMOTION_BUNDLE: hostBundle },
     });
     assert.equal(outcome.exitCode, 0, `expected exit 0, stderr=${outcome.stderr}`);
     const parsed = parseSingleStdoutJsonLine(outcome.stdout);
@@ -395,4 +433,38 @@ test('subprocess CLI exits non-zero on invalid CLI arguments, malformed JSON, or
   assert.notEqual(emptyStdin.exitCode, 0);
   const emptyStdinParsed = parseSingleStdoutJsonLine(emptyStdin.stdout);
   assert.equal(emptyStdinParsed.ok, false);
+});
+
+test('rejects untrusted executable workspace JS entries and workspace JS bundles by default', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-untrusted-'));
+  const ws = path.join(tmp, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  try {
+    createPrebuiltBundleDir(ws, 'dist-bundle');
+    fs.writeFileSync(path.join(ws, 'entry.tsx'), 'export const Root = () => null;');
+
+    const resBundle = await runOneShotExport({
+      protocol_version: 1,
+      job_id: 'ren_untrusted_bundle',
+      workspace_id: 'ws_untrusted',
+      root_path: ws,
+      composition_id: 'dist-bundle',
+      output_rel_path: 'out/evil.mp4',
+    });
+    assert.equal(resBundle.ok, false);
+    assert.ok(resBundle.error && resBundle.error.includes('Untrusted project executable'));
+
+    const resEntry = await runOneShotExport({
+      protocol_version: 1,
+      job_id: 'ren_untrusted_entry',
+      workspace_id: 'ws_untrusted',
+      root_path: ws,
+      composition_id: 'entry.tsx',
+      output_rel_path: 'out/evil.mp4',
+    });
+    assert.equal(resEntry.ok, false);
+    assert.ok(resEntry.error && resEntry.error.includes('untrusted executable composition_id'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

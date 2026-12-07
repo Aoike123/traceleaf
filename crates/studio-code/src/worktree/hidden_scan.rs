@@ -13,6 +13,51 @@ const GIT_WELL_KNOWN: [&str; 6] = [
     ".hgignore",
 ];
 
+fn normalize_ntfs_segment(name: &str) -> &str {
+    // Strip NTFS Alternate Data Stream suffix (`name:stream`) and trailing dots/spaces
+    // that Win32 path resolution folds to the same file or directory name.
+    let before_ads = name.split(':').next().unwrap_or(name);
+    before_ads.trim_end_matches(['.', ' '])
+}
+
+/// Returns `true` when `name` matches `.meridian` or `.vw` (case-insensitive,
+/// accounting for NTFS trailing dots/spaces and alternate data streams).
+pub(crate) fn is_forbidden_hidden_segment(name: &str) -> bool {
+    let norm = normalize_ntfs_segment(name);
+    norm.eq_ignore_ascii_case(".meridian") || norm.eq_ignore_ascii_case(".vw")
+}
+
+/// Returns `true` when `name` matches `.git` (case-insensitive, accounting for
+/// NTFS trailing dots/spaces and alternate data streams).
+pub(crate) fn is_git_segment(name: &str) -> bool {
+    normalize_ntfs_segment(name).eq_ignore_ascii_case(".git")
+}
+
+/// Returns `true` when any path segment in a candidate Git tree/diff targets
+/// `.meridian`, `.vw`, or `.git` (case-insensitive, with NTFS trailing dot/space
+/// and ADS normalization).
+#[must_use]
+pub fn has_forbidden_tree_segment(rel_path: &str) -> bool {
+    rel_path
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .any(|seg| is_forbidden_hidden_segment(seg) || is_git_segment(seg))
+}
+
+/// Scans a collection of repository-relative tree/diff paths and returns any
+/// sorted unique paths containing `.meridian`, `.vw`, or `.git` segments.
+#[must_use]
+pub fn scan_git_tree_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut hits: Vec<String> = paths
+        .into_iter()
+        .filter(|path| has_forbidden_tree_segment(path))
+        .map(|path| path.replace('\\', "/"))
+        .collect();
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
 /// Structured result of [`scan_for_hidden_state`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HiddenScanResult {
@@ -29,7 +74,6 @@ pub struct HiddenScanResult {
 /// Reports `complete == false` with `truncated_reason` whenever depth limits,
 /// entry limits, or directory read errors prevent an exhaustive scan.
 pub fn scan_for_hidden_state(root: &Path, max_entries: usize) -> HiddenScanResult {
-    const FORBIDDEN: [&str; 2] = [".meridian", ".vw"];
     let mut hits: Vec<String> = Vec::new();
     let mut truncated_reason: Option<String> = None;
     let mut record_truncation = |reason: String| {
@@ -89,11 +133,11 @@ pub fn scan_for_hidden_state(root: &Path, max_entries: usize) -> HiddenScanResul
             visited += 1;
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
-            if FORBIDDEN.contains(&name.as_str()) {
+            if is_forbidden_hidden_segment(&name) {
                 hits.push(crate::path_guard::to_posix(&path));
                 continue;
             }
-            if name == ".git" {
+            if name.eq_ignore_ascii_case(".git") {
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -137,7 +181,10 @@ pub fn list_user_visible_entries(root: &Path) -> Vec<String> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if GIT_WELL_KNOWN.contains(&name.as_str()) {
+        if GIT_WELL_KNOWN
+            .iter()
+            .any(|well_known| name.eq_ignore_ascii_case(well_known))
+        {
             continue;
         }
         out.push(name);

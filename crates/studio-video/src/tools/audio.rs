@@ -245,6 +245,182 @@ fn lock_pair<T>(p1: &Path, p2: &Path, op: impl FnOnce() -> Result<T>) -> Result<
     }
 }
 
+fn fold_segment(seg: &str) -> String {
+    #[cfg(windows)]
+    {
+        seg.trim_end_matches(['.', ' ']).to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        seg.to_string()
+    }
+}
+
+fn same_physical_target(
+    root: &Path,
+    existing_rel: &str,
+    candidate: &WorkspacePath,
+) -> Result<bool> {
+    let Ok(existing) = resolve_safe_workspace_path(root, existing_rel) else {
+        return Ok(false);
+    };
+    if same(&existing.abs_path, &candidate.abs_path) {
+        return Ok(true);
+    }
+    let existing_fold: Vec<String> = existing.rel_path.split('/').map(fold_segment).collect();
+    let candidate_fold: Vec<String> = candidate.rel_path.split('/').map(fold_segment).collect();
+    if existing_fold == candidate_fold {
+        return Ok(true);
+    }
+    if let (Some(id_a), Some(id_b)) = (
+        file_identity(&existing.abs_path)?,
+        file_identity(&candidate.abs_path)?,
+    ) && id_a == id_b
+    {
+        return Ok(true);
+    }
+    if let (Some(parent_a), Some(parent_b), Some(leaf_a), Some(leaf_b)) = (
+        existing.abs_path.parent(),
+        candidate.abs_path.parent(),
+        existing.abs_path.file_name().and_then(|s| s.to_str()),
+        candidate.abs_path.file_name().and_then(|s| s.to_str()),
+    ) && fold_segment(leaf_a) == fold_segment(leaf_b)
+        && let (Some(pid_a), Some(pid_b)) = (file_identity(parent_a)?, file_identity(parent_b)?)
+        && pid_a == pid_b
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Derives a content-versioned immutable audio path (`<stem>.<hash8>.<ext>`) from `rel_path`.
+#[must_use]
+pub fn versioned_audio_rel_path(rel_path: &str, sha256: &str) -> String {
+    let normalized = rel_path.trim().replace('\\', "/");
+    let short_hash: String = sha256.chars().take(8).collect();
+    if short_hash.is_empty() {
+        return normalized;
+    }
+    let (dir, leaf) = match normalized.rsplit_once('/') {
+        Some((d, l)) => (Some(d), l),
+        None => (None, normalized.as_str()),
+    };
+    let (stem, ext) = match leaf.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (leaf, None),
+    };
+    let versioned_leaf = if stem.ends_with(&format!(".{short_hash}")) {
+        leaf.to_string()
+    } else if let Some(ext) = ext {
+        format!("{stem}.{short_hash}.{ext}")
+    } else {
+        format!("{stem}.{short_hash}")
+    };
+    match dir {
+        Some(d) if !d.is_empty() => format!("{d}/{versioned_leaf}"),
+        _ => versioned_leaf,
+    }
+}
+
+fn versioned_audio_with_suffix(rel_path: &str, sha256: &str, attempt: u32) -> String {
+    let base = versioned_audio_rel_path(rel_path, sha256);
+    if attempt == 0 {
+        return base;
+    }
+    let (dir, leaf) = match base.rsplit_once('/') {
+        Some((d, l)) => (Some(d), l),
+        None => (None, base.as_str()),
+    };
+    let (stem, ext) = match leaf.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (leaf, None),
+    };
+    let suffixed = match ext {
+        Some(ext) => format!("{stem}-v{attempt}.{ext}"),
+        None => format!("{stem}-v{attempt}"),
+    };
+    match dir {
+        Some(d) if !d.is_empty() => format!("{d}/{suffixed}"),
+        _ => suffixed,
+    }
+}
+
+fn check_sentence_audio_collision(
+    root: &Path,
+    doc: &Value,
+    voice_rel_path: &str,
+    sentence_id: &str,
+    candidate: &WorkspacePath,
+) -> Result<()> {
+    for top_key in ["audio", "mergedAudio"] {
+        if let Some(top_file) = doc[top_key]["file"].as_str()
+            && same_physical_target(root, top_file, candidate)?
+        {
+            return Err(ToolError::Conflict(format!(
+                "voice audio path `{}` collides with document `{top_key}` file `{top_file}` in {voice_rel_path}",
+                candidate.rel_path
+            )));
+        }
+    }
+    if let Some(sentences) = doc["sentences"].as_array() {
+        for other in sentences {
+            let Some(other_id) = other["id"].as_str() else {
+                continue;
+            };
+            if other_id == sentence_id {
+                continue;
+            }
+            if let Some(other_file) = other["audio"]["file"].as_str()
+                && same_physical_target(root, other_file, candidate)?
+            {
+                return Err(ToolError::Conflict(format!(
+                    "voice audio path `{}` collides with sentence `{other_id}` audio `{other_file}` in {voice_rel_path}",
+                    candidate.rel_path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_written_audio_on_disk(
+    abs_path: &Path,
+    expected_sha256: &str,
+    expected_duration_sec: f64,
+) -> Result<()> {
+    let mut disk_bytes = Vec::new();
+    open_regular(abs_path)?.read_to_end(&mut disk_bytes)?;
+    if disk_bytes.is_empty() {
+        return Err(ToolError::Invalid(format!(
+            "verified audio file `{}` is empty on disk",
+            abs_path.display()
+        )));
+    }
+    let disk_sha = sha256_hex(&disk_bytes);
+    if !disk_sha.eq_ignore_ascii_case(expected_sha256) {
+        return Err(ToolError::Conflict(format!(
+            "disk SHA-256 verification failed for `{}` (expected {expected_sha256}, got {disk_sha})",
+            abs_path.display()
+        )));
+    }
+    let disk_duration = inspect_audio_duration(&disk_bytes).ok_or_else(|| {
+        ToolError::Invalid(format!(
+            "verified audio file `{}` has invalid audio headers on disk",
+            abs_path.display()
+        ))
+    })?;
+    if !disk_duration.is_finite()
+        || disk_duration <= 0.0
+        || (disk_duration - expected_duration_sec).abs() > 1e-6
+    {
+        return Err(ToolError::Conflict(format!(
+            "disk audio duration verification failed for `{}` (expected {expected_duration_sec}, got {disk_duration})",
+            abs_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Rejects `output_rel_path` when it resolves to the same workspace file as `voice_rel_path`.
 ///
 /// # Errors
@@ -256,19 +432,7 @@ pub fn ensure_distinct_voice_audio_paths(
 ) -> Result<(WorkspacePath, WorkspacePath)> {
     let voice_target = resolve_safe_workspace_path(root, voice_rel_path)?;
     let audio_target = resolve_safe_workspace_path(root, output_rel_path)?;
-    if voice_target.rel_path == audio_target.rel_path
-        || same(&voice_target.abs_path, &audio_target.abs_path)
-    {
-        return Err(ToolError::Invalid(format!(
-            "voice audio output path `{}` must not alias voice script `{}`",
-            audio_target.rel_path, voice_target.rel_path
-        )));
-    }
-    if let (Some(voice_id), Some(audio_id)) = (
-        file_identity(&voice_target.abs_path)?,
-        file_identity(&audio_target.abs_path)?,
-    ) && voice_id == audio_id
-    {
+    if same_physical_target(root, &voice_target.rel_path, &audio_target)? {
         return Err(ToolError::Invalid(format!(
             "voice audio output path `{}` must not alias voice script `{}`",
             audio_target.rel_path, voice_target.rel_path
@@ -435,6 +599,15 @@ fn update_voice_doc_locked(update: VoiceDocUpdate<'_>) -> Result<(Value, String)
         check_voice_guard(&raw_bytes, &doc, &voice_target.rel_path, sentence_id, g)?;
     }
 
+    let audio_candidate = resolve_safe_workspace_path(root, audio_rel_path)?;
+    check_sentence_audio_collision(
+        root,
+        &doc,
+        &voice_target.rel_path,
+        sentence_id,
+        &audio_candidate,
+    )?;
+
     let sentences = doc["sentences"]
         .as_array_mut()
         .ok_or_else(|| ToolError::Invalid("expected voice sentences array".into()))?;
@@ -576,10 +749,11 @@ pub fn commit_voice_synthesis_update(
     })
 }
 
-/// Validates audio bytes, verifies `guard`, writes synced audio, and commits `.voice.json`.
+/// Validates audio bytes, verifies `guard`, writes synced audio (never overwriting active
+/// audio in place), verifies disk SHA-256 and duration, and CAS-commits `.voice.json`.
 ///
 /// # Errors
-/// Returns [`ToolError::Conflict`] on stale revision or changed sentence text, or
+/// Returns [`ToolError::Conflict`] on stale revision, colliding target audio, or changed sentence text, or
 /// [`ToolError::Invalid`] on path aliasing, invalid/empty audio, or schema failure.
 pub fn commit_voice_synthesis_bytes(
     root: &Path,
@@ -588,6 +762,64 @@ pub fn commit_voice_synthesis_bytes(
     output_rel_path: &str,
     audio_bytes: &[u8],
     guard: VoiceSentenceGuard<'_>,
+) -> Result<VoiceSynthesisCommit> {
+    commit_voice_synthesis_bytes_inner(
+        root,
+        voice_rel_path,
+        sentence_id,
+        output_rel_path,
+        audio_bytes,
+        guard,
+        false,
+    )
+}
+
+/// Validates audio bytes, verifies `guard`, writes a new immutable content-versioned audio file,
+/// verifies disk SHA-256 and duration, and CAS-commits `.voice.json`.
+///
+/// # Errors
+/// Returns [`ToolError::Conflict`] on stale revision, colliding target audio, or changed sentence text, or
+/// [`ToolError::Invalid`] on path aliasing, invalid/empty audio, or schema failure.
+pub fn commit_voice_synthesis_versioned_bytes(
+    root: &Path,
+    voice_rel_path: &str,
+    sentence_id: &str,
+    output_rel_path: &str,
+    audio_bytes: &[u8],
+    guard: VoiceSentenceGuard<'_>,
+) -> Result<VoiceSynthesisCommit> {
+    commit_voice_synthesis_bytes_inner(
+        root,
+        voice_rel_path,
+        sentence_id,
+        output_rel_path,
+        audio_bytes,
+        guard,
+        true,
+    )
+}
+
+fn pick_immutable_target_rel(root: &Path, requested_rel: &str, sha256: &str) -> Result<String> {
+    for attempt in 0..64u32 {
+        let candidate_rel = versioned_audio_with_suffix(requested_rel, sha256, attempt);
+        let candidate_wp = resolve_safe_workspace_path(root, &candidate_rel)?;
+        if std::fs::symlink_metadata(&candidate_wp.abs_path).is_err() {
+            return Ok(candidate_wp.rel_path);
+        }
+    }
+    Err(ToolError::Conflict(format!(
+        "exhausted unique versioned filenames for `{requested_rel}`"
+    )))
+}
+
+fn commit_voice_synthesis_bytes_inner(
+    root: &Path,
+    voice_rel_path: &str,
+    sentence_id: &str,
+    output_rel_path: &str,
+    audio_bytes: &[u8],
+    guard: VoiceSentenceGuard<'_>,
+    force_versioned: bool,
 ) -> Result<VoiceSynthesisCommit> {
     if audio_bytes.is_empty() {
         return Err(ToolError::Invalid(
@@ -608,11 +840,11 @@ pub fn commit_voice_synthesis_bytes(
     let sample_rate = inspect_audio_sample_rate(audio_bytes);
     let sha256 = sha256_hex(audio_bytes);
 
-    let (voice_target, audio_target) =
+    let (voice_target, requested_target) =
         ensure_distinct_voice_audio_paths(root, voice_rel_path, output_rel_path)?;
 
-    lock_pair(&voice_target.abs_path, &audio_target.abs_path, || {
-        // Pre-verify revision and sentence text before writing audio bytes to disk.
+    let effective_rel_path = with_target_lock(&voice_target.abs_path, || {
+        // Pre-verify revision, sentence text, and collisions before touching disk.
         let mut raw_bytes = Vec::new();
         open_regular(&voice_target.abs_path)?.read_to_end(&mut raw_bytes)?;
         let raw = std::str::from_utf8(&raw_bytes)
@@ -621,19 +853,76 @@ pub fn commit_voice_synthesis_bytes(
         let doc: Value = serde_json::from_str(trimmed)?;
         validate_voice(&doc)?;
         check_voice_guard(&raw_bytes, &doc, &voice_target.rel_path, sentence_id, guard)?;
+        check_sentence_audio_collision(
+            root,
+            &doc,
+            &voice_target.rel_path,
+            sentence_id,
+            &requested_target,
+        )?;
+
+        let current_active_for_sentence = doc["sentences"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(sentence_id)))
+            .and_then(|s| s["audio"]["file"].as_str());
+        let needs_versioned = force_versioned
+            || std::fs::symlink_metadata(&requested_target.abs_path).is_ok()
+            || current_active_for_sentence
+                .map(|f| same_physical_target(root, f, &requested_target))
+                .transpose()?
+                .unwrap_or(false);
+        if needs_versioned {
+            pick_immutable_target_rel(root, &requested_target.rel_path, &sha256)
+        } else {
+            Ok(requested_target.rel_path.clone())
+        }
+    })?;
+
+    let (voice_target, audio_target) =
+        ensure_distinct_voice_audio_paths(root, voice_rel_path, &effective_rel_path)?;
+
+    lock_pair(&voice_target.abs_path, &audio_target.abs_path, || {
+        // Re-verify revision and sentence text inside the full pair lock before writing.
+        let mut raw_bytes = Vec::new();
+        open_regular(&voice_target.abs_path)?.read_to_end(&mut raw_bytes)?;
+        let raw = std::str::from_utf8(&raw_bytes)
+            .map_err(|_| ToolError::Invalid("voice document must be valid UTF-8".into()))?;
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        let doc: Value = serde_json::from_str(trimmed)?;
+        validate_voice(&doc)?;
+        check_voice_guard(&raw_bytes, &doc, &voice_target.rel_path, sentence_id, guard)?;
+        check_sentence_audio_collision(
+            root,
+            &doc,
+            &voice_target.rel_path,
+            sentence_id,
+            &audio_target,
+        )?;
+
+        if std::fs::symlink_metadata(&audio_target.abs_path).is_ok() {
+            // Re-check if an active or concurrent write materialized at this versioned path.
+            return Err(ToolError::Conflict(format!(
+                "immutable audio target `{}` already exists",
+                audio_target.rel_path
+            )));
+        }
 
         atomic_write(
             &audio_target.abs_path,
-            |candidate| verify_publish_candidate(root, output_rel_path, &audio_target, candidate),
+            |candidate| {
+                verify_publish_candidate(root, &effective_rel_path, &audio_target, candidate)
+            },
             |file| {
                 file.write_all(audio_bytes)?;
                 Ok(())
             },
             || {
-                resolve_safe_workspace_path(root, output_rel_path)?;
+                resolve_safe_workspace_path(root, &effective_rel_path)?;
                 Ok(())
             },
         )?;
+
+        verify_written_audio_on_disk(&audio_target.abs_path, &sha256, duration_sec)?;
 
         let (document, doc_rev) = update_voice_doc_locked(VoiceDocUpdate {
             root,
@@ -1025,6 +1314,121 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s2_updated["sentences"][1]["state"], "ready");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resynthesis_creates_versioned_immutable_file_and_blocks_physical_path_collisions() {
+        let root = scratch_dir();
+        let voice_rel = "script.voice.json";
+        let initial = json!({
+            "version": 1,
+            "title": "Narration",
+            "voice": Value::Null,
+            "sentences": [
+                { "id": "s1", "text": "Line one", "state": "empty" },
+                { "id": "s2", "text": "Line two", "state": "empty" }
+            ],
+            "audio": Value::Null,
+            "updatedAt": "2026-01-01T00:00:00Z"
+        });
+        fs::write(
+            root.join(voice_rel),
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        let wav_v1 = pcm_wav(16_000, 16_000);
+        let snap1 = read_voice_sentence_snapshot(&root, voice_rel, "s1").unwrap();
+        let commit1 = commit_voice_synthesis_bytes(
+            &root,
+            voice_rel,
+            "s1",
+            "audio/s1.wav",
+            &wav_v1,
+            VoiceSentenceGuard {
+                expected_text: &snap1.sentence_text,
+                expected_doc_rev: &snap1.doc_rev,
+            },
+        )
+        .unwrap();
+        assert_eq!(commit1.audio_rel_path, "audio/s1.wav");
+        assert_eq!(fs::read(root.join("audio/s1.wav")).unwrap(), wav_v1);
+
+        // Stale CAS fails without overwriting existing active audio.
+        let wav_v2 = pcm_wav(24_000, 24_000);
+        assert!(matches!(
+            commit_voice_synthesis_bytes(
+                &root,
+                voice_rel,
+                "s1",
+                "audio/s1.wav",
+                &wav_v2,
+                VoiceSentenceGuard {
+                    expected_text: &snap1.sentence_text,
+                    expected_doc_rev: &snap1.doc_rev,
+                },
+            ),
+            Err(ToolError::Conflict(_))
+        ));
+        assert_eq!(fs::read(root.join("audio/s1.wav")).unwrap(), wav_v1);
+
+        // Valid re-synthesis writes an immutable versioned file and preserves old active audio.
+        let snap2 = read_voice_sentence_snapshot(&root, voice_rel, "s1").unwrap();
+        let commit2 = commit_voice_synthesis_bytes(
+            &root,
+            voice_rel,
+            "s1",
+            "audio/s1.wav",
+            &wav_v2,
+            VoiceSentenceGuard {
+                expected_text: &snap2.sentence_text,
+                expected_doc_rev: &snap2.doc_rev,
+            },
+        )
+        .unwrap();
+        assert_ne!(commit2.audio_rel_path, "audio/s1.wav");
+        assert!(commit2.audio_rel_path.starts_with("audio/s1."));
+        assert_eq!(fs::read(root.join("audio/s1.wav")).unwrap(), wav_v1);
+        assert_eq!(
+            fs::read(root.join(&commit2.audio_rel_path)).unwrap(),
+            wav_v2
+        );
+
+        // Explicit versioned commit always uses `<stem>.<hash8>.<ext>`.
+        let snap_s2 = read_voice_sentence_snapshot(&root, voice_rel, "s2").unwrap();
+        let s2_commit = commit_voice_synthesis_versioned_bytes(
+            &root,
+            voice_rel,
+            "s2",
+            "audio/s2.wav",
+            &wav_v2,
+            VoiceSentenceGuard {
+                expected_text: &snap_s2.sentence_text,
+                expected_doc_rev: &snap_s2.doc_rev,
+            },
+        )
+        .unwrap();
+        assert!(s2_commit.audio_rel_path.starts_with("audio/s2."));
+
+        // Physical collision across sentences (e.g. mixed-case alias to s1's active file) is rejected.
+        let snap_s2_again = read_voice_sentence_snapshot(&root, voice_rel, "s2").unwrap();
+        let collided = commit_voice_synthesis_bytes(
+            &root,
+            voice_rel,
+            "s2",
+            &commit2.audio_rel_path.to_uppercase(),
+            &wav_v1,
+            VoiceSentenceGuard {
+                expected_text: &snap_s2_again.sentence_text,
+                expected_doc_rev: &snap_s2_again.doc_rev,
+            },
+        );
+        assert!(
+            matches!(collided, Err(ToolError::Conflict(_))),
+            "{collided:?}"
+        );
 
         fs::remove_dir_all(&root).unwrap();
     }

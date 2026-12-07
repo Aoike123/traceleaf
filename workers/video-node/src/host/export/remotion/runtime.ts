@@ -11,7 +11,9 @@ export interface ChromiumOptions {
   gl?: 'angle' | 'angle-egl' | 'egl' | 'swiftshader' | 'swangle' | 'vulkan' | 'desktop' | null;
   ignoreCertificateErrors?: boolean;
   enableMultiProcessOnLinux?: boolean;
-  [key: string]: unknown;
+  disableWebSecurity?: boolean;
+  allowFileAccessFromFiles?: boolean;
+  hostResolverRules?: string;
 }
 
 interface RemotionBundlerModule {
@@ -189,15 +191,123 @@ export function chromeExecutable() {
   );
 }
 
+const LOOPBACK_ONLY_HOST_RULES =
+  'MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE [::1]';
+
+const FORBIDDEN_CHROMIUM_FLAG_PREFIXES = [
+  '--no-sandbox',
+  '--disable-setuid-sandbox',
+  '--disable-web-security',
+  '--allow-file-access-from-files',
+  '--allow-running-insecure-content',
+  '--ignore-certificate-errors',
+  '--host-resolver-rules',
+];
+
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1';
+}
+
+/**
+ * Strips insecure Chromium launch flags (`--no-sandbox`, `--disable-web-security`, etc.)
+ * and enforces loopback-only host resolution bound to the job's isolated local media server.
+ */
+export function sanitizeChromiumArgs(
+  rawArgs: readonly string[] = [],
+  allowedOriginUrl?: string,
+): string[] {
+  const filtered = rawArgs.filter((flag) => {
+    const normalized = flag.trim().toLowerCase();
+    return !FORBIDDEN_CHROMIUM_FLAG_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+  });
+  if (allowedOriginUrl) {
+    const parsed = assertLoopbackServeUrl(allowedOriginUrl);
+    if (parsed) {
+      filtered.push(
+        `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE ${parsed.hostname} , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE [::1]`,
+      );
+      return filtered;
+    }
+  }
+  filtered.push(`--host-resolver-rules=${LOOPBACK_ONLY_HOST_RULES}`);
+  return filtered;
+}
+
+/**
+ * Validates that a renderer `serveUrl` is either a verified non-symlink local bundle directory
+ * or a loopback HTTP URL (`127.0.0.1`, `localhost`, `[::1]`) — rejecting remote origins and `file://`.
+ */
+export function assertLoopbackServeUrl(serveUrl: string): URL | null {
+  const trimmed = serveUrl.trim();
+  if (!trimmed) {
+    throw new Error('serveUrl must not be empty');
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`invalid serveUrl: ${trimmed}`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`disallowed serveUrl protocol "${parsed.protocol}" (expected http loopback)`);
+    }
+    if (!isLoopbackHost(parsed.hostname)) {
+      throw new Error(`disallowed non-loopback serveUrl host "${parsed.hostname}"`);
+    }
+    return parsed;
+  }
+  const stat = fs.lstatSync(trimmed, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`serveUrl bundle directory is missing or unsafe: ${trimmed}`);
+  }
+  return null;
+}
+
+/**
+ * Checks whether `candidateDir` matches a host-trusted prebuilt Remotion bundle location
+ * (not an arbitrary workspace folder).
+ */
+export function isHostTrustedBundleDir(candidateDir: string): boolean {
+  const resolved = path.resolve(candidateDir);
+  const trusted = [
+    process.env.VW_REMOTION_BUNDLE?.trim(),
+    BUNDLE,
+    STAGED_BUNDLE,
+  ].filter((p): p is string => Boolean(p));
+  return trusted.some((t) => {
+    try {
+      return fs.realpathSync.native(path.resolve(t)) === fs.realpathSync.native(resolved);
+    } catch {
+      return path.resolve(t) === resolved;
+    }
+  });
+}
+
 const GL = () => (process.env.VW_GL || 'angle-egl').toLowerCase() as ChromiumOptions['gl'];
 
-export function chromiumOptions(): ChromiumOptions {
-  return { gl: GL(), ignoreCertificateErrors: false, enableMultiProcessOnLinux: true };
+export function chromiumOptions(allowedOriginUrl?: string): ChromiumOptions {
+  let hostResolverRules = LOOPBACK_ONLY_HOST_RULES;
+  if (allowedOriginUrl) {
+    const parsed = assertLoopbackServeUrl(allowedOriginUrl);
+    if (parsed) {
+      hostResolverRules = `MAP * ~NOTFOUND , EXCLUDE ${parsed.hostname} , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE [::1]`;
+    }
+  }
+  return {
+    gl: GL(),
+    ignoreCertificateErrors: false,
+    enableMultiProcessOnLinux: true,
+    disableWebSecurity: false,
+    allowFileAccessFromFiles: false,
+    hostResolverRules,
+  };
 }
 
 /** 允许 angle-egl 失败时回退 swangle：返回 [主选项, 回退选项 | null]。 */
-export function chromiumAttempts(): ChromiumOptions[] {
-  const first = chromiumOptions();
+export function chromiumAttempts(allowedOriginUrl?: string): ChromiumOptions[] {
+  const first = chromiumOptions(allowedOriginUrl);
   if (first.gl === 'swangle') return [first];
   return [first, { ...first, gl: 'swangle' }];
 }

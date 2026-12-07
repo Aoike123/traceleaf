@@ -16,6 +16,9 @@ pub(crate) const ISOLATION_PREFIX: &str = "wt";
 pub struct WorktreeConfig {
     /// Dedicated OS directory that holds every worktree.
     pub root: PathBuf,
+    /// Optional external host data directory whose `locks/` subdirectory stores
+    /// cross-process worktree and file-edit lock metadata.
+    pub data_dir: Option<PathBuf>,
     /// Branch prefix; the branch is `<prefix>/<slug>`.
     pub branch_prefix: String,
     /// When `true`, `release_workspace` deletes the worktree directory as well as pruning.
@@ -28,10 +31,28 @@ impl Default for WorktreeConfig {
     fn default() -> Self {
         Self {
             root: default_worktree_root(),
+            data_dir: None,
             branch_prefix: BRANCH_PREFIX.to_string(),
             remove_on_release: true,
             keep_dirty_on_release: true,
         }
+    }
+}
+
+impl WorktreeConfig {
+    /// Returns the external lock directory used for worktree and file-edit leases.
+    #[must_use]
+    pub fn locks_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.data_dir {
+            return dir.join("locks");
+        }
+        if let Some(raw) = std::env::var_os("MERIDIAN_DATA_DIR") {
+            let trimmed = raw.to_string_lossy().trim().to_string();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("locks");
+            }
+        }
+        self.root.join("locks")
     }
 }
 

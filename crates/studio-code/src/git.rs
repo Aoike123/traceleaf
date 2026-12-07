@@ -6,11 +6,20 @@
 //! with an argv array), which removes quoting/injection as an attack surface.
 
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+use os_core::process::ProcessTree;
 
 use crate::error::{CodeError, CodeResult};
 use crate::path_guard::local_path;
+
+/// Default wall-clock deadline for a single git subprocess invocation (including hooks).
+pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default output capture cap per stream for git invocations (32 MiB).
+pub const DEFAULT_MAX_GIT_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// A completed git invocation.
 #[derive(Clone, Debug)]
@@ -56,6 +65,8 @@ fn first_non_empty<'a>(a: &'a str, b: &'a str) -> &'a str {
 #[derive(Clone, Debug)]
 pub struct GitRunner {
     program: OsString,
+    timeout: Duration,
+    max_output_bytes: usize,
 }
 
 impl Default for GitRunner {
@@ -69,10 +80,25 @@ impl GitRunner {
     pub fn new(program: impl Into<OsString>) -> Self {
         Self {
             program: program.into(),
+            timeout: DEFAULT_GIT_TIMEOUT,
+            max_output_bytes: DEFAULT_MAX_GIT_OUTPUT_BYTES,
         }
     }
 
-    /// Runs `git <args>` inside `cwd`, capturing stdout/stderr.
+    /// Overrides the per-command wall-clock timeout (including Git hooks).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Returns the configured per-command wall-clock timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Runs `git <args>` inside `cwd`, capturing stdout/stderr within a bounded deadline.
     ///
     /// Environment hardening:
     /// - `GIT_OPTIONAL_LOCKS=0` — read-only queries never take index locks;
@@ -93,18 +119,27 @@ impl GitRunner {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW: never flash a console window from a GUI/Tauri host.
-            cmd.creation_flags(0x0800_0000);
-        }
 
-        let out = cmd.output().map_err(|e| {
-            CodeError::Process(format!(
-                "cannot spawn `{}`: {e}",
+        let out = ProcessTree::run_bounded_with_deadline(
+            &mut cmd,
+            self.timeout,
+            self.max_output_bytes,
+            None,
+        )
+        .map_err(|e| match e.kind() {
+            ErrorKind::TimedOut => CodeError::Process(format!(
+                "`{}` timed out after {:?}: {e}",
+                self.program.to_string_lossy(),
+                self.timeout
+            )),
+            ErrorKind::Interrupted => CodeError::Process(format!(
+                "`{}` cancelled: {e}",
                 self.program.to_string_lossy()
-            ))
+            )),
+            _ => CodeError::Process(format!(
+                "cannot run `{}`: {e}",
+                self.program.to_string_lossy()
+            )),
         })?;
 
         Ok(GitOutput {
@@ -469,5 +504,23 @@ merged
         let runner = GitRunner::new("meridian-definitely-not-a-real-git-binary");
         let err = runner.run(Path::new("."), ["--version"]).unwrap_err();
         assert_eq!(err.kind(), "process_failed");
+    }
+
+    #[test]
+    fn hung_git_invocation_fails_cleanly_at_deadline() {
+        #[cfg(windows)]
+        let (prog, args) = ("cmd", ["/C", "ping -n 30 127.0.0.1 >nul"]);
+        #[cfg(not(windows))]
+        let (prog, args) = ("sh", ["-c", "sleep 30"]);
+
+        let runner = GitRunner::new(prog).with_timeout(Duration::from_millis(120));
+        let started = std::time::Instant::now();
+        let err = runner.run(Path::new("."), args).unwrap_err();
+        assert_eq!(err.kind(), "process_failed");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error message: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

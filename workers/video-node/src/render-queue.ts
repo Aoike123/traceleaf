@@ -22,6 +22,7 @@ import {
   resolveSafeWorkspacePath,
 } from './path-guard.ts';
 import {
+  assertLoopbackServeUrl,
   chromeExecutable,
   chromiumAttempts,
   getBundle,
@@ -68,6 +69,7 @@ export interface RemotionRendererModule {
 export interface RemotionExecutorDeps {
   loadRenderer?: () => Promise<Partial<RemotionRendererModule>>;
   resolveBundle?: (entry?: string, sources?: string[]) => Promise<string>;
+  allowUntrustedProjectBundles?: boolean;
 }
 
 export class RenderOutputConflictError extends Error {
@@ -177,32 +179,68 @@ function verifyExportParentBeforeWrite(
   }
 }
 
+function isUntrustedWorkspaceExecutable(absPath: string): boolean {
+  const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (stat.isDirectory()) {
+    return (
+      fs.existsSync(path.join(absPath, 'bundle.js')) ||
+      fs.existsSync(path.join(absPath, 'vw-bundle.json')) ||
+      fs.existsSync(path.join(absPath, 'index.html'))
+    );
+  }
+  return /\.(tsx?|jsx?|mjs|cjs)$/i.test(absPath);
+}
+
 function resolveWorkspaceEntry(
   rootPath: string,
   compositionId: string,
+  allowUntrustedProjectBundles: boolean,
 ):
   | { kind: 'composition'; abs: string; rel: string }
   | { kind: 'bundle-entry'; abs: string }
   | null {
-  const candidates = [
-    compositionId,
-    `${compositionId}.composition.json`,
+  const declarativeCandidates = [
+    ...(compositionId && /\.composition\.json$/i.test(compositionId) ? [compositionId] : []),
+    ...(compositionId ? [`${compositionId}.composition.json`] : []),
     'main.composition.json',
-    'entry.tsx',
-    'src/index.tsx',
-    'src/index.ts',
   ];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
+  for (const candidate of declarativeCandidates) {
     try {
       const { absPath: abs, relPath: rel } = resolveSafeWorkspacePath(rootPath, candidate);
       if (!fs.existsSync(abs)) continue;
       if (/\.composition\.json$/i.test(abs)) {
         return { kind: 'composition', abs, rel };
       }
-      return { kind: 'bundle-entry', abs };
     } catch {
-      // Ignore non-existent or out-of-root candidate names like "Main"
+      // Ignore non-existent or out-of-root candidate names
+    }
+  }
+
+  const executableCandidates = [
+    compositionId,
+    'entry.tsx',
+    'src/index.tsx',
+    'src/index.ts',
+  ];
+  for (const candidate of executableCandidates) {
+    if (!candidate) continue;
+    try {
+      const { absPath: abs, relPath: rel } = resolveSafeWorkspacePath(rootPath, candidate);
+      if (!fs.existsSync(abs)) continue;
+      if (isUntrustedWorkspaceExecutable(abs) || candidate !== compositionId) {
+        if (!allowUntrustedProjectBundles) {
+          throw new Error(
+            `Untrusted project executable entry or JS bundle "${rel}" is rejected by default; use a declarative .composition.json document or a host-trusted bundle`,
+          );
+        }
+        return { kind: 'bundle-entry', abs };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Untrusted project executable')) {
+        throw err;
+      }
+      // Ignore non-existent or out-of-root candidate names
     }
   }
   return null;
@@ -349,6 +387,7 @@ async function withDocumentAssets<T>(
 
 export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJobExecutor {
   const resolveBundle = deps.resolveBundle ?? getBundle;
+  const allowUntrusted = deps.allowUntrustedProjectBundles === true;
   const loadRenderer =
     deps.loadRenderer ??
     (async () => {
@@ -365,7 +404,7 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
     const outAbs = stagingAbs ?? finalAbs;
     const { format, codec } = resolveEncoding(job);
 
-    const entry = resolveWorkspaceEntry(job.root_path, job.composition_id);
+    const entry = resolveWorkspaceEntry(job.root_path, job.composition_id, allowUntrusted);
     if (!entry) {
       throw new Error(
         `Remotion composition or entry not found in workspace for "${job.composition_id}"`,
@@ -398,6 +437,17 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
       serveUrl = await resolveBundle(entry.abs);
     }
 
+    const validatedOrigin = assertLoopbackServeUrl(serveUrl);
+    if (!allowUntrusted && validatedOrigin === null) {
+      const canonicalRoot = resolveCanonicalPath(job.root_path);
+      const canonicalBundle = resolveCanonicalPath(serveUrl);
+      if (isWithinNormalized(canonicalRoot, canonicalBundle)) {
+        throw new Error(
+          `Untrusted JS bundle inside project workspace "${serveUrl}" is rejected by default`,
+        );
+      }
+    }
+
     const fp = rendererFingerprint();
     let renderer: Partial<RemotionRendererModule>;
     try {
@@ -427,9 +477,10 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
     }
 
     const browserExecutable = chromeExecutable();
-    const attempts = chromiumAttempts();
+    const attempts = chromiumAttempts(validatedOrigin ? validatedOrigin.origin : undefined);
 
     return withDocumentAssets(serveUrl, doc, job.root_path, async (serveUrl, inputProps) => {
+      assertLoopbackServeUrl(serveUrl);
       // Older hosts pass a .tmp staging path. FFmpeg needs the actual container
       // extension; publish back to exactly the path specified in the request.
       const temp =
