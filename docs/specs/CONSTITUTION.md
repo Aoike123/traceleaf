@@ -1,6 +1,6 @@
 # Meridian 项目宪法（Constitution）
 
-> 状态：FROZEN（Phase 0 宪法修订 · Constitutional Lock v1.2.1）
+> 状态：FROZEN（Phase 4 终局对齐 · Constitutional Lock v1.2.2）
 > 适用范围：Meridian 全仓（`crates/os-*` 内核层 + `crates/os-app` 组合根 + `crates/studio-*` 工作室 + `apps/desktop` Tauri 壳层 + `apps/web` 前端 + `workers/video-node` + 测试与门禁脚本）
 > 规范镜像：本文与 [`.specify/memory/constitution.md`](../../.specify/memory/constitution.md) 为同一宪法的双路径同步文本，二者红线与治理条款必须保持 100% 一致；与历史草案或局部设计文档冲突时，以本宪法及 `docs/specs/` 冻结规范为准。
 
@@ -28,14 +28,14 @@
 3. **跨 Crate 依赖严格单向（`crates/os-*` 禁止反向依赖 `studio-*`）**：
    - **OS 内核层**（`crates/os-core`、`crates/os-db`、`crates/os-pool`、`crates/os-telemetry`、`crates/os-governance`、`crates/os-scheduler`、`crates/os-studio-sdk`、`crates/os-runtime`）必须严格保持单向依赖 DAG，**严禁**在 `[dependencies]` 或 `[dev-dependencies]` 中反向依赖任何 `crates/studio-*` crate（`studio-code`、`studio-video`、`studio-video-drivers`、`studio-video-bridge`）。跨工作室编排与工具调用必须且仅能通过 `crates/os-studio-sdk` 定义的 Trait（`StudioPlugin` / `StudioRegistry`）单向解耦。
    - **应用组合根边界**：`crates/os-app`（`MeridianApp`）仅作为宿主无关的应用服务门面与组合根（位于 `os-*` 内核层与 `studio-*` 插件层之上、`apps/desktop/src-tauri` 之下）；任何 OS 内核层 crate 严禁反向依赖 `os-app` 或 `studio-*`。
-   - **既有合规债务锁定**：当前 `crates/os-runtime/Cargo.toml` 存在的 `[dev-dependencies] studio-code`（用于 `tests/cli_sessions.rs` 与 `tests/native_turns.rs`）属待清零的历史逆向测试依赖，严禁新增任何 `crates/os-*` → `studio-*` 依赖，并须在后续测试清理中替换为 `os-runtime` 内置 mock `StudioPlugin`。
+   - **已清零历史合规债务**：`crates/os-runtime/Cargo.toml` 原 `[dev-dependencies] studio-code` 已移除并替换为 `os-runtime` 内置 mock `StudioPlugin`（保留真实子进程回收测试覆盖），全仓严格保持单向 Crate DAG。
 
 ### 1.3 用户工作区 100% 纯净，零隐藏目录（Red Line 3）
 
 1. **严禁污染用户工作区**：严禁向任何用户代码仓库或视频项目工作区写入 `.meridian/`、`.vw/` 或任何隐藏状态目录、临时配置数据库、回收站账本、Git Worktree 副本、CLI 隔离 `HOME` 或渲染暂存目录。
 2. **宿主机受控目录隔离与路径守卫**：
    - 所有应用数据库（`meridian.db`）、凭据保险箱（`CredentialVault`）、CLI 隔离目录（`cli-homes/`）、Code Git Worktree（`worktrees/`）、`ManagedTrashStore` 回收站账本、全局片库存储与 Remotion 渲染暂存区（`render-staging` / `MERIDIAN_RENDER_SCRATCH` / `os.tmpdir()`）必须严格落盘于宿主机受控 `data_dir` 或系统临时目录。
-   - `os_core::path_guard`、`studio_code::path_guard`、`studio_video::path_guard` / `ManagedTrashStore` 与 `workers/video-node/src/path-guard.ts` 必须对工作区路径强制拦截 `.meridian` / `.vw` 路径段、`..` 穿越、UNC 路径、NUL 字节与符号链接/联接越界；`data_dir` 与所有已注册工作区根目录必须保持**严格互不包含**（`apps/desktop/src-tauri/src/state.rs` 与 `crates/os-app/src/{lib.rs,catalog_service.rs}` 强制校验，严禁在缺失 `app_data_dir` 时静默回退到 `.meridian-data` CWD 目录）。
+   - `os_core::path_guard`、`studio_code::path_guard`、`studio_video::path_guard` / `ManagedTrashStore` 与 `workers/video-node/src/path-guard.ts` 必须对工作区路径强制拦截 `.meridian` / `.vw` 路径段、`..` 穿越、UNC 路径、NUL 字节与符号链接/联接越界；`data_dir` 与所有已注册工作区根目录必须保持**严格互不包含**（`apps/desktop/src-tauri/src/state.rs` 与 `crates/os-app/src/{lib.rs,catalog/workspace.rs}` 强制校验，严禁在缺失 `app_data_dir` 时静默回退到 `.meridian-data` CWD 目录）。
 
 ### 1.4 作用域铁律（六个边界互不越界）
 
@@ -51,7 +51,7 @@
 ## 2. 不可妥协的视觉宪章（单一 D65 暗房系统）
 
 1. **单一极性与零散值 Hex 清零**：全站仅保留 D65 黑曜石暗房单一深色极性，严禁 `light-dark()`、浅色模式切换（含 `[data-theme="light"]` / `[data-color-scheme="light"]`）或高对比刺眼白块主按钮。除 `apps/web/src/design/tokens.css`（及遥测 `#4c8df6` 白名单 `telemetry.css`、`quota-fixtures.ts`）外，全站 `.css` / `.tsx` / `.ts` UI 代码硬编码十六进制色值必须归零；所有旧式浅色、`34px`/`232px`/`#ededef` 等冲突规范文档已于 Phase 0 清理替代，统一以本宪法及 `docs/specs/IA_AND_UI_DESIGN.md`、`docs/specs/FEEL_SPEC.md` 为唯一准绳。
-2. **六层中性表面阶梯**（`apps/web/src/design/tokens.css` 与 `video-darkroom.css` 共用唯一真源；其中 `--surface-stage` 在 CSS 根令牌中对应 `--surface: #0b0c0e`，并由 `--vw-stage` 别名复用）：
+2. **六层中性表面阶梯**（`apps/web/src/design/tokens.css` 为唯一色值真源，并由 `video-{canvas,director,editors}.css` 共用；其中 `--surface-stage` 在 CSS 根令牌中对应 `--surface: #0b0c0e`，并由 `--vw-stage` 别名复用）：
    - `--surface-monitor: #0A0B0E`（监视器外框、纯黑播放区 `--monitor-pure: #000000`）
    - `--surface-stage: #0B0C0E`（对应 `--surface`，底层舞台、画布点阵底、时间线轨道底）
    - `--surface-panel: #121417`（单一 40px 顶栏、左右侧栏底）
@@ -108,9 +108,9 @@
 
 | 红线 | 当前自动化门禁 | 当前人工/待补门禁缺口 |
 | :--- | :--- | :--- |
-| **Red Line 1**（净室融合 / 零软链 / 零 shim / 零 `@deepseek-ai/*`） | `apps/web`: `check:ui-feel` + `workbench-structure.test.ts`；`workers/video-node`: `worker.test.ts`（`Exit Gate #1`） | `workers/video-node` 尚缺 symlink 与 `/vw-api/` 检查；`crates/*` 与 `apps/desktop/*` 尚缺跨仓软链与禁词 CI 扫描 |
-| **Red Line 2**（`FEEL_SPEC.md` 不可私改 + D65 暗房 + 零散值 Hex） | `npm --workspace=apps/web run check:ui-feel`、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel`；Phase 0 已对齐四方基线并清理冲突旧文档 | Phase 3A-FE/3B-FE/4 推进：`tokens.css` 外硬编码 Hex 归零并写入 `check-ui-feel` 门禁、GPU `transform` 合成、5 级 `Esc`/`Shift+\`、`cy-drill` 零跳动与 Playwright WCAG 2.2 AA 断言 |
-| **Red Line 3**（工作区零 `.meridian/` / `.vw/` + 互不包含） | `os-core::path_guard`、`studio-code` worktree/path_guard 测试、`studio-video` trash/path_guard 测试、`studio-video-bridge` `zero_node`/`one_shot` 测试、`workers/video-node` `remotion-runner.test.ts` / `worker.test.ts` | Phase 2A 推进：彻底移除 `apps/desktop/src-tauri/src/state.rs` 的 `.meridian-data` CWD 回退，并在 `crates/os-app` 强制执行 `data_dir` 与已注册工作区互不包含校验 |
-| **Red Line 4**（`IPC_CONTRACT.md` 53 命令同构 + 单向 Crate DAG） | Phase 0 已完成 `IPC_CONTRACT.md` 全量 53 命令 / 4 事件 / 4 迁移对齐；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | Phase 2A/2B 推进：移除 `crates/os-runtime` `[dev-dependencies] studio-code` 并补 Cargo DAG / 软链 CI 扫描；补全 `UpsertPoolEndpointRequest.secret` 前端透传、`fork_thread` / `studio_call_tool` / `convertFileSrc` 收口进 `lib/bridge/` 并禁止外部访问 `invokeKernel` / `__TAURI_INTERNALS__` |
+| **Red Line 1**（净室融合 / 零软链 / 零 shim / 零 `@deepseek-ai/*`） | `apps/web`: `check:ui-feel` + `workbench-structure.test.ts`；`workers/video-node`: `worker.test.ts`（`Exit Gate #1`）；全仓 DAG / reparse point 静态门禁已落地 | 持续在每次发布前执行全仓静态 hygiene 扫描 |
+| **Red Line 2**（`FEEL_SPEC.md` 不可私改 + D65 暗房 + 零散值 Hex） | `npm --workspace=apps/web run check:ui-feel`（含 `tokens.css` 外 Hex 零容忍、布局过渡禁令、原生控件禁令）、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel`（含 `feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA） | 持续门禁保护 `FEEL_SPEC.md` 冻结硬参数零漂移 |
+| **Red Line 3**（工作区零 `.meridian/` / `.vw/` + 互不包含） | `os-core::path_guard`、`studio-code` worktree/path_guard 测试、`studio-video` trash/path_guard 测试、`studio-video-bridge` `zero_node`/`one_shot` 测试、`workers/video-node` `remotion-runner.test.ts` / `worker.test.ts`；`state.rs` 已移除 `.meridian-data` CWD 回退、`crates/os-app/src/catalog/workspace.rs` 已强制互不包含 | 持续验证 `MERIDIAN_DATA_DIR` 与工作区目录隔离测试 |
+| **Red Line 4**（`IPC_CONTRACT.md` 53 命令同构 + 单向 Crate DAG） | `IPC_CONTRACT.md` 全量 53 命令 / 4 事件 / 4 迁移对齐；`crates/os-runtime/Cargo.toml` 已移除 `[dev-dependencies] studio-code`；`apps/web/src/lib/bridge/` 已收口 `secret`、`forkThread`、`studioCallTool`、`convertFileSrc` 且 `check-ui-feel` 禁止外部 `invokeKernel`/`__TAURI_INTERNALS__`；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | 保持新增命令经 §4.2 三方同步注册 |
 
-**Version**: 1.2.1 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 1.2.2 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07

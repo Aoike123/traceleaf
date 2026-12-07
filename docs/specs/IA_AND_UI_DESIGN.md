@@ -75,7 +75,7 @@
 | :--- | :--- | :--- |
 | **Claude Code Desktop** | 克制单栏对话流、连续步骤折叠（`worked-blocks`）、诚实顺序排队（禁止伪中途抢插）、输入框上方独立托盘与单文件还原 | `CodeStudioStage`、`CeoInboxStage`、`Composer`、底部 `220px/180px` Dock |
 | **Figma** | 舒展无限画布（`24/120px` 双频点阵、`>= 3px` 框选、`6/cam.k` 边+中线吸附、`>=70%/<50%` LOD 标签）、`40px` 贴边轨、非模态 `320×240` 浮窗、`Shift+\` 与 5 级 `Esc` | `InfiniteCanvas`、`FloatingEditor`、`Shell` |
-| **DaVinci Resolve** | 紧凑剪辑台密度（`clamp(164px, 28vh, 260px)` 时间线、`150px` 底限、`12px` 标尺前导、`44px` 轨道头）、`#0A0B0E` 纯黑监视器、3 态安全框（含 `9:16` 下三分之一字幕收窄）、右栏互斥抽屉与顶檐 `DirectorDock` | `DirectorStage`、`MonitorViewport`、`MultiTrackTimeline`、`VideoInspectorPanes` |
+| **DaVinci Resolve** | 紧凑剪辑台密度（`clamp(164px, 28vh, 260px)` 时间线、`150px` 底限、`12px` 标尺前导、`44px` 轨道头）、`#0A0B0E` 纯黑监视器、3 态安全框（含 `9:16` 下三分之一字幕收窄）、右栏互斥抽屉与顶檐 `DirectorDock` | `DirectorStage`、`MonitorViewport`、`MultiTrackTimeline`、`DirectorAssistantPane`、`VideoNodeInspectorPane`、`RightSheetContainer` |
 | **Grok Bot** | 极简高信噪比流式回复（去掉每条消息的多余边框盒子）、渐进式工具轨迹披露、状态绑定式流内实时浏览器视口（空闲 `null`、活跃吸顶、真实耗时计数） | `InlineBrowserCard`、对话流消息渲染 |
 
 ---

@@ -86,7 +86,7 @@ pub struct PoolEndpointView {
 }
 ```
 
-> **前端桥接齐平注记（Phase 2B 修复项）**：后端 `crates/os-app/src/dto.rs:82-96` 已定义 `UpsertPoolEndpointRequest.secret: Option<String>`（仅写入 `CredentialVault`，`skip_serializing` 永不回传前端），前端 `apps/web/src/lib/bridge/{types.ts,core.ts}` 必须同步保留并透传 `secret?: string`；目前全仓仅注册以上 53 条命令（端点编辑/密钥轮换复用 `upsert_pool_endpoint`，若后续 Phase 2A 新增端点删除或连通性探测命令，必须先按 `CONSTITUTION.md` §4.2 同步注册至本契约）。
+> **前端桥接对齐状态**：后端 `crates/os-app/src/dto.rs` 与前端 `apps/web/src/lib/bridge/{types.ts,core.ts}` 已三方同步 `UpsertPoolEndpointRequest.secret?: string`（仅写入 `FileCredentialVault`，`skip_serializing` 永不回传前端）；`apps/web/src/lib/bridge/index.ts` 已具名导出 `forkThread`、`studioCallTool`、`convertFileSrc` 等全部桥接封装并收口 `invokeKernel`；全仓注册 53 条命令，端点编辑/密钥轮换复用 `upsert_pool_endpoint`。
 
 ---
 
@@ -294,7 +294,7 @@ Tauri Commands（45–50）：
 49. `browser_capture_to_thread(thread_id: String) -> BrowserCaptureResult`
 50. `resolve_browser_approval(thread_id: String, approval_id: String, allow: bool) -> BrowserSessionSnapshot`
 
-> **当前实现诚实边界注记**：当前 `crates/os-app/src/browser_service.rs` 中上述 6 条命令仅对 SQLite `browser_sessions` 表执行状态落盘与读取，尚未挂接真实嵌入式 WebView/CDP 浏览器引擎，且 `os-runtime` 尚未读取 `execution_guardrails.browser_policy`；在真实渲染引擎接入前，前端须以诚实会话状态呈现（禁止伪造实时网页帧）。
+> **实现与持久化边界注记**：`crates/os-app/src/browser_service.rs` 已提供可插拔 `BrowserDriver` trait 与 `HostChromiumBrowserDriver`（本地无头 Chromium/Edge 导航与截帧），并将会话快照、坐标与审批请求持久化于 SQLite `browser_sessions`（可通过 `AppOptions::browser_driver` 注入自定义/测试驱动）。
 
 ---
 

@@ -8,10 +8,10 @@
 | ADR-02 | **运行与技术栈** | **Tauri v2 + 重 Rust OS 底座（`tokio` + `rusqlite`）+ 单一套 Vite / React 18 / TS（D65 暗房）统一前端**；仅 Video Studio 的 Remotion 与存量 TS 节点包/驱动以**按需拉起的薄 Node 24 Worker** 挂接 |
 | ADR-03 | **存储与会话模型** | 全量 `rusqlite` WAL 统一存储会话树、遥测账本、配额周期、计划/租约与索引；原生支持 **`pi` 风格树形会话分叉（Fork/Tree）**；用户代码/视频项目目录保持 100% 纯净（零隐藏状态目录） |
 | ADR-04 | **双轨执行引擎** | **轨道 A（内部专项 Loop）**：纯 Rust 双层 `NativeLoop` + 4 协议直连；**轨道 B（外部泛化 CLI Loop）**：首批支持 **Codex CLI（`codex app-server` 多账号 OAuth 池）**、**Gemini / Antigravity CLI**、**Minimal Headless DSH CLI**，通过 Rust 内置 `Scoped MCP Gate` + Turn 末自动 `steer` 实现全治理保真 |
-| ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；OS Keychain / AES-GCM 加密保管密钥 + 流式跨 chunk 脱敏 DFA |
+| ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；跨平台 `FileCredentialVault` 加密保管密钥 + 流式跨 chunk 脱敏 DFA |
 | ADR-06 | **高并发三层治理** | `tokio` 异步调度 + 分端点并发槽位（`Semaphore` 放大多号池吞吐）+ 分部门隔离（代码部自动 Git Worktree / 视频部节点级 `ResourceLease` + Remotion 独立 1–2 路渲染限流队列）+ 顶部 **CEO 待办收件箱（Attention Queue）** |
 | ADR-07 | **CFO 精确看板** | 仅统计本 OS 内部发起的任务消耗（API 池 + 托管 CLI + 视频媒体作业），数据 100% 自洽隔离；外部占用由 `agy-lens` 外部用量过滤器自动剔除以保证周期估值精度 |
-| ADR-08 | **统一 UI 范式** | 单一套 React + D65 黑曜石暗房设计系统（见 [宪法](specs/CONSTITUTION.md)、[UI 规范](specs/IA_AND_UI_DESIGN.md) 与 [手感规范](specs/FEEL_SPEC.md)），对齐 Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot 四方基线（`worked-blocks` 折叠、诚实顺序排队、子员工/Diff 托盘、流内吸顶浏览器、非模态编辑浮窗、遥测点阵），彻底淘汰双套 UI 与 DSH 宿主 |
+| ADR-08 | **统一 UI 范式** | 单一套 React + D65 黑曜石暗房设计系统（见 [宪法](specs/CONSTITUTION.md)、[UI 规范](specs/IA_AND_UI_DESIGN.md) 与 [手感规范](specs/FEEL_SPEC.md)），对齐 Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot 四方基线与 8 大模块化工作空间（`worked-blocks` 折叠、诚实顺序排队、子员工/Diff 托盘、`BrowserDriver` 支撑的流内吸顶浏览器、非模态编辑浮窗、遥测点阵），彻底淘汰双套 UI 与 DSH 宿主 |
 | ADR-09 | **Phase 1 MVP** | Rust OS 底座 + 完整 Video Studio + 最小可用 Code Studio（Worktree 并发 + Diff 审查 + PTY 终端）同步落地 |
 
 ---
@@ -20,19 +20,19 @@
 
 ```mermaid
 flowchart TD
-  CORE["os-core<br/>(ID / 错误 / Keychain Vault / 脱敏 DFA)"]
-  DB["os-db<br/>(rusqlite WAL / 迁移器 / DAO)"]
-  POOL["os-pool<br/>(粘性 API 池 / Codex 多号池 / 媒体池 / Semaphore)"]
-  TEL["os-telemetry<br/>(100点上下文 / tok·s / Pricing / LOOCV 周期校准 / 成本归因)"]
-  GOV["os-governance<br/>(活计划 / gates.json 防自批 / SOP 沉淀 / ResourceLease / CEO 收件箱)"]
+  CORE["os-core<br/>(ID / 错误 / FileCredentialVault / 脱敏 DFA / process 树)"]
+  DB["os-db<br/>(rusqlite WAL / 0001..0004 迁移 / DAO)"]
+  POOL["os-pool<br/>(router + pool_db / 5 策略 / Semaphore / ambiguous 闭锁)"]
+  TEL["os-telemetry<br/>(context / pricing / LOOCV calibration / CycleDrill / store)"]
+  GOV["os-governance<br/>(活计划 / gates / SOP diff / ResourceLease / CEO 收件箱)"]
   SCHED["os-scheduler<br/>(部门工单总线 / 账号硬预算 / Auto-QA / 零Token日报)"]
-  SDK["os-studio-sdk<br/>(StudioPlugin Trait / Worker RPC 桥 / Scoped MCP Gate 协议)"]
-  RT["os-runtime<br/>(轨道 A NativeLoop + 轨道 B CliOrchestrator + Handoff)"]
-  CODE["studio-code<br/>(Git Worktree 池 / Diff 还原 / PTY 终端 / 文件监听)"]
+  SDK["os-studio-sdk<br/>(StudioPlugin Trait / StudioRegistry / Scoped MCP 协议)"]
+  RT["os-runtime<br/>(runtime 子模块 / Track A NativeLoop + Track B CliOrchestrator)"]
+  CODE["studio-code<br/>(worktree + plugin + diff + PTY 终端)"]
   VIDEOCORE["studio-video + studio-video-drivers<br/>(纯 Rust 工作区/资产/媒体驱动)"]
-  VIDEO["studio-video-bridge<br/>(Video Studio 插件桥 + 按需 Remotion 渲染池)"]
-  OSAPP["os-app<br/>(MeridianApp 宿主无关组合根与服务门面)"]
-  APP["apps/desktop (Tauri v2 53 IPC) + apps/web (React 18 D65 UI)"]
+  VIDEO["studio-video-bridge<br/>(tools + verification + 按需 Remotion 渲染池)"]
+  OSAPP["os-app<br/>(MeridianApp: catalog / assets / governance / BrowserDriver)"]
+  APP["apps/desktop (Tauri v2 53 IPC · 零 CWD 回退) + apps/web (React 18 D65 模块化 UI)"]
 
   CORE --> DB
   CORE --> POOL
@@ -72,7 +72,7 @@ flowchart TD
   OSAPP --> APP
 ```
 
-**编译期护栏**：`crates/os-*` 内核层（含 `[dev-dependencies]`）绝对禁止反向依赖 `os-app` 或任何 `studio-*` crate，保证跨工作室零侵入单向 DAG。
+**编译期护栏**：`crates/os-*` 内核层（含 `[dev-dependencies]`）绝对禁止反向依赖 `os-app` 或任何 `studio-*` crate（`crates/os-runtime/Cargo.toml` 已彻底移除逆向测试依赖），保证跨工作室零侵入单向 DAG；前端 `apps/web/src/lib/bridge/` 严密隔离所有 `invokeKernel` 与 `__TAURI_INTERNALS__` 访问。
 
 ---
 
@@ -130,8 +130,8 @@ flowchart LR
 | `video-workbench`: `plugin.ts`, `adapter/dsh.ts`, `cordis.patch.yml`, `dsh-core-runtime.ts`, `dsh-shell.ts` | **彻底抛弃** | — |
 | `agy-hub`: `codex-accounts`, `codex-quota`, `quota-guard`, `codex-wake`, `gateways`, `redact-dfa`, `responsibilities` | 转写升级为 Rust 并发模块（补齐粘性池 + `Semaphore` + Keychain） | `crates/os-pool/` + `crates/os-governance/` |
 | `agy-hub`: `backends/{codex,dsh}`, `chrome-mcp-gate` | 升级为 `codex app-server` + `Scoped MCP Gate` + Gemini/DSH 适配 | `crates/os-runtime/` |
-| `agy-hub`: `web/`（worked-blocks、追问队列、子员工托盘、Diff 抽屉、多号配置页） | 算法与交互范式用 React + D65 令牌统一重现 | `apps/web/src/shell/` + `apps/web/src/pages/pools/` |
-| `agy-lens`: `lib/{calibration,pricing,quota,context}`, `web/format.js` | 转写核心算法进 Rust（仅算本 OS 自洽账本）+ React 渲染看板 | `crates/os-telemetry/` + `apps/web/src/pages/cfo/` |
+| `agy-hub`: `web/`（worked-blocks、追问队列、子员工托盘、Diff 抽屉、多号配置页） | 算法与交互范式用 React + D65 令牌统一重现 | `apps/web/src/shell/` + `apps/web/src/studios/code/` + `apps/web/src/stages/engines/` |
+| `agy-lens`: `lib/{calibration,pricing,quota,context}`, `web/format.js` | 转写核心算法进 Rust（仅算本 OS 自洽账本）+ React 渲染看板 | `crates/os-telemetry/` + `apps/web/src/shell/right-rail/` |
 
 ---
 
@@ -139,7 +139,7 @@ flowchart LR
 
 > 详细红线、UI/手感规范与 53 条 IPC 接口定义见 `docs/specs/` 冻结规范族：
 
-- [Meridian 项目宪法（v1.2.0）](specs/CONSTITUTION.md)
+- [Meridian 项目宪法（v1.2.2）](specs/CONSTITUTION.md)
 - [统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）](specs/IA_AND_UI_DESIGN.md)
 - [三路手感与物理交互参数冻结规范（FEEL_SPEC）](specs/FEEL_SPEC.md)
 - [净室前后端通信契约（IPC_CONTRACT · 53 IPC + 4 事件 + 4 迁移）](specs/IPC_CONTRACT.md)

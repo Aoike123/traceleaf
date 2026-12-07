@@ -12,7 +12,7 @@
 ## 系统架构与专题设计（`docs/design/`）
 
 - [系统架构与核心接口契约](architecture.md) — 核心架构决策（ADR-01..09）、14-crate 单向依赖 DAG 与双轨执行 `Scoped MCP Gate` 4 层保证。
-- [全仓架构总览](design/architecture-overview.md) — 14 个 Rust Crate、Tauri v2 宿主、模块化 React 前端、按需 Remotion Runner 与退出门槛。
+- [全仓架构总览](design/architecture-overview.md) — 14 个拆分子模块化的 Rust Crate、Tauri v2 宿主（`BrowserDriver` / `FileCredentialVault` / 零 CWD 回退）、模块化 React 前端、按需 Remotion Runner 与退出门槛。
 - [Video Studio Rust 迁移架构与资产审计蓝图](design/video-rust-migration.md) — Tier 1–3 纯 Rust 接管、`remotion-runner.ts` 单次渲染与 `workers/video-node` 裁剪实测对比。
 - [统一做法 × 岗位 × 算力三层正交模型](design/playbook-role-model.md) — `Method × Role × Pool` 四级继承解析与版本化灰度/回滚设计。
 - [自主流转 MCN 运营架构](design/autonomous-mcn-os.md) — Human-on-the-Loop 多账号产线、部门巡检与 ROI 飞轮设计。

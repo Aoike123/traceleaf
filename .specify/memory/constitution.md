@@ -1,6 +1,6 @@
 # Meridian Constitution
 
-> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v1.2.1). Both documents MUST remain 100% synchronized on every red line, frozen visual rule, scope boundary, and governance rule.
+> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v1.2.2). Both documents MUST remain 100% synchronized on every red line, frozen visual rule, scope boundary, and governance rule.
 
 ## Core Principles
 
@@ -22,13 +22,13 @@
 - **Strict Unidirectional Cross-Crate DAG (`crates/os-*` MUST NOT reverse-depend on `studio-*`)**:
   - OS kernel crates (`crates/os-core`, `crates/os-db`, `crates/os-pool`, `crates/os-telemetry`, `crates/os-governance`, `crates/os-scheduler`, `crates/os-studio-sdk`, `crates/os-runtime`) MUST NEVER depend on any `crates/studio-*` crate (`studio-code`, `studio-video`, `studio-video-drivers`, `studio-video-bridge`) in either `[dependencies]` or `[dev-dependencies]`. Cross-studio coordination MUST pass solely through `os-studio-sdk` traits (`StudioPlugin` / `StudioRegistry`).
   - `crates/os-app` (`MeridianApp`) is strictly bounded as the host-agnostic Application Composition Root / Facade above `os-*` kernel crates and `studio-*` plugins; NO OS kernel crate may depend on `os-app` or `studio-*`.
-  - Tracked audit debt: `crates/os-runtime/Cargo.toml` currently holds `[dev-dependencies] studio-code`; adding any new `crates/os-*` → `studio-*` dependency is strictly forbidden, and this dev-dependency MUST be replaced by an in-crate mock `StudioPlugin`.
+  - Tracked status: `crates/os-runtime/Cargo.toml` `[dev-dependencies] studio-code` has been removed and replaced by an in-crate mock `StudioPlugin`, preserving real subprocess reaping coverage under unidirectional crate DAG rules.
 
 ### III. Zero Hidden Metadata in User Workspaces (Red Line 3)
 
 - Meridian MUST keep every user code repository and video project directory 100% pure and MUST NEVER write `.meridian/`, `.vw/`, hidden state directories, temporary config databases, trash ledgers, Git worktree checkouts, CLI isolated `HOME` directories, or render staging artifacts inside any user workspace.
 - All runtime state (`meridian.db`, `CredentialVault`, `cli-homes/`, `worktrees/`, `ManagedTrashStore`, AssetHub storage, and render staging) MUST reside strictly under host-controlled `data_dir` or OS temp directories.
-- Path guards (`os_core::path_guard`, `studio_code::path_guard`, `studio_video::path_guard` / `ManagedTrashStore`, and `workers/video-node/src/path-guard.ts`) MUST reject `.meridian` / `.vw` path segments, `..` traversal, UNC paths, NUL bytes, and symlink/junction escapes. `data_dir` and all registered workspace roots MUST be **mutually non-containing** (`apps/desktop/src-tauri/src/state.rs`, `crates/os-app/src/{lib.rs,catalog_service.rs}`), and `state.rs` MUST NEVER silently fall back to writing `.meridian-data` inside a user workspace CWD when `app_data_dir` is absent.
+- Path guards (`os_core::path_guard`, `studio_code::path_guard`, `studio_video::path_guard` / `ManagedTrashStore`, and `workers/video-node/src/path-guard.ts`) MUST reject `.meridian` / `.vw` path segments, `..` traversal, UNC paths, NUL bytes, and symlink/junction escapes. `data_dir` and all registered workspace roots MUST be **mutually non-containing** (`apps/desktop/src-tauri/src/state.rs`, `crates/os-app/src/{lib.rs,catalog/workspace.rs}`), and `state.rs` MUST NEVER silently fall back to writing `.meridian-data` inside a user workspace CWD when `app_data_dir` is absent.
 
 ### IV. Six Non-Overlapping Scope Boundaries (Frozen)
 
@@ -58,7 +58,7 @@
 ## Visual Charter: Single D65 Optical Darkroom
 
 1. **Single Dark Polarity & Zero Stray Hexes**: Meridian MUST enforce a single D65 obsidian darkroom polarity (`check:ui-feel` and `test:feel` enforce `data-theme="dark"`). `light-dark()`, daylight mode toggles (`[data-theme="light"]`, `[data-color-scheme="light"]`), and glaring solid-white primary buttons MUST NOT exist in runtime code. Hardcoded hex color literals outside `apps/web/src/design/tokens.css` (and the strict `#4c8df6` telemetry allowlist in `telemetry.css` and `quota-fixtures.ts`) MUST be eliminated to `0`. Superseded legacy UI documents (`PRODUCT.md`, `DESIGN.md`, `docs/design/ui-architecture.md`, `docs/roadmap.md`) have been pruned/replaced in Phase 0 so zero conflicting `34px` titlebar, `232px` left-rail, `#ededef` button, or daylight directives remain; `docs/specs/CONSTITUTION.md`, `docs/specs/FEEL_SPEC.md`, and `docs/specs/IA_AND_UI_DESIGN.md` are the sole UI authority.
-2. **Six-Layer Neutral Surface Ladder** (single source in `apps/web/src/design/tokens.css`, aliased by `video-darkroom.css`; `--surface-stage` maps to CSS root token `--surface: #0b0c0e` and `--vw-stage`):
+2. **Six-Layer Neutral Surface Ladder** (single source in `apps/web/src/design/tokens.css`, shared by `video-{canvas,director,editors}.css`; `--surface-stage` maps to CSS root token `--surface: #0b0c0e` and `--vw-stage`):
    - `--surface-monitor: #0A0B0E` (monitor frame, `--monitor-pure: #000000` pure black playback)
    - `--surface-stage: #0B0C0E` (CSS `--surface`, stage floor, canvas dot-grid, timeline bed)
    - `--surface-panel: #121417` (single 40px titlebar, left/right rail surfaces)
@@ -81,10 +81,10 @@
 
 | Red Line | Active Automated Gates | Tracked Verification & Enforcement Gaps |
 | :--- | :--- | :--- |
-| **Red Line 1** (Clean-Room / Zero Symlinks & Shims & `@deepseek-ai/*`) | `apps/web`: `check:ui-feel`, `workbench-structure.test.ts`; `workers/video-node`: `worker.test.ts` (`Exit Gate #1`) | Extend `worker.test.ts` with symlink & `/vw-api/` checks; add workspace CI gate scanning `crates/` & `apps/desktop/` for reparse points and forbidden tokens |
-| **Red Line 2** (`FEEL_SPEC.md` Lock, D65 Darkroom & Zero Stray Hexes) | `npm --workspace=apps/web run check:ui-feel`, `workbench-structure.test.ts`, `npm --workspace=apps/web run test:feel`; Phase 0 aligned 4-product baseline & purged conflicting legacy docs | Phase 3A-FE/3B-FE/4 enforcement: zero hardcoded hexes outside `tokens.css` + strict allowlist in `check-ui-feel`, GPU `transform` compositing, 5-tier `Esc` & `Shift+\`, zero-jump `cy-drill`, and Playwright WCAG 2.2 AA gates |
-| **Red Line 3** (Zero `.meridian/` / `.vw/` & Mutual Non-Containment) | `os-core::path_guard`, `studio-code` worktree/path_guard tests, `studio-video` trash/path_guard tests, `studio-video-bridge` `zero_node`/`one_shot` tests, `workers/video-node` `remotion-runner.test.ts` & `worker.test.ts` | Phase 2A enforcement: eliminate `.meridian-data` CWD fallback in `apps/desktop/src-tauri/src/state.rs` and enforce mutual non-containment of `data_dir` and registered workspaces in `crates/os-app` |
-| **Red Line 4** (`IPC_CONTRACT.md` 53-Command Parity & Unidirectional DAG) | Phase 0 reconciled `IPC_CONTRACT.md` (53 commands, 4 events, 4 migrations); `apps/desktop`: `cargo test` (`ipc_tests`); `apps/web`: `bridge-ipc.test.ts`, `workbench-structure.test.ts` | Phase 2A/2B enforcement: remove `crates/os-runtime` `[dev-dependencies] studio-code` + add Cargo DAG / reparse CI gate; sync `UpsertPoolEndpointRequest.secret`, wrap `fork_thread`, `studio_call_tool`, `convertFileSrc` in `lib/bridge/`, and forbid `invokeKernel`/`__TAURI_INTERNALS__` outside `lib/bridge/` |
+| **Red Line 1** (Clean-Room / Zero Symlinks & Shims & `@deepseek-ai/*`) | `apps/web`: `check:ui-feel`, `workbench-structure.test.ts`; `workers/video-node`: `worker.test.ts` (`Exit Gate #1`); workspace DAG & reparse-point hygiene gates active | Re-run full-repo static hygiene scan prior to each release |
+| **Red Line 2** (`FEEL_SPEC.md` Lock, D65 Darkroom & Zero Stray Hexes) | `npm --workspace=apps/web run check:ui-feel` (0 hex outside `tokens.css` + telemetry allowlist, layout transition ban, native control ban), `workbench-structure.test.ts`, `npm --workspace=apps/web run test:feel` (`feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA) | Keep `docs/specs/FEEL_SPEC.md` frozen hard parameters protected from unamended drift |
+| **Red Line 3** (Zero `.meridian/` / `.vw/` & Mutual Non-Containment) | `os-core::path_guard`, `studio-code` worktree/path_guard tests, `studio-video` trash/path_guard tests, `studio-video-bridge` `zero_node`/`one_shot` tests, `workers/video-node` `remotion-runner.test.ts` & `worker.test.ts`; `.meridian-data` CWD fallback removed in `state.rs` & mutual non-containment enforced in `crates/os-app/src/catalog/workspace.rs` | Maintain containment tests covering `MERIDIAN_DATA_DIR`, `worktree_root`, and `isolated_home` |
+| **Red Line 4** (`IPC_CONTRACT.md` 53-Command Parity & Unidirectional DAG) | `IPC_CONTRACT.md` reconciled (53 commands, 4 events, 4 migrations); `os-runtime` `[dev-dependencies] studio-code` removed; `lib/bridge/` wraps `secret`, `forkThread`, `studioCallTool`, `convertFileSrc` with `check:ui-feel` enforcing zero external `invokeKernel`/`__TAURI_INTERNALS__`; `cargo test` (`ipc_tests`); `bridge-ipc.test.ts` | Require §4.2 three-way registration for any future IPC additions |
 
 ## Governance
 
@@ -99,4 +99,4 @@
   - `PATCH`: Non-semantic clarifications, typo fixes, or pointer/reference alignment.
 - **Compliance Review**: No feature implementation or refactor is complete until relevant red-line gates pass without skipping or weakening assertions.
 
-**Version**: 1.2.1 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 1.2.2 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
