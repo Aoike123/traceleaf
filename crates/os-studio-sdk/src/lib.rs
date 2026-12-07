@@ -101,6 +101,9 @@ pub trait StudioPlugin: Send + Sync {
 
     async fn list_tools(&self, ctx: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError>;
     async fn call_tool(&self, ctx: &StudioSessionCtx, call: ToolCall) -> Result<ToolResult, StudioError>;
+    async fn cancel_tool(&self, _ctx: &StudioSessionCtx, _call_id: &str) -> Result<(), StudioError> {
+        Ok(())
+    }
     async fn render_context(&self, ctx: &StudioSessionCtx) -> Result<StudioContextBlock, StudioError>;
 
     fn resolve_lease_keys(&self, tool: &str, args: &Value) -> Vec<String>;
