@@ -285,7 +285,7 @@ async fn serve(
                 name: msg["params"]["name"].as_str().unwrap_or("").into(),
                 arguments: msg["params"].get("arguments").cloned().unwrap_or(json!({})),
             };
-            interruptible(tools_cancel, g.call_tool(call))
+            g.call_tool_cancellable(call, tools_cancel)
                 .await
                 .map(|r| {
                     let content: Vec<_> = r

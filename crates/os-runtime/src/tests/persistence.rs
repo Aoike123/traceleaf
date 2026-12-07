@@ -6,6 +6,301 @@ fn ancestry(db: &os_db::OsDb, tid: &str) -> Vec<os_db::ThreadNode> {
         .unwrap()
 }
 
+fn payloads(db: &os_db::OsDb, tid: &str) -> Vec<Value> {
+    ancestry(db, tid)
+        .into_iter()
+        .map(|node| serde_json::from_str(&node.payload_json).unwrap())
+        .collect()
+}
+
+#[test]
+fn cold_hydration_interrupts_running_queued_and_legacy_turns_once() {
+    for thread_status in ["running", "blocked", "idle"] {
+        let storage = TestDir::default();
+        let config = os_db::DbConfig::file(storage.0.join("restart.sqlite"));
+        let scheduler = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        // Dropping this Tokio runtime stops the worker in the middle of a real turn.
+        let (thread, done, running, queued, legacy) = scheduler().block_on(async {
+            let f = Fixture::with_db(
+                Some(os_db::OsDb::open(&config).unwrap()),
+                vec![Ok(chat("saved"))],
+                false,
+                |_, _, _| {},
+            );
+            let thread = f.thread(native()).await;
+            let mut events = f.rt.subscribe();
+            let done = f.rt.send_turn(&thread, input("first")).await.unwrap();
+            assert_eq!(
+                finish(&mut events, &done).await.1,
+                TurnFinishStatus::Completed
+            );
+            let running = f.rt.send_turn(&thread, input("wait")).await.unwrap();
+            while !matches!(
+                events.recv().await.unwrap(),
+                RuntimeEvent::ContextSnapshot { .. }
+            ) {}
+            let queued =
+                f.rt.enqueue_followup(&thread, input("second"))
+                    .await
+                    .unwrap();
+            let legacy =
+                f.rt.enqueue_followup(&thread, input("third"))
+                    .await
+                    .unwrap();
+            let rows = payloads(&f.db, &thread);
+            assert_eq!(
+                rows.iter()
+                    .map(|p| p["status"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["completed", "completed", "running", "queued", "queued"]
+            );
+            f.db.with_conn(|c| {
+                c.execute(
+                    "UPDATE threads SET status=?2 WHERE id=?1",
+                    (&thread, thread_status),
+                )?;
+                c.execute(
+                    "UPDATE thread_nodes SET payload_json=json_remove(payload_json,'$.status')
+                    WHERE payload_json->>'turn_id'=?1",
+                    [&legacy],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            (thread, done, running, queued, legacy)
+        });
+        scheduler().block_on(async {
+            let mut previous_rows = None;
+            for _ in 0..2 {
+                let db = os_db::OsDb::open(&config).unwrap();
+                let cold = Fixture::with_db(Some(db.clone()), vec![], false, |_, _, _| {});
+                let state = cold.rt.thread_snapshot(&thread).await.unwrap();
+                assert!(state.active_turn_id.is_none() && state.queued_turn_ids.is_empty());
+                assert_eq!(
+                    state.last_turn,
+                    Some((legacy.clone(), TurnFinishStatus::Interrupted))
+                );
+                assert_eq!(state.turn_statuses[&done], TurnFinishStatus::Completed);
+                let rows = payloads(&db, &thread);
+                assert_eq!(rows.len(), 5);
+                for (turn, payload) in [&running, &queued, &legacy].into_iter().zip(&rows[2..]) {
+                    assert_eq!(state.turn_statuses[turn], TurnFinishStatus::Interrupted);
+                    assert_eq!(payload["turn_id"], *turn);
+                    assert_eq!(payload["status"], "interrupted");
+                    assert_eq!(payload["error"], "turn interrupted by process restart");
+                    assert_eq!(
+                        cold.rt.turn_error(&thread, turn).unwrap().as_deref(),
+                        Some("turn interrupted by process restart")
+                    );
+                }
+                let row = db.thread(&thread).unwrap().unwrap();
+                assert_eq!(row.status, "error");
+                let persisted = (row, rows);
+                if let Some(prior) = previous_rows.replace(persisted.clone()) {
+                    assert_eq!(prior, persisted);
+                }
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn cold_thread_with_no_selected_leaf_exposes_its_interrupted_turn_and_accepts_new_work() {
+    let f = Fixture::new(vec![], false);
+    let thread = f.thread(native()).await;
+    f.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO thread_nodes(id, thread_id, turn_seq, kind, payload_json, created_at_ms)
+                   VALUES ('detached', ?1, 1, 'message', ?2, 0)",
+            (
+                &thread,
+                json!({"role":"user","turn_id":"lost","text":"old","status":"queued"}).to_string(),
+            ),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let cold = Fixture::with_db(
+        Some(f.db.clone()),
+        vec![Ok(chat("reply"))],
+        false,
+        |_, _, _| {},
+    );
+    let state = cold.rt.thread_snapshot(&thread).await.unwrap();
+    assert_eq!(
+        state.last_turn,
+        Some(("lost".into(), TurnFinishStatus::Interrupted))
+    );
+    assert_eq!(state.turn_statuses["lost"], TurnFinishStatus::Interrupted);
+    assert_eq!(
+        cold.rt.turn_error(&thread, "lost").unwrap().as_deref(),
+        Some("turn interrupted by process restart")
+    );
+    assert!(cold.rt.transcript(&thread).unwrap().messages.is_empty());
+    let mut events = cold.rt.subscribe();
+    let turn = cold.rt.send_turn(&thread, input("continue")).await.unwrap();
+    assert_eq!(
+        finish(&mut events, &turn).await.1,
+        TurnFinishStatus::Completed
+    );
+    assert_eq!(cold.db.thread(&thread).unwrap().unwrap().status, "done");
+}
+
+#[tokio::test]
+async fn stale_blocked_thread_with_terminal_assistant_recovers_to_idle() {
+    let f = Fixture::new(vec![Ok(chat("saved"))], false);
+    let thread = f.thread(native()).await;
+    let mut events = f.rt.subscribe();
+    let turn = f.rt.send_turn(&thread, input("hello")).await.unwrap();
+    finish(&mut events, &turn).await;
+    f.db.with_conn(|c| {
+        c.execute("UPDATE threads SET status='blocked' WHERE id=?1", [&thread])?;
+        // Older databases recorded terminal outcomes on the assistant only.
+        c.execute(
+            "UPDATE thread_nodes SET payload_json=json_remove(payload_json,'$.status')
+            WHERE thread_id=?1 AND payload_json->>'role'='user'",
+            [&thread],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let cold = Fixture::with_db(Some(f.db.clone()), vec![], false, |_, _, _| {});
+    assert_eq!(cold.rt.turn_error(&thread, &turn).unwrap(), None);
+    assert_eq!(
+        cold.rt.thread_snapshot(&thread).await.unwrap().last_turn,
+        Some((turn, TurnFinishStatus::Completed))
+    );
+    assert_eq!(cold.db.thread(&thread).unwrap().unwrap().status, "idle");
+    assert_eq!(payloads(&cold.db, &thread)[1]["status"], "completed");
+}
+
+#[tokio::test]
+async fn shutdown_closes_admission_and_joins_workers_after_tool_cleanup_and_persistence() {
+    let cleanup = Arc::new(Semaphore::new(0));
+    let studio = Arc::new(Studio {
+        block_tool: true.into(),
+        finish_cancelled_tool: Some(cleanup.clone()),
+        ..Default::default()
+    });
+    let f = Fixture::configured(vec![Ok(tool_stream())], false, |cfg, _, _| {
+        cfg.studios.insert("studio".into(), studio.clone());
+    });
+    let thread = f.thread(native()).await;
+    let mut events = f.rt.subscribe();
+    let active =
+        f.rt.send_turn(&thread, input("blocking write"))
+            .await
+            .unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        RuntimeEvent::ToolCallStarted { .. }
+    ) {}
+    let queued =
+        f.rt.enqueue_followup(&thread, input("queued"))
+            .await
+            .unwrap();
+    let other = f.thread(native()).await;
+    let other_active =
+        f.rt.send_turn(&other, input("waiting for transport"))
+            .await
+            .unwrap();
+    while !matches!(events.recv().await.unwrap(), RuntimeEvent::ContextSnapshot {thread_id, ..} if thread_id == other)
+    {
+    }
+
+    let shutdown = f.rt.shutdown();
+    tokio::pin!(shutdown);
+    tokio::select! {
+        _ = &mut shutdown => panic!("shutdown returned with a live writer"),
+        _ = studio.tool_cancelled.cancelled() => {}
+    }
+    assert!(matches!(
+        f.rt.send_turn(&other, input("closed")).await,
+        Err(RuntimeError::Conflict(_))
+    ));
+    assert!(matches!(
+        f.rt.enqueue_followup(&thread, input("closed")).await,
+        Err(RuntimeError::Conflict(_))
+    ));
+    assert_eq!(payloads(&f.db, &thread)[0]["status"], "running");
+    cleanup.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(shutdown, f.rt.shutdown());
+    })
+    .await
+    .expect("all shutdown callers drain the same workers");
+
+    for (tid, turns) in [
+        (&thread, vec![active, queued]),
+        (&other, vec![other_active]),
+    ] {
+        let state = f.rt.thread_snapshot(tid).await.unwrap();
+        assert!(state.active_turn_id.is_none() && state.queued_turn_ids.is_empty());
+        assert_eq!(f.db.thread(tid).unwrap().unwrap().status, "error");
+        let rows = payloads(&f.db, tid);
+        assert_eq!(rows.len(), 2 * turns.len());
+        for (turn, pair) in turns.iter().zip(rows.chunks_exact(2)) {
+            assert_eq!(state.turn_statuses[turn], TurnFinishStatus::Interrupted);
+            for node in pair {
+                assert_eq!(node["turn_id"], *turn);
+                assert_eq!(node["status"], "interrupted");
+                assert_eq!(node["error"], "turn interrupted by runtime shutdown");
+            }
+        }
+    }
+    assert_eq!(studio.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn sqlite_contention_on_another_thread_leaves_cancellation_responsive() {
+    use std::time::Duration;
+    let f = Fixture::new(vec![], false);
+    let active = f.thread(native()).await;
+    let other = f.thread(native()).await;
+    let mut events = f.rt.subscribe();
+    let turn = f.rt.send_turn(&active, input("wait")).await.unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        RuntimeEvent::ContextSnapshot { .. }
+    ) {}
+    let db = f.db.clone();
+    let (acquired, locked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        db.with_conn(|_| {
+            acquired.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("cancel was blocked by SQLite");
+            Ok(())
+        })
+    });
+    locked.await.unwrap();
+    let admission = f.rt.send_turn(&other, input("next"));
+    tokio::pin!(admission);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut admission)
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_millis(500), f.rt.cancel(&active))
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    holder.await.unwrap().unwrap();
+    admission.await.unwrap();
+    assert_eq!(
+        finish(&mut events, &turn).await.1,
+        TurnFinishStatus::Cancelled
+    );
+    f.rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn cold_runtime_resumes_the_database_thread_and_forks_structured_history() {
     let project = TestDir::default();
@@ -114,7 +409,13 @@ async fn plugin_panic_commits_a_failed_turn_then_runs_the_queued_turn() {
         serde_json::from_str::<Value>(&rows[1].payload_json).unwrap()["status"],
         "failed"
     );
-    assert!(f.rt.thread_snapshot(&tid).unwrap().active_turn_id.is_none());
+    assert!(
+        f.rt.thread_snapshot(&tid)
+            .await
+            .unwrap()
+            .active_turn_id
+            .is_none()
+    );
     assert!(
         f.rt.turn_error(&tid, &first)
             .unwrap()
@@ -307,7 +608,13 @@ async fn a_rejected_assistant_write_reports_only_the_committed_failure() {
             .unwrap()
             .contains("assistant rejected")
     );
-    assert!(f.rt.thread_snapshot(&tid).unwrap().active_turn_id.is_none());
+    assert!(
+        f.rt.thread_snapshot(&tid)
+            .await
+            .unwrap()
+            .active_turn_id
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -356,7 +663,11 @@ async fn switch_branch_updates_db_and_refreshes_cached_transcript() {
     let switched = f.rt.switch_branch(&tid, &leaf_1).await.unwrap();
     assert_eq!(switched.active_leaf_id.as_deref(), Some(leaf_1.as_str()));
     assert_eq!(
-        f.db.thread(&tid).unwrap().unwrap().active_leaf_id.as_deref(),
+        f.db.thread(&tid)
+            .unwrap()
+            .unwrap()
+            .active_leaf_id
+            .as_deref(),
         Some(leaf_1.as_str())
     );
     let transcript = f.rt.transcript(&tid).unwrap();

@@ -13,6 +13,7 @@ use os_studio_sdk::{
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_DELEGATE_TIMEOUT_MS: u64 = 300_000;
 
@@ -84,6 +85,7 @@ pub(crate) struct OrchestratedStudioPlugin {
     resolver: Arc<dyn DelegationResolver>,
     policy: DelegationPolicy,
     depth: u8,
+    cancel: CancellationToken,
 }
 
 impl OrchestratedStudioPlugin {
@@ -93,6 +95,7 @@ impl OrchestratedStudioPlugin {
         resolver: Arc<dyn DelegationResolver>,
         policy: DelegationPolicy,
         depth: u8,
+        cancel: CancellationToken,
     ) -> Self {
         Self {
             inner,
@@ -100,6 +103,7 @@ impl OrchestratedStudioPlugin {
             resolver,
             policy,
             depth,
+            cancel,
         }
     }
 
@@ -131,9 +135,7 @@ impl OrchestratedStudioPlugin {
             model,
             reasoning_effort,
         };
-        let target = self
-            .resolver
-            .resolve(&req)
+        let target = crate::native_loop::interruptible(&self.cancel, self.resolver.resolve(&req))
             .await
             .map_err(|e| StudioError::Message(e.to_string()))?;
 
@@ -174,7 +176,8 @@ impl OrchestratedStudioPlugin {
         let timeout_ms = optional_timeout_ms(args)?;
         let (child_thread_id, turn_id, rx) = self.spawn_child_turn(runtime, ctx, args, true).await?;
         let mut rx = rx.expect("subscribed before send_turn");
-        await_turn_result(runtime, &mut rx, &child_thread_id, &turn_id, timeout_ms).await
+        await_turn_result(runtime, &mut rx, &child_thread_id, &turn_id, timeout_ms, &self.cancel)
+            .await
     }
 
     async fn delegate_start(
@@ -196,7 +199,7 @@ impl OrchestratedStudioPlugin {
         })
     }
 
-    fn delegate_status(
+    async fn delegate_status(
         &self,
         runtime: &AgentRuntimeImpl,
         ctx: &StudioSessionCtx,
@@ -205,6 +208,7 @@ impl OrchestratedStudioPlugin {
         let child_thread_id = required_trimmed_str(args, "child_thread_id")?;
         let snap = runtime
             .thread_snapshot(&child_thread_id)
+            .await
             .map_err(|e| StudioError::Message(e.to_string()))?;
         ensure_child_ownership(&snap, &ctx.thread_id, &child_thread_id)?;
 
@@ -213,11 +217,11 @@ impl OrchestratedStudioPlugin {
         } else if let Some(tid) = snap.queued_turn_ids.first().cloned() {
             (Some(tid), "queued")
         } else if let Some((tid, finish)) = snap.last_turn {
-            (Some(tid), finish_status_str(&finish))
+            (Some(tid), finish.as_str())
         } else {
             (None, "idle")
         };
-        build_turn_outcome(runtime, &child_thread_id, turn_id.as_deref(), status, true)
+        build_turn_outcome(runtime, &child_thread_id, turn_id.as_deref(), status, true).await
     }
 
     async fn delegate_wait(
@@ -231,6 +235,7 @@ impl OrchestratedStudioPlugin {
         let mut rx = runtime.subscribe();
         let snap = runtime
             .thread_snapshot(&child_thread_id)
+            .await
             .map_err(|e| StudioError::Message(e.to_string()))?;
         ensure_child_ownership(&snap, &ctx.thread_id, &child_thread_id)?;
 
@@ -241,6 +246,7 @@ impl OrchestratedStudioPlugin {
                 &child_thread_id,
                 &target_turn_id,
                 timeout_ms,
+                &self.cancel,
             )
             .await
         } else if let Some((tid, finish)) = snap.last_turn {
@@ -248,9 +254,10 @@ impl OrchestratedStudioPlugin {
                 runtime,
                 &child_thread_id,
                 Some(&tid),
-                finish_status_str(&finish),
+                finish.as_str(),
                 finish == TurnFinishStatus::Completed,
             )
+            .await
         } else {
             Err(StudioError::Message(format!(
                 "delegated thread `{child_thread_id}` has no turns"
@@ -267,6 +274,7 @@ impl OrchestratedStudioPlugin {
         let child_thread_id = required_trimmed_str(args, "child_thread_id")?;
         let snap = runtime
             .thread_snapshot(&child_thread_id)
+            .await
             .map_err(|e| StudioError::Message(e.to_string()))?;
         ensure_child_ownership(&snap, &ctx.thread_id, &child_thread_id)?;
         runtime
@@ -325,11 +333,15 @@ impl StudioPlugin for OrchestratedStudioPlugin {
         match call.name.as_str() {
             "os_delegate" => self.delegate_sync(&runtime, ctx, &call.arguments).await,
             "os_delegate_start" => self.delegate_start(&runtime, ctx, &call.arguments).await,
-            "os_delegate_status" => self.delegate_status(&runtime, ctx, &call.arguments),
+            "os_delegate_status" => self.delegate_status(&runtime, ctx, &call.arguments).await,
             "os_delegate_wait" => self.delegate_wait(&runtime, ctx, &call.arguments).await,
             "os_delegate_cancel" => self.delegate_cancel(&runtime, ctx, &call.arguments).await,
             _ => unreachable!(),
         }
+    }
+
+    async fn cancel_tool(&self, ctx: &StudioSessionCtx, call_id: &str) -> Result<(), StudioError> {
+        self.inner.cancel_tool(ctx, call_id).await
     }
 
     async fn render_context(
@@ -503,6 +515,7 @@ async fn await_turn_result(
     child_thread_id: &str,
     target_turn_id: &str,
     timeout_ms: u64,
+    cancel: &CancellationToken,
 ) -> Result<ToolResult, StudioError> {
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(deadline);
@@ -510,12 +523,14 @@ async fn await_turn_result(
     let finish_status = loop {
         let snap = runtime
             .thread_snapshot(child_thread_id)
+            .await
             .map_err(|e| StudioError::Message(e.to_string()))?;
         if let Some(status) = snap.turn_statuses.get(target_turn_id) {
             break status.clone();
         }
         tokio::select! {
             biased;
+            _ = cancel.cancelled() => return Err(StudioError::Message("turn cancelled".into())),
             _ = &mut deadline => {
                 return Err(StudioError::Message(format!(
                     "delegated thread `{child_thread_id}` turn `{target_turn_id}` timed out after {timeout_ms}ms"
@@ -540,28 +555,24 @@ async fn await_turn_result(
         runtime,
         child_thread_id,
         Some(target_turn_id),
-        finish_status_str(&finish_status),
+        finish_status.as_str(),
         finish_status == TurnFinishStatus::Completed,
     )
+    .await
 }
 
-fn build_turn_outcome(
+async fn build_turn_outcome(
     runtime: &AgentRuntimeImpl,
     child_thread_id: &str,
     turn_id: Option<&str>,
     status: &str,
     ok: bool,
 ) -> Result<ToolResult, StudioError> {
-    let transcript = runtime
-        .transcript(child_thread_id)
+    let (transcript, error) = runtime
+        .turn_outcome(child_thread_id, turn_id)
+        .await
         .map_err(|e| StudioError::Message(e.to_string()))?;
     let text = final_assistant_text(&transcript);
-    let error = match turn_id {
-        Some(tid) => runtime
-            .turn_error(child_thread_id, tid)
-            .map_err(|e| StudioError::Message(e.to_string()))?,
-        None => None,
-    };
     Ok(ToolResult {
         ok,
         content: vec![json!({
@@ -586,14 +597,6 @@ fn final_assistant_text(transcript: &CanonicalTranscript) -> String {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-fn finish_status_str(status: &TurnFinishStatus) -> &'static str {
-    match status {
-        TurnFinishStatus::Completed => "completed",
-        TurnFinishStatus::Cancelled => "cancelled",
-        TurnFinishStatus::Failed => "failed",
-    }
 }
 
 fn ensure_child_ownership(

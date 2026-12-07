@@ -38,6 +38,18 @@ pub enum TurnFinishStatus {
     Completed,
     Cancelled,
     Failed,
+    Interrupted,
+}
+
+impl TurnFinishStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

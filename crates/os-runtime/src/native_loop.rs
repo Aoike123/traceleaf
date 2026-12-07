@@ -7,7 +7,7 @@ use os_pool::{
     EndpointKind, EndpointKindFilter, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolRouter,
     RoutingStrategy,
 };
-use os_studio_sdk::{StudioPlugin, ToolCall, ToolDef, ToolResult};
+use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult};
 use os_telemetry::TelemetryStore;
 use std::{
     collections::{HashMap, HashSet},
@@ -50,6 +50,32 @@ pub(crate) async fn interruptible<T, E: std::fmt::Display>(
     f: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, RuntimeError> {
     tokio::select! {biased; _=cancel.cancelled()=>Err(error("turn cancelled")),v=f=>v.map_err(error)}
+}
+
+pub(crate) async fn call_tool_cancellable(
+    studio: &dyn StudioPlugin,
+    ctx: &StudioSessionCtx,
+    call: &ToolCall,
+    cancel: &CancellationToken,
+) -> Result<ToolResult, RuntimeError> {
+    if cancel.is_cancelled() {
+        return Err(error("turn cancelled"));
+    }
+    let running = studio.call_tool(ctx, call.clone());
+    tokio::pin!(running);
+    tokio::select! {
+        biased;
+        result = &mut running => result.map_err(error),
+        _ = cancel.cancelled() => {
+            // A blocking writer can outlive its Rust future. Keep polling it, and keep
+            // the leases heartbeating, even if the cancellation hook itself fails.
+            let hook = std::panic::AssertUnwindSafe(studio.cancel_tool(ctx, &call.call_id));
+            let (cancelled, result) = tokio::join!(hook.catch_unwind(), running);
+            cancelled.map_err(|_| error("studio cancellation panicked"))?.map_err(error)?;
+            // A write may already have committed or released its workspace before cancellation.
+            result.map_err(error)
+        }
+    }
 }
 pub struct NativeLoopDriver {
     pub pool: Arc<dyn PoolRouter>,
@@ -365,7 +391,7 @@ async fn invoke_tool(
         if matches!(call.name.as_str(), "os_delegate" | "os_delegate_start") {
             *wrote = true;
         }
-        return interruptible(&turn.cancel, studio.call_tool(&turn.ctx, call.clone())).await;
+        return call_tool_cancellable(studio, &turn.ctx, call, &turn.cancel).await;
     }
     crate::scoped_mcp::validate_arguments(def, &call.arguments)?;
     if let Some(binding) = &turn.workspace {
@@ -378,5 +404,5 @@ async fn invoke_tool(
         return Err(error("turn cancelled"));
     }
     *wrote = true;
-    interruptible(&turn.deadline_expired, studio.call_tool(&turn.ctx, call.clone())).await
+    call_tool_cancellable(studio, &turn.ctx, call, &turn.deadline_expired).await
 }

@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::error::{CodeError, CodeResult};
@@ -182,6 +182,16 @@ pub trait PtyBackend: Send + Sync {
     /// Runs one session to completion (or timeout).
     fn run(&self, spec: &PtySpawnSpec) -> CodeResult<PtyOutput>;
 
+    /// Run a tool-owned session. Backends with a process handle can terminate it on cancellation.
+    fn run_cancellable(
+        &self,
+        spec: &PtySpawnSpec,
+        cancel: &PtyCancellation,
+    ) -> CodeResult<PtyOutput> {
+        cancel.check()?;
+        self.run(spec)
+    }
+
     /// Starts a session and returns a handle plus an event stream.
     fn spawn(&self, spec: &PtySpawnSpec) -> CodeResult<(PtySession, Receiver<PtyEvent>)>;
 
@@ -201,7 +211,7 @@ pub struct CommandPtyRunner {
 #[derive(Debug)]
 struct RunningProcess {
     child: Child,
-    tree: ProcessTree,
+    tree: Arc<ProcessTree>,
 }
 impl RunningProcess {
     fn start(spec: &PtySpawnSpec) -> CodeResult<Self> {
@@ -213,10 +223,55 @@ impl RunningProcess {
                 let _ = stdin.write_all(payload.as_bytes());
             });
         }
-        Ok(Self { child, tree })
+        Ok(Self {
+            child,
+            tree: Arc::new(tree),
+        })
     }
     fn terminate(&mut self) {
         self.tree.terminate(Some(&mut self.child));
+    }
+}
+
+/// Cancellation for one shell invocation, registered before its blocking task is scheduled.
+#[derive(Debug, Default)]
+pub struct PtyCancellation(Mutex<CallState>);
+
+#[derive(Debug, Default)]
+enum CallState {
+    #[default]
+    Pending,
+    Running(Weak<ProcessTree>),
+    Cancelled,
+}
+
+impl PtyCancellation {
+    /// Check for cancellation before dispatching work.
+    pub fn check(&self) -> CodeResult<()> {
+        if matches!(*self.0.lock().unwrap(), CallState::Cancelled) {
+            return Err(CodeError::Process("shell call cancelled".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let CallState::Running(tree) = &*state
+            && let Some(tree) = tree.upgrade()
+        {
+            tree.terminate(None);
+        }
+        *state = CallState::Cancelled;
+    }
+
+    fn attach(&self, tree: &Arc<ProcessTree>) {
+        let mut state = self.0.lock().unwrap();
+        if matches!(*state, CallState::Cancelled) {
+            // Cancellation raced spawn. The blocking runner still owns and reaps the child.
+            tree.terminate(None);
+        } else {
+            *state = CallState::Running(Arc::downgrade(tree));
+        }
     }
 }
 
@@ -312,8 +367,18 @@ impl PtyBackend for CommandPtyRunner {
     }
 
     fn run(&self, spec: &PtySpawnSpec) -> CodeResult<PtyOutput> {
+        self.run_cancellable(spec, &PtyCancellation::default())
+    }
+
+    fn run_cancellable(
+        &self,
+        spec: &PtySpawnSpec,
+        cancel: &PtyCancellation,
+    ) -> CodeResult<PtyOutput> {
         let started = Instant::now();
+        cancel.check()?;
         let mut process = RunningProcess::start(spec)?;
+        cancel.attach(&process.tree);
         let cap = spec.max_output_bytes.max(1024);
         let (stdout, stdout_reader) = capture(process.child.stdout.take().unwrap(), cap);
         let (stderr, stderr_reader) = capture(process.child.stderr.take().unwrap(), cap);
@@ -326,11 +391,8 @@ impl PtyBackend for CommandPtyRunner {
         // Terminate the entire process group / job object on both normal exit
         // (to reap detached/redirected helpers) and timeout.
         process.terminate();
-        if !matches!(status, Ok(Some(_))) {
-            std::thread::spawn(move || {
-                let _ = process.child.wait();
-            });
-        }
+        process.child.wait()?;
+        cancel.check()?;
         let status = status?;
         let timed_out = status.is_none();
         let (stdout, stdout_truncated) = stdout.lock().unwrap().take();

@@ -67,3 +67,14 @@ impl TurnGuardrails {
         .await
     }
 }
+
+pub(crate) async fn load_execution_baseline(db: &OsDb) -> Result<String, os_db::DbError> {
+    db.run(|conn| {
+        Ok(conn.query_row(
+            "SELECT execution_baseline FROM execution_guardrails WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .await
+}

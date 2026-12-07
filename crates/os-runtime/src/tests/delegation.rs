@@ -72,6 +72,45 @@ struct StaticResolver {
 }
 
 #[tokio::test]
+async fn cancelling_parent_finishes_delegate_wait_while_child_is_still_active() {
+    let arguments = json!({"role_id":"worker","prompt":"wait"});
+    let stream = ev(json!({"choices":[{
+        "delta":{"tool_calls":[{"index":0, "id":"delegate",
+            "function":{"name":"os_delegate","arguments":arguments.to_string()}
+        }]},
+        "finish_reason":"tool_calls"
+    }]})) + "data: [DONE]\n\n";
+    let f = Fixture::configured(vec![Ok(stream)], false, |cfg, _, _| {
+        cfg.delegation_resolver = Some(Arc::new(StaticResolver {
+            default_track: native(),
+            by_pool: HashMap::new(),
+        }));
+        cfg.delegation_policy.enabled_roles.insert("editor".into());
+    });
+    let parent = f.thread(native()).await;
+    let mut events = f.rt.subscribe();
+    let turn = f.rt.send_turn(&parent, input("delegate")).await.unwrap();
+    let child = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let RuntimeEvent::ContextSnapshot { thread_id, .. } = events.recv().await.unwrap()
+                && thread_id != parent
+            {
+                break thread_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    f.rt.cancel(&parent).await.unwrap();
+    assert_eq!(
+        finish_turn(&mut events, &turn).await.1,
+        TurnFinishStatus::Cancelled
+    );
+    assert!(f.rt.thread_snapshot(&child).await.unwrap().active_turn_id.is_some());
+    f.rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn sync_delegate_completes_on_one_endpoint_with_one_permit() {
     let delegate = ev(json!({"choices":[{
         "delta":{"tool_calls":[{"index":0,"id":"delegate","function":{
@@ -489,7 +528,7 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
     assert_eq!(sync_json["text"], "native worker done");
     assert!(sync_json["error"].is_null());
     let native_child_id = sync_json["child_thread_id"].as_str().unwrap().to_owned();
-    let native_snap = f.rt.thread_snapshot(&native_child_id).unwrap();
+    let native_snap = f.rt.thread_snapshot(&native_child_id).await.unwrap();
     assert_eq!(native_snap.parent_thread_id.as_deref(), Some(parent.thread_id.as_str()));
     assert_eq!(native_snap.depth, 1);
 
@@ -510,7 +549,7 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
     assert_eq!(wait_json["text"], "codex worker done");
     assert!(wait_json["error"].is_null());
 
-    let codex_snap = f.rt.thread_snapshot(&codex_child_id).unwrap();
+    let codex_snap = f.rt.thread_snapshot(&codex_child_id).await.unwrap();
     assert_eq!(codex_snap.parent_thread_id.as_deref(), Some(parent.thread_id.as_str()));
     assert_eq!(codex_snap.depth, 1);
 
@@ -591,7 +630,7 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
         })
         .await
         .unwrap();
-    assert_eq!(f.rt.thread_snapshot(&cli_child.thread_id).unwrap().depth, 1);
+    assert_eq!(f.rt.thread_snapshot(&cli_child.thread_id).await.unwrap().depth, 1);
 
     let mut rx = f.rt.subscribe();
     let cli_turn = f.rt.send_turn(&cli_child.thread_id, input("try delegate")).await.unwrap();
@@ -649,6 +688,7 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
         resolver,
         DelegationPolicy::default(),
         1,
+        CancellationToken::new(),
     );
     let mut c = ctx();
     c.role_id = "orchestrator".into();
@@ -762,7 +802,7 @@ async fn peer_symmetry_native_orchestrator_delegates_to_cli_worker() {
     assert_eq!(tool_msg.content[0]["text"], "cli worker result");
 
     let child_id = tool_msg.content[0]["child_thread_id"].as_str().unwrap();
-    let child_snap = f.rt.thread_snapshot(child_id).unwrap();
+    let child_snap = f.rt.thread_snapshot(child_id).await.unwrap();
     assert_eq!(child_snap.parent_thread_id.as_deref(), Some(parent.thread_id.as_str()));
     assert_eq!(child_snap.depth, 1);
 

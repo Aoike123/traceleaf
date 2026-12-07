@@ -269,11 +269,19 @@ impl ScopedMcpGate {
         self.leases.release().await
     }
     pub async fn call_tool(&mut self, call: ToolCall) -> Result<ToolResult, RuntimeError> {
+        self.call_tool_cancellable(call, &CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn call_tool_cancellable(
+        &mut self,
+        call: ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, RuntimeError> {
         if self.sealed || self.leases.lost_lease.is_cancelled() {
             return Err(error("studio session closed or lease lost"));
         }
-        let def = self
-            .list_tools()
+        let def = crate::native_loop::interruptible(cancel, self.list_tools())
             .await?
             .into_iter()
             .find(|d| d.name == call.name)
@@ -308,7 +316,9 @@ impl ScopedMcpGate {
         // Delegation spawns a durable child turn that must not be re-dispatched after failure.
         self.side_effect_committed |=
             def.is_write || matches!(call.name.as_str(), "os_delegate" | "os_delegate_start");
-        let result = self.studio.call_tool(&self.ctx, call.clone()).await;
+        let result =
+            crate::native_loop::call_tool_cancellable(&*self.studio, &self.ctx, &call, cancel)
+                .await;
         if let Some(binding) = &self.workspace
             && result.as_ref().is_ok_and(|r| r.workspace_released)
         {
@@ -333,7 +343,8 @@ impl ScopedMcpGate {
             duration_ms: started.elapsed().as_millis() as u64,
             wrote_targets: r.wrote_targets.clone(),
         });
-        let state = self.studio.render_context(&self.ctx).await;
+        let state =
+            crate::native_loop::interruptible(cancel, self.studio.render_context(&self.ctx)).await;
         if let Ok(state) = &state {
             if self.state_hash.as_ref() != Some(&state.state_hash) {
                 r.content.push(json!({"type":"text","text":format!("<studio_state_delta>{}</studio_state_delta>",self.redactor.text(&state.state))}));
