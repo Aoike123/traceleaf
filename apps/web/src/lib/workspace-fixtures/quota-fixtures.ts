@@ -193,7 +193,7 @@ export function createQuotaFixture(): QuotaFixture {
           { id: 'c5', label: null, clickable: false, cells: [null, null, null] },
           { id: 'c6', label: '11/7', clickable: true, cells: [null, C_ACCENT_55, C_ACCENT_45] },
           { id: 'c7', label: '11/14', clickable: true, cells: [null, C_OK_30, C_ACCENT_32] },
-          { id: 'c8', label: '11/18', clickable: true, cells: ['#e06c6a', '#4c8df6', '#5b97f8'] },
+          { id: 'c8', label: '11/18', clickable: true, cells: ['var(--crit-soft)', '#4c8df6', 'var(--t-user)'] },
           { id: 'c9', label: '11/25', clickable: true, cells: [null, C_ACCENT_78, C_ACCENT_78] },
         ],
         drills: {
@@ -217,7 +217,7 @@ export function createQuotaFixture(): QuotaFixture {
           { id: 'q5', label: '10/28', clickable: true, cells: [null, C_ACCENT_55, C_ACCENT_78] },
           { id: 'q6', label: '11/7', clickable: true, cells: [null, C_ACCENT_55, C_ACCENT_45] },
           { id: 'q7', label: '11/14', clickable: true, cells: [null, C_OK_30, C_ACCENT_32] },
-          { id: 'q8', label: '11/18', clickable: true, cells: ['#e06c6a', '#4c8df6', '#5b97f8'] },
+          { id: 'q8', label: '11/18', clickable: true, cells: ['var(--crit-soft)', '#4c8df6', 'var(--t-user)'] },
           { id: 'q9', label: '11/25', clickable: true, cells: [null, C_ACCENT_78, C_ACCENT_78] },
         ],
         drills: {
@@ -246,7 +246,7 @@ export function createQuotaFixture(): QuotaFixture {
           { id: 'a5', label: '10/13', clickable: true, cells: [null, '#4c8df6', C_ACCENT_78] },
           { id: 'a6', label: '11/7', clickable: true, cells: [null, C_ACCENT_55, C_ACCENT_45] },
           { id: 'a7', label: '11/14', clickable: true, cells: [null, C_OK_30, C_ACCENT_32] },
-          { id: 'a8', label: '11/18', clickable: true, cells: ['#e06c6a', '#4c8df6', '#5b97f8'] },
+          { id: 'a8', label: '11/18', clickable: true, cells: ['var(--crit-soft)', '#4c8df6', 'var(--t-user)'] },
           { id: 'a9', label: '11/25', clickable: true, cells: [null, C_ACCENT_78, C_ACCENT_78] },
         ],
         drills: {
@@ -277,16 +277,16 @@ export function createQuotaFixture(): QuotaFixture {
       tokens: 14_800,
       tools: '工具 18/34 · 浏览器 按需',
       segments: [
-        { widthPct: 28, color: '#4c8bf5' },
-        { widthPct: 34, color: '#38c27c' },
-        { widthPct: 22, color: '#6ea8fe' },
-        { widthPct: 16, color: '#b48ef8' },
+        { widthPct: 28, color: 'var(--t-agent)' },
+        { widthPct: 34, color: 'var(--q-high)' },
+        { widthPct: 22, color: 'var(--t-user)' },
+        { widthPct: 16, color: 'var(--t-custom)' },
       ],
       breakdown: [
-        { label: '系统提示词', tokens: 4_100, color: '#4c8bf5' },
-        { label: '工作室指南', tokens: 5_000, color: '#38c27c' },
-        { label: '工具 Schema', tokens: 3_300, color: '#6ea8fe' },
-        { label: '规则与技能', tokens: 2_400, color: '#b48ef8' },
+        { label: '系统提示词', tokens: 4_100, color: 'var(--t-agent)' },
+        { label: '工作室指南', tokens: 5_000, color: 'var(--q-high)' },
+        { label: '工具 Schema', tokens: 3_300, color: 'var(--t-user)' },
+        { label: '规则与技能', tokens: 2_400, color: 'var(--t-custom)' },
       ],
     },
   };

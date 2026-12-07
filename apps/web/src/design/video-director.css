@@ -1,0 +1,436 @@
+﻿/* ---------- 6. Director Monitor, Transport & Multi-Track Timeline ---------- */
+.vw-director {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--vw-stage);
+  overflow: hidden;
+  user-select: none;
+}
+
+.vw-dir-upper {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.vw-dir-monitor-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vw-dir-vhead {
+  flex: none;
+  height: 36px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--vw-panel);
+  border-bottom: 1px solid var(--vw-line);
+  font-size: var(--vw-fs-3);
+}
+
+.vw-dir-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vw-dir-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 160px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  background: var(--vw-monitor);
+  overflow: hidden;
+  container-type: size;
+}
+
+.vw-dir-frame {
+  position: relative;
+  width: min(100cqw, calc(100cqh * 16 / 9));
+  aspect-ratio: 16 / 9;
+  background: var(--monitor-pure);
+  border-radius: var(--vw-r-sm);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vw-dir-safe-box {
+  position: absolute;
+  pointer-events: none;
+}
+
+.vw-dir-safe-box.is-action {
+  inset: 5%;
+  border: 1px dashed rgba(236, 238, 235, 0.35);
+}
+
+.vw-dir-safe-box.is-title {
+  inset: 10%;
+  border: 1px dashed rgba(229, 154, 56, 0.52);
+}
+
+.vw-dir-safe-box.is-9-16 {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 100%;
+  aspect-ratio: 9 / 16;
+  border: 1px dashed rgba(229, 154, 56, 0.6);
+}
+
+.vw-dir-selbox {
+  position: absolute;
+  border: 1.5px solid var(--vw-sel);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45);
+  cursor: move;
+  z-index: 5;
+}
+
+.vw-dir-subtitle-bar {
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  bottom: 7%;
+  text-align: center;
+  padding: 4px 10px;
+  border-radius: var(--vw-r-sm);
+  background: rgba(10, 11, 14, 0.78);
+  color: var(--fg);
+  font-size: clamp(12px, 2.2cqw, 18px);
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.vw-dir-subtitle-bar.is-narrow {
+  left: 28%;
+  right: 28%;
+}
+
+.vw-dir-jog {
+  flex: none;
+  position: relative;
+  height: 12px;
+  padding: 0 12px;
+  background: var(--vw-panel);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+}
+
+.vw-dir-jog-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.vw-dir-jog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--vw-sel);
+}
+
+.vw-dir-jog-head {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--vw-text);
+  border: 1.5px solid var(--vw-monitor);
+}
+
+.vw-dir-vctl {
+  flex: none;
+  height: 40px;
+  padding: 0 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  background: var(--vw-panel);
+  border-bottom: 1px solid var(--vw-line);
+}
+
+.vw-dir-transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vw-dir-tp-primary {
+  width: 34px;
+  height: 28px;
+  border-radius: var(--vw-r);
+  background: var(--transport-bg);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--vw-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vw-dir-tp-primary.is-playing {
+  background: var(--vw-sel-weak);
+  border-color: rgba(229, 154, 56, 0.55);
+  color: var(--vw-sel-2);
+}
+
+/* Timeline Bar & Multi-Track Lanes */
+.vw-dir-tlbar {
+  position: relative;
+  flex: none;
+  height: 32px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--vw-panel);
+  border-bottom: 1px solid var(--vw-line-1);
+}
+
+.vw-dir-tlresize {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -3px;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: var(--vw-z-canvas-ui);
+}
+
+.vw-dir-tlresize:hover {
+  background: rgba(229, 154, 56, 0.35);
+}
+
+.vw-dir-tl {
+  flex: none;
+  height: clamp(164px, 28vh, 260px);
+  min-height: 150px;
+  max-height: 640px;
+  display: flex;
+  background: var(--vw-stage);
+  overflow: hidden;
+}
+
+@media (max-height: 820px) {
+  .vw-dir-tl {
+    min-height: 164px;
+  }
+}
+
+.vw-dir-heads {
+  flex: none;
+  width: 184px;
+  display: flex;
+  flex-direction: column;
+  background: var(--vw-panel);
+  border-right: 1px solid var(--vw-line);
+  overflow-y: auto;
+}
+
+.vw-dir-corner {
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--vw-line-1);
+  font-size: var(--vw-fs-4);
+  color: var(--vw-text-3);
+}
+
+.vw-dir-th {
+  flex: none;
+  height: 44px;
+  padding: 0 8px 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px solid var(--vw-line-1);
+  background: var(--vw-panel);
+}
+
+.vw-dir-th .vw-iconbtn,
+.vw-dir-th button {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+.vw-dir-th.is-sel {
+  background: var(--vw-hover);
+}
+
+.vw-dir-th-bar {
+  width: 3px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--vw-text-3);
+  flex: none;
+}
+
+.vw-dir-tracks {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: auto;
+  position: relative;
+}
+
+.vw-dir-ruler {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  height: 30px;
+  padding-left: 12px;
+  background: var(--vw-panel);
+  border-bottom: 1px solid var(--vw-line-1);
+  cursor: ew-resize;
+}
+
+.vw-dir-tick {
+  position: absolute;
+  bottom: 0;
+  width: 1px;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.vw-dir-tick.is-major {
+  top: 0;
+  height: auto;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.vw-dir-tick.is-major b {
+  position: absolute;
+  left: 5px;
+  top: 6px;
+  font-family: var(--vw-mono);
+  font-size: var(--vw-fs-4);
+  font-weight: 400;
+  color: var(--vw-text-3);
+}
+
+.vw-dir-track {
+  position: relative;
+  height: 44px;
+  border-bottom: 1px solid var(--vw-line-1);
+  background: var(--vw-stage);
+}
+
+.vw-dir-track.is-locked {
+  background: repeating-linear-gradient(
+      -45deg,
+      transparent 0 6px,
+      rgba(229, 154, 56, 0.06) 6px 12px
+    ),
+    var(--vw-stage);
+}
+
+.vw-dir-track.is-off {
+  opacity: 0.45;
+}
+
+.vw-dir-clip {
+  position: absolute;
+  top: 4px;
+  height: 36px;
+  border-radius: var(--vw-r-sm);
+  background: var(--vw-card);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  cursor: grab;
+  user-select: none;
+}
+
+.vw-dir-clip.is-sel {
+  border: 1.5px solid var(--vw-sel);
+  z-index: 3;
+}
+
+.vw-dir-clip.is-voice,
+.vw-dir-clip.is-audio {
+  background: rgba(56, 163, 157, 0.14);
+  border-color: rgba(56, 163, 157, 0.34);
+}
+
+.vw-dir-clip.is-subcomp {
+  background: rgba(229, 154, 56, 0.12);
+  border-color: rgba(229, 154, 56, 0.36);
+}
+
+.vw-dir-clip-trim {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: ew-resize;
+}
+
+.vw-dir-clip-trim.is-l {
+  left: 0;
+}
+
+.vw-dir-clip-trim.is-r {
+  right: 0;
+}
+
+.vw-dir-ph {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--vw-guide);
+  z-index: var(--vw-z-canvas-ui);
+  pointer-events: none;
+}
+
+.vw-dir-ph::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -5px;
+  width: 11px;
+  height: 11px;
+  background: var(--vw-guide);
+  clip-path: polygon(0 0, 100% 0, 100% 52%, 50% 100%, 0 52%);
+  pointer-events: auto;
+  cursor: ew-resize;
+}
+
+.vw-dir-snap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--vw-guide);
+  z-index: var(--vw-z-canvas-ui);
+  pointer-events: none;
+}
+

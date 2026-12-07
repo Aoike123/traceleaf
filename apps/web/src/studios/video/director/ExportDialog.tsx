@@ -229,7 +229,6 @@ export function ExportDialog({
             gap: 8,
             padding: 12,
             borderRadius: 'var(--vw-r-lg)',
-            border: '1px solid var(--vw-line)',
             background: 'var(--vw-card)',
           }}
         >
@@ -251,7 +250,7 @@ export function ExportDialog({
                   <button
                     type="button"
                     className="vw-btn vw-btn-ghost"
-                    style={{ height: 22 }}
+                    style={{ minHeight: 24 }}
                     onClick={() => {
                       onInspectVoice(voiceIssues[0].path);
                       onClose();
@@ -283,7 +282,7 @@ export function ExportDialog({
                 <button
                   type="button"
                   className="vw-btn vw-btn-primary"
-                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                  style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
                   onClick={() => setImpactOpen(true)}
                 >
                   立即核对
@@ -428,7 +427,7 @@ export function ExportDialog({
                         <button
                           type="button"
                           className="vw-btn vw-btn-danger"
-                          style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                          style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
                           disabled={busy}
                           onClick={() => void handleCancelJob(job)}
                         >

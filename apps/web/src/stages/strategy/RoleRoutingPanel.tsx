@@ -11,6 +11,7 @@ interface RoutingProps {
   poolOptions: string[];
   onChangeRoute: (roleId: string, poolId: string, studioId?: StudioId) => void | Promise<void>;
   onChange: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
   error?: string;
 }
 type DraftRoutes = Record<string, string>;
@@ -45,7 +46,7 @@ function humanizeStudioLabel(studioId: StudioId): string {
 }
 
 export function RoleRoutingPanel({
-  profiles, routes, roles, poolOptions, onChangeRoute, onChange, error,
+  profiles, routes, roles, poolOptions, onChangeRoute, onChange, onDirtyChange, error,
 }: RoutingProps) {
   const [draft, setDraft] = useState<DraftRoutes>({});
   const [tier, setTier] = useState('');
@@ -129,6 +130,10 @@ export function RoleRoutingPanel({
   }
   const options = [...pools].filter(Boolean).map((value) => ({ value, label: humanizePoolId(value) }));
   const dirty = Object.keys(draft).length > 0;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   const editRoutes = (changes: DraftRoutes) => {
     setMessage(undefined);
@@ -238,15 +243,32 @@ export function RoleRoutingPanel({
             const fallback = committed?.fallback_pool_ids.filter((pool) => pool !== primary);
             const showStudioBadge = duplicateRoles.has(row.roleId);
             const studioLabel = humanizeStudioLabel(row.studioId);
+            const isModified = row.key in draft;
             return (
               <div className="ops-line" key={row.key}>
                 <div style={{ display: 'grid', gap: 2 }}>
-                  <span>
-                    {row.title}
-                    {showStudioBadge && <small className="dim"> · {studioLabel}</small>}
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span>
+                      {row.title}
+                      {showStudioBadge && <small className="dim"> · {studioLabel}</small>}
+                    </span>
+                    {isModified && <span className="status-chip is-draft">已修改</span>}
+                    {isModified && committed?.primary_pool_id && (
+                      <button
+                        type="button"
+                        className="quiet-btn"
+                        onClick={() => editRoutes({ [row.key]: committed.primary_pool_id })}
+                      >
+                        还原
+                      </button>
+                    )}
                   </span>
                   {model && <small className="dim">档位参考模型 · {model}</small>}
-                  {fallback?.length ? <small className="dim">备用 · {fallback.map(humanizePoolId).join(' → ')}</small> : null}
+                  {fallback?.length ? (
+                    <small className="dim" title="主池繁忙或限流时按序自动降级至此备用池">
+                      备用 · {fallback.map(humanizePoolId).join(' → ')}
+                    </small>
+                  ) : null}
                 </div>
                 <DarkroomSelect
                   ariaLabel={`${row.title}${showStudioBadge ? ` (${studioLabel})` : ''}的主引擎池`}

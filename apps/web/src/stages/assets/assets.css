@@ -1,17 +1,4 @@
-.asset-hub-shell input,
-.asset-hub-shell textarea {
-  min-width: 0;
-  padding: 6px 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-ctrl);
-  background: var(--surface-card);
-}
-
-.asset-hub-shell textarea {
-  resize: vertical;
-}
-
-.asset-hub-topbar input {
+.asset-hub-topbar .dk-input {
   width: clamp(96px, 16vw, 228px);
 }
 

@@ -10,6 +10,7 @@ export interface ComposerQueueItem {
 
 export interface ComposerProps {
   placeholder: string;
+  draftKey?: string;
   queue: ComposerQueueItem[];
   model: string;
   effort: string;
@@ -30,6 +31,7 @@ export interface ComposerProps {
 
 export function Composer({
   placeholder,
+  draftKey = 'meridian:composer-draft',
   queue,
   model,
   effort,
@@ -47,13 +49,40 @@ export function Composer({
   onChangeEffort,
   onChangeRoute,
 }: ComposerProps) {
-  const [text, setText] = useState('');
+  const [text, setText] = useState(() => {
+    try {
+      return sessionStorage.getItem(draftKey) ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [queueDraft, setQueueDraft] = useState('');
   const [queueOpen, setQueueOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const inFlight = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    try {
+      setText(sessionStorage.getItem(draftKey) ?? '');
+    } catch {
+      setText('');
+    }
+    setSendError('');
+  }, [draftKey]);
+
+  useEffect(() => {
+    try {
+      if (text) {
+        sessionStorage.setItem(draftKey, text);
+      } else {
+        sessionStorage.removeItem(draftKey);
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }, [draftKey, text]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -70,7 +99,9 @@ export function Composer({
     setSendError('');
     try {
       const accepted = await onSend(trimmed);
-      if (accepted !== false) {
+      if (accepted === false) {
+        setSendError('指令未能送达，草稿已保留');
+      } else {
         setText((draft) => (draft.trim() === trimmed ? '' : draft));
       }
     } catch (error) {
@@ -90,23 +121,25 @@ export function Composer({
 
   return (
     <div className="composer">
-      <style>{`
-        .composer .dk-select-btn { min-width: 0; height: 24px; max-width: 160px; }
-        .composer .dk-select-menu { top: auto; bottom: calc(100% + 4px); }
-      `}</style>
       {queue.length > 0 && (
         <div className="composer-queue">
-          {queue.map((item) => (
+          <div className="composer-queue-banner">
+            <span>
+              <i className="sdot is-ok" aria-hidden="true" style={{ marginRight: 6 }} />
+              顺序待办队列（当前轮结束后逐条发送，共 {queue.length} 条）
+            </span>
+          </div>
+          {queue.map((item, idx) => (
             <div className="composer-queue-row" key={item.id}>
-              <span className="dim" style={{ fontSize: 10.5 }}>
-                待办
+              <span className="dim num" style={{ fontSize: 10.5 }}>
+                #{idx + 1}
               </span>
               <span className="ellipsis" style={{ flex: 1 }}>
                 {item.text}
               </span>
               <button
                 type="button"
-                className="dim"
+                className="icon-btn"
                 onClick={() => onRemoveQueue(item.id)}
                 title="移出待办"
                 aria-label="移出待办"
@@ -156,7 +189,19 @@ export function Composer({
           }
         }}
       />
-      {sendError && <span role="alert" className="gate-caption" style={{ paddingInline: 14 }}>{sendError}</span>}
+      {sendError && (
+        <div role="alert" className="composer-error-banner">
+          <span className="ellipsis">{sendError}</span>
+          <div className="action-row" style={{ flex: 'none' }}>
+            <button type="button" className="btn-xs" onClick={() => void submit()}>
+              重试
+            </button>
+            <button type="button" className="quiet-btn" onClick={() => setSendError('')}>
+              忽略
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="composer-bar">
         <div className="composer-tools">

@@ -66,51 +66,63 @@ export function GroupFrame({
       }}
     >
       <div
-        className="vw-glabel"
+        className="vw-groupframe-head"
         style={{
-          left: 10,
-          top: -12,
-          pointerEvents: 'auto',
+          position: 'relative',
+          pointerEvents: 'none',
         }}
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleCollapse(group.id);
-        }}
-        onDoubleClick={(e) => {
-          e.stopPropagation();
-          setDraft(group.label);
-          setEditing(true);
-        }}
-        title="点击折叠/展开分组，双击重命名"
       >
-        <span className="vw-glabel-dot" style={{ background: dotColor }} />
         {editing ? (
-          <input
-            type="text"
-            className="vw-input"
-            autoFocus
-            style={{ height: 18, width: 120, fontSize: 11, padding: '0 4px' }}
-            value={draft}
+          <div
+            className="vw-glabel"
+            style={{ left: 10, top: -12, pointerEvents: 'auto' }}
             onClick={(e) => e.stopPropagation()}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={() => {
-              setEditing(false);
-              onRename(group.id, draft);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+          >
+            <span className="vw-glabel-dot" style={{ background: dotColor }} />
+            <input
+              type="text"
+              className="vw-input"
+              autoFocus
+              style={{ height: 20, width: 120, fontSize: 11, padding: '0 4px' }}
+              value={draft}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setDraft(e.target.value)}
+              onBlur={() => {
                 setEditing(false);
                 onRename(group.id, draft);
-              } else if (e.key === 'Escape') {
-                setEditing(false);
-              }
-            }}
-          />
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  setEditing(false);
+                  onRename(group.id, draft);
+                } else if (e.key === 'Escape') {
+                  setEditing(false);
+                }
+              }}
+            />
+          </div>
         ) : (
-          <span>
-            {group.label} · {members.length}
-            {group.collapsed ? '（已折叠）' : ''}
-          </span>
+          <button
+            type="button"
+            className="vw-glabel"
+            style={{ left: 10, top: -12, pointerEvents: 'auto' }}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleCollapse(group.id);
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              setDraft(group.label);
+              setEditing(true);
+            }}
+            title="点击折叠/展开分组，双击重命名"
+          >
+            <span className="vw-glabel-dot" style={{ background: dotColor }} />
+            <span>
+              {group.label} · {members.length}
+              {group.collapsed ? '（已折叠）' : ''}
+            </span>
+          </button>
         )}
       </div>
     </div>

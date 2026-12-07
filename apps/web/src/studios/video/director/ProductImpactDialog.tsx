@@ -44,7 +44,6 @@ export function ProductImpactDialog({
             style={{
               padding: '10px 12px',
               borderRadius: 'var(--vw-r)',
-              border: '1px solid var(--vw-line)',
               background: 'var(--vw-card)',
               display: 'flex',
               flexDirection: 'column',

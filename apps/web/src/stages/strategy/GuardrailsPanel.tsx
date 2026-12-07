@@ -101,11 +101,17 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
     <div className="detail-stream-col">
       <div className="stage-toolbar">
         <span className="gate-caption">修改后立即全局生效</span>
-        {saving && <span className="dim" role="status">正在保存…</span>}
-        {saveStatus === 'saved' && <span className="dim" role="status">已保存</span>}
+        <div className="inline-form">
+          {saving && <span className="dim" role="status">正在保存…</span>}
+          {saveStatus === 'saved' && !saving && (
+            <span className="dim num" role="status">
+              已保存{settings?.updated_at_ms ? ` · ${new Date(settings.updated_at_ms).toLocaleTimeString('zh-CN', { hour12: false })}` : ''}
+            </span>
+          )}
+        </div>
       </div>
       {loadFailed && !settings && (
-        <div className="ops-line" role="alert">
+        <div className="error-banner" role="alert">
           <span>无法加载全局执行护栏</span>
           <button type="button" className="btn-inst" onClick={() => {
             setLoadFailed(false);
@@ -116,7 +122,17 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
         </div>
       )}
       {!settings && !loadFailed && <p role="status" className="dim">正在读取全局执行护栏…</p>}
-      {saveStatus === 'failed' && <p role="alert">部分修改保存失败，控件已恢复到实际配置。</p>}
+      {saveStatus === 'failed' && (
+        <div className="error-banner" role="alert">
+          <span>部分修改保存失败，控件已恢复到实际配置。</span>
+          <button type="button" className="btn-inst" onClick={() => {
+            setSaveStatus(undefined);
+            setReload((value) => value + 1);
+          }}>
+            重新同步
+          </button>
+        </div>
+      )}
       {settings && (
         <div className="settings-group">
           <div className="ops-line">
@@ -134,6 +150,8 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
             <span className="inline-form">
               <input
                 type="number"
+                className="dk-input"
+                style={{ width: 84 }}
                 min={30}
                 max={7200}
                 step={1}
@@ -159,20 +177,33 @@ export function GuardrailsPanel({ active }: { active: boolean }) {
             <GuardrailSwitch label="自动替补" checked={settings.auto_substitute}
               onChange={(checked) => void save({ auto_substitute: checked })} />
           </div>
-          <label className="ops-line" style={{ alignItems: 'start', flexDirection: 'column' }}>
-            <span>执行基线</span>
+          <div className="ops-line" style={{ alignItems: 'start', flexDirection: 'column', gap: 6 }}>
+            <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>执行基线</span>
+              <button
+                type="button"
+                className="quiet-btn"
+                disabled={saving || (!(baselineDraft ?? settings.execution_baseline))}
+                onClick={() => {
+                  setBaselineDraft(null);
+                  void save({ execution_baseline: '' });
+                }}
+              >
+                清空 / 恢复默认基线
+              </button>
+            </div>
             <textarea
+              aria-label="执行基线"
               rows={4}
+              className="dk-input"
               style={{
                 width: '100%', minHeight: 80, padding: '6px 8px', resize: 'vertical',
-                font: 'inherit', color: 'var(--fg)', background: 'var(--surface-card)',
-                border: '1px solid var(--line)', borderRadius: 'var(--r-ctrl)',
               }}
               value={baselineDraft ?? settings.execution_baseline}
               onChange={(event) => setBaselineDraft(event.target.value)}
               onBlur={commitBaseline}
             />
-          </label>
+          </div>
         </div>
       )}
     </div>
@@ -190,7 +221,7 @@ function GuardrailSwitch({
     <button type="button" className="wake-toggle" role="switch" aria-label={label}
       aria-checked={checked} onClick={() => onChange(!checked)}>
       <span>{checked ? '已开启' : '已关闭'}</span>
-      <span className="switch-track" aria-hidden="true" aria-checked={checked} />
+      <span className="dk-switch-track" aria-hidden="true" aria-checked={checked} />
     </button>
   );
 }

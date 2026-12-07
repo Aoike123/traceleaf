@@ -10,6 +10,7 @@
 
   /* ---- D65 Six-Layer Obsidian Surface Ladder ---- */
   --surface-monitor: #0a0b0e;
+  --monitor-pure: #000000;
   --surface: #0b0c0e;
   --surface-left: #121417;
   --surface-center: #0b0c0e;
@@ -17,7 +18,10 @@
   --surface-panel: #121417;
   --surface-strip: #16191f;
   --surface-card: #181b20;
+  --surface-card-top: #1e2229;
+  --surface-card-bot: #171a20;
   --surface-raise: #20242b;
+  --transport-bg: #22262e;
 
   /* ---- Ink & Rules ---- */
   --fg: #eceeeb;
@@ -67,7 +71,9 @@
   --warn: #e59a38;
   --warn-weak: rgba(229, 154, 56, 0.14);
   --crit: #e0483e;
+  --crit-soft: #f27d75;
   --crit-weak: rgba(224, 72, 62, 0.15);
+  --switch-knob: #ffffff;
 
   /* ---- Agy-Lens Quantitative Telemetry Palette (Telemetry Charts ONLY) ---- */
   --t-system: #9aa0a6;

@@ -24,14 +24,14 @@ const CONTEXT_META: Array<{
   label: string;
   color: string;
 }> = [
-  { key: 'system_prompt', label: '系统提示', color: '#5D6B82' },
-  { key: 'studio_guide', label: '工作室指南', color: '#4B8B88' },
-  { key: 'studio_state', label: '工作区状态', color: '#38A39D' },
-  { key: 'tools_schema', label: '工具 Schema', color: '#7D6BA8' },
-  { key: 'skills_sop', label: 'SOP / 做法', color: '#B88940' },
-  { key: 'subagents', label: '子员工', color: '#C87846' },
-  { key: 'chat_history', label: '对话历史', color: '#E59A38' },
-  { key: 'tool_results', label: '工具结果', color: '#E0483E' },
+  { key: 'system_prompt', label: '系统提示', color: 'var(--t-system)' },
+  { key: 'studio_guide', label: '工作室指南', color: 'var(--dim)' },
+  { key: 'studio_state', label: '工作区状态', color: 'var(--ok)' },
+  { key: 'tools_schema', label: '工具 Schema', color: 'var(--t-custom)' },
+  { key: 'skills_sop', label: 'SOP / 做法', color: 'var(--t-tool)' },
+  { key: 'subagents', label: '子员工', color: 'var(--t-agent)' },
+  { key: 'chat_history', label: '对话历史', color: 'var(--accent)' },
+  { key: 'tool_results', label: '工具结果', color: 'var(--crit)' },
 ];
 
 /**
@@ -51,7 +51,7 @@ export function allocateContextDots(
         label: '空闲窗口',
         tokens: 0,
         dots: totalDots,
-        color: 'rgba(158, 167, 181, 0.16)',
+        color: 'var(--empty)',
       },
     ];
   }
@@ -69,7 +69,7 @@ export function allocateContextDots(
     {
       key: 'free',
       label: '空闲窗口',
-      color: 'rgba(158, 167, 181, 0.16)',
+      color: 'var(--empty)',
       tokens: freeTokens,
     },
   ];
@@ -85,17 +85,38 @@ export function allocateContextDots(
     };
   });
 
-  let remaining = totalDots - exact.reduce((acc, x) => acc + x.floorVal, 0);
+  const dots = exact.map((x) => x.floorVal);
+  for (let i = 0; i < allEntries.length; i += 1) {
+    if (allEntries[i].tokens > 0 && dots[i] === 0) {
+      dots[i] = 1;
+    }
+  }
+
+  let currentTotal = dots.reduce((acc, v) => acc + v, 0);
+  while (currentTotal > totalDots) {
+    let donorIdx = -1;
+    let maxVal = 1;
+    for (let i = allEntries.length - 1; i >= 0; i -= 1) {
+      if (dots[i] > maxVal) {
+        maxVal = dots[i];
+        donorIdx = i;
+      }
+    }
+    if (donorIdx < 0) break;
+    dots[donorIdx] -= 1;
+    currentTotal -= 1;
+  }
+
+  let remaining = totalDots - currentTotal;
   const byRemainder = [...exact].sort((a, b) => b.remainder - a.remainder);
-  const bonus = new Array<number>(allEntries.length).fill(0);
   for (let i = 0; i < byRemainder.length && remaining > 0; i += 1) {
     if (byRemainder[i].entry.tokens > 0) {
-      bonus[byRemainder[i].idx] += 1;
+      dots[byRemainder[i].idx] += 1;
       remaining -= 1;
     }
   }
   if (remaining > 0) {
-    bonus[allEntries.length - 1] += remaining;
+    dots[allEntries.length - 1] += remaining;
   }
 
   return exact.map((item, i) => ({
@@ -103,14 +124,15 @@ export function allocateContextDots(
     label: item.entry.label,
     color: item.entry.color,
     tokens: item.entry.tokens,
-    dots: item.floorVal + bonus[i],
+    dots: dots[i],
   }));
 }
 
 export function allocateQuotaDots(remainingFraction: number, totalDots = 20): number {
-  if (!Number.isFinite(remainingFraction)) return 0;
+  if (!Number.isFinite(remainingFraction) || totalDots <= 0) return 0;
   const clamped = Math.max(0, Math.min(1, remainingFraction));
-  return Math.round(clamped * totalDots);
+  if (clamped <= 0) return 0;
+  return Math.max(1, Math.round(clamped * totalDots));
 }
 
 /**

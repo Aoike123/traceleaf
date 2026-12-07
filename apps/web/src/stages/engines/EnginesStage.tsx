@@ -1,100 +1,80 @@
 /**
- * AI Engines & Pools stage: clear Chinese pool titles, endpoint health cards,
- * quick status filters, and a collapsible form for adding API or CLI services.
+ * AI Engines & Pools stage: dual tabs for Dialogue Engine Pools vs Media/TTS Services,
+ * Vault secret binding, inline edit/probe, and context menus.
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type {
-  CliAuthMode,
   CliDriverPreset,
-  CliProtocol,
   LlmProtocol,
   PoolEndpoint,
   RoutingStrategy,
 } from '../../contracts/os.ts';
 import type { UpsertPoolEndpointRequest } from '../../lib/bridge.ts';
 import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
-import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { PlusIcon } from '../../shell/Icons.tsx';
-import {
-  AUTH_MODE_LABEL,
-  CLI_AUTH_MODE_OPTIONS,
-  CLI_PILL_SPECS,
-  CLI_PROTOCOL_OPTIONS,
-  PROTOCOL_LABEL,
-  STRATEGY_LABEL,
-} from './cliPresets.ts';
+import { AddServiceDrawer } from './AddServiceDrawer.tsx';
+import { MediaTtsProvidersPane } from './MediaTtsProvidersPane.tsx';
+import { PoolEndpointsList, type ProbeState } from './PoolEndpointsList.tsx';
 
 export interface EnginesStageProps {
   endpoints: PoolEndpoint[];
   strategies: Record<string, RoutingStrategy>;
   cliPresets?: CliDriverPreset[];
-  kernelConnected?: boolean;
   onToggleEndpoint: (id: string) => void;
-  onSimulateCooldown: (id: string) => void;
   onChangeStrategy: (poolId: string, strategy: RoutingStrategy) => void;
-  onAddEndpoint: (
+  onAddEndpoint?: (
     baseUrl: string,
     model: string,
-    options?: { protocol?: LlmProtocol; poolId?: string },
+    options?: { protocol?: LlmProtocol; poolId?: string; secret?: string },
   ) => void;
   onAddCliEndpoint?: (request: UpsertPoolEndpointRequest) => Promise<void> | void;
 }
 
-const LLM_PROTOCOL_OPTIONS: readonly { value: LlmProtocol; label: string }[] = [
-  { value: 'openai_completions', label: 'OpenAI Chat Completions' },
-  { value: 'openai_responses', label: 'OpenAI Responses' },
-  { value: 'anthropic_messages', label: 'Anthropic Messages' },
-  { value: 'google_generative_ai', label: 'Google Gemini API' },
-];
-
 type EndpointFilter = 'all' | 'enabled' | 'disabled' | 'cooling';
-
-function endpointSummary(ep: PoolEndpoint): string {
-  const kind = ep.endpoint_kind;
-  if (kind.kind === 'llm_api') return `接口直连 · ${kind.base_url}`;
-  if (kind.kind === 'cli_oauth') return `官方账号登录 · ${kind.account_id}`;
-  if (kind.kind === 'cli_driver') {
-    const cmd = [kind.command, ...kind.args].filter(Boolean).join(' ');
-    return `${PROTOCOL_LABEL[kind.protocol] ?? kind.protocol} · ${cmd} · ${AUTH_MODE_LABEL[kind.auth_mode] ?? kind.auth_mode}`;
-  }
-  return `媒体引擎 · ${kind.base_url ?? '本地服务'}`;
-}
+const ENGINE_TABS = ['对话引擎与账号池', '媒体与配音生成服务'] as const;
 
 export function EnginesStage({
   endpoints,
   strategies,
   cliPresets,
-  kernelConnected = false,
   onToggleEndpoint,
-  onSimulateCooldown,
   onChangeStrategy,
   onAddEndpoint,
   onAddCliEndpoint,
 }: EnginesStageProps) {
+  const [tab, setTab] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
-  const [addMode, setAddMode] = useState<'api' | 'cli'>('api');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [model, setModel] = useState('');
-  const [apiProtocol, setApiProtocol] = useState<LlmProtocol>('openai_completions');
-  const [apiPoolId, setApiPoolId] = useState('pool_api_sticky');
-
+  const [editingEndpoint, setEditingEndpoint] = useState<PoolEndpoint | null>(null);
   const [filter, setFilter] = useState<EndpointFilter>('all');
   const [query, setQuery] = useState('');
+  const [probeById, setProbeById] = useState<Record<string, ProbeState>>({});
+  const [ctxMenu, setCtxMenu] = useState<{ ep: PoolEndpoint; x: number; y: number } | null>(null);
 
-  const [selectedPreset, setSelectedPreset] = useState<string>('agy');
-  const [cliPoolId, setCliPoolId] = useState('pool_cli_agy');
-  const [cliDriverId, setCliDriverId] = useState('agy');
-  const [cliCommand, setCliCommand] = useState('agy');
-  const [cliArgs, setCliArgs] = useState('acp');
-  const [cliProtocol, setCliProtocol] = useState<CliProtocol>('acp');
-  const [cliAuthMode, setCliAuthMode] = useState<CliAuthMode>('isolated_home');
-  const [cliBaseUrl, setCliBaseUrl] = useState('');
-  const [cliApiKeyEnv, setCliApiKeyEnv] = useState('');
-  const [cliBusy, setCliBusy] = useState(false);
+  const tabId = useId();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
-  const presetById = useMemo(
-    () => new Map((cliPresets ?? []).map((p) => [p.driver_id, p])),
-    [cliPresets],
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
+  const dialogueEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.endpoint_kind.kind !== 'media_driver'),
+    [endpoints],
+  );
+
+  const mediaEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.endpoint_kind.kind === 'media_driver'),
+    [endpoints],
   );
 
   const { endpointsByPool, enabledCount, coolingCount } = useMemo(() => {
@@ -104,7 +84,7 @@ export function EnginesStage({
     const now = Date.now();
     const q = query.trim().toLowerCase();
 
-    for (const ep of endpoints) {
+    for (const ep of dialogueEndpoints) {
       const isCooling = !!ep.cooldown_until_ms && ep.cooldown_until_ms > now;
       if (ep.enabled) enabled += 1;
       if (isCooling) cooling += 1;
@@ -127,276 +107,121 @@ export function EnginesStage({
       else grouped.set(ep.pool_id, [ep]);
     }
     return { endpointsByPool: grouped, enabledCount: enabled, coolingCount: cooling };
-  }, [endpoints, filter, query]);
+  }, [dialogueEndpoints, filter, query]);
 
-  const apiPoolOptions = useMemo(() => {
-    const ids = new Set<string>(['pool_api_sticky']);
-    for (const ep of endpoints) {
-      if (ep.pool_id) ids.add(ep.pool_id);
-    }
-    return [...ids].map((value) => ({ value, label: humanizePoolId(value) }));
-  }, [endpoints]);
-
-  const selectPreset = (pillId: string) => {
-    const pill = CLI_PILL_SPECS.find((p) => p.id === pillId);
-    if (!pill) return;
-    const live = presetById.get(pill.id);
-    const driver = live?.driver_id ?? pill.defaults.driver_id;
-    setSelectedPreset(pill.id);
-    setCliPoolId(pill.id === 'custom_acp' ? 'pool_cli_custom' : `pool_cli_${driver}`);
-    setCliDriverId(driver);
-    setCliCommand(live?.command ?? pill.defaults.command);
-    setCliArgs((live?.args ?? pill.defaults.args).join(' '));
-    setCliProtocol(live?.protocol ?? pill.defaults.protocol);
-    setCliAuthMode(live?.auth_mode ?? pill.defaults.auth_mode);
-    setCliBaseUrl(live?.base_url ?? '');
-    setCliApiKeyEnv(live?.api_key_env ?? '');
-  };
-
-  const submit = () => {
-    if (!baseUrl.trim() || !model.trim()) return;
-    onAddEndpoint(baseUrl.trim(), model.trim(), {
-      protocol: apiProtocol,
-      poolId: apiPoolId.trim() || 'pool_api_sticky',
-    });
-    setBaseUrl('');
-    setModel('');
-    setAddOpen(false);
-  };
-
-  const submitCli = async () => {
-    const poolId = cliPoolId.trim();
-    const driverId = cliDriverId.trim();
-    const command = cliCommand.trim();
-    if (!poolId || !driverId || !command || !onAddCliEndpoint || cliBusy) return;
-    const args = cliArgs.trim() ? cliArgs.trim().split(/\s+/) : [];
-    const baseUrlTrimmed = cliBaseUrl.trim();
-    const apiKeyEnvTrimmed = cliApiKeyEnv.trim();
-    const livePreset = presetById.get(selectedPreset);
-    const request: UpsertPoolEndpointRequest = {
-      id: `ep_cli_${driverId}_${Date.now().toString().slice(-4)}`,
-      pool_id: poolId,
-      endpoint_kind: {
-        kind: 'cli_driver',
-        driver_id: driverId,
-        protocol: cliProtocol,
-        command,
-        args,
-        auth_mode: cliAuthMode,
-        ...(cliAuthMode === 'isolated_home' ? { isolated_home: `~/.meridian/homes/${driverId}` } : {}),
-        ...(apiKeyEnvTrimmed ? { api_key_env: apiKeyEnvTrimmed } : {}),
-        ...(baseUrlTrimmed ? { base_url: baseUrlTrimmed } : {}),
-        ...(livePreset?.api_protocol ? { api_protocol: livePreset.api_protocol } : {}),
-        ...(livePreset?.extra_env ? { extra_env: livePreset.extra_env } : {}),
-        ...(livePreset?.sandbox_args ? { sandbox_args: livePreset.sandbox_args } : {}),
-      },
-      credential_ref:
-        cliAuthMode === 'api_key_isolated' && apiKeyEnvTrimmed
-          ? `env:${apiKeyEnvTrimmed}`
-          : cliAuthMode === 'isolated_home'
-            ? `home:${driverId}`
-            : `host:${driverId}`,
-      models: [driverId],
-      weight: 100,
-      max_concurrency: 2,
-      enabled: true,
-    };
-    setCliBusy(true);
-    try {
+  const handleUpsert = async (request: UpsertPoolEndpointRequest) => {
+    if (onAddCliEndpoint) {
       await onAddCliEndpoint(request);
-      setAddOpen(false);
-    } finally {
-      setCliBusy(false);
+      return;
     }
+    if (request.endpoint_kind.kind === 'llm_api' && onAddEndpoint) {
+      onAddEndpoint(request.endpoint_kind.base_url, request.models[0] ?? 'gpt-4o-mini', {
+        protocol: request.endpoint_kind.protocol,
+        poolId: request.pool_id,
+        secret: request.secret,
+      });
+    }
+  };
+
+  const handleProbe = async (ep: PoolEndpoint) => {
+    const kind = ep.endpoint_kind;
+    const rawUrl =
+      kind.kind === 'llm_api'
+        ? kind.base_url
+        : kind.kind === 'cli_driver' || kind.kind === 'media_driver'
+          ? kind.base_url
+          : null;
+
+    if (!rawUrl) {
+      setProbeById((prev) => ({
+        ...prev,
+        [ep.id]: {
+          status: 'info',
+          message: '本地命令行通道 · 无远程 HTTP 地址，请通过会话实际调度验证',
+        },
+      }));
+      return;
+    }
+
+    setProbeById((prev) => ({
+      ...prev,
+      [ep.id]: { status: 'testing', message: '正在探测连通延迟…' },
+    }));
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
+    const started = performance.now();
+    try {
+      await fetch(rawUrl, { method: 'HEAD', mode: 'no-cors', signal: controller.signal });
+      const rtt = Math.max(1, Math.round(performance.now() - started));
+      setProbeById((prev) => ({
+        ...prev,
+        [ep.id]: { status: 'ok', message: `网络可达 · 往返 ${rtt} ms` },
+      }));
+    } catch {
+      setProbeById((prev) => ({
+        ...prev,
+        [ep.id]: { status: 'error', message: '无法连接目标地址或探测超时 (4s)' },
+      }));
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const handleContextMenu = (ep: PoolEndpoint, event: MouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setCtxMenu({ ep, x: event.clientX, y: event.clientY });
   };
 
   return (
-    <section className="space-view">
-      <div className="detail-bar">
-        <div className="detail-bar-inner">
-          <span className="detail-bar-title">AI 引擎与账号池</span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <span className="detail-bar-status num">
-              {enabledCount}/{endpoints.length} 启用中
-              {coolingCount > 0 ? ` · ${coolingCount} 限流冷却` : ''}
-            </span>
-            <button
-              type="button"
-              className="btn-xs"
-              aria-expanded={addOpen}
-              onClick={() => setAddOpen((v) => !v)}
-            >
-              <PlusIcon />
-              <span>{addOpen ? '收起表单' : '添加 AI 服务'}</span>
-            </button>
-          </div>
-        </div>
+    <section className="space-view" data-testid="engines-stage">
+      <div className="stage-tabs" role="tablist" aria-label="引擎与媒体服务分类">
+        {ENGINE_TABS.map((label, index) => (
+          <button
+            key={label}
+            id={`${tabId}-tab-${index}`}
+            ref={(el) => { tabRefs.current[index] = el; }}
+            type="button"
+            role="tab"
+            className="tab"
+            tabIndex={tab === index ? 0 : -1}
+            aria-selected={tab === index}
+            aria-controls={`${tabId}-panel-${index}`}
+            onClick={() => setTab(index)}
+            onKeyDown={(event) => {
+              let next: number;
+              switch (event.key) {
+                case 'ArrowLeft':
+                case 'ArrowRight':
+                  next = 1 - index;
+                  break;
+                case 'Home':
+                  next = 0;
+                  break;
+                case 'End':
+                  next = ENGINE_TABS.length - 1;
+                  break;
+                default:
+                  return;
+              }
+              event.preventDefault();
+              setTab(next);
+              tabRefs.current[next]?.focus();
+            }}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
-      <div className="detail-scroll">
+      <div
+        className="detail-scroll"
+        role="tabpanel"
+        id={`${tabId}-panel-0`}
+        aria-labelledby={`${tabId}-tab-0`}
+        hidden={tab !== 0}
+      >
         <div className="detail-stream-col">
-          {addOpen && (
-            <div className="engine-drawer">
-              <div className="inline-form">
-                <div className="seg is-2col" role="tablist" aria-label="接入方式">
-                  <button
-                    type="button"
-                    role="tab"
-                    className="seg-btn"
-                    aria-selected={addMode === 'api'}
-                    onClick={() => setAddMode('api')}
-                  >
-                    接口密钥 (API)
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    className="seg-btn"
-                    aria-selected={addMode === 'cli'}
-                    onClick={() => setAddMode('cli')}
-                  >
-                    本地命令行工具
-                  </button>
-                </div>
-
-                {addMode === 'api' ? (
-                  <>
-                    <input
-                      placeholder="接口地址，例如 https://api.example.com/v1"
-                      value={baseUrl}
-                      onChange={(e) => setBaseUrl(e.target.value)}
-                      style={{ flex: '1 1 220px' }}
-                    />
-                    <input
-                      placeholder="模型名称"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      style={{ flex: '0 1 140px' }}
-                    />
-                    <DarkroomSelect
-                      ariaLabel="接口协议"
-                      value={apiProtocol}
-                      options={[...LLM_PROTOCOL_OPTIONS]}
-                      onChange={(value) => setApiProtocol(value as LlmProtocol)}
-                    />
-                    <DarkroomSelect
-                      ariaLabel="目标引擎池"
-                      value={apiPoolId}
-                      options={apiPoolOptions}
-                      onChange={setApiPoolId}
-                    />
-                    <button
-                      type="button"
-                      className="btn-accent-xs"
-                      disabled={!baseUrl.trim() || !model.trim()}
-                      onClick={submit}
-                    >
-                      保存线路
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <div
-                      className="period-bar"
-                      role="tablist"
-                      aria-label="常用命令行工具"
-                      style={{ flex: '1 1 100%', flexWrap: 'wrap' }}
-                    >
-                      {CLI_PILL_SPECS.map((pill) => {
-                        const detectedPath = presetById.get(pill.id)?.detected_path;
-                        return (
-                          <button
-                            key={pill.id}
-                            type="button"
-                            role="tab"
-                            className="pill"
-                            aria-selected={selectedPreset === pill.id}
-                            title={detectedPath ?? pill.label}
-                            onClick={() => selectPreset(pill.id)}
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                          >
-                            <span>{pill.label}</span>
-                            {detectedPath && (
-                              <>
-                                <span className="sdot is-ok" aria-hidden="true" />
-                                <span style={{ fontSize: 10, color: 'var(--dim)' }}>已安装</span>
-                              </>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <input
-                      aria-label="所属账号池"
-                      placeholder="所属账号池标识"
-                      value={cliPoolId}
-                      onChange={(e) => setCliPoolId(e.target.value)}
-                      style={{ flex: '1 1 130px' }}
-                    />
-                    <input
-                      aria-label="工具代号"
-                      placeholder="工具代号"
-                      value={cliDriverId}
-                      onChange={(e) => setCliDriverId(e.target.value)}
-                      style={{ flex: '0 1 100px' }}
-                    />
-                    <input
-                      aria-label="启动命令"
-                      placeholder="启动命令"
-                      value={cliCommand}
-                      onChange={(e) => setCliCommand(e.target.value)}
-                      style={{ flex: '1 1 120px' }}
-                    />
-                    <input
-                      aria-label="启动参数"
-                      placeholder="启动参数（空格分隔）"
-                      value={cliArgs}
-                      onChange={(e) => setCliArgs(e.target.value)}
-                      style={{ flex: '1 1 140px' }}
-                    />
-                    <DarkroomSelect
-                      ariaLabel="通信方式"
-                      value={cliProtocol}
-                      options={CLI_PROTOCOL_OPTIONS.map((value) => ({ value, label: PROTOCOL_LABEL[value] }))}
-                      onChange={(value) => setCliProtocol(value as CliProtocol)}
-                    />
-                    <DarkroomSelect
-                      ariaLabel="登录方式"
-                      value={cliAuthMode}
-                      options={CLI_AUTH_MODE_OPTIONS.map((value) => ({ value, label: AUTH_MODE_LABEL[value] }))}
-                      onChange={(value) => setCliAuthMode(value as CliAuthMode)}
-                    />
-                    <input
-                      aria-label="接口地址"
-                      placeholder="自定义服务地址（可选）"
-                      value={cliBaseUrl}
-                      onChange={(e) => setCliBaseUrl(e.target.value)}
-                      style={{ flex: '1 1 160px' }}
-                    />
-                    <input
-                      aria-label="密钥变量名"
-                      placeholder="环境变量名（可选）"
-                      value={cliApiKeyEnv}
-                      onChange={(e) => setCliApiKeyEnv(e.target.value)}
-                      style={{ flex: '0 1 130px' }}
-                    />
-                    <button
-                      type="button"
-                      className="btn-accent-xs"
-                      disabled={
-                        cliBusy || !cliPoolId.trim() || !cliDriverId.trim() || !cliCommand.trim()
-                      }
-                      onClick={() => void submitCli()}
-                    >
-                      添加工具
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Filter bar */}
           <div className="stage-toolbar">
             <div className="period-bar" role="group" aria-label="线路筛选">
               {(
@@ -419,107 +244,142 @@ export function EnginesStage({
               ))}
             </div>
             <div className="inline-form">
+              <span className="status-chip num">
+                {enabledCount}/{dialogueEndpoints.length} 启用中
+                {coolingCount > 0 ? ` · ${coolingCount} 冷却中` : ''}
+              </span>
               <input
                 type="search"
+                className="dk-input"
                 value={query}
                 placeholder="搜索服务名称或模型…"
                 aria-label="搜索服务"
                 onChange={(e) => setQuery(e.target.value)}
-                style={{ width: 190 }}
+                style={{ width: 180 }}
               />
+              <button
+                type="button"
+                className="btn-xs"
+                aria-expanded={addOpen}
+                onClick={() => {
+                  setEditingEndpoint(null);
+                  setAddOpen((v) => !v);
+                }}
+              >
+                <PlusIcon />
+                <span>{addOpen && !editingEndpoint ? '收起表单' : '添加 AI 服务'}</span>
+              </button>
             </div>
           </div>
 
-          {endpointsByPool.size === 0 && (
-            <div className="all-clear-line">
-              <span>当前筛选条件下暂无匹配的 AI 服务</span>
-              <button
-                type="button"
-                className="quiet-btn"
-                onClick={() => {
-                  setFilter('all');
-                  setQuery('');
-                }}
-              >
-                查看全部
-              </button>
-            </div>
+          {addOpen && (
+            <AddServiceDrawer
+              endpoints={endpoints}
+              cliPresets={cliPresets}
+              editingEndpoint={editingEndpoint}
+              onCancel={() => {
+                setAddOpen(false);
+                setEditingEndpoint(null);
+              }}
+              onUpsertEndpoint={handleUpsert}
+            />
           )}
 
-          {Array.from(endpointsByPool.entries()).map(([poolId, poolEndpoints]) => (
-            <div key={poolId}>
-              <div className="sec-row-head" style={{ marginBottom: 6 }}>
-                <span>{humanizePoolId(poolId)}</span>
-                <span className="inline-form">
-                  <span className="lbl">分配方式</span>
-                  <DarkroomSelect
-                    ariaLabel={`${humanizePoolId(poolId)}分配方式`}
-                    value={strategies[poolId] ?? 'sticky_priority'}
-                    options={Object.entries(STRATEGY_LABEL).map(([value, label]) => ({ value, label }))}
-                    onChange={(value) => onChangeStrategy(poolId, value as RoutingStrategy)}
-                  />
-                </span>
-              </div>
-              <div className="matrix-grid">
-                {poolEndpoints.map((ep) => {
-                  const cooling = !!ep.cooldown_until_ms && ep.cooldown_until_ms > Date.now();
-                  return (
-                    <div className="endpoint-card" key={ep.id}>
-                      <div className="endpoint-head">
-                        <span
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            fontSize: 12.5,
-                            fontWeight: 500,
-                          }}
-                        >
-                          <span
-                            className={`sdot ${
-                              cooling ? 'is-crit' : ep.enabled ? 'is-ok' : 'is-idle'
-                            }`}
-                            aria-hidden="true"
-                          />
-                          {humanizeEndpointName(ep.id)}
-                        </span>
-                        <span className="dim num" style={{ fontSize: 11 }}>
-                          优先级 {ep.weight} · 并发 {ep.active_permits ?? 0}/{ep.max_concurrency}
-                        </span>
-                      </div>
-                      <div className="dim ellipsis" style={{ fontSize: 11.5 }}>
-                        {endpointSummary(ep)}
-                      </div>
-                      <div className="dim num ellipsis" style={{ fontSize: 11 }}>
-                        支持模型：{ep.models.join(' · ')} · 延迟 {ep.avg_latency_ms ?? '—'} ms
-                      </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn-xs"
-                          style={{ height: 22 }}
-                          onClick={() => onToggleEndpoint(ep.id)}
-                        >
-                          {ep.enabled ? '停用' : '启用'}
-                        </button>
-                        {!kernelConnected && (
-                          <button
-                            type="button"
-                            className="quiet-btn"
-                            onClick={() => onSimulateCooldown(ep.id)}
-                          >
-                            {cooling ? '恢复线路' : '测试限流切换'}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+          <PoolEndpointsList
+            endpointsByPool={endpointsByPool}
+            strategies={strategies}
+            probeById={probeById}
+            onChangeStrategy={onChangeStrategy}
+            onToggleEndpoint={onToggleEndpoint}
+            onEditEndpoint={(ep) => {
+              setEditingEndpoint(ep);
+              setAddOpen(true);
+            }}
+            onProbeEndpoint={(ep) => void handleProbe(ep)}
+            onContextMenuEndpoint={handleContextMenu}
+            onResetFilters={() => {
+              setFilter('all');
+              setQuery('');
+            }}
+          />
         </div>
       </div>
+
+      <div
+        className="detail-scroll"
+        role="tabpanel"
+        id={`${tabId}-panel-1`}
+        aria-labelledby={`${tabId}-tab-1`}
+        hidden={tab !== 1}
+      >
+        <div className="detail-stream-col">
+          <MediaTtsProvidersPane
+            mediaEndpoints={mediaEndpoints}
+            probeById={probeById}
+            onToggleEndpoint={onToggleEndpoint}
+            onProbeEndpoint={(ep) => void handleProbe(ep)}
+            onUpsertEndpoint={handleUpsert}
+          />
+        </div>
+      </div>
+
+      {ctxMenu && (
+        <div
+          className="vw-context-menu"
+          role="menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="vw-context-item"
+            role="menuitem"
+            onClick={() => {
+              onToggleEndpoint(ctxMenu.ep.id);
+              setCtxMenu(null);
+            }}
+          >
+            {ctxMenu.ep.enabled ? '停用此服务' : '启用此服务'}
+          </button>
+          {(ctxMenu.ep.endpoint_kind.kind === 'llm_api' ||
+            ctxMenu.ep.endpoint_kind.kind === 'cli_driver') && (
+            <button
+              type="button"
+              className="vw-context-item"
+              role="menuitem"
+              onClick={() => {
+                setEditingEndpoint(ctxMenu.ep);
+                setAddOpen(true);
+                setCtxMenu(null);
+              }}
+            >
+              编辑连接配置
+            </button>
+          )}
+          <button
+            type="button"
+            className="vw-context-item"
+            role="menuitem"
+            onClick={() => {
+              void handleProbe(ctxMenu.ep);
+              setCtxMenu(null);
+            }}
+          >
+            连通测速
+          </button>
+          <button
+            type="button"
+            className="vw-context-item"
+            role="menuitem"
+            onClick={() => {
+              void navigator.clipboard?.writeText(ctxMenu.ep.id);
+              setCtxMenu(null);
+            }}
+          >
+            复制服务标识 ({ctxMenu.ep.id})
+          </button>
+        </div>
+      )}
     </section>
   );
 }

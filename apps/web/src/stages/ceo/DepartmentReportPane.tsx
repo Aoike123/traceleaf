@@ -20,6 +20,8 @@ export function DepartmentReportPane() {
   const [revision, setRevision] = useState(0);
   const digest = useBridgeQuery(listCeoDigest, revision);
   const tickets = useBridgeQuery(listDeptTickets, revision);
+  const digestLoading = !digest.data && !digest.error;
+  const ticketsLoading = !tickets.data && !tickets.error;
 
   return (
     <>
@@ -31,6 +33,14 @@ export function DepartmentReportPane() {
           刷新日报
         </button>
       </div>
+      {(digest.error || tickets.error) && (
+        <div className="error-banner" role="alert">
+          <span>{digest.error || tickets.error}</span>
+          <button type="button" className="btn-xs" onClick={() => setRevision((r) => r + 1)}>
+            重试加载
+          </button>
+        </div>
+      )}
       <div className="table-scroll">
         <table className="ops-table">
           <thead>
@@ -44,6 +54,16 @@ export function DepartmentReportPane() {
             </tr>
           </thead>
           <tbody>
+            {digestLoading && (
+              <tr>
+                <td colSpan={6} className="dim">正在读取部门日报…</td>
+              </tr>
+            )}
+            {!digestLoading && (digest.data?.length ?? 0) === 0 && (
+              <tr>
+                <td colSpan={6} className="dim">今日暂无部门执行流水</td>
+              </tr>
+            )}
             {digest.data?.map((d) => (
               <tr key={d.department}>
                 <th scope="row">{d.department}</th>
@@ -58,27 +78,30 @@ export function DepartmentReportPane() {
         </table>
       </div>
       <h3 className="section-title">跨部门交接工单</h3>
-      <ul className="plain-list">
-        {tickets.data?.map((t) => {
-          const meta = TICKET_STATES[t.state];
-          return (
-            <li key={t.id}>
-              <div>
-                <strong>{t.title}</strong>
-                <small>
-                  {t.id} · {t.from_dept} → {t.to_dept}
-                </small>
-              </div>
-              <span className="status-chip">
-                <span className={`sdot ${meta.dot}`} aria-hidden="true" />
-                <span>{meta.label}</span>
-              </span>
-            </li>
-          );
-        })}
-      </ul>
-      {(digest.error || tickets.error) && (
-        <p role="alert">{digest.error || tickets.error}</p>
+      {ticketsLoading ? (
+        <div className="dim" style={{ fontSize: 12 }}>正在读取工单列表…</div>
+      ) : (tickets.data?.length ?? 0) === 0 ? (
+        <div className="dim" style={{ fontSize: 12 }}>当前暂无跨部门交接工单</div>
+      ) : (
+        <ul className="plain-list">
+          {tickets.data?.map((t) => {
+            const meta = TICKET_STATES[t.state];
+            return (
+              <li key={t.id}>
+                <div>
+                  <strong>{t.title}</strong>
+                  <small>
+                    {t.id} · {t.from_dept} → {t.to_dept}
+                  </small>
+                </div>
+                <span className="status-chip">
+                  <span className={`sdot ${meta.dot}`} aria-hidden="true" />
+                  <span>{meta.label}</span>
+                </span>
+              </li>
+            );
+          })}
+        </ul>
       )}
     </>
   );

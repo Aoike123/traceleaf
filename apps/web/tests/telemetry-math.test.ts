@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { LlmCallTelemetry, MediaJobTelemetry, ThreadNode, ThreadRecord } from '../src/contracts/os.ts';
 import {
   allocateContextDots,
+  allocateQuotaDots,
   formatTimecode,
   summarizeCostAttribution,
 } from '../src/lib/telemetry-math.ts';
@@ -61,6 +62,31 @@ test('allocateContextDots sums strictly to 100 across normal, empty, tiny, and o
     100,
   );
   assert.equal(overflow.at(-1)?.dots, 0);
+
+  const tinySegments = allocateContextDots({
+    context_window: 200_000,
+    total_tokens: 180_000,
+    system_prompt: 120,
+    studio_guide: 80,
+    studio_state: 90,
+    tools_schema: 110,
+    skills_sop: 50,
+    subagents: 40,
+    chat_history: 179_000,
+    tool_results: 510,
+  });
+  assert.equal(
+    tinySegments.reduce((sum, s) => sum + s.dots, 0),
+    100,
+  );
+  for (const seg of tinySegments) {
+    if (seg.tokens > 0) {
+      assert.ok(seg.dots >= 1, `segment ${seg.key} with ${seg.tokens} tokens should have >= 1 dot`);
+    }
+  }
+  assert.equal(allocateQuotaDots(0), 0);
+  assert.equal(allocateQuotaDots(0.01, 20), 1);
+  assert.equal(allocateQuotaDots(1, 20), 20);
 });
 
 test('formatTimecode follows DESIGN.md MM:SS.d (< 1h) and HH:MM:SS:FF (>= 1h or SMPTE)', () => {

@@ -107,16 +107,8 @@ function BrowserFrame({ session }: { session: BrowserSessionSnapshot }) {
               {cursor.action === 'click' && (
                 <span
                   key={cursor.ts_ms}
-                  style={{
-                    position: 'absolute',
-                    left: 4,
-                    top: 3,
-                    width: 10,
-                    height: 10,
-                    border: '1px solid var(--accent)',
-                    borderRadius: '50%',
-                    animation: 'inline-browser-click var(--dur-in) var(--ease) both',
-                  }}
+                  className="browser-click-ripple"
+                  style={{ left: 4, top: 3 }}
                 />
               )}
               <CursorIcon />
@@ -164,10 +156,6 @@ function ActiveBrowserCard({
       data-testid="inline-browser-card"
       aria-label="流内浏览器协作"
     >
-      <style>{`@keyframes inline-browser-click {
-        from { transform: scale(.6); opacity: 1; }
-        to { transform: scale(2); opacity: 0; }
-      }`}</style>
       <div className="browser-anchor-head">
         <span className="ellipsis" title={session.url}>{session.title || '流内浏览器'}</span>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -212,7 +200,20 @@ function ActiveBrowserCard({
       {session.handoff_reason && <div className="browser-handoff-banner">{session.handoff_reason}</div>}
       <BrowserFrame session={session} />
       {approval && <BrowserApproval key={approval.approval_id} approval={approval} disabled={busy} onResolve={onResolveApproval} />}
-      {notice && <div className="browser-approval-strip" role={notice.error ? 'alert' : 'status'}>{notice.text}</div>}
+      {notice && (
+        <div
+          className="browser-approval-strip"
+          role={notice.error ? 'alert' : 'status'}
+          style={{ justifyContent: 'space-between' }}
+        >
+          <span className="ellipsis">{notice.text}</span>
+          {notice.error && onTakeover && (
+            <button type="button" className="btn-xs" onClick={onTakeover} disabled={busy}>
+              重连会话
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

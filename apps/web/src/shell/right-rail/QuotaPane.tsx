@@ -54,6 +54,14 @@ function formatWindowKind(kind: string): string {
   return kind || '周期';
 }
 
+function formatRemainPct(fraction: number): string {
+  if (!Number.isFinite(fraction) || fraction <= 0) return '0%';
+  if (fraction >= 1) return '100%';
+  const pct = fraction * 100;
+  if (pct >= 99.95) return '99.9%';
+  return `${Math.round(pct)}%`;
+}
+
 function formatCycleSpan(cycle: CycleDrillView): string {
   const start = cycle.cycle_start_ms ? formatCycleDay(cycle.cycle_start_ms) : '';
   const end = formatCycleDay(cycle.resets_at_ms);
@@ -65,6 +73,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
   const [autoWake, setAutoWake] = useState<Record<string, boolean>>({});
   const [cycleRange, setCycleRange] = useState<CycleRangeId>('month');
   const [drillColumnId, setDrillColumnId] = useState<string | null>(null);
+  const [selectedSegId, setSelectedSegId] = useState<string | null>(null);
   const [cycleDrill, setCycleDrill] = useState<CycleDrillView | null>(null);
   const [cycleDrillLoading, setCycleDrillLoading] = useState(false);
   const [cycleDrillError, setCycleDrillError] = useState<string | null>(null);
@@ -84,6 +93,22 @@ export function QuotaPane({ data }: QuotaPaneProps) {
     : undefined;
   const cycleDrillView =
     cycleDrill && cycleDrill.cycle_id === drillColumnId ? cycleDrill : null;
+
+  useEffect(() => {
+    if (cycleDrillView && cycleDrillView.segments.length > 0) {
+      const peak = cycleDrillView.segments.reduce((best, seg) =>
+        seg.used_delta > best.used_delta ? seg : best,
+      );
+      setSelectedSegId(peak.id);
+    } else if (drill && drill.segments.length > 0) {
+      const peak = drill.segments.reduce((best, seg) =>
+        seg.heightPx > best.heightPx ? seg : best,
+      );
+      setSelectedSegId(peak.id);
+    } else {
+      setSelectedSegId(null);
+    }
+  }, [cycleDrillView, drill]);
 
   useEffect(() => {
     if (!drillColumnId) {
@@ -213,7 +238,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                             limit.remainingFraction < 0.5 ? { color: 'var(--warn)' } : undefined
                           }
                         >
-                          {Math.round(limit.remainingFraction * 100)}%
+                          {formatRemainPct(limit.remainingFraction)}
                           <span className="lbl">剩余</span>
                         </div>
                       </div>
@@ -265,7 +290,10 @@ export function QuotaPane({ data }: QuotaPaneProps) {
           </div>
         </div>
         <div className="wbudget-val num" style={{ marginTop: 0 }}>
-          <span>● Codex / Gemini · 峰值 ${range.peakUsd.toFixed(2)}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <span className="sdot is-ok" aria-hidden="true" />
+            Codex / Gemini · 峰值 ${range.peakUsd.toFixed(2)}
+          </span>
           <span>
             当前 <strong style={{ color: 'var(--fg)' }}>${range.currentUsd.toFixed(2)}</strong>{' '}
             <span className={`wdelta ${range.deltaTone}`}>
@@ -275,8 +303,8 @@ export function QuotaPane({ data }: QuotaPaneProps) {
           </span>
         </div>
 
-        {!drillColumn ? (
-          <div>
+        <div className="cy-stage">
+          <div className={drillColumn ? 'cy-overview is-hidden-layer' : 'cy-overview'} aria-hidden={Boolean(drillColumn)}>
             <div className="cy-chart" style={chartColumns ? { overflowX: 'auto' } : undefined}>
               <div className="cy-x" style={chartColumns}>
                 {range.columns.map((col) => (
@@ -297,6 +325,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                       type="button"
                       className="cbar"
                       key={col.id}
+                      tabIndex={drillColumn ? -1 : undefined}
                       title={`点击查看 ${col.label} 段级下钻`}
                       onClick={() => setDrillColumnId(col.id)}
                     >
@@ -316,16 +345,24 @@ export function QuotaPane({ data }: QuotaPaneProps) {
             </div>
             <div className="wbudget-val" style={{ marginTop: 6 }}>
               <span className="dim">点击活跃列查看段级下钻</span>
-              <span className="dim">■ 缩水 · ■ 增长</span>
+              <span className="dim" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <i className="legend-swatch" style={{ background: 'var(--crit-soft)' }} aria-hidden="true" />
+                缩水
+                <span>·</span>
+                <i className="legend-swatch" style={{ background: 'var(--ok)' }} aria-hidden="true" />
+                增长
+              </span>
             </div>
           </div>
-        ) : (
-          <div className="cy-drill">
+
+          <div className={drillColumn ? 'cy-drill' : 'cy-drill is-hidden-layer'} aria-hidden={!drillColumn}>
+            {drillColumn && (
+              <>
             <div className="cy-drill-head">
               <button
                 type="button"
                 className="btn-xs"
-                style={{ height: 20, padding: '0 7px' }}
+                style={{ minHeight: 24, padding: '0 8px' }}
                 onClick={() => setDrillColumnId(null)}
               >
                 <BackArrowIcon />
@@ -343,7 +380,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
             </div>
 
             {cycleDrillError && (
-              <div className="lbl" role="alert" style={{ color: 'var(--crit)' }}>
+              <div className="lbl" role="alert" style={{ color: 'var(--crit-soft)' }}>
                 {cycleDrillError}
               </div>
             )}
@@ -388,9 +425,10 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                 <div className="seg-plot" role="img" aria-label="周期分段用量柱图">
                   <div className="seg-ref" />
                   {cycleDrillView.segments.map((segment) => (
-                    <div
+                    <button
+                      type="button"
                       key={segment.id}
-                      className={`seg-bar ${segment.surge ? 'is-surge' : ''}`}
+                      className={`seg-bar ${segment.surge ? 'is-surge' : ''} ${selectedSegId === segment.id ? 'is-selected' : ''}`}
                       style={{
                         height: `${Math.max(2, Math.min(66, segment.height_px))}px`,
                         background: segmentColor(segment.kind),
@@ -398,12 +436,18 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                       title={`${segmentLabel(segment.kind)} · ${formatCompact(
                         segment.used_delta,
                       )} tok · $${segment.cost_usd.toFixed(2)}`}
+                      onClick={() => setSelectedSegId(segment.id)}
                     />
                   ))}
                 </div>
                 <ul className="cy-seg-list">
                   {cycleDrillView.segments.map((segment) => (
-                    <li className="cy-seg-row" key={segment.id}>
+                    <li
+                      className="cy-seg-row"
+                      key={segment.id}
+                      style={selectedSegId === segment.id ? { color: 'var(--fg)', fontWeight: 500 } : undefined}
+                      onClick={() => setSelectedSegId(segment.id)}
+                    >
                       <i
                         className="cy-seg-mark"
                         style={{ background: segmentColor(segment.kind) }}
@@ -430,10 +474,12 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                 <div className="seg-plot">
                   <div className="seg-ref" />
                   {drill.segments.map((seg) => (
-                    <div
+                    <button
+                      type="button"
                       key={seg.id}
-                      className={`seg-bar ${seg.surge ? 'is-surge' : ''}`}
+                      className={`seg-bar ${seg.surge ? 'is-surge' : ''} ${selectedSegId === seg.id ? 'is-selected' : ''}`}
                       style={{ height: `${seg.heightPx}px` }}
+                      onClick={() => setSelectedSegId(seg.id)}
                     />
                   ))}
                 </div>
@@ -451,8 +497,10 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                 未获取到该周期的段级账本
               </div>
             ) : null}
+              </>
+            )}
           </div>
-        )}
+        </div>
 
         <div className="cy-quota">
           <div className="cy-q-grid num">

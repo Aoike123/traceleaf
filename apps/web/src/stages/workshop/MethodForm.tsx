@@ -1,10 +1,10 @@
-import { useState } from 'react';
-import type { FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import type { MethodGate, MethodStep, MethodVersion, UnifiedMethod } from '../../contracts/os.ts';
 import type { UpsertUnifiedMethodRequest } from '../../lib/bridge/platform.ts';
 import { humanizeRoleId } from '../../lib/humanize.ts';
 import { BUILTIN_ROLE_PROFILES } from '../../lib/playbook-resolver.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
+import { CheckIcon } from '../../shell/Icons.tsx';
 import { methodSummary, scopeOptions, splitEntries, type MethodScope } from './methodFields.ts';
 
 interface StepDraft {
@@ -22,6 +22,7 @@ interface MethodFormProps {
   method?: UnifiedMethod;
   version?: MethodVersion;
   busy: boolean;
+  onDirtyChange?: () => void;
   onSave: (request: UpsertUnifiedMethodRequest) => Promise<void>;
   onCancel: () => void;
 }
@@ -35,7 +36,7 @@ function newStep(): StepDraft {
   return { step: { id: crypto.randomUUID(), title: '', owner_role: '', expected_outputs: [] }, outputs: '' };
 }
 
-export function MethodForm({ method, version, busy, onSave, onCancel }: MethodFormProps) {
+export function MethodForm({ method, version, busy, onDirtyChange, onSave, onCancel }: MethodFormProps) {
   const [scope, setScope] = useState<MethodScope>(
     method?.scope === 'code'
       ? 'code'
@@ -55,30 +56,37 @@ export function MethodForm({ method, version, busy, onSave, onCancel }: MethodFo
   const freeStep = steps.find(({ step }) => !gates.some(({ gate }) => gate.after_step === step.id));
 
   function updateStep(index: number, update: Partial<MethodStep>) {
+    onDirtyChange?.();
     setSteps((rows) => rows.map((row, i) => i === index ? { ...row, step: { ...row.step, ...update } } : row));
   }
 
   function moveStep(index: number, distance: number) {
+    const target = index + distance;
+    if (target < 0 || target >= steps.length) return;
+    onDirtyChange?.();
     setSteps((rows) => {
       const reordered = [...rows];
       const [step] = reordered.splice(index, 1);
-      reordered.splice(index + distance, 0, step);
+      reordered.splice(target, 0, step);
       return reordered;
     });
   }
 
   function removeStep(index: number) {
+    onDirtyChange?.();
     const stepId = steps[index].step.id;
     setSteps((rows) => rows.filter((_, i) => i !== index));
     setGates((rows) => rows.filter(({ gate }) => gate.after_step !== stepId));
   }
 
   function updateGate(id: string, update: Partial<MethodGate>) {
+    onDirtyChange?.();
     setGates((rows) => rows.map((row) => row.id === id ? { ...row, gate: { ...row.gate, ...update } } : row));
   }
 
   function addGate() {
     if (!freeStep) return;
+    onDirtyChange?.();
     setGates((rows) => [...rows, {
       id: crypto.randomUUID(),
       gate: { after_step: freeStep.step.id, human_confirm: true, programmatic_checks: [] },
@@ -119,34 +127,46 @@ export function MethodForm({ method, version, busy, onSave, onCancel }: MethodFo
   }
 
   return (
-    <form className="workshop-method-form" onSubmit={(event) => void submit(event)}>
+    <form className="workshop-method-form" onChange={onDirtyChange} onSubmit={(event) => void submit(event)}>
       <h2>{method ? '编辑做法' : '新建做法'}</h2>
       <fieldset disabled={busy} className="workshop-fields">
         <label className="workshop-field">
           做法名称
-          <input name="title" required defaultValue={method?.title} />
+          <input className="dk-input" name="title" required defaultValue={method?.title} />
         </label>
         <div className="workshop-field">
           <span>适用模块</span>
-          <DarkroomSelect ariaLabel="适用模块" value={scope} options={scopeOptions} onChange={(value) => setScope(value as MethodScope)} />
+          <DarkroomSelect ariaLabel="适用模块" value={scope} options={scopeOptions} onChange={(value) => { onDirtyChange?.(); setScope(value as MethodScope); }} />
         </div>
         <label className="workshop-field">
           简介
-          <textarea name="summary" rows={3} defaultValue={methodSummary(version)} />
+          <textarea className="dk-input" name="summary" rows={3} defaultValue={methodSummary(version)} />
         </label>
 
         <section className="workshop-fields" aria-label="步骤链">
-          <h3>步骤链</h3>
+          <h3>步骤链 <small className="dim">Alt+↑/↓ 可调整顺序</small></h3>
           {steps.map(({ step, outputs }, index) => {
             const options = step.owner_role && !roleOptions.some(({ value }) => value === step.owner_role)
               ? [...roleOptions, { value: step.owner_role, label: humanizeRoleId(step.owner_role) }]
               : roleOptions;
             return (
-              <fieldset key={step.id} className="workshop-fields workshop-form-row">
+              <fieldset
+                key={step.id}
+                className="workshop-fields workshop-form-row"
+                onKeyDown={(e) => {
+                  if (e.altKey && e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    moveStep(index, -1);
+                  } else if (e.altKey && e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    moveStep(index, 1);
+                  }
+                }}
+              >
                 <legend>步骤 {index + 1}</legend>
                 <label className="workshop-field">
                   名称
-                  <input required value={step.title} onChange={(event) => updateStep(index, { title: event.target.value })} />
+                  <input className="dk-input" required value={step.title} onChange={(event) => updateStep(index, { title: event.target.value })} />
                 </label>
                 <div className="workshop-field">
                   <span>负责角色（必选）</span>
@@ -205,14 +225,19 @@ export function MethodForm({ method, version, busy, onSave, onCancel }: MethodFo
                   }} />
                 </label>
                 <div className="workshop-actions">
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={gate.human_confirm}
-                      onChange={(event) => updateGate(id, { human_confirm: event.target.checked })}
-                    /> 需人工确认
-                  </label>
-                  <button type="button" className="btn-danger" onClick={() => setGates((rows) => rows.filter((row) => row.id !== id))}>
+                  <button
+                    type="button"
+                    className="chk-box"
+                    role="checkbox"
+                    aria-checked={gate.human_confirm}
+                    onClick={() => updateGate(id, { human_confirm: !gate.human_confirm })}
+                  >
+                    <span className="chk-box-ind" aria-hidden="true">
+                      {gate.human_confirm ? <CheckIcon size={10} /> : null}
+                    </span>
+                    <span>需人工确认</span>
+                  </button>
+                  <button type="button" className="btn-danger" onClick={() => { onDirtyChange?.(); setGates((rows) => rows.filter((row) => row.id !== id)); }}>
                     删除门禁
                   </button>
                 </div>

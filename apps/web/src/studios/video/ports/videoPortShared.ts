@@ -80,8 +80,8 @@ export function createEmptyComposition(name = '主成片'): CompositionDocument 
     duration: 30,
     sources: {},
     tracks: [
-      { id: 'trk_v1', label: '主画面 V1', kind: 'video', color: '#8E96A4', order: 1 },
-      { id: 'trk_voice', label: '旁白配音 A1', kind: 'voice', color: '#38A39D', order: 2 },
+      { id: 'trk_v1', label: '主画面 V1', kind: 'video', color: 'var(--muted)', order: 1 },
+      { id: 'trk_voice', label: '旁白配音 A1', kind: 'voice', color: 'var(--ok)', order: 2 },
     ],
     layers: [],
   };

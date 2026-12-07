@@ -2,7 +2,7 @@
  * Keyboard-first monochrome Command Palette (Ctrl/Cmd + K) for instant navigation
  * across spaces, video projects, git worktrees, and workbench actions.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { SPACE_REGISTRY } from '../app/spaces.ts';
 import { useWorkbench } from '../app/WorkbenchContext.tsx';
 import type { SpaceId } from '../contracts/os.ts';
@@ -31,11 +31,18 @@ export function CommandPalette() {
   const wb = useWorkbench();
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (wb.paletteOpen) {
+      prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery('');
       setCursor(0);
+    } else if (prevFocusRef.current) {
+      const target = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (target.isConnected) target.focus();
     }
   }, [wb.paletteOpen]);
 
@@ -160,10 +167,17 @@ export function CommandPalette() {
         role="dialog"
         aria-modal="true"
         aria-label={t(wb.lang, 'titlebar.quickJump')}
+        onKeyDown={(e) => {
+          if (e.key === 'Tab') {
+            e.preventDefault();
+            inputRef.current?.focus();
+          }
+        }}
       >
         <div className="cmd-palette-search">
           <ZoomIcon size={14} />
           <input
+            ref={inputRef}
             autoFocus
             value={query}
             placeholder={t(wb.lang, 'palette.placeholder')}

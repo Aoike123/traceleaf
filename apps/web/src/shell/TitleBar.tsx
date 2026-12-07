@@ -14,6 +14,7 @@ export interface TitleBarProps {
   videoMode: VideoModeTab;
   onChangeVideoMode: (mode: VideoModeTab) => void;
   videoFrozen?: boolean;
+  videoStaleCount?: number;
   onOpenVideoExport?: () => void;
   parallelCount: number;
   pendingCount: number;
@@ -34,6 +35,7 @@ export function TitleBar({
   videoMode,
   onChangeVideoMode,
   videoFrozen = false,
+  videoStaleCount = 0,
   onOpenVideoExport,
   parallelCount,
   pendingCount,
@@ -83,14 +85,22 @@ export function TitleBar({
           {onOpenVideoExport && (
             <button
               type="button"
-              className="btn-final"
-              style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+              className="btn-cta-final is-compact"
               disabled={videoFrozen}
               onClick={onOpenVideoExport}
-              title={videoFrozen ? '账号已暂停' : '打开成片导出队列'}
+              title={
+                videoFrozen
+                  ? '账号已暂停'
+                  : videoStaleCount > 0
+                    ? `打开成片导出队列（${videoStaleCount} 处素材已变更待重烘）`
+                    : '打开成片导出队列'
+              }
             >
               <ExportIcon size={12} />
               <span>{videoFrozen ? '账号已暂停' : '导出成片'}</span>
+              {!videoFrozen && videoStaleCount > 0 && (
+                <span className="sdot is-warn" aria-hidden="true" title={`${videoStaleCount} 处待更新`} />
+              )}
             </button>
           )}
         </div>

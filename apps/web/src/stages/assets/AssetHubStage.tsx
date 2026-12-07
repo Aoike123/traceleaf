@@ -53,7 +53,21 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   const [reload, setReload] = useState(0);
   const [loadError, setLoadError] = useState('');
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [cardMenu, setCardMenu] = useState<{ x: number; y: number; asset: GlobalAssetRecord } | null>(null);
   const inTrash = tab === 'trash';
+
+  useEffect(() => {
+    if (!cardMenu) return;
+    const close = () => setCardMenu(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setCardMenu(null); };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [cardMenu]);
 
   useEffect(() => {
     let current = true;
@@ -98,16 +112,51 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     }
   }
 
-  async function changeTrash(asset: GlobalAssetRecord) {
+  async function changeTrash(asset: GlobalAssetRecord, permanent = false) {
     const wasTrashed = asset.trashed;
     setBusy(true);
     setMessage(null);
     try {
-      if (wasTrashed) await restoreGlobalAsset(asset.id);
-      else await trashGlobalAsset(asset.id);
+      if (wasTrashed && !permanent) await restoreGlobalAsset(asset.id);
+      else await trashGlobalAsset(asset.id, permanent);
       setRecords((current) => current.filter((item) => item.id !== asset.id));
       setSelectedId(null);
-      setMessage({ text: wasTrashed ? '资产已恢复' : '资产已移入回收站' });
+      setMessage({ text: permanent ? '已彻底删除资产' : wasTrashed ? '资产已恢复' : '资产已移入回收站' });
+    } catch (error) {
+      setMessage({ text: String(error), error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restoreAllTrash() {
+    if (!visible.length || busy) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await Promise.all(visible.map((item) => restoreGlobalAsset(item.id)));
+      const ids = new Set(visible.map((item) => item.id));
+      setRecords((current) => current.filter((item) => !ids.has(item.id)));
+      setSelectedId(null);
+      setMessage({ text: `已恢复 ${visible.length} 项资产` });
+    } catch (error) {
+      setMessage({ text: String(error), error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function emptyTrash() {
+    if (!visible.length || busy) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await Promise.all(visible.map((item) => trashGlobalAsset(item.id, true)));
+      const ids = new Set(visible.map((item) => item.id));
+      setRecords((current) => current.filter((item) => !ids.has(item.id)));
+      setSelectedId(null);
+      setConfirmEmptyTrash(false);
+      setMessage({ text: `已清空回收站（${visible.length} 项）` });
     } catch (error) {
       setMessage({ text: String(error), error: true });
     } finally {
@@ -145,15 +194,24 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   return (
     <section className="space-view asset-hub-shell" data-testid="asset-hub-stage">
       <header className="asset-hub-topbar" style={{ overflowX: 'auto' }}>
-        <div role="group" aria-label="资产分类" style={{ display: 'flex', gap: 4, whiteSpace: 'nowrap' }}>
+        <div
+          className="seg"
+          role="tablist"
+          aria-label="资产分类"
+          style={{ gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', flex: 'none' }}
+        >
           {tabs.map(([value, label]) => (
             <button
               key={value}
               type="button"
-              className="btn-inst"
-              aria-pressed={tab === value}
+              role="tab"
+              className="seg-btn"
+              aria-selected={tab === value}
               disabled={busy}
-              onClick={() => selectTab(value)}
+              onClick={() => {
+                setConfirmEmptyTrash(false);
+                selectTab(value);
+              }}
             >
               {label}
             </button>
@@ -162,12 +220,33 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, whiteSpace: 'nowrap' }}>
           <input
             type="search"
-            className="input"
+            className="dk-input"
             aria-label="搜索资产"
             placeholder="搜索资产"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
+          {inTrash && visible.length > 0 && (
+            <div className="action-row">
+              <button type="button" className="btn-xs" disabled={busy} onClick={() => void restoreAllTrash()}>
+                批量恢复 ({visible.length})
+              </button>
+              {confirmEmptyTrash ? (
+                <>
+                  <button type="button" className="btn-danger" disabled={busy} onClick={() => void emptyTrash()}>
+                    确认彻底清空
+                  </button>
+                  <button type="button" className="quiet-btn" onClick={() => setConfirmEmptyTrash(false)}>
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="btn-danger" disabled={busy} onClick={() => setConfirmEmptyTrash(true)}>
+                  清空回收站
+                </button>
+              )}
+            </div>
+          )}
           {!inTrash && (
             <button type="button" className="btn-ink" disabled={busy || loading || !!loadError} onClick={() => {
               setCreating((current) => !current);
@@ -181,7 +260,11 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
       </header>
       <div className="asset-hub-body">
         <div className="asset-hub-grid-scroll" aria-busy={loading}>
-          {message && <p role={message.error ? 'alert' : 'status'} style={{ color: message.error ? 'var(--crit)' : 'var(--ok-soft)' }}>{message.text}</p>}
+          {message && (
+            <p role={message.error ? 'alert' : 'status'} style={{ color: message.error ? 'var(--crit-soft)' : 'var(--ok-soft)' }}>
+              {message.text}
+            </p>
+          )}
           {creating && (
             <div style={{ paddingBottom: 16, marginBottom: 16, borderBottom: '1px solid var(--line)' }}>
               <AssetForm
@@ -193,34 +276,68 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
             </div>
           )}
           {loading ? <p className="dim" role="status">正在加载资产…</p> : loadError ? (
-            <>
-              <p role="alert">{loadError}</p>
-              <button type="button" className="btn-inst" onClick={() => setReload((n) => n + 1)}>重试</button>
-            </>
+            <div className="error-banner" role="alert">
+              <span>{loadError}</span>
+              <button type="button" className="btn-xs" onClick={() => setReload((n) => n + 1)}>重试</button>
+            </div>
           ) : visible.length === 0 ? (
-            <p className="dim">{needle ? '没有匹配的资产' : inTrash ? '回收站为空' : '当前分类暂无资产'}</p>
+            <div className="all-clear-line">
+              <span className="dim">{needle ? '没有匹配的资产' : inTrash ? '回收站为空' : '当前分类暂无资产'}</span>
+              {!inTrash && !needle && (
+                <button
+                  type="button"
+                  className="btn-ink"
+                  onClick={() => {
+                    setCreating(true);
+                    setSelectedId(null);
+                    setEditing(false);
+                  }}
+                >
+                  + 录入首个资产
+                </button>
+              )}
+            </div>
           ) : null}
           <div className="asset-hub-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 210px), 260px))' }}>
-            {!loading && !loadError && visible.map((asset) => (
-              <button
-                key={asset.id}
-                type="button"
-                className={`asset-card${asset.id === selectedId ? ' is-selected' : ''}`}
-                aria-pressed={asset.id === selectedId}
-                disabled={busy}
-                onClick={() => {
-                  setSelectedId(asset.id);
-                  setEditing(false);
-                  setCreating(false);
-                }}
-              >
-                <AssetCover asset={asset} card />
-                <span className="asset-card-meta">
-                  <strong>{asset.title}</strong>
-                  <small className="dim">{assetKindLabels[getAssetKind(asset)]} · {asset.pack}</small>
-                </span>
-              </button>
-            ))}
+            {!loading && !loadError && visible.map((asset) => {
+              const kind = getAssetKind(asset);
+              return (
+                <button
+                  key={asset.id}
+                  type="button"
+                  draggable={!inTrash}
+                  className={`asset-card${asset.id === selectedId ? ' is-selected' : ''}`}
+                  aria-pressed={asset.id === selectedId}
+                  disabled={busy}
+                  onDragStart={(e) => {
+                    if (inTrash) return;
+                    e.dataTransfer.setData(
+                      'application/x-meridian-asset',
+                      JSON.stringify({
+                        asset: asset.source_rel_path || asset.id,
+                        label: asset.title,
+                        kind: projectKinds[kind] ?? 'file',
+                      }),
+                    );
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setCardMenu({ x: e.clientX, y: e.clientY, asset });
+                  }}
+                  onClick={() => {
+                    setSelectedId(asset.id);
+                    setEditing(false);
+                    setCreating(false);
+                  }}
+                >
+                  <AssetCover asset={asset} card />
+                  <span className="asset-card-meta">
+                    <strong>{asset.title}</strong>
+                    <small className="dim">{assetKindLabels[kind]} · {asset.pack}</small>
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
         {selected && (
@@ -231,7 +348,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <strong className="ellipsis">{selected.title}</strong>
-              <button type="button" className="btn-ghost" aria-label="关闭资产详情" disabled={busy} onClick={() => setSelectedId(null)}>
+              <button type="button" className="icon-btn" aria-label="关闭资产详情" disabled={busy} onClick={() => setSelectedId(null)}>
                 <CloseIcon />
               </button>
             </div>
@@ -251,6 +368,72 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           </aside>
         )}
       </div>
+      {cardMenu && (
+        <div
+          className="vw-context-menu"
+          role="menu"
+          style={{
+            left: Math.min(cardMenu.x, window.innerWidth - 180),
+            top: Math.min(cardMenu.y, window.innerHeight - 130),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="vw-context-menu-item"
+            onClick={() => {
+              const target = cardMenu.asset;
+              setCardMenu(null);
+              setSelectedId(target.id);
+              setEditing(false);
+            }}
+          >
+            查看详情
+          </button>
+          {!cardMenu.asset.trashed && (
+            <button
+              type="button"
+              role="menuitem"
+              className="vw-context-menu-item"
+              onClick={() => {
+                const target = cardMenu.asset;
+                setCardMenu(null);
+                setSelectedId(target.id);
+                setEditing(true);
+              }}
+            >
+              编辑资产
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className={`vw-context-menu-item ${cardMenu.asset.trashed ? '' : 'is-danger'}`}
+            onClick={() => {
+              const target = cardMenu.asset;
+              setCardMenu(null);
+              void changeTrash(target);
+            }}
+          >
+            {cardMenu.asset.trashed ? '恢复资产' : '移入回收站'}
+          </button>
+          {cardMenu.asset.trashed && (
+            <button
+              type="button"
+              role="menuitem"
+              className="vw-context-menu-item is-danger"
+              onClick={() => {
+                const target = cardMenu.asset;
+                setCardMenu(null);
+                void changeTrash(target, true);
+              }}
+            >
+              彻底删除
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

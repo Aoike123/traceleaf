@@ -275,22 +275,25 @@
   color: var(--fg);
   white-space: nowrap;
 }
-.browser-paused-mask {
-  position: absolute;
-  inset: 0;
-  background: rgba(10, 11, 14, 0.72);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 16px;
-  text-align: center;
+@keyframes inline-browser-click {
+  from {
+    transform: scale(0.6);
+    opacity: 1;
+  }
+  to {
+    transform: scale(2);
+    opacity: 0;
+  }
 }
-.browser-floating-takeover {
+.browser-click-ripple {
   position: absolute;
-  right: 10px;
-  bottom: 10px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  animation: inline-browser-click 0.6s ease-out forwards;
 }
 
 /* ---------- AssetHub Stage (16:10 Darkroom Contact Sheet + Detail Drawer) ---------- */
@@ -676,40 +679,21 @@
   color: var(--muted);
   font-size: 11px;
 }
-.binding-form {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
-  gap: 8px 14px;
-}
-.binding-form label {
-  display: grid;
-  gap: 4px;
-  color: var(--dim);
+.binding-detail {
   font-size: 11.5px;
-}
-.binding-result {
-  padding: 10px 0;
-  border-block: 1px solid var(--line);
-}
-.precedence-trail {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  margin-top: 6px;
-  font-size: 11px;
   color: var(--dim);
 }
-.precedence-node {
-  padding: 2px 7px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--line);
-}
-.precedence-node.is-winner {
-  color: var(--accent-bright);
-  border-color: var(--nav-active-border);
-  background: var(--accent-weak);
-  font-weight: 500;
+.error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid color-mix(in srgb, var(--crit) 36%, transparent);
+  background: var(--crit-weak);
+  color: var(--crit-soft);
+  font-size: 12px;
 }
 .method-steps {
   list-style: none;
@@ -732,18 +716,6 @@
   font-size: 11px;
   line-height: 18px;
 }
-.collapsible-sec-btn {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 8px 0;
-  text-align: left;
-  border-bottom: 1px solid var(--line);
-}
-.collapsible-sec-btn:hover {
-  color: var(--fg);
-}
 
 /* Preferences 200px + 640px */
 .prefs-shell {
@@ -761,6 +733,26 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+.prefs-nav-item {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 6px 10px;
+  border-radius: var(--r-ctrl);
+  font-size: 12.5px;
+  color: var(--dim);
+  text-align: left;
+}
+.prefs-nav-item:hover {
+  color: var(--fg);
+  background: var(--raise);
+}
+.prefs-nav-item[aria-current='location'] {
+  color: var(--accent-bright);
+  font-weight: 500;
+  background: var(--accent-weak);
+  box-shadow: inset 0 0 0 1px var(--nav-active-border);
 }
 .prefs-body-scroll {
   flex: 1 1 auto;
@@ -780,12 +772,14 @@
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--line);
+  padding-top: 10px;
 }
 .settings-group-title {
   font-size: 12px;
   font-weight: 500;
   color: var(--dim);
   margin-bottom: 4px;
+  scroll-margin-top: 16px;
 }
 .shortcut-grid {
   display: grid;

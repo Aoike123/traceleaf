@@ -3,7 +3,7 @@
  * (`总览` · 视频项目 · 代码项目 · `片库`/`做法库` · `分工与策略`/`引擎与模型`/`偏好设置`),
  * inline quick-creation, and 48px compact toggle.
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   CONFIG_NAV_SPACES,
   LIBRARY_NAV_SPACES,
@@ -117,6 +117,25 @@ export function LeftRail({
   const expandedSet = useMemo(() => new Set(expandedProjectIds), [expandedProjectIds]);
   const [creatingKind, setCreatingKind] = useState<'video' | 'code' | null>(null);
   const [draftName, setDraftName] = useState('');
+  const [railMenu, setRailMenu] = useState<{
+    x: number;
+    y: number;
+    items: Array<{ label: string; action: () => void }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!railMenu) return;
+    const close = () => setRailMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRailMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [railMenu]);
 
   const submitCreate = () => {
     const trimmed = draftName.trim();
@@ -204,6 +223,26 @@ export function LeftRail({
                 activeSpace === 'video' && activeVideoProjectId === project.id ? 'is-active' : ''
               }`}
               onClick={() => onSelectVideoProject(project)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setRailMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  items: [
+                    {
+                      label: '打开视频工作台',
+                      action: () => onSelectVideoProject(project),
+                    },
+                    {
+                      label: '新建视频项目…',
+                      action: () => {
+                        setDraftName('');
+                        setCreatingKind('video');
+                      },
+                    },
+                  ],
+                });
+              }}
               title={`${project.label}（进入 D65 画布）`}
             >
               {project.id === 'ai-brief-main' ? <ClapperIcon /> : <PlayFrameIcon />}
@@ -213,29 +252,6 @@ export function LeftRail({
               )}
             </button>
           ))}
-          {forkedThreads
-            .filter((th) => th.studio_id === 'video')
-            .map((th) => (
-              <button
-                key={th.id}
-                type="button"
-                className={`wt-row ${
-                  activeSpace === 'video' && activeThreadId === th.id ? 'is-active' : ''
-                }`}
-                style={{ paddingLeft: 22 }}
-                onClick={() => onSelectThread?.(th.id, 'video')}
-                title={`${th.title}（${t(lang, 'rail.forkBranch')}）`}
-              >
-                <span
-                  className={`sdot ${th.status === 'running' ? 'is-ok' : 'is-warn'}`}
-                  aria-hidden="true"
-                />
-                <span className="ellipsis" style={{ flex: 1 }}>
-                  {th.title}
-                </span>
-                <span className="wt-stat">{t(lang, 'rail.forkBranch')}</span>
-              </button>
-            ))}
         </div>
 
         {/* Group 3: Code Projects & Worktrees */}
@@ -277,66 +293,85 @@ export function LeftRail({
           {codeProjects.map((group) => {
             const expanded = expandedSet.has(group.id);
             return (
-              <div key={group.id}>
+              <div className="project-group" key={group.id}>
                 <button
                   type="button"
-                  className="proj-folder-btn"
+                  className={`project-group-head ${expanded ? 'is-active' : ''}`}
                   aria-expanded={expanded}
                   onClick={() => onToggleProject(group.id)}
                   title={group.label}
                 >
-                  <ChevronIcon
-                    size={11}
-                    className={`proj-caret ${expanded ? 'is-open' : ''}`}
-                  />
+                  <ChevronIcon size={11} className="chev" />
                   <FolderIcon />
                   <span className="nav-lbl ellipsis">{group.label}</span>
                   <span className="nav-meta num">{group.count}</span>
                 </button>
 
-                <div className={`proj-children ${expanded ? '' : 'is-collapsed'}`}>
-                  {group.worktrees.map((wt) => {
-                    const active = activeSpace === 'code' && activeWorktreeId === wt.id;
-                    const linkedThread = threads.find(
-                      (th) =>
-                        !th.archived &&
-                        th.studio_id === 'code' &&
-                        (th.isolation_ref === wt.id || th.id === wt.id),
-                    );
-                    const hasForks =
-                      Boolean(linkedThread?.parent_thread_id) ||
-                      (linkedThread && (branchLeavesByThread?.[linkedThread.id]?.length ?? 0) > 1);
-                    return (
-                      <button
-                        key={wt.id}
-                        type="button"
-                        className={`wt-row ${active ? 'is-active' : ''}`}
-                        onClick={() => onSelectWorktree(wt.id, wt.space)}
-                        title={wt.branch ? `${wt.label} · ${wt.branch}` : wt.label}
-                      >
-                        {worktreeStatusDot(wt.status)}
-                        <span className="ellipsis" style={{ flex: 1 }}>
-                          {wt.label}
-                        </span>
-                        {hasForks && (
-                          <span className="attribution-pill" style={{ flex: 'none' }}>
-                            {t(lang, 'rail.forkBranch')}
+                {expanded && (
+                  <div className="project-group-body">
+                    {group.worktrees.map((wt) => {
+                      const active = activeSpace === 'code' && activeWorktreeId === wt.id;
+                      const linkedThread = threads.find(
+                        (th) =>
+                          !th.archived &&
+                          th.studio_id === 'code' &&
+                          (th.isolation_ref === wt.id || th.id === wt.id),
+                      );
+                      const hasForks =
+                        Boolean(linkedThread?.parent_thread_id) ||
+                        (linkedThread && (branchLeavesByThread?.[linkedThread.id]?.length ?? 0) > 1);
+                      return (
+                        <button
+                          key={wt.id}
+                          type="button"
+                          className={`wt-row ${active ? 'is-active' : ''}`}
+                          onClick={() => onSelectWorktree(wt.id, wt.space)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setRailMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              items: [
+                                {
+                                  label: `打开 ${wt.label}`,
+                                  action: () => onSelectWorktree(wt.id, wt.space),
+                                },
+                                {
+                                  label: '新建分支工作区…',
+                                  action: () => {
+                                    setDraftName('');
+                                    setCreatingKind('code');
+                                  },
+                                },
+                              ],
+                            });
+                          }}
+                          title={wt.branch ? `${wt.label} · ${wt.branch}` : wt.label}
+                        >
+                          {worktreeStatusDot(wt.status)}
+                          <span className="ellipsis" style={{ flex: 1 }}>
+                            {wt.label}
                           </span>
-                        )}
-                        <span className="wt-stat">
-                          {wt.additions != null && wt.deletions != null ? (
-                            <>
-                              <span className="add">+{wt.additions}</span>{' '}
-                              <span className="del">-{wt.deletions}</span>
-                            </>
-                          ) : (
-                            wt.stat
+                          {hasForks && (
+                            <span className="attribution-pill" style={{ flex: 'none' }}>
+                              {t(lang, 'rail.forkBranch')}
+                            </span>
                           )}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                          <span className="wt-stat">
+                            {wt.additions != null && wt.deletions != null ? (
+                              <>
+                                <span className="add">+{wt.additions}</span>{' '}
+                                <span className="del">-{wt.deletions}</span>
+                              </>
+                            ) : (
+                              wt.stat
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -382,7 +417,7 @@ export function LeftRail({
       {/* Footer: Machine Config (`分工与策略`, `引擎与模型`, `偏好设置`) + compact toggle */}
       <div className="left-foot">
         <div className="left-foot-row">
-          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div className="left-foot-nav" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             {CONFIG_NAV_SPACES.map(renderSpaceButton)}
           </div>
         </div>
@@ -398,6 +433,29 @@ export function LeftRail({
           </button>
         </div>
       </div>
+      {railMenu && (
+        <div
+          className="vw-context-menu"
+          role="menu"
+          style={{ left: Math.min(railMenu.x, window.innerWidth - 190), top: Math.min(railMenu.y, window.innerHeight - 100) }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {railMenu.items.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              role="menuitem"
+              className="vw-context-menu-item"
+              onClick={() => {
+                setRailMenu(null);
+                item.action();
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
     </aside>
   );
 }

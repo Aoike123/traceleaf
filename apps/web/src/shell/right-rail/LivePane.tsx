@@ -110,7 +110,7 @@ export function LivePane({
 
   return (
     <>
-      <div className="seg live-seg" style={{ marginBottom: 8 }}>
+      <div className="seg is-3col live-seg" style={{ marginBottom: 8 }}>
         {(
           [
             ['session', '本会话'],
@@ -226,11 +226,11 @@ export function LivePane({
                 </button>
                 {confirmStopId === s.id ? (
                   <span className="stop-confirm">
-                    确认停止？
+                    {s.isThread && s.status === 'running' ? '确认中止运行？' : '仅暂停预览？'}
                     <button
                       type="button"
                       className="btn-xs"
-                      style={{ height: 20 }}
+                      style={{ minHeight: 24, padding: '0 8px' }}
                       onClick={() => {
                         if (s.isThread && s.status === 'running') {
                           onCancelTurn?.(s.id);
@@ -240,7 +240,7 @@ export function LivePane({
                         setConfirmStopId(null);
                       }}
                     >
-                      停止
+                      {s.isThread && s.status === 'running' ? '中止' : '隐藏'}
                     </button>
                     <button
                       type="button"
@@ -267,9 +267,9 @@ export function LivePane({
                       type="button"
                       className="quiet-btn"
                       onClick={() => setConfirmStopId(s.id)}
-                      title="停止会话"
+                      title={s.isThread && s.status === 'running' ? '中止当前运行' : '从实况列表隐藏预览'}
                     >
-                      停止
+                      {s.isThread && s.status === 'running' ? '停止' : '隐藏'}
                     </button>
                   </span>
                 )}
@@ -291,7 +291,7 @@ export function LivePane({
                       className="pill"
                       aria-selected={s.activeLeafId === leafId}
                       onClick={() => onSwitchBranch(s.id, leafId)}
-                      title={`切换至分支叶子 ${leafId}`}
+                      title={`切换至分支 #${idx + 1}`}
                     >
                       #{idx + 1}
                     </button>

@@ -60,11 +60,6 @@ export function CenterStageRouter() {
           liveCostUsd={derived.liveCostUsd}
           onResolveApproval={actions.handleResolveApproval}
           onOpenSpace={nav.selectSpace}
-          onToggleRunning={(id) =>
-            nav.setRunningTaskIds((prev) =>
-              prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-            )
-          }
           onSend={actions.handleCeoSend}
           onAddQueue={(text) =>
             session.setCeoQueue((prev) => [...prev, { id: `cq_${Date.now()}`, text }])
@@ -176,8 +171,6 @@ export function CenterStageRouter() {
 
       {space === 'strategy' && (
         <StrategyStage
-          methods={ops.methodsData}
-          accounts={ops.accountsData}
           profiles={ops.profilesData}
           error={ops.rolesError}
           onChange={ops.refreshOperations}
@@ -193,9 +186,7 @@ export function CenterStageRouter() {
           endpoints={ops.endpoints}
           strategies={ops.poolStrategies}
           cliPresets={ops.cliPresets}
-          kernelConnected={ops.bridge.kernelConnected}
           onToggleEndpoint={actions.handleToggleEndpoint}
-          onSimulateCooldown={actions.handleSimulateCooldown}
           onChangeStrategy={actions.handleChangeStrategy}
           onAddEndpoint={actions.handleAddEndpoint}
           onAddCliEndpoint={actions.handleAddCliEndpoint}

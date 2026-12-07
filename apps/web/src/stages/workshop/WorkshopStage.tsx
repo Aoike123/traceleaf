@@ -26,9 +26,6 @@ export interface WorkshopStageProps {
 
 type MethodChanges = ReadonlyMap<string, UnifiedMethod | null>;
 
-// The shared preview IPC returns records without writing them back to its methods catalog.
-let previewChanges: MethodChanges = new Map();
-
 const methodFilters = [
   { value: '', label: '全部做法' },
   { value: 'canary', label: '试运行中' },
@@ -49,13 +46,15 @@ function mergeMethods(methods: UnifiedMethod[], changes: MethodChanges, connecte
 
 export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, onChange }: WorkshopStageProps) {
   const { kernelConnected } = detectBridgeMode();
-  const [changes, setChanges] = useState<MethodChanges>(() => kernelConnected ? new Map() : previewChanges);
+  const [changes, setChanges] = useState<MethodChanges>(() => new Map());
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState('');
   const [filter, setFilter] = useState('');
   const [selectedId, setSelectedId] = useState('');
   const [versionNumber, setVersionNumber] = useState<number | null>(null);
   const [editor, setEditor] = useState<'new' | 'edit' | null>(null);
+  const [formDirty, setFormDirty] = useState(false);
+  const [pendingSwitchAction, setPendingSwitchAction] = useState<(() => void) | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [legacyOpen, setLegacyOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -111,9 +110,17 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
   }, [workspaceId, bindingReload]);
 
   function remember(id: string, method: UnifiedMethod | null) {
-    const next = new Map(changes).set(id, method);
-    if (!kernelConnected) previewChanges = next;
-    setChanges(next);
+    setChanges((prev) => new Map(prev).set(id, method));
+  }
+
+  function runWithUnsavedGuard(action: () => void) {
+    if (editor && formDirty) {
+      setPendingSwitchAction(() => action);
+      return;
+    }
+    setEditor(null);
+    setFormDirty(false);
+    action();
   }
 
   async function save(request: UpsertUnifiedMethodRequest) {
@@ -143,6 +150,8 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
       setSelectedId(method.id);
       setVersionNumber(null);
       setEditor(null);
+      setFormDirty(false);
+      setPendingSwitchAction(null);
       setMessage({ text: request.id ? '已保存新版本' : '已新建做法' });
       onChange();
     } finally {
@@ -201,11 +210,19 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
           <button type="button" className="btn-inst" aria-expanded={legacyOpen} onClick={() => setLegacyOpen((open) => !open)}>
             旧 Skill 导入
           </button>
-          <button type="button" className="btn-ink" disabled={!!editor || busy} onClick={() => {
-            setEditor('new');
-            setConfirmDelete(false);
-            setMessage(null);
-          }}>
+          <button
+            type="button"
+            className="btn-ink"
+            disabled={busy}
+            onClick={() =>
+              runWithUnsavedGuard(() => {
+                setEditor('new');
+                setFormDirty(false);
+                setConfirmDelete(false);
+                setMessage(null);
+              })
+            }
+          >
             + 新建做法
           </button>
         </div>
@@ -218,15 +235,25 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
               key={method.id}
               className={`workshop-index-item${method.id === selected?.id && editor !== 'new' ? ' is-active' : ''}`}
               aria-current={method.id === selected?.id && editor !== 'new' ? true : undefined}
-              disabled={!!editor || busy}
-              onClick={() => {
-                setSelectedId(method.id);
-                setVersionNumber(null);
-                setConfirmDelete(false);
-                setMessage(null);
-              }}
+              disabled={busy}
+              onClick={() =>
+                runWithUnsavedGuard(() => {
+                  setSelectedId(method.id);
+                  setVersionNumber(null);
+                  setConfirmDelete(false);
+                  setMessage(null);
+                })
+              }
             >
-              <strong>{method.title}</strong>
+              <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, width: '100%' }}>
+                <strong className="ellipsis">{method.title}</strong>
+                {method.canary && (
+                  <span className="status-chip" style={{ fontSize: 10 }}>试运行 v{method.canary.version}</span>
+                )}
+                {!method.canary && method.pending_change && (
+                  <span className="status-chip" style={{ fontSize: 10 }}>待审批</span>
+                )}
+              </span>
               <small>{scopeLabel(method.scope)} · 第 {method.active_version} 版</small>
             </button>
           ))}
@@ -234,6 +261,29 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
         </nav>
         <div className="workshop-reader-scroll">
           <article className="workshop-reader-col">
+            {pendingSwitchAction && (
+              <div className="error-banner" role="alert">
+                <span>当前有未保存的做法编辑，是否放弃草稿并切换？</span>
+                <div className="action-row">
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    onClick={() => {
+                      const run = pendingSwitchAction;
+                      setPendingSwitchAction(null);
+                      setEditor(null);
+                      setFormDirty(false);
+                      run();
+                    }}
+                  >
+                    放弃并切换
+                  </button>
+                  <button type="button" className="quiet-btn" onClick={() => setPendingSwitchAction(null)}>
+                    继续编辑
+                  </button>
+                </div>
+              </div>
+            )}
             {message && <p className={message.error ? 'workshop-error' : 'workshop-status'} role={message.error ? 'alert' : 'status'}>{message.text}</p>}
             {editor ? (
               <MethodForm
@@ -241,8 +291,13 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                 method={editor === 'edit' ? selected : undefined}
                 version={editor === 'edit' ? version : undefined}
                 busy={busy}
+                onDirtyChange={() => setFormDirty(true)}
                 onSave={save}
-                onCancel={() => setEditor(null)}
+                onCancel={() => {
+                  setEditor(null);
+                  setFormDirty(false);
+                  setPendingSwitchAction(null);
+                }}
               />
             ) : selected ? (
               <>
@@ -254,6 +309,7 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                   <div className="workshop-actions">
                     <button type="button" className="btn-inst" disabled={busy || confirmDelete} onClick={() => {
                       setEditor('edit');
+                      setFormDirty(false);
                       setMessage(null);
                     }}>编辑做法</button>
                     <button type="button" className="btn-danger" disabled={busy || confirmDelete} onClick={() => setConfirmDelete(true)}>删除</button>

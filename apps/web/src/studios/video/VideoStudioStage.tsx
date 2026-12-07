@@ -203,8 +203,16 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
         />
 
         {/* Workspace Body (NO duplicate bottom composer) */}
+        {ws.casConflict && (
+          <div className="error-banner" role="alert" style={{ margin: '6px 12px 0' }}>
+            <span>{ws.casConflict}</span>
+            <button type="button" className="btn-xs" onClick={() => void ws.discardPendingAndReload()}>
+              重新加载最新版本
+            </button>
+          </div>
+        )}
         <div className="vw-work">
-          {(mode === 'canvas' || mode === 'director') && (
+          {mode === 'canvas' && (
             <WorkspaceFileTree
               collapsed={drawerCollapsed}
               onToggleCollapse={() => setDrawerCollapsed((c) => !c)}
@@ -295,6 +303,41 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
 
           {mode === 'director' && (
             <DirectorStage
+              leftDrawer={
+                <WorkspaceFileTree
+                  collapsed={drawerCollapsed}
+                  onToggleCollapse={() => setDrawerCollapsed((c) => !c)}
+                  files={ws.workspaceFiles}
+                  usedCounts={ws.usedAssetCounts}
+                  selectedAsset={selectedAsset}
+                  fsCrudEnabled={port.capabilities.fsCrud}
+                  onResolveStockedAudio={async (entry) => {
+                    let path = entry.path;
+                    if (entry.kind === 'voice') {
+                      const { doc } = await port.readVoice(editorCtx, path);
+                      const audio = doc.sentences.find((sentence) => sentence.audio?.file)?.audio;
+                      if (!audio && port.mode === 'tauri') return null;
+                      if (audio) path = audio.file;
+                    }
+                    const media = await port.resolveMediaUrl(editorCtx, path);
+                    return media.ok ? media.url : null;
+                  }}
+                  onSelectFile={(entry) => {
+                    const hit = ws.canvas?.nodes.find((n) => n.asset === entry.path);
+                    if (hit) ws.selectNodes([hit.id]);
+                  }}
+                  onOpenFile={handleOpenFileEntry}
+                  onPlaceOnCanvas={(entry) => {
+                    ws.addNodeToCanvas({
+                      asset: entry.path,
+                      label: entry.name,
+                      kind: entry.kind,
+                    });
+                    onChangeMode('canvas');
+                  }}
+                  onMutateFs={ws.runFsOp}
+                />
+              }
               rootCompositionPath={rootCompPath}
               compositions={ws.compositions}
               port={port}

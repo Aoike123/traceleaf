@@ -8,6 +8,7 @@ import { PortalPopover } from '../components/OverlayPortal.tsx';
 export interface CanvasAnnotationsProps {
   comments: CanvasComment[];
   nodes: CanvasNode[];
+  viewportK?: number;
   activeCommentId: string | null;
   onSelectComment: (commentId: string | null, anchor?: { x: number; y: number }) => void;
   popoverAnchor: { x: number; y: number } | null;
@@ -18,6 +19,7 @@ export interface CanvasAnnotationsProps {
 export function CanvasAnnotations({
   comments,
   nodes,
+  viewportK = 1,
   activeCommentId,
   onSelectComment,
   popoverAnchor,
@@ -26,6 +28,8 @@ export function CanvasAnnotations({
 }: CanvasAnnotationsProps) {
   const [replyDraft, setReplyDraft] = useState('');
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const staggerStep = 26 / Math.max(0.25, viewportK);
+  const perNodeCount = new Map<string, number>();
 
   const activeComment = comments.find((c) => c.id === activeCommentId) ?? null;
 
@@ -34,15 +38,24 @@ export function CanvasAnnotations({
       {comments.map((cm, index) => {
         const primary = cm.targets[0];
         const targetNode = primary ? nodeMap.get(primary.id) : undefined;
-        const x = primary?.anchor?.x ?? (targetNode ? targetNode.x + targetNode.w - 14 : 120 + index * 32);
+        const targetKey = targetNode?.id ?? 'stage';
+        const seen = perNodeCount.get(targetKey) ?? 0;
+        perNodeCount.set(targetKey, seen + 1);
+        const x = (primary?.anchor?.x ?? (targetNode ? targetNode.x + targetNode.w - 14 : 120 + index * 32)) - seen * staggerStep;
         const y = primary?.anchor?.y ?? (targetNode ? targetNode.y + 12 : 90);
         const isSel = cm.id === activeCommentId;
+        const layerClass =
+          targetNode?.kind === 'voice' || targetNode?.kind === 'audio'
+            ? ' is-layer-audio'
+            : targetNode?.kind === 'image' || targetNode?.kind === 'video'
+              ? ' is-layer-camera'
+              : ' is-layer-director';
 
         return (
           <button
             key={cm.id}
             type="button"
-            className={`vw-pin${cm.resolved ? ' is-done' : ''}${isSel ? ' is-sel' : ''}`}
+            className={`vw-pin${layerClass}${cm.resolved ? ' is-done' : ''}${isSel ? ' is-sel' : ''}`}
             style={{ left: x, top: y }}
             title={cm.text}
             aria-label={`审片批注 ${index + 1}：${cm.resolved ? '已解决' : '待处理'}`}

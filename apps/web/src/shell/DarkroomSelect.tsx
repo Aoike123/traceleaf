@@ -31,12 +31,20 @@ export function DarkroomSelect({
   className = '',
 }: DarkroomSelectProps) {
   const [open, setOpen] = useState(false);
+  const [focusIdx, setFocusIdx] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listId = useId();
   const active = options.find((opt) => opt.value === value);
 
   useEffect(() => {
     if (!open) return;
+    const selectedIdx = Math.max(0, options.findIndex((opt) => opt.value === value));
+    setFocusIdx(selectedIdx);
+    const raf = requestAnimationFrame(() => {
+      optionRefs.current[selectedIdx]?.focus();
+    });
     const onPointerDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -46,19 +54,29 @@ export function DarkroomSelect({
       if (e.key === 'Escape') {
         e.stopPropagation();
         setOpen(false);
+        btnRef.current?.focus();
       }
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     return () => {
+      cancelAnimationFrame(raf);
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  }, [open, options, value]);
+
+  const moveFocus = (nextIdx: number) => {
+    if (options.length === 0) return;
+    const clamped = (nextIdx + options.length) % options.length;
+    setFocusIdx(clamped);
+    optionRefs.current[clamped]?.focus();
+  };
 
   return (
     <div className={`dk-select-wrap ${className}`.trim()} ref={rootRef}>
       <button
+        ref={btnRef}
         type="button"
         className="dk-select-btn"
         aria-label={ariaLabel}
@@ -67,15 +85,44 @@ export function DarkroomSelect({
         aria-controls={listId}
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
       >
         <span className="ellipsis">{active?.label ?? placeholder}</span>
         <ChevronIcon size={11} />
       </button>
       {open && (
-        <div className="dk-select-menu" id={listId} role="listbox" aria-label={ariaLabel}>
-          {options.map((opt) => (
+        <div
+          className="dk-select-menu"
+          id={listId}
+          role="listbox"
+          aria-label={ariaLabel}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              moveFocus(focusIdx + 1);
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              moveFocus(focusIdx - 1);
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              moveFocus(0);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              moveFocus(options.length - 1);
+            }
+          }}
+        >
+          {options.map((opt, idx) => (
             <button
               key={opt.value}
+              ref={(el) => {
+                optionRefs.current[idx] = el;
+              }}
               type="button"
               role="option"
               className="dk-select-opt"
@@ -84,6 +131,7 @@ export function DarkroomSelect({
               onClick={() => {
                 onChange(opt.value);
                 setOpen(false);
+                btnRef.current?.focus();
               }}
             >
               {opt.label}

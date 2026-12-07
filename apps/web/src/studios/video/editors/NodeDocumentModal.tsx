@@ -333,17 +333,21 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div className="vw-topbar-seg">
+            <div className="seg is-2col" role="tablist" aria-label="文档视图">
               <button
                 type="button"
-                className={`vw-topbar-seg-btn${tab === 'edit' ? ' is-active' : ''}`}
+                role="tab"
+                aria-selected={tab === 'edit'}
+                className="seg-btn"
                 onClick={() => setTab('edit')}
               >
                 编辑原文
               </button>
               <button
                 type="button"
-                className={`vw-topbar-seg-btn${tab === 'preview' ? ' is-active' : ''}`}
+                role="tab"
+                aria-selected={tab === 'preview'}
+                className="seg-btn"
                 onClick={() => setTab('preview')}
               >
                 阅读预览
@@ -367,11 +371,10 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
           ) : (
             <div
               style={{
-                padding: 16,
+                padding: '12px 16px',
                 minHeight: 300,
                 borderRadius: 'var(--vw-r)',
-                border: '1px solid var(--vw-line)',
-                background: 'var(--vw-card)',
+                background: 'var(--surface-panel)',
                 whiteSpace: 'pre-wrap',
                 lineHeight: '22px',
               }}

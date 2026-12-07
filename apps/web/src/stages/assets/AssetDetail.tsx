@@ -29,9 +29,10 @@ export function AssetCover({ asset, card = false }: { asset: GlobalAssetRecord; 
   );
 }
 
-function AudioPreview({ url }: { url?: string }) {
+function AudioPreview({ url, durationSec }: { url?: string; durationSec?: number | null }) {
   const audio = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
+  const [loadedSec, setLoadedSec] = useState<number | null>(durationSec ?? null);
   const [error, setError] = useState('');
 
   const toggle = () => {
@@ -45,21 +46,41 @@ function AudioPreview({ url }: { url?: string }) {
   };
 
   return (
-    <div>
-      <button type="button" className="btn-inst" disabled={!url} onClick={toggle}>
-        {playing ? '暂停试听' : '试听'}
-      </button>
-      {!url && <small className="dim" style={{ marginInlineStart: 8 }}>暂无预览音频</small>}
-      {error && <p role="alert">{error}</p>}
-      {url && <audio
-        ref={audio}
-        src={url}
-        preload="none"
-        onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
-        onEnded={() => setPlaying(false)}
-        onError={() => { setPlaying(false); setError('无法加载此预览音频'); }}
-      />}
+    <div style={{ display: 'grid', gap: 8 }}>
+      <div className="vw-wave" aria-hidden="true">
+        {[0.38, 0.72, 0.56, 0.88, 0.45, 0.65, 0.92, 0.52, 0.76, 0.4, 0.68, 0.84].map((v, i) => (
+          <i key={i} className={playing || i < 7 ? 'is-played' : ''} style={{ height: `${Math.round(v * 100)}%` }} />
+        ))}
+      </div>
+      <div className="action-row">
+        <button type="button" className="btn-inst" disabled={!url} onClick={toggle}>
+          {playing ? '暂停试听' : '试听'}
+        </button>
+        {loadedSec != null && Number.isFinite(loadedSec) && (
+          <span className="dim num" style={{ fontSize: 11.5 }}>{loadedSec.toFixed(1)} 秒</span>
+        )}
+        {!url && <small className="dim">暂无预览音频</small>}
+      </div>
+      {error && <p role="alert" style={{ margin: 0, color: 'var(--crit-soft)' }}>{error}</p>}
+      {url && (
+        <audio
+          ref={audio}
+          src={url}
+          preload="metadata"
+          onLoadedMetadata={() => {
+            if (audio.current && Number.isFinite(audio.current.duration)) {
+              setLoadedSec(audio.current.duration);
+            }
+          }}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onEnded={() => setPlaying(false)}
+          onError={() => {
+            setPlaying(false);
+            setError('无法加载此预览音频');
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -87,7 +108,9 @@ export function AssetDetail({ asset, videoProjects, busy, onEdit, onChangeTrash,
       </p>
       {asset.summary && <p style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{asset.summary}</p>}
       {asset.tags.length > 0 && <p className="dim" style={{ margin: 0, overflowWrap: 'anywhere' }}>{asset.tags.join(' · ')}</p>}
-      {(kind === 'voice' || kind === 'audio') && <AudioPreview key={preview} url={preview} />}
+      {(kind === 'voice' || kind === 'audio') && (
+        <AudioPreview key={preview} url={preview} durationSec={asset.duration_sec} />
+      )}
       {!asset.trashed && (
         <div style={{ display: 'grid', gap: 8, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
           <DarkroomSelect

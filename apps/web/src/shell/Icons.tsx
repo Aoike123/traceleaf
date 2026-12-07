@@ -133,23 +133,6 @@ export function PanelLeftIcon({ size = 13, className }: IconProps) {
   );
 }
 
-export function SunIcon({ size = 14, className }: IconProps) {
-  return (
-    <svg {...svgProps(size, className)}>
-      <circle cx="8" cy="8" r="3.2" />
-      <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
-    </svg>
-  );
-}
-
-export function MoonIcon({ size = 14, className }: IconProps) {
-  return (
-    <svg {...svgProps(size, className)}>
-      <path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z" />
-    </svg>
-  );
-}
-
 export function RefreshIcon({ size = 13, className }: IconProps) {
   return (
     <svg {...svgProps(size, className)}>
@@ -193,7 +176,7 @@ export function CursorIcon({ size = 16, className }: IconProps) {
       <path
         d="M3 2l11.2 5.9-4.8 1.4-2.2 4.7L3 2z"
         fill="var(--accent)"
-        stroke="#ffffff"
+        stroke="var(--fg)"
         strokeWidth="1.35"
         strokeLinejoin="round"
       />
@@ -351,6 +334,80 @@ export function AssistantIcon({ size = 14, className }: IconProps) {
   return (
     <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
       <path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.5 14v-2.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z" />
+    </svg>
+  );
+}
+
+export function PlayIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinejoin="round">
+      <path d="M5 3.5l7.5 4.5L5 12.5V3.5z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function PauseIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round">
+      <path d="M5.5 3.8v8.4M10.5 3.8v8.4" strokeWidth={1.8} />
+    </svg>
+  );
+}
+
+export function SkipStartIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 3.8v8.4M12 4.2L6.2 8 12 11.8V4.2z" />
+    </svg>
+  );
+}
+
+export function StepBackIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M10.5 3.8L5.5 8l5 4.2" />
+    </svg>
+  );
+}
+
+export function StepForwardIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M5.5 3.8L10.5 8l-5 4.2" />
+    </svg>
+  );
+}
+
+export function UndoIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M5.2 4.8L2.8 7.2l2.4 2.4M3.2 7.2h6.3a3.6 3.6 0 1 1 0 7.2H7" />
+    </svg>
+  );
+}
+
+export function RedoIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M10.8 4.8l2.4 2.4-2.4 2.4M12.8 7.2H6.5a3.6 3.6 0 1 0 0 7.2H9" />
+    </svg>
+  );
+}
+
+export function VolumeIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 6.5h2.6L9 3.8v8.4L5.6 9.5H3V6.5z" />
+      <path d="M11.4 5.5a3.5 3.5 0 0 1 0 5M13.2 4a5.6 5.6 0 0 1 0 8" />
+    </svg>
+  );
+}
+
+export function MuteIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 6.5h2.6L9 3.8v8.4L5.6 9.5H3V6.5z" />
+      <path d="M11.5 6l3 4M14.5 6l-3 4" />
     </svg>
   );
 }

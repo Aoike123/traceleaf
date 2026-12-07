@@ -119,7 +119,7 @@ export function PortalDialog({
                 {title}
               </h2>
               {subtitle && (
-                <span className="vw-topbar-sub" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                <span className="dim" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {subtitle}
                 </span>
               )}

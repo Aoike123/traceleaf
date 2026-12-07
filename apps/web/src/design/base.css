@@ -170,6 +170,41 @@ h3 {
 .btn-cta-final:hover:not(:disabled) {
   background: var(--cta-final-bg-h);
 }
+.btn-cta-final.is-compact {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dk-input {
+  height: 28px;
+  min-width: 0;
+  padding: 0 9px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+}
+.dk-input:focus {
+  border-color: var(--accent);
+}
+.dk-input::placeholder {
+  color: var(--muted);
+}
+textarea.dk-input {
+  height: auto;
+  padding: 6px 9px;
+  resize: vertical;
+}
 
 /* Tier 2: Anodized Obsidian Graphite Keycap Primary Confirm */
 .btn-ink,
@@ -262,7 +297,7 @@ h3 {
 .btn-danger:hover:not(:disabled) {
   background: var(--crit-weak);
   border-color: color-mix(in srgb, var(--crit) 45%, transparent);
-  color: #f27d75;
+  color: var(--crit-soft);
 }
 
 .icon-btn {
@@ -357,6 +392,34 @@ h3 {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-fg);
+}
+
+.dk-switch-track {
+  position: relative;
+  display: inline-block;
+  width: 24px;
+  height: 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dim) 45%, transparent);
+  flex: none;
+}
+.dk-switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--switch-knob);
+}
+.dk-switch-track[aria-checked='true'],
+.dk-switch-track.is-on {
+  background: var(--accent);
+}
+.dk-switch-track[aria-checked='true']::after,
+.dk-switch-track.is-on::after {
+  left: 12px;
 }
 
 /* ---------- Motion preference ---------- */

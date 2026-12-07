@@ -1,9 +1,9 @@
 /**
  * Director Stage:
- * Unites Sub-Composition Breadcrumb Drill-down, Pure `#0A0B0E` 16:9 `MonitorViewport`,
+ * Unites Sub-Composition Breadcrumb Drill-down, Pure D65 Monitor `MonitorViewport`,
  * Synchronized `DirectorAudioMixer`, Resizable `MultiTrackTimeline`, and Keyboard Shortcuts.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CanvasComment,
@@ -17,6 +17,7 @@ import { MonitorViewport, type SubtitleCuePreview } from './MonitorViewport.tsx'
 import { MultiTrackTimeline } from './MultiTrackTimeline.tsx';
 
 export interface DirectorStageProps {
+  leftDrawer?: ReactNode;
   rootCompositionPath: string;
   compositions: Record<string, CompositionDocument>;
   port: VideoStudioPort;
@@ -52,6 +53,7 @@ function parseSrtCues(raw: string): SubtitleCuePreview[] {
 }
 
 export function DirectorStage({
+  leftDrawer,
   rootCompositionPath,
   compositions,
   port,
@@ -74,7 +76,7 @@ export function DirectorStage({
   const [loop, setLoop] = useState(false);
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.85);
-  const [safeGuide, setSafeGuide] = useState(true);
+  const [safeGuide, setSafeGuide] = useState<'off' | '16:9' | '9:16'>('16:9');
   const [timelineHeight, setTimelineHeight] = useState(236);
 
   const [resolvedMedia, setResolvedMedia] = useState<Record<string, string>>({});
@@ -286,91 +288,107 @@ export function DirectorStage({
 
   return (
     <div className="vw-director">
-      {/* Director Sub-Composition Breadcrumb Header */}
-      <div className="vw-dir-vhead">
-        <div className="vw-dir-breadcrumb">
-          <button type="button" className="vw-btn vw-btn-ghost" onClick={onReturnToCanvas}>
-            ← 返回画布
-          </button>
-          <span aria-hidden="true" style={{ color: 'var(--vw-line)' }}>
-            |
-          </span>
-          {compStack.map((item, idx) => (
-            <span key={item.path} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              {idx > 0 && <span style={{ color: 'var(--vw-text-3)' }}>/</span>}
+      <div className="vw-dir-upper">
+        {leftDrawer}
+        <div className="vw-dir-monitor-col">
+          {/* Director Sub-Composition Breadcrumb Header */}
+          <div className="vw-dir-vhead">
+            <div className="vw-dir-breadcrumb">
               <button
                 type="button"
                 className="vw-btn vw-btn-ghost"
-                style={{
-                  color: idx === compStack.length - 1 ? 'var(--vw-sel-2)' : 'var(--vw-text-2)',
-                  fontWeight: idx === compStack.length - 1 ? 600 : 400,
-                }}
-                onClick={() => {
-                  setCompStack((prev) => prev.slice(0, idx + 1));
-                  onPlayheadChange(0);
-                }}
+                style={{ height: 24, fontSize: 12 }}
+                onClick={onReturnToCanvas}
               >
-                {item.label}
+                ← 返回画布
               </button>
-            </span>
-          ))}
-        </div>
+              <span aria-hidden="true" style={{ color: 'var(--vw-line)' }}>
+                |
+              </span>
+              {compStack.map((entry, idx) => (
+                <span key={`${entry.path}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {idx > 0 && <span aria-hidden="true">/</span>}
+                  <button
+                    type="button"
+                    className={`vw-btn vw-btn-ghost${idx === compStack.length - 1 ? ' is-active' : ''}`}
+                    style={{
+                      height: 24,
+                      fontSize: 12,
+                      color: idx === compStack.length - 1 ? 'var(--vw-sel-2)' : 'var(--vw-text-2)',
+                      fontWeight: idx === compStack.length - 1 ? 600 : 400,
+                    }}
+                    onClick={() => {
+                      setCompStack((prev) => prev.slice(0, idx + 1));
+                      onPlayheadChange(0);
+                    }}
+                  >
+                    {entry.label}
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {compStack.length > 1 && (
+                <button
+                  type="button"
+                  className="vw-btn"
+                  style={{ height: 24, fontSize: 11 }}
+                  onClick={() => {
+                    setCompStack((prev) => prev.slice(0, -1));
+                    onPlayheadChange(0);
+                  }}
+                >
+                  返回上级合成
+                </button>
+              )}
+              <span className="dim num" style={{ fontSize: 11 }}>
+                {activeDoc.layers.length} 图层 · {activeDoc.tracks.length} 轨
+              </span>
+            </div>
+          </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {compStack.length > 1 && (
-            <button
-              type="button"
-              className="vw-btn"
-              style={{ height: 24, fontSize: 11 }}
-              onClick={() => {
-                setCompStack((prev) => prev.slice(0, -1));
-                onPlayheadChange(0);
-              }}
-            >
-              返回上级合成
-            </button>
-          )}
+          {/* 16:9 Monitor + Transport */}
+          <MonitorViewport
+            doc={activeDoc}
+            subCompositions={compositions}
+            resolvedMedia={resolvedMedia}
+            subtitleCues={subtitleCues}
+            comments={comments}
+            t={playheadSec}
+            playing={playing}
+            rate={rate}
+            loop={loop}
+            muted={muted}
+            volume={volume}
+            safeGuide={safeGuide}
+            selectedLayerId={selectedLayerId}
+            onSeek={onPlayheadChange}
+            onTogglePlay={() => setPlaying((p) => !p)}
+            onSetRate={setRate}
+            onToggleLoop={() => setLoop((l) => !l)}
+            onToggleMute={() => setMuted((m) => !m)}
+            onChangeVolume={(v) => {
+              setVolume(v);
+              if (v > 0 && muted) setMuted(false);
+            }}
+            onToggleSafeGuide={() =>
+              setSafeGuide((s) => (s === 'off' ? '16:9' : s === '16:9' ? '9:16' : 'off'))
+            }
+            onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
+            onUpdateLayerTransform={(layerId, patch) => {
+              mutateActiveDoc((doc) => ({
+                ...doc,
+                layers: doc.layers.map((l) =>
+                  l.id === layerId
+                    ? { ...l, transform: { ...(l.transform ?? {}), ...patch } }
+                    : l,
+                ),
+              }));
+            }}
+            onAddFrameComment={onAddFrameComment}
+          />
         </div>
       </div>
-
-      {/* 16:9 Monitor + Transport */}
-      <MonitorViewport
-        doc={activeDoc}
-        subCompositions={compositions}
-        resolvedMedia={resolvedMedia}
-        subtitleCues={subtitleCues}
-        comments={comments}
-        t={playheadSec}
-        playing={playing}
-        rate={rate}
-        loop={loop}
-        muted={muted}
-        volume={volume}
-        safeGuide={safeGuide}
-        selectedLayerId={selectedLayerId}
-        onSeek={onPlayheadChange}
-        onTogglePlay={() => setPlaying((p) => !p)}
-        onSetRate={setRate}
-        onToggleLoop={() => setLoop((l) => !l)}
-        onToggleMute={() => setMuted((m) => !m)}
-        onChangeVolume={(v) => {
-          setVolume(v);
-          if (v > 0 && muted) setMuted(false);
-        }}
-        onToggleSafeGuide={() => setSafeGuide((s) => !s)}
-        onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
-        onUpdateLayerTransform={(layerId, patch) => {
-          mutateActiveDoc((doc) => ({
-            ...doc,
-            layers: doc.layers.map((l) =>
-              l.id === layerId
-                ? { ...l, transform: { ...(l.transform ?? {}), ...patch } }
-                : l,
-            ),
-          }));
-        }}
-        onAddFrameComment={onAddFrameComment}
-      />
 
       {/* Multi-Track Timeline */}
       <MultiTrackTimeline

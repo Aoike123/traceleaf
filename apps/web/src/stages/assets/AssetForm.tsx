@@ -40,11 +40,11 @@ export function AssetForm({ asset, initialKind = 'picture', busy, onSave, onCanc
         <legend style={{ padding: '0 0 10px', fontWeight: 600 }}>{asset ? '编辑资产' : '录入资产'}</legend>
         <label style={field}>
           名称
-          <input className="input" name="title" required defaultValue={asset?.title} />
+          <input className="dk-input" name="title" required defaultValue={asset?.title} />
         </label>
         <label style={field}>
           所属模块
-          <input className="input" name="pack" required defaultValue={asset?.pack} />
+          <input className="dk-input" name="pack" required defaultValue={asset?.pack} />
         </label>
         <div style={field}>
           <span>类别</span>
@@ -58,26 +58,26 @@ export function AssetForm({ asset, initialKind = 'picture', busy, onSave, onCanc
         </div>
         <label style={field}>
           时长（秒）
-          <input className="input" name="duration" type="number" min="0" step="any" defaultValue={asset?.duration_sec ?? ''} />
+          <input className="dk-input" name="duration" type="number" min="0" step="any" defaultValue={asset?.duration_sec ?? ''} />
         </label>
         <label style={{ ...field, gridColumn: '1 / -1' }}>
           简介
-          <textarea className="input" name="summary" rows={2} defaultValue={asset?.summary} />
+          <textarea className="dk-input" name="summary" rows={2} defaultValue={asset?.summary} />
         </label>
         <label style={{ ...field, gridColumn: '1 / -1' }}>
           素材相对路径
-          <input className="input" name="source" defaultValue={asset?.source_rel_path ?? ''} />
+          <input className="dk-input" name="source" defaultValue={asset?.source_rel_path ?? ''} />
         </label>
         <label style={{ ...field, gridColumn: '1 / -1' }}>
           预览地址
-          <input className="input" name="preview" defaultValue={asset?.preview_url ?? ''} />
+          <input className="dk-input" name="preview" defaultValue={asset?.preview_url ?? ''} />
         </label>
         <label style={{ ...field, gridColumn: '1 / -1' }}>
           标签（逗号分隔）
-          <input className="input" name="tags" defaultValue={asset?.tags.join('，')} />
+          <input className="dk-input" name="tags" defaultValue={asset?.tags.join('，')} />
         </label>
       </fieldset>
-      {error && <p role="alert" style={{ margin: 0, color: 'var(--crit)' }}>{error}</p>}
+      {error && <p role="alert" style={{ margin: 0, color: 'var(--crit-soft)' }}>{error}</p>}
       <div style={{ display: 'flex', gap: 8 }}>
         <button type="submit" className="btn-ink" disabled={busy}>{busy ? '正在保存…' : '保存资产'}</button>
         <button type="button" className="btn-inst" disabled={busy} onClick={onCancel}>取消</button>

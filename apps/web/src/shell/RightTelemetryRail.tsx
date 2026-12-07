@@ -6,6 +6,7 @@
  */
 import { useWorkbench } from '../app/WorkbenchContext.tsx';
 import type { RightTabId } from '../contracts/os.ts';
+import { bindProjectMethod } from '../lib/bridge.ts';
 import { t } from '../lib/i18n.ts';
 import { ASSISTANT_SUGGESTION_TEMPLATES } from '../lib/studio-options.ts';
 import {
@@ -15,15 +16,14 @@ import {
   TelemetryIcon,
 } from './Icons.tsx';
 import { formatCompact, type AssistantMessage } from './right-rail/formatters.ts';
-import { HistoryPane } from './right-rail/HistoryPane.tsx';
+import { HistoryPane } from './right-rail/history/HistoryPane.tsx';
 import { LivePane } from './right-rail/LivePane.tsx';
 import { OverviewPane } from './right-rail/OverviewPane.tsx';
 import { QuotaPane } from './right-rail/QuotaPane.tsx';
-import {
-  AssistantPane,
-  InspectorPane,
-  RunAttribution,
-} from './right-rail/VideoInspectorPanes.tsx';
+import { AssistantPane } from './right-rail/DirectorAssistantPane.tsx';
+import { InspectorPane } from './right-rail/VideoNodeInspectorPane.tsx';
+import { RunAttribution } from './right-rail/RunAttributionBar.tsx';
+import { RightSheetContainer } from './right-rail/RightSheetContainer.tsx';
 
 export { formatCompact, type AssistantMessage };
 
@@ -83,7 +83,7 @@ export function RightTelemetryRail() {
               <button
                 type="button"
                 className="btn-xs"
-                style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
                 onClick={() => {
                   wb.setVideoRightMode('creation');
                   wb.setRtab('inspector');
@@ -120,6 +120,82 @@ export function RightTelemetryRail() {
             </div>
           </div>
         </header>
+
+        {isVideo && !showTelemetryInVideo && (
+          <>
+            <div
+              className="action-row"
+              style={{
+                padding: '6px 12px',
+                borderBottom: '1px solid var(--line-soft)',
+                background: 'var(--surface-panel)',
+              }}
+            >
+              <button
+                type="button"
+                className="btn-xs"
+                aria-pressed={wb.rightSheet === 'method'}
+                onClick={() => wb.toggleRightSheet('method')}
+              >
+                做法 · {wb.derived.currentMethod?.title ?? '默认'} ▾
+              </button>
+              <button
+                type="button"
+                className="btn-xs"
+                aria-pressed={wb.rightSheet === 'model'}
+                onClick={() => wb.toggleRightSheet('model')}
+              >
+                模型 ▾
+              </button>
+              <button
+                type="button"
+                className="btn-xs"
+                aria-pressed={wb.rightSheet === 'export'}
+                onClick={() => wb.toggleRightSheet('export')}
+              >
+                导出
+              </button>
+            </div>
+            <RightSheetContainer
+              activeSheet={wb.rightSheet}
+              onClose={() => wb.setRightSheet(null)}
+              methods={wb.methodsData.filter((m) => m.scope === 'video')}
+              activeMethodId={wb.derived.currentMethod?.id}
+              onSelectMethod={(methodId) => {
+                const projId = wb.derived.activeVideoProject.workspaceId ?? wb.activeVideoProjectId;
+                if (projId) {
+                  void bindProjectMethod(projId, methodId).then(() =>
+                    wb.refreshOperations(),
+                  );
+                }
+              }}
+              model={wb.model}
+              modelOptions={wb.modelOptions}
+              onChangeModel={wb.setModel}
+              onOpenWorkshop={() => {
+                wb.setRightSheet(null);
+                wb.selectSpace('workshop');
+              }}
+              renderExportSheet={() => (
+                <div className="action-row" style={{ justifyContent: 'space-between' }}>
+                  <span className="dim" style={{ fontSize: 11.5 }}>
+                    将当前成片序列提交至本地渲染队列
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-cta-final is-compact"
+                    onClick={() => {
+                      wb.setRightSheet(null);
+                      window.dispatchEvent(new CustomEvent('vw:open-export'));
+                    }}
+                  >
+                    打开导出配置
+                  </button>
+                </div>
+              )}
+            />
+          </>
+        )}
 
         <div className="pane" hidden={wb.rtab !== 'overview'}>
           <OverviewPane data={wb.derived.overviewMetrics} isTauriMode={isTauriMode} />

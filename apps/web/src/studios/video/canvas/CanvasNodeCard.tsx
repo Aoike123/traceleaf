@@ -1,0 +1,135 @@
+import type { MouseEvent, PointerEvent } from 'react';
+import type { CanvasNode } from '../../../contracts/video-studio.ts';
+import { VIDEO_NODE_KIND_META } from '../../../lib/studio-options.ts';
+import { NodeCardPreview } from './NodeCardPreview.tsx';
+import type { HandleDir } from './useCanvasGestures.ts';
+
+export interface CanvasNodeCardProps {
+  node: CanvasNode;
+  selected: boolean;
+  singleSelected: boolean;
+  hovered: boolean;
+  mediaUrl?: string;
+  excerpt?: string;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+  onPointerDown: (e: PointerEvent<HTMLDivElement>) => void;
+  onOpenNode: () => void;
+  onFocusSelect: () => void;
+  onContextMenu: (e: MouseEvent<HTMLDivElement>) => void;
+  onResolveStale: () => void;
+  onPortPointerDown: (e: PointerEvent<HTMLButtonElement>) => void;
+  onResizePointerDown: (e: PointerEvent<HTMLDivElement>, dir: HandleDir) => void;
+}
+
+export function CanvasNodeCard({
+  node,
+  selected,
+  singleSelected,
+  hovered,
+  mediaUrl,
+  excerpt,
+  onMouseEnter,
+  onMouseLeave,
+  onPointerDown,
+  onOpenNode,
+  onFocusSelect,
+  onContextMenu,
+  onResolveStale,
+  onPortPointerDown,
+  onResizePointerDown,
+}: CanvasNodeCardProps) {
+  const stale = node.freshness === 'stale';
+  const reading = Boolean(node.leaseHolder);
+
+  return (
+    <div
+      tabIndex={0}
+      role="button"
+      aria-label={`${node.label}（${VIDEO_NODE_KIND_META[node.kind].label}）`}
+      aria-pressed={selected}
+      className={`vw-node${selected ? ' is-sel' : ''}${stale ? ' is-stale' : ''}${reading ? ' is-reading' : ''}`}
+      style={{ left: node.x, top: node.y, width: node.w, height: node.h }}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onPointerDown={onPointerDown}
+      onContextMenu={onContextMenu}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onOpenNode();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          onOpenNode();
+        } else if (e.key === ' ') {
+          e.preventDefault();
+          onFocusSelect();
+        }
+      }}
+    >
+      <div className="vw-node-outer-title">
+        <span>{node.label}</span>
+        {node.role === 'reference' && node.referenceStatus && (
+          <span style={{ color: 'var(--vw-ok-soft)' }}>
+            · {node.referenceStatus === 'confirmed' ? '已确认参考' : node.referenceStatus === 'candidate' ? '候选参考' : '已排除'}
+          </span>
+        )}
+      </div>
+
+      <NodeCardPreview node={node} mediaUrl={mediaUrl} excerpt={excerpt} />
+
+      {stale && (
+        <button
+          type="button"
+          className="vw-stale-badge"
+          title={node.staleReason || '上游素材已变更，点击确认保留现版'}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onResolveStale();
+          }}
+        >
+          上游已更新 · 确认现版
+        </button>
+      )}
+
+      <div className="vw-node-foot">
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {node.asset}
+        </span>
+        <span className="vw-mono">{VIDEO_NODE_KIND_META[node.kind].label}</span>
+      </div>
+
+      {(selected || hovered) && (
+        <button
+          type="button"
+          className="vw-port"
+          style={{ left: node.w, top: node.h / 2 }}
+          title="拖拽建立派生或参考连线"
+          aria-label={`从 ${node.label} 拉出连线`}
+          onPointerDown={onPortPointerDown}
+        >
+          +
+        </button>
+      )}
+
+      {selected && singleSelected && (
+        <>
+          {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const).map((dir) => {
+            const left = dir.includes('w') ? 0 : dir.includes('e') ? node.w : node.w / 2;
+            const top = dir.includes('n') ? 0 : dir.includes('s') ? node.h : node.h / 2;
+            return (
+              <div
+                key={dir}
+                className={`vw-handle is-${dir}`}
+                style={{ left, top }}
+                onPointerDown={(e) => onResizePointerDown(e, dir)}
+              />
+            );
+          })}
+        </>
+      )}
+    </div>
+  );
+}

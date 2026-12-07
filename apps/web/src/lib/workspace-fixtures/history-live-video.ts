@@ -202,9 +202,9 @@ export function createVideoFixture(): VideoFixture {
       { id: 'cover_ref', label: '封面参考', kind: 'ref', x: 60, y: 150, w: 165, h: 112, badge: '建议参考', summary: '封面参考图 · 渐变钨丝琥珀主视觉' },
       { id: 'city_broll', label: '城市空镜', kind: 'ref', x: 295, y: 150, w: 170, h: 112, badge: '建议参考', summary: '城市空镜 · 胶片青色调' },
       { id: 'silhouette', label: '人物剪影', kind: 'ref', x: 535, y: 150, w: 155, h: 128, badge: '建议参考', summary: '人物剪影 · 正在生成中' },
-      { id: 'script_final', label: '定稿脚本', kind: 'script', x: 60, y: 360, w: 205, h: 132, labelColor: '#E59A38', summary: '定稿脚本 · 开场 349 字 · 文稿' },
-      { id: 'voice_over', label: '旁白配音', kind: 'voice', x: 300, y: 400, w: 165, h: 88, labelColor: '#38A39D', summary: '旁白配音 · 0:08 · 胶片青波形' },
-      { id: 'main_cut', label: '主成片', kind: 'composition', x: 515, y: 400, w: 196, h: 124, labelColor: '#E59A38', sceneNodeId: 'comp_main_60s', summary: '主成片 · 4 层 · 30 fps · 00:08' },
+      { id: 'script_final', label: '定稿脚本', kind: 'script', x: 60, y: 360, w: 205, h: 132, labelColor: 'var(--accent)', summary: '定稿脚本 · 开场 349 字 · 文稿' },
+      { id: 'voice_over', label: '旁白配音', kind: 'voice', x: 300, y: 400, w: 165, h: 88, labelColor: 'var(--ok)', summary: '旁白配音 · 0:08 · 胶片青波形' },
+      { id: 'main_cut', label: '主成片', kind: 'composition', x: 515, y: 400, w: 196, h: 124, labelColor: 'var(--accent)', sceneNodeId: 'comp_main_60s', summary: '主成片 · 4 层 · 30 fps · 00:08' },
     ],
     curves: [
       { id: 'cv1', d: 'M 225 220 C 260 220, 260 150, 300 150', dashed: true },

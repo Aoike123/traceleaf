@@ -1,11 +1,12 @@
 /**
  * Multi-Track Timeline (`164px–640px` resizable split):
- * - Zoomable `MM:SS` ruler & Signal Vermilion `#E0483E` playhead needle + snap guides
+ * - Zoomable `MM:SS` ruler & Signal Vermilion playhead needle + snap guides
  * - Track mute/hide/lock
  * - Clip drag-move, left/right trim handles, split (`S`), delete (`Delete`)
  * - Sub-composition drill-down (`单独打开这一组`) & drag-drop asset placement
  */
 import {
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -19,6 +20,8 @@ import type {
   VideoNodeKind,
 } from '../../../contracts/video-studio.ts';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
+
+const RULER_LEAD_IN = 12;
 
 export interface MultiTrackTimelineProps {
   doc: CompositionDocument;
@@ -57,6 +60,24 @@ export function MultiTrackTimeline({
 }: MultiTrackTimelineProps) {
   const [pxPerSec, setPxPerSec] = useState(26);
   const [snapSec, setSnapSec] = useState<number | null>(null);
+  const [tlMenu, setTlMenu] = useState<{
+    x: number;
+    y: number;
+    layer?: CompositionLayer;
+    track?: CompositionTrack;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!tlMenu) return;
+    const close = () => setTlMenu(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setTlMenu(null); };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tlMenu]);
   const tracksScrollRef = useRef<HTMLDivElement | null>(null);
 
   const sortedTracks = useMemo(
@@ -105,7 +126,7 @@ export function MultiTrackTimeline({
       const el = tracksScrollRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      const x = clientX - rect.left + el.scrollLeft;
+      const x = clientX - rect.left + el.scrollLeft - RULER_LEAD_IN;
       onSeek(Math.max(0, Math.min(doc.duration, x / pxPerSec)));
     };
     scrub(e.clientX);
@@ -217,7 +238,7 @@ export function MultiTrackTimeline({
     try {
       const parsed = JSON.parse(raw) as { asset: string; label: string; kind?: VideoNodeKind };
       const rect = tracksScrollRef.current.getBoundingClientRect();
-      const x = e.clientX - rect.left + tracksScrollRef.current.scrollLeft;
+      const x = e.clientX - rect.left + tracksScrollRef.current.scrollLeft - RULER_LEAD_IN;
       const atSec = Math.max(0, Number((x / pxPerSec).toFixed(2)));
       onDropAssetToTrack(trackId, atSec, parsed);
     } catch {
@@ -290,7 +311,14 @@ export function MultiTrackTimeline({
             <span className="vw-mono">{doc.layers.length} 片段</span>
           </div>
           {sortedTracks.map((track) => (
-            <div key={track.id} className="vw-dir-th">
+            <div
+              key={track.id}
+              className="vw-dir-th"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setTlMenu({ x: e.clientX, y: e.clientY, track });
+              }}
+            >
               <span
                 className="vw-dir-th-bar"
                 style={{ background: track.color ?? 'var(--vw-text-3)' }}
@@ -312,9 +340,10 @@ export function MultiTrackTimeline({
                 type="button"
                 className={`vw-btn vw-btn-ghost${track.muted ? ' is-active' : ''}`}
                 style={{
-                  height: 20,
+                  minWidth: 24,
+                  height: 24,
                   padding: '0 4px',
-                  fontSize: 10,
+                  fontSize: 10.5,
                   color: track.muted ? 'var(--vw-err)' : undefined,
                 }}
                 title="轨道静音"
@@ -326,9 +355,10 @@ export function MultiTrackTimeline({
                 type="button"
                 className={`vw-btn vw-btn-ghost${track.hidden ? ' is-active' : ''}`}
                 style={{
-                  height: 20,
+                  minWidth: 24,
+                  height: 24,
                   padding: '0 4px',
-                  fontSize: 10,
+                  fontSize: 10.5,
                   color: track.hidden ? 'var(--vw-warn)' : undefined,
                 }}
                 title="隐藏轨道画面"
@@ -340,9 +370,10 @@ export function MultiTrackTimeline({
                 type="button"
                 className={`vw-btn vw-btn-ghost${track.locked ? ' is-active' : ''}`}
                 style={{
-                  height: 20,
+                  minWidth: 24,
+                  height: 24,
                   padding: '0 4px',
-                  fontSize: 10,
+                  fontSize: 10.5,
                   color: track.locked ? 'var(--vw-sel-2)' : undefined,
                 }}
                 title="锁定轨道防止误拖"
@@ -356,14 +387,14 @@ export function MultiTrackTimeline({
 
         {/* Right Scrollable Lanes */}
         <div ref={tracksScrollRef} className="vw-dir-tracks" onClick={() => onSelectLayer(null)}>
-          <div style={{ position: 'relative', width: timelineWidth, minHeight: '100%' }}>
+          <div style={{ position: 'relative', width: timelineWidth + RULER_LEAD_IN, minHeight: '100%' }}>
             {/* Timecode Ruler */}
             <div className="vw-dir-ruler" onPointerDown={handleRulerDown}>
               {ticks.map((tick) => (
                 <div
                   key={tick.sec}
                   className={`vw-dir-tick${tick.major ? ' is-major' : ''}`}
-                  style={{ left: tick.sec * pxPerSec }}
+                  style={{ left: tick.sec * pxPerSec + RULER_LEAD_IN }}
                 >
                   {tick.major && <b>{formatTimecode(tick.sec, doc.fps, 'ruler')}</b>}
                 </div>
@@ -395,7 +426,7 @@ export function MultiTrackTimeline({
                             ? ' is-subcomp'
                             : '';
                     const isSel = layer.id === selectedLayerId;
-                    const left = layer.time.start * pxPerSec;
+                    const left = layer.time.start * pxPerSec + RULER_LEAD_IN;
                     const width = Math.max(22, layer.time.duration * pxPerSec);
 
                     return (
@@ -405,6 +436,12 @@ export function MultiTrackTimeline({
                         style={{ left, width }}
                         title={`${layer.name} (${layer.time.start.toFixed(1)}s - ${(layer.time.start + layer.time.duration).toFixed(1)}s)`}
                         onClick={(e) => e.stopPropagation()}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onSelectLayer(layer);
+                          setTlMenu({ x: e.clientX, y: e.clientY, layer, track });
+                        }}
                         onPointerDown={(e) => handleClipPointerDown(e, layer, track)}
                         onDoubleClick={(e) => {
                           e.stopPropagation();
@@ -501,14 +538,82 @@ export function MultiTrackTimeline({
 
             {/* Snap Alignment Guide */}
             {snapSec !== null && (
-              <div className="vw-dir-snap" style={{ left: snapSec * pxPerSec }} />
+              <div className="vw-dir-snap" style={{ left: snapSec * pxPerSec + RULER_LEAD_IN }} />
             )}
 
             {/* Signal Vermilion Playhead Needle */}
-            <div className="vw-dir-ph" style={{ left: t * pxPerSec }} />
+            <div className="vw-dir-ph" style={{ left: t * pxPerSec + RULER_LEAD_IN }} />
           </div>
         </div>
       </div>
+      {tlMenu && (
+        <div
+          className="vw-context-menu"
+          role="menu"
+          style={{
+            left: Math.min(tlMenu.x, window.innerWidth - 180),
+            top: Math.min(tlMenu.y, window.innerHeight - 130),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {tlMenu.layer && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="vw-context-menu-item"
+                onClick={() => {
+                  const id = tlMenu.layer!.id;
+                  setTlMenu(null);
+                  onSplitLayer(id, t);
+                }}
+              >
+                在红线处分割片段
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="vw-context-menu-item is-danger"
+                onClick={() => {
+                  const id = tlMenu.layer!.id;
+                  setTlMenu(null);
+                  onDeleteLayer(id);
+                }}
+              >
+                删除片段
+              </button>
+            </>
+          )}
+          {tlMenu.track && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="vw-context-menu-item"
+                onClick={() => {
+                  const id = tlMenu.track!.id;
+                  setTlMenu(null);
+                  onToggleTrackFlag(id, 'muted');
+                }}
+              >
+                {tlMenu.track.muted ? '取消轨道静音' : '静音此轨道'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="vw-context-menu-item"
+                onClick={() => {
+                  const id = tlMenu.track!.id;
+                  setTlMenu(null);
+                  onToggleTrackFlag(id, 'locked');
+                }}
+              >
+                {tlMenu.track.locked ? '解锁轨道' : '锁定轨道'}
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </>
   );
 }

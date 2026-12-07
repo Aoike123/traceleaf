@@ -33,7 +33,7 @@ export interface WorkspaceFileTreeProps {
   onMutateFs: (op: WorkspaceFsOp) => Promise<boolean>;
 }
 
-type CategoryFilter = 'all' | '画面' | '声音' | '文稿' | '创作';
+type CategoryFilter = 'all' | '画面' | '声音' | '文稿' | '创作' | '组';
 
 const DISABLED_CRUD_TIP = '当前未连接可写工作区，暂无法整理目录';
 
@@ -98,7 +98,7 @@ export function WorkspaceFileTree({
   onPlaceOnCanvas,
   onMutateFs,
 }: WorkspaceFileTreeProps) {
-  const [drawerTab, setDrawerTab] = useState<'files' | 'stocked'>('files');
+  const [drawerTab, setDrawerTab] = useState<'media' | 'index' | 'stocked'>('media');
   const [query, setQuery] = useState('');
   const [catFilter, setCatFilter] = useState<CategoryFilter>('all');
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
@@ -134,9 +134,15 @@ export function WorkspaceFileTree({
   const visibleEntries = useMemo(() => {
     const q = query.trim().toLowerCase();
     return activeFiles.filter((f) => {
+      if (drawerTab === 'media' && !f.dir && f.kind && f.kind !== 'image' && f.kind !== 'video' && f.kind !== 'audio' && f.kind !== 'voice') {
+        return false;
+      }
       if (f.dir) return !q && catFilter === 'all';
       if (q && !f.path.toLowerCase().includes(q) && !f.name.toLowerCase().includes(q)) {
         return false;
+      }
+      if (catFilter === '组') {
+        return f.kind === 'composition';
       }
       if (catFilter !== 'all') {
         const meta = f.kind ? VIDEO_NODE_KIND_META[f.kind] : null;
@@ -144,7 +150,7 @@ export function WorkspaceFileTree({
       }
       return true;
     });
-  }, [activeFiles, query, catFilter]);
+  }, [activeFiles, catFilter, drawerTab, query]);
 
   const treeRows = useMemo(() => {
     const sorted = [...visibleEntries].sort((a, b) => a.path.localeCompare(b.path, 'zh-Hans-CN'));
@@ -233,26 +239,37 @@ export function WorkspaceFileTree({
   return (
     <aside className="vw-drawer-left" aria-label="工程文件与素材抽屉">
       <div className="vw-panel-head">
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+        <div className="seg is-3col" role="tablist" aria-label="素材面板标签">
           <button
             type="button"
-            className={`vw-topbar-seg-btn${drawerTab === 'files' ? ' is-active' : ''}`}
-            style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-            onClick={() => setDrawerTab('files')}
+            role="tab"
+            aria-selected={drawerTab === 'media'}
+            className="seg-btn"
+            onClick={() => setDrawerTab('media')}
           >
-            文件
+            媒体池
           </button>
           <button
             type="button"
-            className={`vw-topbar-seg-btn${drawerTab === 'stocked' ? ' is-active' : ''}`}
-            style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+            role="tab"
+            aria-selected={drawerTab === 'index'}
+            className="seg-btn"
+            onClick={() => setDrawerTab('index')}
+          >
+            索引
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === 'stocked'}
+            className="seg-btn"
             onClick={() => setDrawerTab('stocked')}
           >
             已入库
           </button>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-          {drawerTab === 'files' && (
+          {drawerTab !== 'stocked' && (
             <>
               <button
                 type="button"
@@ -298,7 +315,7 @@ export function WorkspaceFileTree({
         </div>
       </div>
 
-      {drawerTab === 'files' ? (
+      {drawerTab !== 'stocked' ? (
         <>
           <div className="vw-search-bar">
             <input
@@ -318,14 +335,14 @@ export function WorkspaceFileTree({
               flexWrap: 'wrap',
             }}
           >
-            {(['all', '画面', '声音', '文稿', '创作'] as const).map((cat) => (
+            {(['all', '画面', '声音', '文稿', '创作', '组'] as const).map((cat) => (
               <button
                 key={cat}
                 type="button"
                 className={`vw-btn vw-btn-ghost${catFilter === cat ? ' is-active' : ''}`}
                 style={{
-                  height: 20,
-                  padding: '0 6px',
+                  minHeight: 24,
+                  padding: '0 7px',
                   fontSize: 11,
                   background: catFilter === cat ? 'var(--vw-sel-weak)' : undefined,
                   color: catFilter === cat ? 'var(--vw-sel-2)' : undefined,

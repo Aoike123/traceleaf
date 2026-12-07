@@ -381,7 +381,7 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: #fff;
+  background: var(--switch-knob);
   transition: left 0.15s var(--ease);
 }
 .switch-track[aria-checked='true'] {
@@ -447,7 +447,7 @@
   color: var(--ok);
 }
 .wdelta.crit {
-  color: var(--crit);
+  color: var(--crit-soft);
 }
 .period-bar {
   display: inline-flex;
@@ -591,6 +591,56 @@
   gap: 4px;
   margin-top: 8px;
 }
+.heat-today {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 3px;
+  margin-top: 8px;
+}
+.heat-7d {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 8px;
+}
+.heat-all {
+  display: grid;
+  grid-template-columns: auto repeat(7, minmax(0, 1fr));
+  gap: 3px;
+  margin-top: 8px;
+}
+.heat-today .cell,
+.heat-7d .cell,
+.heat-all .cell {
+  height: 16px;
+  border-radius: 3px;
+  background: var(--cell-empty);
+}
+.heat-today .cell.l1,
+.heat-7d .cell.l1,
+.heat-all .cell.l1 {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.heat-today .cell.l2,
+.heat-7d .cell.l2,
+.heat-all .cell.l2 {
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.heat-today .cell.l3,
+.heat-7d .cell.l3,
+.heat-all .cell.l3 {
+  background: color-mix(in srgb, var(--accent) 78%, transparent);
+}
+.heat-today .cell.l4,
+.heat-7d .cell.l4,
+.heat-all .cell.l4 {
+  background: var(--accent);
+}
+.heat-today .cell.is-void,
+.heat-7d .cell.is-void,
+.heat-all .cell.is-void {
+  background: transparent;
+}
 .heat-d30 .ax {
   font-family: var(--mono);
   font-size: 9.5px;
@@ -693,7 +743,7 @@
   align-items: center;
   gap: 6px;
   font-size: 11px;
-  color: var(--crit);
+  color: var(--crit-soft);
 }
 
 /* Assistant / Inspector panes & RunAttribution */
@@ -960,6 +1010,18 @@
 }
 
 /* Quota pane cycle-ledger drill (token / cost / model attribution) */
+.cy-stage {
+  display: grid;
+}
+.cy-overview,
+.cy-drill {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+.cy-stage .is-hidden-layer {
+  visibility: hidden;
+  pointer-events: none;
+}
 .cy-drill-head {
   display: flex;
   align-items: center;
@@ -970,6 +1032,7 @@
 }
 .cy-drill-head > .btn-xs {
   min-width: 0;
+  min-height: 24px;
 }
 .cy-drill-meta {
   display: flex;
@@ -1032,7 +1095,7 @@
 /* Inspector enumerated fields use DarkroomSelect, never a native <select> */
 .insp-field .dk-select-btn {
   width: 132px;
-  height: 22px;
+  height: 24px;
   min-width: 0;
   padding: 0 7px;
   border-radius: 5px;

@@ -120,7 +120,7 @@
 }
 
 .workshop-error {
-  color: var(--crit);
+  color: var(--crit-soft);
   overflow-wrap: anywhere;
 }
 

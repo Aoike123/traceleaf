@@ -40,12 +40,17 @@ export const DEFAULT_VIDEO_WORKFLOW: WorkflowRecord = {
   ],
 };
 
+export type VideoRightSheetKind = 'method' | 'model' | 'export' | null;
+
 export interface VideoWorkspaceContextValue {
   activeVideoProjectId: string;
   setActiveVideoProjectId: Dispatch<SetStateAction<string>>;
   activeVideoProjectIdRef: MutableRefObject<string>;
   videoMode: VideoModeTab;
   setVideoMode: Dispatch<SetStateAction<VideoModeTab>>;
+  rightSheet: VideoRightSheetKind;
+  setRightSheet: Dispatch<SetStateAction<VideoRightSheetKind>>;
+  toggleRightSheet: (sheet: Exclude<VideoRightSheetKind, null>) => void;
   videoFocusSelection: VideoFocusSelection | null;
   setVideoFocusSelection: Dispatch<SetStateAction<VideoFocusSelection | null>>;
   pendingInspectorPatch: Record<string, string> | null;
@@ -72,6 +77,10 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
   activeVideoProjectIdRef.current = activeVideoProjectId;
 
   const [videoMode, setVideoMode] = useState<VideoModeTab>(DEFAULT_VIDEO_MODE);
+  const [rightSheet, setRightSheet] = useState<VideoRightSheetKind>(null);
+  const toggleRightSheet = useCallback((sheet: Exclude<VideoRightSheetKind, null>) => {
+    setRightSheet((prev) => (prev === sheet ? null : sheet));
+  }, []);
   const [videoFocusSelection, setVideoFocusSelection] = useState<VideoFocusSelection | null>(null);
   const [pendingInspectorPatch, setPendingInspectorPatch] = useState<Record<string, string> | null>(
     null,
@@ -135,6 +144,9 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
       activeVideoProjectIdRef,
       videoMode,
       setVideoMode,
+      rightSheet,
+      setRightSheet,
+      toggleRightSheet,
       videoFocusSelection,
       setVideoFocusSelection,
       pendingInspectorPatch,
@@ -155,6 +167,8 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
     [
       activeVideoProjectId,
       videoMode,
+      rightSheet,
+      toggleRightSheet,
       videoFocusSelection,
       pendingInspectorPatch,
       clearPendingInspectorPatch,

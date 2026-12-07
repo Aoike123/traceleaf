@@ -1,5 +1,5 @@
 /**
- * D65 `#0A0B0E` 16:9 Optical Monitor Viewport:
+ * D65 Optical Monitor Viewport:
  * Real-time layer compositor (image/video/text/subtitle/sub-composition) with transition
  * interpolation, interactive transform selection box + drag move, safe guides, frame pins,
  * and Space/J/K/L/Arrow playback transport (native DOM/WebAudio compositor).
@@ -18,6 +18,15 @@ import type {
   CompositionLayer,
   LayerTransition,
 } from '../../../contracts/video-studio.ts';
+import {
+  MuteIcon,
+  PauseIcon,
+  PlayIcon,
+  SkipStartIcon,
+  StepBackIcon,
+  StepForwardIcon,
+  VolumeIcon,
+} from '../../../shell/Icons.tsx';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 
 export interface SubtitleCuePreview {
@@ -38,7 +47,7 @@ export interface MonitorViewportProps {
   loop: boolean;
   muted: boolean;
   volume: number;
-  safeGuide: boolean;
+  safeGuide: 'off' | '16:9' | '9:16';
   selectedLayerId: string | null;
   onSeek: (sec: number) => void;
   onTogglePlay: () => void;
@@ -149,6 +158,7 @@ function CompositeLayerStack({
   t,
   playing,
   rate,
+  narrowSubtitle = false,
   depth = 0,
 }: {
   doc: CompositionDocument;
@@ -158,6 +168,7 @@ function CompositeLayerStack({
   t: number;
   playing: boolean;
   rate: number;
+  narrowSubtitle?: boolean;
   depth?: number;
 }) {
   const trackMap = useMemo(() => new Map(doc.tracks.map((tr) => [tr.id, tr])), [doc.tracks]);
@@ -185,7 +196,7 @@ function CompositeLayerStack({
           const activeCue = cues.find((c) => t >= c.start && t <= c.end);
           if (!activeCue) return null;
           return (
-            <div key={layer.id} className="vw-dir-subtitle-bar" style={{ opacity: fx.opacity }}>
+            <div key={layer.id} className={`vw-dir-subtitle-bar${narrowSubtitle ? ' is-narrow' : ''}`} style={{ opacity: fx.opacity }}>
               {activeCue.text}
             </div>
           );
@@ -212,7 +223,7 @@ function CompositeLayerStack({
                   borderRadius: 8,
                   background: 'rgba(10, 11, 14, 0.72)',
                   border: '1px solid rgba(229, 154, 56, 0.45)',
-                  color: '#ECEEEB',
+                  color: 'var(--fg)',
                   fontSize: 'clamp(16px, 3.2cqw, 30px)',
                   fontWeight: 600,
                   letterSpacing: '0.02em',
@@ -430,7 +441,7 @@ export function MonitorViewport({
 
   return (
     <>
-      {/* 16:9 Pure Monitor Stage (#0A0B0E) */}
+      {/* 16:9 Pure Monitor Stage */}
       <div
         className="vw-dir-stage"
         onClick={() => {
@@ -450,13 +461,17 @@ export function MonitorViewport({
             t={t}
             playing={playing}
             rate={rate}
+            narrowSubtitle={safeGuide === '9:16'}
           />
 
-          {safeGuide && (
+          {safeGuide === '16:9' && (
             <>
               <div className="vw-dir-safe-box is-action" title="90% 画面安全区" />
               <div className="vw-dir-safe-box is-title" title="80% 字幕标题安全区" />
             </>
+          )}
+          {safeGuide === '9:16' && (
+            <div className="vw-dir-safe-box is-9-16" title="9:16 竖屏裁切安全框" />
           )}
 
           {selectedLayer &&
@@ -534,19 +549,21 @@ export function MonitorViewport({
         <div className="vw-dir-transport">
           <button
             type="button"
-            className="vw-btn vw-btn-ghost vw-mono"
+            className="vw-btn vw-btn-ghost"
             title="跳回片头"
+            aria-label="跳回片头"
             onClick={() => onSeek(0)}
           >
-            |&lt;
+            <SkipStartIcon size={13} />
           </button>
           <button
             type="button"
-            className="vw-btn vw-btn-ghost vw-mono"
+            className="vw-btn vw-btn-ghost"
             title="后退一帧"
+            aria-label="后退一帧"
             onClick={() => onSeek(Math.max(0, t - 1 / Math.max(1, doc.fps)))}
           >
-            &lt;
+            <StepBackIcon size={13} />
           </button>
           <button
             type="button"
@@ -555,15 +572,16 @@ export function MonitorViewport({
             aria-label={playing ? '暂停' : '播放'}
             onClick={onTogglePlay}
           >
-            {playing ? '❚❚' : '▶'}
+            {playing ? <PauseIcon size={13} /> : <PlayIcon size={13} />}
           </button>
           <button
             type="button"
-            className="vw-btn vw-btn-ghost vw-mono"
+            className="vw-btn vw-btn-ghost"
             title="前进一帧"
+            aria-label="前进一帧"
             onClick={() => onSeek(Math.min(doc.duration, t + 1 / Math.max(1, doc.fps)))}
           >
-            &gt;
+            <StepForwardIcon size={13} />
           </button>
           <button
             type="button"
@@ -587,11 +605,12 @@ export function MonitorViewport({
           </button>
           <button
             type="button"
-            className={`vw-btn vw-btn-ghost${safeGuide ? ' is-active' : ''}`}
-            style={{ color: safeGuide ? 'var(--vw-sel-2)' : undefined }}
+            className={`vw-btn vw-btn-ghost${safeGuide !== 'off' ? ' is-active' : ''}`}
+            style={{ color: safeGuide !== 'off' ? 'var(--vw-sel-2)' : undefined }}
             onClick={onToggleSafeGuide}
+            title="切换 16:9 / 9:16 安全参考框"
           >
-            安全区
+            安全框{safeGuide === 'off' ? '' : ` · ${safeGuide}`}
           </button>
           <button
             type="button"
@@ -606,7 +625,8 @@ export function MonitorViewport({
             onClick={onToggleMute}
             title={muted ? '取消静音' : '静音'}
           >
-            {muted ? '静音' : `${Math.round(volume * 100)}%`}
+            {muted ? <MuteIcon size={13} /> : <VolumeIcon size={13} />}
+            <span>{muted ? '静音' : `${Math.round(volume * 100)}%`}</span>
           </button>
           <input
             type="range"

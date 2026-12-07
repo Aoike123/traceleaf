@@ -141,8 +141,11 @@ export function VoiceStudioEditor({
     if (!c2d) return;
     const w = canvas.width;
     const h = canvas.height;
+    const cs = getComputedStyle(canvas);
+    const monitorColor = cs.getPropertyValue('--surface-monitor').trim() || 'rgb(10, 11, 14)';
+    const activeWaveColor = cs.getPropertyValue('--ok').trim() || 'rgb(56, 163, 157)';
     c2d.clearRect(0, 0, w, h);
-    c2d.fillStyle = '#0A0B0E';
+    c2d.fillStyle = monitorColor;
     c2d.fillRect(0, 0, w, h);
 
     const bars = 64;
@@ -151,7 +154,7 @@ export function VoiceStudioEditor({
       const seed = (i * 17 + (activeSentenceId?.charCodeAt(0) ?? 31)) % 29;
       const amp = 0.2 + (seed / 29) * 0.72;
       const bh = Math.max(4, amp * (h - 12));
-      c2d.fillStyle = i < bars * 0.62 ? '#38A39D' : 'rgba(159, 203, 200, 0.36)';
+      c2d.fillStyle = i < bars * 0.62 ? activeWaveColor : 'rgba(159, 203, 200, 0.36)';
       c2d.fillRect(i * gap + 1, (h - bh) / 2, Math.max(2, gap - 2), bh);
     }
   }, [activeSentenceId, doc?.sentences]);
@@ -400,7 +403,7 @@ export function VoiceStudioEditor({
       )}
 
       {doc && (
-        <div className="vw-voice-ed" style={{ height: 480, borderRadius: 'var(--vw-r-lg)', overflow: 'hidden', border: '1px solid var(--vw-line)' }}>
+        <div className="vw-voice-ed" style={{ height: 480, borderRadius: 'var(--vw-r-lg)', overflow: 'hidden' }}>
           <div className="vw-voice-studio">
             {/* Left 64%: Sentence-by-Sentence Editor */}
             <div className="vw-voice-main">
