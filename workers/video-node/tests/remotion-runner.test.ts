@@ -127,6 +127,13 @@ test('parseRunnerCliArgs & parseRunnerRequest validate CLI modes and input field
   assert.equal(valid.composition_id, 'Main');
 });
 
+const MP4_INPROC_FIXTURE = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x18]),
+  Buffer.from('ftypmp42'),
+  Buffer.from([0x00, 0x00, 0x00, 0x00]),
+  Buffer.from('mp42isom-oneshot-inproc'),
+]);
+
 test('runOneShotExport completes real bundle export via local custom executor fixture (limit=1)', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-inproc-'));
   try {
@@ -142,7 +149,7 @@ test('runOneShotExport completes real bundle export via local custom executor fi
           durationInFrames: 60,
         }),
         renderMedia: async ({ outputLocation }) => {
-          fs.writeFileSync(outputLocation, Buffer.from('ftypmp42-oneshot-inproc'));
+          fs.writeFileSync(outputLocation, MP4_INPROC_FIXTURE);
         },
       }),
     });
@@ -170,7 +177,7 @@ test('runOneShotExport completes real bundle export via local custom executor fi
     assert.equal(res.stats?.completed, 1);
     assert.equal(res.stats?.peak_active, 1);
     assert.ok(res.job.output_path);
-    assert.equal(fs.readFileSync(res.job.output_path, 'utf8'), 'ftypmp42-oneshot-inproc');
+    assert.deepEqual(fs.readFileSync(res.job.output_path), MP4_INPROC_FIXTURE);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -180,6 +187,12 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-cli-ok-'));
   const ws = path.join(tmp, 'ws');
   fs.mkdirSync(ws, { recursive: true });
+  const expectedCliBytes = Buffer.concat([
+    Buffer.from([0, 0, 0, 24]),
+    Buffer.from('ftypmp42'),
+    Buffer.from([0, 0, 0, 0]),
+    Buffer.from('mp42isom-cli-fixture'),
+  ]);
   try {
     createPrebuiltBundleDir(ws, 'dist-bundle');
 
@@ -207,7 +220,8 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
         '            return { id, width: 1920, height: 1080, fps: 30, durationInFrames: 90 };',
         '          }',
         '          export async function renderMedia({ outputLocation }) {',
-        "            fs.writeFileSync(outputLocation, 'ftypmp42-cli-fixture');",
+        "            const hdr = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypmp42'), Buffer.from([0,0,0,0]), Buffer.from('mp42isom-cli-fixture')]);",
+        '            fs.writeFileSync(outputLocation, hdr);',
         '          }',
         '        `,',
         '      };',
@@ -238,9 +252,9 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
     assert.equal(parsed.job?.status, 'completed');
     assert.equal(parsed.stats?.limit, 1);
     assert.equal(parsed.stats?.completed, 1);
-    assert.equal(
-      fs.readFileSync(path.join(ws, 'exports', 'cli-final.mp4'), 'utf8'),
-      'ftypmp42-cli-fixture',
+    assert.deepEqual(
+      fs.readFileSync(path.join(ws, 'exports', 'cli-final.mp4')),
+      expectedCliBytes,
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
