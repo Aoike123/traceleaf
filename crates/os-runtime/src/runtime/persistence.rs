@@ -1,10 +1,17 @@
-use super::*;
+use super::{
+    thread_cache::{Node, Thread},
+    turn::{Job, Turn},
+};
+use crate::{
+    CanonicalMessage, CreateThreadSpec, RuntimeError, TurnFinishStatus, error, now_ms,
+    redaction::Redactor,
+};
 use os_db::{
-    DbError,
+    DbError, OsDb,
     rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params},
 };
 use serde_json::json;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,28 +33,6 @@ struct StoredMessage {
 }
 
 pub(super) const MAX_CACHED_TURN_OUTCOMES: usize = 256;
-
-impl Thread {
-    // Callers restore the selected branch newest first, then fill in detached interruptions.
-    fn restore_outcome(&mut self, turn: String, status: TurnFinishStatus, failure: Option<String>) {
-        let Entry::Vacant(entry) = self.turn_statuses.entry(turn.clone()) else {
-            return;
-        };
-        self.last_turn
-            .get_or_insert_with(|| (turn.clone(), status.clone()));
-        entry.insert(status);
-        self.turn_order.push_back(turn.clone());
-        if let Some(reason) = failure {
-            self.failures.insert(turn, reason);
-        }
-        while self.turn_order.len() > MAX_CACHED_TURN_OUTCOMES {
-            if let Some(oldest) = self.turn_order.pop_front() {
-                self.turn_statuses.remove(&oldest);
-                self.failures.remove(&oldest);
-            }
-        }
-    }
-}
 
 // Only the first load of a thread in this runtime may interrupt its admitted turns.
 // Recovery and the history exposed to callers use one SQLite snapshot.
@@ -333,15 +318,15 @@ pub(super) async fn mark_running(db: &OsDb, user_id: String) -> Result<(), Runti
 }
 
 pub(super) struct FinishedTurn {
-    pub user_node_index: usize,
-    pub user: CanonicalMessage,
-    pub assistant: Node,
-    pub status: TurnFinishStatus,
-    pub failure: Option<String>,
+    pub(super) user_node_index: usize,
+    pub(super) user: CanonicalMessage,
+    pub(super) assistant: Node,
+    pub(super) status: TurnFinishStatus,
+    pub(super) failure: Option<String>,
 }
 
 impl FinishedTurn {
-    pub async fn persist(
+    pub(super) async fn persist(
         &self,
         db: &OsDb,
         thread: &Thread,
@@ -349,7 +334,11 @@ impl FinishedTurn {
         late: Option<&Job>,
     ) -> Result<(), RuntimeError> {
         let tid = turn.ctx.thread_id.clone();
-        let user_id = thread.nodes[self.user_node_index].id.clone();
+        let user_id = thread
+            .nodes
+            .get(self.user_node_index)
+            .map(|node| node.id.clone())
+            .ok_or_else(|| error("missing admitted user node"))?;
         let CanonicalMessage::User {
             text: user_text, ..
         } = &self.user
@@ -420,7 +409,9 @@ impl FinishedTurn {
                 if changed != 1 {
                     return Err(DbError::Conflict("queued turn parent changed".into()));
                 }
-                tail = leaf.as_deref().expect("queued user node");
+                tail = leaf
+                    .as_deref()
+                    .ok_or_else(|| DbError::Conflict("missing queued user node leaf".into()))?;
             }
             if late_payload.is_some() || !queue.is_empty() {
                 thread_status = "running";

@@ -43,9 +43,15 @@ impl CanonicalTranscript {
             redactor.message(message);
         }
         let mut value = serde_json::to_value(safe).map_err(error)?;
-        for message in value["messages"].as_array_mut().unwrap() {
+        let messages = value
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| error("canonical transcript missing messages array"))?;
+        for message in messages {
             // Signed provider blocks are replayable only on their original wire protocol.
-            message.as_object_mut().unwrap().remove("native");
+            if let Some(obj) = message.as_object_mut() {
+                obj.remove("native");
+            }
         }
         Ok(value)
     }
@@ -153,8 +159,10 @@ fn tool_schema(p: &LlmProtocol, t: &ToolDef) -> Value {
     }
 }
 fn grouped(out: &mut Vec<Value>, role: &str, key: &str, parts: Vec<Value>) {
-    if let Some(last) = out.last_mut().filter(|m| m["role"] == role) {
-        last[key].as_array_mut().unwrap().extend(parts);
+    if let Some(last) = out.last_mut().filter(|m| m["role"] == role)
+        && let Some(arr) = last.get_mut(key).and_then(Value::as_array_mut)
+    {
+        arr.extend(parts);
     } else {
         out.push(json!({"role":role,(key):parts}));
     }

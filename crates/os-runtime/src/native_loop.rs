@@ -68,12 +68,17 @@ pub(crate) async fn call_tool_cancellable(
         result = &mut running => result.map_err(error),
         _ = cancel.cancelled() => {
             // A blocking writer can outlive its Rust future. Keep polling it, and keep
-            // the leases heartbeating, even if the cancellation hook itself fails.
+            // the leases heartbeating, even if the cancellation hook itself fails or panics.
             let hook = std::panic::AssertUnwindSafe(studio.cancel_tool(ctx, &call.call_id));
-            let (cancelled, result) = tokio::join!(hook.catch_unwind(), running);
-            cancelled.map_err(|_| error("studio cancellation panicked"))?.map_err(error)?;
+            let running = std::panic::AssertUnwindSafe(running);
+            let (cancelled, result) = tokio::join!(hook.catch_unwind(), running.catch_unwind());
+            cancelled
+                .map_err(|payload| crate::runtime::format_panic_error("studio cancellation panicked", payload))?
+                .map_err(error)?;
             // A write may already have committed or released its workspace before cancellation.
-            result.map_err(error)
+            result
+                .map_err(|payload| crate::runtime::format_panic_error("studio tool panicked during cancellation", payload))?
+                .map_err(error)
         }
     }
 }
@@ -91,14 +96,14 @@ struct TimedStream {
     duration: Option<Duration>,
 }
 pub(crate) struct NativeRunRequest<'a> {
-    pub turn: &'a mut Turn,
-    pub studio: &'a dyn StudioPlugin,
-    pub lease_manager: &'a Arc<dyn os_governance::LeaseManager>,
-    pub history: &'a mut CanonicalTranscript,
-    pub pool_id: &'a str,
-    pub model: &'a str,
-    pub effort: Option<&'a str>,
-    pub auto_substitute: bool,
+    pub(crate) turn: &'a mut Turn,
+    pub(crate) studio: &'a dyn StudioPlugin,
+    pub(crate) lease_manager: &'a Arc<dyn os_governance::LeaseManager>,
+    pub(crate) history: &'a mut CanonicalTranscript,
+    pub(crate) pool_id: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) effort: Option<&'a str>,
+    pub(crate) auto_substitute: bool,
 }
 
 impl NativeLoopDriver {
@@ -271,9 +276,14 @@ impl NativeLoopDriver {
                     Err(WireError::Http {
                         status,
                         retry_after_ms,
-                    }) if outcome(status, retry_after_ms).is_some() => {
-                        self.pool
-                            .report(&endpoint_id, outcome(status, retry_after_ms).unwrap());
+                    }) => {
+                        let Some(endpoint_outcome) = outcome(status, retry_after_ms) else {
+                            return Err(error(WireError::Http {
+                                status,
+                                retry_after_ms,
+                            }));
+                        };
+                        self.pool.report(&endpoint_id, endpoint_outcome);
                         if !auto_substitute {
                             return Err(error(format!(
                                 "HTTP {status}: automatic substitution disabled"
@@ -341,11 +351,11 @@ async fn run_tools(
         definitions.entry(def.name.as_str()).or_insert(def);
     }
     let mut wrote = false;
-    let mut panicked = false;
+    let mut panic_error: Option<RuntimeError> = None;
     for call in calls {
         let begin = Instant::now();
         turn.tool_started(&call);
-        let result = if panicked {
+        let result = if panic_error.is_some() {
             Err(error("tool skipped after a studio panic"))
         } else {
             let invoke = invoke_tool(
@@ -359,9 +369,11 @@ async fn run_tools(
             std::panic::AssertUnwindSafe(invoke)
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| {
-                    panicked = true;
-                    Err(error("studio tool panicked"))
+                .unwrap_or_else(|payload| {
+                    let err = crate::runtime::format_panic_error("studio tool panicked", payload);
+                    let redacted = error(turn.redactor.text(&err.to_string()));
+                    panic_error = Some(error(redacted.to_string()));
+                    Err(redacted)
                 })
         };
         if let Some(binding) = &turn.workspace
@@ -381,8 +393,8 @@ async fn run_tools(
             result: turn.redactor.result(r),
         });
     }
-    if panicked {
-        Err(error("studio tool panicked"))
+    if let Some(err) = panic_error {
+        Err(err)
     } else {
         Ok(wrote)
     }

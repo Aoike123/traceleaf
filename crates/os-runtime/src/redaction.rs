@@ -6,7 +6,7 @@ use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Default)]
-pub(crate) struct Redactor(pub Vec<Zeroizing<String>>);
+pub(crate) struct Redactor(pub(crate) Vec<Zeroizing<String>>);
 
 // Responses summaries and Gemini parts can split one channel across several
 // native blocks, even when the provider sends only a final item.

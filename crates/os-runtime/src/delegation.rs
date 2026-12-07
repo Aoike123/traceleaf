@@ -116,8 +116,7 @@ impl OrchestratedStudioPlugin {
         runtime: &AgentRuntimeImpl,
         ctx: &StudioSessionCtx,
         args: &Value,
-        subscribe_before_send: bool,
-    ) -> Result<(String, String, Option<broadcast::Receiver<RuntimeEvent>>), StudioError> {
+    ) -> Result<(String, String), StudioError> {
         let role_id = required_trimmed_str(args, "role_id")?;
         let prompt = required_nonempty_str(args, "prompt")?;
         let studio_id = optional_trimmed_str(args, "studio_id")?;
@@ -151,7 +150,6 @@ impl OrchestratedStudioPlugin {
             .await
             .map_err(|e| StudioError::Message(e.to_string()))?;
 
-        let rx = subscribe_before_send.then(|| runtime.subscribe());
         let turn_id = runtime
             .send_turn(
                 &child.thread_id,
@@ -164,7 +162,7 @@ impl OrchestratedStudioPlugin {
             .await
             .map_err(|e| StudioError::Message(e.to_string()))?;
 
-        Ok((child.thread_id, turn_id, rx))
+        Ok((child.thread_id, turn_id))
     }
 
     async fn delegate_sync(
@@ -174,9 +172,8 @@ impl OrchestratedStudioPlugin {
         args: &Value,
     ) -> Result<ToolResult, StudioError> {
         let timeout_ms = optional_timeout_ms(args)?;
-        let (child_thread_id, turn_id, rx) =
-            self.spawn_child_turn(runtime, ctx, args, true).await?;
-        let mut rx = rx.expect("subscribed before send_turn");
+        let mut rx = runtime.subscribe();
+        let (child_thread_id, turn_id) = self.spawn_child_turn(runtime, ctx, args).await?;
         await_turn_result(
             runtime,
             &mut rx,
@@ -194,8 +191,7 @@ impl OrchestratedStudioPlugin {
         ctx: &StudioSessionCtx,
         args: &Value,
     ) -> Result<ToolResult, StudioError> {
-        let (child_thread_id, turn_id, _) =
-            self.spawn_child_turn(runtime, ctx, args, false).await?;
+        let (child_thread_id, turn_id) = self.spawn_child_turn(runtime, ctx, args).await?;
         Ok(ToolResult {
             ok: true,
             content: vec![json!({
@@ -429,13 +425,15 @@ fn delegation_tool_defs() -> Vec<ToolDef> {
     };
 
     let mut sync_props = target_properties();
-    sync_props.as_object_mut().unwrap().insert(
-        "timeout_ms".into(),
-        json!({
-            "type": "integer",
-            "description": "Optional wait timeout in milliseconds (defaults to 300000)."
-        }),
-    );
+    if let Some(obj) = sync_props.as_object_mut() {
+        obj.insert(
+            "timeout_ms".into(),
+            json!({
+                "type": "integer",
+                "description": "Optional wait timeout in milliseconds (defaults to 300000)."
+            }),
+        );
+    }
 
     vec![
         ToolDef {

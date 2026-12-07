@@ -854,3 +854,94 @@ async fn truncated_native_streams_persist_reported_usage_without_executing_tools
         assert_eq!(f.studio.calls.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn panicking_tool_during_cancellation_recovers_structured_error_and_releases_leases() {
+    struct PanicOnCancelStudio {
+        started: Arc<tokio::sync::Notify>,
+        cancelled: CancellationToken,
+    }
+    #[async_trait]
+    impl StudioPlugin for PanicOnCancelStudio {
+        fn manifest(&self) -> StudioManifest {
+            StudioManifest {
+                id: "studio".into(),
+                label: String::new(),
+                icon: String::new(),
+                concurrency_mode: ConcurrencyMode::ResourceLease,
+                cost_unit_label: None,
+            }
+        }
+        async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+            Ok(vec![tool("write")])
+        }
+        async fn call_tool(
+            &self,
+            _: &StudioSessionCtx,
+            _: ToolCall,
+        ) -> Result<ToolResult, StudioError> {
+            self.started.notify_waiters();
+            self.cancelled.cancelled().await;
+            panic!("secret-leak-token tool panicked after cancel");
+        }
+        async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+            self.cancelled.cancel();
+            Ok(())
+        }
+        async fn render_context(
+            &self,
+            _: &StudioSessionCtx,
+        ) -> Result<StudioContextBlock, StudioError> {
+            Ok(StudioContextBlock {
+                guide: "g".into(),
+                state: "s".into(),
+                state_hash: "h".into(),
+            })
+        }
+        fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+            vec!["resource:a".into()]
+        }
+        async fn verify_edits(
+            &self,
+            _: &StudioSessionCtx,
+            _: &[String],
+        ) -> Result<Vec<String>, StudioError> {
+            Ok(vec![])
+        }
+        async fn prepare_workspace(
+            &self,
+            _: PrepareWorkspaceReq,
+        ) -> Result<WorkspaceHandle, StudioError> {
+            unreachable!()
+        }
+        async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+    }
+
+    let leases = Arc::new(Leases::default());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let studio = Arc::new(PanicOnCancelStudio {
+        started: started.clone(),
+        cancelled: CancellationToken::new(),
+    });
+    let f = Fixture::configured(vec![Ok(tool_stream())], false, |cfg, cli, _| {
+        cfg.studios.insert("studio".into(), studio);
+        cfg.redaction_secrets
+            .push(zeroize::Zeroizing::new("secret-leak-token".into()));
+        cli.leases = leases.clone();
+    });
+    let tid = f.thread(native()).await;
+    let mut rx = f.rt.subscribe();
+    let notified = started.notified();
+    let turn = f.rt.send_turn(&tid, input("write")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), notified)
+        .await
+        .expect("tool started");
+    f.rt.cancel(&tid).await.unwrap();
+    assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Cancelled);
+    assert!(leases.held.lock().unwrap().is_empty());
+    let transcript = f.rt.transcript(&tid).unwrap();
+    let rendered = serde_json::to_string(&transcript).unwrap();
+    assert!(!rendered.contains("secret-leak-token"));
+}

@@ -117,25 +117,25 @@ fn attribute(
     };
     let (messages, system) = fields(c.protocol);
     let mut body = c.request.clone();
-    body.as_object_mut().unwrap().remove("tools");
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("tools");
+    }
     let tools_schema = take(&body);
-    body[messages]
-        .as_array_mut()
-        .unwrap()
-        .retain_mut(|m| remove_results(c.protocol, m));
+    if let Some(arr) = body[messages].as_array_mut() {
+        arr.retain_mut(|m| remove_results(c.protocol, m));
+    }
     let tool_results = take(&body);
-    body[messages]
-        .as_array_mut()
-        .unwrap()
-        .retain(|m| *c.protocol == LlmProtocol::OpenaiCompletions && m["role"] == "system");
+    if let Some(arr) = body[messages].as_array_mut() {
+        arr.retain(|m| *c.protocol == LlmProtocol::OpenaiCompletions && m["role"] == "system");
+    }
     let chat_history = take(&body);
     let parts = c.sections.parts();
     let mut sections = [0; 5];
     for i in (1..parts.len()).rev() {
-        if !parts[i].is_empty() {
-            *body
-                .pointer_mut(system)
-                .expect("system block built by wire adapter") = Value::String(join(&parts[..i]));
+        if !parts[i].is_empty()
+            && let Some(slot) = body.pointer_mut(system)
+        {
+            *slot = Value::String(join(&parts[..i]));
             sections[i] = take(&body);
         }
     }
