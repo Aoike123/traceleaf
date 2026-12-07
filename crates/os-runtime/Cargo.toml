@@ -24,3 +24,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 studio-code = { path = "../studio-code" }
+tokio = { workspace = true, features = ["test-util"] }

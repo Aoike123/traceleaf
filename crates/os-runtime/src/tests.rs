@@ -107,6 +107,8 @@ struct Studio {
     panic_next_render: std::sync::atomic::AtomicBool,
     panic_next_tool: std::sync::atomic::AtomicBool,
     block_tool: std::sync::atomic::AtomicBool,
+    tool_cancelled: CancellationToken,
+    finish_cancelled_tool: Option<Arc<Semaphore>>,
     worktree: Option<std::path::PathBuf>,
     preparations: AtomicUsize,
 }
@@ -138,7 +140,11 @@ impl StudioPlugin for Studio {
             panic!("test tool panic");
         }
         if self.block_tool.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+            self.tool_cancelled.cancelled().await;
+            if let Some(finish) = &self.finish_cancelled_tool {
+                finish.acquire().await.unwrap().forget();
+            }
+            return Err(StudioError::Message("tool cancelled".into()));
         }
         let mut r = result();
         r.workspace_released = call.arguments["release"] == true;
@@ -154,6 +160,10 @@ impl StudioPlugin for Studio {
             r.wrote_targets.clear();
         }
         Ok(r)
+    }
+    async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+        self.tool_cancelled.cancel();
+        Ok(())
     }
     async fn render_context(
         &self,
@@ -204,6 +214,7 @@ impl StudioPlugin for Studio {
 struct Leases {
     held: Mutex<HashSet<String>>,
     deny: std::sync::atomic::AtomicBool,
+    on_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 #[async_trait]
 impl LeaseManager for Leases {
@@ -231,6 +242,9 @@ impl LeaseManager for Leases {
         Ok(())
     }
     async fn release(&self, k: &str, _: &str) -> Result<(), OsError> {
+        if let Some(check) = self.on_release.lock().unwrap().take() {
+            check();
+        }
         self.held.lock().unwrap().remove(k);
         Ok(())
     }

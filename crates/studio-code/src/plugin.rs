@@ -6,8 +6,9 @@ use os_studio_sdk::{
     StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult, WorkspaceHandle,
 };
 use serde_json::{Value, json};
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::attention::AttentionPort;
 use crate::diff::{DiffEngine, DiffOptions, MergeState};
@@ -15,7 +16,7 @@ use crate::error::{CodeError, CodeResult};
 use crate::git::GitRunner;
 use crate::hash::StableHasher;
 use crate::path_guard::{assert_within_root, to_posix};
-use crate::pty::{CommandPtyRunner, PtyBackend};
+use crate::pty::{CommandPtyRunner, PtyBackend, PtyCancellation};
 use crate::tools;
 use crate::worktree::{WorktreeConfig, WorktreeRecord, WorktreeSupervisor};
 
@@ -37,6 +38,39 @@ async fn run_blocking<T: Send + 'static>(
 pub struct CodeStudio {
     supervisor: Arc<WorktreeSupervisor>,
     pty: Arc<dyn PtyBackend>,
+    shells: ShellCalls,
+}
+
+type ShellCalls = Arc<Mutex<HashMap<(String, String), Arc<PtyCancellation>>>>;
+
+struct ShellCall {
+    calls: ShellCalls,
+    key: (String, String),
+    cancel: Arc<PtyCancellation>,
+}
+
+impl ShellCall {
+    fn register(calls: &ShellCalls, key: (String, String)) -> Result<Self, StudioError> {
+        let mut live = calls.lock().unwrap();
+        let Entry::Vacant(entry) = live.entry(key.clone()) else {
+            return Err(StudioError::Validation(
+                "shell call ID is already running".into(),
+            ));
+        };
+        let cancel = Arc::new(PtyCancellation::default());
+        entry.insert(cancel.clone());
+        Ok(Self {
+            calls: calls.clone(),
+            key,
+            cancel,
+        })
+    }
+}
+
+impl Drop for ShellCall {
+    fn drop(&mut self) {
+        self.calls.lock().unwrap().remove(&self.key);
+    }
 }
 
 impl std::fmt::Debug for CodeStudio {
@@ -60,6 +94,7 @@ impl CodeStudio {
         Self {
             supervisor: Arc::new(WorktreeSupervisor::default()),
             pty: Arc::new(CommandPtyRunner::new()),
+            shells: Default::default(),
         }
     }
 
@@ -68,6 +103,7 @@ impl CodeStudio {
         Self {
             supervisor: Arc::new(WorktreeSupervisor::new(git, config)),
             pty: Arc::new(CommandPtyRunner::new()),
+            shells: Default::default(),
         }
     }
 
@@ -113,7 +149,12 @@ impl CodeStudio {
         self.supervisor.diff()
     }
 
-    fn dispatch(&self, ctx: &StudioSessionCtx, call: &ToolCall) -> CodeResult<ToolResult> {
+    fn dispatch(
+        &self,
+        ctx: &StudioSessionCtx,
+        call: &ToolCall,
+        shell: Option<&ShellCall>,
+    ) -> CodeResult<ToolResult> {
         let cwd = if matches!(
             call.name.as_str(),
             "code_edit" | "code_write" | "code_revert" | "code_shell"
@@ -130,7 +171,9 @@ impl CodeStudio {
             "code_read" => self.call_read(&cwd, args),
             "code_edit" => self.call_edit(&cwd, args),
             "code_write" => self.call_write(&cwd, args),
-            "code_shell" => self.call_shell(&cwd, args),
+            "code_shell" => {
+                self.call_shell(&cwd, args, &shell.expect("registered shell call").cancel)
+            }
             "code_revert" => self.call_revert(ctx, &cwd, args),
             "code_diff" => self.call_diff(ctx, &cwd, args),
             "code_worktree" => self.call_worktree(ctx, args),
@@ -184,7 +227,12 @@ impl CodeStudio {
         })
     }
 
-    fn call_shell(&self, cwd: &Path, args: &Value) -> CodeResult<ToolResult> {
+    fn call_shell(
+        &self,
+        cwd: &Path,
+        args: &Value,
+        cancel: &PtyCancellation,
+    ) -> CodeResult<ToolResult> {
         let command = tools::arg_str(args, "command")?;
         let run_cwd = match tools::arg_str_opt(args, "cwd") {
             Some(rel) => tools::guarded_path(cwd, &rel)?,
@@ -192,7 +240,7 @@ impl CodeStudio {
         };
         crate::pty::ensure_cwd(&run_cwd)?;
         let spec = tools::shell_spec(&run_cwd, &command, tools::arg_u64(args, "timeout_secs"))?;
-        let out = self.pty.run(&spec)?;
+        let out = self.pty.run_cancellable(&spec, cancel)?;
         let ok = out.ok;
         let mut content = out.to_json();
         content["command"] = Value::String(command);
@@ -476,7 +524,15 @@ impl StudioPlugin for CodeStudio {
         let this = self.clone();
         let ctx = ctx.clone();
         let tool_name = call.name.clone();
-        let outcome = run_blocking("code tool task", move || this.dispatch(&ctx, &call)).await?;
+        let shell = (call.name == "code_shell")
+            .then(|| {
+                ShellCall::register(&self.shells, (ctx.thread_id.clone(), call.call_id.clone()))
+            })
+            .transpose()?;
+        let outcome = run_blocking("code tool task", move || {
+            this.dispatch(&ctx, &call, shell.as_ref())
+        })
+        .await?;
         match outcome {
             Ok(result) => Ok(result),
             Err(err)
@@ -498,6 +554,15 @@ impl StudioPlugin for CodeStudio {
                 workspace_released: false,
             }),
         }
+    }
+
+    async fn cancel_tool(&self, ctx: &StudioSessionCtx, call_id: &str) -> Result<(), StudioError> {
+        let key = (ctx.thread_id.clone(), call_id.to_owned());
+        let call = self.shells.lock().unwrap().get(&key).cloned();
+        if let Some(call) = call {
+            call.cancel();
+        }
+        Ok(())
     }
 
     async fn render_context(
@@ -649,6 +714,33 @@ mod tests {
         assert_eq!(CodeStudio::new().pty_backend_id(), "command-pipes");
     }
 
+    #[tokio::test]
+    async fn pending_shell_cancellation_is_scoped_to_the_thread_and_call() {
+        let studio = CodeStudio::new();
+        let ctx = ctx();
+        let key = (ctx.thread_id.clone(), "shared".to_owned());
+        let first = ShellCall::register(&studio.shells, key.clone()).unwrap();
+        let sibling =
+            ShellCall::register(&studio.shells, (ctx.thread_id.clone(), "other".into())).unwrap();
+        let other_thread =
+            ShellCall::register(&studio.shells, ("other".into(), "shared".into())).unwrap();
+        studio.cancel_tool(&ctx, "shared").await.unwrap();
+        let spec = crate::pty::PtySpawnSpec::new("unused", ctx.root_path);
+        let err = studio
+            .pty
+            .run_cancellable(&spec, &first.cancel)
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        sibling.cancel.check().unwrap();
+        other_thread.cancel.check().unwrap();
+        drop(first);
+        ShellCall::register(&studio.shells, key)
+            .unwrap()
+            .cancel
+            .check()
+            .unwrap();
+    }
+
     #[test]
     fn lease_keys_delegate_to_tools() {
         let studio = CodeStudio::new();
@@ -674,7 +766,7 @@ mod tests {
             name: "code_nope".into(),
             arguments: json!({}),
         };
-        let err = studio.dispatch(&ctx(), &call).unwrap_err();
+        let err = studio.dispatch(&ctx(), &call, None).unwrap_err();
         assert_eq!(err.kind(), "invalid_argument");
     }
 
