@@ -17,6 +17,7 @@ import {
   launchPlaybookRun,
   listAccounts,
   listAttentionQueue,
+  listCliDriverPresets,
   listRoleProfiles,
   listUnifiedMethods,
   setRunTier,
@@ -73,6 +74,7 @@ export function App() {
   const methods = useBridgeQuery(listUnifiedMethods, operationsRevision);
   const accounts = useBridgeQuery(listAccounts, operationsRevision);
   const profiles = useBridgeQuery(listRoleProfiles);
+  const cliPresets = useBridgeQuery(listCliDriverPresets);
   const readPending = useCallback(() => listAttentionQueue(false), []);
   const pending = useBridgeQuery(readPending, operationsRevision);
   const [tauriThreads, setTauriThreads] = useState<ThreadSummary[] | null>(null);
@@ -190,6 +192,7 @@ export function App() {
     handleSimulateCooldown,
     handleChangeStrategy,
     handleAddEndpoint,
+    handleAddCliEndpoint,
   } = useWorkbenchActions({
     bridge,
     state,
@@ -412,6 +415,7 @@ export function App() {
           currentVersion={derived.currentVersion}
           bindingsData={derived.bindings.data}
           poolOptions={derived.poolOptions}
+          cliPresets={cliPresets.data}
           cleanedIds={cleanedIds}
           setCleanedIds={setCleanedIds}
           cacheBytes={derived.cacheBytes}
@@ -430,6 +434,7 @@ export function App() {
           onSimulateCooldown={handleSimulateCooldown}
           onChangeStrategy={handleChangeStrategy}
           onAddEndpoint={handleAddEndpoint}
+          onAddCliEndpoint={handleAddCliEndpoint}
           onChangeTheme={setTheme}
         />
 

@@ -18,9 +18,12 @@ import {
   resolveAttentionItem,
   sendTurn,
   setRoleRoute,
+  togglePoolEndpoint,
+  upsertPoolEndpoint,
   type RuntimeBridgeInfo,
   type TelemetryOverview,
   type ThreadSummary,
+  type UpsertPoolEndpointRequest,
   type WorkspaceSummary,
 } from '../lib/bridge.ts';
 import type { PreviewAppState } from '../lib/preview-data.ts';
@@ -320,12 +323,40 @@ export function useWorkbenchActions({
   };
 
   const handleToggleEndpoint = (id: string) => {
+    const target = state.endpoints.find((ep: PoolEndpoint) => ep.id === id);
+    if (!target) return;
+    const nextEnabled = !target.enabled;
+
     setState((prev) => ({
       ...prev,
       endpoints: prev.endpoints.map((ep: PoolEndpoint) =>
-        ep.id === id ? { ...ep, enabled: !ep.enabled } : ep,
+        ep.id === id ? { ...ep, enabled: nextEnabled } : ep,
       ),
     }));
+
+    if (bridge.mode === 'tauri') {
+      void togglePoolEndpoint(id, nextEnabled, () => ({ ...target, enabled: nextEnabled }))
+        .then((saved) => {
+          setState((prev) => ({
+            ...prev,
+            endpoints: prev.endpoints.map((ep: PoolEndpoint) =>
+              ep.id === saved.id ? saved : ep,
+            ),
+          }));
+        })
+        .catch((err) => {
+          setState((prev) => ({
+            ...prev,
+            endpoints: prev.endpoints.map((ep: PoolEndpoint) =>
+              ep.id === id ? { ...ep, enabled: target.enabled } : ep,
+            ),
+          }));
+          pushMessage(
+            'ceo',
+            `切换端点 ${id} 状态失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    }
   };
 
   const handleSimulateCooldown = (id: string) => {
@@ -375,6 +406,29 @@ export function useWorkbenchActions({
     }));
   };
 
+  const handleAddCliEndpoint = async (request: UpsertPoolEndpointRequest) => {
+    try {
+      const saved = await upsertPoolEndpoint(request);
+      setState((prev) => {
+        const exists = prev.endpoints.some((ep: PoolEndpoint) => ep.id === saved.id);
+        return {
+          ...prev,
+          endpoints: exists
+            ? prev.endpoints.map((ep: PoolEndpoint) => (ep.id === saved.id ? saved : ep))
+            : [...prev.endpoints, saved],
+          poolStrategies: prev.poolStrategies[saved.pool_id]
+            ? prev.poolStrategies
+            : { ...prev.poolStrategies, [saved.pool_id]: 'sticky_priority' },
+        };
+      });
+    } catch (err) {
+      pushMessage(
+        'ceo',
+        `注册 CLI 驱动 ${request.pool_id} 失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
   return {
     pushMessage,
     handleCeoSend,
@@ -385,5 +439,6 @@ export function useWorkbenchActions({
     handleSimulateCooldown,
     handleChangeStrategy,
     handleAddEndpoint,
+    handleAddCliEndpoint,
   };
 }

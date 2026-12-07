@@ -4,12 +4,18 @@ use std::sync::Arc;
 
 use os_core::OsError;
 use os_db::OsDb;
-use os_governance::{AttentionItem, SqliteLeaseManager};
-use os_pool::{CodexAccount, CodexAccountRegistry, EndpointKind, ManagedPoolRouter, PoolEndpoint};
+use os_governance::{AttentionItem, SqliteLeaseManager, SqliteRoleRouteTable};
+use os_pool::{
+    CliAuthMode, CliBackend, CodexAccount, CodexAccountRegistry, EndpointKind, ManagedPoolRouter,
+    PoolEndpoint, PoolEndpointStore,
+};
 use os_runtime::cli_orchestrator::{CliOrchestrator, ProcessCliLauncher};
 use os_runtime::native_loop::{ByteEstimator, NativeLoopDriver};
 use os_runtime::wire::{ReqwestWireTransport, WireTransport};
-use os_runtime::{AgentRuntimeImpl, DeltaChannel, RuntimeConfig, RuntimeEvent, TurnFinishStatus};
+use os_runtime::{
+    AgentRuntimeImpl, DelegationPolicy, DelegationResolveReq, DelegationResolver, DelegationTarget,
+    DeltaChannel, ExecutionTrack, RuntimeConfig, RuntimeError, RuntimeEvent, TurnFinishStatus,
+};
 use os_studio_sdk::{StudioError, StudioPlugin};
 use os_telemetry::{
     LlmCallTelemetry, MediaJobTelemetry, QuotaWindow, SqliteTelemetryStore, TelemetryStore,
@@ -27,21 +33,109 @@ use crate::state::AppState;
 pub(crate) fn cli_accounts(endpoints: &[PoolEndpoint]) -> Arc<CodexAccountRegistry> {
     let accounts = CodexAccountRegistry::new();
     for ep in endpoints.iter().filter(|ep| ep.enabled) {
-        if let EndpointKind::CliOAuth {
-            account_id,
-            isolated_home,
-            ..
-        } = &ep.endpoint_kind
-            && !accounts.contains(account_id)
-        {
-            let account = CodexAccount::new(account_id, isolated_home)
-                .with_credential_ref(&ep.credential_ref);
-            if let Err(e) = accounts.register_account(account) {
-                eprintln!("CLI account {account_id} unavailable: {e}");
+        match &ep.endpoint_kind {
+            EndpointKind::CliOAuth {
+                account_id,
+                isolated_home,
+                ..
+            } => {
+                if !accounts.contains(account_id) {
+                    let account = CodexAccount::new(account_id, isolated_home)
+                        .with_credential_ref(&ep.credential_ref);
+                    if let Err(e) = accounts.register_account(account) {
+                        eprintln!("CLI account {account_id} unavailable: {e}");
+                    }
+                }
             }
+            EndpointKind::CliDriver {
+                auth_mode: CliAuthMode::IsolatedHome,
+                isolated_home: Some(isolated_home),
+                account_id,
+                ..
+            } => {
+                let acct_id = account_id.as_deref().unwrap_or(&ep.id);
+                if !accounts.contains(acct_id) {
+                    let account = CodexAccount::new(acct_id, isolated_home)
+                        .with_credential_ref(&ep.credential_ref);
+                    if let Err(e) = accounts.register_account(account) {
+                        eprintln!("CLI account {acct_id} unavailable: {e}");
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Arc::new(accounts)
+}
+
+struct DesktopDelegationResolver {
+    db: OsDb,
+}
+
+#[async_trait::async_trait]
+impl DelegationResolver for DesktopDelegationResolver {
+    async fn resolve(&self, req: &DelegationResolveReq) -> Result<DelegationTarget, RuntimeError> {
+        let pool_candidates = if let Some(pool_id) = &req.pool_id {
+            vec![pool_id.clone()]
+        } else {
+            let route = SqliteRoleRouteTable::new(self.db.clone())
+                .get(&req.role_id, &req.studio_id)
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?
+                .ok_or_else(|| {
+                    RuntimeError::Internal(format!(
+                        "no role_route configured for role `{}` in studio `{}`",
+                        req.role_id, req.studio_id
+                    ))
+                })?;
+            let mut pools = vec![route.primary_pool_id];
+            pools.extend(route.fallback_pool_ids);
+            pools
+        };
+
+        for pool_id in &pool_candidates {
+            let mut endpoints = PoolEndpointStore::load_pool(&self.db, pool_id)
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            endpoints.retain(|ep| ep.enabled);
+            endpoints.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
+            if let Some(ep) = endpoints.first() {
+                if let Some(driver) = ep.endpoint_kind.resolve_cli_driver() {
+                    return Ok(DelegationTarget {
+                        studio_id: req.studio_id.clone(),
+                        workspace_id: req.workspace_id.clone(),
+                        role_id: req.role_id.clone(),
+                        track: ExecutionTrack::ExternalCli {
+                            backend: CliBackend::from_driver_id(&driver.driver_id),
+                            pool_id: pool_id.clone(),
+                            model: req.model.clone().or_else(|| ep.models.first().cloned()),
+                            reasoning_effort: req.reasoning_effort.clone(),
+                        },
+                    });
+                }
+                if matches!(ep.endpoint_kind, EndpointKind::LlmApi { .. }) {
+                    return Ok(DelegationTarget {
+                        studio_id: req.studio_id.clone(),
+                        workspace_id: req.workspace_id.clone(),
+                        role_id: req.role_id.clone(),
+                        track: ExecutionTrack::Native {
+                            pool_id: pool_id.clone(),
+                            model: req
+                                .model
+                                .clone()
+                                .or_else(|| ep.models.first().cloned())
+                                .unwrap_or_else(|| "gpt-5.4".to_string()),
+                            reasoning_effort: req.reasoning_effort.clone(),
+                        },
+                    });
+                }
+            }
+        }
+
+        Err(RuntimeError::Internal(format!(
+            "no enabled endpoint found for role `{}` (pools: {})",
+            req.role_id,
+            pool_candidates.join(", ")
+        )))
+    }
 }
 
 // The kernel allocates fresh thread IDs and keeps its transcript in memory.
@@ -109,7 +203,7 @@ pub(crate) struct ThreadSession {
 pub(crate) struct RuntimeServices {
     db: OsDb,
     pool: Arc<ManagedPoolRouter>,
-    accounts: Arc<CodexAccountRegistry>,
+    pub(crate) accounts: Arc<CodexAccountRegistry>,
     pub leases: Arc<StudioLeases>,
     studios: HashMap<String, Arc<dyn StudioPlugin>>,
     pub(super) transport: Arc<dyn WireTransport>,
@@ -150,6 +244,10 @@ impl RuntimeServices {
             RuntimeConfig {
                 workspaces,
                 studios: self.studios.clone(),
+                delegation_resolver: Some(Arc::new(DesktopDelegationResolver {
+                    db: self.db.clone(),
+                })),
+                delegation_policy: DelegationPolicy::default(),
                 ..Default::default()
             },
             NativeLoopDriver {

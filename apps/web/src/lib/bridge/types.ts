@@ -3,15 +3,18 @@
  * shared across the Meridian bridge layer.
  */
 import type {
+  AttentionKind,
   ContextBreakdown,
+  EndpointKind,
   ExecutionTrack,
   LlmCallTelemetry,
   PoolEndpoint,
   QuotaCycleSnapshot,
   RoleRoute,
   StudioId,
-  AttentionKind,
 } from '../../contracts/os.ts';
+
+export type { CliDriverPreset } from '../../contracts/os.ts';
 import type {
   ApprovalCardFixture,
   HistoryFixture,
@@ -75,6 +78,17 @@ export interface ThreadSummary {
 }
 
 export type PoolEndpointView = PoolEndpoint;
+
+export interface UpsertPoolEndpointRequest {
+  id: string;
+  pool_id: string;
+  endpoint_kind: EndpointKind;
+  credential_ref: string;
+  models: string[];
+  weight?: number;
+  max_concurrency?: number;
+  enabled?: boolean;
+}
 
 export interface RoleRouteView extends RoleRoute {
   primary_track: ExecutionTrack | null;

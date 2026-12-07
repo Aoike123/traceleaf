@@ -32,6 +32,12 @@ impl Ipc {
                 super::list_dept_tickets,
                 super::evaluate_qa_gate,
                 super::list_ceo_digest,
+                super::list_cli_driver_presets,
+                super::upsert_pool_endpoint,
+                super::toggle_pool_endpoint,
+                super::list_pool_endpoints,
+                super::set_role_route,
+                super::list_role_routes,
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -571,4 +577,88 @@ fn ipc_set_run_tier_updates_an_existing_calendar_run_and_its_account_view() {
         ipc.call("list_accounts", json!({})).unwrap()[0]["calendar"][0]["run"],
         view
     );
+}
+
+#[test]
+fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
+    let state = AppState::in_memory().unwrap();
+    let ipc = Ipc::new(state.clone());
+
+    let presets = ipc.call("list_cli_driver_presets", json!({})).unwrap();
+    let preset_arr = presets.as_array().unwrap();
+    assert!(preset_arr.iter().any(|p| p["driver_id"] == "agy"));
+    assert!(preset_arr.iter().any(|p| p["driver_id"] == "codex"));
+    assert!(preset_arr.iter().any(|p| p["driver_id"] == "gemini"));
+    assert!(preset_arr.iter().any(|p| p["driver_id"] == "dsh"));
+
+    let created = ipc
+        .call(
+            "upsert_pool_endpoint",
+            json!({
+                "request": {
+                    "id": "cli:agy-host",
+                    "pool_id": "pool_cli_agy",
+                    "endpoint_kind": {
+                        "kind": "cli_driver",
+                        "driver_id": "agy",
+                        "protocol": "acp",
+                        "command": "agy",
+                        "args": ["acp", "--stdio"],
+                        "auth_mode": "host_auth",
+                        "sandbox_args": ["--sandbox"]
+                    },
+                    "credential_ref": "",
+                    "models": ["gemini-4-neon-high"],
+                    "weight": 100,
+                    "max_concurrency": 2,
+                    "enabled": true
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(created["id"], "cli:agy-host");
+    assert_eq!(created["endpoint_kind"]["kind"], "cli_driver");
+    assert_eq!(created["endpoint_kind"]["driver_id"], "agy");
+    assert_eq!(created["endpoint_kind"]["auth_mode"], "host_auth");
+
+    let endpoints = ipc.call("list_pool_endpoints", json!({})).unwrap();
+    assert!(
+        endpoints
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "cli:agy-host" && e["pool_id"] == "pool_cli_agy")
+    );
+
+    let route = ipc
+        .call(
+            "set_role_route",
+            json!({
+                "route": {
+                    "role_id": "orchestrator",
+                    "studio_id": "code",
+                    "primary_pool_id": "pool_cli_agy",
+                    "fallback_pool_ids": []
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(route["role_id"], "orchestrator");
+    assert_eq!(route["primary_pool_id"], "pool_cli_agy");
+
+    let disabled = ipc
+        .call(
+            "toggle_pool_endpoint",
+            json!({ "id": "cli:agy-host", "enabled": false }),
+        )
+        .unwrap();
+    assert_eq!(disabled["enabled"], false);
+
+    let reenabled = ipc
+        .call(
+            "toggle_pool_endpoint",
+            json!({ "id": "cli:agy-host", "enabled": true }),
+        )
+        .unwrap();
+    assert_eq!(reenabled["enabled"], true);
 }

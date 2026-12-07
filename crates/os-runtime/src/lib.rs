@@ -175,6 +175,7 @@ pub trait AgentRuntime: Send + Sync {
 
 pub mod cli_orchestrator;
 mod context;
+pub mod delegation;
 mod mcp_http;
 pub mod native_loop;
 mod redaction;
@@ -182,6 +183,7 @@ mod runtime;
 pub mod scoped_mcp;
 mod sse;
 pub mod wire;
+pub use delegation::{DelegationPolicy, DelegationResolveReq, DelegationResolver, DelegationTarget};
 pub use runtime::{AgentRuntimeImpl, RuntimeConfig};
 pub use wire::{CanonicalMessage, CanonicalTranscript};
 

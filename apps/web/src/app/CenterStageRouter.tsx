@@ -4,6 +4,7 @@
  */
 import type { Dispatch, SetStateAction } from 'react';
 import type {
+  CliDriverPreset,
   McnAccount,
   MethodVersion,
   PlaybookLaunchRequest,
@@ -14,7 +15,7 @@ import type {
   UnifiedMethod,
   CodeDiffFile,
 } from '../contracts/os.ts';
-import type { CeoApprovalCard } from '../lib/bridge.ts';
+import type { CeoApprovalCard, UpsertPoolEndpointRequest } from '../lib/bridge.ts';
 import type { PreviewAppState } from '../lib/preview-data.ts';
 import type {
   ScopeBinding,
@@ -89,6 +90,7 @@ export interface CenterStageRouterProps {
   currentVersion?: MethodVersion;
   bindingsData?: Record<string, ResolvedRoleBinding>;
   poolOptions: string[];
+  cliPresets?: CliDriverPreset[];
   cleanedIds: string[];
   setCleanedIds: Dispatch<SetStateAction<string[]>>;
   cacheBytes: number;
@@ -111,6 +113,7 @@ export interface CenterStageRouterProps {
   onSimulateCooldown: (id: string) => void;
   onChangeStrategy: (poolId: string, strategy: RoutingStrategy) => void;
   onAddEndpoint: (baseUrl: string, modelName: string) => void;
+  onAddCliEndpoint: (request: UpsertPoolEndpointRequest) => Promise<void> | void;
   onChangeTheme: (theme: 'dark' | 'light') => void;
 }
 
@@ -251,10 +254,12 @@ export function CenterStageRouter(props: CenterStageRouterProps) {
         <EnginesStage
           endpoints={state.endpoints}
           strategies={state.poolStrategies}
+          cliPresets={props.cliPresets}
           onToggleEndpoint={props.onToggleEndpoint}
           onSimulateCooldown={props.onSimulateCooldown}
           onChangeStrategy={props.onChangeStrategy}
           onAddEndpoint={props.onAddEndpoint}
+          onAddCliEndpoint={props.onAddCliEndpoint}
         />
       )}
 

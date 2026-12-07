@@ -125,3 +125,113 @@ fn bulk_resolution_requires_an_explicit_inbox_row_even_across_batches() {
     assert_eq!(stamps.len(), ALERT_BATCH + 1);
     assert!(stamps.values().all(|stamp| *stamp == Some(42)));
 }
+
+#[tokio::test]
+async fn cli_driver_and_custom_backend_round_trip() {
+    let db = OsDb::open_in_memory().unwrap();
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert("AGY_MODE".into(), "acp".into());
+
+    let agy_ep = PoolEndpoint {
+        id: "cli:agy-host".into(),
+        pool_id: "pool_cli_agy".into(),
+        endpoint_kind: EndpointKind::CliDriver {
+            driver_id: "agy".into(),
+            protocol: CliProtocol::Acp,
+            command: "agy".into(),
+            args: vec!["acp".into(), "--stdio".into()],
+            auth_mode: CliAuthMode::HostAuth,
+            isolated_home: None,
+            account_id: None,
+            api_key_env: None,
+            base_url: None,
+            api_protocol: None,
+            extra_env: extra_env.clone(),
+            sandbox_args: vec!["--sandbox".into()],
+        },
+        credential_ref: String::new(),
+        models: vec!["gemini-3-pro".into()],
+        weight: 100,
+        max_concurrency: 2,
+        enabled: true,
+    };
+
+    let dsh_ep = PoolEndpoint {
+        id: "cli:dsh-deepseek".into(),
+        pool_id: "pool_cli_dsh".into(),
+        endpoint_kind: EndpointKind::CliDriver {
+            driver_id: "dsh".into(),
+            protocol: CliProtocol::DshHeadlessJson,
+            command: "dsh".into(),
+            args: vec!["--profile".into(), "headless".into(), "--json".into()],
+            auth_mode: CliAuthMode::ApiKeyIsolated,
+            isolated_home: Some(PathBuf::from("C:\\Users\\meridian\\dsh\\ds")),
+            account_id: Some("ds".into()),
+            api_key_env: Some("MERIDIAN_DSH_API_KEY".into()),
+            base_url: Some("https://api.deepseek.com/v1".into()),
+            api_protocol: Some(LlmProtocol::OpenaiCompletions),
+            extra_env: BTreeMap::new(),
+            sandbox_args: vec![],
+        },
+        credential_ref: "vault:dsh-deepseek".into(),
+        models: vec!["deepseek-reasoner".into()],
+        weight: 90,
+        max_concurrency: 4,
+        enabled: true,
+    };
+
+    let custom_ep = PoolEndpoint {
+        id: "cli:claude-acp".into(),
+        pool_id: "pool_cli_claude".into(),
+        endpoint_kind: EndpointKind::CliDriver {
+            driver_id: "claude-acp".into(),
+            protocol: CliProtocol::Acp,
+            command: "claude-code-acp".into(),
+            args: vec!["--stdio".into()],
+            auth_mode: CliAuthMode::HostAuth,
+            isolated_home: None,
+            account_id: None,
+            api_key_env: None,
+            base_url: None,
+            api_protocol: None,
+            extra_env: BTreeMap::new(),
+            sandbox_args: vec![],
+        },
+        credential_ref: String::new(),
+        models: vec!["claude-sonnet-4".into()],
+        weight: 80,
+        max_concurrency: 2,
+        enabled: true,
+    };
+
+    for ep in [&agy_ep, &dsh_ep, &custom_ep] {
+        PoolEndpointStore::upsert_endpoint(&db, ep).unwrap();
+    }
+
+    let loaded_agy = PoolEndpointStore::load_endpoint(&db, "cli:agy-host")
+        .unwrap()
+        .expect("agy endpoint persisted");
+    assert_eq!(loaded_agy.endpoint_kind, agy_ep.endpoint_kind);
+    assert_eq!(loaded_agy.models, vec!["gemini-3-pro"]);
+
+    let loaded_dsh = PoolEndpointStore::load_endpoint(&db, "cli:dsh-deepseek")
+        .unwrap()
+        .expect("dsh endpoint persisted");
+    assert_eq!(loaded_dsh.endpoint_kind, dsh_ep.endpoint_kind);
+    assert_eq!(loaded_dsh.models, vec!["deepseek-reasoner"]);
+
+    let loaded_custom = PoolEndpointStore::load_endpoint(&db, "cli:claude-acp")
+        .unwrap()
+        .expect("custom acp endpoint persisted");
+    assert_eq!(loaded_custom.endpoint_kind, custom_ep.endpoint_kind);
+
+    let custom_backend = CliBackend::Custom("claude-acp".into());
+    let serialized = serde_json::to_string(&custom_backend).unwrap();
+    assert_eq!(serialized, "\"claude-acp\"");
+    let round_trip: CliBackend = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(round_trip, custom_backend);
+    assert_eq!(
+        serde_json::from_str::<CliBackend>("\"agy\"").unwrap(),
+        CliBackend::Agy
+    );
+}

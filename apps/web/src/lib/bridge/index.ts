@@ -9,12 +9,15 @@ export {
   getTelemetryOverview,
   invokeKernel,
   listAttentionQueue,
+  listCliDriverPresets,
   listPoolEndpoints,
   listRoleRoutes,
   resolveAttentionItem,
   sendTurn,
   setRoleRoute,
   subscribeKernelEvent,
+  togglePoolEndpoint,
+  upsertPoolEndpoint,
 } from './core.ts';
 export * from './playbooks.ts';
 export * from './video.ts';

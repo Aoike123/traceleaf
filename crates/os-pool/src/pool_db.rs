@@ -6,10 +6,12 @@ use os_db::{
     DbError, OsDb,
     rusqlite::{Connection, Transaction, TransactionBehavior, params},
 };
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::router::{AmbiguousAlert, EndpointHealth, EndpointStatus};
 use crate::util::now_ms;
-use crate::{CliBackend, EndpointKind, LlmProtocol, PoolEndpoint, PoolError};
+use crate::{CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol, PoolEndpoint, PoolError};
 
 const SELECT_SQL: &str = "SELECT id, pool_id, kind, protocol, base_url, credential_ref, \
      config_json, weight, max_concurrency, enabled, created_at_ms, updated_at_ms \
@@ -45,6 +47,7 @@ macro_rules! endpoint_from_row {
                 ),
                 account_id: extract_json_string(&config_json, "account_id").unwrap_or_default(),
             },
+            "cli_driver" => decode_cli_driver(&protocol, base_url.clone(), &config_json),
             "media_driver" => EndpointKind::MediaDriver {
                 driver_id: extract_json_string(&config_json, "driver_id").unwrap_or_default(),
                 base_url,
@@ -54,6 +57,7 @@ macro_rules! endpoint_from_row {
                 base_url: base_url.unwrap_or_default(),
             },
         };
+        let models = extract_models(&config_json);
         let id: String = row.get(0)?;
         let pool_id: String = row.get(1)?;
         let credential_ref: String = row.get(5)?;
@@ -65,7 +69,7 @@ macro_rules! endpoint_from_row {
             pool_id,
             endpoint_kind,
             credential_ref,
-            models: Vec::new(),
+            models,
             weight: weight.max(0) as u32,
             max_concurrency: max_concurrency.max(1) as u32,
             enabled: enabled != 0,
@@ -441,28 +445,140 @@ fn health_columns(status: &EndpointStatus) -> (Option<i64>, Option<String>, Opti
     }
 }
 
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct StoredCliDriverConfig {
+    driver_id: String,
+    protocol: Option<CliProtocol>,
+    command: String,
+    args: Vec<String>,
+    auth_mode: CliAuthMode,
+    isolated_home: Option<PathBuf>,
+    account_id: Option<String>,
+    api_key_env: Option<String>,
+    base_url: Option<String>,
+    api_protocol: Option<LlmProtocol>,
+    extra_env: BTreeMap<String, String>,
+    sandbox_args: Vec<String>,
+    models: Vec<String>,
+}
+
+fn decode_cli_driver(protocol_col: &str, base_url_col: Option<String>, config_json: &str) -> EndpointKind {
+    let parsed: StoredCliDriverConfig = serde_json::from_str(config_json).unwrap_or_default();
+    let driver_id = if parsed.driver_id.is_empty() {
+        protocol_col.to_string()
+    } else {
+        parsed.driver_id
+    };
+    let command = if parsed.command.is_empty() {
+        driver_id.clone()
+    } else {
+        parsed.command
+    };
+    EndpointKind::CliDriver {
+        driver_id,
+        protocol: parsed.protocol.unwrap_or(CliProtocol::Acp),
+        command,
+        args: parsed.args,
+        auth_mode: parsed.auth_mode,
+        isolated_home: parsed.isolated_home,
+        account_id: parsed.account_id,
+        api_key_env: parsed.api_key_env,
+        base_url: parsed.base_url.or(base_url_col),
+        api_protocol: parsed.api_protocol,
+        extra_env: parsed.extra_env,
+        sandbox_args: parsed.sandbox_args,
+    }
+}
+
+fn extract_models(config_json: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(config_json)
+        .ok()
+        .and_then(|v| v.get("models").cloned())
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        .unwrap_or_default()
+}
+
+fn with_models_json(base: serde_json::Value, models: &[String]) -> String {
+    let mut obj = match base {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    if !models.is_empty() {
+        obj.insert(
+            "models".to_string(),
+            serde_json::Value::Array(
+                models
+                    .iter()
+                    .map(|m| serde_json::Value::String(m.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
 fn encode_endpoint(endpoint: &PoolEndpoint) -> (&'static str, String, Option<String>, String) {
     match &endpoint.endpoint_kind {
         EndpointKind::LlmApi { protocol, base_url } => (
             "llm_api",
             llm_protocol_str(protocol).to_string(),
             Some(base_url.clone()),
-            "{}".to_string(),
+            with_models_json(serde_json::json!({}), &endpoint.models),
         ),
         EndpointKind::CliOAuth {
             backend,
             isolated_home,
             account_id,
         } => {
-            let config_json = format!(
-                "{{\"isolated_home\":\"{}\",\"account_id\":\"{}\"}}",
-                escape_json(isolated_home.to_string_lossy().as_ref()),
-                escape_json(account_id.as_str())
+            let config_json = with_models_json(
+                serde_json::json!({
+                    "isolated_home": isolated_home.to_string_lossy().as_ref(),
+                    "account_id": account_id,
+                }),
+                &endpoint.models,
             );
             (
                 "cli_oauth",
                 cli_backend_str(backend).to_string(),
                 None,
+                config_json,
+            )
+        }
+        EndpointKind::CliDriver {
+            driver_id,
+            protocol,
+            command,
+            args,
+            auth_mode,
+            isolated_home,
+            account_id,
+            api_key_env,
+            base_url,
+            api_protocol,
+            extra_env,
+            sandbox_args,
+        } => {
+            let stored = StoredCliDriverConfig {
+                driver_id: driver_id.clone(),
+                protocol: Some(protocol.clone()),
+                command: command.clone(),
+                args: args.clone(),
+                auth_mode: auth_mode.clone(),
+                isolated_home: isolated_home.clone(),
+                account_id: account_id.clone(),
+                api_key_env: api_key_env.clone(),
+                base_url: base_url.clone(),
+                api_protocol: api_protocol.clone(),
+                extra_env: extra_env.clone(),
+                sandbox_args: sandbox_args.clone(),
+                models: endpoint.models.clone(),
+            };
+            let config_json = serde_json::to_string(&stored).unwrap_or_else(|_| "{}".to_string());
+            (
+                "cli_driver",
+                driver_id.clone(),
+                base_url.clone(),
                 config_json,
             )
         }
@@ -473,7 +589,10 @@ fn encode_endpoint(endpoint: &PoolEndpoint) -> (&'static str, String, Option<Str
             "media_driver",
             "media_driver".to_string(),
             base_url.clone(),
-            format!("{{\"driver_id\":\"{}\"}}", escape_json(driver_id.as_str())),
+            with_models_json(
+                serde_json::json!({ "driver_id": driver_id }),
+                &endpoint.models,
+            ),
         ),
     }
 }
@@ -496,38 +615,12 @@ fn parse_llm_protocol(value: &str) -> LlmProtocol {
     }
 }
 
-fn cli_backend_str(backend: &CliBackend) -> &'static str {
-    match backend {
-        CliBackend::Codex => "codex",
-        CliBackend::Gemini => "gemini",
-        CliBackend::Dsh => "dsh",
-    }
+fn cli_backend_str(backend: &CliBackend) -> &str {
+    backend.driver_id()
 }
 
 fn parse_cli_backend(value: &str) -> CliBackend {
-    match value {
-        "gemini" => CliBackend::Gemini,
-        "dsh" => CliBackend::Dsh,
-        _ => CliBackend::Codex,
-    }
-}
-
-fn escape_json(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            other if other.is_control() => {
-                escaped.push_str(&format!("\\u{:04x}", other as u32));
-            }
-            other => escaped.push(other),
-        }
-    }
-    escaped
+    CliBackend::from_driver_id(value)
 }
 
 fn extract_json_string(json: &str, key: &str) -> Option<String> {

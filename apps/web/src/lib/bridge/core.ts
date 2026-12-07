@@ -2,7 +2,7 @@
  * Core Tauri IPC transport, thread lifecycle commands, pool/route queries,
  * kernel event subscription, and the shared offline preview session singleton.
  */
-import type { AttentionItem } from '../../contracts/os.ts';
+import type { AttentionItem, CliDriverPreset } from '../../contracts/os.ts';
 import { createPlaybookPreview } from '../preview-data.ts';
 import {
   EMPTY_BOOTSTRAP_STATE,
@@ -18,6 +18,7 @@ import {
   type TelemetryOverview,
   type ThreadHandle,
   type TurnInput,
+  type UpsertPoolEndpointRequest,
 } from './types.ts';
 
 let browserSession: ReturnType<typeof createPlaybookPreview> | undefined;
@@ -155,10 +156,110 @@ export function sendTurn(
   );
 }
 
+const DEFAULT_CLI_DRIVER_PRESETS: readonly CliDriverPreset[] = [
+  {
+    driver_id: 'agy',
+    display_name: 'Antigravity (agy)',
+    protocol: 'acp',
+    command: 'agy',
+    args: ['acp'],
+    auth_mode: 'isolated_home',
+    mcp_server_name: 'meridian',
+    detected_path: null,
+  },
+  {
+    driver_id: 'codex',
+    display_name: 'Codex',
+    protocol: 'codex_app_server',
+    command: 'codex',
+    args: ['app-server'],
+    auth_mode: 'isolated_home',
+    mcp_server_name: 'meridian',
+    detected_path: null,
+  },
+  {
+    driver_id: 'gemini',
+    display_name: 'Gemini',
+    protocol: 'acp',
+    command: 'gemini',
+    args: ['--experimental-acp'],
+    auth_mode: 'isolated_home',
+    mcp_server_name: 'meridian',
+    detected_path: null,
+  },
+  {
+    driver_id: 'dsh',
+    display_name: 'DSH',
+    protocol: 'dsh_headless_json',
+    command: 'dsh',
+    args: ['--headless', '--json'],
+    auth_mode: 'api_key_isolated',
+    mcp_server_name: 'meridian',
+    detected_path: null,
+  },
+];
+
 export function listPoolEndpoints(
   previewFallback: () => PoolEndpointView[] | Promise<PoolEndpointView[]> = () => [],
 ): Promise<PoolEndpointView[]> {
   return invokeKernel<PoolEndpointView[]>('list_pool_endpoints', {}, previewFallback);
+}
+
+export function listCliDriverPresets(
+  previewFallback: () => CliDriverPreset[] | Promise<CliDriverPreset[]> = () =>
+    DEFAULT_CLI_DRIVER_PRESETS.map((preset) => ({ ...preset, args: [...preset.args] })),
+): Promise<CliDriverPreset[]> {
+  return invokeKernel<CliDriverPreset[]>('list_cli_driver_presets', {}, previewFallback);
+}
+
+export function upsertPoolEndpoint(
+  request: UpsertPoolEndpointRequest,
+  previewFallback?: () => PoolEndpointView | Promise<PoolEndpointView>,
+): Promise<PoolEndpointView> {
+  const normalized: UpsertPoolEndpointRequest = {
+    id: request.id,
+    pool_id: request.pool_id,
+    endpoint_kind: request.endpoint_kind,
+    credential_ref: request.credential_ref,
+    models: request.models,
+    ...(request.weight !== undefined ? { weight: request.weight } : {}),
+    ...(request.max_concurrency !== undefined ? { max_concurrency: request.max_concurrency } : {}),
+    ...(request.enabled !== undefined ? { enabled: request.enabled } : {}),
+  };
+  const fallback =
+    previewFallback ??
+    (() => ({
+      id: normalized.id,
+      pool_id: normalized.pool_id,
+      endpoint_kind: normalized.endpoint_kind,
+      credential_ref: normalized.credential_ref,
+      models: normalized.models,
+      weight: normalized.weight ?? 100,
+      max_concurrency: normalized.max_concurrency ?? 2,
+      enabled: normalized.enabled ?? true,
+      active_permits: 0,
+    }));
+  return invokeKernel<PoolEndpointView>('upsert_pool_endpoint', { request: normalized }, fallback);
+}
+
+export function togglePoolEndpoint(
+  id: string,
+  enabled: boolean,
+  previewFallback?: () => PoolEndpointView | Promise<PoolEndpointView>,
+): Promise<PoolEndpointView> {
+  const fallback =
+    previewFallback ??
+    (() => ({
+      id,
+      pool_id: 'pool_api_sticky',
+      endpoint_kind: { kind: 'llm_api', protocol: 'openai_completions', base_url: '' },
+      credential_ref: '',
+      models: [],
+      weight: 100,
+      max_concurrency: 1,
+      enabled,
+    }));
+  return invokeKernel<PoolEndpointView>('toggle_pool_endpoint', { id, enabled }, fallback);
 }
 
 export function listRoleRoutes(

@@ -493,3 +493,535 @@ async fn events_tool_payloads_and_cross_track_handoff_redact_split_secrets() {
         }
     }
 }
+
+struct DriverPoolRouter {
+    endpoint: PoolEndpoint,
+    secret: Option<String>,
+}
+
+#[async_trait]
+impl PoolRouter for DriverPoolRouter {
+    async fn acquire(
+        &self,
+        _req: PoolAcquireRequest,
+        _cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        Ok(PoolLease {
+            endpoint: self.endpoint.clone(),
+            secret: self.secret.clone().map(Into::into),
+            permit: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+        })
+    }
+
+    fn report(&self, _endpoint_id: &str, _outcome: EndpointOutcome) {}
+}
+
+struct AcpHostAuthMock {
+    frames: Arc<Mutex<Vec<Value>>>,
+    permission_replies: Arc<Mutex<Vec<Value>>>,
+    saw_host_auth_mode: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct AcpHostAuthIo {
+    queue: VecDeque<Value>,
+    frames: Arc<Mutex<Vec<Value>>>,
+    permission_replies: Arc<Mutex<Vec<Value>>>,
+    mcp: crate::mcp_http::TestClient,
+    sent_permissions: bool,
+}
+
+#[async_trait]
+impl CliLauncher for AcpHostAuthMock {
+    async fn launch(&self, c: &CliLaunch) -> Result<Box<dyn CliIo>, RuntimeError> {
+        if c.driver.auth_mode == os_pool::CliAuthMode::HostAuth {
+            self.saw_host_auth_mode.store(true, Ordering::SeqCst);
+        }
+        Ok(Box::new(AcpHostAuthIo {
+            queue: VecDeque::new(),
+            frames: self.frames.clone(),
+            permission_replies: self.permission_replies.clone(),
+            mcp: c.test_client.clone(),
+            sent_permissions: false,
+        }))
+    }
+}
+
+#[async_trait]
+impl CliIo for AcpHostAuthIo {
+    async fn send(&mut self, f: Value) -> Result<(), RuntimeError> {
+        self.frames.lock().unwrap().push(f.clone());
+        if let Some(method) = f["method"].as_str() {
+            let id = &f["id"];
+            match method {
+                "initialize" => {
+                    self.queue.push_back(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "authMethods": [{ "id": "oauth-personal", "name": "Google" }]
+                        }
+                    }));
+                }
+                "authenticate" => panic!("HostAuth ACP must skip interactive authenticate"),
+                "session/new" => {
+                    self.queue.push_back(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "acp-sess-1",
+                            "models": { "currentModelId": "gemini-4-neon-high" }
+                        }
+                    }));
+                }
+                "session/prompt" => {
+                    if !self.sent_permissions {
+                        self.sent_permissions = true;
+                        // 1) Trusted studio MCP tool call
+                        self.queue.push_back(json!({
+                            "jsonrpc": "2.0",
+                            "id": 9001,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "acp-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-studio",
+                                    "_meta": { "antigravity": { "mcp": { "server_name": "studio" } } }
+                                },
+                                "options": [
+                                    { "optionId": "allow-1", "kind": "allow_once" },
+                                    { "optionId": "reject-1", "kind": "reject_once" }
+                                ]
+                            }
+                        }));
+                        // 2) Untrusted external tool call
+                        self.queue.push_back(json!({
+                            "jsonrpc": "2.0",
+                            "id": 9002,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "acp-sess-1",
+                                "toolCall": {
+                                    "toolCallId": "tc-shell",
+                                    "title": "bash"
+                                },
+                                "options": [
+                                    { "optionId": "allow-2", "kind": "allow_once" },
+                                    { "optionId": "reject-2", "kind": "reject_once" }
+                                ]
+                            }
+                        }));
+                    }
+                    let (_, session) = self
+                        .mcp
+                        .post(
+                            json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}),
+                            None,
+                        )
+                        .await?;
+                    let _ = self
+                        .mcp
+                        .post(
+                            json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"read","arguments":{}}}),
+                            session.as_deref(),
+                        )
+                        .await?;
+                    self.queue.push_back(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-sess-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "agy acp reply" }
+                            }
+                        }
+                    }));
+                    self.queue.push_back(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }));
+                }
+                _ => panic!("unexpected ACP frame {f}"),
+            }
+        } else if f.get("id").is_some() {
+            self.permission_replies.lock().unwrap().push(f);
+        }
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Value, RuntimeError> {
+        self.queue
+            .pop_front()
+            .ok_or_else(|| error("acp mock exhausted"))
+    }
+}
+
+#[tokio::test]
+async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
+    for (backend, driver_id, cmd, pool_id) in [
+        (CliBackend::Agy, "agy", "agy", "pool_cli_agy"),
+        (
+            CliBackend::Custom("claude-acp".into()),
+            "claude-acp",
+            "claude-code-acp",
+            "pool_cli_claude",
+        ),
+    ] {
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let permission_replies = Arc::new(Mutex::new(Vec::new()));
+        let saw_host_auth_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mock = Arc::new(AcpHostAuthMock {
+            frames: frames.clone(),
+            permission_replies: permission_replies.clone(),
+            saw_host_auth_mode: saw_host_auth_mode.clone(),
+        });
+        let endpoint = PoolEndpoint {
+            id: format!("cli:{driver_id}"),
+            pool_id: pool_id.into(),
+            endpoint_kind: EndpointKind::CliDriver {
+                driver_id: driver_id.into(),
+                protocol: os_pool::CliProtocol::Acp,
+                command: cmd.into(),
+                args: vec!["acp".into(), "--stdio".into()],
+                auth_mode: os_pool::CliAuthMode::HostAuth,
+                isolated_home: None,
+                account_id: None,
+                api_key_env: None,
+                base_url: None,
+                api_protocol: None,
+                extra_env: Default::default(),
+                sandbox_args: vec!["--sandbox".into()],
+            },
+            credential_ref: String::new(),
+            models: vec![],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        };
+        let pool_router = Arc::new(DriverPoolRouter {
+            endpoint,
+            secret: None,
+        });
+        let dir = TestDir::default();
+        let db = os_db::OsDb::open(&os_db::DbConfig::file(dir.0.join("os.sqlite"))).unwrap();
+        let mut cfg = RuntimeConfig::default();
+        cfg.studios.insert("studio".into(), Arc::new(Studio::default()));
+        cfg.workspaces.insert("ws".into(), std::env::temp_dir());
+        let rt = AgentRuntimeImpl::new(
+            cfg,
+            NativeLoopDriver {
+                pool: pool_router.clone(),
+                transport: Arc::new(MockTransport::default()),
+                telemetry: Arc::new(Store::default()),
+                estimator: Arc::new(ByteEstimator {
+                    context_window: 10_000,
+                }),
+                max_steps: 4,
+            },
+            CliOrchestrator {
+                pool: pool_router,
+                launcher: mock,
+                leases: Arc::new(Leases::default()),
+                accounts: Arc::new(os_pool::CodexAccountRegistry::new()),
+                max_steps: 8,
+                max_verify_steer_retries: 1,
+            },
+            db,
+        );
+        let thread = rt
+            .create_thread(CreateThreadSpec {
+                workspace_id: "ws".into(),
+                studio_id: "studio".into(),
+                role_id: "editor".into(),
+                title: "acp test".into(),
+                track: ExecutionTrack::ExternalCli {
+                    backend,
+                    pool_id: pool_id.into(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                parent_thread_id: None,
+            })
+            .await
+            .unwrap();
+        let mut rx = rt.subscribe();
+        let turn = rt.send_turn(&thread.thread_id, input("hello acp")).await.unwrap();
+        assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Completed);
+        assert!(saw_host_auth_mode.load(Ordering::SeqCst));
+        let sent = frames.lock().unwrap();
+        assert!(!sent.iter().any(|m| m["method"] == "authenticate"));
+        let replies = permission_replies.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["result"]["outcome"]["optionId"], "allow-1");
+        assert_eq!(replies[1]["result"]["outcome"]["optionId"], "reject-2");
+    }
+}
+
+struct DshHeadlessMock {
+    prompts: Arc<Mutex<Vec<Value>>>,
+    saw_api_secret: Arc<Mutex<Option<String>>>,
+}
+
+struct DshHeadlessIo {
+    queue: VecDeque<Value>,
+    prompts: Arc<Mutex<Vec<Value>>>,
+    secret_val: Option<String>,
+}
+
+#[async_trait]
+impl CliLauncher for DshHeadlessMock {
+    async fn launch(&self, c: &CliLaunch) -> Result<Box<dyn CliIo>, RuntimeError> {
+        *self.saw_api_secret.lock().unwrap() = c.api_secret.as_ref().map(|s| s.as_str().to_string());
+        Ok(Box::new(DshHeadlessIo {
+            queue: VecDeque::new(),
+            prompts: self.prompts.clone(),
+            secret_val: c.api_secret.as_ref().map(|s| s.as_str().to_string()),
+        }))
+    }
+}
+
+#[async_trait]
+impl CliIo for DshHeadlessIo {
+    async fn send(&mut self, f: Value) -> Result<(), RuntimeError> {
+        assert_eq!(f["type"], "dsh_prompt");
+        self.prompts.lock().unwrap().push(f);
+        let secret_leak = self.secret_val.clone().unwrap_or_default();
+        self.queue.push_back(json!({
+            "type": "session",
+            "session_id": "dsh-sess-99"
+        }));
+        self.queue.push_back(json!({
+            "type": "text_delta",
+            "delta": format!("dsh reply with {secret_leak}")
+        }));
+        self.queue.push_back(json!({
+            "type": "done",
+            "ok": true
+        }));
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Value, RuntimeError> {
+        self.queue
+            .pop_front()
+            .ok_or_else(|| error("dsh headless mock exhausted"))
+    }
+}
+
+#[tokio::test]
+async fn dsh_headless_json_driver_isolates_and_redacts_api_secret() {
+    let dir = TestDir::default();
+    let iso_home = dir.0.join("dsh-isolated");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let saw_api_secret = Arc::new(Mutex::new(None));
+    let secret_str = "sk-dsh-secret-0123456789";
+    let endpoint = PoolEndpoint {
+        id: "cli:dsh".into(),
+        pool_id: "pool_cli_dsh".into(),
+        endpoint_kind: EndpointKind::CliDriver {
+            driver_id: "dsh".into(),
+            protocol: os_pool::CliProtocol::DshHeadlessJson,
+            command: "dsh".into(),
+            args: vec!["--profile".into(), "headless".into(), "--json".into()],
+            auth_mode: os_pool::CliAuthMode::ApiKeyIsolated,
+            isolated_home: Some(iso_home.clone()),
+            account_id: Some("ds-main".into()),
+            api_key_env: Some("MERIDIAN_DSH_API_KEY".into()),
+            base_url: Some("https://api.deepseek.com/v1".into()),
+            api_protocol: Some(LlmProtocol::OpenaiCompletions),
+            extra_env: Default::default(),
+            sandbox_args: vec![],
+        },
+        credential_ref: "vault:dsh".into(),
+        models: vec!["deepseek-chat".into()],
+        weight: 100,
+        max_concurrency: 2,
+        enabled: true,
+    };
+    let pool_router = Arc::new(DriverPoolRouter {
+        endpoint,
+        secret: Some(secret_str.into()),
+    });
+    let db = os_db::OsDb::open(&os_db::DbConfig::file(dir.0.join("os.sqlite"))).unwrap();
+    let mut cfg = RuntimeConfig::default();
+    cfg.studios.insert("studio".into(), Arc::new(Studio::default()));
+    cfg.workspaces.insert("ws".into(), std::env::temp_dir());
+    let rt = AgentRuntimeImpl::new(
+        cfg,
+        NativeLoopDriver {
+            pool: pool_router.clone(),
+            transport: Arc::new(MockTransport::default()),
+            telemetry: Arc::new(Store::default()),
+            estimator: Arc::new(ByteEstimator {
+                context_window: 10_000,
+            }),
+            max_steps: 4,
+        },
+        CliOrchestrator {
+            pool: pool_router,
+            launcher: Arc::new(DshHeadlessMock {
+                prompts: prompts.clone(),
+                saw_api_secret: saw_api_secret.clone(),
+            }),
+            leases: Arc::new(Leases::default()),
+            accounts: Arc::new(os_pool::CodexAccountRegistry::new()),
+            max_steps: 8,
+            max_verify_steer_retries: 1,
+        },
+        db,
+    );
+    let thread = rt
+        .create_thread(CreateThreadSpec {
+            workspace_id: "ws".into(),
+            studio_id: "studio".into(),
+            role_id: "editor".into(),
+            title: "dsh test".into(),
+            track: ExecutionTrack::ExternalCli {
+                backend: CliBackend::Dsh,
+                pool_id: "pool_cli_dsh".into(),
+                model: Some("deepseek-chat".into()),
+                reasoning_effort: None,
+            },
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = rt.subscribe();
+    let _turn = rt.send_turn(&thread.thread_id, input("hello dsh")).await.unwrap();
+    let mut output = String::new();
+    loop {
+        let ev = rx.recv().await.unwrap();
+        assert!(!serde_json::to_string(&ev).unwrap().contains(secret_str));
+        match ev {
+            RuntimeEvent::StreamDelta {
+                channel: DeltaChannel::Text,
+                text,
+                ..
+            } => output.push_str(&text),
+            RuntimeEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnFinishStatus::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(output, "dsh reply with ****");
+    assert_eq!(saw_api_secret.lock().unwrap().as_deref(), Some(secret_str));
+    assert!(iso_home.is_dir());
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires host agy.exe installed locally"]
+async fn live_agy_acp_initialize_handshake() {
+    let dir = TestDir::default();
+    let gate = Arc::new(tokio::sync::Mutex::new(
+        ScopedMcpGate::new(
+            ScopedMcpGateConfig {
+                session_token: "live-smoke-token".into(),
+                thread_id: "thread".into(),
+                studio_id: "studio".into(),
+                workspace_id: "ws".into(),
+                max_verify_steer_retries: 1,
+            },
+            ctx(),
+            Arc::new(Studio::default()),
+            Arc::new(Leases::default()),
+            None,
+            broadcast::channel(16).0,
+            "turn-smoke".into(),
+            4,
+        )
+        .unwrap(),
+    ));
+    let server = crate::mcp_http::McpServer::start(gate, "live-smoke-token".into())
+        .await
+        .unwrap();
+    let driver = os_pool::builtin_cli_presets()
+        .into_iter()
+        .find(|p| p.driver_id == "agy")
+        .expect("agy preset");
+    let resolved = os_pool::ResolvedCliDriver {
+        driver_id: driver.driver_id,
+        protocol: driver.protocol,
+        command: driver.command,
+        args: driver.args,
+        auth_mode: os_pool::CliAuthMode::HostAuth,
+        isolated_home: None,
+        account_id: None,
+        api_key_env: None,
+        base_url: None,
+        api_protocol: None,
+        extra_env: driver.extra_env,
+        sandbox_args: driver.sandbox_args,
+    };
+    let launch = CliLaunch {
+        test_client: server.test_client.clone(),
+        backend: CliBackend::Agy,
+        driver: resolved,
+        home: dir.0.join("unused"),
+        account_id: "host".into(),
+        accounts: Arc::new(os_pool::CodexAccountRegistry::new()),
+        cwd: std::env::current_dir().unwrap(),
+        model: None,
+        gate_url: server.url.clone(),
+        session_token: "live-smoke-token".into(),
+        api_secret: None,
+        resume_session_id: None,
+    };
+    let mut io = crate::cli_orchestrator::ProcessCliLauncher.launch(&launch).await.unwrap();
+    io.send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "meridian-smoke", "version": "1" }
+        }
+    }))
+    .await
+    .unwrap();
+    let init_resp = tokio::time::timeout(std::time::Duration::from_secs(10), io.recv())
+        .await
+        .expect("agy initialize timeout")
+        .unwrap();
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+    assert!(
+        init_resp["result"]["agentInfo"]["name"]
+            .as_str()
+            .is_some_and(|s| s.contains("Antigravity"))
+    );
+
+    io.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": launch.cwd,
+            "mcpServers": [{
+                "type": "http",
+                "name": "studio",
+                "url": server.url,
+                "headers": [{ "name": "Authorization", "value": "Bearer live-smoke-token" }]
+            }]
+        }
+    }))
+    .await
+    .unwrap();
+    let sess_resp = tokio::time::timeout(std::time::Duration::from_secs(10), io.recv())
+        .await
+        .expect("agy session/new timeout")
+        .unwrap();
+    assert_eq!(sess_resp["id"], 2);
+    assert!(
+        sess_resp["result"]["sessionId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "unexpected session/new response: {sess_resp}"
+    );
+    let _ = server.close().await;
+}

@@ -11,7 +11,9 @@ use attention::read_attention_item;
 pub(crate) use attention::take_attention_updates;
 pub use attention::{list_attention_queue_impl, resolve_attention_item_impl};
 pub use catalog::{
-    get_bootstrap_state_impl, list_pool_endpoints_impl, list_role_routes_impl, set_role_route_impl,
+    CliDriverPresetView, UpsertPoolEndpointRequest, get_bootstrap_state_impl,
+    list_cli_driver_presets_impl, list_pool_endpoints_impl, list_role_routes_impl,
+    set_role_route_impl, toggle_pool_endpoint_impl, upsert_pool_endpoint_impl,
 };
 pub use sessions::{
     code_call_tool_impl, create_thread_impl, fork_thread_impl, send_turn_impl, video_call_tool_impl,
@@ -255,6 +257,28 @@ pub fn list_pool_endpoints(
     state: State<'_, AppState>,
 ) -> Result<Vec<PoolEndpointView>, CommandError> {
     list_pool_endpoints_impl(&state)
+}
+
+#[tauri::command]
+pub fn list_cli_driver_presets() -> Result<Vec<CliDriverPresetView>, CommandError> {
+    Ok(list_cli_driver_presets_impl())
+}
+
+#[tauri::command]
+pub fn upsert_pool_endpoint(
+    state: State<'_, AppState>,
+    request: UpsertPoolEndpointRequest,
+) -> Result<PoolEndpointView, CommandError> {
+    upsert_pool_endpoint_impl(&state, request)
+}
+
+#[tauri::command]
+pub fn toggle_pool_endpoint(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<PoolEndpointView, CommandError> {
+    toggle_pool_endpoint_impl(&state, &id, enabled)
 }
 
 #[tauri::command]

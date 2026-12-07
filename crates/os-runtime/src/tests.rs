@@ -263,6 +263,8 @@ impl PoolRouter for Router {
         let kind = if r.pool_id != "api" {
             EndpointKind::CliOAuth {
                 backend: match r.pool_id.as_str() {
+                    "agy" => CliBackend::Agy,
+                    "claude-acp" => CliBackend::Custom("claude-acp".into()),
                     "gemini" => CliBackend::Gemini,
                     "dsh" => CliBackend::Dsh,
                     _ => CliBackend::Codex,
@@ -574,5 +576,6 @@ async fn finish(
 }
 
 mod cli_sessions;
+mod delegation;
 mod native_turns;
 mod wire_protocol;

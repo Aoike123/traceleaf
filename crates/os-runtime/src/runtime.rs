@@ -24,6 +24,8 @@ pub struct RuntimeConfig {
     pub studios: HashMap<String, Arc<dyn StudioPlugin>>,
     /// Optional narrowing of the plugin's role-aware list_tools result.
     pub role_tools: HashMap<(String, String), HashSet<String>>,
+    pub delegation_resolver: Option<Arc<dyn DelegationResolver>>,
+    pub delegation_policy: DelegationPolicy,
     pub system_prompt: String,
     pub skills_sop: String,
     pub subagents: String,
@@ -197,6 +199,7 @@ impl Turn {
 }
 type Job = (String, TurnInput);
 struct Active {
+    turn_id: String,
     cancel: CancellationToken,
     steer: mpsc::UnboundedSender<SteerMessage>,
 }
@@ -210,14 +213,18 @@ struct Work {
     track: ExecutionTrack,
     history: CanonicalTranscript,
     parent_node_id: Option<String>,
+    depth: u8,
 }
 struct Thread {
     workspace: Option<WorkspaceBinding>,
     spec: CreateThreadSpec,
+    depth: u8,
     nodes: Vec<Arc<Node>>,
     queue: VecDeque<Job>,
     active: Option<Active>,
     failures: HashMap<String, String>,
+    last_turn: Option<(String, TurnFinishStatus)>,
+    turn_statuses: HashMap<String, TurnFinishStatus>,
 }
 impl Thread {
     fn leaf(&self) -> Option<String> {
@@ -241,6 +248,28 @@ struct Inner {
     threads: Mutex<HashMap<String, Thread>>,
     events: broadcast::Sender<RuntimeEvent>,
 }
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadSnapshot {
+    pub parent_thread_id: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub depth: u8,
+    pub active_turn_id: Option<String>,
+    pub queued_turn_ids: Vec<String>,
+    pub last_turn: Option<(String, TurnFinishStatus)>,
+    pub turn_statuses: HashMap<String, TurnFinishStatus>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakRuntimeHandle(std::sync::Weak<Inner>);
+impl WeakRuntimeHandle {
+    pub(crate) fn upgrade(&self) -> Result<AgentRuntimeImpl, RuntimeError> {
+        self.0
+            .upgrade()
+            .map(|inner| AgentRuntimeImpl { inner })
+            .ok_or_else(|| error("agent runtime has been dropped"))
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentRuntimeImpl {
     inner: Arc<Inner>,
@@ -272,6 +301,23 @@ impl AgentRuntimeImpl {
     }
     pub fn turn_error(&self, id: &str, turn: &str) -> Result<Option<String>, RuntimeError> {
         self.with_thread(id, |t| Ok(t.failures.get(turn).cloned()))
+    }
+    pub(crate) fn weak(&self) -> WeakRuntimeHandle {
+        WeakRuntimeHandle(Arc::downgrade(&self.inner))
+    }
+    pub(crate) fn thread_snapshot(&self, id: &str) -> Result<ThreadSnapshot, RuntimeError> {
+        let threads = self.inner.threads.lock().unwrap();
+        let t = threads
+            .get(id)
+            .ok_or_else(|| RuntimeError::ThreadNotFound(id.into()))?;
+        Ok(ThreadSnapshot {
+            parent_thread_id: t.spec.parent_thread_id.clone(),
+            depth: t.depth,
+            active_turn_id: t.active.as_ref().map(|a| a.turn_id.clone()),
+            queued_turn_ids: t.queue.iter().map(|(tid, _)| tid.clone()).collect(),
+            last_turn: t.last_turn.clone(),
+            turn_statuses: t.turn_statuses.clone(),
+        })
     }
     fn with_thread<R>(
         &self,
@@ -325,7 +371,13 @@ impl AgentRuntimeImpl {
             tx.commit()?;
             Ok(())
         }).map_err(error)?;
-        self.inner.threads.lock().unwrap().insert(
+        let mut threads = self.inner.threads.lock().unwrap();
+        let depth = spec
+            .parent_thread_id
+            .as_deref()
+            .and_then(|pid| threads.get(pid).map(|p| p.depth.saturating_add(1)))
+            .unwrap_or(0);
+        threads.insert(
             tid,
             Thread {
                 workspace: (spec.studio_id == "code").then(|| WorkspaceBinding {
@@ -333,10 +385,13 @@ impl AgentRuntimeImpl {
                     handle: Default::default(),
                 }),
                 spec,
+                depth,
                 nodes,
                 queue: Default::default(),
                 active: None,
                 failures: Default::default(),
+                last_turn: None,
+                turn_statuses: Default::default(),
             },
         );
         Ok(handle)
@@ -346,6 +401,7 @@ impl AgentRuntimeImpl {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         t.active = Some(Active {
+            turn_id: id.clone(),
             cancel: cancel.clone(),
             steer: tx,
         });
@@ -359,6 +415,18 @@ impl AgentRuntimeImpl {
             role_id: spec.role_id.clone(),
             focus_json: input.focus_json.clone(),
         };
+        let allowlist = cfg
+            .role_tools
+            .get(&(spec.studio_id.clone(), spec.role_id.clone()))
+            .cloned()
+            .map(|mut set| {
+                if set.contains("os_delegate") {
+                    for name in crate::delegation::DELEGATION_TOOL_NAMES {
+                        set.insert((*name).to_owned());
+                    }
+                }
+                set
+            });
         let turn = Turn {
             workspace: t.workspace.clone(),
             redactor: Redactor(cfg.redaction_secrets.clone()),
@@ -368,10 +436,7 @@ impl AgentRuntimeImpl {
             events: self.inner.events.clone(),
             cancel,
             steers: rx,
-            allowlist: cfg
-                .role_tools
-                .get(&(spec.studio_id.clone(), spec.role_id.clone()))
-                .cloned(),
+            allowlist,
             system_prompt: cfg.system_prompt.clone(),
             skills_sop: cfg.skills_sop.clone(),
             subagents: cfg.subagents.clone(),
@@ -382,6 +447,7 @@ impl AgentRuntimeImpl {
             track: spec.track.clone(),
             history: t.history(),
             parent_node_id: t.leaf(),
+            depth: t.depth,
         })
     }
     fn enqueue(&self, tid: &str, input: TurnInput) -> Result<String, RuntimeError> {
@@ -406,6 +472,7 @@ impl AgentRuntimeImpl {
                 track,
                 mut history,
                 parent_node_id,
+                depth,
             } = work;
             let inherited = history.messages.len();
             turn.emit(RuntimeEvent::TurnStarted {
@@ -414,7 +481,26 @@ impl AgentRuntimeImpl {
                 parent_node_id,
                 track: track.clone(),
             });
-            let studio = &self.inner.config.studios[&turn.ctx.studio_id];
+            let base_studio = self.inner.config.studios[&turn.ctx.studio_id].clone();
+            let studio: Arc<dyn StudioPlugin> = match &self.inner.config.delegation_resolver {
+                Some(resolver)
+                    if depth < self.inner.config.delegation_policy.max_depth
+                        && self
+                            .inner
+                            .config
+                            .delegation_policy
+                            .role_allowed(&turn.ctx.role_id) =>
+                {
+                    Arc::new(crate::delegation::OrchestratedStudioPlugin::new(
+                        base_studio,
+                        self.weak(),
+                        resolver.clone(),
+                        self.inner.config.delegation_policy.clone(),
+                        depth,
+                    ))
+                }
+                _ => base_studio,
+            };
             let result = async {
                 let project = turn.ctx.root_path.clone();
                 if let Some(binding) = &turn.workspace {
@@ -424,7 +510,7 @@ impl AgentRuntimeImpl {
                     if defs.iter().any(|t| t.is_write && turn.allowed(&t.name)) {
                         native_loop::interruptible(
                             &turn.cancel,
-                            binding.bind(&mut turn.ctx, &**studio),
+                            binding.bind(&mut turn.ctx, &*studio),
                         )
                         .await?;
                     }
@@ -446,7 +532,7 @@ impl AgentRuntimeImpl {
                             .native
                             .run(
                                 &mut turn,
-                                &**studio,
+                                &*studio,
                                 &self.inner.cli.leases,
                                 &mut history,
                                 pool_id,
@@ -514,6 +600,8 @@ impl AgentRuntimeImpl {
                             },
                         ));
                     }
+                    t.last_turn = Some((turn.id.clone(), status.clone()));
+                    t.turn_statuses.insert(turn.id.clone(), status.clone());
                     t.active = None;
                     turn.emit(RuntimeEvent::TurnCompleted {
                         thread_id: tid.clone(),

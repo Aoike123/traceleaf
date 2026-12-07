@@ -8,12 +8,51 @@ export type LlmProtocol =
   | 'anthropic_messages'
   | 'google_generative_ai';
 
-export type CliBackend = 'codex' | 'gemini' | 'dsh';
+export type CliProtocol =
+  | 'acp'
+  | 'codex_app_server'
+  | 'dsh_headless_json'
+  | 'dsh_rpc';
+
+export type CliAuthMode = 'isolated_home' | 'api_key_isolated' | 'host_auth';
+
+export type CliBackend = 'agy' | 'codex' | 'gemini' | 'dsh' | (string & {});
 
 export type EndpointKind =
   | { kind: 'llm_api'; protocol: LlmProtocol; base_url: string }
   | { kind: 'cli_oauth'; backend: CliBackend; isolated_home: string; account_id: string }
+  | {
+      kind: 'cli_driver';
+      driver_id: string;
+      protocol: CliProtocol;
+      command: string;
+      args: string[];
+      auth_mode: CliAuthMode;
+      isolated_home?: string | null;
+      account_id?: string | null;
+      api_key_env?: string | null;
+      base_url?: string | null;
+      api_protocol?: LlmProtocol | null;
+      extra_env?: Record<string, string>;
+      sandbox_args?: string[];
+    }
   | { kind: 'media_driver'; driver_id: string; base_url: string | null };
+
+export interface CliDriverPreset {
+  driver_id: string;
+  display_name: string;
+  protocol: CliProtocol;
+  command: string;
+  args: string[];
+  auth_mode: CliAuthMode;
+  api_key_env?: string | null;
+  base_url?: string | null;
+  api_protocol?: LlmProtocol | null;
+  extra_env?: Record<string, string>;
+  mcp_server_name: string;
+  sandbox_args?: string[];
+  detected_path?: string | null;
+}
 
 export type RoutingStrategy =
   | 'sticky_priority'

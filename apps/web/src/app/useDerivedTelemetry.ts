@@ -220,10 +220,19 @@ export function useDerivedTelemetry({
     return fixture.leftRail.cacheBytes - freed;
   }, [fixture.leftRail.cacheBytes, fixture.cleanup, cleanedIds]);
 
-  const poolOptions = useMemo(
-    () => Array.from(new Set(state.endpoints.map((e) => e.pool_id))),
-    [state.endpoints],
-  );
+  const poolOptions = useMemo(() => {
+    const pools = new Set<string>(Object.keys(state.poolStrategies));
+    for (const ep of state.endpoints) {
+      if (ep.pool_id) pools.add(ep.pool_id);
+    }
+    for (const route of state.roleRoutes) {
+      if (route.primary_pool_id) pools.add(route.primary_pool_id);
+      for (const fallbackId of route.fallback_pool_ids) {
+        if (fallbackId) pools.add(fallbackId);
+      }
+    }
+    return Array.from(pools);
+  }, [state.endpoints, state.poolStrategies, state.roleRoutes]);
   const worktreeDiffs = useMemo(
     () => fixture.codeDiffs.filter((file) => file.worktree_id === worktree),
     [fixture.codeDiffs, worktree],

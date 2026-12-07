@@ -1,8 +1,15 @@
-//! Stdio adapters for Codex app-server, Gemini ACP and the headless DSH JSON-RPC backend.
+//! Unified external CLI orchestrator across ACP (`agy`, `gemini`, custom ACP),
+//! Codex (`codex app-server`), and DeepSeek Harness (`dsh`).
 
+mod acp;
+mod codex;
+mod driver;
+mod dsh;
 mod launch;
-pub use launch::{CliIo, CliLaunch, CliLauncher, ProcessCliLauncher, isolated_env};
 
+pub use launch::{CliIo, CliLaunch, CliLauncher, ProcessCliLauncher, host_auth_env, isolated_env};
+
+use self::driver::{CliProtocolDriver, DriverAction, DriverSessionConfig, DriverState, driver_for};
 use crate::{
     mcp_http::{McpServer, secret},
     native_loop::{acquire_request, interruptible, outcome},
@@ -11,29 +18,28 @@ use crate::{
     *,
 };
 use os_governance::LeaseManager;
-use os_pool::{CodexAccountRegistry, EndpointKind, EndpointOutcome, PoolRouter};
+use os_pool::{CliBackend, CodexAccountRegistry, EndpointOutcome, PoolRouter, ResolvedCliDriver};
 use os_studio_sdk::StudioPlugin;
 use os_telemetry::TelemetryStore;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
+    path::PathBuf,
     sync::Arc,
     time::Instant,
 };
 use tokio::sync::Mutex;
 
-fn rpc(id: u64, method: &str, params: Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-}
 struct Handoff {
     text: String,
     images: Vec<Value>,
 }
+
 impl Handoff {
     fn new(
         history: &CanonicalTranscript,
         system: String,
-        backend: &CliBackend,
+        driver: &dyn CliProtocolDriver,
     ) -> Result<Self, RuntimeError> {
         let mut transcript = history.handoff()?;
         let mut images = vec![];
@@ -42,11 +48,7 @@ impl Handoff {
                 for image in items {
                     let mime = image["mime"].as_str().unwrap();
                     let data = image["base64"].as_str().unwrap();
-                    images.push(if *backend == CliBackend::Gemini {
-                        json!({"type":"image","mimeType":mime,"data":data})
-                    } else {
-                        json!({"type":"image","url":format!("data:{mime};base64,{data}")})
-                    });
+                    images.push(driver.format_image(mime, data));
                     *image = json!({"attachment":images.len(),"mime":mime});
                 }
             }
@@ -57,40 +59,20 @@ impl Handoff {
         })
     }
 }
-fn prompt(backend: &CliBackend, id: u64, session: &str, text: &str, effort: Option<&str>) -> Value {
-    match backend {
-        CliBackend::Gemini => rpc(
-            id,
-            "session/prompt",
-            json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
-        ),
-        _ => {
-            let mut p = json!({"threadId":session,"input":[{"type":"text","text":text}]});
-            if let Some(e) = effort {
-                p["effort"] = json!(e);
-            }
-            rpc(id, "turn/start", p)
-        }
-    }
-}
-fn steer(id: u64, session: &str, turn: &str, s: &str) -> Value {
-    rpc(
-        id,
-        "turn/steer",
-        json!({"threadId":session,"expectedTurnId":turn,"input":[{"type":"text","text":s}]}),
-    )
-}
+
 #[derive(Debug)]
-struct CliError {
+pub(super) struct CliError {
     err: RuntimeError,
     status: Option<u16>,
 }
+
 impl From<RuntimeError> for CliError {
     fn from(err: RuntimeError) -> Self {
         Self { err, status: None }
     }
 }
-fn upstream(v: &Value) -> CliError {
+
+pub(super) fn upstream(v: &Value) -> CliError {
     let code = [
         "/data/httpStatusCode",
         "/data/status",
@@ -109,6 +91,23 @@ fn upstream(v: &Value) -> CliError {
     }
 }
 
+fn default_isolated_home(driver_id: &str, endpoint_id: &str) -> PathBuf {
+    let safe_ep: String = endpoint_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir()
+        .join("meridian-cli-homes")
+        .join(driver_id)
+        .join(safe_ep)
+}
+
 pub struct CliOrchestrator {
     pub pool: Arc<dyn PoolRouter>,
     pub launcher: Arc<dyn CliLauncher>,
@@ -117,6 +116,7 @@ pub struct CliOrchestrator {
     pub max_steps: usize,
     pub max_verify_steer_retries: u8,
 }
+
 impl CliOrchestrator {
     pub(crate) async fn run(
         &self,
@@ -144,15 +144,10 @@ impl CliOrchestrator {
             if excluded.contains(&ep.id) {
                 return Err(error("router returned excluded endpoint"));
             }
-            let EndpointKind::CliOAuth {
-                backend: kind,
-                isolated_home,
-                account_id,
-            } = &ep.endpoint_kind
-            else {
-                return Err(error("CLI track requires OAuth endpoint"));
+            let Some(resolved) = ep.endpoint_kind.resolve_cli_driver() else {
+                return Err(error("CLI track requires CliDriver or CliOAuth endpoint"));
             };
-            if kind != backend {
+            if resolved.driver_id != backend.driver_id() {
                 excluded.insert(ep.id.clone());
                 continue;
             }
@@ -190,6 +185,7 @@ impl CliOrchestrator {
                 g.redactor = turn.redactor.clone();
                 g.workspace = turn.workspace.clone();
             }
+            let driver = driver_for(&resolved.protocol);
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
             let input = Handoff::new(
                 history,
@@ -198,29 +194,41 @@ impl CliOrchestrator {
                         .sections(&block.guide, &block.state)
                         .transform_context(),
                 ),
-                backend,
+                &*driver,
             )?;
             let server = McpServer::start(gate.clone(), token.clone()).await?;
+            let home = resolved
+                .isolated_home
+                .clone()
+                .unwrap_or_else(|| default_isolated_home(&resolved.driver_id, &ep.id));
+            let account_id = resolved
+                .account_id
+                .clone()
+                .unwrap_or_else(|| ep.id.clone());
             let launch = CliLaunch {
                 #[cfg(test)]
                 test_client: server.test_client.clone(),
                 backend: backend.clone(),
-                home: isolated_home.clone(),
-                account_id: account_id.clone(),
+                driver: resolved.clone(),
+                home,
+                account_id,
                 accounts: self.accounts.clone(),
                 cwd: turn.ctx.root_path.clone(),
                 model: model.map(str::to_owned),
                 gate_url: server.url.clone(),
                 session_token: token,
+                api_secret: lease.secret.clone(),
+                resume_session_id: None,
             };
             let start = Instant::now();
             let mut steers = vec![];
             let result = async {
                 launch.verified_home()?;
-                let mut io = interruptible(&turn.cancel, self.launcher.launch(&launch)).await?;
                 session(
-                    &mut *io,
+                    self.launcher.as_ref(),
+                    &*driver,
                     &launch,
+                    &resolved,
                     turn,
                     &gate,
                     &input,
@@ -267,18 +275,24 @@ impl CliOrchestrator {
         }
     }
 }
+
 struct SessionIo<'a> {
-    raw: &'a mut dyn CliIo,
-    cancel: tokio_util::sync::CancellationToken,
+    raw: Box<dyn CliIo>,
+    cancel: &'a tokio_util::sync::CancellationToken,
 }
+
 impl SessionIo<'_> {
     async fn send(&mut self, frame: Value) -> Result<(), RuntimeError> {
-        interruptible(&self.cancel, self.raw.send(frame)).await
+        interruptible(self.cancel, self.raw.send(frame)).await
     }
 }
+
+#[allow(clippy::too_many_arguments)]
 async fn session(
-    io: &mut dyn CliIo,
-    c: &CliLaunch,
+    launcher: &dyn CliLauncher,
+    driver: &dyn CliProtocolDriver,
+    base_launch: &CliLaunch,
+    resolved: &ResolvedCliDriver,
     t: &mut Turn,
     gate: &Mutex<ScopedMcpGate>,
     input: &Handoff,
@@ -289,299 +303,201 @@ async fn session(
     endpoint: &str,
 ) -> Result<(), CliError> {
     let mut io = SessionIo {
-        raw: io,
-        cancel: t.cancel.clone(),
+        raw: interruptible(&t.cancel, launcher.launch(base_launch)).await?,
+        cancel: &t.cancel,
     };
-    let gem = c.backend == CliBackend::Gemini;
-    let init = if gem {
-        json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"meridian","version":"1"}})
-    } else {
-        json!({"clientInfo":{"name":"meridian","title":"Meridian","version":"1"},"capabilities":{}})
-    };
-    io.send(rpc(1, "initialize", init)).await?;
+    let mut state = DriverState::new();
     let mut deltas = crate::redaction::DeltaStream::new(t);
     let mut recorded = HashSet::new();
-    let mut model = c.model.clone().unwrap_or_else(|| "unknown".into());
-    let mut sid = String::new();
-    let mut tid = String::new();
-    let mut next = 4;
-    let mut prompt_id = 0;
+    let mut model = base_launch.model.clone().unwrap_or_else(|| "unknown".into());
     let mut pending = vec![];
     let mut steering = BTreeMap::<u64, String>::new();
     let mut verifying: Option<(u64, String)> = None;
+
+    if let Some(init_frame) = driver.initialize_frame() {
+        io.send(init_frame).await?;
+    } else {
+        // Single-shot drivers (e.g. DSH headless --json) take the initial prompt immediately.
+        let pid = state.alloc_id();
+        state.prompt_id = pid;
+        io.send(driver.prompt_frame(pid, "", &input.text, &input.images, effort))
+            .await?;
+    }
+
+    let cfg = DriverSessionConfig {
+        driver: resolved,
+        cwd: &base_launch.cwd,
+        model: base_launch.model.as_deref(),
+        gate_url: &base_launch.gate_url,
+        session_token: &base_launch.session_token,
+        endpoint,
+    };
+
     loop {
         let msg = tokio::select! {
             biased;
             _ = t.cancel.cancelled() => {
-                let frame = if gem {
-                    json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}})
-                } else {
-                    rpc(next,"turn/interrupt",json!({"threadId":sid,"turnId":tid}))
-                };
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(150), io.raw.send(frame)).await;
+                if let Some(frame) = driver.cancel_frame(state.next_id, &state.session_id, &state.turn_id) {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(150), io.raw.send(frame)).await;
+                }
                 return Err(error("turn cancelled").into());
             }
-            Some(mut s)=t.steers.recv()=>{
+            Some(mut s) = t.steers.recv() => {
                 s.text = t.redactor.text(&s.text);
                 steers.push(s.text.clone());
                 gate.lock().await.user(s.text.clone());
-                if !gem && !tid.is_empty() && verifying.is_none() {
-                    io.send(steer(next,&sid,&tid,&s.text)).await?;
-                    steering.insert(next,s.text);
-                    next+=1;
-                } else {
-                    pending.push(s.text);
+                if !state.turn_id.is_empty() && verifying.is_none() {
+                    let req_id = state.alloc_id();
+                    if let Some(frame) = driver.steer_frame(req_id, &state.session_id, &state.turn_id, &s.text) {
+                        io.send(frame).await?;
+                        steering.insert(req_id, s.text);
+                        continue;
+                    }
                 }
+                pending.push(s.text);
                 continue;
             }
             m = io.raw.recv() => m?
         };
-        let id = msg["id"].as_u64();
-        let method = msg["method"].as_str().unwrap_or("");
-        let p = &msg["params"];
-        let r = &msg["result"];
-        if msg.get("method").is_some() && msg.get("id").is_some() {
-            let response = if method == "session/request_permission" {
-                let trusted = p
-                    .pointer("/toolCall/_meta/gemini-cli/mcp/server_name")
-                    .and_then(Value::as_str)
-                    == Some("studio");
-                let option = p["options"].as_array().and_then(|opts| {
-                    opts.iter()
-                        .find(|o| o["kind"] == if trusted { "allow_once" } else { "reject_once" })
-                });
-                let answer = option.map_or_else(
-                    || json!({"outcome":"cancelled"}),
-                    |o| json!({"outcome":"selected","optionId":o["optionId"]}),
-                );
-                json!({"jsonrpc":"2.0","id":msg["id"],"result":{"outcome":answer}})
-            } else {
-                json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"external action unavailable"}})
-            };
-            io.send(response).await?;
-            continue;
-        }
-        if let Some(s) = id.and_then(|i| steering.remove(&i)) {
-            if msg.get("error").is_some() {
-                pending.push(s);
-            }
-            continue;
-        }
-        if let Some((req, s)) = &verifying {
-            if id == Some(*req) {
-                if msg.get("error").is_some() {
-                    // Codex accepts steer only while a turn is active. Resume on the same thread.
-                    prompt_id = next;
-                    next += 1;
-                    io.send(prompt(&c.backend, prompt_id, &sid, s, effort))
+
+        let verify_id = verifying.as_ref().map(|(id, _)| *id);
+        let actions = driver.handle_frame(&msg, &cfg, &mut state, &steering, verify_id);
+
+        for action in actions {
+            match action {
+                DriverAction::Send(frame) => {
+                    io.send(frame).await?;
+                }
+                DriverAction::SessionReady {
+                    session_id,
+                    selected_model,
+                } => {
+                    if let Some(m) = selected_model {
+                        model = m;
+                    }
+                    let initial = if pending.is_empty() {
+                        input.text.clone()
+                    } else {
+                        format!(
+                            "{}\n{}",
+                            input.text,
+                            std::mem::take(&mut pending).join("\n")
+                        )
+                    };
+                    let pid = state.alloc_id();
+                    state.prompt_id = pid;
+                    io.send(driver.prompt_frame(pid, &session_id, &initial, &input.images, effort))
                         .await?;
                 }
-                verifying = None;
-                continue;
-            }
-        }
-        if let Some(e) = msg.get("error") {
-            return Err(upstream(e));
-        }
-        if gem
-            && id == Some(1)
-            && r["authMethods"]
-                .as_array()
-                .is_some_and(|ms| ms.iter().any(|m| m["id"] == "oauth-personal"))
-        {
-            io.send(rpc(3, "authenticate", json!({"methodId":"oauth-personal"})))
-                .await?;
-            continue;
-        }
-        if id == Some(1) || (gem && id == Some(3)) {
-            if !gem {
-                io.send(json!({"jsonrpc":"2.0","method":"initialized"}))
-                    .await?;
-            }
-            let frame = if gem {
-                rpc(
-                    2,
-                    "session/new",
-                    json!({"cwd":c.cwd,"mcpServers":[{"type":"http","name":"studio","url":c.gate_url,"headers":[{"name":"Authorization","value":format!("Bearer {}",c.session_token)}]}]}),
-                )
-            } else {
-                let mut params = json!({"cwd":c.cwd,"sandbox":"read-only","approvalPolicy":"never","model":c.model});
-                if c.backend == CliBackend::Dsh {
-                    params["mcpServer"] =
-                        json!({"url":c.gate_url,"bearerTokenEnv":"MERIDIAN_STUDIO_TOKEN"});
+                DriverAction::TurnStarted => {
+                    let mut remaining = std::mem::take(&mut pending);
+                    let mut idx = 0;
+                    while idx < remaining.len() {
+                        let req_id = state.alloc_id();
+                        if let Some(frame) = driver.steer_frame(
+                            req_id,
+                            &state.session_id,
+                            &state.turn_id,
+                            &remaining[idx],
+                        ) {
+                            io.send(frame).await?;
+                            steering.insert(req_id, remaining[idx].clone());
+                            idx += 1;
+                        } else {
+                            pending.extend(remaining.drain(idx..));
+                            break;
+                        }
+                    }
                 }
-                rpc(2, "thread/start", params)
-            };
-            io.send(frame).await?;
-            continue;
-        }
-        if id == Some(2) {
-            if let Some(selected) = r["model"].as_str() {
-                model = selected.into();
-            }
-            sid = (if gem {
-                r["sessionId"].as_str()
-            } else {
-                r.pointer("/thread/id").and_then(Value::as_str)
-            })
-            .ok_or_else(|| error("CLI did not return session ID"))?
-            .into();
-            let initial = if pending.is_empty() {
-                input.text.clone()
-            } else {
-                format!(
-                    "{}\n{}",
-                    input.text,
-                    std::mem::take(&mut pending).join("\n")
-                )
-            };
-            prompt_id = next;
-            next += 1;
-            let mut frame = prompt(&c.backend, prompt_id, &sid, &initial, effort);
-            let blocks = if gem { "prompt" } else { "input" };
-            frame["params"][blocks]
-                .as_array_mut()
-                .unwrap()
-                .extend(input.images.iter().cloned());
-            io.send(frame).await?;
-            continue;
-        }
-        if p["threadId"].as_str().is_some_and(|s| s != sid)
-            || p["sessionId"].as_str().is_some_and(|s| s != sid)
-        {
-            continue;
-        }
-        if !gem && (id == Some(prompt_id) || method == "turn/started") {
-            if let Some(v) = r
-                .pointer("/turn/id")
-                .or_else(|| p.pointer("/turn/id"))
-                .and_then(Value::as_str)
-            {
-                tid = v.into();
-                for s in pending.drain(..) {
-                    io.send(steer(next, &sid, &tid, &s)).await?;
-                    steering.insert(next, s);
-                    next += 1;
+                DriverAction::SteerReply { request_id, ok } => {
+                    if let Some(s) = steering.remove(&request_id)
+                        && !ok
+                    {
+                        pending.push(s);
+                    }
                 }
-            }
-        }
-        if c.backend == CliBackend::Codex && method == "thread/tokenUsage/updated" {
-            let remote_turn = p["turnId"]
-                .as_str()
-                .ok_or_else(|| error("missing usage turn ID"))?;
-            if p["threadId"].as_str() != Some(&sid) || (!tid.is_empty() && remote_turn != tid) {
-                continue;
-            }
-            let last = &p["tokenUsage"]["last"];
-            let total = &p["tokenUsage"]["total"];
-            if !last.is_object() {
-                return Err(error("missing last call token usage").into());
-            }
-            let n = |field: &str| last[field].as_u64().unwrap_or_default();
-            let reasoning = n("reasoningOutputTokens");
-            let usage = wire::Usage {
-                input: n("inputTokens"),
-                cache_read: n("cachedInputTokens"),
-                cache_write: n("cacheWriteInputTokens"),
-                output: n("outputTokens").saturating_sub(reasoning),
-                reasoning,
-            };
-            let cumulative = total["totalTokens"]
-                .as_u64()
-                .ok_or_else(|| error("missing cumulative token count"))?;
-            let key = json!(["codex", endpoint, sid, remote_turn, cumulative]).to_string();
-            if recorded.insert(key.clone()) {
-                t.record_usage(
-                    telemetry,
-                    t.usage_call(key, "external_cli", pool, endpoint, &model, &usage),
-                )
-                .await?;
-            }
-            continue;
-        }
-        let delta = match method {
-            "item/agentMessage/delta" => Some((DeltaChannel::Text, &p["delta"])),
-            "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
-                Some((DeltaChannel::Reasoning, &p["delta"]))
-            }
-            "session/update" => match p["update"]["sessionUpdate"].as_str() {
-                Some("agent_message_chunk") => {
-                    Some((DeltaChannel::Text, &p["update"]["content"]["text"]))
+                DriverAction::VerifyReply { ok, .. } => {
+                    if let Some((_, s)) = verifying.take()
+                        && !ok
+                    {
+                        let pid = state.alloc_id();
+                        state.prompt_id = pid;
+                        io.send(driver.prompt_frame(pid, &state.session_id, &s, &[], effort))
+                            .await?;
+                    }
                 }
-                Some("agent_thought_chunk") => {
-                    Some((DeltaChannel::Reasoning, &p["update"]["content"]["text"]))
+                DriverAction::Delta { channel, text } => {
+                    if channel == DeltaChannel::Text {
+                        gate.lock().await.assistant_delta(&text);
+                    }
+                    deltas.push(channel, &text);
                 }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((ch, Some(s))) = delta.map(|(ch, v)| (ch, v.as_str())) {
-            if ch == DeltaChannel::Text {
-                gate.lock().await.assistant_delta(s);
-            }
-            deltas.push(ch, s);
-        }
-        if method == "error" && p["willRetry"] != true {
-            return Err(upstream(&p["error"]));
-        }
-        if method == "turn/completed"
-            || method == "turn.completed"
-            || (gem && id == Some(prompt_id) && prompt_id != 0)
-        {
-            if !gem
-                && p.pointer("/turn/id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !tid.is_empty() && tid != s)
-            {
-                continue;
-            }
-            if gem && r["stopReason"] != "end_turn" {
-                return Err(error("Gemini prompt ended incompletely").into());
-            }
-            if let Some(s) = p
-                .pointer("/turn/status")
-                .or_else(|| p.get("status"))
-                .and_then(Value::as_str)
-            {
-                if s != "completed" {
-                    return Err(upstream(p.pointer("/turn/error").unwrap_or(&p["error"])));
+                DriverAction::Usage { key, usage } => {
+                    if recorded.insert(key.clone()) {
+                        t.record_usage(
+                            telemetry,
+                            t.usage_call(key, "external_cli", pool, endpoint, &model, &usage),
+                        )
+                        .await?;
+                    }
+                }
+                DriverAction::Error(err) => {
+                    return Err(err);
+                }
+                DriverAction::TurnCompleted => {
+                    let mut g = gate.lock().await;
+                    let repair = interruptible(&t.cancel, g.verify_completed()).await?;
+                    if repair.is_none() && pending.is_empty() && steering.is_empty() {
+                        g.seal();
+                        return Ok(());
+                    }
+                    if let Some(s) = &repair {
+                        g.user(s.clone());
+                    }
+                    drop(g);
+                    if let Some(s) = repair {
+                        let req_id = state.alloc_id();
+                        if let Some(frame) =
+                            driver.steer_frame(req_id, &state.session_id, &state.turn_id, &s)
+                        {
+                            io.send(frame).await?;
+                            verifying = Some((req_id, s));
+                            state.turn_id.clear();
+                            continue;
+                        }
+                        pending.push(s);
+                    }
+                    pending.extend(std::mem::take(&mut steering).into_values());
+                    if pending.is_empty() {
+                        return Ok(());
+                    }
+                    state.turn_id.clear();
+                    let next_text = std::mem::take(&mut pending).join("\n");
+                    if driver.single_shot() {
+                        let relaunch = CliLaunch {
+                            #[cfg(test)]
+                            test_client: base_launch.test_client.clone(),
+                            backend: base_launch.backend.clone(),
+                            driver: base_launch.driver.clone(),
+                            home: base_launch.home.clone(),
+                            account_id: base_launch.account_id.clone(),
+                            accounts: base_launch.accounts.clone(),
+                            cwd: base_launch.cwd.clone(),
+                            model: base_launch.model.clone(),
+                            gate_url: base_launch.gate_url.clone(),
+                            session_token: base_launch.session_token.clone(),
+                            api_secret: base_launch.api_secret.clone(),
+                            resume_session_id: (!state.session_id.is_empty())
+                                .then(|| state.session_id.clone()),
+                        };
+                        io.raw = interruptible(&t.cancel, launcher.launch(&relaunch)).await?;
+                    }
+                    let pid = state.alloc_id();
+                    state.prompt_id = pid;
+                    io.send(driver.prompt_frame(pid, &state.session_id, &next_text, &[], effort))
+                        .await?;
                 }
             }
-            let mut g = gate.lock().await;
-            let repair = interruptible(&t.cancel, g.verify_completed()).await?;
-            if repair.is_none() && pending.is_empty() && steering.is_empty() {
-                g.seal();
-                return Ok(());
-            }
-            if let Some(s) = &repair {
-                g.user(s.clone());
-            }
-            drop(g);
-            if let Some(s) = repair {
-                if !gem {
-                    io.send(steer(next, &sid, &tid, &s)).await?;
-                    verifying = Some((next, s));
-                    next += 1;
-                    tid.clear();
-                    continue;
-                }
-                pending.push(s);
-            }
-            pending.extend(std::mem::take(&mut steering).into_values());
-            if pending.is_empty() {
-                return Ok(());
-            }
-            tid.clear();
-            prompt_id = next;
-            next += 1;
-            io.send(prompt(
-                &c.backend,
-                prompt_id,
-                &sid,
-                &std::mem::take(&mut pending).join("\n"),
-                effort,
-            ))
-            .await?;
         }
     }
 }

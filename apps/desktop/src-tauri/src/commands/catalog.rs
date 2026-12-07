@@ -6,12 +6,17 @@ use super::{
     now_ms,
 };
 use os_governance::RoleRoute;
-use os_pool::{CliBackend, EndpointKind, LlmProtocol, PoolEndpoint};
+use os_pool::{
+    CliAuthMode, CliBackend, CliDriverSpec, CliProtocol, CodexAccount, EndpointKind, LlmProtocol,
+    PoolEndpoint, PoolEndpointStore, builtin_cli_presets,
+};
 use os_runtime::ExecutionTrack;
 use os_studio_sdk::StudioPlugin;
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 fn parse_llm_protocol(raw: &str) -> LlmProtocol {
     match raw {
@@ -23,11 +28,35 @@ fn parse_llm_protocol(raw: &str) -> LlmProtocol {
 }
 
 fn parse_cli_backend(raw: &str) -> CliBackend {
+    CliBackend::from_driver_id(raw)
+}
+
+fn parse_cli_protocol(raw: &str) -> CliProtocol {
     match raw {
-        "gemini" => CliBackend::Gemini,
-        "dsh" => CliBackend::Dsh,
-        _ => CliBackend::Codex,
+        "codex_app_server" => CliProtocol::CodexAppServer,
+        "dsh_headless_json" => CliProtocol::DshHeadlessJson,
+        "dsh_rpc" => CliProtocol::DshRpc,
+        _ => CliProtocol::Acp,
     }
+}
+
+fn parse_cli_auth_mode(raw: &str) -> CliAuthMode {
+    match raw {
+        "api_key_isolated" => CliAuthMode::ApiKeyIsolated,
+        "host_auth" => CliAuthMode::HostAuth,
+        _ => CliAuthMode::IsolatedHome,
+    }
+}
+
+fn parse_string_vec(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_endpoint_kind(
@@ -50,6 +79,70 @@ fn parse_endpoint_kind(
                 .unwrap_or("default")
                 .to_string(),
         },
+        "cli_driver" => {
+            let driver_id = config
+                .get("driver_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(protocol)
+                .to_string();
+            let command = config
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&driver_id)
+                .to_string();
+            let extra_env = config
+                .get("extra_env")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_else(BTreeMap::new);
+            EndpointKind::CliDriver {
+                driver_id,
+                protocol: config
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .map(parse_cli_protocol)
+                    .unwrap_or(CliProtocol::Acp),
+                command,
+                args: parse_string_vec(config.get("args")),
+                auth_mode: config
+                    .get("auth_mode")
+                    .and_then(Value::as_str)
+                    .map(parse_cli_auth_mode)
+                    .unwrap_or(CliAuthMode::IsolatedHome),
+                isolated_home: config
+                    .get("isolated_home")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from),
+                account_id: config
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                api_key_env: config
+                    .get("api_key_env")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                base_url: config
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or(base_url),
+                api_protocol: config
+                    .get("api_protocol")
+                    .and_then(Value::as_str)
+                    .map(parse_llm_protocol),
+                extra_env,
+                sandbox_args: parse_string_vec(config.get("sandbox_args")),
+            }
+        }
         "media_driver" => EndpointKind::MediaDriver {
             driver_id: config
                 .get("driver_id")
@@ -288,4 +381,175 @@ pub fn set_role_route_impl(
         primary_track: req.primary_track,
         updated_at_ms: updated_at,
     })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CliDriverPresetView {
+    #[serde(flatten)]
+    pub spec: CliDriverSpec,
+    pub detected_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpsertPoolEndpointRequest {
+    pub id: String,
+    pub pool_id: String,
+    pub endpoint_kind: EndpointKind,
+    #[serde(default)]
+    pub credential_ref: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub weight: Option<u32>,
+    pub max_concurrency: Option<u32>,
+    pub enabled: Option<bool>,
+}
+
+fn detect_cli_binary(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_file() {
+        return Some(direct.to_string_lossy().into_owned());
+    }
+    #[cfg(windows)]
+    if trimmed == "agy"
+        && let Some(local) = std::env::var_os("LOCALAPPDATA")
+    {
+        let candidate = PathBuf::from(local).join("agy").join("bin").join("agy.exe");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn list_cli_driver_presets_impl() -> Vec<CliDriverPresetView> {
+    builtin_cli_presets()
+        .into_iter()
+        .map(|spec| {
+            let detected_path = detect_cli_binary(&spec.command);
+            CliDriverPresetView {
+                spec,
+                detected_path,
+            }
+        })
+        .collect()
+}
+
+pub fn upsert_pool_endpoint_impl(
+    state: &AppState,
+    req: UpsertPoolEndpointRequest,
+) -> Result<PoolEndpointView, CommandError> {
+    if req.id.trim().is_empty() || req.pool_id.trim().is_empty() {
+        return Err(CommandError::InvalidArgument(
+            "endpoint id and pool_id must not be empty".to_string(),
+        ));
+    }
+    if let EndpointKind::CliDriver {
+        driver_id, command, ..
+    } = &req.endpoint_kind
+        && (driver_id.trim().is_empty() || command.trim().is_empty())
+    {
+        return Err(CommandError::InvalidArgument(
+            "cli_driver requires non-empty driver_id and command".to_string(),
+        ));
+    }
+
+    let endpoint = PoolEndpoint {
+        id: req.id.trim().to_string(),
+        pool_id: req.pool_id.trim().to_string(),
+        endpoint_kind: req.endpoint_kind,
+        credential_ref: req.credential_ref,
+        models: req.models,
+        weight: req.weight.unwrap_or(100).max(1),
+        max_concurrency: req.max_concurrency.unwrap_or(2).max(1),
+        enabled: req.enabled.unwrap_or(true),
+    };
+    PoolEndpointStore::upsert_endpoint(&state.db, &endpoint)
+        .map_err(|e| CommandError::Database(e.to_string()))?;
+
+    state.pool_router.remove_endpoint(&endpoint.id);
+    state.pool_router.add_endpoint(endpoint.clone());
+
+    if endpoint.enabled {
+        match &endpoint.endpoint_kind {
+            EndpointKind::CliOAuth {
+                isolated_home,
+                account_id,
+                ..
+            } => {
+                if !state.runtime_services.accounts.contains(account_id) {
+                    let _ = state.runtime_services.accounts.register_account(
+                        CodexAccount::new(account_id, isolated_home)
+                            .with_credential_ref(&endpoint.credential_ref),
+                    );
+                }
+            }
+            EndpointKind::CliDriver {
+                auth_mode: CliAuthMode::IsolatedHome,
+                isolated_home: Some(isolated_home),
+                account_id,
+                ..
+            } => {
+                let acct_id = account_id.as_deref().unwrap_or(&endpoint.id);
+                if !state.runtime_services.accounts.contains(acct_id) {
+                    let _ = state.runtime_services.accounts.register_account(
+                        CodexAccount::new(acct_id, isolated_home)
+                            .with_credential_ref(&endpoint.credential_ref),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    list_pool_endpoints_impl(state)?
+        .into_iter()
+        .find(|view| view.endpoint.id == endpoint.id)
+        .ok_or_else(|| CommandError::NotFound(format!("endpoint `{}` not found", endpoint.id)))
+}
+
+pub fn toggle_pool_endpoint_impl(
+    state: &AppState,
+    id: &str,
+    enabled: bool,
+) -> Result<PoolEndpointView, CommandError> {
+    if id.trim().is_empty() {
+        return Err(CommandError::InvalidArgument(
+            "endpoint id must not be empty".to_string(),
+        ));
+    }
+    let changed = state.db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pool_endpoints SET enabled=?1, updated_at_ms=?2 WHERE id=?3",
+            params![if enabled { 1i64 } else { 0i64 }, now_ms(), id],
+        )
+        .map_err(Into::into)
+    })?;
+    if changed == 0 {
+        return Err(CommandError::NotFound(format!("endpoint `{id}` not found")));
+    }
+    state.pool_router.set_endpoint_enabled(id, enabled);
+    list_pool_endpoints_impl(state)?
+        .into_iter()
+        .find(|view| view.endpoint.id == id)
+        .ok_or_else(|| CommandError::NotFound(format!("endpoint `{id}` not found")))
 }

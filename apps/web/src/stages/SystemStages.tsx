@@ -1,5 +1,16 @@
 import { useMemo, useState } from 'react';
-import type { McnAccount, PoolEndpoint, RoleProfile, RoleRoute, RoutingStrategy, UnifiedMethod } from '../contracts/os.ts';
+import type {
+  CliAuthMode,
+  CliDriverPreset,
+  CliProtocol,
+  McnAccount,
+  PoolEndpoint,
+  RoleProfile,
+  RoleRoute,
+  RoutingStrategy,
+  UnifiedMethod,
+} from '../contracts/os.ts';
+import type { UpsertPoolEndpointRequest } from '../lib/bridge.ts';
 import type { CleanupItemFixture, RoleFixture } from '../lib/workspace-fixtures.ts';
 import { LegacyAssetsPanel, MethodLibrary, RoleProfilesPanel } from './PlaybookPanels.tsx';
 
@@ -128,32 +139,144 @@ export function RolesStage({ roles, routes, onChangeRoute, poolOptions, profiles
   );
 }
 
+const CLI_PROTOCOL_OPTIONS: readonly CliProtocol[] = [
+  'acp',
+  'codex_app_server',
+  'dsh_headless_json',
+  'dsh_rpc',
+];
+
+const CLI_AUTH_MODE_OPTIONS: readonly CliAuthMode[] = [
+  'isolated_home',
+  'api_key_isolated',
+  'host_auth',
+];
+
+const CLI_PILL_SPECS: readonly {
+  id: string;
+  label: string;
+  defaults: {
+    pool_id: string;
+    driver_id: string;
+    protocol: CliProtocol;
+    command: string;
+    args: string[];
+    auth_mode: CliAuthMode;
+  };
+}[] = [
+  {
+    id: 'agy',
+    label: 'Antigravity (agy)',
+    defaults: {
+      pool_id: 'pool_cli_agy',
+      driver_id: 'agy',
+      protocol: 'acp',
+      command: 'agy',
+      args: ['acp'],
+      auth_mode: 'isolated_home',
+    },
+  },
+  {
+    id: 'codex',
+    label: 'Codex',
+    defaults: {
+      pool_id: 'pool_cli_codex',
+      driver_id: 'codex',
+      protocol: 'codex_app_server',
+      command: 'codex',
+      args: ['app-server'],
+      auth_mode: 'isolated_home',
+    },
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    defaults: {
+      pool_id: 'pool_cli_gemini',
+      driver_id: 'gemini',
+      protocol: 'acp',
+      command: 'gemini',
+      args: ['--experimental-acp'],
+      auth_mode: 'isolated_home',
+    },
+  },
+  {
+    id: 'dsh',
+    label: 'DSH',
+    defaults: {
+      pool_id: 'pool_cli_dsh',
+      driver_id: 'dsh',
+      protocol: 'dsh_headless_json',
+      command: 'dsh',
+      args: ['--headless', '--json'],
+      auth_mode: 'api_key_isolated',
+    },
+  },
+  {
+    id: 'custom_acp',
+    label: '自定义 ACP',
+    defaults: {
+      pool_id: 'pool_cli_custom',
+      driver_id: 'custom_acp',
+      protocol: 'acp',
+      command: '',
+      args: [],
+      auth_mode: 'host_auth',
+    },
+  },
+];
+
 export interface EnginesStageProps {
   endpoints: PoolEndpoint[];
   strategies: Record<string, RoutingStrategy>;
+  cliPresets?: CliDriverPreset[];
   onToggleEndpoint: (id: string) => void;
   onSimulateCooldown: (id: string) => void;
   onChangeStrategy: (poolId: string, strategy: RoutingStrategy) => void;
   onAddEndpoint: (baseUrl: string, model: string) => void;
+  onAddCliEndpoint?: (request: UpsertPoolEndpointRequest) => Promise<void> | void;
 }
 
 function endpointSummary(ep: PoolEndpoint): string {
   const kind = ep.endpoint_kind;
   if (kind.kind === 'llm_api') return `${kind.protocol} · ${kind.base_url}`;
   if (kind.kind === 'cli_oauth') return `${kind.backend} · ${kind.account_id}`;
+  if (kind.kind === 'cli_driver') {
+    const cmd = [kind.command, ...kind.args].filter(Boolean).join(' ');
+    return `${kind.protocol} · ${cmd} · ${kind.auth_mode}`;
+  }
   return `${kind.driver_id} · ${kind.base_url ?? '本地'}`;
 }
 
 export function EnginesStage({
   endpoints,
   strategies,
+  cliPresets,
   onToggleEndpoint,
   onSimulateCooldown,
   onChangeStrategy,
   onAddEndpoint,
+  onAddCliEndpoint,
 }: EnginesStageProps) {
+  const [addMode, setAddMode] = useState<'api' | 'cli'>('api');
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
+
+  const [selectedPreset, setSelectedPreset] = useState<string>('agy');
+  const [cliPoolId, setCliPoolId] = useState('pool_cli_agy');
+  const [cliDriverId, setCliDriverId] = useState('agy');
+  const [cliCommand, setCliCommand] = useState('agy');
+  const [cliArgs, setCliArgs] = useState('acp');
+  const [cliProtocol, setCliProtocol] = useState<CliProtocol>('acp');
+  const [cliAuthMode, setCliAuthMode] = useState<CliAuthMode>('isolated_home');
+  const [cliBaseUrl, setCliBaseUrl] = useState('');
+  const [cliApiKeyEnv, setCliApiKeyEnv] = useState('');
+  const [cliBusy, setCliBusy] = useState(false);
+
+  const presetById = useMemo(
+    () => new Map((cliPresets ?? []).map((p) => [p.driver_id, p])),
+    [cliPresets],
+  );
 
   // Single-pass pool grouping & enabled count to avoid O(pools * endpoints) scans.
   const { endpointsByPool, enabledCount } = useMemo(() => {
@@ -168,11 +291,72 @@ export function EnginesStage({
     return { endpointsByPool: grouped, enabledCount: enabled };
   }, [endpoints]);
 
+  const selectPreset = (pillId: string) => {
+    const pill = CLI_PILL_SPECS.find((p) => p.id === pillId);
+    if (!pill) return;
+    const live = presetById.get(pill.id);
+    const driver = live?.driver_id ?? pill.defaults.driver_id;
+    setSelectedPreset(pill.id);
+    setCliPoolId(pill.id === 'custom_acp' ? 'pool_cli_custom' : `pool_cli_${driver}`);
+    setCliDriverId(driver);
+    setCliCommand(live?.command ?? pill.defaults.command);
+    setCliArgs((live?.args ?? pill.defaults.args).join(' '));
+    setCliProtocol(live?.protocol ?? pill.defaults.protocol);
+    setCliAuthMode(live?.auth_mode ?? pill.defaults.auth_mode);
+    setCliBaseUrl(live?.base_url ?? '');
+    setCliApiKeyEnv(live?.api_key_env ?? '');
+  };
+
   const submit = () => {
     if (!baseUrl.trim() || !model.trim()) return;
     onAddEndpoint(baseUrl.trim(), model.trim());
     setBaseUrl('');
     setModel('');
+  };
+
+  const submitCli = async () => {
+    const poolId = cliPoolId.trim();
+    const driverId = cliDriverId.trim();
+    const command = cliCommand.trim();
+    if (!poolId || !driverId || !command || !onAddCliEndpoint || cliBusy) return;
+    const args = cliArgs.trim() ? cliArgs.trim().split(/\s+/) : [];
+    const baseUrlTrimmed = cliBaseUrl.trim();
+    const apiKeyEnvTrimmed = cliApiKeyEnv.trim();
+    const livePreset = presetById.get(selectedPreset);
+    const request: UpsertPoolEndpointRequest = {
+      id: `ep_cli_${driverId}_${Date.now().toString().slice(-4)}`,
+      pool_id: poolId,
+      endpoint_kind: {
+        kind: 'cli_driver',
+        driver_id: driverId,
+        protocol: cliProtocol,
+        command,
+        args,
+        auth_mode: cliAuthMode,
+        ...(cliAuthMode === 'isolated_home' ? { isolated_home: `~/.meridian/homes/${driverId}` } : {}),
+        ...(apiKeyEnvTrimmed ? { api_key_env: apiKeyEnvTrimmed } : {}),
+        ...(baseUrlTrimmed ? { base_url: baseUrlTrimmed } : {}),
+        ...(livePreset?.api_protocol ? { api_protocol: livePreset.api_protocol } : {}),
+        ...(livePreset?.extra_env ? { extra_env: livePreset.extra_env } : {}),
+        ...(livePreset?.sandbox_args ? { sandbox_args: livePreset.sandbox_args } : {}),
+      },
+      credential_ref:
+        cliAuthMode === 'api_key_isolated' && apiKeyEnvTrimmed
+          ? `env:${apiKeyEnvTrimmed}`
+          : cliAuthMode === 'isolated_home'
+            ? `home:${driverId}`
+            : `host:${driverId}`,
+      models: [driverId],
+      weight: 100,
+      max_concurrency: 2,
+      enabled: true,
+    };
+    setCliBusy(true);
+    try {
+      await onAddCliEndpoint(request);
+    } finally {
+      setCliBusy(false);
+    }
   };
 
   return (
@@ -188,21 +372,156 @@ export function EnginesStage({
       <div className="detail-scroll">
         <div className="detail-stream-col">
           <div className="inline-form" style={{ marginBottom: 4 }}>
-            <input
-              placeholder="base_url，例如 https://api.example.com/v1"
-              value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
-              style={{ flex: '1 1 220px' }}
-            />
-            <input
-              placeholder="模型名"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              style={{ flex: '0 1 140px' }}
-            />
-            <button type="button" className="btn-xs" onClick={submit}>
-              新增端点
-            </button>
+            <div
+              className="seg"
+              role="tablist"
+              aria-label="端点类型"
+              style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', flex: 'none' }}
+            >
+              <button
+                type="button"
+                role="tab"
+                className="seg-btn"
+                aria-selected={addMode === 'api'}
+                onClick={() => setAddMode('api')}
+              >
+                API 端点
+              </button>
+              <button
+                type="button"
+                role="tab"
+                className="seg-btn"
+                aria-selected={addMode === 'cli'}
+                onClick={() => setAddMode('cli')}
+              >
+                CLI 驱动
+              </button>
+            </div>
+
+            {addMode === 'api' ? (
+              <>
+                <input
+                  placeholder="base_url，例如 https://api.example.com/v1"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  style={{ flex: '1 1 220px' }}
+                />
+                <input
+                  placeholder="模型名"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  style={{ flex: '0 1 140px' }}
+                />
+                <button type="button" className="btn-xs" onClick={submit}>
+                  新增端点
+                </button>
+              </>
+            ) : (
+              <>
+                <div
+                  className="period-bar"
+                  role="tablist"
+                  aria-label="CLI 驱动预设"
+                  style={{ flex: '1 1 100%', flexWrap: 'wrap' }}
+                >
+                  {CLI_PILL_SPECS.map((pill) => {
+                    const detectedPath = presetById.get(pill.id)?.detected_path;
+                    return (
+                      <button
+                        key={pill.id}
+                        type="button"
+                        role="tab"
+                        className="pill"
+                        aria-selected={selectedPreset === pill.id}
+                        title={detectedPath ?? pill.label}
+                        onClick={() => selectPreset(pill.id)}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      >
+                        <span>{pill.label}</span>
+                        {detectedPath && (
+                          <>
+                            <span className="sdot is-ok" aria-hidden="true" />
+                            <span style={{ fontSize: 10, color: 'var(--dim)' }}>已检出</span>
+                          </>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  aria-label="pool_id"
+                  placeholder="pool_id（如 pool_cli_agy）"
+                  value={cliPoolId}
+                  onChange={(e) => setCliPoolId(e.target.value)}
+                  style={{ flex: '1 1 130px' }}
+                />
+                <input
+                  aria-label="driver_id"
+                  placeholder="driver_id（如 agy）"
+                  value={cliDriverId}
+                  onChange={(e) => setCliDriverId(e.target.value)}
+                  style={{ flex: '0 1 100px' }}
+                />
+                <input
+                  aria-label="command"
+                  placeholder="command"
+                  value={cliCommand}
+                  onChange={(e) => setCliCommand(e.target.value)}
+                  style={{ flex: '1 1 120px' }}
+                />
+                <input
+                  aria-label="args"
+                  placeholder="args（空格分隔）"
+                  value={cliArgs}
+                  onChange={(e) => setCliArgs(e.target.value)}
+                  style={{ flex: '1 1 140px' }}
+                />
+                <select
+                  aria-label="protocol"
+                  value={cliProtocol}
+                  onChange={(e) => setCliProtocol(e.target.value as CliProtocol)}
+                >
+                  {CLI_PROTOCOL_OPTIONS.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="auth_mode"
+                  value={cliAuthMode}
+                  onChange={(e) => setCliAuthMode(e.target.value as CliAuthMode)}
+                >
+                  {CLI_AUTH_MODE_OPTIONS.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  aria-label="base_url"
+                  placeholder="base_url（可选）"
+                  value={cliBaseUrl}
+                  onChange={(e) => setCliBaseUrl(e.target.value)}
+                  style={{ flex: '1 1 160px' }}
+                />
+                <input
+                  aria-label="api_key_env"
+                  placeholder="api_key_env（可选）"
+                  value={cliApiKeyEnv}
+                  onChange={(e) => setCliApiKeyEnv(e.target.value)}
+                  style={{ flex: '0 1 130px' }}
+                />
+                <button
+                  type="button"
+                  className="btn-xs"
+                  disabled={cliBusy || !cliPoolId.trim() || !cliDriverId.trim() || !cliCommand.trim()}
+                  onClick={() => void submitCli()}
+                >
+                  注册 CLI 驱动
+                </button>
+              </>
+            )}
           </div>
 
           {Array.from(endpointsByPool.entries()).map(([poolId, poolEndpoints]) => (

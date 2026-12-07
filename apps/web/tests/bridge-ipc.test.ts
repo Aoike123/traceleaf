@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AttentionItem, LlmCallTelemetry } from '../src/contracts/os.ts';
+import type { AttentionItem, CliDriverPreset, LlmCallTelemetry } from '../src/contracts/os.ts';
 import {
   buildTauriHistoryFixture,
   buildTauriOverviewFixture,
@@ -9,13 +9,17 @@ import {
   detectBridgeMode,
   fetchBootstrapState,
   getTelemetryOverview,
+  listCliDriverPresets,
   mapAttentionToApprovalCards,
   resolveAttentionItem,
   sendTurn,
   setRoleRoute,
   subscribeKernelEvent,
+  togglePoolEndpoint,
+  upsertPoolEndpoint,
   type BootstrapState,
   type TelemetryOverview,
+  type UpsertPoolEndpointRequest,
 } from '../src/lib/bridge.ts';
 
 function withMockTauriInternals(
@@ -538,4 +542,101 @@ test('Exit Gate #3 · Tauri overview & history builders yield $0.00 and 0 output
   assert.equal(scopedOverview.modelSpeeds.length, 1);
   assert.equal(scopedOverview.modelSpeeds[0]?.outputTokens, 210);
   assert.equal(scopedOverview.modelSpeeds[0]?.reasoningTokens, 640);
+});
+
+test('listCliDriverPresets, upsertPoolEndpoint, and togglePoolEndpoint forward exact Tauri IPC commands and work in preview mode', async () => {
+  // Preview fallback behavior
+  const previewPresets = await listCliDriverPresets();
+  assert.ok(previewPresets.some((p) => p.driver_id === 'agy' && p.protocol === 'acp'));
+  assert.ok(previewPresets.some((p) => p.driver_id === 'codex' && p.protocol === 'codex_app_server'));
+
+  const request: UpsertPoolEndpointRequest = {
+    id: 'ep_cli_agy_1',
+    pool_id: 'pool_cli_agy',
+    endpoint_kind: {
+      kind: 'cli_driver',
+      driver_id: 'agy',
+      protocol: 'acp',
+      command: 'agy',
+      args: ['acp'],
+      auth_mode: 'isolated_home',
+      isolated_home: '~/.meridian/homes/agy',
+    },
+    credential_ref: 'home:agy',
+    models: ['agy'],
+    weight: 100,
+    max_concurrency: 2,
+    enabled: true,
+  };
+
+  const previewSaved = await upsertPoolEndpoint(request);
+  assert.equal(previewSaved.id, 'ep_cli_agy_1');
+  assert.equal(previewSaved.pool_id, 'pool_cli_agy');
+  assert.equal(previewSaved.endpoint_kind.kind, 'cli_driver');
+
+  const previewToggled = await togglePoolEndpoint('ep_cli_agy_1', false);
+  assert.equal(previewToggled.id, 'ep_cli_agy_1');
+  assert.equal(previewToggled.enabled, false);
+
+  // Tauri IPC command & payload forwarding
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  const tauriPreset: CliDriverPreset = {
+    driver_id: 'agy',
+    display_name: 'Antigravity (agy)',
+    protocol: 'acp',
+    command: 'agy',
+    args: ['acp'],
+    auth_mode: 'isolated_home',
+    mcp_server_name: 'meridian',
+    detected_path: 'C:\\tools\\agy.exe',
+  };
+
+  await withMockTauriInternals(
+    {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        calls.push({ cmd, args });
+        if (cmd === 'list_cli_driver_presets') {
+          return [tauriPreset] as T;
+        }
+        if (cmd === 'upsert_pool_endpoint') {
+          const req = args?.request as UpsertPoolEndpointRequest;
+          return {
+            ...req,
+            weight: req.weight ?? 100,
+            max_concurrency: req.max_concurrency ?? 2,
+            enabled: req.enabled ?? true,
+          } as T;
+        }
+        if (cmd === 'toggle_pool_endpoint') {
+          return {
+            ...request,
+            weight: 100,
+            max_concurrency: 2,
+            enabled: Boolean(args?.enabled),
+          } as T;
+        }
+        throw new Error(`unexpected command: ${cmd}`);
+      },
+    },
+    async () => {
+      const presets = await listCliDriverPresets();
+      assert.equal(presets.length, 1);
+      assert.equal(presets[0]?.detected_path, 'C:\\tools\\agy.exe');
+
+      const saved = await upsertPoolEndpoint(request);
+      assert.equal(saved.pool_id, 'pool_cli_agy');
+      assert.equal(saved.endpoint_kind.kind, 'cli_driver');
+
+      const toggled = await togglePoolEndpoint('ep_cli_agy_1', false);
+      assert.equal(toggled.enabled, false);
+    },
+  );
+
+  assert.deepEqual(calls[0], { cmd: 'list_cli_driver_presets', args: {} });
+  assert.equal(calls[1]?.cmd, 'upsert_pool_endpoint');
+  assert.deepEqual(calls[1]?.args?.request, request);
+  assert.deepEqual(calls[2], {
+    cmd: 'toggle_pool_endpoint',
+    args: { id: 'ep_cli_agy_1', enabled: false },
+  });
 });
