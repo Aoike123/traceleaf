@@ -281,6 +281,13 @@ impl GitRunner {
                 )));
             }
             let classic = self.run(repo, ["merge-tree", base.as_str(), target, source])?;
+            if !classic.ok {
+                return Err(CodeError::Git(format!(
+                    "classic merge-tree failed (exit {}): {}",
+                    classic.code,
+                    first_non_empty(&classic.stderr, &classic.stdout)
+                )));
+            }
             let conflicts = parse_classic_merge_tree(&classic.stdout);
             if conflicts.is_empty() {
                 return Err(CodeError::Git(format!(
@@ -290,10 +297,15 @@ impl GitRunner {
             }
             return Ok(conflicts);
         }
-        Ok(parse_write_tree_conflicts(
-            &write_tree.stdout,
-            &write_tree.stderr,
-        ))
+        let conflicts = parse_write_tree_conflicts(&write_tree.stdout, &write_tree.stderr);
+        if write_tree.code != 1 || conflicts.is_empty() {
+            return Err(CodeError::Git(format!(
+                "merge-tree failed (exit {}): {}",
+                write_tree.code,
+                first_non_empty(&write_tree.stderr, &write_tree.stdout)
+            )));
+        }
+        Ok(conflicts)
     }
 }
 

@@ -513,3 +513,171 @@ fn worktree_merge_executes_clean_merge_and_rejects_conflicts_and_dirty_trees() {
             .is_empty()
     );
 }
+
+#[test]
+fn concurrent_merges_on_same_target_repo_serialize_cleanly() {
+    let repo = TempRepo::new("wt-merge-serial");
+    repo.write("base.txt", "base\n");
+    repo.commit_all("init");
+    let wt_root = TempDir::new("wt-merge-serial-root");
+    let sup = Arc::new(supervisor(wt_root.path()));
+
+    let h1 = sup.prepare(&prepare_req(repo.path(), "thr-m1")).unwrap();
+    let h2 = sup.prepare(&prepare_req(repo.path(), "thr-m2")).unwrap();
+
+    std::fs::write(h1.effective_cwd.join("one.txt"), "one\n").unwrap();
+    repo.git.run_ok(&h1.effective_cwd, ["add", "-A"]).unwrap();
+    repo.git
+        .run_ok(&h1.effective_cwd, ["commit", "-m", "one"])
+        .unwrap();
+
+    std::fs::write(h2.effective_cwd.join("two.txt"), "two\n").unwrap();
+    repo.git.run_ok(&h2.effective_cwd, ["add", "-A"]).unwrap();
+    repo.git
+        .run_ok(&h2.effective_cwd, ["commit", "-m", "two"])
+        .unwrap();
+
+    // Prove repo-root lock serializes two distinct handles on the same target repo:
+    // Thread 1 holds the repo lock inside `merge_with_pre_apply_hook`; Thread 2 must wait
+    // until Thread 1 finishes rather than racing `git merge`.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let t2_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let sup1 = Arc::clone(&sup);
+    let id1 = h1.handle_id.clone();
+    let t1 = std::thread::spawn(move || {
+        sup1.merge_with_pre_apply_hook(&id1, "main", |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    });
+
+    entered_rx.recv().unwrap();
+
+    let sup2 = Arc::clone(&sup);
+    let id2 = h2.handle_id.clone();
+    let t2_done_flag = Arc::clone(&t2_finished);
+    let t2 = std::thread::spawn(move || {
+        let res = sup2.merge(&id2, "main");
+        t2_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        res
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(
+        !t2_finished.load(std::sync::atomic::Ordering::SeqCst),
+        "second handle merge must block on the target repository mutex while first merge is active"
+    );
+
+    release_tx.send(()).unwrap();
+    let r1 = t1.join().unwrap().expect("merge 1");
+    let r2 = t2.join().unwrap().expect("merge 2");
+    assert_ne!(r1.merged_commit, r2.merged_commit);
+    assert!(repo.path().join("one.txt").is_file());
+    assert!(repo.path().join("two.txt").is_file());
+}
+
+#[test]
+fn merge_detects_external_head_shift_and_preserves_preexisting_merge_head() {
+    let repo = TempRepo::new("wt-head-shift");
+    repo.write("base.txt", "base\n");
+    repo.commit_all("init");
+    let wt_root = TempDir::new("wt-head-shift-root");
+    let sup = supervisor(wt_root.path());
+
+    let handle = sup.prepare(&prepare_req(repo.path(), "thr-shift")).unwrap();
+    std::fs::write(handle.effective_cwd.join("wt.txt"), "from wt\n").unwrap();
+    repo.git
+        .run_ok(&handle.effective_cwd, ["add", "-A"])
+        .unwrap();
+    repo.git
+        .run_ok(&handle.effective_cwd, ["commit", "-m", "wt commit"])
+        .unwrap();
+
+    // 1. External HEAD advance right before merge apply must fail closed.
+    let err = sup
+        .merge_with_pre_apply_hook(&handle.handle_id, "main", |repo_root| {
+            std::fs::write(repo_root.join("ext.txt"), "external\n").unwrap();
+            repo.git.run_ok(repo_root, ["add", "-A"]).unwrap();
+            repo.git
+                .run_ok(repo_root, ["commit", "-m", "external head shift"])
+                .unwrap();
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), "conflict");
+    assert!(err.to_string().contains("shifted"));
+    assert!(!repo.path().join("wt.txt").exists());
+    assert!(repo.path().join("ext.txt").is_file());
+    assert!(
+        repo.git
+            .rev_parse_verify(repo.path(), "MERGE_HEAD")
+            .is_none()
+    );
+
+    // 2. Pre-existing MERGE_HEAD on target repo must fail closed without aborting it.
+    let ext_branch_head = {
+        repo.git
+            .run_ok(repo.path(), ["checkout", "-b", "external-conflict"])
+            .unwrap();
+        repo.write("shared.txt", "branch-side\n");
+        repo.commit_all("branch shared");
+        let oid = repo.git.run_ok(repo.path(), ["rev-parse", "HEAD"]).unwrap();
+        repo.git.run_ok(repo.path(), ["checkout", "main"]).unwrap();
+        repo.write("shared.txt", "main-side\n");
+        repo.commit_all("main shared");
+        oid
+    };
+    let merge_res = repo
+        .git
+        .run(repo.path(), ["merge", "--no-edit", ext_branch_head.trim()])
+        .unwrap();
+    assert!(!merge_res.ok, "external merge should conflict");
+    let preexisting_merge_head = repo
+        .git
+        .rev_parse_verify(repo.path(), "MERGE_HEAD")
+        .expect("preexisting MERGE_HEAD must exist");
+
+    let merge_err = sup.merge(&handle.handle_id, "main").unwrap_err();
+    assert_eq!(merge_err.kind(), "conflict");
+    assert_eq!(
+        repo.git.rev_parse_verify(repo.path(), "MERGE_HEAD"),
+        Some(preexisting_merge_head),
+        "merge() must never abort a pre-existing MERGE_HEAD"
+    );
+    let _ = repo.git.run(repo.path(), ["merge", "--abort"]);
+}
+
+#[test]
+fn merge_applies_pinned_source_commit_even_if_source_branch_moves() {
+    let repo = TempRepo::new("wt-pin-source");
+    repo.write("base.txt", "base\n");
+    repo.commit_all("init");
+    let wt_root = TempDir::new("wt-pin-source-root");
+    let sup = supervisor(wt_root.path());
+
+    let handle = sup.prepare(&prepare_req(repo.path(), "thr-pin")).unwrap();
+    std::fs::write(handle.effective_cwd.join("v1.txt"), "v1\n").unwrap();
+    repo.git
+        .run_ok(&handle.effective_cwd, ["add", "-A"])
+        .unwrap();
+    repo.git
+        .run_ok(&handle.effective_cwd, ["commit", "-m", "v1"])
+        .unwrap();
+
+    let wt_path = handle.effective_cwd.clone();
+    let git = repo.git.clone();
+    let report = sup
+        .merge_with_pre_apply_hook(&handle.handle_id, "main", |_| {
+            std::fs::write(wt_path.join("v2.txt"), "v2\n").unwrap();
+            git.run_ok(&wt_path, ["add", "-A"]).unwrap();
+            git.run_ok(&wt_path, ["commit", "-m", "v2"]).unwrap();
+        })
+        .expect("merge pinned commit");
+
+    assert!(repo.path().join("v1.txt").is_file());
+    assert!(
+        !repo.path().join("v2.txt").exists(),
+        "merge must apply pinned source_commit rather than later branch movement: {report:?}"
+    );
+}

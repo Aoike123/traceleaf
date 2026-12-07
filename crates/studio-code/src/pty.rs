@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -139,6 +140,7 @@ impl PtyOutput {
 }
 
 /// Live session handle.
+#[derive(Debug)]
 pub struct PtySession {
     /// Session identifier.
     pub id: String,
@@ -170,6 +172,19 @@ pub enum PtyEvent {
     Exit(Option<i32>),
 }
 
+/// Explicit capability summary reported by a [`PtyBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtyCapabilities {
+    /// Stable backend identifier (`command-pipes`, `conpty`, ...).
+    pub backend_id: &'static str,
+    /// `true` when the backend allocates a real OS pseudo-terminal.
+    pub pty_allocated: bool,
+    /// `true` when interactive terminal resizing and raw TTY semantics are supported.
+    pub interactive_pty: bool,
+    /// `true` when cancellation and shutdown terminate the entire descendant process tree.
+    pub process_tree_termination: bool,
+}
+
 /// Swappable terminal backend.
 ///
 /// Implement this trait to drop in `portable-pty` later; nothing else in the crate
@@ -180,6 +195,16 @@ pub trait PtyBackend: Send + Sync {
 
     /// `true` when the backend allocates a real pseudo terminal.
     fn allocates_pty(&self) -> bool;
+
+    /// Explicit capability report for this backend.
+    fn capabilities(&self) -> PtyCapabilities {
+        PtyCapabilities {
+            backend_id: self.id(),
+            pty_allocated: self.allocates_pty(),
+            interactive_pty: self.allocates_pty(),
+            process_tree_termination: true,
+        }
+    }
 
     /// Runs one session to completion (or timeout).
     fn run(&self, spec: &PtySpawnSpec) -> CodeResult<PtyOutput>;
@@ -212,6 +237,7 @@ pub trait PtyBackend: Send + Sync {
 pub struct CommandPtyRunner {
     sessions: Arc<Mutex<BTreeMap<String, SessionEntry>>>,
     finished_waiters: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    closed: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -398,6 +424,7 @@ impl CommandPtyRunner {
 
     /// Terminates all active sessions and joins all background reader/waiter threads.
     pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
         let entries: Vec<SessionEntry> = {
             let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard).into_values().collect()
@@ -511,6 +538,9 @@ impl PtyBackend for CommandPtyRunner {
         cancel: &PtyCancellation,
     ) -> CodeResult<PtyOutput> {
         let started = Instant::now();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CodeError::Process("pty backend is shutting down".into()));
+        }
         cancel.check()?;
         let mut process = RunningProcess::start(spec)?;
         cancel.attach(&process.tree)?;
@@ -567,11 +597,14 @@ impl PtyBackend for CommandPtyRunner {
             timed_out,
             truncated: stdout_truncated || stderr_truncated,
             duration_ms: started.elapsed().as_millis() as u64,
-            pty_allocated: false,
+            pty_allocated: self.allocates_pty(),
         })
     }
 
     fn spawn(&self, spec: &PtySpawnSpec) -> CodeResult<(PtySession, Receiver<PtyEvent>)> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CodeError::Process("pty backend is shutting down".into()));
+        }
         self.reap_finished_waiters();
         let started = Instant::now();
         let mut process = RunningProcess::start(spec)?;
@@ -621,6 +654,18 @@ impl PtyBackend for CommandPtyRunner {
             .sessions
             .lock()
             .map_err(|_| CodeError::Process("pty sessions registry poisoned".into()))?;
+        if self.closed.load(Ordering::Acquire) {
+            drop(sessions_guard);
+            let mut proc_guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            proc_guard.terminate();
+            let _ = proc_guard.wait();
+            proc_guard.join_stdin();
+            drop(proc_guard);
+            for reader in readers {
+                let _ = reader.join();
+            }
+            return Err(CodeError::Process("pty backend is shutting down".into()));
+        }
 
         let shared_waiter = shared.clone();
         let sessions_for_waiter = sessions.clone();
@@ -646,11 +691,12 @@ impl PtyBackend for CommandPtyRunner {
                     let _ = reader.join();
                 }
                 let _ = tx.send(PtyEvent::Exit(status.and_then(|s| s.code())));
-                let removed = sessions_for_waiter
+                // Hold `sessions` while pushing into `finished_waiters` so `shutdown()`
+                // cannot drain both maps in between removal and insertion.
+                let mut sessions_lock = sessions_for_waiter
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&key);
-                if let Some(entry) = removed
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = sessions_lock.remove(&key)
                     && let Some(waiter_handle) = entry.waiter
                 {
                     finished_waiters
@@ -666,8 +712,7 @@ impl PtyBackend for CommandPtyRunner {
                 proc_guard.terminate();
                 let _ = proc_guard.wait();
                 proc_guard.join_stdin();
-                // Waiter did not spawn; readers still moved into closure? On Err, closure wasn't
-                // executed, and process is terminated so readers will observe EOF if still owned.
+                // Waiter did not spawn; process is terminated so readers observe EOF.
                 return Err(CodeError::Process(format!("cannot spawn pty waiter: {e}")));
             }
         };
@@ -685,7 +730,7 @@ impl PtyBackend for CommandPtyRunner {
             PtySession {
                 id,
                 pid: Some(pid),
-                pty_allocated: false,
+                pty_allocated: self.allocates_pty(),
             },
             rx,
         ))

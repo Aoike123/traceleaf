@@ -234,3 +234,102 @@ fn resolve_cwd_prefers_worktree_when_present() {
 fn release_json_shape() {
     assert_eq!(release_json(ReleaseOutcome::Removed)["outcome"], "removed");
 }
+
+#[test]
+fn edit_and_write_mid_write_failure_preserve_original_and_clean_temp_files() {
+    let root = temp_root("atomic-fail");
+    write_file(&root, "target.txt", "alpha\nbeta\ngamma\n", true).unwrap();
+
+    let edit_err = edit_file_with_hooks(
+        &root,
+        "target.txt",
+        "beta",
+        "BETA",
+        false,
+        |tmp, _| {
+            tmp.write_all(b"partial-corrupt")?;
+            Err(std::io::Error::other("simulated mid-write failure"))
+        },
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(edit_err.kind(), "io_failed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("target.txt")).unwrap(),
+        "alpha\nbeta\ngamma\n"
+    );
+
+    let write_err = write_file_with_hooks(
+        &root,
+        "target.txt",
+        "full replacement",
+        false,
+        |tmp, _| {
+            tmp.write_all(b"half")?;
+            Err(std::io::Error::other("simulated overwrite failure"))
+        },
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(write_err.kind(), "io_failed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("target.txt")).unwrap(),
+        "alpha\nbeta\ngamma\n"
+    );
+
+    let entries: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["target.txt".to_string()]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn edit_and_overwrite_write_abort_on_concurrent_modification() {
+    let root = temp_root("atomic-race");
+    write_file(&root, "race.txt", "before\nline2\n", true).unwrap();
+    let target = root.join("race.txt");
+
+    let edit_err = edit_file_with_hooks(
+        &root,
+        "race.txt",
+        "before",
+        "after",
+        false,
+        |tmp, bytes| tmp.write_all(bytes),
+        || {
+            std::fs::write(&target, "external-edit-1\n").unwrap();
+        },
+    )
+    .unwrap_err();
+    assert_eq!(edit_err.kind(), "conflict");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "external-edit-1\n"
+    );
+
+    let write_err = write_file_with_hooks(
+        &root,
+        "race.txt",
+        "overwrite-attempt\n",
+        false,
+        |tmp, bytes| tmp.write_all(bytes),
+        || {
+            std::fs::write(&target, "external-edit-2-longer\n").unwrap();
+        },
+    )
+    .unwrap_err();
+    assert_eq!(write_err.kind(), "conflict");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "external-edit-2-longer\n"
+    );
+
+    let entries: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["race.txt".to_string()]);
+    let _ = std::fs::remove_dir_all(&root);
+}

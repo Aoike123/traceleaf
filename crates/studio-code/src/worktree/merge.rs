@@ -5,17 +5,29 @@ use crate::diff::MergeState;
 use crate::error::{CodeError, CodeResult};
 
 use super::supervisor::WorktreeSupervisor;
-use super::types::{MergeReport, now_ms};
+use super::types::{MergeReport, WorktreeRecord, now_ms};
+
+fn validate_commit_oid(oid: &str, label: &str) -> CodeResult<String> {
+    let trimmed = oid.trim();
+    if trimmed.len() < 7 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CodeError::Git(format!(
+            "invalid {label} commit OID: `{trimmed}`"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 impl WorktreeSupervisor {
-    /// Non-destructive merge probe; raises a `merge_conflict` attention item on conflict.
-    pub fn check_merge(&self, handle_id: &str, target_branch: &str) -> CodeResult<MergeState> {
-        let record = self
-            .record(handle_id)
-            .ok_or_else(|| CodeError::NotFound(format!("unknown worktree handle: {handle_id}")))?;
+    fn check_merge_locked(
+        &self,
+        record: &WorktreeRecord,
+        target_branch: &str,
+        target_ref: &str,
+        source_ref: &str,
+    ) -> CodeResult<MergeState> {
         let state = self
             .diff
-            .merge_state(&record.repo_root, target_branch, &record.branch);
+            .merge_state(&record.repo_root, target_ref, source_ref);
         if let MergeState::Conflicted(conflicts) = &state {
             let report = MergeConflictReport {
                 id: format!("code:merge:{}", record.isolation_ref),
@@ -32,9 +44,48 @@ impl WorktreeSupervisor {
         Ok(state)
     }
 
+    /// Non-destructive merge probe; raises a `merge_conflict` attention item on conflict.
+    pub fn check_merge(&self, handle_id: &str, target_branch: &str) -> CodeResult<MergeState> {
+        let target_branch = target_branch.trim();
+        if target_branch.is_empty() || target_branch.starts_with('-') {
+            return Err(CodeError::InvalidArgument(
+                "invalid target_branch for merge_check".into(),
+            ));
+        }
+
+        let op_mutex = self.op_lock(handle_id);
+        let _op_guard = op_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let record = self
+            .record(handle_id)
+            .ok_or_else(|| CodeError::NotFound(format!("unknown worktree handle: {handle_id}")))?;
+        if record.branch.starts_with('-') {
+            return Err(CodeError::InvalidArgument(
+                "invalid source worktree branch".into(),
+            ));
+        }
+
+        let repo_mutex = self.repo_lock(&record.repo_root)?;
+        let _repo_guard = repo_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+
+        self.check_merge_locked(&record, target_branch, target_branch, &record.branch)
+    }
+
     /// Runs `check_merge` first, verifies both worktree and target repository are clean,
     /// and safely merges the worktree branch into `target_branch` when clean.
     pub fn merge(&self, handle_id: &str, target_branch: &str) -> CodeResult<MergeReport> {
+        self.merge_with_pre_apply_hook(handle_id, target_branch, |_| {})
+    }
+
+    pub(crate) fn merge_with_pre_apply_hook<F>(
+        &self,
+        handle_id: &str,
+        target_branch: &str,
+        pre_apply_hook: F,
+    ) -> CodeResult<MergeReport>
+    where
+        F: FnOnce(&std::path::Path),
+    {
         let target_branch = target_branch.trim();
         if target_branch.is_empty() || target_branch.starts_with('-') {
             return Err(CodeError::InvalidArgument(
@@ -61,6 +112,21 @@ impl WorktreeSupervisor {
         if target_branch == record.branch {
             return Err(CodeError::InvalidArgument(
                 "cannot merge worktree branch into itself".into(),
+            ));
+        }
+
+        let repo_mutex = self.repo_lock(&record.repo_root)?;
+        let _repo_guard = repo_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // Fail closed if the target repository already has an in-progress merge.
+        if self
+            .git
+            .rev_parse_verify(&record.repo_root, "MERGE_HEAD")
+            .is_some()
+        {
+            return Err(CodeError::Conflict(
+                "target repository already has an in-progress merge; resolve or abort externally"
+                    .into(),
             ));
         }
 
@@ -113,9 +179,8 @@ impl WorktreeSupervisor {
             }
         }
 
-        let before_commit = self
-            .git
-            .run_ok(
+        let before_commit = validate_commit_oid(
+            &self.git.run_ok(
                 &record.repo_root,
                 [
                     "rev-parse",
@@ -123,13 +188,12 @@ impl WorktreeSupervisor {
                     "--end-of-options",
                     &format!("refs/heads/{target_branch}^{{commit}}"),
                 ],
-            )?
-            .trim()
-            .to_string();
+            )?,
+            "before_commit",
+        )?;
 
-        let source_commit = self
-            .git
-            .run_ok(
+        let source_commit = validate_commit_oid(
+            &self.git.run_ok(
                 &record.repo_root,
                 [
                     "rev-parse",
@@ -137,12 +201,12 @@ impl WorktreeSupervisor {
                     "--end-of-options",
                     &format!("refs/heads/{}^{{commit}}", record.branch),
                 ],
-            )?
-            .trim()
-            .to_string();
+            )?,
+            "source_commit",
+        )?;
 
-        // Always probe non-destructively first; fail closed on conflicts or probe errors.
-        match self.check_merge(handle_id, target_branch)? {
+        // Always probe non-destructively first against pinned OIDs; fail closed on conflicts or probe errors.
+        match self.check_merge_locked(&record, target_branch, &before_commit, &source_commit)? {
             MergeState::Clean => {}
             MergeState::Conflicted(conflicts) => {
                 return Err(CodeError::Conflict(format!(
@@ -170,11 +234,50 @@ impl WorktreeSupervisor {
             )?
             .ok;
 
+        pre_apply_hook(&record.repo_root);
+
+        // Re-verify right before applying the merge that target HEAD has not shifted externally
+        // and no external MERGE_HEAD appeared.
+        if self
+            .git
+            .rev_parse_verify(&record.repo_root, "MERGE_HEAD")
+            .is_some()
+        {
+            return Err(CodeError::Conflict(
+                "target repository entered an external merge before apply".into(),
+            ));
+        }
+        if self.git.current_branch(&record.repo_root).as_deref() != Some(target_branch) {
+            return Err(CodeError::Conflict(format!(
+                "target repository switched off `{target_branch}` before merge apply"
+            )));
+        }
+        let current_head = validate_commit_oid(
+            &self.git.run_ok(
+                &record.repo_root,
+                ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+            )?,
+            "HEAD",
+        )?;
+        if current_head != before_commit {
+            return Err(CodeError::Conflict(format!(
+                "target repository HEAD shifted from {before_commit} to {current_head} before merge"
+            )));
+        }
+
         let merged = self
             .git
-            .run(&record.repo_root, ["merge", "--no-edit", &record.branch])?;
+            .run(&record.repo_root, ["merge", "--no-edit", &source_commit])?;
         if !merged.ok {
-            let _ = self.git.run(&record.repo_root, ["merge", "--abort"]);
+            // Only abort if this transaction actually initiated MERGE_HEAD for `source_commit`.
+            if self
+                .git
+                .rev_parse_verify(&record.repo_root, "MERGE_HEAD")
+                .as_deref()
+                == Some(source_commit.as_str())
+            {
+                let _ = self.git.run(&record.repo_root, ["merge", "--abort"]);
+            }
             return Err(CodeError::Git(format!(
                 "git merge into `{target_branch}` failed: {}",
                 if merged.stderr.trim().is_empty() {

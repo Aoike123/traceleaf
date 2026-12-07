@@ -19,6 +19,11 @@ impl CodeStudio {
         call: &ToolCall,
         shell: Option<&ShellCall>,
     ) -> CodeResult<ToolResult> {
+        if self.gate.is_shutting_down() {
+            return Err(CodeError::Conflict(
+                "code studio is shutting down; new calls are rejected".into(),
+            ));
+        }
         let cwd = if matches!(
             call.name.as_str(),
             "code_edit" | "code_write" | "code_revert" | "code_shell"
@@ -115,6 +120,7 @@ impl CodeStudio {
         content["command"] = Value::String(command);
         content["cwd"] = Value::String(to_posix(&run_cwd));
         content["backend"] = Value::String(self.pty.id().to_string());
+        content["interactive_pty"] = Value::Bool(self.pty.capabilities().interactive_pty);
         Ok(ToolResult {
             ok,
             content: vec![content],

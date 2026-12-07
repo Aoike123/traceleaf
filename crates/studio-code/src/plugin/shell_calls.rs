@@ -1,11 +1,81 @@
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use os_studio_sdk::StudioError;
 
 use crate::pty::PtyCancellation;
 
 pub(super) type ShellCalls = Arc<Mutex<HashMap<(String, String), Arc<PtyCancellation>>>>;
+
+#[derive(Default)]
+struct GateState {
+    shutting_down: bool,
+    in_flight: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ShutdownGate {
+    state: Mutex<GateState>,
+    drained: Condvar,
+}
+
+pub(super) struct AdmissionGuard {
+    gate: Arc<ShutdownGate>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight == 0 {
+            self.gate.drained.notify_all();
+        }
+    }
+}
+
+impl ShutdownGate {
+    pub(super) fn try_enter(self: &Arc<Self>) -> Result<AdmissionGuard, StudioError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| StudioError::Message("shutdown gate poisoned".into()))?;
+        if state.shutting_down {
+            return Err(StudioError::Message(
+                "code studio is shutting down; new calls are rejected".into(),
+            ));
+        }
+        state.in_flight += 1;
+        Ok(AdmissionGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    pub(super) fn begin_shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.shutting_down = true;
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutting_down
+    }
+
+    pub(super) fn wait_all_drained(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.in_flight > 0 {
+            state = self
+                .drained
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
 
 pub(super) struct ShellCall {
     calls: ShellCalls,
@@ -54,6 +124,19 @@ pub(super) fn cancel_registered(
         .get(key)
         .cloned();
     if let Some(call) = call {
+        call.cancel();
+    }
+    Ok(())
+}
+
+pub(super) fn cancel_all_registered(calls: &ShellCalls) -> Result<(), StudioError> {
+    let active: Vec<Arc<PtyCancellation>> = calls
+        .lock()
+        .map_err(|_| StudioError::Message("shell call registry poisoned".into()))?
+        .values()
+        .cloned()
+        .collect();
+    for call in active {
         call.cancel();
     }
     Ok(())

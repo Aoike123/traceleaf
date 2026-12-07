@@ -254,3 +254,27 @@ fn cancelled_token_rejects_run_cancellable_before_spawning() {
     assert_eq!(err.kind(), "process_failed");
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+#[test]
+fn capabilities_report_accurately_and_shutdown_closes_runner() {
+    let cwd = temp_cwd("caps-closed");
+    let runner = CommandPtyRunner::new();
+    let caps = runner.capabilities();
+    assert_eq!(caps.backend_id, "command-pipes");
+    assert!(!caps.pty_allocated);
+    assert!(!caps.interactive_pty);
+    assert!(caps.process_tree_termination);
+    assert_eq!(caps.pty_allocated, runner.allocates_pty());
+
+    runner.shutdown();
+    let spec = PtySpawnSpec::new("echo", &cwd);
+    assert_eq!(runner.spawn(&spec).unwrap_err().kind(), "process_failed");
+    assert_eq!(
+        runner
+            .run_cancellable(&spec, &PtyCancellation::default())
+            .unwrap_err()
+            .kind(),
+        "process_failed"
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
+}
