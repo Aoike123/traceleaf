@@ -107,6 +107,8 @@ fn write<T>(
 // The report API carries no workspace or thread. Prefer the job's attribution.
 // Only untracked jobs use this workspace, and only threadless jobs need an inbox thread.
 const MEDIA_INBOX: &str = "os-pool:media-inbox";
+const MEDIA_INBOX_TRACK_JSON: &str =
+    r#"{"track":"native","pool_id":"pool_media_drivers","model":"system","reasoning_effort":null}"#;
 
 fn insert_alert(conn: &Connection, alert: &AmbiguousAlert) -> Result<(), DbError> {
     let (workspace, studio, thread): (String, String, Option<String>) = conn.query_row(
@@ -120,8 +122,8 @@ fn insert_alert(conn: &Connection, alert: &AmbiguousAlert) -> Result<(), DbError
             let thread = format!("os-pool:media-inbox:{workspace}");
             conn.execute(
                 "INSERT INTO threads (id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, 'ceo', 'Media alerts', '{}', 'idle', ?4, ?4) ON CONFLICT(id) DO NOTHING",
-                params![thread, workspace, studio, alert.created_at_ms],
+                 VALUES (?1, ?2, ?3, 'ceo', 'Media alerts', ?4, 'idle', ?5, ?5) ON CONFLICT(id) DO NOTHING",
+                params![thread, workspace, studio, MEDIA_INBOX_TRACK_JSON, alert.created_at_ms],
             )?;
             thread
         }
@@ -189,8 +191,8 @@ pub(crate) fn initialize_ambiguities(db: &OsDb) -> Result<(), PoolError> {
         tx.execute(&format!("{ORPHANS}
             INSERT INTO threads (id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
             SELECT 'os-pool:media-inbox:' || workspace_id, workspace_id, studio_id, 'ceo', 'Media alerts',
-                '{{}}', 'idle', created_at_ms, created_at_ms FROM orphans WHERE thread_id IS NULL ORDER BY ledger_row
-            ON CONFLICT(id) DO NOTHING"), [])?;
+                ?1, 'idle', created_at_ms, created_at_ms FROM orphans WHERE thread_id IS NULL ORDER BY ledger_row
+            ON CONFLICT(id) DO NOTHING"), [MEDIA_INBOX_TRACK_JSON])?;
         Ok(tx.execute(&format!("{ORPHANS}
             INSERT INTO attention_queue (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
             SELECT 'ambiguous-' || lower(hex(randomblob(16))), studio_id, workspace_id,

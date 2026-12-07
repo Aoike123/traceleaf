@@ -2125,3 +2125,63 @@ async fn phase2_cycle_drill_uses_endpoint_calls_and_model_weights_in_each_interv
     assert_eq!(drill.segments[1].kind, "unvalued");
     assert_eq!(drill.segments[2].kind, "external");
 }
+
+#[tokio::test]
+async fn meridian_app_shutdown_and_media_inbox_thread_bootstrap_integration() {
+    use os_pool::EndpointOutcome;
+
+    let app = MeridianApp::in_memory().unwrap();
+    register_workspace_and_thread(&app, "ws_int", "thr_int", std::path::Path::new("."));
+
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_media_int".into(),
+        pool_id: "pool_media_drivers".into(),
+        endpoint_kind: EndpointKind::MediaDriver {
+            driver_id: "remotion".into(),
+            base_url: None,
+        },
+        credential_ref: String::new(),
+        models: vec![],
+        weight: Some(1),
+        max_concurrency: Some(1),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+
+    // Trigger an untracked ambiguous media job alert so os-pool creates its synthetic media-inbox thread.
+    app.pool_router().report(
+        "ep_media_int",
+        EndpointOutcome::Ambiguous {
+            job_id: "media_untracked_1".into(),
+            detail: "timeout".into(),
+        },
+    );
+
+    let boot = app.get_bootstrap_state().await.unwrap();
+    let inbox_thread = boot
+        .threads
+        .iter()
+        .find(|t| t.id.starts_with("os-pool:media-inbox:"))
+        .expect("synthetic media-inbox thread must deserialize via get_bootstrap_state");
+    assert_eq!(inbox_thread.role_id, "ceo");
+
+    let errors = app.shutdown().await;
+    assert!(errors.is_empty(), "expected clean studio shutdown: {errors:?}");
+
+    let post_shutdown = app
+        .send_turn(
+            "thr_int".into(),
+            TurnInput {
+                text: "after shutdown".into(),
+                image_paths: vec![],
+                focus_json: None,
+            },
+        )
+        .await;
+    assert!(
+        post_shutdown.is_err(),
+        "sending turns after MeridianApp::shutdown must be rejected"
+    );
+}

@@ -332,6 +332,7 @@ impl MeridianApp {
     }
 
     pub async fn shutdown(&self) -> Vec<(String, os_studio_sdk::StudioError)> {
+        self.runtime.shutdown().await;
         let errors = self.studios.shutdown_all().await;
         let pending = self
             .pending_telemetry
