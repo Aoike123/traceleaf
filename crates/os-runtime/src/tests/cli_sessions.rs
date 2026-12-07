@@ -1318,3 +1318,87 @@ async fn codex_verify_steer_preserves_turn_id_for_subsequent_interrupt() {
     assert_eq!(interrupt["params"]["threadId"], "session");
     assert_eq!(interrupt["params"]["turnId"], "turn-active-1");
 }
+
+#[tokio::test]
+async fn cli_session_panic_closes_mcp_releases_leases_and_redacts_secret() {
+    struct PanickingCliLauncher {
+        panic_first: std::sync::atomic::AtomicBool,
+    }
+    struct FollowupCliIo {
+        queue: VecDeque<Value>,
+    }
+    #[async_trait]
+    impl CliIo for FollowupCliIo {
+        async fn send(&mut self, f: Value) -> Result<(), RuntimeError> {
+            let id = &f["id"];
+            match f["method"].as_str().unwrap() {
+                "initialize" => self.queue.push_back(json!({"id": id, "result": {}})),
+                "initialized" => {}
+                "thread/start" => self
+                    .queue
+                    .push_back(json!({"id": id, "result": {"thread": {"id": "sess-ok"}}})),
+                "turn/start" => {
+                    self.queue
+                        .push_back(json!({"id": id, "result": {"turn": {"id": "turn-ok"}}}));
+                    self.queue.push_back(json!({
+                        "method": "item/agentMessage/delta",
+                        "params": {"delta": "recovered"}
+                    }));
+                    self.queue.push_back(json!({
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "turn-ok", "status": "completed"}}
+                    }));
+                }
+                other => panic!("unexpected frame {other}"),
+            }
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<Value, RuntimeError> {
+            self.queue.pop_front().ok_or_else(|| error("eof"))
+        }
+    }
+    #[async_trait]
+    impl CliLauncher for PanickingCliLauncher {
+        async fn launch(&self, _: &CliLaunch) -> Result<Box<dyn CliIo>, RuntimeError> {
+            if self.panic_first.swap(false, Ordering::SeqCst) {
+                panic!("cli launch exploded with super-secret-key");
+            }
+            Ok(Box::new(FollowupCliIo {
+                queue: VecDeque::new(),
+            }))
+        }
+    }
+
+    let leases = Arc::new(Leases::default());
+    let f = Fixture::configured(vec![], false, |cfg, cli_orch, _| {
+        cfg.redaction_secrets
+            .push(zeroize::Zeroizing::new("super-secret-key".into()));
+        cli_orch.launcher = Arc::new(PanickingCliLauncher {
+            panic_first: std::sync::atomic::AtomicBool::new(true),
+        });
+        cli_orch.leases = leases.clone();
+    });
+
+    let tid = f.thread(cli()).await;
+    let mut rx = f.rt.subscribe();
+    let failed = f.rt.send_turn(&tid, input("first")).await.unwrap();
+    let queued = f.rt.enqueue_followup(&tid, input("second")).await.unwrap();
+
+    assert_eq!(finish(&mut rx, &failed).await.1, TurnFinishStatus::Failed);
+    let err = f.rt.turn_error(&tid, &failed).unwrap().unwrap();
+    assert!(err.contains("panicked"), "unexpected err: {err}");
+    assert!(!err.contains("super-secret-key"), "secret leaked: {err}");
+    assert!(leases.held.lock().unwrap().is_empty());
+
+    assert_eq!(
+        finish(&mut rx, &queued).await.1,
+        TurnFinishStatus::Completed
+    );
+    assert!(
+        f.rt.transcript(&tid)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| matches!(m, CanonicalMessage::Assistant { text, .. } if text == "recovered"))
+    );
+}

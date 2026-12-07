@@ -48,11 +48,21 @@ impl Handoff {
     ) -> Result<Self, RuntimeError> {
         let mut transcript = history.handoff()?;
         let mut images = vec![];
-        for msg in transcript["messages"].as_array_mut().unwrap() {
+        let messages = transcript
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| error("handoff transcript missing messages array"))?;
+        for msg in messages {
             if let Some(items) = msg.get_mut("images").and_then(Value::as_array_mut) {
                 for image in items {
-                    let mime = image["mime"].as_str().unwrap();
-                    let data = image["base64"].as_str().unwrap();
+                    let mime = image
+                        .get("mime")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| error("handoff image missing mime"))?;
+                    let data = image
+                        .get("base64")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| error("handoff image missing base64"))?;
                     images.push(driver.format_image(mime, data));
                     *image = json!({"attachment":images.len(),"mime":mime});
                 }
@@ -130,17 +140,17 @@ pub struct CliOrchestrator {
 }
 
 pub(crate) struct CliRunRequest<'a> {
-    pub turn: &'a mut Turn,
-    pub studio: Arc<dyn StudioPlugin>,
-    pub drivers: &'a CliDriverRegistry,
-    pub history: &'a mut CanonicalTranscript,
-    pub telemetry: &'a dyn TelemetryStore,
-    pub backend: &'a CliBackend,
-    pub pool: &'a str,
-    pub model: Option<&'a str>,
-    pub effort: Option<&'a str>,
-    pub guardrails: TurnGuardrails,
-    pub data_dir: Option<&'a std::path::Path>,
+    pub(crate) turn: &'a mut Turn,
+    pub(crate) studio: Arc<dyn StudioPlugin>,
+    pub(crate) drivers: &'a CliDriverRegistry,
+    pub(crate) history: &'a mut CanonicalTranscript,
+    pub(crate) telemetry: &'a dyn TelemetryStore,
+    pub(crate) backend: &'a CliBackend,
+    pub(crate) pool: &'a str,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) effort: Option<&'a str>,
+    pub(crate) guardrails: TurnGuardrails,
+    pub(crate) data_dir: Option<&'a std::path::Path>,
 }
 
 impl CliOrchestrator {
@@ -271,9 +281,9 @@ impl CliOrchestrator {
             };
             let result = tokio::select! {
                 biased;
-                result = std::panic::AssertUnwindSafe(cli_session).catch_unwind() => result.unwrap_or_else(|_| {
+                result = std::panic::AssertUnwindSafe(cli_session).catch_unwind() => result.unwrap_or_else(|payload| {
                     server.cancel_calls();
-                    Err(error("CLI session panicked").into())
+                    Err(crate::runtime::format_panic_error("CLI session panicked", payload).into())
                 }),
                 stopped = server.wait() => {
                     let err = stopped.err().unwrap_or_else(|| error("MCP server stopped during CLI session"));
@@ -534,5 +544,31 @@ async fn session(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::ImageInput;
+
+    #[test]
+    fn handoff_handles_valid_images_and_rejects_malformed_transcript_without_panicking() {
+        let driver = CliDriverRegistry::default();
+        let acp = driver.get(&os_pool::CliProtocol::Acp).unwrap();
+
+        let history = CanonicalTranscript {
+            messages: vec![CanonicalMessage::User {
+                text: "look".into(),
+                images: vec![ImageInput {
+                    mime: "image/png".into(),
+                    base64: "AAAA".into(),
+                }],
+            }],
+        };
+        let handoff = Handoff::new(&history, "sys".into(), acp).unwrap();
+        assert_eq!(handoff.images.len(), 1);
+        assert!(handoff.text.contains("sys"));
+        assert!(handoff.text.contains("\"attachment\":1"));
     }
 }

@@ -20,7 +20,7 @@ pub(crate) fn validate_arguments(
 }
 
 pub struct LoopGuard {
-    pub max_steps: usize,
+    max_steps: usize,
     steps: usize,
     retries: u8,
     max_retries: u8,
@@ -252,17 +252,19 @@ impl ScopedMcpGate {
         call_id
     }
     pub(crate) fn assistant_delta(&mut self, raw: &str) {
-        if self.pending_text.is_none() {
-            let index = self.transcript.messages.len();
-            self.transcript.messages.push(CanonicalMessage::Assistant {
+        let transcript = &mut self.transcript;
+        let redactor = &self.redactor;
+        let (index, dfa) = self.pending_text.get_or_insert_with(|| {
+            let index = transcript.messages.len();
+            transcript.messages.push(CanonicalMessage::Assistant {
                 text: String::new(),
                 calls: vec![],
                 native: None,
             });
-            self.pending_text = Some((index, os_core::RedactionDfa::new(self.redactor.0.clone())));
-        }
-        let (index, dfa) = self.pending_text.as_mut().unwrap();
-        if let CanonicalMessage::Assistant { text, .. } = &mut self.transcript.messages[*index] {
+            (index, os_core::RedactionDfa::new(redactor.0.clone()))
+        });
+        if let Some(CanonicalMessage::Assistant { text, .. }) = transcript.messages.get_mut(*index)
+        {
             text.push_str(&dfa.push_chunk(raw));
         }
     }

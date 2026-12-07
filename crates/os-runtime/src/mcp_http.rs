@@ -7,7 +7,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::Mutex,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -49,10 +49,12 @@ pub(crate) fn secret() -> Result<String, RuntimeError> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+const MAX_CONCURRENT_MCP_CONNECTIONS: usize = 64;
+
 pub(crate) struct McpServer {
-    pub url: String,
+    pub(crate) url: String,
     #[cfg(test)]
-    pub test_client: TestClient,
+    pub(crate) test_client: TestClient,
     stop: CancellationToken,
     tools_cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
@@ -81,13 +83,36 @@ impl McpServer {
         };
         let calls = tools_cancel.clone();
         let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
             loop {
-                let conn =
-                    tokio::select! {biased;_=cancel.cancelled()=>break,v=listener.accept()=>v};
+                while connections.len() >= MAX_CONCURRENT_MCP_CONNECTIONS {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = connections.join_next() => {}
+                    }
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let conn = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    v = listener.accept() => v,
+                };
                 let Ok((stream, _)) = conn else { break };
-                // Serialize calls, completion verification and shutdown on the same gate.
-                let _ = serve(stream, addr, &token, &session, &gate, &cancel, &calls).await;
+                let token = token.clone();
+                let session = session.clone();
+                let gate = gate.clone();
+                let cancel = cancel.clone();
+                let calls = calls.clone();
+                connections.spawn(async move {
+                    // Serialize gate operations via `gate.lock().await`, without blocking accept
+                    // on slow or stalled client header reads.
+                    let _ = serve(stream, addr, &token, &session, &gate, &cancel, &calls).await;
+                });
             }
+            while connections.join_next().await.is_some() {}
         });
         Ok(Self {
             url: format!("http://{addr}/mcp"),
@@ -137,10 +162,10 @@ async fn reply(
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n{session}Content-Length: {}\r\n\r\n{content}",
         content.len()
     );
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        stream.write_all(message.as_bytes()),
-    )
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        stream.write_all(message.as_bytes()).await?;
+        stream.flush().await
+    })
     .await
     .map_err(error)?
     .map_err(error)
@@ -404,5 +429,184 @@ impl TestClient {
             serde_json::from_slice(&reply.body).map_err(error)?,
             reply.headers.get("mcp-session-id").cloned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ScopedMcpGateConfig, id};
+    use os_core::OsError;
+    use os_governance::{LeaseManager, ResourceLease};
+    use os_studio_sdk::{
+        PrepareWorkspaceReq, StudioContextBlock, StudioError, StudioManifest, StudioPlugin,
+        StudioSessionCtx, ToolCall, ToolDef, ToolResult, WorkspaceHandle,
+    };
+    use tokio::sync::broadcast;
+
+    struct DummyStudio;
+    #[async_trait::async_trait]
+    impl StudioPlugin for DummyStudio {
+        fn manifest(&self) -> StudioManifest {
+            StudioManifest {
+                id: "studio".into(),
+                label: "Studio".into(),
+                icon: String::new(),
+                concurrency_mode: os_studio_sdk::ConcurrencyMode::ResourceLease,
+                cost_unit_label: None,
+            }
+        }
+        async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+            Ok(vec![])
+        }
+        async fn call_tool(
+            &self,
+            _: &StudioSessionCtx,
+            _: ToolCall,
+        ) -> Result<ToolResult, StudioError> {
+            unreachable!()
+        }
+        async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+        async fn render_context(
+            &self,
+            _: &StudioSessionCtx,
+        ) -> Result<StudioContextBlock, StudioError> {
+            unreachable!()
+        }
+        fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+            vec![]
+        }
+        async fn verify_edits(
+            &self,
+            _: &StudioSessionCtx,
+            _: &[String],
+        ) -> Result<Vec<String>, StudioError> {
+            Ok(vec![])
+        }
+        async fn prepare_workspace(
+            &self,
+            _: PrepareWorkspaceReq,
+        ) -> Result<WorkspaceHandle, StudioError> {
+            unreachable!()
+        }
+        async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+    }
+
+    struct DummyLeases;
+    #[async_trait::async_trait]
+    impl LeaseManager for DummyLeases {
+        async fn acquire(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: i64,
+        ) -> Result<ResourceLease, OsError> {
+            unreachable!()
+        }
+        async fn heartbeat(&self, _: &str, _: &str, _: i64) -> Result<(), OsError> {
+            Ok(())
+        }
+        async fn release(&self, _: &str, _: &str) -> Result<(), OsError> {
+            Ok(())
+        }
+        async fn release_all_for_thread(&self, _: &str) -> Result<usize, OsError> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn read_request_handles_split_header_boundary_and_rejects_oversized_header() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let write_task = tokio::spawn(async move {
+            client
+                .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:80\r\nContent-Length: 2\r\n\r")
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            client.write_all(b"\n{}").await.unwrap();
+        });
+        let req = read_request(&mut server).await.unwrap();
+        write_task.await.unwrap();
+        assert_eq!(req.line, "POST /mcp HTTP/1.1");
+        assert_eq!(req.body, b"{}");
+
+        let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+        tokio::spawn(async move {
+            let giant = vec![b'a'; 20 * 1024];
+            let _ = client.write_all(&giant).await;
+        });
+        let err = read_request(&mut server).await.err().unwrap().to_string();
+        assert!(
+            err.contains("oversized MCP header"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_client_does_not_block_subsequent_mcp_request_or_close() {
+        let token = "tok".to_owned();
+        let gate = Arc::new(Mutex::new(
+            ScopedMcpGate::new(
+                ScopedMcpGateConfig {
+                    session_token: token.clone(),
+                    thread_id: "t1".into(),
+                    studio_id: "studio".into(),
+                    workspace_id: "ws".into(),
+                    max_verify_steer_retries: 1,
+                },
+                StudioSessionCtx {
+                    studio_id: "studio".into(),
+                    workspace_id: "ws".into(),
+                    root_path: std::env::temp_dir(),
+                    thread_id: "t1".into(),
+                    role_id: "coder".into(),
+                    focus_json: None,
+                },
+                Arc::new(DummyStudio),
+                Arc::new(DummyLeases),
+                None,
+                broadcast::channel(8).0,
+                id("turn"),
+                4,
+            )
+            .unwrap(),
+        ));
+        let server = McpServer::start(gate, token, &CancellationToken::new())
+            .await
+            .unwrap();
+        let addr = server.test_client.addr;
+
+        let stalled = match tokio::net::TcpStream::connect(addr).await {
+            Ok(sock) => sock,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                server.close().await.unwrap();
+                return;
+            }
+            Err(e) => panic!("unexpected connect error: {e}"),
+        };
+
+        let (reply, session) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            server.test_client.post(
+                json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}),
+                None,
+            ),
+        )
+        .await
+        .expect("legitimate request must not wait for stalled client")
+        .unwrap();
+        assert!(reply["result"]["protocolVersion"].is_string());
+        assert!(session.is_some());
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), server.close())
+            .await
+            .expect("server close must cancel stalled header reader immediately")
+            .unwrap();
+        drop(stalled);
     }
 }
