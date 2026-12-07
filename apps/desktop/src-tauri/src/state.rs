@@ -116,6 +116,27 @@ impl AppState {
         Ok(Self { app: Arc::new(app) })
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_at_with_options(
+        db_path: PathBuf,
+        data_dir: PathBuf,
+        mut options: AppOptions,
+    ) -> Result<Self, AppError> {
+        let cfg = VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
+        options
+            .app_version
+            .get_or_insert_with(|| env!("CARGO_PKG_VERSION").to_owned());
+        options.data_dir.get_or_insert_with(|| data_dir.clone());
+        options
+            .worktree_root
+            .get_or_insert_with(|| data_dir.join("worktrees"));
+        let app = MeridianApp::open_at(db_path, cfg, options)?;
+        Ok(Self { app: Arc::new(app) })
+    }
+
     pub fn in_memory() -> Result<Self, AppError> {
         Self::in_memory_with_options(VideoWorkerConfig::default(), AppOptions::default())
     }

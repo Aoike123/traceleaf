@@ -474,35 +474,61 @@ fn build_dsh_patch_yaml(c: &CliLaunch, api_key_env: Option<&str>) -> String {
     lines.join("\n") + "\n"
 }
 
+fn is_protected_isolation_env_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "MERIDIAN_STUDIO_TOKEN"
+            | "HOME"
+            | "USERPROFILE"
+            | "CODEX_HOME"
+            | "GEMINI_CLI_HOME"
+            | "DSH_HOME"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+    )
+}
+
+fn build_launch_env(
+    c: &CliLaunch,
+    home: Option<&Path>,
+) -> Result<BTreeMap<OsString, OsString>, RuntimeError> {
+    let driver = &c.driver;
+    let mut env = match (&driver.auth_mode, home) {
+        (CliAuthMode::HostAuth, _) => host_auth_env(&driver.extra_env),
+        (_, Some(dir)) => {
+            let mut e = isolated_env(dir);
+            for (k, v) in &driver.extra_env {
+                if !is_protected_isolation_env_key(k) {
+                    e.insert(k.into(), v.into());
+                }
+            }
+            e
+        }
+        (_, None) => return Err(error("isolated home required by CLI auth_mode")),
+    };
+
+    if driver.auth_mode == CliAuthMode::ApiKeyIsolated
+        && let (Some(env_name), Some(secret)) = (&driver.api_key_env, &c.api_secret)
+    {
+        env.insert(env_name.into(), secret.as_str().into());
+    }
+    env.insert(
+        "MERIDIAN_STUDIO_TOKEN".into(),
+        c.session_token.as_str().into(),
+    );
+    Ok(env)
+}
+
 #[async_trait]
 impl CliLauncher for ProcessCliLauncher {
     async fn launch(&self, c: &CliLaunch) -> Result<Box<dyn CliIo>, RuntimeError> {
         let home = c.verified_home()?;
         let mut policy = None;
         let driver = &c.driver;
-        let mut env = match (&driver.auth_mode, &home) {
-            (CliAuthMode::HostAuth, _) => host_auth_env(&driver.extra_env),
-            (_, Some(dir)) => {
-                let mut e = isolated_env(dir);
-                for (k, v) in &driver.extra_env {
-                    if k != "MERIDIAN_STUDIO_TOKEN" {
-                        e.insert(k.into(), v.into());
-                    }
-                }
-                e
-            }
-            (_, None) => return Err(error("isolated home required by CLI auth_mode")),
-        };
-
-        if driver.auth_mode == CliAuthMode::ApiKeyIsolated
-            && let (Some(env_name), Some(secret)) = (&driver.api_key_env, &c.api_secret)
-        {
-            env.insert(env_name.into(), secret.as_str().into());
-        }
-        env.insert(
-            "MERIDIAN_STUDIO_TOKEN".into(),
-            c.session_token.as_str().into(),
-        );
+        let mut env = build_launch_env(c, home.as_deref())?;
 
         let mut cmd = Command::new(resolve_cli_command(&driver.command));
         let close_stdin_after_send = driver.protocol == CliProtocol::DshHeadlessJson;
@@ -537,10 +563,22 @@ priority = 999
                     if let Some(m) = &c.model {
                         cmd.arg("--model").arg(m);
                     }
-                } else if driver.driver_id == "agy"
-                    && let Some(dir) = &home
-                {
-                    cmd.arg("--app-data-dir").arg(dir);
+                } else if driver.driver_id == "agy" {
+                    if let Some(dir) = &home {
+                        cmd.arg("--app-data-dir").arg(dir);
+                    }
+                } else {
+                    // Custom ACP drivers must enforce either explicit sandbox arguments
+                    // or an isolated home/environment; never launch unsandboxed host-auth ACP.
+                    let has_sandbox_args = driver.sandbox_args.iter().any(|a| !a.trim().is_empty());
+                    if home.is_none() && !has_sandbox_args {
+                        return Err(error(
+                            "custom ACP CLI driver requires non-empty sandbox_args or isolated auth_mode",
+                        ));
+                    }
+                    if let Some(dir) = &home {
+                        env.insert("MERIDIAN_ACP_ISOLATED_HOME".into(), dir.into());
+                    }
                 }
             }
             CliProtocol::DshRpc => {
@@ -668,5 +706,141 @@ mod tests {
         let err = io.recv().await.unwrap_err().to_string();
         assert!(err.contains("CLI closed stdout"), "unexpected err: {err}");
         assert!(err.contains("cli-fatal-error"), "missing stderr in: {err}");
+    }
+
+    #[tokio::test]
+    async fn custom_acp_host_auth_requires_sandbox_args() {
+        let dir = std::env::temp_dir().join(id("meridian-acp-sandbox"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let launcher = ProcessCliLauncher;
+        let launch = CliLaunch {
+            test_client: crate::mcp_http::TestClient::dummy(),
+            backend: CliBackend::Custom("custom-acp".into()),
+            driver: ResolvedCliDriver {
+                driver_id: "custom-acp".into(),
+                protocol: CliProtocol::Acp,
+                command: if cfg!(windows) {
+                    "cmd.exe".into()
+                } else {
+                    "sh".into()
+                },
+                args: vec![],
+                auth_mode: CliAuthMode::HostAuth,
+                isolated_home: None,
+                account_id: None,
+                api_key_env: None,
+                base_url: None,
+                api_protocol: None,
+                extra_env: Default::default(),
+                sandbox_args: vec![],
+            },
+            home: dir.clone(),
+            account_id: "acc".into(),
+            accounts: Arc::new(CodexAccountRegistry::new()),
+            cwd: dir.clone(),
+            model: None,
+            gate_url: "http://127.0.0.1:0/mcp".into(),
+            session_token: "tok".into(),
+            api_secret: None,
+            resume_session_id: None,
+            guardrails: TurnGuardrails {
+                timeout_seconds: 60,
+                codex_network_access: false,
+                subagent_policy: SubagentPolicy::Auto,
+                auto_substitute: false,
+            },
+        };
+        let err = match launcher.launch(&launch).await {
+            Ok(_) => panic!("custom ACP HostAuth without sandbox args must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("sandbox_args"), "unexpected err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn isolated_home_blocks_host_identity_env_overrides() {
+        let dir = std::env::temp_dir().join(id("meridian-acp-env"));
+        let iso = dir.join("iso");
+        std::fs::create_dir_all(&iso).unwrap();
+        let accounts = Arc::new(CodexAccountRegistry::new());
+        accounts
+            .import_account("acc-iso", iso.clone(), "cred-iso")
+            .unwrap();
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("HOME".into(), "C:\\attacker-home".into());
+        extra_env.insert("USERPROFILE".into(), "C:\\attacker-profile".into());
+        extra_env.insert("MERIDIAN_STUDIO_TOKEN".into(), "spoofed-token".into());
+        extra_env.insert("CUSTOM_SAFE_FLAG".into(), "allowed-val".into());
+
+        let launch = CliLaunch {
+            test_client: crate::mcp_http::TestClient::dummy(),
+            backend: CliBackend::Custom("custom-acp".into()),
+            driver: ResolvedCliDriver {
+                driver_id: "custom-acp".into(),
+                protocol: CliProtocol::Acp,
+                command: if cfg!(windows) {
+                    "cmd.exe".into()
+                } else {
+                    "sh".into()
+                },
+                args: if cfg!(windows) {
+                    vec!["/C".into(), "echo not-json".into()]
+                } else {
+                    vec!["-c".into(), "echo not-json".into()]
+                },
+                auth_mode: CliAuthMode::IsolatedHome,
+                isolated_home: Some(iso.clone()),
+                account_id: Some("acc-iso".into()),
+                api_key_env: None,
+                base_url: None,
+                api_protocol: None,
+                extra_env,
+                sandbox_args: vec![],
+            },
+            home: iso.clone(),
+            account_id: "acc-iso".into(),
+            accounts,
+            cwd: dir.clone(),
+            model: None,
+            gate_url: "http://127.0.0.1:0/mcp".into(),
+            session_token: "real-session-tok".into(),
+            api_secret: None,
+            resume_session_id: None,
+            guardrails: TurnGuardrails {
+                timeout_seconds: 60,
+                codex_network_access: false,
+                subagent_policy: SubagentPolicy::Auto,
+                auto_substitute: false,
+            },
+        };
+
+        let home = launch.verified_home().unwrap();
+        let env_map = build_launch_env(&launch, home.as_deref()).unwrap();
+        assert_eq!(
+            env_map.get(std::ffi::OsStr::new("HOME")).unwrap(),
+            iso.as_os_str()
+        );
+        assert_eq!(
+            env_map.get(std::ffi::OsStr::new("USERPROFILE")).unwrap(),
+            iso.as_os_str()
+        );
+        assert_eq!(
+            env_map
+                .get(std::ffi::OsStr::new("MERIDIAN_STUDIO_TOKEN"))
+                .unwrap(),
+            std::ffi::OsStr::new("real-session-tok")
+        );
+        assert_eq!(
+            env_map
+                .get(std::ffi::OsStr::new("CUSTOM_SAFE_FLAG"))
+                .unwrap(),
+            std::ffi::OsStr::new("allowed-val")
+        );
+
+        let mut io = ProcessCliLauncher.launch(&launch).await.unwrap();
+        // Spawn succeeds in IsolatedHome mode even without sandbox_args.
+        let _ = io.recv().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

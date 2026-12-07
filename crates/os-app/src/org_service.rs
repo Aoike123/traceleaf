@@ -80,13 +80,15 @@ pub(crate) fn combo_hub_to_record(row: ComboHub) -> Result<ComboHubRecord, AppEr
     let step_assignments: Vec<RoleCombinationSlot> =
         serde_json::from_str(&row.step_assignments_json)
             .map_err(|e| AppError::Database(format!("invalid step_assignments_json: {e}")))?;
+    let param_priority = ParamPriority::from_str_checked(&row.param_priority)
+        .map_err(|e| AppError::Database(format!("corrupt combo_hub param_priority: {e}")))?;
     Ok(ComboHubRecord {
         id: row.id,
         name: row.name,
         description: row.description,
         primary_track,
         step_assignments,
-        param_priority: ParamPriority::from_str_lossy(&row.param_priority),
+        param_priority,
         is_builtin: row.is_builtin,
         created_at_ms: row.created_at_ms,
         updated_at_ms: row.updated_at_ms,
@@ -278,12 +280,18 @@ impl MeridianApp {
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("emp_{}", Uuid::new_v4().simple()));
             let existing = db.employee(&id)?;
-            let model_hub = request.model_hub.unwrap_or_else(|| {
-                existing
-                    .as_ref()
-                    .and_then(|e| serde_json::from_str(&e.model_hub_json).ok())
-                    .unwrap_or_default()
-            });
+            let model_hub = match request.model_hub {
+                Some(hub) => hub,
+                None => match existing.as_ref() {
+                    Some(e) => serde_json::from_str(&e.model_hub_json).map_err(|err| {
+                        AppError::Database(format!(
+                            "corrupt employee `{}` model_hub_json: {err}",
+                            e.id
+                        ))
+                    })?,
+                    None => ModelCombinationHub::default(),
+                },
+            };
             let model_hub_json = serde_json::to_string(&model_hub)
                 .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
 
@@ -585,7 +593,7 @@ impl MeridianApp {
             .map(|st| st.endpoint)
             .collect();
         let healthy_endpoints =
-            crate::config_resolver::preload_healthy_endpoints(&endpoints, Some(&self.pool_router));
+            crate::config_resolver::preload_healthy_endpoints(&endpoints, Some(&self.pool_router))?;
 
         let db = self.db.clone();
         let quota_guards = self.quota_guards.clone();
@@ -730,8 +738,15 @@ impl MeridianApp {
                             |r| r.get(0),
                         )?;
                         let next_model_hub_json = if let Some(ref usage) = usage_clone {
-                            let mut hub_cfg: ModelCombinationHub =
-                                serde_json::from_str(&raw_hub).unwrap_or_default();
+                            let mut hub_cfg: ModelCombinationHub = serde_json::from_str(&raw_hub)
+                                .map_err(|e| {
+                                    tx_app_err = Some(AppError::Database(format!(
+                                        "corrupt employee `{employee_id}` model_hub_json: {e}"
+                                    )));
+                                    os_db::DbError::InvalidData(
+                                        "corrupt employee model_hub_json".into(),
+                                    )
+                                })?;
                             hub_cfg.usage_priority = usage.clone();
                             serde_json::to_string(&hub_cfg).map_err(|e| {
                                 os_db::DbError::Sqlite(

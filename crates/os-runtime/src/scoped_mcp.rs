@@ -347,6 +347,11 @@ impl ScopedMcpGate {
         if self.sealed || self.leases.lost_lease.is_cancelled() {
             return Err(error("studio session closed or lease lost"));
         }
+        if let Some(allowed) = &self.allowlist
+            && !allowed.contains(&call.name)
+        {
+            return Err(error("tool outside session allowlist"));
+        }
         let def = crate::native_loop::interruptible(cancel, self.list_tools())
             .await?
             .into_iter()
@@ -359,6 +364,9 @@ impl ScopedMcpGate {
             return Ok(result.clone());
         }
         validate_arguments(&def, &call.arguments)?;
+        if def.is_write && self.uncertain_write {
+            return Err(error("write tools blocked after uncertain write failure"));
+        }
         self.guard.step()?;
         if def.is_write {
             if let Some(binding) = &self.workspace {
@@ -457,15 +465,15 @@ impl ScopedMcpGate {
         if self.leases.lost_lease.is_cancelled() {
             return Err(error("studio lease expired"));
         }
+        if self.uncertain_write {
+            return Err(error("write tool failed with unknown side effects"));
+        }
         let targets = self.targets.iter().cloned().collect::<Vec<_>>();
         let issues = self
             .studio
             .verify_edits(&self.ctx, &targets)
             .await
             .unwrap_or_else(|e| vec![e.to_string()]);
-        if self.uncertain_write {
-            return Err(error("write tool failed with unknown side effects"));
-        }
         self.guard
             .verify(issues.into_iter().map(|s| self.redactor.text(&s)).collect())
     }

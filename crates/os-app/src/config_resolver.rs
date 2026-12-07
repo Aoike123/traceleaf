@@ -712,16 +712,28 @@ fn find_project_method_id_conn(
     Ok(row.flatten())
 }
 
-fn parse_hub_track(hub: &ComboHub) -> Option<ExecutionTrack> {
-    let val: Value = serde_json::from_str(&hub.primary_track_json).ok()?;
+fn parse_hub_track(hub: &ComboHub) -> Result<Option<ExecutionTrack>, RuntimeError> {
+    let val: Value = serde_json::from_str(&hub.primary_track_json).map_err(|e| {
+        RuntimeError::Internal(format!(
+            "corrupt combo_hub `{}` primary_track_json: {e}",
+            hub.id
+        ))
+    })?;
     if val.is_null() {
-        return None;
+        return Ok(None);
     }
-    serde_json::from_value(val).ok()
+    serde_json::from_value(val).map(Some).map_err(|e| {
+        RuntimeError::Internal(format!("invalid combo_hub `{}` primary_track: {e}", hub.id))
+    })
 }
 
-fn parse_hub_slots(hub: &ComboHub) -> Vec<RoleCombinationSlot> {
-    serde_json::from_str(&hub.step_assignments_json).unwrap_or_default()
+fn parse_hub_slots(hub: &ComboHub) -> Result<Vec<RoleCombinationSlot>, RuntimeError> {
+    serde_json::from_str(&hub.step_assignments_json).map_err(|e| {
+        RuntimeError::Internal(format!(
+            "corrupt combo_hub `{}` step_assignments_json: {e}",
+            hub.id
+        ))
+    })
 }
 
 fn extract_track_model_effort(
@@ -1316,17 +1328,20 @@ fn is_account_blocked_conn(conn: &Connection, account_id: &str) -> Result<bool, 
 pub(crate) fn preload_healthy_endpoints(
     endpoints: &[PoolEndpoint],
     pool_router: Option<&ManagedPoolRouter>,
-) -> Option<HashMap<String, HashSet<String>>> {
-    let router = pool_router?;
+) -> Result<Option<HashMap<String, HashSet<String>>>, RuntimeError> {
+    let Some(router) = pool_router else {
+        return Ok(None);
+    };
     let mut map = HashMap::new();
     for ep in endpoints {
-        if !map.contains_key(&ep.pool_id)
-            && let Ok(ids) = router.available_endpoint_ids(&ep.pool_id)
-        {
+        if !map.contains_key(&ep.pool_id) {
+            let ids = router
+                .available_endpoint_ids(&ep.pool_id)
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
             map.insert(ep.pool_id.clone(), ids.into_iter().collect());
         }
     }
-    Some(map)
+    Ok(Some(map))
 }
 
 #[expect(
@@ -1350,10 +1365,12 @@ fn load_config_inputs_conn(
 ) -> Result<ConfigResolutionInput, RuntimeError> {
     let global_auto_substitute = load_auto_substitute_flag_conn(conn)?;
     let employee = find_employee_for_request_conn(conn, employee_id, workspace_id, role_id)?;
-    let employee_hub: ModelCombinationHub = employee
-        .as_ref()
-        .and_then(|e| serde_json::from_str(&e.model_hub_json).ok())
-        .unwrap_or_default();
+    let employee_hub: ModelCombinationHub = match employee.as_ref() {
+        Some(e) => serde_json::from_str(&e.model_hub_json).map_err(|err| {
+            RuntimeError::Internal(format!("corrupt employee `{}` model_hub_json: {err}", e.id))
+        })?,
+        None => ModelCombinationHub::default(),
+    };
 
     let project_method_id = find_project_method_id_conn(conn, workspace_id)?;
     let method_bindings: Vec<MethodComboBinding> = {
@@ -1390,9 +1407,10 @@ fn load_config_inputs_conn(
         let mut hubs = Vec::new();
         for row in rows {
             let h = row.map_err(|e| RuntimeError::Internal(e.to_string()))?;
-            let primary_track = parse_hub_track(&h);
-            let step_assignments = parse_hub_slots(&h);
-            let param_priority = ParamPriority::from_str_lossy(&h.param_priority);
+            let primary_track = parse_hub_track(&h)?;
+            let step_assignments = parse_hub_slots(&h)?;
+            let param_priority = ParamPriority::from_str_checked(&h.param_priority)
+                .map_err(|err| RuntimeError::Internal(format!("combo_hub `{}`: {err}", h.id)))?;
             hubs.push(ConfigComboHubInput {
                 id: h.id,
                 primary_track,
@@ -1405,9 +1423,25 @@ fn load_config_inputs_conn(
 
     let thread_input = match thread_row {
         Some(t) => {
-            let usage_priority: UsagePriority =
-                serde_json::from_str(&t.usage_priority_json).unwrap_or_default();
-            let existing_track: Option<ExecutionTrack> = serde_json::from_str(&t.track_json).ok();
+            let usage_priority: UsagePriority = serde_json::from_str(&t.usage_priority_json)
+                .map_err(|err| {
+                    RuntimeError::Internal(format!(
+                        "corrupt thread `{}` usage_priority_json: {err}",
+                        t.id
+                    ))
+                })?;
+            let track_val: Value = serde_json::from_str(&t.track_json).map_err(|err| {
+                RuntimeError::Internal(format!("corrupt thread `{}` track_json: {err}", t.id))
+            })?;
+            let existing_track: Option<ExecutionTrack> = if track_val.is_null()
+                || track_val.as_object().is_some_and(|o| o.is_empty())
+            {
+                None
+            } else {
+                Some(serde_json::from_value(track_val).map_err(|err| {
+                    RuntimeError::Internal(format!("invalid thread `{}` track_json: {err}", t.id))
+                })?)
+            };
             let missing_combo_hub = OsDb::get_config_notice_conn(conn, "thread", &t.id)
                 .map_err(|e| RuntimeError::Internal(e.to_string()))?;
             Some(ConfigThreadInput {
@@ -1505,7 +1539,7 @@ pub fn resolve_delegation_plan(
     req: &DelegationResolveReq,
 ) -> Result<ResolvedDelegationPlan, RuntimeError> {
     let endpoints = load_endpoints_best_effort(db, pool_router)?;
-    let healthy_endpoints_by_pool = preload_healthy_endpoints(&endpoints, pool_router);
+    let healthy_endpoints_by_pool = preload_healthy_endpoints(&endpoints, pool_router)?;
     let input = db
         .with_conn(|conn| {
             let parent_thread: Option<Thread> = match req.parent_thread_id.as_deref() {
@@ -1581,7 +1615,7 @@ pub fn resolve_thread_effective_track(
     thread_id: &str,
 ) -> Result<ResolvedDelegationPlan, RuntimeError> {
     let endpoints = load_endpoints_best_effort(db, pool_router)?;
-    let healthy_endpoints_by_pool = preload_healthy_endpoints(&endpoints, pool_router);
+    let healthy_endpoints_by_pool = preload_healthy_endpoints(&endpoints, pool_router)?;
     db.with_conn(|conn| {
         resolve_thread_effective_track_tx(
             conn,

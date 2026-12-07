@@ -74,6 +74,15 @@ impl MeridianApp {
                     ctx.thread_id
                 )));
             }
+            if let Some(allowed) =
+                crate::default_role_tools().get(&(ctx.studio_id.clone(), ctx.role_id.clone()))
+                && !allowed.contains(&call.name)
+            {
+                return Err(AppError::InvalidArgument(format!(
+                    "write tool `{}` is outside role `{}` allowlist in studio `{}`",
+                    call.name, ctx.role_id, ctx.studio_id
+                )));
+            }
             return self.studio_leases.call_write(&*studio, &ctx, call).await;
         }
 

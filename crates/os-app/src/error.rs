@@ -41,6 +41,7 @@ impl From<os_core::OsError> for AppError {
             os_core::OsError::Conflict(message) => Self::Conflict(message),
             os_core::OsError::InvalidArgument(message) => Self::InvalidArgument(message),
             os_core::OsError::NotFound(message) => Self::NotFound(message),
+            os_core::OsError::Unauthorized(message) => Self::Unauthorized(message),
             other => Self::Database(other.to_string()),
         }
     }

@@ -24,6 +24,7 @@ pub(crate) struct Turn {
     pub(super) deadline_expired: CancellationToken,
     pub(crate) steers: mpsc::Receiver<SteerMessage>,
     pub(crate) allowlist: Option<HashSet<String>>,
+    pub(crate) last_endpoint_id: Option<String>,
     pub(super) system_prompt: String,
     pub(super) skills_sop: String,
     pub(super) subagents: String,

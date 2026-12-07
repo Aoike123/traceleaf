@@ -83,16 +83,25 @@ fn load_pool_endpoint_views_sync(
             let max_concurrency: i64 = row.get(8)?;
             let enabled_i: i64 = row.get(9)?;
 
+            let endpoint_kind = parse_endpoint_kind(
+                &kind,
+                &protocol,
+                base_url,
+                &config,
+                data_dir,
+                &endpoint_id,
+            )
+            .map_err(|err| {
+                os_db::rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    Type::Text,
+                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+                )
+            })?;
+
             Ok(PoolEndpointView {
                 endpoint: PoolEndpoint {
-                    endpoint_kind: parse_endpoint_kind(
-                        &kind,
-                        &protocol,
-                        base_url,
-                        &config,
-                        data_dir,
-                        &endpoint_id,
-                    ),
+                    endpoint_kind,
                     id: endpoint_id,
                     pool_id: row.get(1)?,
                     credential_ref: row.get(5)?,
@@ -237,14 +246,7 @@ impl MeridianApp {
             .map_err(|e| AppError::Runtime(format!("validate cli home failed: {e}")))??;
         }
 
-        if let Some(secret) = req.secret.as_ref().filter(|s| !s.trim().is_empty())
-            && !req.credential_ref.trim().is_empty()
-        {
-            self.vault
-                .set(&req.credential_ref, Zeroizing::new(secret.clone()))
-                .await?;
-        }
-
+        let _guard = self.endpoint_lock.lock().await;
         let endpoint = PoolEndpoint {
             id: req.id.trim().to_string(),
             pool_id: req.pool_id.trim().to_string(),
@@ -255,26 +257,114 @@ impl MeridianApp {
             max_concurrency: req.max_concurrency.unwrap_or(2).max(1),
             enabled: req.enabled.unwrap_or(true),
         };
-        let _guard = self.endpoint_lock.lock().await;
-        let ep_for_db = endpoint.clone();
-        let db = self.db.clone();
-        tokio::task::spawn_blocking(move || PoolEndpointStore::upsert_endpoint(&db, &ep_for_db))
-            .await
-            .map_err(|e| AppError::Runtime(format!("upsert endpoint failed: {e}")))?
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let prev_endpoint = load_pool_endpoint_views_sync(&self.db, &self.data_dir)?
+            .into_iter()
+            .find(|view| view.endpoint.id == endpoint.id)
+            .map(|view| view.endpoint);
 
-        // Update in-place so existing semaphore permits remain intact.
-        self.pool_router.upsert_endpoint(endpoint.clone());
-        if endpoint.enabled {
-            sync_cli_account(&self.accounts, &endpoint, &self.data_dir)?;
+        let cred_ref = endpoint.credential_ref.trim().to_string();
+        let new_secret = req
+            .secret
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .filter(|_| !cred_ref.is_empty())
+            .cloned();
+        let prev_secret = if new_secret.is_some() {
+            Some(self.vault.resolve(&cred_ref).await?)
+        } else {
+            None
+        };
+        if let Some(secret) = new_secret {
+            self.vault.set(&cred_ref, Zeroizing::new(secret)).await?;
         }
 
+        let ep_for_db = endpoint.clone();
+        let db = self.db.clone();
+        let db_res = tokio::task::spawn_blocking(move || {
+            PoolEndpointStore::upsert_endpoint(&db, &ep_for_db)
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("upsert endpoint failed: {e}")));
+        match db_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if let Some(prev) = prev_secret {
+                    match prev {
+                        Some(old) => {
+                            let _ = self.vault.set(&cred_ref, old).await;
+                        }
+                        None => {
+                            let _ = self.vault.unset(&cred_ref).await;
+                        }
+                    }
+                }
+                return Err(AppError::Database(e.to_string()));
+            }
+            Err(err) => {
+                if let Some(prev) = prev_secret {
+                    match prev {
+                        Some(old) => {
+                            let _ = self.vault.set(&cred_ref, old).await;
+                        }
+                        None => {
+                            let _ = self.vault.unset(&cred_ref).await;
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        if endpoint.enabled
+            && let Err(sync_err) = sync_cli_account(&self.accounts, &endpoint, &self.data_dir)
+        {
+            let db_rollback = self.db.clone();
+            let eid_rb = endpoint.id.clone();
+            let prev_rb = prev_endpoint.clone();
+            let _ = tokio::task::spawn_blocking(move || match prev_rb {
+                Some(old) => PoolEndpointStore::upsert_endpoint(&db_rollback, &old)
+                    .map_err(|e| AppError::Database(e.to_string())),
+                None => db_rollback
+                    .write_transaction(|tx| {
+                        tx.execute("DELETE FROM pool_endpoints WHERE id = ?1", [&eid_rb])?;
+                        Ok(())
+                    })
+                    .map_err(AppError::from),
+            })
+            .await;
+            if let Some(prev) = prev_secret {
+                match prev {
+                    Some(old) => {
+                        let _ = self.vault.set(&cred_ref, old).await;
+                    }
+                    None => {
+                        let _ = self.vault.unset(&cred_ref).await;
+                    }
+                }
+            }
+            return Err(sync_err);
+        }
+
+        // Update in-place so existing semaphore permits remain intact and generation bumps cleanly.
+        self.pool_router.upsert_endpoint(endpoint.clone());
+
         let id = endpoint.id;
-        self.list_pool_endpoints()
-            .await?
-            .into_iter()
-            .find(|view| view.endpoint.id == id)
-            .ok_or_else(|| AppError::NotFound(format!("endpoint `{id}` not found")))
+        let db = self.db.clone();
+        let data_dir = self.data_dir.clone();
+        let mut view =
+            tokio::task::spawn_blocking(move || load_pool_endpoint_views_sync(&db, &data_dir))
+                .await
+                .map_err(|e| AppError::Runtime(format!("list pool endpoints failed: {e}")))??
+                .into_iter()
+                .find(|view| view.endpoint.id == id)
+                .ok_or_else(|| AppError::NotFound(format!("endpoint `{id}` not found")))?;
+        let trimmed_ref = view.endpoint.credential_ref.trim();
+        view.credential_bound = if trimmed_ref.is_empty() {
+            false
+        } else {
+            matches!(self.vault.resolve(trimmed_ref).await, Ok(Some(_)))
+        };
+        Ok(view)
     }
 
     pub async fn toggle_pool_endpoint(
@@ -303,15 +393,38 @@ impl MeridianApp {
             return Err(AppError::NotFound(format!("endpoint `{id}` not found")));
         }
         if !self.pool_router.set_endpoint_enabled(id, enabled) {
+            let rollback_id = id.to_owned();
+            let prev_enabled = !enabled;
+            let _ = self
+                .db
+                .run(move |conn| {
+                    Ok(conn.execute(
+                        "UPDATE pool_endpoints SET enabled=?1 WHERE id=?2",
+                        params![if prev_enabled { 1i64 } else { 0i64 }, &rollback_id],
+                    )?)
+                })
+                .await;
             return Err(AppError::Runtime(format!(
                 "pool router missing endpoint `{id}`"
             )));
         }
-        self.list_pool_endpoints()
-            .await?
-            .into_iter()
-            .find(|view| view.endpoint.id == id)
-            .ok_or_else(|| AppError::NotFound(format!("endpoint `{id}` not found")))
+        let db = self.db.clone();
+        let data_dir = self.data_dir.clone();
+        let id_owned = id.to_owned();
+        let mut view =
+            tokio::task::spawn_blocking(move || load_pool_endpoint_views_sync(&db, &data_dir))
+                .await
+                .map_err(|e| AppError::Runtime(format!("list pool endpoints failed: {e}")))??
+                .into_iter()
+                .find(|view| view.endpoint.id == id_owned)
+                .ok_or_else(|| AppError::NotFound(format!("endpoint `{id}` not found")))?;
+        let trimmed_ref = view.endpoint.credential_ref.trim();
+        view.credential_bound = if trimmed_ref.is_empty() {
+            false
+        } else {
+            matches!(self.vault.resolve(trimmed_ref).await, Ok(Some(_)))
+        };
+        Ok(view)
     }
 
     /// IPC #56: `delete_pool_endpoint`

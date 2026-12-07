@@ -18,8 +18,8 @@ pub(super) fn thread_summary_from_db(
 ) -> Result<ThreadSummary, AppError> {
     let track: ExecutionTrack = serde_json::from_str(&row.track_json)
         .map_err(|e| AppError::Runtime(format!("corrupt thread track_json: {e}")))?;
-    let usage_priority: UsagePriority =
-        serde_json::from_str(&row.usage_priority_json).unwrap_or_default();
+    let usage_priority: UsagePriority = serde_json::from_str(&row.usage_priority_json)
+        .map_err(|e| AppError::Database(format!("corrupt thread usage_priority_json: {e}")))?;
     Ok(ThreadSummary {
         id: row.id,
         workspace_id: row.workspace_id,

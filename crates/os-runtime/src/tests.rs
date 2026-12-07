@@ -347,11 +347,8 @@ impl PoolRouter for Router {
             enabled: true,
         };
         self.requests.lock().unwrap().push(r);
-        Ok(PoolLease {
-            endpoint,
-            permit: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
-            secret: None,
-        })
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        Ok(PoolLease::new(endpoint, None, permit))
     }
     fn report(&self, e: &str, o: EndpointOutcome) {
         self.reports.lock().unwrap().push((e.into(), o));
