@@ -667,3 +667,213 @@ fn catalog_and_media_rows_round_trip_and_update_in_place() -> Result<(), DbError
     assert!(db.media_job("job")?.is_none());
     Ok(())
 }
+
+#[test]
+fn corrupt_json_decoding_surfaces_structured_errors_without_swallowing() -> Result<(), DbError> {
+    let db = database()?;
+    db.insert_thread_node(&ThreadNode {
+        id: "bad-json".into(),
+        thread_id: "a".into(),
+        parent_node_id: None,
+        turn_seq: 1,
+        kind: "message".into(),
+        payload_json: "{corrupt".into(),
+        created_at_ms: 10,
+    })?;
+    db.insert_thread_node(&ThreadNode {
+        id: "trailing-json".into(),
+        thread_id: "a".into(),
+        parent_node_id: Some("bad-json".into()),
+        turn_seq: 2,
+        kind: "message".into(),
+        payload_json: r#"{"count":1} trailing"#.into(),
+        created_at_ms: 11,
+    })?;
+    db.insert_thread_node(&ThreadNode {
+        id: "valid-json".into(),
+        thread_id: "a".into(),
+        parent_node_id: Some("trailing-json".into()),
+        turn_seq: 3,
+        kind: "message".into(),
+        payload_json: r#"{"count":42,"ok":true,"items":[-1.5e2,null,"a\u0041"]}"#.into(),
+        created_at_ms: 12,
+    })?;
+
+    let bad = db.thread_node("bad-json")?.expect("inserted bad-json node");
+    let err = validate_json(&bad.payload_json, "thread_nodes.payload_json")
+        .expect_err("corrupt JSON must return DbError::InvalidData");
+    assert!(
+        matches!(err, DbError::InvalidData(ref msg) if msg.contains("thread_nodes.payload_json")),
+        "unexpected error: {err:?}"
+    );
+
+    let trailing = db
+        .thread_node("trailing-json")?
+        .expect("inserted trailing-json node");
+    let trailing_err = validate_optional_json(Some(&trailing.payload_json), "payload_json")
+        .expect_err("trailing tokens must return DbError::InvalidData");
+    assert!(matches!(trailing_err, DbError::InvalidData(_)));
+    validate_optional_json(None, "payload_json")?;
+    validate_json("", "empty").expect_err("empty JSON must return DbError::InvalidData");
+
+    let row_err = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT payload_json FROM thread_nodes WHERE id='bad-json'",
+                [],
+                |row| row_valid_json(row, "payload_json"),
+            )?)
+        })
+        .expect_err("row_valid_json must surface corrupt JSON");
+    assert!(matches!(
+        row_err,
+        DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(..))
+    ));
+
+    let opt_row_err = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT payload_json FROM thread_nodes WHERE id='trailing-json'",
+                [],
+                |row| row_optional_valid_json(row, "payload_json"),
+            )?)
+        })
+        .expect_err("row_optional_valid_json must surface trailing garbage");
+    assert!(matches!(
+        opt_row_err,
+        DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(..))
+    ));
+
+    let parsed: Option<String> = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT payload_json FROM thread_nodes WHERE id='valid-json'",
+            [],
+            |row| row_optional_valid_json(row, "payload_json"),
+        )?)
+    })?;
+    assert_eq!(
+        parsed.as_deref(),
+        Some(r#"{"count":42,"ok":true,"items":[-1.5e2,null,"a\u0041"]}"#)
+    );
+    Ok(())
+}
+
+#[test]
+fn write_transaction_and_outbox_drain_roll_back_atomically_on_error() -> Result<(), DbError> {
+    let db = database()?;
+
+    // Multi-table write_transaction failure leaves zero partial writes.
+    let err = db
+        .write_transaction(|tx| -> Result<(), DbError> {
+            Workspace {
+                id: "w-rollback".into(),
+                studio_id: "s".into(),
+                root_path: "/rollback".into(),
+                display_name: "Rollback".into(),
+                fingerprint: None,
+                created_at_ms: 1,
+                last_opened_ms: 1,
+            }
+            .write(tx, "")?;
+            attention("att-rollback", 1, 10).write(tx, "")?;
+            Err(DbError::InvalidData("abort transaction".into()))
+        })
+        .expect_err("transaction error should propagate");
+    assert!(matches!(err, DbError::InvalidData(_)));
+    assert!(db.workspace("w-rollback")?.is_none());
+    assert!(db.attention_item("att-rollback")?.is_none());
+    assert!(db.drain_attention_outbox()?.is_empty());
+
+    // Corrupt row decoding during drain_attention_outbox must roll back outbox deletion.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO attention_queue
+             (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+             VALUES ('corrupt-row', 's', 'w', 'a', 'approval', 1, X'DEADBEEF', '{}', 'pending', 10)",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let drain_err = db
+        .drain_attention_outbox()
+        .expect_err("blob in TEXT summary must fail row decoding");
+    assert!(matches!(drain_err, DbError::Sqlite(_)));
+    let outbox_count: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row("SELECT count(*) FROM attention_outbox", [], |r| r.get(0))?)
+    })?;
+    assert_eq!(outbox_count, 1, "failed drain must not delete outbox rows");
+    Ok(())
+}
+
+#[tokio::test]
+async fn selective_attention_wakeup_ignores_unrelated_and_noop_writes() -> Result<(), DbError> {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let db = database()?;
+    let wakeup = db.subscribe_attention_wakeup();
+
+    // Resolving a non-existent attention item must return false and emit no wakeup.
+    assert!(!db.resolve_attention("missing-id", 10)?);
+    tokio::select! {
+        biased;
+        _ = wakeup.notified() => panic!("unexpected wakeup for missing attention resolve"),
+        _ = std::future::ready(()) => {},
+    }
+
+    // Non-attention write_transaction must not wake attention consumer.
+    db.write_transaction(|tx| {
+        tx.execute("UPDATE threads SET title='updated-title' WHERE id='a'", [])?;
+        Ok(())
+    })?;
+    tokio::select! {
+        biased;
+        _ = wakeup.notified() => panic!("unexpected wakeup for non-attention write_transaction"),
+        _ = std::future::ready(()) => {},
+    }
+
+    // Inserting attention wakes once, and resolving wakes once; duplicate resolve does not wake.
+    let item = attention("selective-1", 2, 10);
+    db.insert_attention(&item)?;
+    timeout(Duration::from_secs(1), wakeup.notified())
+        .await
+        .expect("insert_attention must wake subscriber");
+    assert_eq!(db.drain_attention_outbox()?, std::slice::from_ref(&item));
+
+    assert!(db.resolve_attention(&item.id, 20)?);
+    timeout(Duration::from_secs(1), wakeup.notified())
+        .await
+        .expect("pending resolve_attention must wake subscriber");
+    let drained = db.drain_attention_outbox()?;
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].status, "resolved");
+
+    assert!(!db.resolve_attention(&item.id, 30)?);
+    tokio::select! {
+        biased;
+        _ = wakeup.notified() => panic!("unexpected wakeup for already-resolved attention"),
+        _ = std::future::ready(()) => {},
+    }
+    Ok(())
+}
+
+#[test]
+fn db_config_applies_wal_and_busy_timeout_pragmas_on_file_db() -> Result<(), DbError> {
+    let temp = TempDb::new()?;
+    let path = temp.0.join("pragmas.sqlite");
+    let config = DbConfig::file(&path).with_busy_timeout_ms(2_500);
+    assert_eq!(config.path(), path.as_path());
+    assert_eq!(config.busy_timeout_ms(), 2_500);
+
+    let db = OsDb::open(&config)?;
+    let (journal_mode, busy_timeout, foreign_keys): (String, i64, i64) = db.with_conn(|conn| {
+        let jm: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        let bt: i64 = conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+        let fk: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+        Ok((jm, bt, fk))
+    })?;
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    assert_eq!(busy_timeout, 2_500);
+    assert_eq!(foreign_keys, 1);
+    Ok(())
+}

@@ -1,6 +1,5 @@
 use crate::{AttentionItem, DbError, OsDb, ResourceLease, select_rows};
 use rusqlite::{Transaction, TransactionBehavior, params};
-use std::io::{Error, ErrorKind};
 
 impl OsDb {
     lookup!(resource_lease, ResourceLease, lease_key: &str);
@@ -11,9 +10,9 @@ impl OsDb {
         if lease.heartbeat_at_ms != lease.acquired_at_ms
             || lease.expires_at_ms <= lease.acquired_at_ms
         {
-            return Err(
-                Error::new(ErrorKind::InvalidInput, "invalid initial lease interval").into(),
-            );
+            return Err(DbError::InvalidData(
+                "invalid initial lease interval".into(),
+            ));
         }
         self.with_conn(|conn| Ok(lease.write(conn, "ON CONFLICT(lease_key) DO UPDATE SET
             holder_thread=excluded.holder_thread, studio_id=excluded.studio_id,
@@ -93,16 +92,12 @@ impl OsDb {
     }
 
     pub fn resolve_attention(&self, id: &str, resolved_at_ms: i64) -> Result<bool, DbError> {
-        let resolved = self.with_conn(|conn| {
-            Ok(conn.execute(
+        self.write_transaction(|tx| {
+            Ok(tx.execute(
                 "UPDATE attention_queue SET status='resolved', resolved_at_ms=?2
             WHERE id=?1 AND status='pending'",
                 params![id, resolved_at_ms],
             )? == 1)
-        })?;
-        if resolved {
-            self.notify_attention_wakeup();
-        }
-        Ok(resolved)
+        })
     }
 }

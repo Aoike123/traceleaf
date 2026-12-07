@@ -6,10 +6,12 @@ pub use rusqlite;
 mod records;
 mod catalog;
 mod governance;
+mod json;
 mod ledger;
 mod mcn;
 mod playbooks;
 mod threads;
+pub use json::{row_optional_valid_json, row_valid_json, validate_json, validate_optional_json};
 pub use mcn::AccountBudgetUpdate;
 pub use playbooks::RoleBindingRows;
 pub use records::*;
@@ -19,6 +21,7 @@ mod tests;
 
 use os_core::OsError;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -46,10 +49,13 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     ),
 ];
 
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("invalid data: {0}")]
+    InvalidData(String),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -80,12 +86,31 @@ impl DbConfig {
             busy_timeout_ms: 5_000,
         }
     }
+
+    pub fn with_busy_timeout_ms(mut self, busy_timeout_ms: u32) -> Self {
+        self.busy_timeout_ms = busy_timeout_ms;
+        self
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn busy_timeout_ms(&self) -> u32 {
+        self.busy_timeout_ms
+    }
 }
 
 #[derive(Clone)]
 pub struct OsDb {
     conn: Arc<Mutex<Connection>>,
     attention_wakeup: Arc<Notify>,
+}
+
+impl fmt::Debug for OsDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsDb").finish_non_exhaustive()
+    }
 }
 
 fn select_rows<T>(
@@ -120,7 +145,11 @@ impl OsDb {
     }
 
     pub fn open(config: &DbConfig) -> Result<Self, DbError> {
-        if let Some(parent) = config.path.parent() {
+        if let Some(parent) = config
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&config.path)?;
@@ -133,10 +162,11 @@ impl OsDb {
     }
 
     fn init_connection(conn: Connection, busy_timeout_ms: u32) -> Result<Self, DbError> {
+        // Configure busy_timeout before WAL pragma so concurrent opens wait instead of failing immediately.
+        conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             attention_wakeup: Arc::new(Notify::new()),
@@ -177,7 +207,13 @@ impl OsDb {
         self.write_transaction(|tx| Ok(tx.execute_batch(SEED_DEFAULTS_SQL)?))
     }
 
-    fn write_transaction<T>(
+    /// Run a closure inside an `IMMEDIATE` write transaction and selectively wake
+    /// the attention outbox consumer only if new `attention_outbox` rows were committed.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`] if the connection mutex is poisoned, or any
+    /// error returned by SQLite or `f` (rolling back the transaction without wakeup).
+    pub fn write_transaction<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
@@ -192,6 +228,18 @@ impl OsDb {
             self.notify_attention_wakeup();
         }
         Ok(value)
+    }
+
+    pub(crate) fn read_transaction<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
     }
 
     /// Share a wakeup signal with the outbox consumer. Drain the outbox on startup.

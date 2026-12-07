@@ -5,9 +5,9 @@ use crate::{
     SopMethodVersion, select_rows,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::io::{Error, ErrorKind};
 
 /// Inputs for one role, all read from the same SQLite snapshot.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RoleBindingRows {
     pub profiles: Vec<RoleProfile>,
     pub bindings: Vec<ScopeRoleBinding>,
@@ -145,8 +145,7 @@ impl OsDb {
         account_id: Option<&str>,
         method_id: Option<&str>,
     ) -> Result<RoleBindingRows, DbError> {
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        self.read_transaction(|tx| {
             let account = tx
                 .query_row(
                     "SELECT * FROM accounts WHERE account_id=?1",
@@ -156,13 +155,13 @@ impl OsDb {
                 .optional()?;
             let workspace = workspace_id.or_else(|| account.as_ref()?.workspace_id.as_deref());
             let profiles = select_rows(
-                &tx,
+                tx,
                 "SELECT * FROM role_profiles WHERE role_id=?1",
                 [role_id],
                 RoleProfile::read,
             )?;
             let bindings = select_rows(
-                &tx,
+                tx,
                 "SELECT * FROM scope_role_bindings WHERE role_id=?1 AND
                  (scope_type='global' OR (scope_type='workspace' AND scope_id=?2)
                   OR (scope_type='account' AND scope_id=?3)) ORDER BY priority DESC, binding_id",
@@ -176,7 +175,6 @@ impl OsDb {
                     SopMethod::read,
                 )
                 .optional()?;
-            tx.commit()?;
             Ok(RoleBindingRows {
                 profiles,
                 bindings,
@@ -229,18 +227,17 @@ impl OsDb {
         &self,
         method_id: Option<&str>,
     ) -> Result<Vec<(SopMethod, Vec<SopMethodVersion>)>, DbError> {
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        self.read_transaction(|tx| {
             let (heads, versions) = if let Some(id) = method_id {
                 (
                     select_rows(
-                        &tx,
+                        tx,
                         "SELECT * FROM sop_methods WHERE id=?1",
                         [id],
                         SopMethod::read,
                     )?,
                     select_rows(
-                        &tx,
+                        tx,
                         "SELECT * FROM sop_method_versions WHERE method_id=?1 ORDER BY version_num",
                         [id],
                         SopMethodVersion::read,
@@ -249,20 +246,19 @@ impl OsDb {
             } else {
                 (
                     select_rows(
-                        &tx,
+                        tx,
                         "SELECT * FROM sop_methods ORDER BY studio_id, title, id",
                         [],
                         SopMethod::read,
                     )?,
                     select_rows(
-                        &tx,
+                        tx,
                         "SELECT * FROM sop_method_versions ORDER BY method_id, version_num",
                         [],
                         SopMethodVersion::read,
                     )?,
                 )
             };
-            tx.commit()?;
             let mut grouped = std::collections::HashMap::<_, Vec<_>>::new();
             for version in versions {
                 grouped
@@ -305,11 +301,9 @@ impl OsDb {
             || !valid_pair(head, snapshot)
             || head.method_json != snapshot.definition_json
         {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "inconsistent SOP version or snapshot",
-            )
-            .into());
+            return Err(DbError::InvalidData(
+                "inconsistent SOP version or snapshot".into(),
+            ));
         }
         self.write_transaction(|tx| {
             let current = tx.query_row(

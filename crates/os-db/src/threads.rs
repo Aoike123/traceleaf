@@ -3,10 +3,9 @@
 use crate::{DbError, OsDb, Thread, ThreadNode};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-use std::io::{Error, ErrorKind};
 
 fn invalid_tree(reason: &'static str) -> DbError {
-    Error::new(ErrorKind::InvalidData, reason).into()
+    DbError::InvalidData(reason.to_owned())
 }
 
 // UNION visits each ID once, including on corrupt cycles. Only ancestors of
@@ -72,12 +71,7 @@ impl OsDb {
 
     /// Return root through leaf, or an error for a missing node, broken link or cycle.
     pub fn trace_ancestry(&self, node_id: &str) -> Result<Vec<ThreadNode>, DbError> {
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let chain = ancestry(&tx, node_id)?;
-            tx.commit()?;
-            Ok(chain)
-        })
+        self.read_transaction(|tx| ancestry(tx, node_id))
     }
 
     pub fn list_thread_nodes(&self, thread_id: &str) -> Result<Vec<ThreadNode>, DbError> {
