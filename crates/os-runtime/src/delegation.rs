@@ -532,6 +532,10 @@ async fn await_turn_result(
     tokio::pin!(deadline);
 
     let finish_status = loop {
+        if cancel.is_cancelled() {
+            let _ = runtime.cancel(child_thread_id).await;
+            return Err(StudioError::Message("turn cancelled".into()));
+        }
         let snap = runtime
             .thread_snapshot(child_thread_id)
             .await
@@ -541,7 +545,10 @@ async fn await_turn_result(
         }
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(StudioError::Message("turn cancelled".into())),
+            _ = cancel.cancelled() => {
+                let _ = runtime.cancel(child_thread_id).await;
+                return Err(StudioError::Message("turn cancelled".into()));
+            }
             _ = &mut deadline => {
                 return Err(StudioError::Message(format!(
                     "delegated thread `{child_thread_id}` turn `{target_turn_id}` timed out after {timeout_ms}ms"

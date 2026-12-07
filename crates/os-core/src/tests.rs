@@ -293,15 +293,58 @@ fn dpapi_reopens_ciphertext_and_rejects_corruption() {
     assert!(!ready(reopened.unset(KEY)).unwrap());
 }
 
+#[test]
+fn paths_overlap_checks_mutual_containment_and_rejects_tilde() {
+    use crate::path_guard::{has_tilde_prefix, paths_overlap, resolve_canonical_or_ancestor};
+
+    assert!(has_tilde_prefix(Path::new("~")));
+    assert!(has_tilde_prefix(Path::new("~/.meridian/homes/default")));
+    assert!(has_tilde_prefix(Path::new(r"~\.meridian")));
+    assert!(!has_tilde_prefix(Path::new("/tmp/tilde~dir")));
+
+    let dir = TempDir::new();
+    let root = dir.0.join("ws");
+    let nested = root.join("sub").join("data");
+    let sibling = dir.0.join("other");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+
+    assert!(paths_overlap(&root, &root).unwrap());
+    assert!(paths_overlap(&root, &nested).unwrap());
+    assert!(paths_overlap(&nested, &root).unwrap());
+    assert!(!paths_overlap(&root, &sibling).unwrap());
+    assert!(resolve_canonical_or_ancestor(Path::new("~/.meridian/homes/default")).is_err());
+}
+
 #[cfg(not(windows))]
 #[test]
-fn restricted_file_vault_never_writes_plaintext() {
+fn sealed_file_vault_persists_with_0600_permissions_and_rejects_corruption() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = TempDir::new();
-    let vault = FileCredentialVault::new(&dir.0);
-    assert!(matches!(
-        ready(vault.set(KEY, Zeroizing::new(SECRET.into()))),
-        Err(OsError::Unauthorized(_))
-    ));
-    assert!(ready(vault.resolve(KEY)).is_err());
-    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    round_trip(&FileCredentialVault::new(&dir.0));
+    let reopened = FileCredentialVault::new(&dir.0);
+    assert_eq!(
+        ready(reopened.resolve(KEY)).unwrap().unwrap().as_str(),
+        SECRET
+    );
+    let entries: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 2); // .vault-key + <hex>.enc
+    for path in &entries {
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "vault file must be mode 0600: {path:?}");
+        let bytes = fs::read(path).unwrap();
+        assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    }
+    let enc_file = entries
+        .iter()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("enc"))
+        .unwrap();
+    fs::write(enc_file, b"invalid ciphertext").unwrap();
+    assert!(ready(reopened.resolve(KEY)).is_err());
+    assert!(ready(reopened.unset(KEY)).unwrap());
+    assert!(!ready(reopened.unset(KEY)).unwrap());
 }

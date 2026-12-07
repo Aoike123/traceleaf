@@ -96,7 +96,11 @@ pub(super) fn upstream(v: &Value) -> CliError {
     }
 }
 
-fn default_isolated_home(driver_id: &str, endpoint_id: &str) -> PathBuf {
+fn default_isolated_home(
+    data_dir: Option<&std::path::Path>,
+    driver_id: &str,
+    endpoint_id: &str,
+) -> PathBuf {
     let safe_ep: String = endpoint_id
         .chars()
         .map(|c| {
@@ -107,10 +111,13 @@ fn default_isolated_home(driver_id: &str, endpoint_id: &str) -> PathBuf {
             }
         })
         .collect();
-    std::env::temp_dir()
-        .join("meridian-cli-homes")
-        .join(driver_id)
-        .join(safe_ep)
+    match data_dir {
+        Some(dir) => dir.join("cli-homes").join(safe_ep),
+        None => std::env::temp_dir()
+            .join("meridian-cli-homes")
+            .join(driver_id)
+            .join(safe_ep),
+    }
 }
 
 pub struct CliOrchestrator {
@@ -133,6 +140,7 @@ pub(crate) struct CliRunRequest<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub guardrails: TurnGuardrails,
+    pub data_dir: Option<&'a std::path::Path>,
 }
 
 impl CliOrchestrator {
@@ -148,6 +156,7 @@ impl CliOrchestrator {
             model,
             effort,
             guardrails,
+            data_dir,
         } = req;
         let mut excluded = HashSet::new();
         let mut failed = None;
@@ -222,7 +231,7 @@ impl CliOrchestrator {
             let home = resolved
                 .isolated_home
                 .clone()
-                .unwrap_or_else(|| default_isolated_home(&resolved.driver_id, &ep.id));
+                .unwrap_or_else(|| default_isolated_home(data_dir, &resolved.driver_id, &ep.id));
             let account_id = resolved.account_id.clone().unwrap_or_else(|| ep.id.clone());
             let launch = CliLaunch {
                 #[cfg(test)]

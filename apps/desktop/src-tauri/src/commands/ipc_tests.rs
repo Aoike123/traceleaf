@@ -21,6 +21,28 @@ impl Ipc {
         let app = mock_builder()
             .manage(state)
             .invoke_handler(tauri::generate_handler![
+                super::get_bootstrap_state,
+                super::list_attention_queue,
+                super::resolve_attention_item,
+                super::get_telemetry_overview,
+                super::list_pool_endpoints,
+                super::list_pool_strategies,
+                super::set_pool_strategy,
+                super::list_cli_driver_presets,
+                super::upsert_pool_endpoint,
+                super::toggle_pool_endpoint,
+                super::list_role_routes,
+                super::set_role_route,
+                super::create_thread,
+                super::fork_thread,
+                super::send_turn,
+                super::steer_turn,
+                super::cancel_turn,
+                super::list_thread_nodes,
+                super::switch_branch,
+                super::register_workspace,
+                super::studio_call_tool,
+                super::cancel_queued_render,
                 super::list_role_profiles,
                 super::list_unified_methods,
                 super::resolve_role_binding,
@@ -32,24 +54,26 @@ impl Ipc {
                 super::list_dept_tickets,
                 super::evaluate_qa_gate,
                 super::list_ceo_digest,
-                super::list_cli_driver_presets,
-                super::upsert_pool_endpoint,
-                super::toggle_pool_endpoint,
-                super::list_pool_endpoints,
-                super::list_pool_strategies,
-                super::set_pool_strategy,
-                super::set_role_route,
-                super::list_role_routes,
-                super::studio_call_tool,
-                super::cancel_queued_render,
-                super::create_thread,
-                super::fork_thread,
-                super::send_turn,
-                super::steer_turn,
-                super::cancel_turn,
-                super::list_thread_nodes,
-                super::switch_branch,
-                super::register_workspace,
+                super::list_global_assets,
+                super::upsert_global_asset,
+                super::trash_global_asset,
+                super::restore_global_asset,
+                super::apply_asset_to_project,
+                super::upsert_unified_method,
+                super::delete_unified_method,
+                super::get_project_method_binding,
+                super::bind_project_method,
+                super::get_execution_guardrails,
+                super::update_execution_guardrails,
+                super::get_browser_session,
+                super::browser_navigate,
+                super::browser_takeover,
+                super::browser_resume,
+                super::browser_capture_to_thread,
+                super::resolve_browser_approval,
+                super::list_cleanup_candidates,
+                super::execute_session_cleanup,
+                super::get_quota_cycle_drill,
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -884,4 +908,342 @@ fn ipc_register_workspace_list_thread_nodes_switch_branch_and_turn_control() {
     ipc.call("cancel_turn", json!({ "threadId": tid })).unwrap();
 
     let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+struct IpcMockBrowserDriver;
+
+#[async_trait::async_trait]
+impl os_app::BrowserDriver for IpcMockBrowserDriver {
+    async fn navigate(
+        &self,
+        _thread_id: &str,
+        url: &str,
+    ) -> Result<os_app::BrowserNavigationOutput, os_app::error::AppError> {
+        const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwdgkFAAF6AM0Ec3WuAAAAAElFTkSuQmCC";
+        Ok(os_app::BrowserNavigationOutput {
+            final_url: url.to_owned(),
+            title: format!("IPC {url}"),
+            frame_data_url: Some(format!("data:image/png;base64,{PIXEL_PNG}")),
+            frame_width: 1,
+            frame_height: 1,
+        })
+    }
+}
+
+#[test]
+fn remaining_ipc_commands_cover_bootstrap_attention_assets_methods_guardrails_browser_cleanup_and_drill()
+ {
+    let root = std::env::temp_dir().join(format!("meridian-ipc-full-{}", uuid::Uuid::new_v4()));
+    let ws_root = root.join("workspace");
+    let data_dir = root.join("data");
+    let worktree_root = root.join("worktrees");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&worktree_root).unwrap();
+
+    let state = AppState::in_memory_with_options(
+        studio_video_bridge::VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        os_app::AppOptions {
+            data_dir: Some(data_dir),
+            worktree_root: Some(worktree_root),
+            browser_driver: Some(std::sync::Arc::new(IpcMockBrowserDriver)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ipc = Ipc::new(state.clone());
+
+    // Register workspace + thread + bootstrap + telemetry.
+    let ws = ipc
+        .call(
+            "register_workspace",
+            json!({
+                "studioId": "video",
+                "rootPath": ws_root.to_str().unwrap(),
+                "displayName": "Full IPC WS"
+            }),
+        )
+        .unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let thr = ipc
+        .call(
+            "create_thread",
+            json!({
+                "spec": {
+                    "workspace_id": ws_id,
+                    "studio_id": "video",
+                    "role_id": "director",
+                    "title": "IPC Browser Thread",
+                    "track": {
+                        "track": "native",
+                        "pool_id": "pool_api",
+                        "model": "gpt-5.4",
+                        "reasoning_effort": null
+                    },
+                    "parent_thread_id": null
+                }
+            }),
+        )
+        .unwrap();
+    let tid = thr["thread_id"].as_str().unwrap().to_owned();
+
+    let boot = ipc.call("get_bootstrap_state", json!({})).unwrap();
+    assert!(boot["workspaces"].as_array().unwrap().len() == 1);
+    let telemetry = ipc
+        .call("get_telemetry_overview", json!({ "threadId": null }))
+        .unwrap();
+    assert!(telemetry["total_cost_usd"].is_number());
+
+    // Attention queue list + resolve.
+    state
+        .app
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO telemetry_media_jobs
+                 (job_id, workspace_id, studio_id, thread_id, pack, operation, pool_id, endpoint_id, driver_id, status, created_at_ms)
+                 VALUES ('job_ipc_1', ?1, 'video', ?2, 'render', 'export', 'media', 'ep', 'renderer', 'ambiguous', 100)",
+                [&ws_id, &tid],
+            )?;
+            conn.execute(
+                "INSERT INTO attention_queue
+                 (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+                 VALUES ('att_ipc_1', 'video', ?1, ?2, 'ambiguous_alert', 1, 'Check', '{\"job_id\":\"job_ipc_1\"}', 'pending', 100)",
+                [&ws_id, &tid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let queue = ipc
+        .call("list_attention_queue", json!({ "includeResolved": false }))
+        .unwrap();
+    assert_eq!(queue.as_array().unwrap().len(), 1);
+    let att_id = queue[0]["id"].as_str().unwrap().to_owned();
+    let resolved = ipc
+        .call(
+            "resolve_attention_item",
+            json!({ "id": att_id, "resolution": { "approved": true, "verified": true } }),
+        )
+        .unwrap();
+    assert_eq!(resolved["status"], "resolved");
+
+    // Global assets CRUD + trash + restore + apply to project.
+    let asset = ipc
+        .call(
+            "upsert_global_asset",
+            json!({
+                "request": {
+                    "id": null,
+                    "category": "voice",
+                    "pack": "voice",
+                    "title": "IPC Voice",
+                    "summary": "Asset summary",
+                    "source_rel_path": null,
+                    "preview_url": null,
+                    "tags": ["calm"],
+                    "duration_sec": 3.5,
+                    "metadata_json": null
+                }
+            }),
+        )
+        .unwrap();
+    let asset_id = asset["id"].as_str().unwrap().to_owned();
+    let assets = ipc
+        .call("list_global_assets", json!({ "query": null }))
+        .unwrap();
+    assert!(
+        assets
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == asset_id)
+    );
+    ipc.call(
+        "trash_global_asset",
+        json!({ "assetId": asset_id, "permanent": false }),
+    )
+    .unwrap();
+    let restored = ipc
+        .call("restore_global_asset", json!({ "assetId": asset_id }))
+        .unwrap();
+    assert_eq!(restored["trashed"], false);
+    let applied = ipc
+        .call(
+            "apply_asset_to_project",
+            json!({ "assetId": asset_id, "workspaceId": ws_id }),
+        )
+        .unwrap();
+    assert_eq!(applied["workspace_id"], ws_id);
+
+    // Unified methods CRUD + project binding + guardrails.
+    let method = ipc
+        .call(
+            "upsert_unified_method",
+            json!({
+                "request": {
+                    "id": "ipc-method",
+                    "scope": "general",
+                    "title": "IPC Method",
+                    "summary": "s",
+                    "steps_json": [{ "step_id": "s1", "title": "Plan", "owner_role": "director" }],
+                    "gates_json": null
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(method["id"], "ipc-method");
+    let bound = ipc
+        .call(
+            "bind_project_method",
+            json!({ "workspaceId": ws_id, "methodId": "ipc-method" }),
+        )
+        .unwrap();
+    assert_eq!(bound["method_id"], "ipc-method");
+    let fetched_binding = ipc
+        .call(
+            "get_project_method_binding",
+            json!({ "workspaceId": ws_id }),
+        )
+        .unwrap();
+    assert_eq!(fetched_binding["method_id"], "ipc-method");
+    ipc.call(
+        "bind_project_method",
+        json!({ "workspaceId": ws_id, "methodId": null }),
+    )
+    .unwrap();
+    ipc.call("delete_unified_method", json!({ "methodId": "ipc-method" }))
+        .unwrap();
+
+    let mut guardrails = ipc.call("get_execution_guardrails", json!({})).unwrap();
+    guardrails["timeout_seconds"] = json!(180);
+    let updated_guardrails = ipc
+        .call(
+            "update_execution_guardrails",
+            json!({ "guardrails": guardrails }),
+        )
+        .unwrap();
+    assert_eq!(updated_guardrails["timeout_seconds"], 180);
+
+    // Browser session + navigation + takeover + resume + capture + approval.
+    assert!(
+        ipc.call("get_browser_session", json!({ "threadId": tid }))
+            .unwrap()
+            .is_null()
+    );
+    let nav = ipc
+        .call(
+            "browser_navigate",
+            json!({ "threadId": tid, "url": "https://example.org/ipc" }),
+        )
+        .unwrap();
+    assert_eq!(nav["url"], "https://example.org/ipc");
+    let took = ipc
+        .call(
+            "browser_takeover",
+            json!({ "threadId": tid, "reason": "review" }),
+        )
+        .unwrap();
+    assert_eq!(took["interactive"], true);
+    let cap = ipc
+        .call("browser_capture_to_thread", json!({ "threadId": tid }))
+        .unwrap();
+    assert_eq!(cap["width"], 1);
+    state
+        .app
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE browser_sessions SET pending_approval_json = ?1 WHERE thread_id = ?2",
+                [
+                    &json!({"approval_id":"apr_ipc","reason":"ok","target_url":"https://example.org/ipc","waited_ms":0,"created_at_ms":1}).to_string(),
+                    &tid,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let approved = ipc
+        .call(
+            "resolve_browser_approval",
+            json!({ "threadId": tid, "approvalId": "apr_ipc", "allow": true }),
+        )
+        .unwrap();
+    assert!(approved["pending_approval"].is_null());
+    let resumed = ipc
+        .call("browser_resume", json!({ "threadId": tid }))
+        .unwrap();
+    assert_eq!(resumed["mode"], "agent");
+
+    // Cleanup + quota cycle drill.
+    let candidates = ipc.call("list_cleanup_candidates", json!({})).unwrap();
+    assert_eq!(candidates.as_array().unwrap().len(), 1);
+    let cleanup = ipc
+        .call(
+            "execute_session_cleanup",
+            json!({ "request": { "thread_ids": [tid], "preserve_ledger": false } }),
+        )
+        .unwrap();
+    assert_eq!(cleanup["deleted_threads"], 1);
+
+    state
+        .app
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO quota_cycles (id, pool_id, endpoint_id, window_kind, cycle_start_ms, resets_at_ms, peak_used_fraction, external_used_fraction, implied_value_usd, frozen)
+                 VALUES ('cyc_ipc', 'codex', 'ep_1', 'weekly', 1000, 9000, 0.5, 0.0, 20.0, 0)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO quota_observations (cycle_id, observed_at_ms, used_fraction, is_saturated)
+                 VALUES ('cyc_ipc', 2000, 0.1, 0), ('cyc_ipc', 4000, 0.5, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let drill = ipc
+        .call("get_quota_cycle_drill", json!({ "cycleId": "cyc_ipc" }))
+        .unwrap();
+    assert_eq!(drill["cycle_id"], "cyc_ipc");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ipc_tests_register_every_tauri_command_from_lib_rs() {
+    fn extract_commands(src: &str, prefix: &str) -> std::collections::BTreeSet<String> {
+        let mut set = std::collections::BTreeSet::new();
+        let mut in_handler = false;
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("tauri::generate_handler![") {
+                in_handler = true;
+                continue;
+            }
+            if in_handler {
+                if trimmed.starts_with(']') {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let name = rest.trim_end_matches(',').trim();
+                    if !name.is_empty() {
+                        set.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        set
+    }
+
+    let prod = extract_commands(include_str!("../lib.rs"), "commands::");
+    let tested = extract_commands(include_str!("ipc_tests.rs"), "super::");
+    assert_eq!(prod.len(), 53, "expected 53 production commands in lib.rs");
+    assert_eq!(
+        tested, prod,
+        "ipc_tests.rs must register 53/53 commands from lib.rs"
+    );
 }

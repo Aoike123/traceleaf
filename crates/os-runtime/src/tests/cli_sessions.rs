@@ -304,34 +304,170 @@ async fn duplicate_codex_usage_notifications_bill_each_model_call_once() {
 
 #[tokio::test]
 async fn sqlite_threads_and_forks_can_write_through_cli_in_their_own_worktrees() {
+    struct MockWorktreeStudio {
+        worktrees_root: std::path::PathBuf,
+        records: Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
+    }
+
+    #[async_trait]
+    impl StudioPlugin for MockWorktreeStudio {
+        fn manifest(&self) -> StudioManifest {
+            StudioManifest {
+                id: "code".into(),
+                label: "Code".into(),
+                icon: "code".into(),
+                concurrency_mode: ConcurrencyMode::GitWorktree,
+                cost_unit_label: None,
+            }
+        }
+
+        async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+            Ok(vec![
+                ToolDef {
+                    name: "code_write".into(),
+                    description: "write file".into(),
+                    parameters_schema: json!({"type": "object"}),
+                    is_write: true,
+                    is_concurrency_safe: false,
+                },
+                ToolDef {
+                    name: "code_revert".into(),
+                    description: "revert file".into(),
+                    parameters_schema: json!({"type": "object"}),
+                    is_write: true,
+                    is_concurrency_safe: false,
+                },
+            ])
+        }
+
+        fn normalize_lease_key(
+            &self,
+            root: &std::path::Path,
+            key: &str,
+        ) -> Result<String, StudioError> {
+            if let Some(rel) = key.strip_prefix("code:file:") {
+                let p = std::path::Path::new(rel);
+                let normalized = p
+                    .strip_prefix(root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Ok(format!("code:file:{normalized}"));
+            }
+            Ok(key.to_owned())
+        }
+
+        fn resolve_lease_keys(&self, tool: &str, args: &Value) -> Vec<String> {
+            match tool {
+                "code_write" | "code_revert" => {
+                    let raw = args["path"].as_str().unwrap_or("");
+                    let name = std::path::Path::new(raw)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(raw);
+                    vec![format!("code:file:{name}")]
+                }
+                _ => vec![],
+            }
+        }
+
+        async fn call_tool(
+            &self,
+            ctx: &StudioSessionCtx,
+            call: ToolCall,
+        ) -> Result<ToolResult, StudioError> {
+            let raw_path = call.arguments["path"]
+                .as_str()
+                .ok_or_else(|| StudioError::Validation("missing path".into()))?;
+            let target = if std::path::Path::new(raw_path).is_absolute() {
+                std::path::PathBuf::from(raw_path)
+            } else {
+                ctx.root_path.join(raw_path)
+            };
+            match call.name.as_str() {
+                "code_write" => {
+                    let content = call.arguments["content"]
+                        .as_str()
+                        .ok_or_else(|| StudioError::Validation("missing content".into()))?;
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| StudioError::Message(e.to_string()))?;
+                    }
+                    std::fs::write(&target, content.as_bytes())
+                        .map_err(|e| StudioError::Message(e.to_string()))?;
+                    Ok(ToolResult {
+                        ok: true,
+                        content: vec![json!({"type": "text", "text": "written"})],
+                        wrote_targets: vec![raw_path.to_owned()],
+                        workspace_released: false,
+                    })
+                }
+                "code_revert" => {
+                    let _ = std::fs::remove_file(&target);
+                    Ok(ToolResult {
+                        ok: true,
+                        content: vec![json!({"type": "text", "text": "reverted"})],
+                        wrote_targets: vec![raw_path.to_owned()],
+                        workspace_released: false,
+                    })
+                }
+                other => Err(StudioError::Validation(format!("unknown tool {other}"))),
+            }
+        }
+
+        async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+
+        async fn render_context(
+            &self,
+            _: &StudioSessionCtx,
+        ) -> Result<StudioContextBlock, StudioError> {
+            Ok(StudioContextBlock {
+                guide: "code guide".into(),
+                state: "clean".into(),
+                state_hash: "clean".into(),
+            })
+        }
+
+        async fn verify_edits(
+            &self,
+            _: &StudioSessionCtx,
+            _: &[String],
+        ) -> Result<Vec<String>, StudioError> {
+            Ok(vec![])
+        }
+
+        async fn prepare_workspace(
+            &self,
+            req: PrepareWorkspaceReq,
+        ) -> Result<WorkspaceHandle, StudioError> {
+            let mut records = self.records.lock().unwrap();
+            let wt_path = records
+                .entry(req.thread_id.clone())
+                .or_insert_with(|| self.worktrees_root.join(format!("wt-{}", req.thread_id)))
+                .clone();
+            std::fs::create_dir_all(&wt_path).map_err(|e| StudioError::Message(e.to_string()))?;
+            Ok(WorkspaceHandle {
+                handle_id: format!("code:{}", req.thread_id),
+                effective_cwd: wt_path,
+                isolation_ref: format!("wt-{}", req.thread_id),
+            })
+        }
+
+        async fn release_workspace(&self, handle_id: &str) -> Result<(), StudioError> {
+            let tid = handle_id.strip_prefix("code:").unwrap_or(handle_id);
+            self.records.lock().unwrap().remove(tid);
+            Ok(())
+        }
+    }
+
     let repo = TestDir::default();
     let worktrees = TestDir::default();
-    let git = studio_code::git::GitRunner::default();
-    git.run_ok(&repo.0, ["init", "--initial-branch=main"])
-        .unwrap();
-    git.run_ok(
-        &repo.0,
-        [
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-    )
-    .unwrap();
-    let code = Arc::new(studio_code::CodeStudio::with_config(
-        git,
-        studio_code::worktree::WorktreeConfig {
-            root: worktrees.0.clone(),
-            ..Default::default()
-        },
-    ));
+    let code = Arc::new(MockWorktreeStudio {
+        worktrees_root: worktrees.0.clone(),
+        records: Mutex::new(std::collections::HashMap::new()),
+    });
     let f = Fixture::configured(vec![], false, |cfg, cli, db| {
         cfg.workspaces.insert("ws".into(), repo.0.clone());
         cfg.studios.insert("code".into(), code.clone());
@@ -366,9 +502,9 @@ async fn sqlite_threads_and_forks_can_write_through_cli_in_their_own_worktrees()
             f.cli.mcp_results.lock().unwrap().last().unwrap()["result"]["isError"],
             false
         );
-        let record = code.supervisor().record_for_thread(&tid).unwrap();
+        let wt_path = code.records.lock().unwrap().get(&tid).unwrap().clone();
         assert_eq!(
-            std::fs::read_to_string(record.worktree_path.join("out.txt")).unwrap(),
+            std::fs::read_to_string(wt_path.join("out.txt")).unwrap(),
             content
         );
         assert!(!repo.0.join("out.txt").exists());
@@ -388,11 +524,14 @@ async fn sqlite_threads_and_forks_can_write_through_cli_in_their_own_worktrees()
             );
         }
     }
-    let record = code
-        .supervisor()
-        .record_for_thread(&parent.thread_id)
-        .unwrap();
-    let target = record.worktree_path.join("out.txt");
+    let parent_wt = code
+        .records
+        .lock()
+        .unwrap()
+        .get(&parent.thread_id)
+        .unwrap()
+        .clone();
+    let target = parent_wt.join("out.txt");
     let leases = os_governance::SqliteLeaseManager::new(f.db.clone());
     let key = "code:file:out.txt";
     leases.acquire(key, &tid, "code", 30_000).await.unwrap();

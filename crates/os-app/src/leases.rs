@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
@@ -19,6 +19,7 @@ pub(crate) struct StudioLeases {
     sqlite: Arc<SqliteLeaseManager>,
     studios: Arc<StudioRegistry>,
     runtime_leases: Mutex<HashMap<(String, String), os_db::ResourceLease>>,
+    active_call_leases: Arc<StdMutex<HashMap<(String, String), usize>>>,
 }
 
 fn stored_lease(lease: &ResourceLease) -> os_db::ResourceLease {
@@ -49,6 +50,7 @@ impl StudioLeases {
             sqlite,
             studios,
             runtime_leases: Mutex::new(HashMap::new()),
+            active_call_leases: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -279,14 +281,44 @@ impl LeaseManager for StudioLeases {
 
     async fn release_all_for_thread(&self, holder: &str) -> Result<usize, OsError> {
         let mut held = self.runtime_leases.lock().await;
+        let protected_keys: HashSet<String> = {
+            let active = self
+                .active_call_leases
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            active
+                .iter()
+                .filter(|((owner, _), count)| owner == holder && **count > 0)
+                .map(|((_, key), _)| key.clone())
+                .collect()
+        };
         let holder_owned = holder.to_owned();
         let count = self
             .db()
             .run(move |conn| {
-                let count = conn.execute(
-                    "DELETE FROM resource_leases WHERE holder_thread = ?1",
-                    [&holder_owned],
+                if protected_keys.is_empty() {
+                    let count = conn.execute(
+                        "DELETE FROM resource_leases WHERE holder_thread = ?1",
+                        [&holder_owned],
+                    )?;
+                    return Ok(count);
+                }
+                let mut stmt = conn.prepare(
+                    "SELECT lease_key FROM resource_leases WHERE holder_thread = ?1",
                 )?;
+                let keys: Vec<String> = stmt
+                    .query_map([&holder_owned], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut count = 0_usize;
+                for key in keys {
+                    if !protected_keys.contains(&key) {
+                        count += conn.execute(
+                            "DELETE FROM resource_leases WHERE holder_thread = ?1 AND lease_key = ?2",
+                            [&holder_owned, &key],
+                        )?;
+                    }
+                }
                 Ok(count)
             })
             .await?;
@@ -356,13 +388,36 @@ impl DbLeaseAsyncExt for OsDb {
     }
 }
 
-struct HeldWrites<'a> {
-    db: &'a OsDb,
+fn increment_active_call_lease(
+    active: &StdMutex<HashMap<(String, String), usize>>,
+    key: (String, String),
+) {
+    let mut map = active.lock().unwrap_or_else(|p| p.into_inner());
+    *map.entry(key).or_insert(0) += 1;
+}
+
+fn decrement_active_call_lease(
+    active: &StdMutex<HashMap<(String, String), usize>>,
+    key: &(String, String),
+) {
+    let mut map = active.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(count) = map.get_mut(key) {
+        if *count <= 1 {
+            map.remove(key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+struct HeldWrites {
+    db: OsDb,
     leases: Vec<os_db::ResourceLease>,
+    active_call_leases: Arc<StdMutex<HashMap<(String, String), usize>>>,
     heartbeat: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl HeldWrites<'_> {
+impl HeldWrites {
     async fn release_async(&mut self) -> Result<(), AppError> {
         if let Some(task) = self.heartbeat.take() {
             task.abort();
@@ -370,8 +425,11 @@ impl HeldWrites<'_> {
         }
         let mut failure = None;
         for lease in self.leases.drain(..) {
+            let active_key = (lease.holder_thread.clone(), lease.lease_key.clone());
             let key = lease.lease_key.clone();
-            match self.db.release_lease_async(lease).await {
+            let res = self.db.release_lease_async(lease).await;
+            decrement_active_call_lease(&self.active_call_leases, &active_key);
+            match res {
                 Ok(true) => {}
                 Ok(false) => {
                     failure = Some(AppError::Conflict(format!("studio lease {key} was lost")));
@@ -383,17 +441,30 @@ impl HeldWrites<'_> {
     }
 }
 
-impl Drop for HeldWrites<'_> {
+impl Drop for HeldWrites {
     fn drop(&mut self) {
         if let Some(task) = self.heartbeat.take() {
             task.abort();
         }
-        for lease in self.leases.drain(..) {
-            if let Err(e) = self.db.release_lease(&lease) {
-                eprintln!(
-                    "Releasing studio lease `{}` on drop failed: {e}",
-                    lease.lease_key
-                );
+        let remaining = std::mem::take(&mut self.leases);
+        if remaining.is_empty() {
+            return;
+        }
+        let db = self.db.clone();
+        let active_call_leases = self.active_call_leases.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            std::mem::drop(handle.spawn_blocking(move || {
+                for lease in remaining {
+                    let active_key = (lease.holder_thread.clone(), lease.lease_key.clone());
+                    let _ = db.release_lease(&lease);
+                    decrement_active_call_lease(&active_call_leases, &active_key);
+                }
+            }));
+        } else {
+            for lease in remaining {
+                let active_key = (lease.holder_thread.clone(), lease.lease_key.clone());
+                let _ = db.release_lease(&lease);
+                decrement_active_call_lease(&active_call_leases, &active_key);
             }
         }
     }
@@ -421,13 +492,18 @@ impl StudioLeases {
 
         let ttl = self.sqlite.default_ttl_ms();
         let mut held = HeldWrites {
-            db: self.db(),
+            db: self.db().clone(),
             leases: Vec::new(),
+            active_call_leases: self.active_call_leases.clone(),
             heartbeat: None,
         };
         let admission = self.runtime_leases.lock().await;
         for key in keys {
             let lease = self.claim(key, &ctx.thread_id, &ctx.studio_id, ttl).await?;
+            increment_active_call_lease(
+                &self.active_call_leases,
+                (lease.holder_thread.clone(), lease.lease_key.clone()),
+            );
             held.leases.push(stored_lease(&lease));
         }
         drop(admission);
@@ -446,12 +522,13 @@ impl StudioLeases {
                     match db.renew_lease_async(lease, now, expires).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            *lost_flag.lock().unwrap() =
+                            *lost_flag.lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(format!("studio lease {} expired", lease.lease_key));
                             return;
                         }
                         Err(e) => {
-                            *lost_flag.lock().unwrap() = Some(e.to_string());
+                            *lost_flag.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(e.to_string());
                             return;
                         }
                     }
@@ -463,7 +540,11 @@ impl StudioLeases {
         // heartbeats and release leases before inspecting any heartbeat loss.
         let call_result = studio.call_tool(ctx, call).await;
         let release_result = held.release_async().await;
-        if let Some(reason) = heartbeat_lost.lock().unwrap().take() {
+        if let Some(reason) = heartbeat_lost
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             return Err(AppError::Conflict(reason));
         }
         release_result?;

@@ -692,3 +692,51 @@ async fn switch_branch_updates_db_and_refreshes_cached_transcript() {
         CanonicalMessage::Assistant { text, .. } if text == "branch-b"
     ));
 }
+
+#[tokio::test]
+async fn double_persist_failure_halts_queued_turns_and_reconciles_running_state() {
+    let f = Fixture::new(vec![Ok(chat("first")), Ok(chat("should not run"))], false);
+    let tid = f.thread(native()).await;
+    f.db.with_conn(|c| {
+        Ok(c.execute_batch(
+            "CREATE TEMP TRIGGER reject_all_assistant_inserts BEFORE INSERT ON thread_nodes
+             WHEN NEW.payload_json->>'role' = 'assistant'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )?)
+    })
+    .unwrap();
+
+    let mut rx = f.rt.subscribe();
+    let first = f.rt.send_turn(&tid, input("turn 1")).await.unwrap();
+    let second = f.rt.enqueue_followup(&tid, input("turn 2")).await.unwrap();
+
+    let (node_id, status) = finish(&mut rx, &first).await;
+    assert_eq!(status, TurnFinishStatus::Failed);
+
+    // Worker must have halted without advancing to turn 2.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    f.rt.shutdown().await;
+
+    assert_eq!(f.transport.requests.lock().unwrap().len(), 1);
+    let snap = f.rt.thread_snapshot(&tid).await.unwrap();
+    assert!(snap.active_turn_id.is_none());
+    assert!(snap.queued_turn_ids.is_empty());
+    assert_eq!(
+        snap.turn_statuses.get(&first),
+        Some(&TurnFinishStatus::Failed)
+    );
+    assert_eq!(
+        snap.turn_statuses.get(&second),
+        Some(&TurnFinishStatus::Failed)
+    );
+
+    let row = f.db.thread(&tid).unwrap().unwrap();
+    assert_eq!(row.status, "error");
+    let nodes = f.db.list_thread_nodes(&tid).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].id, node_id);
+    for node in &nodes {
+        let payload: Value = serde_json::from_str(&node.payload_json).unwrap();
+        assert_eq!(payload["status"], "failed");
+    }
+}

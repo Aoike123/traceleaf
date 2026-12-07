@@ -2,6 +2,8 @@ use std::collections::HashSet;
 
 use os_core::time::now_ms;
 use os_db::rusqlite::{OptionalExtension, params};
+use os_governance::LeaseManager;
+use os_studio_sdk::StudioPlugin;
 use os_telemetry::{CycleDrill, QuotaCycle, QuotaObservation};
 
 use crate::{
@@ -68,11 +70,12 @@ impl MeridianApp {
         let preserve_ledger = request.preserve_ledger;
         let ids = request.thread_ids;
 
-        let result = self
+        let (result, cleaned_ids) = self
             .db
             .write_async(move |tx| {
                 let mut deleted = 0_usize;
                 let mut skipped_active_ids = Vec::new();
+                let mut cleaned_ids = Vec::new();
                 let mut seen = HashSet::new();
                 let mut eligibility = tx.prepare(&format!(
                     "SELECT ({ACTIVE_THREAD}) FROM threads t WHERE t.id = ?1 AND t.archived = 0"
@@ -102,15 +105,42 @@ impl MeridianApp {
                         tx.execute("DELETE FROM telemetry_media_jobs WHERE thread_id = ?1", [&tid])?;
                         tx.execute("DELETE FROM threads WHERE id = ?1", [&tid])?;
                     }
+                    cleaned_ids.push(tid);
                     deleted += 1;
                 }
-                Ok(ExecuteCleanupResult {
-                    deleted_threads: deleted,
-                    preserved_ledger: preserve_ledger,
-                    skipped_active_ids,
-                })
+                Ok((
+                    ExecuteCleanupResult {
+                        deleted_threads: deleted,
+                        preserved_ledger: preserve_ledger,
+                        skipped_active_ids,
+                    },
+                    cleaned_ids,
+                ))
             })
             .await?;
+
+        for tid in &cleaned_ids {
+            self.runtime.evict_thread(tid).await;
+            self.pool_router.evict_thread_sticky(tid);
+            let _ = self
+                .code_studio
+                .release_workspace(&format!("code:{tid}"))
+                .await;
+            let _ = self.studio_leases.release_all_for_thread(tid).await;
+        }
+        if !cleaned_ids.is_empty() {
+            let captures_base = self.data_dir.join("browser_captures");
+            let _ = tokio::task::spawn_blocking(move || {
+                for tid in cleaned_ids {
+                    let dir =
+                        captures_base.join(crate::browser_service::capture_thread_directory(&tid));
+                    if dir.exists() {
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+            })
+            .await;
+        }
 
         Ok(result)
     }

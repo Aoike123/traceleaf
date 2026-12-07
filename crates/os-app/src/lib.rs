@@ -46,12 +46,13 @@ use studio_video_bridge::{
 };
 
 use crate::{
-    catalog_service::load_pool_endpoints,
+    catalog_service::{ensure_workspace_non_overlapping, load_pool_endpoints},
     delegation::{AppDelegationResolver, AppTelemetry, CodeAttention, cli_accounts},
     error::AppError,
     leases::StudioLeases,
 };
 
+pub use browser_service::{BrowserDriver, BrowserNavigationOutput, HostChromiumBrowserDriver};
 pub use error::AppError as Error;
 
 /// Optional host overrides for wiring custom transports, render runners, CLI launchers, or vaults.
@@ -64,6 +65,7 @@ pub struct AppOptions {
     pub transport: Option<Arc<dyn WireTransport>>,
     pub render_runner: Option<Arc<dyn RenderRunner>>,
     pub cli_launcher: Option<Arc<dyn CliLauncher>>,
+    pub browser_driver: Option<Arc<dyn BrowserDriver>>,
     /// Additional plugins registered after the built-in studios.
     pub extra_studios: Vec<Arc<dyn StudioPlugin>>,
 }
@@ -86,6 +88,7 @@ pub struct MeridianApp {
     pub(crate) studios: Arc<StudioRegistry>,
     pub(crate) video_studio: Arc<VideoStudioBridge>,
     pub(crate) code_studio: Arc<CodeStudio>,
+    pub(crate) browser_driver: Arc<dyn BrowserDriver>,
     pub(crate) runtime: AgentRuntimeImpl,
 }
 
@@ -101,13 +104,39 @@ impl MeridianApp {
             .data_dir
             .clone()
             .unwrap_or_else(|| video_config.data_dir.clone());
-        let vault = options.vault.clone().unwrap_or_else(|| {
-            if cfg!(windows) {
-                Arc::new(FileCredentialVault::new(data_dir.join("vault")))
-            } else {
-                Arc::new(MemoryCredentialVault::new())
-            }
-        });
+        let worktree_root = options
+            .worktree_root
+            .clone()
+            .unwrap_or_else(default_worktree_root);
+        if os_core::path_guard::has_tilde_prefix(&data_dir) {
+            return Err(AppError::InvalidArgument(
+                "data_dir cannot use unexpanded `~`".into(),
+            ));
+        }
+        if os_core::path_guard::has_tilde_prefix(&worktree_root) {
+            return Err(AppError::InvalidArgument(
+                "worktree_root cannot use unexpanded `~`".into(),
+            ));
+        }
+        let endpoints = load_pool_endpoints(&db, &data_dir)?;
+        let workspace_roots: Vec<String> = db.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT root_path FROM workspaces")?;
+            Ok(stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })?;
+        for root in &workspace_roots {
+            ensure_workspace_non_overlapping(
+                std::path::Path::new(root),
+                &data_dir,
+                &worktree_root,
+                &endpoints,
+            )?;
+        }
+        let vault = options
+            .vault
+            .clone()
+            .unwrap_or_else(|| Arc::new(FileCredentialVault::new(data_dir.join("vault"))));
         Self::build(db_path_display, db, data_dir, video_config, vault, options)
     }
 
@@ -152,7 +181,7 @@ impl MeridianApp {
             .app_version
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
-        let endpoints = load_pool_endpoints(&db)?;
+        let endpoints = load_pool_endpoints(&db, &data_dir)?;
         let pool_router = Arc::new(ManagedPoolRouter::with_vault(
             endpoints.clone(),
             vault.clone(),
@@ -272,9 +301,13 @@ impl MeridianApp {
             max_steps: 12,
             max_verify_steer_retries: 2,
         };
+        let browser_driver: Arc<dyn BrowserDriver> = options
+            .browser_driver
+            .unwrap_or_else(|| Arc::new(HostChromiumBrowserDriver::default()));
         let config = RuntimeConfig {
             studios: studios.as_map().clone(),
             delegation_resolver: Some(Arc::new(AppDelegationResolver { db: db.clone() })),
+            data_dir: Some(data_dir.clone()),
             ..Default::default()
         };
         let runtime = AgentRuntimeImpl::new(config, native, cli, db.clone());
@@ -295,6 +328,7 @@ impl MeridianApp {
             studios,
             video_studio,
             code_studio,
+            browser_driver,
             runtime,
         })
     }

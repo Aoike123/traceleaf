@@ -417,5 +417,5 @@ async fn invoke_tool(
         return Err(error("turn cancelled"));
     }
     *wrote = true;
-    call_tool_cancellable(studio, &turn.ctx, call, &turn.deadline_expired).await
+    call_tool_cancellable(studio, &turn.ctx, call, &turn.cancel).await
 }

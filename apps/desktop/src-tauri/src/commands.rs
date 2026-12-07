@@ -48,8 +48,8 @@ pub async fn list_attention_queue(
 }
 
 #[tauri::command]
-pub async fn resolve_attention_item(
-    app: AppHandle,
+pub async fn resolve_attention_item<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     id: String,
     resolution: Value,

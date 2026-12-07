@@ -22,10 +22,46 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    AppOptions, MeridianApp,
+    AppOptions, BrowserDriver, BrowserNavigationOutput, MeridianApp,
+    browser_service::HostChromiumBrowserDriver,
     dto::{PlaybookLaunchRequest, RolloutAction, UpsertPoolEndpointRequest},
     error::AppError,
 };
+
+struct MockBrowserDriver {
+    frame_data_url: Option<String>,
+}
+
+impl MockBrowserDriver {
+    fn blank() -> Arc<dyn BrowserDriver> {
+        Arc::new(Self {
+            frame_data_url: None,
+        })
+    }
+
+    fn with_pixel() -> Arc<dyn BrowserDriver> {
+        Arc::new(Self {
+            frame_data_url: Some(format!("data:image/png;base64,{PIXEL_PNG}")),
+        })
+    }
+}
+
+#[async_trait]
+impl BrowserDriver for MockBrowserDriver {
+    async fn navigate(
+        &self,
+        _thread_id: &str,
+        url: &str,
+    ) -> Result<BrowserNavigationOutput, AppError> {
+        Ok(BrowserNavigationOutput {
+            final_url: url.to_owned(),
+            title: format!("Mock {url}"),
+            frame_data_url: self.frame_data_url.clone(),
+            frame_width: 1,
+            frame_height: 1,
+        })
+    }
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -1374,6 +1410,7 @@ async fn phase2_browser_session_lifecycle_cleanup_and_cycle_drill() {
         VideoWorkerConfig::default(),
         AppOptions {
             data_dir: Some(data.clone()),
+            browser_driver: Some(MockBrowserDriver::blank()),
             ..Default::default()
         },
     )
@@ -1484,6 +1521,7 @@ async fn browser_capture_rejects_invalid_frames_and_contains_legacy_thread_ids()
         VideoWorkerConfig::default(),
         AppOptions {
             data_dir: Some(data.clone()),
+            browser_driver: Some(MockBrowserDriver::blank()),
             ..Default::default()
         },
     )
@@ -1491,7 +1529,9 @@ async fn browser_capture_rejects_invalid_frames_and_contains_legacy_thread_ids()
     let mut directories = Vec::new();
     for id in ["../legacy/thread", r"..\legacy\thread"] {
         register_workspace_and_thread(&app, "ws", id, &root);
-        app.browser_navigate(id, "about:blank").await.unwrap();
+        app.browser_navigate(id, "https://example.org/capture")
+            .await
+            .unwrap();
         let set_frame = |frame: &str| {
             app.db()
                 .with_conn(|conn| {
@@ -1724,13 +1764,24 @@ async fn phase2_include_trashed_lists_active_and_trashed() {
 #[tokio::test]
 async fn phase2_browser_policy_off_blocks_writes_and_stale_settings() {
     use crate::dto::BrowserPolicy;
-    let app = MeridianApp::in_memory().unwrap();
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            browser_driver: Some(MockBrowserDriver::blank()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     register_workspace_and_thread(&app, "ws", "thread", std::path::Path::new("."));
     let mut stale = app.get_execution_guardrails().await.unwrap();
     let mut disabled = stale.clone();
     disabled.browser_policy = BrowserPolicy::Off;
     app.update_execution_guardrails(disabled).await.unwrap();
-    assert!(app.browser_navigate("thread", "about:blank").await.is_err());
+    assert!(
+        app.browser_navigate("thread", "https://example.org/off")
+            .await
+            .is_err()
+    );
     assert!(app.browser_takeover("thread", None).await.is_err());
     stale.timeout_seconds += 1;
     assert!(matches!(
@@ -1747,7 +1798,14 @@ async fn phase2_browser_policy_off_blocks_writes_and_stale_settings() {
 #[tokio::test]
 async fn phase2_browser_approval_is_single_use_and_bound_to_navigation() {
     use crate::dto::BrowserMode;
-    let app = MeridianApp::in_memory().unwrap();
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            browser_driver: Some(MockBrowserDriver::blank()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     register_workspace_and_thread(&app, "ws", "thread", std::path::Path::new("."));
     let url = "https://example.org/first";
     app.browser_navigate("thread", url).await.unwrap();
@@ -1810,9 +1868,16 @@ async fn phase2_browser_approval_is_single_use_and_bound_to_navigation() {
 
 #[tokio::test]
 async fn phase2_archived_threads_cannot_recreate_browser_sessions() {
-    let app = MeridianApp::in_memory().unwrap();
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            browser_driver: Some(MockBrowserDriver::blank()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     register_workspace_and_thread(&app, "ws", "archived", std::path::Path::new("."));
-    app.browser_navigate("archived", "about:blank")
+    app.browser_navigate("archived", "https://example.org/archived")
         .await
         .unwrap();
     app.execute_session_cleanup(crate::dto::ExecuteCleanupRequest {
@@ -1822,7 +1887,8 @@ async fn phase2_archived_threads_cannot_recreate_browser_sessions() {
     .await
     .unwrap();
     assert!(matches!(
-        app.browser_navigate("archived", "about:blank").await,
+        app.browser_navigate("archived", "https://example.org/archived")
+            .await,
         Err(AppError::NotFound(_))
     ));
     assert!(matches!(
@@ -1921,11 +1987,20 @@ async fn hard_cleanup_deletes_only_the_selected_threads_billing_rows() {
 #[tokio::test]
 async fn phase2_cleanup_protects_attention_and_takeover_and_preserves_ledger_rows() {
     use crate::dto::ExecuteCleanupRequest;
-    let app = MeridianApp::in_memory().unwrap();
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            browser_driver: Some(MockBrowserDriver::blank()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let ids = ["review", "human", "done"];
     for id in ids {
         register_workspace_and_thread(&app, "ws", id, std::path::Path::new("."));
-        app.browser_navigate(id, "about:blank").await.unwrap();
+        app.browser_navigate(id, "https://example.org/cleanup")
+            .await
+            .unwrap();
     }
     app.browser_takeover("human", None).await.unwrap();
     app.db().with_conn(|conn| {
@@ -2211,4 +2286,750 @@ async fn meridian_app_shutdown_and_media_inbox_thread_bootstrap_integration() {
         post_shutdown.is_err(),
         "sending turns after MeridianApp::shutdown must be rejected"
     );
+}
+
+#[tokio::test]
+async fn browser_navigate_rejects_non_http_urls_and_fails_honestly_without_binary() {
+    let root = temp_dir("browser-honest");
+    let missing_bin = root.join("missing-browser-exe");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(root.join("data")),
+            browser_driver: Some(Arc::new(HostChromiumBrowserDriver::with_binary(
+                missing_bin,
+            ))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_workspace_and_thread(&app, "ws", "thr_honest", &root);
+
+    for bad_url in [
+        "about:blank",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "",
+    ] {
+        assert!(matches!(
+            app.browser_navigate("thr_honest", bad_url).await,
+            Err(AppError::InvalidArgument(_))
+        ));
+    }
+
+    let err = app
+        .browser_navigate("thr_honest", "https://example.org/real")
+        .await
+        .expect_err("absent browser executable must return an honest runtime error");
+    assert!(matches!(err, AppError::Runtime(_)));
+    assert!(
+        app.get_browser_session("thr_honest")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed navigation must not persist a fake stub session"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn browser_driver_captures_frame_deterministically_into_thread_capture() {
+    let root = temp_dir("browser-driver-capture");
+    let data = root.join("data");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            browser_driver: Some(MockBrowserDriver::with_pixel()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_workspace_and_thread(&app, "ws", "thr_cap", &root);
+    let snap = app
+        .browser_navigate("thr_cap", "https://example.org/captured")
+        .await
+        .unwrap();
+    assert!(!snap.loading);
+    assert_eq!(snap.title, "Mock https://example.org/captured");
+    assert!(snap.frame_data_url.is_some());
+
+    let capture = app.browser_capture_to_thread("thr_cap").await.unwrap();
+    assert_eq!((capture.width, capture.height), (1, 1));
+    assert!(PathBuf::from(&capture.image_path).is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cleanup_evicts_runtime_cache_sticky_routes_worktree_and_captures() {
+    use os_pool::{EndpointOutcome, PoolAcquireRequest, RoutingStrategy};
+    use os_runtime::AgentRuntime;
+    use os_studio_sdk::PrepareWorkspaceReq;
+
+    let base = temp_dir("cleanup-eviction");
+    let ws_root = base.join("workspace");
+    let data_dir = base.join("data");
+    let worktree_root = base.join("worktrees");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&worktree_root).unwrap();
+
+    // Initialize a minimal git repo so CodeStudio::prepare_workspace creates a real worktree.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws_root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@meridian.local"]);
+    git(&["config", "user.name", "Meridian Test"]);
+    std::fs::write(ws_root.join("README.md"), "init\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "init"]);
+
+    let app = MeridianApp::open_at(
+        data_dir.join("meridian.db"),
+        VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        AppOptions {
+            data_dir: Some(data_dir.clone()),
+            worktree_root: Some(worktree_root.clone()),
+            browser_driver: Some(MockBrowserDriver::with_pixel()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ws = app
+        .register_workspace("code", ws_root.to_str().unwrap(), Some("Repo".into()))
+        .await
+        .unwrap();
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_sticky".into(),
+        pool_id: "default".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: "https://api.example.invalid/v1".into(),
+        },
+        credential_ref: "cred_sticky".into(),
+        models: vec!["gpt-5".into()],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: Some("sk-sticky-secret".into()),
+    })
+    .await
+    .unwrap();
+
+    let thread = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws.id.clone(),
+            studio_id: "code".into(),
+            role_id: "editor".into(),
+            title: "cleanup target".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "default".into(),
+                model: "gpt-5".into(),
+                reasoning_effort: None,
+            },
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+    let tid = thread.thread_id.clone();
+
+    // Populate runtime cache, pool sticky route, code worktree, and browser capture artifact.
+    assert!(app.runtime().transcript(&tid).unwrap().messages.is_empty());
+    assert!(app.runtime().is_thread_cached(&tid));
+
+    let lease = app
+        .pool_router()
+        .acquire(
+            PoolAcquireRequest {
+                pool_id: "default".into(),
+                required_kind: None,
+                model: Some("gpt-5".into()),
+                thread_id: Some(tid.clone()),
+                require_vision: false,
+                strategy: RoutingStrategy::StickyPriority,
+                exclude_endpoint_ids: Default::default(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    app.pool_router()
+        .report(&lease.endpoint.id, EndpointOutcome::Ok { latency_ms: 10 });
+    drop(lease);
+    assert!(app.pool_router().has_sticky_for_thread(&tid));
+
+    let wt = app
+        .code_studio()
+        .prepare_workspace(PrepareWorkspaceReq {
+            workspace_id: ws.id,
+            root_path: ws_root.clone(),
+            thread_id: tid.clone(),
+            role_id: "editor".into(),
+        })
+        .await
+        .unwrap();
+    assert!(wt.effective_cwd.is_dir());
+
+    app.browser_navigate(&tid, "https://example.org/evict")
+        .await
+        .unwrap();
+    let capture = app.browser_capture_to_thread(&tid).await.unwrap();
+    let capture_path = PathBuf::from(&capture.image_path);
+    assert!(capture_path.is_file());
+
+    let res = app
+        .execute_session_cleanup(crate::dto::ExecuteCleanupRequest {
+            thread_ids: vec![tid.clone()],
+            preserve_ledger: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.deleted_threads, 1);
+
+    assert!(!app.runtime().is_thread_cached(&tid));
+    assert!(!app.pool_router().has_sticky_for_thread(&tid));
+    assert!(!wt.effective_cwd.exists());
+    assert!(!capture_path.parent().unwrap().exists());
+    assert!(matches!(
+        app.runtime()
+            .send_turn(
+                &tid,
+                TurnInput {
+                    text: "after hard delete".into(),
+                    image_paths: vec![],
+                    focus_json: None,
+                },
+            )
+            .await,
+        Err(os_runtime::RuntimeError::ThreadNotFound(_))
+    ));
+
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn workspace_data_worktree_and_cli_home_enforce_mutual_non_containment() {
+    let base = temp_dir("non-containment");
+    let data_dir = base.join("data");
+    let worktree_root = base.join("worktrees");
+    let separate_ws = base.join("project");
+    let nested_ws = data_dir.join("inside-data");
+    let parent_of_data = base.clone();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&worktree_root).unwrap();
+    std::fs::create_dir_all(&separate_ws).unwrap();
+    std::fs::create_dir_all(&nested_ws).unwrap();
+
+    let db_path = data_dir.join("meridian.db");
+    let app = MeridianApp::open_at(
+        db_path.clone(),
+        VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        AppOptions {
+            data_dir: Some(data_dir.clone()),
+            worktree_root: Some(worktree_root.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(
+        app.register_workspace("code", nested_ws.to_str().unwrap(), None)
+            .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        app.register_workspace("code", parent_of_data.to_str().unwrap(), None)
+            .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        app.register_workspace("code", worktree_root.to_str().unwrap(), None)
+            .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+
+    app.register_workspace("code", separate_ws.to_str().unwrap(), None)
+        .await
+        .unwrap();
+
+    // Unexpanded tilde & overlapping isolated_home must fail closed.
+    for bad_home in [
+        PathBuf::from("~/.meridian/homes/bad"),
+        PathBuf::from("relative/home"),
+        separate_ws.join("cli-home"),
+        separate_ws.parent().unwrap().to_path_buf(),
+    ] {
+        let err = app
+            .upsert_pool_endpoint(UpsertPoolEndpointRequest {
+                id: "ep_bad_home".into(),
+                pool_id: "cli".into(),
+                endpoint_kind: EndpointKind::CliOAuth {
+                    backend: os_pool::CliBackend::Codex,
+                    isolated_home: bad_home,
+                    account_id: "acct".into(),
+                },
+                credential_ref: String::new(),
+                models: vec![],
+                weight: Some(10),
+                max_concurrency: Some(1),
+                enabled: Some(true),
+                secret: None,
+            })
+            .await;
+        assert!(
+            matches!(err, Err(AppError::InvalidArgument(_))),
+            "expected InvalidArgument, got {err:?}"
+        );
+    }
+
+    // Default parsed cli_oauth without explicit isolated_home resolves under data_dir/cli-homes.
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO pool_endpoints (id, pool_id, kind, protocol, base_url, credential_ref, config_json, weight, max_concurrency, enabled, created_at_ms, updated_at_ms)
+                 VALUES ('ep_default_cli', 'cli', 'cli_oauth', 'codex', NULL, '', '{}', 100, 1, 1, 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let views = app.list_pool_endpoints().await.unwrap();
+    let default_cli = views
+        .iter()
+        .find(|v| v.endpoint.id == "ep_default_cli")
+        .unwrap();
+    match &default_cli.endpoint.endpoint_kind {
+        EndpointKind::CliOAuth { isolated_home, .. } => {
+            assert_eq!(
+                isolated_home,
+                &data_dir.join("cli-homes").join("ep_default_cli")
+            );
+        }
+        other => panic!("unexpected endpoint kind: {other:?}"),
+    }
+
+    let _ = app.shutdown().await;
+
+    // Reopening the database with data_dir or worktree_root overlapping the registered workspace must fail.
+    let reopen_overlap_data = MeridianApp::open_at(
+        db_path.clone(),
+        VideoWorkerConfig {
+            data_dir: separate_ws.join("data"),
+            ..Default::default()
+        },
+        AppOptions {
+            data_dir: Some(separate_ws.join("data")),
+            worktree_root: Some(worktree_root.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        reopen_overlap_data,
+        Err(AppError::InvalidArgument(_))
+    ));
+
+    let reopen_overlap_wt = MeridianApp::open_at(
+        db_path,
+        VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        AppOptions {
+            data_dir: Some(data_dir),
+            worktree_root: Some(separate_ws.join("wt")),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        reopen_overlap_wt,
+        Err(AppError::InvalidArgument(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn concurrent_call_write_leases_are_isolated_from_release_all_for_thread() {
+    use tokio::sync::oneshot;
+
+    struct BlockingWriteStudio {
+        entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+        release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl StudioPlugin for BlockingWriteStudio {
+        fn manifest(&self) -> StudioManifest {
+            StudioManifest {
+                id: "block".into(),
+                label: "Block".into(),
+                icon: "code".into(),
+                concurrency_mode: ConcurrencyMode::ResourceLease,
+                cost_unit_label: None,
+            }
+        }
+        async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+            Ok(vec![ToolDef {
+                name: "slow_write".into(),
+                description: "slow write".into(),
+                parameters_schema: json!({"type": "object"}),
+                is_write: true,
+                is_concurrency_safe: false,
+            }])
+        }
+        fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+            vec!["protected:res".into()]
+        }
+        async fn call_tool(
+            &self,
+            _: &StudioSessionCtx,
+            _: ToolCall,
+        ) -> Result<ToolResult, StudioError> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            Ok(ToolResult {
+                ok: true,
+                content: vec![json!({"type": "text", "text": "written"})],
+                wrote_targets: vec!["protected:res".into()],
+                workspace_released: false,
+            })
+        }
+        async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+        async fn render_context(
+            &self,
+            _: &StudioSessionCtx,
+        ) -> Result<StudioContextBlock, StudioError> {
+            Ok(StudioContextBlock {
+                guide: "g".into(),
+                state: "s".into(),
+                state_hash: "h".into(),
+            })
+        }
+        async fn verify_edits(
+            &self,
+            _: &StudioSessionCtx,
+            _: &[String],
+        ) -> Result<Vec<String>, StudioError> {
+            Ok(vec![])
+        }
+        async fn prepare_workspace(
+            &self,
+            _: PrepareWorkspaceReq,
+        ) -> Result<WorkspaceHandle, StudioError> {
+            unreachable!()
+        }
+        async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (allow_tx, allow_rx) = oneshot::channel();
+    let plugin = Arc::new(BlockingWriteStudio {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(allow_rx)),
+    });
+    let root = temp_dir("lease-isolation");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(root.join("data")),
+            extra_studios: vec![plugin.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ws_dir = root.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let now = os_core::time::now_ms();
+    app.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "INSERT INTO workspaces(id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+                 VALUES ('ws_iso', 'block', ?1, 'iso', ?2, ?2)",
+                [ws_dir.to_string_lossy().as_ref(), &now.to_string()],
+            )?;
+            for tid in ["thr_a", "thr_b"] {
+                tx.execute(
+                    "INSERT INTO threads(id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'ws_iso', 'block', 'editor', 't', '{}', 'idle', ?2, ?2)",
+                    [tid, &now.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Thread A holds both a runtime lease (`ephemeral:res`) and an active call_write lease (`protected:res`).
+    app.studio_leases
+        .acquire("ephemeral:res", "thr_a", "block", 30_000)
+        .await
+        .unwrap();
+    let call_leases = app.studio_leases.clone();
+    let call_plugin = plugin.clone();
+    let ws_for_task = root.join("ws");
+    let write_task = tokio::spawn(async move {
+        call_leases
+            .call_write(
+                call_plugin.as_ref(),
+                &StudioSessionCtx {
+                    studio_id: "block".into(),
+                    workspace_id: "ws_iso".into(),
+                    root_path: ws_for_task,
+                    thread_id: "thr_a".into(),
+                    role_id: "editor".into(),
+                    focus_json: None,
+                },
+                ToolCall {
+                    call_id: "c1".into(),
+                    name: "slow_write".into(),
+                    arguments: json!({}),
+                },
+            )
+            .await
+    });
+
+    entered_rx.await.unwrap();
+
+    // release_all_for_thread must remove the runtime lease without evicting the active call_write lease.
+    let removed = app
+        .studio_leases
+        .release_all_for_thread("thr_a")
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+
+    let scoped_key = os_governance::scoped_lease_key("block", "ws_iso", "protected:res");
+    assert!(matches!(
+        app.studio_leases
+            .acquire(&scoped_key, "thr_b", "block", 30_000)
+            .await,
+        Err(os_core::OsError::Conflict(_))
+    ));
+
+    allow_tx.send(()).unwrap();
+    let result = write_task.await.unwrap().unwrap();
+    assert!(result.ok);
+    let _ = app.studio_leases.release_all_for_thread("thr_b").await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn vault_secrets_persist_across_meridian_app_restarts() {
+    let base = temp_dir("vault-restart");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("meridian.db");
+
+    {
+        let app = MeridianApp::open_at(
+            db_path.clone(),
+            VideoWorkerConfig {
+                data_dir: data_dir.clone(),
+                ..Default::default()
+            },
+            AppOptions {
+                data_dir: Some(data_dir.clone()),
+                worktree_root: Some(base.join("worktrees")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+            id: "ep_vault".into(),
+            pool_id: "default".into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiCompletions,
+                base_url: "https://api.example.invalid/v1".into(),
+            },
+            credential_ref: "cred_restart_test".into(),
+            models: vec!["gpt-5".into()],
+            weight: Some(100),
+            max_concurrency: Some(1),
+            enabled: Some(true),
+            secret: Some("sk-restart-secret-42".into()),
+        })
+        .await
+        .unwrap();
+        let _ = app.shutdown().await;
+    }
+
+    let reopened = MeridianApp::open_at(
+        db_path,
+        VideoWorkerConfig {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        },
+        AppOptions {
+            data_dir: Some(data_dir),
+            worktree_root: Some(base.join("worktrees")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let resolved = reopened
+        .vault
+        .resolve("cred_restart_test")
+        .await
+        .unwrap()
+        .expect("secret must survive MeridianApp restart");
+    assert_eq!(resolved.as_str(), "sk-restart-secret-42");
+    let _ = reopened.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn workspace_dag_and_symlink_hygiene_gate() {
+    fn parse_cargo_deps(manifest: &str) -> Vec<String> {
+        let mut deps = Vec::new();
+        let mut in_dep_section = false;
+        for raw_line in manifest.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let sec = &line[1..line.len() - 1];
+                in_dep_section = sec == "dependencies"
+                    || sec == "dev-dependencies"
+                    || sec == "build-dependencies"
+                    || sec.ends_with(".dependencies")
+                    || sec.ends_with(".dev-dependencies")
+                    || sec.ends_with(".build-dependencies");
+                continue;
+            }
+            if !in_dep_section {
+                continue;
+            }
+            if let Some((lhs, _)) = line.split_once('=') {
+                let name = lhs.trim().trim_matches('"').trim_matches('\'');
+                if !name.is_empty() {
+                    deps.push(name.to_owned());
+                }
+            }
+        }
+        deps
+    }
+
+    fn visit_dir(dir: &std::path::Path, out_files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s == "target" || name_s == "node_modules" || name_s == ".git" {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(
+                !meta.file_type().is_symlink(),
+                "forbidden symlink detected: {}",
+                path.display()
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                assert_eq!(
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+                    0,
+                    "forbidden Windows reparse point/junction detected: {}",
+                    path.display()
+                );
+            }
+            if meta.is_dir() {
+                visit_dir(&path, out_files);
+            } else {
+                out_files.push(path);
+            }
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    // 1. Check os-* crates never depend on studio-* or os-app (normal, dev, or build deps).
+    for entry in std::fs::read_dir(repo_root.join("crates")).unwrap() {
+        let crate_dir = entry.unwrap().path();
+        let crate_name = crate_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if !crate_name.starts_with("os-") || crate_name == "os-app" {
+            continue;
+        }
+        let cargo_toml = std::fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+        for dep in parse_cargo_deps(&cargo_toml) {
+            assert!(
+                !dep.starts_with("studio-") && dep != "os-app",
+                "DAG violation: `{crate_name}` depends on `{dep}`"
+            );
+        }
+    }
+
+    // 2. Scan crates/ and apps/desktop/src-tauri/ for symlinks, junctions, and forbidden prod tokens.
+    let mut files = Vec::new();
+    visit_dir(&repo_root.join("crates"), &mut files);
+    visit_dir(&repo_root.join("apps/desktop/src-tauri"), &mut files);
+
+    let forbidden_tokens = [
+        "/vw-api/",
+        "@deepseek-ai/cordis",
+        ".meridian-data",
+        "~/.meridian/homes/",
+    ];
+    for file in files {
+        let rel = file.strip_prefix(&repo_root).unwrap();
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if !rel_s.ends_with(".rs") {
+            continue;
+        }
+        let is_test_file = rel_s.ends_with("/tests.rs")
+            || rel_s.contains("/tests/")
+            || rel_s.ends_with("_tests.rs");
+        if is_test_file {
+            continue;
+        }
+        let content = std::fs::read_to_string(&file).unwrap();
+        let prod_slice = content.split("#[cfg(test)]").next().unwrap_or(&content);
+        for token in forbidden_tokens {
+            assert!(
+                !prod_slice.contains(token),
+                "forbidden token `{token}` found in production file `{rel_s}`"
+            );
+        }
+    }
 }

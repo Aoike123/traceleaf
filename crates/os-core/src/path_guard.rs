@@ -63,6 +63,66 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Returns true when the raw path begins with an unexpanded tilde (`~`) segment.
+pub fn has_tilde_prefix(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_start();
+    trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\")
+}
+
+/// Resolves `path` to its canonical existing ancestor plus normalized non-existent suffix,
+/// rejecting traversal, UNC paths, control characters, and symlinks/reparse points.
+pub fn resolve_canonical_or_ancestor(path: &Path) -> Result<PathBuf, OsError> {
+    if has_tilde_prefix(path) {
+        return Err(OsError::InvalidArgument(format!(
+            "unexpanded `~` path is not allowed: {}",
+            path.display()
+        )));
+    }
+    let abs = absolute_workspace_root(path)?;
+    for p in abs.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match p.symlink_metadata() {
+            Ok(m) if is_reparse_or_symlink(&m) => return Err(invalid()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(storage(e)),
+        }
+    }
+    let mut existing = abs.as_path();
+    let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail_parts.push(name);
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = if existing.exists() {
+        plain_path(&existing.canonicalize().map_err(storage)?).into_owned()
+    } else {
+        normalize_lexical(&abs)
+    };
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(normalize_lexical(&resolved))
+}
+
+/// Returns true when `a` and `b` are equal or one contains the other.
+pub fn paths_overlap(a: &Path, b: &Path) -> Result<bool, OsError> {
+    let ra = resolve_canonical_or_ancestor(a)?;
+    let rb = resolve_canonical_or_ancestor(b)?;
+    #[cfg(windows)]
+    let (ra, rb) = (
+        PathBuf::from(ra.to_string_lossy().to_ascii_lowercase()),
+        PathBuf::from(rb.to_string_lossy().to_ascii_lowercase()),
+    );
+    Ok(is_within(&ra, &rb) || is_within(&rb, &ra))
+}
+
 /// Returns true when `candidate` is lexically contained within `root`.
 pub fn is_within(root: &Path, candidate: &Path) -> bool {
     let candidate = plain_path(candidate);

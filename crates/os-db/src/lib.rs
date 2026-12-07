@@ -97,6 +97,18 @@ fn select_rows<T>(
     conn.prepare(sql)?.query_map(parameters, read)?.collect()
 }
 
+fn attention_outbox_max_seq(tx: &Transaction<'_>) -> Result<i64, DbError> {
+    match tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM attention_outbox",
+        [],
+        |row| row.get(0),
+    ) {
+        Ok(seq) => Ok(seq),
+        Err(rusqlite::Error::SqliteFailure(_, Some(msg))) if msg.contains("no such table") => Ok(0),
+        Err(err) => Err(err.into()),
+    }
+}
+
 impl OsDb {
     fn select<T>(
         &self,
@@ -171,10 +183,14 @@ impl OsDb {
     ) -> Result<T, DbError> {
         let mut guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outbox_before = attention_outbox_max_seq(&tx)?;
         let value = f(&tx)?;
+        let outbox_after = attention_outbox_max_seq(&tx)?;
         tx.commit()?;
         drop(guard);
-        self.notify_attention_wakeup();
+        if outbox_after > outbox_before {
+            self.notify_attention_wakeup();
+        }
         Ok(value)
     }
 

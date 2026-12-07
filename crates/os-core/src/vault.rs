@@ -57,7 +57,7 @@ impl CredentialVault for MemoryCredentialVault {
     }
 }
 
-/// One DPAPI-protected file per key in a caller-owned, private vault directory.
+/// One protected file per key in a caller-owned, private vault directory.
 pub struct FileCredentialVault {
     directory: PathBuf,
 }
@@ -71,28 +71,296 @@ impl FileCredentialVault {
 }
 
 #[cfg(not(windows))]
-#[async_trait]
-impl CredentialVault for FileCredentialVault {
-    async fn describe(&self, _: &str) -> Result<CredentialStatus, OsError> {
-        self.restricted()
-    }
-    async fn resolve(&self, _: &str) -> Result<Option<Zeroizing<String>>, OsError> {
-        self.restricted()
-    }
-    async fn set(&self, _: &str, _: Zeroizing<String>) -> Result<(), OsError> {
-        self.restricted()
-    }
-    async fn unset(&self, _: &str) -> Result<bool, OsError> {
-        self.restricted()
-    }
-}
+mod posix {
+    use super::*;
+    use crate::path_guard::{is_reparse_or_symlink, resolve_canonical_or_ancestor};
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zeroize::Zeroize;
 
-#[cfg(not(windows))]
-impl FileCredentialVault {
-    fn restricted<T>(&self) -> Result<T, OsError> {
-        Err(OsError::Unauthorized(
-            "file credential storage requires Windows DPAPI".into(),
-        ))
+    const MAGIC: &[u8; 5] = b"MVLT1";
+    const KEY_LEN: usize = 32;
+    const NONCE_LEN: usize = 16;
+    const TAG_LEN: usize = 32;
+    const KEY_FILE_NAME: &str = ".vault-key";
+
+    fn storage(err: std::io::Error) -> OsError {
+        OsError::Storage(err.to_string())
+    }
+
+    fn random_bytes(out: &mut [u8]) -> Result<(), OsError> {
+        let mut f = File::open("/dev/urandom").map_err(storage)?;
+        f.read_exact(out).map_err(storage)
+    }
+
+    fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        let mut hashed_key = [0u8; 32];
+        let k = if key.len() > 64 {
+            hashed_key.copy_from_slice(&Sha256::digest(key));
+            &hashed_key[..]
+        } else {
+            key
+        };
+        for (i, &b) in k.iter().enumerate() {
+            ipad[i] ^= b;
+            opad[i] ^= b;
+        }
+        let mut inner = Sha256::new();
+        inner.update(ipad);
+        for part in parts {
+            inner.update(part);
+        }
+        let inner_digest = inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(opad);
+        outer.update(inner_digest);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&outer.finalize());
+        hashed_key.zeroize();
+        ipad.zeroize();
+        opad.zeroize();
+        out
+    }
+
+    fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    fn xor_keystream(key: &[u8], key_ref: &str, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
+        let mut counter = 0u64;
+        for chunk in data.chunks_mut(32) {
+            let ctr = counter.to_be_bytes();
+            let mut block = hmac_sha256(key, &[b"enc", key_ref.as_bytes(), nonce, &ctr]);
+            for (dst, &k) in chunk.iter_mut().zip(block.iter()) {
+                *dst ^= k;
+            }
+            block.zeroize();
+            counter = counter.saturating_add(1);
+        }
+    }
+
+    fn seal(
+        master_key: &[u8; KEY_LEN],
+        key_ref: &str,
+        plaintext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, OsError> {
+        let mut nonce = [0u8; NONCE_LEN];
+        random_bytes(&mut nonce)?;
+        let mut ciphertext = Zeroizing::new(plaintext.to_vec());
+        xor_keystream(master_key, key_ref, &nonce, &mut ciphertext);
+        let tag = hmac_sha256(
+            master_key,
+            &[b"mac", key_ref.as_bytes(), &nonce, &ciphertext],
+        );
+        let mut out = Zeroizing::new(Vec::with_capacity(
+            MAGIC.len() + NONCE_LEN + TAG_LEN + ciphertext.len(),
+        ));
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    fn unseal(
+        master_key: &[u8; KEY_LEN],
+        key_ref: &str,
+        blob: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, OsError> {
+        let header_len = MAGIC.len() + NONCE_LEN + TAG_LEN;
+        if blob.len() < header_len || &blob[..MAGIC.len()] != MAGIC {
+            return Err(OsError::Storage("invalid credential envelope".into()));
+        }
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&blob[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
+        let stored_tag = &blob[MAGIC.len() + NONCE_LEN..header_len];
+        let ciphertext = &blob[header_len..];
+        let expected_tag = hmac_sha256(
+            master_key,
+            &[b"mac", key_ref.as_bytes(), &nonce, ciphertext],
+        );
+        if !ct_eq(stored_tag, &expected_tag) {
+            return Err(OsError::Storage("credential integrity check failed".into()));
+        }
+        let mut plaintext = Zeroizing::new(ciphertext.to_vec());
+        xor_keystream(master_key, key_ref, &nonce, &mut plaintext);
+        Ok(plaintext)
+    }
+
+    impl FileCredentialVault {
+        fn ensure_vault_dir(&self) -> Result<PathBuf, OsError> {
+            let dir = resolve_canonical_or_ancestor(&self.directory)?;
+            if !dir.exists() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)
+                    .map_err(storage)?;
+            }
+            let meta = fs::symlink_metadata(&dir).map_err(storage)?;
+            if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+                return Err(OsError::Storage(
+                    "vault directory cannot be a symlink".into(),
+                ));
+            }
+            let mut perms = meta.permissions();
+            if perms.mode() & 0o077 != 0 {
+                perms.set_mode(0o700);
+                let _ = fs::set_permissions(&dir, perms);
+            }
+            Ok(dir)
+        }
+
+        fn load_or_init_master_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, OsError> {
+            let dir = self.ensure_vault_dir()?;
+            let key_path = dir.join(KEY_FILE_NAME);
+            match fs::symlink_metadata(&key_path) {
+                Ok(meta) => {
+                    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+                        return Err(OsError::Storage("vault key file is invalid".into()));
+                    }
+                    let bytes = Zeroizing::new(fs::read(&key_path).map_err(storage)?);
+                    if bytes.len() != KEY_LEN {
+                        return Err(OsError::Storage("corrupt vault key length".into()));
+                    }
+                    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+                    key.copy_from_slice(&bytes);
+                    Ok(key)
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+                    random_bytes(&mut *key)?;
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&key_path)
+                    {
+                        Ok(mut f) => {
+                            let res = f.write_all(&*key).and_then(|()| f.sync_all());
+                            drop(f);
+                            if let Err(err) = res {
+                                let _ = fs::remove_file(&key_path);
+                                return Err(storage(err));
+                            }
+                            Ok(key)
+                        }
+                        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                            let bytes = Zeroizing::new(fs::read(&key_path).map_err(storage)?);
+                            if bytes.len() != KEY_LEN {
+                                return Err(OsError::Storage("corrupt vault key length".into()));
+                            }
+                            key.copy_from_slice(&bytes);
+                            Ok(key)
+                        }
+                        Err(err) => Err(storage(err)),
+                    }
+                }
+                Err(e) => Err(storage(e)),
+            }
+        }
+
+        fn file(&self, key_ref: &str) -> Result<PathBuf, OsError> {
+            if key_ref.is_empty() || key_ref.len() > 125 {
+                return Err(OsError::InvalidArgument(
+                    "vault key must contain 1 to 125 UTF-8 bytes".into(),
+                ));
+            }
+            let mut name = String::new();
+            for b in key_ref.bytes() {
+                write!(name, "{b:02x}").expect("writing to String");
+            }
+            Ok(self.directory.join(name + ".enc"))
+        }
+
+        fn store(&self, path: &Path, ciphertext: &[u8]) -> Result<(), OsError> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = self.ensure_vault_dir()?;
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| OsError::InvalidArgument("invalid vault path".into()))?;
+            let target = dir.join(file_name);
+            let (temp, mut f) = loop {
+                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let temp = dir.join(format!(".pending-{}-{seq}", std::process::id()));
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temp)
+                {
+                    Ok(f) => break (temp, f),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(storage(e)),
+                }
+            };
+            let result = f.write_all(ciphertext).and_then(|()| f.sync_all());
+            drop(f);
+            if let Err(e) = result.and_then(|()| fs::rename(&temp, &target)) {
+                let _ = fs::remove_file(temp);
+                return Err(storage(e));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl CredentialVault for FileCredentialVault {
+        async fn describe(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
+            let path = self.file(key_ref)?;
+            let configured = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta.is_file() && !is_reparse_or_symlink(&meta),
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => return Err(storage(e)),
+            };
+            Ok(status(key_ref, configured, "file-sealed"))
+        }
+
+        async fn resolve(&self, key_ref: &str) -> Result<Option<Zeroizing<String>>, OsError> {
+            let path = self.file(key_ref)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.is_file() || is_reparse_or_symlink(&meta) => {
+                    return Err(OsError::Storage("vault entry cannot be a symlink".into()));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(storage(e)),
+            }
+            let ciphertext = fs::read(&path).map_err(storage)?;
+            let master_key = self.load_or_init_master_key()?;
+            let plaintext = unseal(&master_key, key_ref, &ciphertext)?;
+            let secret = std::str::from_utf8(&plaintext)
+                .map_err(|_| OsError::Storage("invalid credential encoding".into()))?;
+            Ok(Some(Zeroizing::new(secret.to_owned())))
+        }
+
+        async fn set(&self, key_ref: &str, secret: Zeroizing<String>) -> Result<(), OsError> {
+            let path = self.file(key_ref)?;
+            let master_key = self.load_or_init_master_key()?;
+            let ciphertext = seal(&master_key, key_ref, secret.as_bytes())?;
+            self.store(&path, &ciphertext)
+        }
+
+        async fn unset(&self, key_ref: &str) -> Result<bool, OsError> {
+            match fs::remove_file(self.file(key_ref)?) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(storage(e)),
+            }
+        }
     }
 }
 

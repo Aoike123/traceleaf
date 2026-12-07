@@ -67,26 +67,90 @@ fn forward_events<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState
     ));
 }
 
+#[derive(Default)]
+enum PendingTelemetryScope {
+    #[default]
+    None,
+    Thread(String),
+    All,
+}
+
+impl PendingTelemetryScope {
+    fn record_thread(&mut self, thread_id: String) {
+        match self {
+            Self::None => *self = Self::Thread(thread_id),
+            Self::Thread(existing) if existing == &thread_id => {}
+            Self::Thread(_) | Self::All => *self = Self::All,
+        }
+    }
+
+    fn take_request(&mut self) -> Option<Option<String>> {
+        match std::mem::take(self) {
+            Self::None => None,
+            Self::Thread(id) => Some(Some(id)),
+            Self::All => Some(None),
+        }
+    }
+}
+
 async fn forward_runtime_events<R: tauri::Runtime>(
     handle: tauri::AppHandle<R>,
     mut events: tokio::sync::broadcast::Receiver<os_runtime::RuntimeEvent>,
 ) {
+    let pending = std::sync::Arc::new((
+        std::sync::Mutex::new(PendingTelemetryScope::None),
+        tokio::sync::Notify::new(),
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    let worker_pending = pending.clone();
+    let worker_handle = handle.clone();
+    let telemetry_task = tauri::async_runtime::spawn(async move {
+        let (slot, notify, closed) = &*worker_pending;
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let next = slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take_request();
+            match next {
+                Some(scope) => {
+                    let app_core = worker_handle
+                        .try_state::<AppState>()
+                        .map(|state| state.app.clone());
+                    if let Some(app_core) = app_core
+                        && let Ok(overview) =
+                            app_core.get_telemetry_overview(scope.as_deref()).await
+                    {
+                        let _ = worker_handle.emit(EVENT_TELEMETRY_UPDATED, overview);
+                    }
+                }
+                None if closed.load(std::sync::atomic::Ordering::Acquire) => break,
+                None => notified.await,
+            }
+        }
+    });
+
     loop {
         match events.recv().await {
             Ok(event) => {
                 let _ = handle.emit(EVENT_RUNTIME_EVENT, &event);
                 let thread_id = match &event {
-                    os_runtime::RuntimeEvent::UsageRecorded { call } => call.thread_id.clone(),
-                    os_runtime::RuntimeEvent::TurnCompleted { thread_id, .. } => thread_id.clone(),
-                    _ => continue,
+                    os_runtime::RuntimeEvent::UsageRecorded { call } => {
+                        Some(call.thread_id.clone())
+                    }
+                    os_runtime::RuntimeEvent::TurnCompleted { thread_id, .. } => {
+                        Some(thread_id.clone())
+                    }
+                    _ => None,
                 };
-                if let Ok(overview) = handle
-                    .state::<AppState>()
-                    .app
-                    .get_telemetry_overview(Some(&thread_id))
-                    .await
-                {
-                    let _ = handle.emit(EVENT_TELEMETRY_UPDATED, overview);
+                if let Some(thread_id) = thread_id {
+                    let (slot, notify, _) = &*pending;
+                    slot.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_thread(thread_id);
+                    notify.notify_one();
                 }
             }
             Err(RecvError::Lagged(skipped)) => {
@@ -98,6 +162,10 @@ async fn forward_runtime_events<R: tauri::Runtime>(
             Err(RecvError::Closed) => break,
         }
     }
+
+    pending.2.store(true, std::sync::atomic::Ordering::Release);
+    pending.1.notify_one();
+    let _ = telemetry_task.await;
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -418,5 +486,131 @@ mod tests {
         }
         assert!(saw_runtime_delta, "expected real StreamDelta from runtime");
         assert!(saw_telemetry, "expected real TelemetryOverview update");
+    }
+
+    #[tokio::test]
+    async fn forward_runtime_events_does_not_lag_or_stall_under_sqlite_lock_contention() {
+        let app = tauri::test::mock_app();
+        let state = AppState::in_memory().unwrap();
+        let db = state.app.db().clone();
+        app.manage(state);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for name in [
+            EVENT_RUNTIME_EVENT,
+            EVENT_RUNTIME_LAGGED,
+            EVENT_TELEMETRY_UPDATED,
+        ] {
+            let tx = tx.clone();
+            app.listen_any(name, move |event| {
+                tx.send((
+                    name,
+                    serde_json::from_str::<Value>(event.payload()).unwrap(),
+                ))
+                .unwrap();
+            });
+        }
+
+        let (sender, events) = tokio::sync::broadcast::channel(8);
+        let forwarder =
+            tauri::async_runtime::spawn(forward_runtime_events(app.handle().clone(), events));
+
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            db.with_conn(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.blocking_recv();
+                Ok(())
+            })
+        });
+        locked_rx.await.unwrap();
+
+        // Fill broadcast queue with UsageRecorded + StreamDeltas + TurnCompleted while SQLite is locked.
+        sender
+            .send(os_runtime::RuntimeEvent::UsageRecorded {
+                call: Box::new(os_telemetry::LlmCallTelemetry {
+                    id: "call_1".into(),
+                    dedupe_key: "dedupe_1".into(),
+                    workspace_id: "ws".into(),
+                    studio_id: "video".into(),
+                    thread_id: "thr_contend".into(),
+                    parent_thread_id: None,
+                    deliverable_id: None,
+                    workflow_phase: None,
+                    purpose: os_telemetry::CallPurpose::Main,
+                    track_kind: "native".into(),
+                    pool_id: "pool".into(),
+                    endpoint_id: "ep".into(),
+                    model: "gpt-5".into(),
+                    input_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    output_tokens: 2,
+                    reasoning_tokens: 0,
+                    ttft_ms: Some(5),
+                    stream_duration_ms: Some(10),
+                    stream_tok_per_sec: Some(200.0),
+                    context: None,
+                    cost_usd: Some(0.0),
+                    cost_source: os_telemetry::CostSource::Unknown,
+                    created_at_ms: 1,
+                }),
+            })
+            .unwrap();
+        for n in 0..5 {
+            sender
+                .send(os_runtime::RuntimeEvent::StreamDelta {
+                    thread_id: "thr_contend".into(),
+                    turn_id: "turn_1".into(),
+                    channel: os_runtime::DeltaChannel::Text,
+                    text: format!("delta-{n}"),
+                })
+                .unwrap();
+        }
+        sender
+            .send(os_runtime::RuntimeEvent::TurnCompleted {
+                thread_id: "thr_contend".into(),
+                turn_id: "turn_1".into(),
+                node_id: "node_1".into(),
+                status: os_runtime::TurnFinishStatus::Completed,
+            })
+            .unwrap();
+
+        // StreamDeltas and TurnCompleted must arrive immediately without waiting on SQLite or lagging.
+        let mut saw_completed = false;
+        let mut delta_count = 0usize;
+        tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            while !saw_completed {
+                let (name, payload) = rx.recv().await.unwrap();
+                assert_ne!(
+                    name, EVENT_RUNTIME_LAGGED,
+                    "broadcast receiver lagged under SQLite contention: {payload}"
+                );
+                if name == EVENT_RUNTIME_EVENT {
+                    if payload["type"] == "stream_delta" {
+                        delta_count += 1;
+                    } else if payload["type"] == "turn_completed" {
+                        saw_completed = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("runtime deltas and TurnCompleted must not stall on telemetry queries");
+        assert_eq!(delta_count, 5);
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+
+        // Once SQLite unlocks, the coalesced telemetry overview update arrives.
+        let (name, _) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("coalesced telemetry update should emit after lock release")
+            .unwrap();
+        assert_eq!(name, EVENT_TELEMETRY_UPDATED);
+
+        drop(sender);
+        forwarder.await.unwrap();
     }
 }

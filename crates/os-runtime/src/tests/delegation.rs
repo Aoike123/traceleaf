@@ -72,28 +72,39 @@ struct StaticResolver {
 }
 
 #[tokio::test]
-async fn cancelling_parent_finishes_delegate_wait_while_child_is_still_active() {
-    let arguments = json!({"role_id":"worker","prompt":"wait"});
-    let stream = ev(json!({"choices":[{
+async fn cancelling_parent_propagates_to_delegated_child_and_releases_leases() {
+    let cleanup_studio = Arc::new(Studio {
+        block_tool: true.into(),
+        ..Default::default()
+    });
+    let leases = Arc::new(Leases::default());
+    let delegate_stream = ev(json!({"choices":[{
         "delta":{"tool_calls":[{"index":0, "id":"delegate",
-            "function":{"name":"os_delegate","arguments":arguments.to_string()}
+            "function":{"name":"os_delegate","arguments":json!({"role_id":"worker","prompt":"wait"}).to_string()}
         }]},
         "finish_reason":"tool_calls"
     }]}))
         + "data: [DONE]\n\n";
-    let f = Fixture::configured(vec![Ok(stream)], false, |cfg, _, _| {
-        cfg.delegation_resolver = Some(Arc::new(StaticResolver {
-            default_track: native(),
-            by_pool: HashMap::new(),
-        }));
-        cfg.delegation_policy.enabled_roles.insert("editor".into());
-    });
+    let child_tool_stream = tool_stream();
+    let f = Fixture::configured(
+        vec![Ok(delegate_stream), Ok(child_tool_stream)],
+        false,
+        |cfg, cli, _| {
+            cfg.studios.insert("studio".into(), cleanup_studio.clone());
+            cli.leases = leases.clone();
+            cfg.delegation_resolver = Some(Arc::new(StaticResolver {
+                default_track: native(),
+                by_pool: HashMap::new(),
+            }));
+            cfg.delegation_policy.enabled_roles.insert("editor".into());
+        },
+    );
     let parent = f.thread(native()).await;
     let mut events = f.rt.subscribe();
-    let turn = f.rt.send_turn(&parent, input("delegate")).await.unwrap();
+    let parent_turn = f.rt.send_turn(&parent, input("delegate")).await.unwrap();
     let child = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let RuntimeEvent::ContextSnapshot { thread_id, .. } = events.recv().await.unwrap()
+            if let RuntimeEvent::ToolCallStarted { thread_id, .. } = events.recv().await.unwrap()
                 && thread_id != parent
             {
                 break thread_id;
@@ -102,18 +113,40 @@ async fn cancelling_parent_finishes_delegate_wait_while_child_is_still_active() 
     })
     .await
     .unwrap();
+    assert!(leases.held.lock().unwrap().contains("resource:a"));
+
     f.rt.cancel(&parent).await.unwrap();
-    assert_eq!(
-        finish_turn(&mut events, &turn).await.1,
-        TurnFinishStatus::Cancelled
-    );
+    let mut parent_status = None;
+    let mut child_status = None;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while parent_status.is_none() || child_status.is_none() {
+            if let RuntimeEvent::TurnCompleted {
+                thread_id,
+                turn_id,
+                status,
+                ..
+            } = events.recv().await.unwrap()
+            {
+                if thread_id == parent && turn_id == parent_turn {
+                    parent_status = Some(status);
+                } else if thread_id == child {
+                    child_status = Some(status);
+                }
+            }
+        }
+    })
+    .await
+    .expect("both parent and child turns must complete with cancellation");
+    assert_eq!(parent_status, Some(TurnFinishStatus::Cancelled));
+    assert_eq!(child_status, Some(TurnFinishStatus::Cancelled));
     assert!(
         f.rt.thread_snapshot(&child)
             .await
             .unwrap()
             .active_turn_id
-            .is_some()
+            .is_none()
     );
+    assert!(leases.held.lock().unwrap().is_empty());
     f.rt.shutdown().await;
 }
 

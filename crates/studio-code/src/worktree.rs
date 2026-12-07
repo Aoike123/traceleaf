@@ -258,10 +258,26 @@ impl WorktreeSupervisor {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        if !locks.contains_key(handle_id) && locks.len() >= 512 {
+            let live: std::collections::HashSet<String> = self.lock().keys().cloned().collect();
+            locks.retain(|key, mutex| live.contains(key) || Arc::strong_count(mutex) > 1);
+        }
         locks
             .entry(handle_id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    fn prune_op_lock(&self, handle_id: &str) {
+        let mut locks = match self.op_locks.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(entry) = locks.get(handle_id)
+            && Arc::strong_count(entry) <= 2
+        {
+            locks.remove(handle_id);
+        }
     }
 
     /// Read-only access to the configuration.
@@ -523,6 +539,7 @@ impl WorktreeSupervisor {
             }
         };
         self.lock().remove(handle_id);
+        self.prune_op_lock(handle_id);
         Ok(outcome)
     }
 

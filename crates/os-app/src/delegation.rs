@@ -15,7 +15,7 @@ use os_telemetry::{
 };
 use studio_code::attention::AttentionPort;
 
-fn safe_endpoint_dir_segment(raw: &str) -> String {
+pub(crate) fn safe_endpoint_dir_segment(raw: &str) -> String {
     let safe: String = raw
         .chars()
         .map(|c| {

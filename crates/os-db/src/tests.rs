@@ -391,7 +391,21 @@ async fn async_db_operations_use_blocking_threads_and_wake_after_commit() -> Res
     let db = database()?;
     let wakeup = db.clone().subscribe_attention_wakeup();
     let wait = Duration::from_secs(1);
-    timeout(wait, wakeup.notified()).await.unwrap(); // Initial migration commit.
+    // Initial migration and non-attention writes must not emit spurious wakeups.
+    db.write_async(|tx| {
+        tx.execute(
+            "INSERT INTO workspaces (id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+             VALUES ('ws-quiet', 'video', '/tmp/ws-quiet', 'Quiet', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await?;
+    tokio::select! {
+        biased;
+        _ = wakeup.notified() => panic!("unexpected wakeup for non-attention write"),
+        _ = std::future::ready(()) => {},
+    }
     let runtime_thread = std::thread::current().id();
     let (read_thread, title) = db
         .run(|conn| {

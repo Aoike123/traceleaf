@@ -31,6 +31,8 @@ const RATE_LIMIT_CAP_MS: u64 = 60_000;
 const SERVER_ERROR_BASE_MS: u64 = 250;
 const SERVER_ERROR_CAP_MS: u64 = 30_000;
 const MAX_SELECTION_ATTEMPTS: u32 = 64;
+const MAX_RESIZE_SPINS: u32 = 1024;
+const MAX_STICKY_ENTRIES: usize = 4096;
 
 /// Coarse runtime health state for one endpoint.
 ///
@@ -188,7 +190,11 @@ impl EndpointState {
                 .expect("surplus was reserved")
                 .forget();
             self.semaphore_capacity -= surplus as u32;
-            self.permits_per_acquire.send_replace(1);
+            self.permits_per_acquire.send_if_modified(|current| {
+                let changed = *current != 1;
+                *current = 1;
+                changed
+            });
         }
         if permit.num_permits() > 1 {
             drop(permit.split(permit.num_permits() - 1));
@@ -575,29 +581,30 @@ impl ManagedPoolRouter {
         }
     }
 
-    pub fn endpoint_status(&self, endpoint_id: &str) -> Option<EndpointStatus> {
+    pub fn endpoint_status(&self, endpoint_id: &str) -> Result<Option<EndpointStatus>, PoolError> {
         let mut breakers = lock(&self.inner.ambiguities);
-        let _ = breakers.refresh();
+        breakers.refresh()?;
         let now = now_ms();
         let mut endpoints = lock(&self.inner.endpoints);
         for state in endpoints.iter_mut() {
             state.refresh(now);
         }
-        endpoints
+        Ok(endpoints
             .iter()
             .find(|state| state.endpoint.id == endpoint_id)
-            .map(|s| s.status(breakers.open().rev().find(|a| a.endpoint_id == endpoint_id)))
+            .map(|s| s.status(breakers.open().rev().find(|a| a.endpoint_id == endpoint_id))))
     }
 
-    pub fn endpoint_health(&self, endpoint_id: &str) -> Option<EndpointHealth> {
-        self.endpoint_status(endpoint_id)
-            .map(|status| status.health)
+    pub fn endpoint_health(&self, endpoint_id: &str) -> Result<Option<EndpointHealth>, PoolError> {
+        Ok(self
+            .endpoint_status(endpoint_id)?
+            .map(|status| status.health))
     }
 
     /// Snapshot all endpoints in routing order. Index open alerts under the breaker lock before releasing either lock.
-    pub fn statuses(&self) -> Vec<EndpointStatus> {
+    pub fn statuses(&self) -> Result<Vec<EndpointStatus>, PoolError> {
         let mut breakers = lock(&self.inner.ambiguities);
-        let _ = breakers.refresh();
+        breakers.refresh()?;
         let now = now_ms();
         let mut endpoints = lock(&self.inner.endpoints);
         for state in endpoints.iter_mut() {
@@ -608,22 +615,23 @@ impl ManagedPoolRouter {
             .open()
             .map(|a| (a.endpoint_id.as_str(), a))
             .collect();
-        endpoints
+        Ok(endpoints
             .iter()
             .map(|s| s.status(latest.get(s.endpoint.id.as_str()).copied()))
-            .collect()
+            .collect())
     }
 
     /// Endpoints currently eligible for the pool, ignoring capacity pressure.
-    pub fn available_endpoint_ids(&self, pool_id: &str) -> Vec<String> {
+    pub fn available_endpoint_ids(&self, pool_id: &str) -> Result<Vec<String>, PoolError> {
         let now = now_ms();
-        self.statuses()
+        Ok(self
+            .statuses()?
             .into_iter()
             .filter(|s| {
                 s.endpoint.pool_id == pool_id && s.endpoint.enabled && s.health.is_available_at(now)
             })
             .map(|s| s.endpoint.id)
-            .collect()
+            .collect())
     }
 
     /// Feed an explicit quota observation into the selector.
@@ -681,25 +689,39 @@ impl ManagedPoolRouter {
         }
     }
 
-    pub fn ambiguous_alerts(&self) -> Vec<AmbiguousAlert> {
+    /// Evicts any sticky endpoint affinity entries recorded for `thread_id`.
+    pub fn evict_thread_sticky(&self, thread_id: &str) {
+        let suffix = format!("\u{1f}{thread_id}");
+        let mut sticky = lock(&self.inner.sticky);
+        sticky.retain(|key, _| !key.ends_with(&suffix));
+    }
+
+    /// Returns whether any pool currently holds a sticky affinity entry for `thread_id`.
+    pub fn has_sticky_for_thread(&self, thread_id: &str) -> bool {
+        let suffix = format!("\u{1f}{thread_id}");
+        let sticky = lock(&self.inner.sticky);
+        sticky.keys().any(|key| key.ends_with(&suffix))
+    }
+
+    pub fn ambiguous_alerts(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
         let mut breakers = lock(&self.inner.ambiguities);
-        let _ = breakers.refresh();
-        breakers
+        breakers.refresh()?;
+        Ok(breakers
             .records
             .iter()
             .filter(|r| !r.drained)
             .map(|r| r.alert.clone())
-            .collect()
+            .collect())
     }
 
-    pub fn alerts(&self) -> Vec<AmbiguousAlert> {
+    pub fn alerts(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
         self.ambiguous_alerts()
     }
 
     /// Consume the events while retaining every unresolved breaker.
-    pub fn drain_ambiguous_alerts(&self) -> Vec<AmbiguousAlert> {
+    pub fn drain_ambiguous_alerts(&self) -> Result<Vec<AmbiguousAlert>, PoolError> {
         let mut breakers = lock(&self.inner.ambiguities);
-        let _ = breakers.refresh();
+        breakers.refresh()?;
         let events = breakers
             .records
             .iter_mut()
@@ -710,7 +732,7 @@ impl ManagedPoolRouter {
             })
             .collect();
         breakers.records.retain(|r| !r.alert.resolved);
-        events
+        Ok(events)
     }
 
     fn has_open_ambiguity(

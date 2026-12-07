@@ -1,6 +1,9 @@
 //! Routing strategies, capacity waits and post-wait breaker checks.
 
-use super::{EndpointState, MAX_SELECTION_ATTEMPTS, ManagedPoolRouter, sticky_key};
+use super::{
+    EndpointState, MAX_RESIZE_SPINS, MAX_SELECTION_ATTEMPTS, MAX_STICKY_ENTRIES, ManagedPoolRouter,
+    sticky_key,
+};
 use crate::{
     CliAuthMode, EndpointKind, EndpointOutcome, PoolAcquireRequest, PoolError, PoolLease,
     PoolRouter, RoutingStrategy,
@@ -56,14 +59,15 @@ impl ManagedPoolRouter {
                         .get(&sticky_key(&req.pool_id, thread_id))
                         .cloned()
                 });
+                // Prefer the sticky endpoint when it has capacity; if it is saturated and an
+                // idle peer in the same pool has capacity, fail over rather than head-of-line
+                // blocking. If all healthy endpoints are saturated, wait on the sticky endpoint.
                 match sticky_id.and_then(|id| {
-                    candidates
+                    capacity_candidates
                         .iter()
                         .copied()
                         .find(|index| endpoints[*index].endpoint.id.as_str() == id.as_str())
                 }) {
-                    // A healthy sticky endpoint is kept even if it is at
-                    // capacity: waiting for it preserves the provider KV cache.
                     Some(index) => index,
                     None => self.choose_weighted(endpoints.as_slice(), capacity_candidates, now),
                 }
@@ -88,8 +92,15 @@ impl ManagedPoolRouter {
         if matches!(&req.strategy, RoutingStrategy::StickyPriority)
             && let Some(thread_id) = req.thread_id.as_deref()
         {
-            lock(&self.inner.sticky)
-                .insert(sticky_key(&req.pool_id, thread_id), endpoint_id.clone());
+            let key = sticky_key(&req.pool_id, thread_id);
+            let mut sticky = lock(&self.inner.sticky);
+            if !sticky.contains_key(&key)
+                && sticky.len() >= MAX_STICKY_ENTRIES
+                && let Some(evict_key) = sticky.keys().next().cloned()
+            {
+                sticky.remove(&evict_key);
+            }
+            sticky.insert(key, endpoint_id.clone());
         }
 
         Some((
@@ -209,12 +220,12 @@ impl ManagedPoolRouter {
         check_breaker()?;
 
         let mut attempts = 0u32;
+        let mut resize_spins = 0u32;
         loop {
             if cancel.is_cancelled() {
                 return Err(PoolError::Cancelled);
             }
-            attempts = attempts.saturating_add(1);
-            if attempts > MAX_SELECTION_ATTEMPTS {
+            if attempts >= MAX_SELECTION_ATTEMPTS {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()));
             }
 
@@ -228,13 +239,25 @@ impl ManagedPoolRouter {
             let acquired = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(PoolError::Cancelled),
-                _ = permits_per_acquire.changed() => continue,
+                changed = permits_per_acquire.changed() => {
+                    if changed.is_ok() {
+                        resize_spins = resize_spins.saturating_add(1);
+                        if resize_spins <= MAX_RESIZE_SPINS {
+                            continue;
+                        }
+                    }
+                    attempts = attempts.saturating_add(1);
+                    continue;
+                }
                 acquired = Arc::clone(&semaphore).acquire_many_owned(required) => acquired
             };
             let permit = match acquired {
                 Ok(permit) => permit,
                 // Endpoint was removed while this task was queued.
-                Err(_) => continue,
+                Err(_) => {
+                    attempts = attempts.saturating_add(1);
+                    continue;
+                }
             };
 
             // Revalidate eligibility and capacity after the wait, including any
@@ -259,6 +282,7 @@ impl ManagedPoolRouter {
             };
 
             let Some((endpoint, permit)) = lease else {
+                attempts = attempts.saturating_add(1);
                 continue;
             };
 

@@ -154,7 +154,7 @@ async fn rate_limited_endpoint_cools_down_and_fails_over() {
         },
     );
 
-    match router.endpoint_status("a").unwrap().health {
+    match router.endpoint_status("a").unwrap().unwrap().health {
         EndpointHealth::RateLimited { until_ms, .. } => {
             assert!(until_ms > now_ms(), "429 cooldown must be in the future");
         }
@@ -197,7 +197,10 @@ async fn semaphore_blocks_over_limit_and_drop_releases_permit() {
         )
         .await
         .unwrap();
-    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 1);
+    assert_eq!(
+        router.endpoint_status("only").unwrap().unwrap().in_flight,
+        1
+    );
 
     // No permit is available, so this acquisition must stay pending.
     let blocked = tokio::time::timeout(
@@ -211,7 +214,10 @@ async fn semaphore_blocks_over_limit_and_drop_releases_permit() {
     assert!(blocked.is_err(), "semaphore concurrency limit was bypassed");
 
     drop(first);
-    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 0);
+    assert_eq!(
+        router.endpoint_status("only").unwrap().unwrap().in_flight,
+        0
+    );
 
     let second = tokio::time::timeout(
         Duration::from_secs(2),
@@ -236,7 +242,7 @@ async fn upsert_preserves_in_flight_permits_at_the_same_limit() {
 
     endpoint.weight = 42;
     router.upsert_endpoint(endpoint);
-    let status = router.endpoint_status("only").unwrap();
+    let status = router.endpoint_status("only").unwrap().unwrap();
     assert_eq!(status.endpoint.weight, 42);
     assert_eq!(status.in_flight, 1);
     let waiting = router.acquire(req, token());
@@ -275,7 +281,10 @@ async fn upsert_resizes_capacity_with_queued_and_active_leases() {
 
     endpoint.max_concurrency = 1;
     router.upsert_endpoint(endpoint.clone());
-    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 3);
+    assert_eq!(
+        router.endpoint_status("only").unwrap().unwrap().in_flight,
+        3
+    );
     for lease in [first, second] {
         drop(lease);
         assert!(
@@ -298,7 +307,10 @@ async fn upsert_resizes_capacity_with_queued_and_active_leases() {
             .await
             .is_err()
     );
-    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 1);
+    assert_eq!(
+        router.endpoint_status("only").unwrap().unwrap().in_flight,
+        1
+    );
     endpoint.max_concurrency = 2;
     router.upsert_endpoint(endpoint.clone());
     let added = tokio::time::timeout(Duration::from_secs(2), waiting)
@@ -314,7 +326,10 @@ async fn upsert_resizes_capacity_with_queued_and_active_leases() {
     router.upsert_endpoint(endpoint);
     let extra_one = router.acquire(req.clone(), token()).await.unwrap();
     let extra_two = router.acquire(req.clone(), token()).await.unwrap();
-    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 4);
+    assert_eq!(
+        router.endpoint_status("only").unwrap().unwrap().in_flight,
+        4
+    );
     assert!(
         tokio::time::timeout(Duration::ZERO, router.acquire(req, token()))
             .await
@@ -355,9 +370,11 @@ async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
         }).unwrap();
     let router = ManagedPoolRouter::with_db(endpoints(), db.clone()).unwrap();
     let wakeup = db.subscribe_attention_wakeup();
-    tokio::time::timeout(Duration::ZERO, wakeup.notified())
-        .await
-        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::ZERO, wakeup.notified())
+            .await
+            .is_err()
+    );
     router.report("a", ambiguous("job"));
     tokio::time::timeout(Duration::ZERO, wakeup.notified())
         .await
@@ -383,10 +400,13 @@ async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
 
     let db = OsDb::open(&config).unwrap();
     let restarted = ManagedPoolRouter::with_db(endpoints(), db.clone()).unwrap();
-    assert_eq!(restarted.drain_ambiguous_alerts()[0].alert_id, item.id);
+    assert_eq!(
+        restarted.drain_ambiguous_alerts().unwrap()[0].alert_id,
+        item.id
+    );
     restarted.report("a", EndpointOutcome::Ok { latency_ms: 1 });
     assert!(matches!(
-        restarted.endpoint_health("a"),
+        restarted.endpoint_health("a").unwrap(),
         Some(EndpointHealth::Ambiguous { .. })
     ));
     let mut failover = req("media");
@@ -406,7 +426,7 @@ async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
             .is_ok()
     );
     assert!(matches!(
-        restarted.endpoint_health("a"),
+        restarted.endpoint_health("a").unwrap(),
         Some(EndpointHealth::Healthy)
     ));
     assert_eq!(db.media_job("job").unwrap().unwrap().status, "resolved");
@@ -421,7 +441,7 @@ async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
     );
     drop(restarted);
     let clean = ManagedPoolRouter::with_db(endpoints(), db).unwrap();
-    assert!(clean.ambiguous_alerts().is_empty());
+    assert!(clean.ambiguous_alerts().unwrap().is_empty());
     assert!(clean.acquire(req("media"), token()).await.is_ok());
     drop(clean);
     std::fs::remove_file(path).unwrap();
@@ -474,7 +494,7 @@ async fn ambiguous_is_fail_closed_with_zero_cross_endpoint_retry() {
         },
     );
 
-    let alerts = router.ambiguous_alerts();
+    let alerts = router.ambiguous_alerts().unwrap();
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].job_id, "job-1");
     assert_eq!(alerts[0].endpoint_id, "media-a");
@@ -482,13 +502,13 @@ async fn ambiguous_is_fail_closed_with_zero_cross_endpoint_retry() {
     assert!(router.is_job_fail_closed("job-1"));
     assert!(router.is_pool_fail_closed("media"));
     assert!(matches!(
-        router.endpoint_status("media-a").unwrap().health,
+        router.endpoint_status("media-a").unwrap().unwrap().health,
         EndpointHealth::Ambiguous { .. }
     ));
     // The other endpoint is nominally healthy, but the ambiguous job must
     // not silently fail over to it.
     assert_eq!(
-        router.available_endpoint_ids("media"),
+        router.available_endpoint_ids("media").unwrap(),
         vec!["media-b".to_string()]
     );
 
@@ -516,7 +536,7 @@ async fn ambiguous_is_fail_closed_with_zero_cross_endpoint_retry() {
     assert!(router.resolve_ambiguous("job-1"));
     assert!(!router.is_job_fail_closed("job-1"));
     assert!(!router.is_pool_fail_closed("media"));
-    assert!(router.ambiguous_alerts()[0].resolved);
+    assert!(router.ambiguous_alerts().unwrap()[0].resolved);
 
     let lease = router
         .acquire_for_job(
@@ -542,9 +562,9 @@ async fn draining_alert_events_does_not_reopen_the_breaker() {
             detail: "lost ack".to_string(),
         },
     );
-    let drained = router.drain_ambiguous_alerts();
+    let drained = router.drain_ambiguous_alerts().unwrap();
     assert_eq!(drained.len(), 1);
-    assert!(router.ambiguous_alerts().is_empty());
+    assert!(router.ambiguous_alerts().unwrap().is_empty());
     assert!(router.is_job_fail_closed("job-drain"));
     assert!(router.is_pool_fail_closed("media"));
     assert!(
@@ -784,4 +804,75 @@ async fn cancellation_while_waiting_returns_cancelled() {
         .expect("waiter task must not panic");
     assert!(matches!(result, Err(PoolError::Cancelled)));
     drop(first);
+}
+
+#[tokio::test]
+async fn status_and_alerts_propagate_breaker_refresh_errors() {
+    let db = OsDb::open_in_memory().unwrap();
+    let router = ManagedPoolRouter::with_db([endpoint("a", "media", 1)], db.clone()).unwrap();
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TABLE attention_queue;")?))
+        .unwrap();
+
+    assert!(matches!(
+        router.endpoint_status("a"),
+        Err(PoolError::Storage(_))
+    ));
+    assert!(matches!(
+        router.endpoint_health("a"),
+        Err(PoolError::Storage(_))
+    ));
+    assert!(matches!(router.statuses(), Err(PoolError::Storage(_))));
+    assert!(matches!(
+        router.available_endpoint_ids("media"),
+        Err(PoolError::Storage(_))
+    ));
+    assert!(matches!(
+        router.ambiguous_alerts(),
+        Err(PoolError::Storage(_))
+    ));
+    assert!(matches!(
+        router.drain_ambiguous_alerts(),
+        Err(PoolError::Storage(_))
+    ));
+}
+
+#[tokio::test]
+async fn sticky_priority_falls_back_to_idle_peer_and_survives_many_resizes() {
+    let router = ManagedPoolRouter::new(vec![endpoint("a", "pool", 1), endpoint("b", "pool", 1)]);
+    let mut req = request("pool", RoutingStrategy::StickyPriority);
+    req.thread_id = Some("thr-sticky".into());
+    let first = router.acquire(req.clone(), token()).await.unwrap();
+    let first_id = first.endpoint.id.clone();
+
+    // While the sticky endpoint is saturated, the same thread falls back to the idle peer.
+    let second = tokio::time::timeout(
+        Duration::from_millis(200),
+        router.acquire(req.clone(), token()),
+    )
+    .await
+    .expect("sticky fallback must not head-of-line block on saturated endpoint")
+    .unwrap();
+    assert_ne!(second.endpoint.id, first_id);
+    drop((first, second));
+
+    // > 64 capacity resizes while waiting must not spuriously exhaust selection attempts.
+    let single = ManagedPoolRouter::new(vec![endpoint("only", "resize-pool", 1)]);
+    let resize_req = request("resize-pool", RoutingStrategy::StickyPriority);
+    let held = single.acquire(resize_req.clone(), token()).await.unwrap();
+    let single_clone = single.clone();
+    let waiter = tokio::spawn(async move { single_clone.acquire(resize_req, token()).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    for i in 0..80 {
+        let mut ep = endpoint("only", "resize-pool", if i % 2 == 0 { 2 } else { 1 });
+        ep.max_concurrency = if i % 2 == 0 { 2 } else { 1 };
+        single.upsert_endpoint(ep);
+    }
+    single.upsert_endpoint(endpoint("only", "resize-pool", 1));
+    drop(held);
+    let acquired = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(acquired.endpoint.id, "only");
 }

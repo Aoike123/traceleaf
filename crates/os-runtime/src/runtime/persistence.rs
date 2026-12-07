@@ -25,6 +25,8 @@ struct StoredMessage {
     error: Option<String>,
 }
 
+pub(super) const MAX_CACHED_TURN_OUTCOMES: usize = 256;
+
 impl Thread {
     // Callers restore the selected branch newest first, then fill in detached interruptions.
     fn restore_outcome(&mut self, turn: String, status: TurnFinishStatus, failure: Option<String>) {
@@ -34,8 +36,15 @@ impl Thread {
         self.last_turn
             .get_or_insert_with(|| (turn.clone(), status.clone()));
         entry.insert(status);
+        self.turn_order.push_back(turn.clone());
         if let Some(reason) = failure {
             self.failures.insert(turn, reason);
+        }
+        while self.turn_order.len() > MAX_CACHED_TURN_OUTCOMES {
+            if let Some(oldest) = self.turn_order.pop_front() {
+                self.turn_statuses.remove(&oldest);
+                self.failures.remove(&oldest);
+            }
         }
     }
 }
@@ -131,6 +140,7 @@ pub(super) fn read_thread(conn: &Connection, tid: &str) -> Result<Thread, Runtim
         failures: HashMap::new(),
         last_turn: None,
         turn_statuses: HashMap::new(),
+        turn_order: VecDeque::new(),
     };
     let mut lookup = conn
         .prepare_cached(
@@ -418,4 +428,51 @@ impl FinishedTurn {
             select_leaf(tx, &tid, leaf.as_deref(), tail, thread_status, at)
         }).await.map_err(error)
     }
+}
+
+/// Reconciles active and queued SQLite turn state when both primary and fallback
+/// `FinishedTurn::persist` calls fail so no node remains stuck in `running`/`queued`.
+pub(super) async fn reconcile_persist_failure(
+    db: &OsDb,
+    tid: &str,
+    user_node_id: &str,
+    halted_node_ids: &[String],
+    failure: &str,
+) -> Result<(), RuntimeError> {
+    let tid = tid.to_owned();
+    let user_node_id = user_node_id.to_owned();
+    let halted_node_ids = halted_node_ids.to_vec();
+    let failure = failure.to_owned();
+    db.write_async(move |tx| {
+        let at = now_ms();
+        tx.execute(
+            "UPDATE thread_nodes
+             SET payload_json = json_set(payload_json, '$.status', 'failed', '$.error', ?1)
+             WHERE id = ?2 AND thread_id = ?3
+               AND payload_json->>'status' IN ('running', 'queued')",
+            params![failure, user_node_id, tid],
+        )?;
+        for queued_id in &halted_node_ids {
+            tx.execute(
+                "UPDATE thread_nodes
+                 SET payload_json = json_set(
+                     payload_json,
+                     '$.status', 'failed',
+                     '$.error', 'halted after previous turn persistence failure'
+                 )
+                 WHERE id = ?1 AND thread_id = ?2
+                   AND payload_json->>'status' IN ('running', 'queued')",
+                params![queued_id, tid],
+            )?;
+        }
+        tx.execute(
+            "UPDATE threads
+             SET status = 'error', updated_at_ms = max(updated_at_ms, ?2)
+             WHERE id = ?1 AND status = 'running'",
+            params![tid, at],
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(error)
 }

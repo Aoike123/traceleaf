@@ -5,7 +5,7 @@ use os_governance::LeaseManager;
 use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult};
 use serde_json::json;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Instant,
 };
@@ -132,6 +132,9 @@ impl WriteLeases {
     }
 }
 
+const MAX_REQUEST_CALL_ENTRIES: usize = 1024;
+const MIN_COMPLETED_CALL_ENTRIES: usize = 256;
+
 /// The bootstrap credential can be exchanged once. HTTP requests subsequently
 /// require the separately generated session ID and the original bearer.
 pub struct ScopedMcpGate {
@@ -148,12 +151,14 @@ pub struct ScopedMcpGate {
     pub(crate) redactor: crate::redaction::Redactor,
     pending_text: Option<(usize, os_core::RedactionDfa)>,
     completed_calls: HashMap<String, (ToolCall, ToolResult)>,
+    completed_call_order: VecDeque<String>,
     state_hash: Option<String>,
     guard: LoopGuard,
     events: broadcast::Sender<RuntimeEvent>,
     turn: String,
     pub(crate) transcript: CanonicalTranscript,
     request_calls: HashMap<String, String>,
+    request_call_order: VecDeque<String>,
     sealed: bool,
 }
 impl ScopedMcpGate {
@@ -183,6 +188,7 @@ impl ScopedMcpGate {
             redactor,
             pending_text: None,
             completed_calls: HashMap::new(),
+            completed_call_order: VecDeque::new(),
             token: Some(config.session_token),
             authenticated: false,
             leases: WriteLeases::new(leases, &ctx),
@@ -198,6 +204,7 @@ impl ScopedMcpGate {
             turn,
             transcript: CanonicalTranscript::default(),
             request_calls: HashMap::new(),
+            request_call_order: VecDeque::new(),
             sealed: false,
         })
     }
@@ -230,10 +237,19 @@ impl ScopedMcpGate {
         self.side_effect_committed
     }
     pub(crate) fn mcp_call_id(&mut self, request_id: &serde_json::Value) -> String {
-        self.request_calls
-            .entry(request_id.to_string())
-            .or_insert_with(|| crate::id("tool"))
-            .clone()
+        let key = request_id.to_string();
+        if let Some(existing) = self.request_calls.get(&key) {
+            return existing.clone();
+        }
+        if self.request_calls.len() >= MAX_REQUEST_CALL_ENTRIES
+            && let Some(oldest) = self.request_call_order.pop_front()
+        {
+            self.request_calls.remove(&oldest);
+        }
+        let call_id = crate::id("tool");
+        self.request_call_order.push_back(key.clone());
+        self.request_calls.insert(key, call_id.clone());
+        call_id
     }
     pub(crate) fn assistant_delta(&mut self, raw: &str) {
         if self.pending_text.is_none() {
@@ -357,6 +373,20 @@ impl ScopedMcpGate {
             calls: vec![safe_call.clone()],
             native: None,
         });
+        let cap = self
+            .guard
+            .max_steps
+            .saturating_mul(4)
+            .max(MIN_COMPLETED_CALL_ENTRIES);
+        if !self.completed_calls.contains_key(&call.call_id)
+            && self.completed_calls.len() >= cap
+            && let Some(oldest) = self.completed_call_order.pop_front()
+        {
+            self.completed_calls.remove(&oldest);
+        }
+        if !self.completed_calls.contains_key(&call.call_id) {
+            self.completed_call_order.push_back(call.call_id.clone());
+        }
         self.completed_calls
             .insert(call.call_id.clone(), (call, r.clone()));
         self.transcript.messages.push(CanonicalMessage::Tool {
@@ -388,6 +418,18 @@ impl Drop for WriteLeases {
     fn drop(&mut self) {
         for task in &self.heartbeats {
             task.abort();
+        }
+        let remaining = std::mem::take(&mut self.held);
+        if !remaining.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let leases = self.leases.clone();
+            let holder = self.holder.clone();
+            handle.spawn(async move {
+                for key in remaining {
+                    let _ = leases.release(&key, &holder).await;
+                }
+            });
         }
     }
 }

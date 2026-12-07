@@ -96,6 +96,66 @@ test('Exit Gate #1: zero @deepseek-ai/* or cordis references in slim video-node 
   }
 });
 
+test('Red Line 1: zero symlinks/junctions, file: deps, /vw-api/, or .meridian-data in video-node', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(WORKER_ROOT, 'package.json'), 'utf8')) as Record<
+    string,
+    unknown
+  >;
+  for (const section of [
+    'dependencies',
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+  ]) {
+    const deps = pkg[section] as Record<string, string> | undefined;
+    if (!deps) continue;
+    for (const [name, version] of Object.entries(deps)) {
+      assert.equal(
+        String(version).startsWith('file:'),
+        false,
+        `forbidden local file: dependency ${name}: ${version} in ${section}`,
+      );
+    }
+  }
+
+  const realWorkerRoot = fs.realpathSync(WORKER_ROOT);
+  const walk = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const full = path.join(dir, entry.name);
+      const stat = fs.lstatSync(full);
+      assert.equal(stat.isSymbolicLink(), false, `forbidden symlink detected: ${full}`);
+      const expectedReal = path.join(realWorkerRoot, path.relative(WORKER_ROOT, full));
+      assert.equal(
+        fs.realpathSync(full),
+        expectedReal,
+        `forbidden junction/reparse detected: ${full}`,
+      );
+      if (stat.isDirectory()) {
+        out.push(...walk(full));
+      } else if (/\.(ts|tsx|js|mjs|cjs|json)$/.test(entry.name)) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+
+  for (const dirName of ['src', 'nodes']) {
+    for (const file of walk(path.join(WORKER_ROOT, dirName))) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const token of ['/vw-api/', '@deepseek-ai', '.meridian-data']) {
+        assert.equal(
+          content.includes(token),
+          false,
+          `forbidden token ${token} found in ${file}`,
+        );
+      }
+    }
+  }
+  walk(path.join(WORKER_ROOT, 'tests'));
+});
+
 test('src has zero imports from nodes/composition/host/', () => {
   for (const file of collectTsFiles(path.join(WORKER_ROOT, 'src'))) {
     const content = fs.readFileSync(file, 'utf8');

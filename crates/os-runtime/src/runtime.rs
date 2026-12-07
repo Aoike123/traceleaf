@@ -28,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub struct RuntimeConfig {
+    /// Host-controlled data directory used for default isolated CLI homes.
+    pub data_dir: Option<PathBuf>,
     /// Fallback roots for workspaces not yet registered in OsDb.
     pub workspaces: HashMap<String, PathBuf>,
     pub studios: HashMap<String, Arc<dyn StudioPlugin>>,
@@ -207,6 +209,9 @@ impl Turn {
     }
 }
 const MAX_QUEUED_TURNS: usize = 64;
+const MAX_CACHED_THREADS: usize = 512;
+/// Bounded cleanup window after turn deadline cancellation for drivers and tools to unwind.
+const POST_TIMEOUT_CLEANUP_GRACE: Duration = Duration::from_secs(10);
 struct Job {
     id: String,
     user_node_id: String,
@@ -259,6 +264,7 @@ struct Thread {
     failures: HashMap<String, String>,
     last_turn: Option<(String, TurnFinishStatus)>,
     turn_statuses: HashMap<String, TurnFinishStatus>,
+    turn_order: VecDeque<String>,
 }
 impl Thread {
     fn leaf(&self) -> Option<&str> {
@@ -270,6 +276,29 @@ impl Thread {
                 .iter()
                 .flat_map(|node| node.messages.iter().cloned())
                 .collect(),
+        }
+    }
+    fn record_outcome(
+        &mut self,
+        turn_id: String,
+        status: TurnFinishStatus,
+        failure: Option<String>,
+    ) {
+        self.last_turn = Some((turn_id.clone(), status.clone()));
+        if !self.turn_statuses.contains_key(&turn_id) {
+            self.turn_order.push_back(turn_id.clone());
+        }
+        self.turn_statuses.insert(turn_id.clone(), status);
+        if let Some(reason) = failure {
+            self.failures.insert(turn_id, reason);
+        } else {
+            self.failures.remove(&turn_id);
+        }
+        while self.turn_order.len() > persistence::MAX_CACHED_TURN_OUTCOMES
+            && let Some(oldest) = self.turn_order.pop_front()
+        {
+            self.turn_statuses.remove(&oldest);
+            self.failures.remove(&oldest);
         }
     }
 }
@@ -365,7 +394,40 @@ impl AgentRuntimeImpl {
         })
     }
     fn cached_thread(&self, id: &str) -> Option<Arc<AsyncMutex<Thread>>> {
-        self.inner.threads.lock().unwrap().get(id).cloned()
+        self.inner
+            .threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Returns whether `id` is currently held in the in-memory thread cache.
+    pub fn is_thread_cached(&self, id: &str) -> bool {
+        self.inner
+            .threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+    }
+
+    /// Evicts `id` from the in-memory thread cache if it has no active or queued turns.
+    pub async fn evict_thread(&self, id: &str) -> bool {
+        let Some(thread) = self.cached_thread(id) else {
+            return false;
+        };
+        let guard = thread.lock().await;
+        if guard.active.is_some() || !guard.queue.is_empty() {
+            return false;
+        }
+        let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = threads.get(id)
+            && Arc::ptr_eq(current, &thread)
+        {
+            threads.remove(id);
+            return true;
+        }
+        false
     }
 
     // The shared SQLite connection serializes first loads, including synchronous readers.
@@ -379,11 +441,16 @@ impl AgentRuntimeImpl {
             return Ok(thread);
         }
         let thread = Arc::new(AsyncMutex::new(persistence::hydrate(conn, id)?));
-        self.inner
-            .threads
-            .lock()
-            .unwrap()
-            .insert(id.to_owned(), thread.clone());
+        let mut threads = self.inner.threads.lock().unwrap_or_else(|p| p.into_inner());
+        if threads.len() >= MAX_CACHED_THREADS {
+            threads.retain(|_, cached| {
+                Arc::strong_count(cached) > 1
+                    || cached
+                        .try_lock()
+                        .map_or(true, |t| t.active.is_some() || !t.queue.is_empty())
+            });
+        }
+        threads.insert(id.to_owned(), thread.clone());
         Ok(thread)
     }
 
@@ -630,8 +697,8 @@ impl AgentRuntimeImpl {
             Ok(result) => result,
             Err(_) => {
                 deadline_expired.cancel();
-                // Let drivers interrupt the child process and release outstanding tool leases.
-                let _ = execution.await;
+                // Allow drivers a finite grace window to interrupt child processes and release leases.
+                let _ = tokio::time::timeout(POST_TIMEOUT_CLEANUP_GRACE, &mut execution).await;
                 Err(error(format!(
                     "turn timed out after {} seconds",
                     guardrails.timeout_seconds
@@ -755,6 +822,7 @@ impl AgentRuntimeImpl {
                         model: model.as_deref(),
                         effort: reasoning_effort.as_deref(),
                         guardrails,
+                        data_dir: cfg.data_dir.as_deref(),
                     })
                     .await
             }
@@ -779,7 +847,7 @@ impl AgentRuntimeImpl {
                 if self.inner.shutdown.is_cancelled() {
                     return Err(error("runtime is shutting down"));
                 }
-                persistence::mark_running(&self.inner.db, user_node_id).await?;
+                persistence::mark_running(&self.inner.db, user_node_id.clone()).await?;
                 turn.emit(RuntimeEvent::TurnStarted {
                     thread_id: tid.clone(),
                     turn_id: turn.id.clone(),
@@ -831,7 +899,7 @@ impl AgentRuntimeImpl {
                 let steers: Vec<_> = std::iter::from_fn(|| turn.steers.try_recv().ok())
                     .map(|s| s.text)
                     .collect();
-                let mut late = (!steers.is_empty() && !turn.cancel.is_cancelled()).then(|| {
+                let late = (!steers.is_empty() && !turn.cancel.is_cancelled()).then(|| {
                     Job::new(TurnInput {
                         text: turn.redactor.text(&steers.join("\n")),
                         image_paths: vec![],
@@ -852,14 +920,8 @@ impl AgentRuntimeImpl {
                         .persist(&self.inner.db, &t, &turn, late.as_ref())
                         .await;
                 }
-                if let Some(reason) = finished.failure {
-                    t.failures
-                        .insert(turn.id.clone(), turn.redactor.text(&reason));
-                }
-                t.last_turn = Some((turn.id.clone(), finished.status.clone()));
-                t.turn_statuses
-                    .insert(turn.id.clone(), finished.status.clone());
                 if saved.is_ok() {
+                    t.record_outcome(turn.id.clone(), finished.status.clone(), finished.failure);
                     let node_id = finished.assistant.id.clone();
                     t.nodes[user_node_index].messages = vec![finished.user];
                     t.nodes.insert(user_node_index + 1, finished.assistant);
@@ -872,12 +934,50 @@ impl AgentRuntimeImpl {
                         node_id,
                         status: finished.status,
                     });
+                    // A late steer runs immediately, even when all 64 queue slots are occupied.
+                    late.or_else(|| t.queue.pop_front())
+                        .map(|job| self.start_job(&tid, &mut t, job))
                 } else {
-                    late = None;
+                    // Both primary and fallback persistence failed: halt queue advancement and
+                    // reconcile SQLite active/queued user nodes so turn 2 never runs on stale state.
+                    let failure_reason = finished
+                        .failure
+                        .unwrap_or_else(|| "persisting turn result failed".into());
+                    t.record_outcome(
+                        turn.id.clone(),
+                        TurnFinishStatus::Failed,
+                        Some(failure_reason.clone()),
+                    );
+                    let halted_jobs: Vec<Job> = t.queue.drain(..).collect();
+                    let halted_node_ids: Vec<String> = halted_jobs
+                        .iter()
+                        .map(|job| job.user_node_id.clone())
+                        .collect();
+                    for job in halted_jobs {
+                        t.record_outcome(
+                            job.id,
+                            TurnFinishStatus::Failed,
+                            Some("halted after previous turn persistence failure".into()),
+                        );
+                    }
+                    let reconciled = persistence::reconcile_persist_failure(
+                        &self.inner.db,
+                        &tid,
+                        &user_node_id,
+                        &halted_node_ids,
+                        &failure_reason,
+                    )
+                    .await;
+                    if reconciled.is_ok() {
+                        turn.emit(RuntimeEvent::TurnCompleted {
+                            thread_id: tid.clone(),
+                            turn_id: turn.id.clone(),
+                            node_id: user_node_id,
+                            status: TurnFinishStatus::Failed,
+                        });
+                    }
+                    None
                 }
-                // A late steer runs immediately, even when all 64 queue slots are occupied.
-                late.or_else(|| t.queue.pop_front())
-                    .map(|job| self.start_job(&tid, &mut t, job))
             };
             match next {
                 Some(job) => work = job,

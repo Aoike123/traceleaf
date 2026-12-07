@@ -4,7 +4,9 @@ use std::{
 };
 
 use os_core::{
-    path_guard::{is_within, normalize_lexical, resolve_real_root},
+    path_guard::{
+        has_tilde_prefix, paths_overlap, resolve_canonical_or_ancestor, resolve_real_root,
+    },
     time::now_ms,
 };
 use os_db::{
@@ -79,6 +81,8 @@ pub(crate) fn parse_endpoint_kind(
     protocol: &str,
     base_url: Option<String>,
     config: &Value,
+    data_dir: &Path,
+    endpoint_id: &str,
 ) -> EndpointKind {
     match kind {
         "cli_oauth" => EndpointKind::CliOAuth {
@@ -86,8 +90,14 @@ pub(crate) fn parse_endpoint_kind(
             isolated_home: config
                 .get("isolated_home")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("~/.meridian/homes/default")),
+                .unwrap_or_else(|| {
+                    data_dir
+                        .join("cli-homes")
+                        .join(crate::delegation::safe_endpoint_dir_segment(endpoint_id))
+                }),
             account_id: config
                 .get("account_id")
                 .and_then(Value::as_str)
@@ -173,14 +183,20 @@ pub(crate) fn parse_endpoint_kind(
     }
 }
 
-pub(crate) fn load_pool_endpoints(db: &OsDb) -> Result<Vec<PoolEndpoint>, AppError> {
-    Ok(load_pool_endpoint_views_sync(db)?
+pub(crate) fn load_pool_endpoints(
+    db: &OsDb,
+    data_dir: &Path,
+) -> Result<Vec<PoolEndpoint>, AppError> {
+    Ok(load_pool_endpoint_views_sync(db, data_dir)?
         .into_iter()
         .map(|view| view.endpoint)
         .collect())
 }
 
-fn load_pool_endpoint_views_sync(db: &OsDb) -> Result<Vec<PoolEndpointView>, os_db::DbError> {
+fn load_pool_endpoint_views_sync(
+    db: &OsDb,
+    data_dir: &Path,
+) -> Result<Vec<PoolEndpointView>, os_db::DbError> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT id, pool_id, kind, protocol, base_url, credential_ref, config_json,
@@ -188,6 +204,7 @@ fn load_pool_endpoint_views_sync(db: &OsDb) -> Result<Vec<PoolEndpointView>, os_
              FROM pool_endpoints ORDER BY pool_id ASC, weight DESC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let endpoint_id: String = row.get(0)?;
             let kind: String = row.get(2)?;
             let protocol: String = row.get(3)?;
             let base_url: Option<String> = row.get(4)?;
@@ -200,9 +217,16 @@ fn load_pool_endpoint_views_sync(db: &OsDb) -> Result<Vec<PoolEndpointView>, os_
 
             Ok(PoolEndpointView {
                 endpoint: PoolEndpoint {
-                    id: row.get(0)?,
+                    endpoint_kind: parse_endpoint_kind(
+                        &kind,
+                        &protocol,
+                        base_url,
+                        &config,
+                        data_dir,
+                        &endpoint_id,
+                    ),
+                    id: endpoint_id,
                     pool_id: row.get(1)?,
-                    endpoint_kind: parse_endpoint_kind(&kind, &protocol, base_url, &config),
                     credential_ref: row.get(5)?,
                     models,
                     weight: weight.max(0) as u32,
@@ -391,11 +415,77 @@ fn detect_cli_binary(command: &str) -> Option<String> {
     None
 }
 
+fn check_non_overlapping(label: &str, a: &Path, b_label: &str, b: &Path) -> Result<(), AppError> {
+    let resolved_a = resolve_canonical_or_ancestor(a)?;
+    let resolved_b = resolve_canonical_or_ancestor(b)?;
+    if paths_overlap(&resolved_a, &resolved_b)? {
+        return Err(AppError::InvalidArgument(format!(
+            "{label} `{}` cannot overlap {b_label} `{}`",
+            a.display(),
+            b.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_workspace_non_overlapping(
+    workspace_root: &Path,
+    data_dir: &Path,
+    worktree_root: &Path,
+    endpoints: &[PoolEndpoint],
+) -> Result<(), AppError> {
+    check_non_overlapping("workspace root", workspace_root, "data_dir", data_dir)?;
+    check_non_overlapping(
+        "workspace root",
+        workspace_root,
+        "worktree_root",
+        worktree_root,
+    )?;
+    for ep in endpoints {
+        let home = match &ep.endpoint_kind {
+            EndpointKind::CliOAuth { isolated_home, .. } => Some(isolated_home.as_path()),
+            EndpointKind::CliDriver {
+                isolated_home: Some(isolated_home),
+                ..
+            } => Some(isolated_home.as_path()),
+            _ => None,
+        };
+        if let Some(home) = home {
+            if has_tilde_prefix(home) {
+                return Err(AppError::InvalidArgument(format!(
+                    "cli isolated_home for endpoint `{}` cannot use unexpanded `~`: {}",
+                    ep.id,
+                    home.display()
+                )));
+            }
+            check_non_overlapping(
+                "workspace root",
+                workspace_root,
+                &format!("cli isolated_home `{}`", ep.id),
+                home,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_cli_home_path(db: &OsDb, home: &Path) -> Result<(), AppError> {
     if home.as_os_str().is_empty() {
         return Err(AppError::InvalidArgument(
             "cli isolated_home must not be empty".into(),
         ));
+    }
+    if has_tilde_prefix(home) {
+        return Err(AppError::InvalidArgument(format!(
+            "cli isolated_home cannot use unexpanded `~`: {}",
+            home.display()
+        )));
+    }
+    if !home.is_absolute() {
+        return Err(AppError::InvalidArgument(format!(
+            "cli isolated_home must be an absolute path: {}",
+            home.display()
+        )));
     }
     if home.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(AppError::InvalidArgument(format!(
@@ -403,7 +493,7 @@ fn validate_cli_home_path(db: &OsDb, home: &Path) -> Result<(), AppError> {
             home.display()
         )));
     }
-    let norm_home = normalize_lexical(home);
+    let resolved_home = resolve_canonical_or_ancestor(home)?;
     let roots: Vec<String> = db.with_conn(|conn| {
         let mut stmt = conn.prepare("SELECT root_path FROM workspaces")?;
         Ok(stmt
@@ -411,8 +501,9 @@ fn validate_cli_home_path(db: &OsDb, home: &Path) -> Result<(), AppError> {
             .collect::<Result<Vec<_>, _>>()?)
     })?;
     for root in roots {
-        let norm_root = normalize_lexical(Path::new(&root));
-        if is_within(&norm_root, &norm_home) || is_within(&norm_home, &norm_root) {
+        let root_path = Path::new(&root);
+        let resolved_root = resolve_canonical_or_ancestor(root_path)?;
+        if paths_overlap(&resolved_root, &resolved_home)? {
             return Err(AppError::InvalidArgument(format!(
                 "cli isolated_home cannot overlap workspace root `{root}`"
             )));
@@ -525,8 +616,12 @@ impl MeridianApp {
 
         let raw_root = PathBuf::from(root_path);
         let db = self.db.clone();
+        let data_dir = self.data_dir.clone();
+        let worktree_root = self.code_studio.supervisor().config().root.clone();
         tokio::task::spawn_blocking(move || {
             let canonical = resolve_real_root(&raw_root)?;
+            let endpoints = load_pool_endpoints(&db, &data_dir)?;
+            ensure_workspace_non_overlapping(&canonical, &data_dir, &worktree_root, &endpoints)?;
             let canonical_root = canonical.to_string_lossy().into_owned();
             let now = now_ms();
 
@@ -609,7 +704,8 @@ impl MeridianApp {
 
     pub async fn list_pool_endpoints(&self) -> Result<Vec<PoolEndpointView>, AppError> {
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || load_pool_endpoint_views_sync(&db))
+        let data_dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || load_pool_endpoint_views_sync(&db, &data_dir))
             .await
             .map_err(|e| AppError::Runtime(format!("list pool endpoints failed: {e}")))?
             .map_err(AppError::from)

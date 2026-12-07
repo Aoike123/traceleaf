@@ -4,7 +4,7 @@ use os_studio_sdk::ToolCall;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::Mutex,
     task::JoinHandle,
@@ -156,10 +156,37 @@ async fn read_request(
     let mut r = BufReader::new(stream);
     let mut header = Vec::new();
     while !header.ends_with(b"\r\n\r\n") {
-        if header.len() >= 16384 {
+        let available = r.fill_buf().await.map_err(error)?;
+        if available.is_empty() {
+            return Err(error("unexpected EOF reading MCP header"));
+        }
+        let remaining = 16384usize.saturating_sub(header.len());
+        if remaining == 0 {
             return Err(error("oversized MCP header"));
         }
-        header.push(r.read_u8().await.map_err(error)?);
+        let end = available
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|pos| pos + 4)
+            .or_else(|| {
+                // Handle a boundary split across fill_buf chunks by checking the tail.
+                let tail_len = header.len().min(3);
+                if tail_len > 0 {
+                    let mut boundary = Vec::with_capacity(tail_len + 3);
+                    boundary.extend_from_slice(&header[header.len() - tail_len..]);
+                    boundary.extend_from_slice(&available[..available.len().min(3)]);
+                    if let Some(pos) = boundary.windows(4).position(|w| w == b"\r\n\r\n") {
+                        return Some(pos + 4 - tail_len);
+                    }
+                }
+                None
+            })
+            .unwrap_or_else(|| available.len().min(remaining));
+        if end > remaining {
+            return Err(error("oversized MCP header"));
+        }
+        header.extend_from_slice(&available[..end]);
+        r.consume(end);
     }
     let mut lines = std::str::from_utf8(&header).map_err(error)?.lines();
     let line = lines.next().unwrap_or("").to_owned();

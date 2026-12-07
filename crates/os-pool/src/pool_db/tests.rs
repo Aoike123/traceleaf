@@ -94,10 +94,12 @@ async fn cli_oauth_config_json_is_preserved() {
 async fn bulk_resolution_requires_an_explicit_inbox_row_even_across_batches() {
     let db = OsDb::open_in_memory().unwrap();
     let wakeup = db.subscribe_attention_wakeup();
-    // Consume the notification from database initialization.
-    tokio::time::timeout(Duration::ZERO, wakeup.notified())
-        .await
-        .unwrap();
+    // Database initialization must not emit spurious attention wakeups.
+    assert!(
+        tokio::time::timeout(Duration::ZERO, wakeup.notified())
+            .await
+            .is_err()
+    );
     db.with_conn(|conn| {
         conn.execute("INSERT INTO workspaces(id,studio_id,root_path,display_name,created_at_ms,last_opened_ms)
             VALUES('batch','video','batch','Batch',1,1)", [])?;
@@ -112,7 +114,7 @@ async fn bulk_resolution_requires_an_explicit_inbox_row_even_across_batches() {
     tokio::time::timeout(Duration::ZERO, wakeup.notified())
         .await
         .expect("reconciled alerts must wake the attention consumer");
-    let alerts = router.ambiguous_alerts();
+    let alerts = router.ambiguous_alerts().unwrap();
     assert_eq!(alerts.len(), ALERT_BATCH + 2);
     let missing = &alerts[0];
     db.with_conn(|c| {

@@ -17,20 +17,71 @@ pub struct AppState {
     pub app: Arc<MeridianApp>,
 }
 
+fn has_tilde_prefix(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\")
+}
+
+fn validate_absolute_data_dir(path: PathBuf, source: &str) -> Result<PathBuf, AppError> {
+    if path.as_os_str().is_empty() || has_tilde_prefix(&path) || !path.is_absolute() {
+        return Err(AppError::Database(format!(
+            "{source} must be an expanded absolute path, got `{}`",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn resolve_os_local_app_data_dir_with<F>(mut get_env: F) -> Result<PathBuf, AppError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let non_empty = |val: Option<String>| -> Option<PathBuf> {
+        val.map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+
+    let candidate = if cfg!(windows) {
+        non_empty(get_env("LOCALAPPDATA"))
+            .or_else(|| non_empty(get_env("APPDATA")))
+            .map(|p| p.join("Meridian"))
+    } else if cfg!(target_os = "macos") {
+        non_empty(get_env("HOME")).map(|p| p.join("Library/Application Support/Meridian"))
+    } else {
+        non_empty(get_env("XDG_DATA_HOME"))
+            .map(|p| p.join("meridian"))
+            .or_else(|| non_empty(get_env("HOME")).map(|p| p.join(".local/share/meridian")))
+    };
+
+    let path = candidate.ok_or_else(|| {
+        AppError::Database(
+            "could not resolve OS local app data directory; set MERIDIAN_DATA_DIR to an absolute path"
+                .into(),
+        )
+    })?;
+    validate_absolute_data_dir(path, "OS local app data directory")
+}
+
+fn resolve_os_local_app_data_dir() -> Result<PathBuf, AppError> {
+    resolve_os_local_app_data_dir_with(|key| env::var(key).ok())
+}
+
 impl AppState {
     pub fn open_default(
         fallback_dir: Option<PathBuf>,
         resource_dir: &Path,
     ) -> Result<Self, AppError> {
-        let data_dir = env::var_os("MERIDIAN_DATA_DIR")
+        let data_dir = if let Some(explicit) = env::var_os("MERIDIAN_DATA_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or(fallback_dir)
-            .unwrap_or_else(|| {
-                env::current_dir()
-                    .unwrap_or_else(|_| PathBuf::from("."))
-                    .join(".meridian-data")
-            });
+        {
+            validate_absolute_data_dir(explicit, "MERIDIAN_DATA_DIR")?
+        } else if let Some(fallback) = fallback_dir {
+            validate_absolute_data_dir(fallback, "app_data_dir")?
+        } else {
+            resolve_os_local_app_data_dir()?
+        };
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| AppError::Database(format!("creating data dir failed: {e}")))?;
 
@@ -121,3 +172,41 @@ pub fn resolve_video_worker_config(data_dir: &Path, resource_dir: &Path) -> Vide
 
 #[cfg(test)]
 mod video_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_local_app_data_dir_fails_closed_when_missing_or_relative() {
+        let missing = resolve_os_local_app_data_dir_with(|_| None);
+        assert!(matches!(missing, Err(AppError::Database(_))));
+
+        let tilde = resolve_os_local_app_data_dir_with(|_| Some("~/meridian".into()));
+        assert!(matches!(tilde, Err(AppError::Database(_))));
+
+        let relative = resolve_os_local_app_data_dir_with(|_| Some("relative/data".into()));
+        assert!(matches!(relative, Err(AppError::Database(_))));
+
+        let abs_base = if cfg!(windows) {
+            r"C:\Users\Test\AppData\Local"
+        } else {
+            "/home/test"
+        };
+        let ok = resolve_os_local_app_data_dir_with(|key| match key {
+            "LOCALAPPDATA" | "HOME" => Some(abs_base.into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(ok.is_absolute());
+        assert!(!ok.to_string_lossy().contains("meridian-data"));
+    }
+
+    #[test]
+    fn open_default_fails_closed_on_relative_or_tilde_fallback() {
+        let err = AppState::open_default(Some(PathBuf::from("~/bad")), Path::new("."))
+            .err()
+            .expect("tilde fallback must fail closed");
+        assert!(matches!(err, AppError::Database(_)));
+    }
+}
