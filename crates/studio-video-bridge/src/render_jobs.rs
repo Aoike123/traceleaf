@@ -8,7 +8,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use os_core::locks::{HostFileLock, sha256_hex, try_acquire_file_lock};
 use os_studio_sdk::{StudioError, StudioSessionCtx, ToolResult};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use studio_video::tools::path_guard::RegisteredProjectRoots;
 use studio_video::tools::{is_within_normalized, resolve_canonical_path};
@@ -217,7 +219,7 @@ impl RenderJobs {
             return Err(StudioError::Message("render queue is shutting down".into()));
         }
         let path = tools::arg_str(args, "output_rel_path").map_err(StudioError::Validation)?;
-        let output = studio_video::tools::resolve_safe_workspace_path(&ctx.root_path, path)
+        let output = studio_video::tools::resolve_safe_workspace_path(&ctx.root_path, &path)
             .map_err(super::native::error)?;
         #[cfg(any(windows, target_os = "macos"))]
         let output_key = PathBuf::from(output.abs_path.to_string_lossy().to_lowercase());
@@ -242,17 +244,12 @@ impl RenderJobs {
                 "invalid render job_id: {id}"
             )));
         }
-        let data_dir = if config.data_dir.is_absolute() {
-            config.data_dir.clone()
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(&config.data_dir)
-        };
+        let data_dir = resolve_data_dir(&config.data_dir);
         let canonical_data_dir = resolve_canonical_path(&data_dir).map_err(super::native::error)?;
         let format = tools::export_format(args).map_err(StudioError::Validation)?;
         let render_staging_root = canonical_data_dir.join("render-staging");
-        let job_staging_dir = render_staging_root.join(&id);
+        let staging_dir_name = format!("{id}_{}", os_core::id::next_id("s"));
+        let job_staging_dir = render_staging_root.join(&staging_dir_name);
         let staging_output_path = job_staging_dir.join(format!("{id}.tmp.{format}"));
 
         // Validate data_dir and per-job staging path against canonical physical paths
@@ -275,6 +272,13 @@ impl RenderJobs {
         }
 
         ensure_private_staging_dir(&render_staging_root, &job_staging_dir)?;
+        let reservation_guard = ReservationGuard::acquire(
+            &canonical_data_dir,
+            &id,
+            &output_key,
+            &path,
+            &job_staging_dir,
+        )?;
         let spec = RenderJobSpec {
             protocol_version: crate::protocol::RENDER_PROTOCOL_VERSION,
             job_id: Some(id.clone()),
@@ -368,22 +372,29 @@ impl RenderJobs {
         let output_key_for_task = output_key;
         let job_staging_dir_for_task = job_staging_dir;
         let job_id = id;
+        let task_reservation = reservation_guard.disarm_into_task();
         let render = tokio::spawn(async move {
-            let permit = match waiting {
+            let _task_reservation = task_reservation;
+            let (permit, gate_error) = match waiting {
                 Some(slot) => tokio::select! {
                     biased;
                     _ = stop.changed() => {
                         if commit_gate.try_cancel() != RenderCommitOutcome::Committed {
                             cancel.cancel();
                         }
-                        None
+                        (None, None)
                     }
-                    _ = cancel.cancelled() => None,
-                    p = slot => p.ok(),
+                    _ = cancel.cancelled() => (None, None),
+                    p = slot => match p {
+                        Ok(permit) => (Some(permit), None),
+                        Err(err) => (None, Some(err.to_string())),
+                    },
                 },
-                None => ready,
+                None => (ready, None),
             };
-            let result = if permit.is_some() {
+            let result = if let Some(err) = gate_error {
+                RenderEnd::Failed(err)
+            } else if permit.is_some() {
                 {
                     let mut records = lock_recover(&records);
                     if let Some(job) = records.get_mut(&job_id) {
@@ -478,6 +489,7 @@ impl RenderJobs {
                 prune_locked(&mut records, &mut index);
                 record
             };
+            drop(_task_reservation);
             lock_recover(&controls).remove(&job_id);
             if let Some(recorder) = recorder {
                 recorder(record.clone());
@@ -510,6 +522,261 @@ impl RenderJobs {
             workspace_released: false,
         })
     }
+    pub fn reconcile_startup(&self, data_dir: &Path) -> Result<usize, StudioError> {
+        let abs_data_dir = resolve_data_dir(data_dir);
+        let reservations_root = abs_data_dir.join("render-reservations");
+        if !reservations_root.exists() {
+            return Ok(0);
+        }
+        let canonical_data_dir =
+            resolve_canonical_path(&abs_data_dir).map_err(super::native::error)?;
+        let render_staging_root = canonical_data_dir.join("render-staging");
+        let mut reconciled = 0usize;
+
+        for subdir in ["jobs", "outputs"] {
+            let dir = reservations_root.join(subdir);
+            if !dir.exists() {
+                continue;
+            }
+            let dir_meta = match std::fs::symlink_metadata(&dir) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if os_core::path_guard::is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path.extension().and_then(|s| s.to_str());
+                if ext == Some("json") {
+                    let lock_path = path.with_extension("lock");
+                    if let Ok(Some(lock)) = try_acquire_file_lock(&lock_path) {
+                        if let Ok(bytes) = std::fs::read(&path)
+                            && let Ok(meta) = serde_json::from_slice::<PersistedReservation>(&bytes)
+                        {
+                            cleanup_stale_staging_dir(
+                                &render_staging_root,
+                                Path::new(&meta.staging_dir),
+                            );
+                        }
+                        let _ = std::fs::remove_file(&path);
+                        drop(lock);
+                        let _ = std::fs::remove_file(&lock_path);
+                        reconciled += 1;
+                    }
+                } else if ext == Some("lock") {
+                    let meta_path = path.with_extension("json");
+                    if !meta_path.exists()
+                        && let Ok(Some(lock)) = try_acquire_file_lock(&path)
+                    {
+                        drop(lock);
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        Ok(reconciled)
+    }
+}
+
+pub(super) fn resolve_data_dir(data_dir: &Path) -> PathBuf {
+    if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(data_dir)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedReservation {
+    job_id: String,
+    output_rel_path: String,
+    staging_dir: String,
+    created_at_ms: u64,
+}
+
+struct ReservationGuard {
+    armed: bool,
+    job_staging_dir: PathBuf,
+    output_lock: Option<HostFileLock>,
+    job_lock: Option<HostFileLock>,
+    output_meta_path: PathBuf,
+    job_meta_path: PathBuf,
+    output_lock_path: PathBuf,
+    job_lock_path: PathBuf,
+}
+
+impl ReservationGuard {
+    fn acquire(
+        canonical_data_dir: &Path,
+        job_id: &str,
+        output_key: &Path,
+        output_rel_path: &str,
+        job_staging_dir: &Path,
+    ) -> Result<Self, StudioError> {
+        let reservations_root = canonical_data_dir.join("render-reservations");
+        let jobs_dir = reservations_root.join("jobs");
+        let outputs_dir = reservations_root.join("outputs");
+        for dir in [&reservations_root, &jobs_dir, &outputs_dir] {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                StudioError::Message(format!(
+                    "cannot create render reservations dir {}: {err}",
+                    dir.display()
+                ))
+            })?;
+            let meta = std::fs::symlink_metadata(dir).map_err(|err| {
+                StudioError::Message(format!(
+                    "stat render reservations dir {}: {err}",
+                    dir.display()
+                ))
+            })?;
+            if os_core::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(StudioError::Validation(format!(
+                    "render reservations directory is unsafe: {}",
+                    dir.display()
+                )));
+            }
+        }
+
+        let output_hash = sha256_hex(output_key.to_string_lossy().as_bytes());
+        let output_lock_path = outputs_dir.join(format!("{output_hash}.lock"));
+        let output_meta_path = outputs_dir.join(format!("{output_hash}.json"));
+        let output_lock = try_acquire_file_lock(&output_lock_path)
+            .map_err(|err| {
+                StudioError::Message(format!(
+                    "failed acquiring output reservation lock {}: {err}",
+                    output_lock_path.display()
+                ))
+            })?
+            .ok_or_else(|| {
+                StudioError::Validation(format!(
+                    "concurrent render already queued or running for output path {output_rel_path}"
+                ))
+            })?;
+
+        let job_hash = sha256_hex(job_id.as_bytes());
+        let job_lock_path = jobs_dir.join(format!("{job_hash}.lock"));
+        let job_meta_path = jobs_dir.join(format!("{job_hash}.json"));
+        let job_lock = try_acquire_file_lock(&job_lock_path)
+            .map_err(|err| {
+                StudioError::Message(format!(
+                    "failed acquiring job reservation lock {}: {err}",
+                    job_lock_path.display()
+                ))
+            })?
+            .ok_or_else(|| StudioError::Validation(format!("duplicate render job_id: {job_id}")))?;
+
+        let mut guard = Self {
+            armed: true,
+            job_staging_dir: job_staging_dir.to_path_buf(),
+            output_lock: Some(output_lock),
+            job_lock: Some(job_lock),
+            output_meta_path,
+            job_meta_path,
+            output_lock_path,
+            job_lock_path,
+        };
+
+        let meta = PersistedReservation {
+            job_id: job_id.to_owned(),
+            output_rel_path: output_rel_path.to_owned(),
+            staging_dir: job_staging_dir.to_string_lossy().into_owned(),
+            created_at_ms: u64::try_from(now_ms()).unwrap_or_default(),
+        };
+        let bytes = serde_json::to_vec(&meta)
+            .map_err(|err| StudioError::Message(format!("serialize reservation: {err}")))?;
+        std::fs::write(&guard.output_meta_path, &bytes).map_err(|err| {
+            StudioError::Message(format!(
+                "write output reservation {}: {err}",
+                guard.output_meta_path.display()
+            ))
+        })?;
+        std::fs::write(&guard.job_meta_path, &bytes).map_err(|err| {
+            StudioError::Message(format!(
+                "write job reservation {}: {err}",
+                guard.job_meta_path.display()
+            ))
+        })?;
+        guard.armed = true;
+        Ok(guard)
+    }
+
+    fn disarm_into_task(mut self) -> TaskReservation {
+        self.armed = false;
+        TaskReservation {
+            output_lock: self.output_lock.take(),
+            job_lock: self.job_lock.take(),
+            output_meta_path: std::mem::take(&mut self.output_meta_path),
+            job_meta_path: std::mem::take(&mut self.job_meta_path),
+            output_lock_path: std::mem::take(&mut self.output_lock_path),
+            job_lock_path: std::mem::take(&mut self.job_lock_path),
+        }
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.output_meta_path);
+            let _ = std::fs::remove_file(&self.job_meta_path);
+            let _ = self.output_lock.take();
+            let _ = self.job_lock.take();
+            let _ = std::fs::remove_file(&self.output_lock_path);
+            let _ = std::fs::remove_file(&self.job_lock_path);
+            let _ = std::fs::remove_dir(&self.job_staging_dir);
+        }
+    }
+}
+
+struct TaskReservation {
+    output_lock: Option<HostFileLock>,
+    job_lock: Option<HostFileLock>,
+    output_meta_path: PathBuf,
+    job_meta_path: PathBuf,
+    output_lock_path: PathBuf,
+    job_lock_path: PathBuf,
+}
+
+impl Drop for TaskReservation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.output_meta_path);
+        let _ = std::fs::remove_file(&self.job_meta_path);
+        let _ = self.output_lock.take();
+        let _ = self.job_lock.take();
+        let _ = std::fs::remove_file(&self.output_lock_path);
+        let _ = std::fs::remove_file(&self.job_lock_path);
+    }
+}
+
+fn cleanup_stale_staging_dir(render_staging_root: &Path, staging_dir: &Path) {
+    if !is_within_normalized(render_staging_root, staging_dir) || staging_dir == render_staging_root
+    {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(staging_dir) else {
+        return;
+    };
+    if os_core::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(staging_dir) {
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path)
+                && !os_core::path_guard::is_reparse_or_symlink(&entry_meta)
+                && entry_meta.is_file()
+            {
+                let _ = std::fs::remove_file(&entry_path);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(staging_dir);
 }
 
 fn ensure_private_staging_dir(
@@ -534,28 +801,19 @@ fn ensure_private_staging_dir(
             render_staging_root.display()
         )));
     }
-    match std::fs::create_dir(job_staging_dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let meta = std::fs::symlink_metadata(job_staging_dir).map_err(|e| {
-                StudioError::Message(format!(
-                    "stat per-job render staging directory {}: {e}",
-                    job_staging_dir.display()
-                ))
-            })?;
-            if os_core::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
-                return Err(StudioError::Validation(format!(
-                    "per-job render staging directory is unsafe: {}",
-                    job_staging_dir.display()
-                )));
-            }
-            Ok(())
+    std::fs::create_dir(job_staging_dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            StudioError::Validation(format!(
+                "per-job render staging directory already exists: {}",
+                job_staging_dir.display()
+            ))
+        } else {
+            StudioError::Message(format!(
+                "cannot create per-job render staging directory {}: {err}",
+                job_staging_dir.display()
+            ))
         }
-        Err(err) => Err(StudioError::Message(format!(
-            "cannot create per-job render staging directory {}: {err}",
-            job_staging_dir.display()
-        ))),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -762,6 +1020,116 @@ mod tests {
         assert!(err.to_string().contains("shutting down"));
         assert!(jobs.status(None, &gate, None).jobs.unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn case_variant_jobs_keep_distinct_staging_dirs_and_startup_reconciles_stale_reservations()
+     {
+        struct StagingCaptureRunner {
+            staging_dirs: Arc<Mutex<Vec<PathBuf>>>,
+        }
+
+        #[async_trait]
+        impl runner::RenderRunner for StagingCaptureRunner {
+            async fn run(
+                &self,
+                spec: &RenderJobSpec,
+                _cancel: &CancellationToken,
+            ) -> Result<String, String> {
+                let staging = PathBuf::from(spec.staging_output_path.as_deref().unwrap());
+                self.staging_dirs
+                    .lock()
+                    .unwrap()
+                    .push(staging.parent().unwrap().to_path_buf());
+                let out = Path::new(&spec.root_path).join(&spec.output_rel_path);
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&out, b"mp4").unwrap();
+                Ok(out.to_string_lossy().into_owned())
+            }
+        }
+
+        let root = test_dir();
+        let data = test_dir();
+        let staging_dirs = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(StagingCaptureRunner {
+            staging_dirs: staging_dirs.clone(),
+        });
+        let jobs = RenderJobs::new(runner);
+        let cfg = VideoWorkerConfig {
+            data_dir: data.clone(),
+            render_concurrency_limit: 2,
+            render_timeout: Duration::from_secs(10),
+            ..VideoWorkerConfig::default()
+        };
+        let gate = RenderGate::with_lock_dir(2, data.join("locks").join("render_gate"));
+        let ctx = test_ctx(root.clone());
+        let roots = RegisteredProjectRoots::default();
+
+        let args_a = json!({"job_id": "jobA", "output_rel_path": "out/a.mp4", "wait": true});
+        let args_b = json!({"job_id": "joba", "output_rel_path": "out/b.mp4", "wait": true});
+        let (res_a, res_b) = tokio::join!(
+            jobs.export(&cfg, &gate, &roots, &ctx, &args_a),
+            jobs.export(&cfg, &gate, &roots, &ctx, &args_b),
+        );
+        assert!(res_a.unwrap().ok);
+        assert!(res_b.unwrap().ok);
+
+        let recorded_dirs = staging_dirs.lock().unwrap().clone();
+        assert_eq!(recorded_dirs.len(), 2);
+        assert_ne!(
+            recorded_dirs[0].to_string_lossy().to_ascii_lowercase(),
+            recorded_dirs[1].to_string_lossy().to_ascii_lowercase()
+        );
+
+        // Seed one stale reservation (no live lock holder) and one live reservation (lock held).
+        let canonical_data = resolve_canonical_path(&data).unwrap();
+        let res_jobs = canonical_data.join("render-reservations").join("jobs");
+        std::fs::create_dir_all(&res_jobs).unwrap();
+        let stale_staging = canonical_data.join("render-staging").join("crashed_s_1");
+        std::fs::create_dir_all(&stale_staging).unwrap();
+        std::fs::write(stale_staging.join("crashed.tmp.mp4"), b"stale").unwrap();
+        let stale_meta = PersistedReservation {
+            job_id: "crashed".into(),
+            output_rel_path: "out/crashed.mp4".into(),
+            staging_dir: stale_staging.to_string_lossy().into_owned(),
+            created_at_ms: 1,
+        };
+        std::fs::write(
+            res_jobs.join("stale.json"),
+            serde_json::to_vec(&stale_meta).unwrap(),
+        )
+        .unwrap();
+
+        let live_lock_path = res_jobs.join("live.lock");
+        let live_lock = try_acquire_file_lock(&live_lock_path)
+            .unwrap()
+            .expect("acquire live reservation lock");
+        let live_staging = canonical_data.join("render-staging").join("live_s_2");
+        std::fs::create_dir_all(&live_staging).unwrap();
+        let live_meta = PersistedReservation {
+            job_id: "live".into(),
+            output_rel_path: "out/live.mp4".into(),
+            staging_dir: live_staging.to_string_lossy().into_owned(),
+            created_at_ms: 2,
+        };
+        std::fs::write(
+            res_jobs.join("live.json"),
+            serde_json::to_vec(&live_meta).unwrap(),
+        )
+        .unwrap();
+
+        let reconciled = jobs.reconcile_startup(&data).unwrap();
+        assert_eq!(reconciled, 1);
+        assert!(!res_jobs.join("stale.json").exists());
+        assert!(!stale_staging.exists());
+        assert!(res_jobs.join("live.json").exists());
+        assert!(live_staging.exists());
+
+        drop(live_lock);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data);
     }

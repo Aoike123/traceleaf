@@ -1,5 +1,6 @@
 use crate::{http::HttpClient, types::*};
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 pub mod ark;
@@ -12,7 +13,7 @@ pub mod openrouter;
 pub mod replicate;
 
 mod media;
-mod metadata;
+pub(crate) mod metadata;
 use media::*;
 
 #[async_trait]
@@ -124,36 +125,113 @@ impl MediaDriver for BuiltinDriverRef {
 #[derive(Clone, Default)]
 pub struct MediaDriverRegistry {
     drivers: Vec<Arc<dyn MediaDriver>>,
+    versions: BTreeMap<String, u64>,
 }
 
 impl MediaDriverRegistry {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[must_use]
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         for driver in BUILTIN_DRIVERS {
-            registry.register(Arc::new(BuiltinDriverRef(driver)));
+            registry
+                .try_register(Arc::new(BuiltinDriverRef(driver)))
+                .expect("built-in media driver IDs are unique");
         }
         registry
     }
 
-    pub fn from_drivers(drivers: impl IntoIterator<Item = Arc<dyn MediaDriver>>) -> Self {
+    /// Builds a registry from an iterator of drivers, rejecting duplicate `driver_id`s.
+    ///
+    /// # Errors
+    /// Returns [`DriverError::Permanent`] if any driver has an empty or duplicate `driver_id`.
+    pub fn try_from_drivers(
+        drivers: impl IntoIterator<Item = Arc<dyn MediaDriver>>,
+    ) -> Result<Self, DriverError> {
         let mut registry = Self::new();
         for driver in drivers {
-            registry.register(driver);
+            registry.try_register(driver)?;
         }
-        registry
+        Ok(registry)
     }
 
-    pub fn register(&mut self, driver: Arc<dyn MediaDriver>) {
-        let id = driver.descriptor().id.clone();
-        if let Some(existing) = self.drivers.iter_mut().find(|d| d.descriptor().id == id) {
-            *existing = driver;
-        } else {
-            self.drivers.push(driver);
+    /// Builds a registry from unique drivers.
+    ///
+    /// # Panics
+    /// Panics if `drivers` contains duplicate or empty `driver_id` values.
+    pub fn from_drivers(drivers: impl IntoIterator<Item = Arc<dyn MediaDriver>>) -> Self {
+        Self::try_from_drivers(drivers).expect("duplicate or invalid driver_id in from_drivers")
+    }
+
+    /// Registers a new driver, rejecting empty or duplicate `driver_id`s.
+    ///
+    /// # Errors
+    /// Returns [`DriverError::Permanent`] if `driver_id` is empty or already registered.
+    pub fn try_register(&mut self, driver: Arc<dyn MediaDriver>) -> Result<(), DriverError> {
+        let id = driver.descriptor().id.trim().to_owned();
+        if id.is_empty() {
+            return Err(DriverError::permanent("media driver id must not be empty"));
         }
+        if self.drivers.iter().any(|d| d.descriptor().id == id) {
+            return Err(DriverError::permanent(format!(
+                "duplicate media driver id `{id}`; explicit version bump required to replace"
+            )));
+        }
+        self.versions.insert(id, 1);
+        self.drivers.push(driver);
+        Ok(())
+    }
+
+    /// Registers a new driver, panicking on duplicate `driver_id`.
+    ///
+    /// Prefer [`Self::try_register`] for fallible registration or [`Self::replace_driver`]
+    /// when replacing an existing driver with an explicit version bump.
+    ///
+    /// # Panics
+    /// Panics if `driver` has an empty or duplicate `driver_id`.
+    pub fn register(&mut self, driver: Arc<dyn MediaDriver>) {
+        self.try_register(driver)
+            .expect("duplicate or invalid media driver id");
+    }
+
+    /// Replaces an existing driver only when `new_version` strictly exceeds the current version.
+    ///
+    /// # Errors
+    /// Returns [`DriverError::Permanent`] if the driver is not registered or `new_version`
+    /// does not strictly bump the current version.
+    pub fn replace_driver(
+        &mut self,
+        driver: Arc<dyn MediaDriver>,
+        new_version: u64,
+    ) -> Result<u64, DriverError> {
+        let id = driver.descriptor().id.trim().to_owned();
+        if id.is_empty() {
+            return Err(DriverError::permanent("media driver id must not be empty"));
+        }
+        let Some(pos) = self.drivers.iter().position(|d| d.descriptor().id == id) else {
+            return Err(DriverError::permanent(format!(
+                "cannot replace unregistered media driver `{id}`"
+            )));
+        };
+        let current_version = self.versions.get(&id).copied().unwrap_or(1);
+        if new_version <= current_version {
+            return Err(DriverError::permanent(format!(
+                "replacing media driver `{id}` requires version > {current_version} (got {new_version})"
+            )));
+        }
+        self.drivers[pos] = driver;
+        self.versions.insert(id, new_version);
+        Ok(new_version)
+    }
+
+    /// Returns the registration version of `id`, if registered.
+    #[must_use]
+    pub fn driver_version(&self, id: &str) -> Option<u64> {
+        self.versions.get(id).copied()
     }
 
     pub fn drivers(&self) -> &[Arc<dyn MediaDriver>] {

@@ -73,12 +73,17 @@ impl VideoStudioBridge {
     }
 
     fn build(config: VideoWorkerConfig, runner: Arc<dyn RenderRunner>) -> Self {
-        let gate = RenderGate::new(config.render_concurrency_limit);
+        let gate_lock_dir = crate::render_jobs::resolve_data_dir(&config.data_dir)
+            .join("locks")
+            .join("render_gate");
+        let gate = RenderGate::with_lock_dir(config.render_concurrency_limit, gate_lock_dir);
+        let jobs = RenderJobs::new(runner);
+        let _ = jobs.reconcile_startup(&config.data_dir);
         Self {
             config,
             render_gate: gate,
             roots: Default::default(),
-            jobs: RenderJobs::new(runner),
+            jobs,
             media_gen: MediaGenContext::default(),
         }
     }

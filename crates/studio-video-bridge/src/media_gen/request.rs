@@ -18,6 +18,89 @@ use super::voice::{VoiceAssetResolver, build_speech_driver_args, validate_voice_
 /// to prevent oversized local files from exhausting bridge memory before upload.
 const MAX_I2V_FRAME_BYTES: u64 = 32 * 1024 * 1024;
 
+const FORBIDDEN_PROVIDER_OPTION_KEYS: [&str; 9] = [
+    "base",
+    "baseUrl",
+    "base_url",
+    "allowPrivateHttp",
+    "allow_private_http",
+    "allowLocalTestEndpoint",
+    "allow_local_test_endpoint",
+    "allowNoKey",
+    "allow_no_key",
+];
+
+fn is_sensitive_custom_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-goog-api-key"
+            | "cookie"
+            | "set-cookie"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "x-amz-security-token"
+            | "forwarded"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-real-ip"
+    )
+}
+
+fn check_provider_options_tree(value: &Value) -> Result<(), StudioError> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if FORBIDDEN_PROVIDER_OPTION_KEYS.contains(&k.as_str()) {
+                    return Err(StudioError::Validation(format!(
+                        "`provider_options.{k}` cannot override host endpoint or network policy"
+                    )));
+                }
+                if matches!(k.as_str(), "customHeaders" | "custom_headers") {
+                    let hdrs = v.as_object().ok_or_else(|| {
+                        StudioError::Validation(format!("`provider_options.{k}` must be an object"))
+                    })?;
+                    for hname in hdrs.keys() {
+                        if is_sensitive_custom_header(hname) {
+                            return Err(StudioError::Validation(format!(
+                                "security-sensitive header `{hname}` is forbidden in `provider_options.{k}`"
+                            )));
+                        }
+                    }
+                }
+                check_provider_options_tree(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_provider_options_tree(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validates tool-call `provider_options` to reject origin, private-net, keyless, or sensitive header overrides.
+pub(super) fn validate_provider_options(args: &Value) -> Result<(), StudioError> {
+    let Some(opts) = args.get("provider_options").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    if !opts.is_object() {
+        return Err(StudioError::Validation(
+            "expected object for `provider_options`".into(),
+        ));
+    }
+    check_provider_options_tree(opts)
+}
+
 pub(super) struct MediaTargets {
     pub prompt_or_text: String,
     pub target_rel: String,
@@ -80,6 +163,7 @@ pub(super) async fn build_driver_request(
         prompt_or_text,
         voice_resolver,
     } = build;
+    validate_provider_options(args)?;
     let mut driver_args = Map::new();
     if let Some(opts) = args.get("provider_options").filter(|v| v.is_object()) {
         driver_args.insert(

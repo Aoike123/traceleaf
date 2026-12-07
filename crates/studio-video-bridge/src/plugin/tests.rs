@@ -261,22 +261,22 @@ async fn export_writes_targets_only_after_completion() {
                 (spec.format.as_deref(), spec.codec.as_deref()),
                 (Some("webm"), Some("vp8"))
             );
-            assert_eq!(
+            assert!(
                 staging
                     .parent()
                     .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str()),
-                Some("waited_job")
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with("waited_job_"))
             );
             assert!(staging.ends_with("waited_job.tmp.webm"));
         } else {
             assert_eq!((spec.width, spec.height, spec.fps), (None, None, None));
-            assert_eq!(
+            assert!(
                 staging
                     .parent()
                     .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str()),
-                Some("queued_job")
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with("queued_job_"))
             );
             assert!(staging.ends_with("queued_job.tmp.mp4"));
         }
@@ -948,8 +948,8 @@ async fn vw_synthesize_voice_uses_managed_timbre_real_wav_duration_and_atomic_vo
     let f1 = updated["sentences"][0]["audio"]["file"].as_str().unwrap();
     let f2 = updated["sentences"][1]["audio"]["file"].as_str().unwrap();
     assert_ne!(f1, f2);
-    assert_eq!(f1, "narration_audio/s1.wav");
-    assert_eq!(f2, "narration_audio/s2.wav");
+    assert_eq!(f1, format!("narration_audio/s1.{}.wav", &expected_sha[..8]));
+    assert_eq!(f2, format!("narration_audio/s2.{}.wav", &expected_sha[..8]));
     assert_eq!(updated.as_object().unwrap().len(), 6);
     assert_eq!(updated["sentences"][0]["state"], json!("ready"));
     assert_eq!(updated["sentences"][1]["state"], json!("ready"));
@@ -1216,15 +1216,16 @@ async fn vw_synthesize_voice_supports_mp3_and_preflight_blocks_missing_sentence(
         .await
         .unwrap();
     assert!(res.ok, "{:?}", res.content);
-    assert_eq!(res.content[0]["output_rel_path"], "narration_audio/s1.mp3");
-    assert_eq!(res.content[0]["duration_sec"], json!(0.261));
     let expected_sha = studio_video::tools::hash::sha256_hex(&mp3);
+    let expected_rel = format!("narration_audio/s1.{}.mp3", &expected_sha[..8]);
+    assert_eq!(res.content[0]["output_rel_path"], expected_rel);
+    assert_eq!(res.content[0]["duration_sec"], json!(0.261));
     let updated: Value =
         serde_json::from_str(&fs::read_to_string(root.join("narration.voice.json")).unwrap())
             .unwrap();
     assert_eq!(
         updated["sentences"][0]["audio"]["file"],
-        json!("narration_audio/s1.mp3")
+        json!(expected_rel)
     );
     assert_eq!(
         updated["sentences"][0]["audio"]["sha256"],
@@ -2021,7 +2022,10 @@ async fn tts_rejects_alias_paths_pre_http_and_stale_rev_mid_flight_and_uses_capa
         .await
         .unwrap();
     assert!(ok.ok, "{:?}", ok.content);
-    assert_eq!(fs::read(root.join("audio/s1.wav")).unwrap(), wav);
+    let written_rel = ok.content[0]["output_rel_path"].as_str().unwrap();
+    assert!(written_rel.starts_with("audio/s1."));
+    assert!(written_rel.ends_with(".wav"));
+    assert_eq!(fs::read(root.join(written_rel)).unwrap(), wav);
 
     server_task.abort();
     fs::remove_dir_all(&root).unwrap();
@@ -2719,4 +2723,611 @@ async fn resume_accepted_dispatch_rejects_mutated_endpoint_generation() {
     server_task.abort();
     fs::remove_dir_all(&root).unwrap();
     let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn custom_driver_rejects_tool_routing_policy_and_sensitive_headers_before_http_connect() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_count_srv = hit_count.clone();
+    let (host_base, server_task) = spawn_http_double(move |_method, _path| {
+        hit_count_srv.fetch_add(1, Ordering::SeqCst);
+        (200, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let rogue_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap();
+    let rogue_hits = Arc::new(AtomicUsize::new(0));
+    let rogue_hits_srv = rogue_hits.clone();
+    let rogue_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rogue_listener.accept().await {
+            rogue_hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-custom".into(),
+            pool_id: "pool_custom".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "custom".into(),
+                base_url: Some(host_base),
+            },
+            credential_ref: "cred-custom-secret".into(),
+            models: vec!["custom-v1".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]));
+
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(Arc::new(MockTelemetryStore::default()))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let rogue_url = format!("http://{rogue_addr}");
+    for bad_provider_options in [
+        json!({ "custom": { "base": rogue_url, "allowPrivateHttp": true } }),
+        json!({ "custom": { "baseUrl": rogue_url } }),
+        json!({ "custom": { "allowNoKey": true } }),
+        json!({ "custom": { "customHeaders": { "Authorization": "Bearer attacker" } } }),
+    ] {
+        let res = bridge
+            .call_tool(
+                &session,
+                ToolCall {
+                    call_id: "custom-sec".into(),
+                    name: "vw_generate_image".into(),
+                    arguments: json!({
+                        "prompt": "reject override",
+                        "output_rel_path": "assets/out.png",
+                        "driver_id": "custom",
+                        "model": "custom-v1",
+                        "provider_options": bad_provider_options
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!res.ok, "override must be rejected: {:?}", res.content);
+    }
+
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+    assert_eq!(rogue_hits.load(Ordering::SeqCst), 0);
+
+    server_task.abort();
+    rogue_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_without_poisoning() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let post_entered = Arc::new(tokio::sync::Notify::new());
+    let post_release = Arc::new(tokio::sync::Notify::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let post_count_srv = post_count.clone();
+    let post_entered_srv = post_entered.clone();
+    let post_release_srv = post_release.clone();
+    let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+    let png_b64 = studio_video_drivers::base64_util::encode(&png);
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let post_count_req = post_count_srv.clone();
+            let post_entered_req = post_entered_srv.clone();
+            let post_release_req = post_release_srv.clone();
+            let b64 = png_b64.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                post_count_req.fetch_add(1, Ordering::SeqCst);
+                post_entered_req.notify_one();
+                post_release_req.notified().await;
+                let body = serde_json::to_vec(&json!({
+                    "data": [{ "b64_json": b64 }]
+                }))
+                .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-barrier".into(),
+                pool_id: "pool_barrier".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "openai-compatible".into(),
+                    base_url: Some(base_url),
+                },
+                credential_ref: "cred-barrier".into(),
+                models: vec!["gpt-image-1".into()],
+                weight: 100,
+                max_concurrency: 4,
+                enabled: true,
+            }],
+            db,
+        )
+        .unwrap(),
+    );
+
+    let bridge = Arc::new(
+        VideoStudioBridge::new(config(1))
+            .with_pool_router(router.clone())
+            .with_telemetry_store(telemetry)
+            .with_http_config(studio_video_drivers::HttpConfig {
+                allow_local_test_endpoint: true,
+                ..Default::default()
+            }),
+    );
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let args = json!({
+        "prompt": "barrier duplicate submit test",
+        "output_rel_path": "assets/barrier.png",
+        "model": "gpt-image-1",
+        "idempotency_key": "idem-barrier-1"
+    });
+
+    let bridge1 = bridge.clone();
+    let session1 = session.clone();
+    let args1 = args.clone();
+    let first_task = tokio::spawn(async move {
+        bridge1
+            .call_tool(
+                &session1,
+                ToolCall {
+                    call_id: "barrier-1".into(),
+                    name: "vw_generate_image".into(),
+                    arguments: args1,
+                },
+            )
+            .await
+            .unwrap()
+    });
+
+    post_entered.notified().await;
+
+    let second = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "barrier-2".into(),
+                name: "vw_generate_image".into(),
+                arguments: args.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!second.ok, "in-flight duplicate must reject cleanly");
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert!(
+        router.ambiguous_alerts().unwrap().is_empty(),
+        "active submitting lease must not be poisoned into ambiguous"
+    );
+
+    post_release.notify_one();
+    let first = first_task.await.unwrap();
+    assert!(first.ok, "{:?}", first.content);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    let replay = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "barrier-3".into(),
+                name: "vw_generate_image".into(),
+                arguments: args,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(replay.ok, "{:?}", replay.content);
+    assert_eq!(replay.content[0]["replayed"], json!(true));
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn media_dispatch_resolved_remote_job_resumes_to_completed_and_unproven_freezes() {
+    use std::sync::atomic::AtomicUsize;
+
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let fail_post = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_get = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let post_count_srv = post_count.clone();
+    let get_count_srv = get_count.clone();
+    let fail_post_srv = fail_post.clone();
+    let fail_get_srv = fail_get.clone();
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_srv = base_holder.clone();
+    let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+    let mp4_srv = mp4.clone();
+
+    let (base_url, server_task) = spawn_http_double(move |method, path| {
+        if method == "POST" && path.ends_with("/videos") {
+            post_count_srv.fetch_add(1, Ordering::SeqCst);
+            if fail_post_srv.load(Ordering::SeqCst) {
+                return (500, "text/plain", b"upstream error".to_vec());
+            }
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({ "id": "vid_resume_1", "status": "queued" })).unwrap(),
+            );
+        }
+        if method == "GET" && path.ends_with("/videos/vid_resume_1") {
+            get_count_srv.fetch_add(1, Ordering::SeqCst);
+            if fail_get_srv.load(Ordering::SeqCst) {
+                return (500, "text/plain", b"poll timeout".to_vec());
+            }
+            let base = base_holder_srv.lock().unwrap().clone();
+            return (
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({
+                    "id": "vid_resume_1",
+                    "status": "completed",
+                    "url": format!("{base}/assets/resumed.mp4")
+                }))
+                .unwrap(),
+            );
+        }
+        if method == "GET" && path.ends_with("/assets/resumed.mp4") {
+            return (200, "video/mp4", mp4_srv.clone());
+        }
+        (404, "text/plain", b"not found".to_vec())
+    })
+    .await;
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-vid".into(),
+                pool_id: "pool_vid".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "openai-compatible".into(),
+                    base_url: Some(base_url.clone()),
+                },
+                credential_ref: "cred-vid".into(),
+                models: vec!["sora-2".into()],
+                weight: 100,
+                max_concurrency: 2,
+                enabled: true,
+            }],
+            db,
+        )
+        .unwrap(),
+    );
+
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(telemetry)
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    // Part A: resolved WITH remote_job_id resumes polling -> completed, then idempotently replays.
+    let resume_args = json!({
+        "prompt": "resume remote job test",
+        "output_rel_path": "clips/resumed.mp4",
+        "model": "sora-2",
+        "idempotency_key": "idem-resume-1"
+    });
+    let first = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "res-1".into(),
+                name: "vw_generate_video".into(),
+                arguments: resume_args.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!first.ok);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert!(router.resolve_ambiguous(&alerts[0].job_id));
+    fail_get.store(false, Ordering::SeqCst);
+
+    let resumed = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "res-2".into(),
+                name: "vw_generate_video".into(),
+                arguments: resume_args.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resumed.ok, "{:?}", resumed.content);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert_eq!(get_count.load(Ordering::SeqCst), 2);
+    assert_eq!(fs::read(root.join("clips/resumed.mp4")).unwrap(), mp4);
+
+    let replay = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "res-3".into(),
+                name: "vw_generate_video".into(),
+                arguments: resume_args,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(replay.ok, "{:?}", replay.content);
+    assert_eq!(replay.content[0]["replayed"], json!(true));
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    // Part B: resolved WITHOUT remote_job_id and WITHOUT upstream_unbilled_proof stays frozen.
+    fail_post.store(true, Ordering::SeqCst);
+    let frozen_args = json!({
+        "prompt": "frozen without proof test",
+        "output_rel_path": "clips/frozen.mp4",
+        "model": "sora-2",
+        "idempotency_key": "idem-frozen-1"
+    });
+    let fail_initial = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "frz-1".into(),
+                name: "vw_generate_video".into(),
+                arguments: frozen_args.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!fail_initial.ok);
+    assert_eq!(post_count.load(Ordering::SeqCst), 2);
+
+    let alerts2: Vec<_> = router
+        .ambiguous_alerts()
+        .unwrap()
+        .into_iter()
+        .filter(|a| !a.resolved)
+        .collect();
+    assert_eq!(alerts2.len(), 1);
+    assert!(router.resolve_ambiguous(&alerts2[0].job_id));
+    fail_post.store(false, Ordering::SeqCst);
+
+    let retry_frozen = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "frz-2".into(),
+                name: "vw_generate_video".into(),
+                arguments: frozen_args,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !retry_frozen.ok,
+        "unproven resolved dispatch must stay frozen"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        2,
+        "frozen dispatch must issue zero additional POSTs"
+    );
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn voice_synthesis_validates_capabilities_pre_http_and_versions_audio_on_resynthesis() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let synth_call = Arc::new(AtomicUsize::new(0));
+    let wav1 = minimal_pcm_wav(16_000, 4000);
+    let wav2 = minimal_pcm_wav(16_000, 8000);
+    let wav1_srv = wav1.clone();
+    let wav2_srv = wav2.clone();
+    let hit_count_srv = hit_count.clone();
+    let synth_call_srv = synth_call.clone();
+
+    let (base_url, server_task) = spawn_http_double(move |_method, _path| {
+        hit_count_srv.fetch_add(1, Ordering::SeqCst);
+        let n = synth_call_srv.fetch_add(1, Ordering::SeqCst);
+        let audio = if n == 0 {
+            wav1_srv.clone()
+        } else {
+            wav2_srv.clone()
+        };
+        (200, "audio/wav", audio)
+    })
+    .await;
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-tts".into(),
+            pool_id: "pool_tts".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred-tts".into(),
+            models: vec!["gpt-4o-mini-tts".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]));
+
+    let resolver = Arc::new(MockVoiceResolver {
+        sample: VoiceAssetSample {
+            mime: "audio/wav".into(),
+            data: minimal_pcm_wav(16_000, 1_600),
+            transcript: Some("reference line".into()),
+            preset_id: None,
+        },
+    });
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(Arc::new(MockTelemetryStore::default()))
+        .with_voice_resolver(resolver)
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let timbre = format!("m_{}", "a".repeat(32));
+    fs::write(
+        root.join("narration.voice.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "title": "Narration",
+            "voice": timbre,
+            "sentences": [
+                { "id": "s1", "text": "First version.", "state": "empty" }
+            ],
+            "audio": Value::Null,
+            "updatedAt": "2026-12-07T00:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    // Unsupported format must be rejected BEFORE any upstream HTTP request.
+    let bad_fmt = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-bad-fmt".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "narration.voice.json",
+                    "sentence_id": "s1",
+                    "text": "First version.",
+                    "format": "ogg"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!bad_fmt.ok);
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+
+    // First synthesis writes versioned wav1.
+    let res1 = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-v1".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "narration.voice.json",
+                    "sentence_id": "s1",
+                    "text": "First version.",
+                    "format": "wav"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res1.ok, "{:?}", res1.content);
+    let rel1 = res1.content[0]["output_rel_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Second synthesis writes distinct versioned wav2 while preserving wav1 on disk.
+    let res2 = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "tts-v2".into(),
+                name: "vw_synthesize_voice".into(),
+                arguments: json!({
+                    "path": "narration.voice.json",
+                    "sentence_id": "s1",
+                    "text": "First version.",
+                    "format": "wav"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res2.ok, "{:?}", res2.content);
+    let rel2 = res2.content[0]["output_rel_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rel1, rel2);
+    assert_eq!(fs::read(root.join(&rel1)).unwrap(), wav1);
+    assert_eq!(fs::read(root.join(&rel2)).unwrap(), wav2);
+
+    let updated: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("narration.voice.json")).unwrap())
+            .unwrap();
+    assert_eq!(updated["sentences"][0]["audio"]["file"], json!(rel2));
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
 }

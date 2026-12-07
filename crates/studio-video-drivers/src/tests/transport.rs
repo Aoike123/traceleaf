@@ -1,6 +1,5 @@
 use super::*;
 use std::time::Duration;
-use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 fn assert_ambiguous(e: DriverError, id: Option<&str>) {
@@ -16,16 +15,40 @@ fn image_request() -> MediaDriverRequest {
 
 #[tokio::test]
 async fn connection_failure_before_dispatch_is_retryable() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let http = HttpClient::new(&base, Credentials::default(), config()).unwrap();
+    // Deterministic pre-connect failure via non-existent local transport endpoint + fault injection.
+    #[cfg(windows)]
+    let disconnected_builder = reqwest::Client::builder().windows_named_pipe(format!(
+        r"\\.\pipe\LOCAL\meridian-driver-transport-closed-{}",
+        std::process::id()
+    ));
+    #[cfg(not(windows))]
+    let disconnected_builder = reqwest::Client::builder().unix_socket(format!(
+        "/tmp/meridian-driver-transport-closed-{}.sock",
+        std::process::id()
+    ));
+    let http = HttpClient::with_builder(
+        "http://127.0.0.1:18080",
+        Credentials::default(),
+        config(),
+        disconnected_builder,
+    )
+    .unwrap();
     let e = driver("openai-compatible")
         .execute(&http, &image_request())
         .await
         .unwrap_err();
     assert!(matches!(e, DriverError::Retryable { .. }), "{e:?}");
     assert!(e.can_retry_across_accounts());
+
+    let faulted = HttpClient::new("http://127.0.0.1:18080", Credentials::default(), config())
+        .unwrap()
+        .with_connect_fault("deterministic pre-connect failure");
+    let e2 = driver("openai-compatible")
+        .execute(&faulted, &image_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(e2, DriverError::Retryable { .. }), "{e2:?}");
+    assert!(e2.can_retry_across_accounts());
 }
 
 #[tokio::test]
