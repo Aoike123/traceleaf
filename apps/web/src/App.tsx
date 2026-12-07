@@ -14,6 +14,7 @@ import {
 } from './app/WorkspaceViewRegistry.tsx';
 import { CommandPalette } from './shell/CommandPalette.tsx';
 import { LeftRail } from './shell/LeftRail.tsx';
+import { PendingAttentionDrawer } from './shell/PendingAttentionDrawer.tsx';
 import { TitleBar } from './shell/TitleBar.tsx';
 import { AgyLensTitleCapsule, OverviewTitleTrigger } from './shell/TitleBarPopovers.tsx';
 
@@ -57,11 +58,12 @@ function WorkbenchShell() {
           window.dispatchEvent(new CustomEvent('vw:open-export'));
         }}
         pendingCount={wb.derived.pendingCount}
+        pendingOpen={wb.pendingDrawerOpen}
         lang={wb.lang}
         hasRightSlot={hasRightSlot}
         rightCollapsed={wb.rightCollapsed}
         onToggleRight={() => wb.setRightCollapsed((v) => !v)}
-        onOpenPending={() => wb.setActiveOverlay('org')}
+        onOpenPending={() => wb.setPendingDrawerOpen((v) => !v)}
         onOpenPalette={() => wb.setPaletteOpen(true)}
         overviewSlot={<OverviewTitleTrigger summary={slots.overviewSummary} />}
         lensSlot={<AgyLensTitleCapsule />}
@@ -102,6 +104,7 @@ function WorkbenchShell() {
       </div>
 
       <CommandPalette />
+      <PendingAttentionDrawer />
 
       <span className="sr-only" aria-live="polite">
         {wb.bridge.kernelConnected ? 'Tauri 内核已连接' : '预览模式'}

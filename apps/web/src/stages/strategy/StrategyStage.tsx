@@ -63,7 +63,27 @@ export function StrategyStage({
   const [hubBusy, setHubBusy] = useState(false);
 
   const bindingsByHub = useMemo(() => {
-    const map = new Map<string, Array<{ methodId: string; title: string; recommended: boolean }>>();
+    const rankByMethod = new Map<string, Map<string, number>>();
+    const groupedByMethod = new Map<string, typeof wb.methodComboBindings>();
+    for (const b of wb.methodComboBindings) {
+      const list = groupedByMethod.get(b.method_id) ?? [];
+      list.push(b);
+      groupedByMethod.set(b.method_id, list);
+    }
+    for (const [mid, list] of groupedByMethod) {
+      const sorted = [...list].sort((a, b) => {
+        if (a.is_recommended !== b.is_recommended) return a.is_recommended ? -1 : 1;
+        return a.sort_order - b.sort_order;
+      });
+      const rankMap = new Map<string, number>();
+      sorted.forEach((b, idx) => rankMap.set(b.combo_hub_id, idx + 1));
+      rankByMethod.set(mid, rankMap);
+    }
+
+    const map = new Map<
+      string,
+      Array<{ methodId: string; title: string; recommended: boolean; sortOrder: number; rank: number }>
+    >();
     for (const b of wb.methodComboBindings) {
       const m = wb.methodsData.find((item) => item.id === b.method_id);
       const list = map.get(b.combo_hub_id) ?? [];
@@ -71,6 +91,8 @@ export function StrategyStage({
         methodId: b.method_id,
         title: m?.title ?? b.method_id,
         recommended: b.is_recommended,
+        sortOrder: b.sort_order,
+        rank: rankByMethod.get(b.method_id)?.get(b.combo_hub_id) ?? list.length + 1,
       });
       map.set(b.combo_hub_id, list);
     }
@@ -341,25 +363,53 @@ export function StrategyStage({
                   </div>
 
                   <div className="combo-hub-bindings">
-                    <span className="dim" style={{ fontSize: 11.5 }}>关联做法：</span>
+                    <span className="dim" style={{ fontSize: 11.5 }}>
+                      关联做法（推荐 / 备选 / 生效顺位）：
+                    </span>
                     <div className="seg-pills">
                       {wb.methodsData.map((method) => {
-                        const active = linkedMethodIds.has(method.id);
+                        const binding = linkedMethods.find((m) => m.methodId === method.id);
+                        const active = Boolean(binding);
                         return (
-                          <button
+                          <div
                             key={method.id}
-                            type="button"
-                            className="btn-inst is-compact"
-                            aria-pressed={active}
-                            onClick={() =>
-                              void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
-                                isRecommended: true,
-                                unlink: active,
-                              })
-                            }
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                           >
-                            {method.title}
-                          </button>
+                            <button
+                              type="button"
+                              className="btn-inst is-compact"
+                              aria-pressed={active}
+                              onClick={() =>
+                                void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
+                                  isRecommended: true,
+                                  sortOrder: linkedMethods.length + 1,
+                                  unlink: active,
+                                })
+                              }
+                            >
+                              <span>{method.title}</span>
+                              {binding && (
+                                <span className="dim num" style={{ marginLeft: 4 }}>
+                                  {binding.recommended ? '推荐' : '备选'} · 生效顺位 #{binding.rank}
+                                </span>
+                              )}
+                            </button>
+                            {binding && (
+                              <button
+                                type="button"
+                                className="btn-ghost is-compact"
+                                title={binding.recommended ? '切换为备选组合' : '设为推荐组合'}
+                                onClick={() =>
+                                  void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
+                                    isRecommended: !binding.recommended,
+                                    sortOrder: binding.sortOrder,
+                                  })
+                                }
+                              >
+                                {binding.recommended ? '转备选' : '设推荐'}
+                              </button>
+                            )}
+                          </div>
                         );
                       })}
                     </div>

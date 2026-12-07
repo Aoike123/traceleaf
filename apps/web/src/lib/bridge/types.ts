@@ -316,6 +316,11 @@ export interface BootstrapState {
 
 export interface CeoApprovalCard extends ApprovalCardFixture {
   kind?: AttentionKind;
+  studioId?: string;
+  workspaceId?: string;
+  threadId?: string | null;
+  methodId?: string | null;
+  methodVersion?: number | null;
   primaryDecision?: string;
   secondaryDecision?: string;
   primaryResolution?: Record<string, unknown>;

@@ -52,6 +52,60 @@ export async function computeHashHex(text: string): Promise<string> {
   return (h >>> 0).toString(16).padStart(64, '0');
 }
 
+export const DEFAULT_ASPECT_STORAGE_KEY = 'meridian:default-aspect';
+export const DEFAULT_FPS_STORAGE_KEY = 'meridian:default-fps';
+
+export interface VideoCreationDefaults {
+  aspect: string;
+  width: number;
+  height: number;
+  fps: number;
+  resolutionLabel: string;
+  fpsLabel: string;
+}
+
+export function resolveVideoAspectDimensions(aspect: string): { width: number; height: number } {
+  switch (aspect) {
+    case '9:16':
+      return { width: 1080, height: 1920 };
+    case '2.39:1':
+      return { width: 2560, height: 1072 };
+    case '16:9':
+    default:
+      return { width: 1920, height: 1080 };
+  }
+}
+
+export function readVideoCreationDefaults(
+  storage?: Pick<Storage, 'getItem'> | null,
+): VideoCreationDefaults {
+  const store =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  let aspect = '16:9';
+  let rawFps = '24';
+  try {
+    aspect = store?.getItem(DEFAULT_ASPECT_STORAGE_KEY) || '16:9';
+    rawFps = store?.getItem(DEFAULT_FPS_STORAGE_KEY) || '24';
+  } catch {
+    // ignore storage access errors
+  }
+  const parsedFps = Number(rawFps);
+  const fps = Number.isFinite(parsedFps) && parsedFps > 0 ? Math.round(parsedFps) : 24;
+  const { width, height } = resolveVideoAspectDimensions(aspect);
+  return {
+    aspect,
+    width,
+    height,
+    fps,
+    resolutionLabel: `${width} × ${height}`,
+    fpsLabel: `${fps} fps`,
+  };
+}
+
 export function createEmptyCanvas(projectId: string, title: string): VideoCanvasDocument {
   return {
     version: 1,
@@ -69,15 +123,19 @@ export function createEmptyCanvas(projectId: string, title: string): VideoCanvas
   };
 }
 
-export function createEmptyComposition(name = '主成片'): CompositionDocument {
+export function createEmptyComposition(
+  name = '主成片',
+  overrides?: Partial<Pick<CompositionDocument, 'width' | 'height' | 'fps' | 'duration'>>,
+): CompositionDocument {
+  const defaults = readVideoCreationDefaults();
   return {
     version: 1,
     id: `comp_${Date.now()}`,
     name,
-    width: 1920,
-    height: 1080,
-    fps: 30,
-    duration: 30,
+    width: overrides?.width ?? defaults.width,
+    height: overrides?.height ?? defaults.height,
+    fps: overrides?.fps ?? defaults.fps,
+    duration: overrides?.duration ?? 30,
     sources: {},
     tracks: [
       { id: 'trk_v1', label: '主画面 V1', kind: 'video', color: 'var(--muted)', order: 1 },

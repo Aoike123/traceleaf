@@ -34,9 +34,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: var(--vw-panel);
+  background: var(--surface-panel);
   border-bottom: 1px solid var(--vw-line);
-  font-size: var(--vw-fs-3);
+  font-size: var(--fs-sub);
 }
 
 .vw-dir-breadcrumb {

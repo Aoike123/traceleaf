@@ -575,7 +575,7 @@ details[open] > summary .chev {
   z-index: 70;
   border-radius: var(--r-card);
   border: 1px solid var(--line);
-  background: var(--surface-panel);
+  background: var(--surface-card);
   box-shadow: var(--rim-float), 0 18px 42px rgba(0, 0, 0, 0.62);
   display: flex;
   flex-direction: column;
@@ -877,7 +877,7 @@ details[open] > summary .chev {
   padding: 10px 12px;
   border-radius: var(--r-card);
   border: 1px solid var(--line);
-  background: var(--surface-panel);
+  background: var(--surface-raise);
   box-shadow: var(--rim-float), 0 14px 36px rgba(0, 0, 0, 0.56);
   display: flex;
   flex-direction: column;
@@ -1071,7 +1071,7 @@ details[open] > summary .chev {
   width: min(560px, calc(100vw - 32px));
   border-radius: var(--r-card);
   border: 1px solid var(--line);
-  background: var(--surface-panel);
+  background: var(--surface-card);
   box-shadow: var(--rim-float), 0 18px 44px rgba(0, 0, 0, 0.56);
   overflow: hidden;
   display: flex;
@@ -1153,6 +1153,46 @@ details[open] > summary .chev {
   text-align: center;
   font-size: 12px;
   color: var(--dim);
+}
+
+/* ---------- Actionable Pending Approvals / Attention Drawer ---------- */
+.pending-drawer {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(82vh, 720px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-card);
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  box-shadow: var(--rim-float), 0 22px 48px rgba(0, 0, 0, 0.64);
+  overflow: hidden;
+}
+.pending-drawer-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-panel);
+  font-size: var(--fs-panel);
+}
+.pending-drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pending-origin-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {

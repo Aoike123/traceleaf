@@ -7,6 +7,8 @@
  *   any fixed height clamp.
  */
 import { useEffect, useState } from 'react';
+import type { AssistantFocusMode } from '../../../app/hooks/threadStreamingReducer.ts';
+import { useScopedAssistantMessages } from '../../../app/contexts/ThreadMessagesContext.tsx';
 import { useWorkbench } from '../../../app/WorkbenchContext.tsx';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
@@ -40,7 +42,11 @@ export interface VideoRightInspectorProps {
   onPlaceOnCanvas: (payload: { asset: string; label: string; kind: VideoNodeKind }) => void;
   onRefreshWorkspace: () => void;
   onOpenExport: () => void;
-  onSendDirectorTurn: (text: string, focus?: VideoFocusSelection | null) => Promise<boolean>;
+  onSendDirectorTurn: (
+    text: string,
+    focus?: VideoFocusSelection | null,
+    focusMode?: AssistantFocusMode,
+  ) => Promise<boolean>;
   onForkDirectorThread?: (fromNodeId: string, title?: string) => Promise<void>;
 }
 
@@ -59,6 +65,7 @@ export function VideoRightInspector({
   onForkDirectorThread,
 }: VideoRightInspectorProps) {
   const wb = useWorkbench();
+  const assistantMessages = useScopedAssistantMessages(wb.derived.activeVideoThread?.id);
   const [tab, setTab] = useState<'inspector' | 'assistant'>('inspector');
   const [drawerMode, setDrawerMode] = useState<'none' | 'method' | 'assets'>('none');
 
@@ -408,12 +415,13 @@ export function VideoRightInspector({
           <AssistantPane
             selection={selection}
             projectLabel={projectLabel}
+            workspaceId={workspaceId}
             activeThread={wb.derived.activeVideoThread}
             workflow={wb.videoWorkflow}
             suggestions={ASSISTANT_SUGGESTION_TEMPLATES}
-            messages={wb.assistantMessages}
-            queue={wb.assistantQueue}
-            onSend={(text) => onSendDirectorTurn(text, selection)}
+            messages={assistantMessages}
+            queue={wb.getTurnQueue(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`)}
+            onSend={(text, focus, focusMode) => onSendDirectorTurn(text, focus, focusMode)}
             onSteerTurn={
               wb.derived.activeVideoThread
                 ? (text) => wb.steerTurn(wb.derived.activeVideoThread!.id, text)
@@ -428,10 +436,16 @@ export function VideoRightInspector({
             onApprovePhaseGate={wb.approveVideoPhaseGate}
             onClearFocus={() => wb.setVideoFocusSelection(null)}
             onSuggestion={(text) =>
-              wb.setAssistantQueue((prev) => [...prev, { id: `aq_${Date.now()}`, text }])
+              wb.enqueueTurn(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`, text)
             }
             onRemoveQueue={(id) =>
-              wb.setAssistantQueue((prev) => prev.filter((q) => q.id !== id))
+              wb.removeTurnQueueItem(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`, id)
+            }
+            onRetryQueueHead={() =>
+              void wb.retryTurnQueueHead(
+                wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`,
+                'video',
+              )
             }
             onClearMessages={() => wb.clearAssistantMessages()}
             onOpenEngines={() => wb.setActiveOverlay('engines')}

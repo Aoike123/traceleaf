@@ -6,7 +6,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
-import { useWorkbench } from '../app/WorkbenchContext.tsx';
+import {
+  useKernelSession,
+  useOperationsCatalog,
+  useShellNavigation,
+} from '../app/WorkbenchContext.tsx';
 import { t } from '../lib/i18n.ts';
 import { ZoomIcon } from './Icons.tsx';
 
@@ -20,7 +24,9 @@ interface PaletteCommand {
 }
 
 export function CommandPalette() {
-  const wb = useWorkbench();
+  const nav = useShellNavigation();
+  const ops = useOperationsCatalog();
+  const session = useKernelSession();
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const prevFocusRef = useRef<HTMLElement | null>(null);
@@ -29,13 +35,13 @@ export function CommandPalette() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  useEscapeLayer(2, wb.paletteOpen, () => {
-    wb.setPaletteOpen(false);
+  useEscapeLayer(2, nav.paletteOpen, () => {
+    nav.setPaletteOpen(false);
     return true;
   });
 
   useEffect(() => {
-    if (wb.paletteOpen) {
+    if (nav.paletteOpen) {
       wasOpenRef.current = true;
       prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery('');
@@ -47,125 +53,167 @@ export function CommandPalette() {
       prevFocusRef.current = null;
       if (target && target.isConnected) target.focus();
     }
-  }, [wb.paletteOpen]);
+  }, [nav.paletteOpen]);
 
   const commands = useMemo<PaletteCommand[]>(() => {
+    if (!nav.paletteOpen) return [];
     const list: PaletteCommand[] = [];
+    const activeStudio = session.activeEmployee?.view_kind ?? nav.lastStudio ?? nav.space;
 
     for (const plugin of LEFT_PLUGIN_STACK) {
-      const label = wb.lang === 'zh' ? plugin.labelZh : plugin.labelEn;
+      const label = nav.lang === 'zh' ? plugin.labelZh : plugin.labelEn;
       list.push({
         id: `plugin:${plugin.id}`,
         group: '插件面板',
         label,
         hint: plugin.descriptionZh,
         searchText: `${label} ${plugin.keywords.join(' ')}`,
-        run: () => wb.setActiveOverlay(plugin.id),
+        run: () => nav.setActiveOverlay(plugin.id),
       });
     }
 
-    for (const emp of wb.employees) {
-      const dept = wb.departments.find((d) => d.id === emp.department_id);
+    for (const emp of ops.employees) {
+      const dept = ops.departments.find((d) => d.id === emp.department_id);
       list.push({
         id: `emp:${emp.id}`,
         group: '数字员工',
         label: `${dept ? `${dept.name} / ` : ''}${emp.name}`,
         hint: emp.view_kind === 'video' ? '视频工作区' : '研发工作区',
         searchText: `employee dept 部门 员工 ${dept?.name ?? ''} ${emp.name} ${emp.role_id}`,
-        run: () => wb.selectEmployee(emp.id),
+        run: () => session.selectEmployee(emp.id),
       });
     }
 
-    for (const proj of wb.videoProjects) {
+    const videoEmployee =
+      ops.employees.find((e) => e.view_kind === 'video') ?? null;
+    for (const proj of ops.videoProjects) {
+      const crossNote =
+        activeStudio !== 'video' && videoEmployee
+          ? ` · 切换至 ${videoEmployee.name}`
+          : '';
       list.push({
         id: `video:${proj.id}`,
-        group: t(wb.lang, 'palette.video'),
+        group: t(nav.lang, 'palette.video'),
         label: proj.label,
-        hint: `${proj.meta} · ${proj.subtitle}`,
+        hint: `${proj.meta} · ${proj.subtitle}${crossNote}`,
         searchText: `video 视频 ${proj.label} ${proj.subtitle}`,
-        run: () => {
-          wb.setActiveOverlay(null);
-          wb.handleSelectVideoProject(proj);
-        },
+        run: () =>
+          session.jumpToTarget({
+            studioId: 'video',
+            workspaceId: proj.workspaceId ?? null,
+            videoProject: proj,
+          }),
       });
     }
 
-    for (const grp of wb.codeProjects) {
+    const codeEmployee =
+      ops.employees.find((e) => e.view_kind === 'code') ?? null;
+    for (const grp of ops.codeProjects) {
+      const crossNote =
+        activeStudio !== 'code' && codeEmployee
+          ? ` · 切换至 ${codeEmployee.name}`
+          : '';
       for (const wt of grp.worktrees) {
         list.push({
           id: `wt:${wt.id}`,
-          group: t(wb.lang, 'palette.code'),
+          group: t(nav.lang, 'palette.code'),
           label: `${grp.label} / ${wt.label}`,
-          hint: wt.branch ? `${wt.branch} · ${wt.stat}` : wt.stat,
+          hint: `${wt.branch ? `${wt.branch} · ${wt.stat}` : wt.stat}${crossNote}`,
           searchText: `code worktree 代码 ${grp.label} ${wt.label} ${wt.branch ?? ''} ${wt.stat}`,
-          run: () => {
-            wb.setActiveOverlay(null);
-            wb.handleSelectWorktree(wt.id, wt.space);
-          },
+          run: () =>
+            session.jumpToTarget({
+              studioId: wt.space,
+              workspaceId: grp.workspaceId ?? null,
+              worktreeId: wt.id,
+            }),
         });
       }
     }
 
-    for (const th of wb.threads) {
+    for (const th of session.threads) {
       if (th.archived || !th.parent_thread_id) continue;
       list.push({
         id: `fork:${th.id}`,
-        group: t(wb.lang, 'palette.code'),
+        group: t(nav.lang, 'palette.code'),
         label: `${th.title}`,
-        hint: t(wb.lang, 'rail.forkBranch'),
+        hint: t(nav.lang, 'rail.forkBranch'),
         searchText: `fork branch 分叉 ${th.title} ${th.studio_id}`,
-        run: () => {
-          wb.setActiveOverlay(null);
-          wb.selectThread(th.id, th.studio_id);
-        },
+        run: () =>
+          session.jumpToTarget({
+            studioId: th.studio_id,
+            workspaceId: th.workspace_id,
+            threadId: th.id,
+            employeeId: th.employee_id ?? undefined,
+          }),
       });
     }
 
     list.push(
       {
         id: 'act:lang',
-        group: t(wb.lang, 'palette.actions'),
-        label: wb.lang === 'zh' ? 'Switch UI to English' : '切换界面为简体中文',
+        group: t(nav.lang, 'palette.actions'),
+        label: nav.lang === 'zh' ? 'Switch UI to English' : '切换界面为简体中文',
         hint: 'Language',
         searchText: 'language en zh 语言 中文 英文',
-        run: () => wb.setLang(wb.lang === 'zh' ? 'en' : 'zh'),
+        run: () => nav.setLang(nav.lang === 'zh' ? 'en' : 'zh'),
       },
       {
         id: 'act:left',
-        group: t(wb.lang, 'palette.actions'),
-        label: wb.leftCompact ? '展开左侧导航栏' : '收拢左侧导航栏',
+        group: t(nav.lang, 'palette.actions'),
+        label: nav.leftCompact ? '展开左侧导航栏' : '收拢左侧导航栏',
         hint: 'Ctrl+B',
         searchText: 'left rail compact expand 左栏 折叠 展开',
-        run: () => wb.setLeftCompact((v) => !v),
+        run: () => nav.setLeftCompact((v) => !v),
       },
       {
         id: 'act:right',
-        group: t(wb.lang, 'palette.actions'),
-        label: wb.rightCollapsed ? '展开右侧工作区面板' : '隐藏右侧工作区面板',
+        group: t(nav.lang, 'palette.actions'),
+        label: nav.rightCollapsed ? '展开右侧工作区面板' : '隐藏右侧工作区面板',
         hint: 'Ctrl+\\',
         searchText: 'right slot inspector panel 右栏 面板 折叠 展开',
-        run: () => wb.setRightCollapsed((v) => !v),
+        run: () => nav.setRightCollapsed((v) => !v),
       },
       {
         id: 'act:lens',
-        group: t(wb.lang, 'palette.actions'),
+        group: t(nav.lang, 'palette.actions'),
         label: '切换 agy-lens 算力监控浮窗',
         hint: 'agy-lens',
         searchText: 'agy-lens telemetry quota history 算力 监控 额度',
-        run: () => wb.setLensPopoverOpen((v) => !v),
+        run: () => nav.setLensPopoverOpen((v) => !v),
       },
       {
         id: 'act:refresh',
-        group: t(wb.lang, 'palette.actions'),
-        label: t(wb.lang, 'rtab.refresh'),
+        group: t(nav.lang, 'palette.actions'),
+        label: t(nav.lang, 'rtab.refresh'),
         hint: 'Telemetry',
         searchText: 'refresh telemetry 刷新 遥测',
-        run: () => wb.refreshTelemetry(),
+        run: () => session.refreshTelemetry(),
       },
     );
 
     return list;
-  }, [wb]);
+  }, [
+    nav.paletteOpen,
+    nav.lang,
+    nav.lastStudio,
+    nav.space,
+    nav.leftCompact,
+    nav.rightCollapsed,
+    nav.setActiveOverlay,
+    nav.setLang,
+    nav.setLeftCompact,
+    nav.setRightCollapsed,
+    nav.setLensPopoverOpen,
+    ops.codeProjects,
+    ops.departments,
+    ops.employees,
+    ops.videoProjects,
+    session.activeEmployee,
+    session.jumpToTarget,
+    session.refreshTelemetry,
+    session.selectEmployee,
+    session.threads,
+  ]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -178,15 +226,15 @@ export function CommandPalette() {
   const safeCursor = filtered.length > 0 ? Math.min(cursor, filtered.length - 1) : 0;
 
   useEffect(() => {
-    if (!wb.paletteOpen) return;
+    if (!nav.paletteOpen) return;
     optionRefs.current[safeCursor]?.scrollIntoView({ block: 'nearest' });
-  }, [safeCursor, wb.paletteOpen]);
+  }, [safeCursor, nav.paletteOpen]);
 
-  if (!wb.paletteOpen) return null;
+  if (!nav.paletteOpen) return null;
 
   const execute = (cmd: PaletteCommand | undefined) => {
     if (!cmd) return;
-    wb.setPaletteOpen(false);
+    nav.setPaletteOpen(false);
     cmd.run();
   };
 
@@ -194,7 +242,7 @@ export function CommandPalette() {
     <div
       className="cmd-palette-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget) wb.setPaletteOpen(false);
+        if (e.target === e.currentTarget) nav.setPaletteOpen(false);
       }}
     >
       <div
@@ -202,7 +250,7 @@ export function CommandPalette() {
         className="cmd-palette"
         role="dialog"
         aria-modal="true"
-        aria-label={t(wb.lang, 'titlebar.quickJump')}
+        aria-label={t(nav.lang, 'titlebar.quickJump')}
         onKeyDown={(e) => {
           if (e.key === 'Tab') {
             const container = paletteRef.current;
@@ -231,7 +279,7 @@ export function CommandPalette() {
             ref={inputRef}
             className="cmd-palette-input"
             value={query}
-            placeholder={t(wb.lang, 'palette.placeholder')}
+            placeholder={t(nav.lang, 'palette.placeholder')}
             onChange={(e) => {
               setQuery(e.target.value);
               setCursor(0);
@@ -258,7 +306,7 @@ export function CommandPalette() {
 
         <div className="cmd-palette-list" role="listbox">
           {filtered.length === 0 ? (
-            <div className="cmd-palette-empty">{t(wb.lang, 'palette.empty')}</div>
+            <div className="cmd-palette-empty">{t(nav.lang, 'palette.empty')}</div>
           ) : (
             filtered.map((cmd, idx) => (
               <button

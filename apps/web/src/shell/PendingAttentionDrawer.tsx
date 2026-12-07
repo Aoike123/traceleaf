@@ -1,0 +1,244 @@
+import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
+import {
+  useKernelSession,
+  useOperationsCatalog,
+  useShellNavigation,
+} from '../app/WorkbenchContext.tsx';
+import type { CeoApprovalCard } from '../lib/bridge/types.ts';
+import { CloseIcon, ExternalIcon } from './Icons.tsx';
+
+export function PendingAttentionDrawer() {
+  const nav = useShellNavigation();
+  const ops = useOperationsCatalog();
+  const session = useKernelSession();
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [errorById, setErrorById] = useState<
+    Record<string, { message: string; decision: string; payload?: Record<string, unknown> }>
+  >({});
+
+  useEscapeLayer(2, nav.pendingDrawerOpen, () => {
+    nav.setPendingDrawerOpen(false);
+    return true;
+  });
+
+  const pendingCards = useMemo(
+    () =>
+      session.derived.approvalCards.filter((card) => !ops.resolvedApprovals[card.id]),
+    [ops.resolvedApprovals, session.derived.approvalCards],
+  );
+
+  if (!nav.pendingDrawerOpen || typeof document === 'undefined') return null;
+
+  const locateOrigin = (card: CeoApprovalCard) => {
+    nav.setPendingDrawerOpen(false);
+    if (card.primarySpace === 'workshop' || card.methodId) {
+      nav.setActiveOverlay('combo_hub');
+      return;
+    }
+    const studioId = card.studioId ?? card.primarySpace;
+    const matchedThread = card.threadId
+      ? session.threads.find((t) => t.id === card.threadId)
+      : undefined;
+    const matchedVideo =
+      studioId === 'video' && card.workspaceId
+        ? ops.videoProjects.find(
+            (p) => p.workspaceId === card.workspaceId || p.id === card.workspaceId,
+          )
+        : undefined;
+    const matchedWorktree =
+      studioId === 'code'
+        ? matchedThread?.isolation_ref ??
+          ops.codeProjects.find((g) => !card.workspaceId || g.workspaceId === card.workspaceId)
+            ?.worktrees[0]?.id ??
+          null
+        : null;
+
+    session.jumpToTarget({
+      studioId,
+      workspaceId: card.workspaceId ?? null,
+      threadId: card.threadId ?? null,
+      employeeId: matchedThread?.employee_id ?? undefined,
+      videoProject: matchedVideo,
+      worktreeId: matchedWorktree,
+    });
+  };
+
+  const submitResolution = async (
+    card: CeoApprovalCard,
+    decision: string,
+    payload?: Record<string, unknown>,
+  ) => {
+    if (busyId) return;
+    setBusyId(card.id);
+    try {
+      const res = await session.actions.handleResolveApproval(card.id, decision, payload);
+      if (res && !res.ok) {
+        setErrorById((prev) => ({
+          ...prev,
+          [card.id]: {
+            message: res.error || '提交确认失败，请重试',
+            decision,
+            payload,
+          },
+        }));
+      } else {
+        setErrorById((prev) => {
+          if (!(card.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[card.id];
+          return next;
+        });
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const workspaceLabel = (card: CeoApprovalCard) => {
+    if (!card.workspaceId) return card.department;
+    const vp = ops.videoProjects.find(
+      (p) => p.workspaceId === card.workspaceId || p.id === card.workspaceId,
+    );
+    if (vp) return vp.label;
+    const cg = ops.codeProjects.find(
+      (g) => g.workspaceId === card.workspaceId || g.id === card.workspaceId,
+    );
+    if (cg) return cg.label;
+    const ws = ops.tauriWorkspaces.find((w) => w.id === card.workspaceId);
+    return ws?.display_name ?? card.workspaceId;
+  };
+
+  return createPortal(
+    <div
+      className="vw-modal-scrim"
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) nav.setPendingDrawerOpen(false);
+      }}
+    >
+      <aside
+        className="pending-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="待审批与核实队列"
+      >
+        <header className="pending-drawer-head">
+          <div>
+            <strong>待审批与核实队列</strong>
+            <span className="dim num" style={{ marginLeft: 8, fontSize: 12 }}>
+              {pendingCards.length} 项待处理
+            </span>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭待审批抽屉"
+            onClick={() => nav.setPendingDrawerOpen(false)}
+          >
+            <CloseIcon />
+          </button>
+        </header>
+
+        <div className="pending-drawer-body">
+          {pendingCards.length === 0 ? (
+            <div className="all-clear-line">
+              <span className="dim">当前没有待人工审批或核实的事项</span>
+            </div>
+          ) : (
+            pendingCards.map((card) => {
+              const failed = errorById[card.id];
+              const originWs = workspaceLabel(card);
+              const originThread = card.threadId
+                ? session.threads.find((t) => t.id === card.threadId)?.title ?? card.threadId
+                : '工作区级告警';
+              return (
+                <article
+                  key={card.id}
+                  className={`approval-card ${card.kind === 'ambiguous_alert' ? 'is-ambiguous' : ''}`}
+                >
+                  <div className="approval-card-head">
+                    <span className="approval-card-title">
+                      <span
+                        className={`sdot ${card.kind === 'ambiguous_alert' ? 'is-crit' : 'is-warn'}`}
+                        aria-hidden="true"
+                      />
+                      <span>{card.title}</span>
+                    </span>
+                    <span className="approval-card-ttl">{card.waitedLabel}</span>
+                  </div>
+
+                  <div className="pending-origin-row">
+                    <span className="attribution-pill">项目：{originWs}</span>
+                    <span className="attribution-pill">会话：{originThread}</span>
+                  </div>
+
+                  <p className="approval-card-reason">{card.reason}</p>
+                  {card.command && <pre className="approval-card-cmd mono">{card.command}</pre>}
+
+                  <div className="approval-card-acts">
+                    <button
+                      type="button"
+                      className="btn-ink is-compact"
+                      disabled={busyId === card.id}
+                      onClick={() =>
+                        void submitResolution(
+                          card,
+                          card.primaryDecision ?? card.primaryLabel,
+                          card.primaryResolution,
+                        )
+                      }
+                    >
+                      {card.primaryLabel}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost is-compact"
+                      disabled={busyId === card.id}
+                      onClick={() =>
+                        void submitResolution(
+                          card,
+                          card.secondaryDecision ?? card.secondaryLabel,
+                          card.secondaryResolution,
+                        )
+                      }
+                    >
+                      {card.secondaryLabel}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-inst is-compact"
+                      style={{ marginLeft: 'auto' }}
+                      onClick={() => locateOrigin(card)}
+                    >
+                      <span>{card.spaceLabel ?? '定位来源'}</span>
+                      <ExternalIcon />
+                    </button>
+                  </div>
+
+                  {failed && (
+                    <div className="error-banner" role="alert" style={{ marginTop: 6 }}>
+                      <span>{failed.message}</span>
+                      <button
+                        type="button"
+                        className="btn-inst is-compact"
+                        disabled={busyId === card.id}
+                        onClick={() =>
+                          void submitResolution(card, failed.decision, failed.payload)
+                        }
+                      >
+                        重试
+                      </button>
+                    </div>
+                  )}
+                </article>
+              );
+            })
+          )}
+        </div>
+      </aside>
+    </div>,
+    document.body,
+  );
+}

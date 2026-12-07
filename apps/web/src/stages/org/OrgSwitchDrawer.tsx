@@ -9,6 +9,7 @@ import { useWorkbench } from '../../app/WorkbenchContext.tsx';
 import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
 import type { EmployeeViewKind } from '../../contracts/os.ts';
 import { humanizeRoleId } from '../../lib/humanize.ts';
+import { scopeLabel } from '../workshop/methodFields.ts';
 import { BotIcon, FolderIcon, PlayFrameIcon, PlusIcon } from '../../shell/Icons.tsx';
 
 export function OrgSwitchDrawer() {
@@ -54,6 +55,8 @@ export function OrgSwitchDrawer() {
   const [empViewKind, setEmpViewKind] = useState<EmployeeViewKind>('code');
   const [empMethodId, setEmpMethodId] = useState<string>('');
   const [empComboHubId, setEmpComboHubId] = useState<string>('');
+  const [hubSearch, setHubSearch] = useState('');
+  const [methodSearch, setMethodSearch] = useState('');
   const [empPersona, setEmpPersona] = useState('');
 
   const [confirmDeleteDeptId, setConfirmDeleteDeptId] = useState<string | null>(null);
@@ -68,6 +71,26 @@ export function OrgSwitchDrawer() {
     () => new Map(wb.methodsData.map((m) => [m.id, m.title])),
     [wb.methodsData],
   );
+
+  const filteredComboHubs = useMemo(() => {
+    const q = hubSearch.trim().toLowerCase();
+    if (!q) return wb.comboHubs;
+    return wb.comboHubs.filter((h) =>
+      `${h.name} ${h.description} ${h.primary_track?.track ?? ''}`.toLowerCase().includes(q),
+    );
+  }, [hubSearch, wb.comboHubs]);
+
+  const filteredMethods = useMemo(() => {
+    const q = methodSearch.trim().toLowerCase();
+    const matchesQuery = wb.methodsData.filter((m) =>
+      !q || `${m.title} ${m.scope} ${scopeLabel(m.scope, wb.studioDescriptors)}`.toLowerCase().includes(q),
+    );
+    return [...matchesQuery].sort((a, b) => {
+      const aMatch = a.scope === empViewKind || a.scope === 'general' ? 0 : 1;
+      const bMatch = b.scope === empViewKind || b.scope === 'general' ? 0 : 1;
+      return aMatch - bMatch;
+    });
+  }, [empViewKind, methodSearch, wb.methodsData, wb.studioDescriptors]);
 
   const submitCreateDept = async () => {
     const trimmed = deptName.trim();
@@ -273,9 +296,18 @@ export function OrgSwitchDrawer() {
                         onChange={(e) => setEmpRoleId(e.target.value)}
                       />
                     </label>
-                    <label className="form-field">
-                      <span className="form-label">默认组合配置 Hub</span>
-                      <div className="seg-pills">
+                    <div className="form-field">
+                      <span className="form-label">默认组合配置 Hub（共 {wb.comboHubs.length} 项）</span>
+                      <input
+                        type="search"
+                        className="text-input"
+                        aria-label="搜索组合配置 Hub"
+                        placeholder="搜索组合 Hub 名称或轨道…"
+                        value={hubSearch}
+                        onChange={(e) => setHubSearch(e.target.value)}
+                        style={{ marginBottom: 6 }}
+                      />
+                      <div className="seg-pills" style={{ maxHeight: 150, overflowY: 'auto' }}>
                         <button
                           type="button"
                           className="btn-ghost is-compact"
@@ -284,22 +316,42 @@ export function OrgSwitchDrawer() {
                         >
                           跟随全局/流程
                         </button>
-                        {wb.comboHubs.slice(0, 4).map((h) => (
-                          <button
-                            key={h.id}
-                            type="button"
-                            className="btn-inst is-compact"
-                            aria-pressed={empComboHubId === h.id}
-                            onClick={() => setEmpComboHubId(h.id)}
-                          >
-                            {h.name}
-                          </button>
-                        ))}
+                        {filteredComboHubs.map((h) => {
+                          const trackBadge =
+                            h.primary_track?.track === 'native'
+                              ? 'API'
+                              : h.primary_track?.track === 'external_cli'
+                                ? h.primary_track.backend.toUpperCase()
+                                : '自适应';
+                          return (
+                            <button
+                              key={h.id}
+                              type="button"
+                              className="btn-inst is-compact"
+                              aria-pressed={empComboHubId === h.id}
+                              onClick={() => setEmpComboHubId(h.id)}
+                            >
+                              <span>{h.name}</span>
+                              <span className="attribution-pill" style={{ marginLeft: 4 }}>
+                                {trackBadge}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
-                    </label>
-                    <label className="form-field">
-                      <span className="form-label">默认标准做法</span>
-                      <div className="seg-pills">
+                    </div>
+                    <div className="form-field">
+                      <span className="form-label">默认标准做法（共 {wb.methodsData.length} 项）</span>
+                      <input
+                        type="search"
+                        className="text-input"
+                        aria-label="搜索标准做法"
+                        placeholder="搜索做法名称或适用工作区…"
+                        value={methodSearch}
+                        onChange={(e) => setMethodSearch(e.target.value)}
+                        style={{ marginBottom: 6 }}
+                      />
+                      <div className="seg-pills" style={{ maxHeight: 150, overflowY: 'auto' }}>
                         <button
                           type="button"
                           className="btn-ghost is-compact"
@@ -308,7 +360,7 @@ export function OrgSwitchDrawer() {
                         >
                           不预设
                         </button>
-                        {wb.methodsData.slice(0, 4).map((m) => (
+                        {filteredMethods.map((m) => (
                           <button
                             key={m.id}
                             type="button"
@@ -316,11 +368,14 @@ export function OrgSwitchDrawer() {
                             aria-pressed={empMethodId === m.id}
                             onClick={() => setEmpMethodId(m.id)}
                           >
-                            {m.title}
+                            <span>{m.title}</span>
+                            <span className="attribution-pill" style={{ marginLeft: 4 }}>
+                              {scopeLabel(m.scope, wb.studioDescriptors)}
+                            </span>
                           </button>
                         ))}
                       </div>
-                    </label>
+                    </div>
                     <label className="form-field">
                       <span className="form-label">人设与行为指令</span>
                       <input

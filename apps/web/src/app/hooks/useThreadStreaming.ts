@@ -40,11 +40,13 @@ import {
   cancelTurnAction,
   dispatchStudioTurnAction,
   forkThreadAction,
+  resolveAssistantFocus,
   resolveCodeWorkspaceId,
   selectScopedThread,
   steerTurnAction,
   switchBranchAction,
   toAssistantMessages,
+  type AssistantFocusMode,
 } from './threadStreamingReducer.ts';
 import {
   buildExecutionTrack,
@@ -92,6 +94,7 @@ export interface UseThreadStreamingParams {
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
+  onThreadCreatedMigrateQueue?: (fromScopeKey: string, threadId: string) => void;
   pushMessage: (target: 'ops' | 'code', text: string) => void;
 }
 
@@ -127,7 +130,9 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
       workspaceId,
     });
     if (!sent) return false;
-    p.setCodeQueue((prev) => prev.slice(1));
+    if (p.activeThreadIdRef.current) {
+      p.onThreadCreatedMigrateQueue?.(`code:${worktreeLabel}`, p.activeThreadIdRef.current);
+    }
     p.setCodeRuns((prev) => {
       if (!previousRun || prev[p.worktree]?.id !== previousRun.id) return prev;
       const next = { ...prev };
@@ -145,7 +150,7 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
       return false;
     }
     try {
-      return await dispatchStudioTurnAction(dispatchDeps, {
+      const sent = await dispatchStudioTurnAction(dispatchDeps, {
         target: 'ops',
         studioId: 'video',
         roleId: p.activeEmployee?.view_kind === 'video' ? p.activeEmployee.role_id : 'video_director',
@@ -156,13 +161,35 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
         preferredThreadId,
         workspaceId,
       });
+      if (sent && p.activeThreadIdRef.current) {
+        p.onThreadCreatedMigrateQueue?.(`video:${workspaceId}`, p.activeThreadIdRef.current);
+      }
+      return sent;
     } catch (err) {
       p.pushMessage('ops', `派发失败: ${formatBridgeError(err)}`);
       return false;
     }
   };
 
-  return { handleCodeSend, handleVideoDirectorSend, handleForkThread, handleSwitchBranch, handleSteerTurn, handleCancelTurn };
+  const dispatchQueuedTurn = async (threadId: string, studioId: StudioId, text: string): Promise<boolean> => {
+    const th = p.threads.find((t) => t.id === threadId) ?? p.tauriThreadsRef.current?.find((t) => t.id === threadId);
+    const workspaceId = th?.workspace_id ?? (studioId === 'code'
+      ? resolveCodeWorkspaceId({ worktreeLabel: p.activeWorktreeId ?? p.worktree, codeProjects: p.codeProjects, tauriWorkspaces: p.tauriWorkspaces })
+      : undefined);
+    return dispatchStudioTurnAction(dispatchDeps, {
+      target: studioId === 'code' ? 'code' : 'ops',
+      studioId,
+      roleId: th?.role_id ?? (studioId === 'code' ? 'rust_architect' : 'video_director'),
+      title: th?.title ?? `${studioId} · ${threadId}`,
+      text,
+      focusJson: { model: p.model, effort: p.effort, source: 'turn_queue' },
+      preferredThreadId: th ? th.id : null,
+      isolationRef: th?.isolation_ref ?? (studioId === 'code' ? (p.activeWorktreeId ?? p.worktree) : null),
+      workspaceId,
+    });
+  };
+
+  return { handleCodeSend, handleVideoDirectorSend, dispatchQueuedTurn, handleForkThread, handleSwitchBranch, handleSteerTurn, handleCancelTurn };
 }
 
 export interface UseKernelRuntimeBindingsParams {
@@ -181,7 +208,7 @@ export interface UseKernelRuntimeBindingsParams {
   setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
   setTauriThreads: Dispatch<SetStateAction<ThreadSummary[] | null>>;
   setMessagesByThread: Dispatch<SetStateAction<Record<string, ThreadTurnMessage[]>>>;
-  messagesByThread: Record<string, ThreadTurnMessage[]>;
+  messagesByThread?: Record<string, ThreadTurnMessage[]>;
   codeProjects: CodeProjectGroup[];
   tauriWorkspaces: WorkspaceSummary[];
   video: VideoWorkspaceContextValue;
@@ -289,9 +316,13 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
   );
 
   const handleAssistantSend = useCallback(
-    async (text: string, focusOverride?: VideoFocusSelection | null): Promise<boolean> => {
-      const focus = focusOverride ?? p.video.videoFocusSelection;
-      const sent = await p.handleVideoDirectorSend(
+    async (
+      text: string,
+      focusOverride?: VideoFocusSelection | null,
+      focusMode: AssistantFocusMode = 'inherit',
+    ): Promise<boolean> => {
+      const focus = resolveAssistantFocus(focusOverride, p.video.videoFocusSelection, focusMode);
+      return p.handleVideoDirectorSend(
         text,
         p.derived.activeVideoProject.workspaceId,
         focus?.label,
@@ -300,10 +331,8 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
           : undefined,
         p.derived.activeVideoThread?.id ?? null,
       );
-      if (sent) p.video.setAssistantQueue((prev) => prev.filter((item) => item.text !== text));
-      return sent;
     },
-    [p.derived.activeVideoProject.workspaceId, p.derived.activeVideoThread?.id, p.handleVideoDirectorSend, p.video],
+    [p.derived.activeVideoProject.workspaceId, p.derived.activeVideoThread?.id, p.handleVideoDirectorSend, p.video.videoFocusSelection],
   );
 
   const approveVideoPhaseGate = useCallback(
@@ -381,12 +410,20 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
   );
 
   const assistantMessages = useMemo<AssistantMessage[]>(
-    () => toAssistantMessages(p.derived.activeVideoThread?.id ? p.messagesByThread[p.derived.activeVideoThread.id] : undefined),
+    () =>
+      toAssistantMessages(
+        p.derived.activeVideoThread?.id && p.messagesByThread
+          ? p.messagesByThread[p.derived.activeVideoThread.id]
+          : undefined,
+      ),
     [p.derived.activeVideoThread?.id, p.messagesByThread],
   );
 
   const codeMessages = useMemo<ThreadTurnMessage[]>(
-    () => (p.derived.activeCodeThread?.id ? p.messagesByThread[p.derived.activeCodeThread.id] ?? [] : []),
+    () =>
+      p.derived.activeCodeThread?.id && p.messagesByThread
+        ? p.messagesByThread[p.derived.activeCodeThread.id] ?? []
+        : [],
     [p.derived.activeCodeThread?.id, p.messagesByThread],
   );
 

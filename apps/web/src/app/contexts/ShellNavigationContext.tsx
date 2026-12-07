@@ -75,6 +75,8 @@ export interface ShellNavigationContextValue {
   setVideoAutoCompact: (next: boolean | ((prev: boolean) => boolean)) => void;
   paletteOpen: boolean;
   setPaletteOpen: Dispatch<SetStateAction<boolean>>;
+  pendingDrawerOpen: boolean;
+  setPendingDrawerOpen: Dispatch<SetStateAction<boolean>>;
   expandedProjectIds: string[];
   setExpandedProjectIds: (next: string[] | ((prev: string[]) => string[])) => void;
   handleToggleProject: (projectId: string) => void;
@@ -128,6 +130,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [leftCompact, setLeftCompact] = useState(false);
   const [videoDrawerCollapsed, setVideoDrawerCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [pendingDrawerOpen, setPendingDrawerOpen] = useState(false);
   const [lastStudio, setLastStudio] = useState<StudioId>('code');
   const [activeOverlay, setActiveOverlay] = useState<PluginOverlayId | null>(null);
   const [activeDepartmentId, setActiveDepartmentId] = useLocalPreference<string | null>(
@@ -456,6 +459,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setVideoAutoCompact,
       paletteOpen,
       setPaletteOpen,
+      pendingDrawerOpen,
+      setPendingDrawerOpen,
       expandedProjectIds,
       setExpandedProjectIds,
       handleToggleProject,
@@ -503,6 +508,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       videoAutoCompact,
       setVideoAutoCompact,
       paletteOpen,
+      pendingDrawerOpen,
       expandedProjectIds,
       setExpandedProjectIds,
       handleToggleProject,

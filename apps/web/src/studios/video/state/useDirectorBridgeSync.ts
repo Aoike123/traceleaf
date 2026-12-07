@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CanvasNode,
@@ -107,6 +107,22 @@ export interface StaleNodeNotice {
   sourceIds: string[];
 }
 
+export interface CasConflictInfo {
+  target: 'canvas' | 'composition';
+  path?: string;
+  message: string;
+  localSummary?: string;
+  serverSummary?: string;
+  comparing?: boolean;
+}
+
+export type CompositionLoadStatus = 'loading' | 'ready' | 'empty' | 'error';
+
+export interface CompositionLoadState {
+  status: CompositionLoadStatus;
+  error?: string;
+}
+
 export interface UseDirectorBridgeSyncParams {
   port: VideoStudioPort;
   ctx: StudioSessionCtx;
@@ -119,7 +135,7 @@ export interface UseDirectorBridgeSyncParams {
   setCompositions: Dispatch<SetStateAction<Record<string, CompositionDocument>>>;
   setDirtyCompositions: Dispatch<SetStateAction<Record<string, boolean>>>;
   setCompositionNotice: Dispatch<SetStateAction<string | null>>;
-  setCasConflict: Dispatch<SetStateAction<string | null>>;
+  setCasConflict: Dispatch<SetStateAction<CasConflictInfo | null>>;
   commitCanvas: (
     updater: (prev: VideoCanvasDocument) => VideoCanvasDocument,
     options?: { recordUndo?: boolean; persist?: boolean },
@@ -151,22 +167,65 @@ export function useDirectorBridgeSync({
   onClearPendingInspectorPatch,
   showToast,
 }: UseDirectorBridgeSyncParams) {
+  const [compositionStates, setCompositionStates] = useState<Record<string, CompositionLoadState>>({});
+
   const loadCompositionDoc = useCallback(
     async (path: string, force = false): Promise<CompositionDocument | null> => {
       const slot = compositionSaveSlot(saves, path);
-      if (slot.pending) return slot.pending.doc;
-      if (!force && compositions[path]) return compositions[path];
+      if (!force && slot.pending) {
+        setCompositionStates((prev) => ({
+          ...prev,
+          [path]: {
+            status:
+              slot.pending!.doc.layers.length === 0 && slot.pending!.doc.tracks.length === 0
+                ? 'empty'
+                : 'ready',
+          },
+        }));
+        return slot.pending.doc;
+      }
+      if (!force && compositions[path]) {
+        const doc = compositions[path]!;
+        setCompositionStates((prev) => ({
+          ...prev,
+          [path]: { status: doc.layers.length === 0 && doc.tracks.length === 0 ? 'empty' : 'ready' },
+        }));
+        return doc;
+      }
       const previousHash = slot.hash;
+      setCompositionStates((prev) => ({ ...prev, [path]: { status: 'loading' } }));
       try {
         const res = await port.readComposition(ctx, path);
         if (mountedSavesRef.current !== saves) return null;
-        if (saves.compositions.get(path)?.pending) return saves.compositions.get(path)!.pending!.doc;
-        if (slot.hash !== previousHash) return null;
+        if (!force && saves.compositions.get(path)?.pending) {
+          const pendingDoc = saves.compositions.get(path)!.pending!.doc;
+          setCompositionStates((prev) => ({
+            ...prev,
+            [path]: {
+              status: pendingDoc.layers.length === 0 && pendingDoc.tracks.length === 0 ? 'empty' : 'ready',
+            },
+          }));
+          return pendingDoc;
+        }
+        if (!force && slot.hash !== previousHash) return null;
         slot.hash = res.hash;
         setCompositions((prev) => ({ ...prev, [path]: res.doc }));
+        setCompositionStates((prev) => ({
+          ...prev,
+          [path]: {
+            status: res.doc.layers.length === 0 && res.doc.tracks.length === 0 ? 'empty' : 'ready',
+          },
+        }));
         return res.doc;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '读取合成文档失败');
+        const errorMsg = err instanceof Error ? err.message : '读取合成文档失败';
+        if (mountedSavesRef.current === saves) {
+          setCompositionStates((prev) => ({
+            ...prev,
+            [path]: { status: 'error', error: errorMsg },
+          }));
+        }
+        showToast(errorMsg);
         return null;
       }
     },
@@ -179,14 +238,22 @@ export function useDirectorBridgeSync({
         const message = await flushSave(slot);
         if (mountedSavesRef.current === saves) {
           setDirtyCompositions((prev) => ({ ...prev, [path]: Boolean(slot.pending) }));
-          setCasConflict(null);
+          setCasConflict((prev) =>
+            prev && prev.target === 'composition' && prev.path === path ? null : prev,
+          );
           if (message) setCompositionNotice(message);
         }
       } catch (err) {
         if (mountedSavesRef.current === saves) {
           const message = err instanceof Error ? err.message : '保存合成修改失败';
           setCompositionNotice(message);
-          if (isCasConflictError(err)) setCasConflict(`版本冲突：${message}`);
+          if (isCasConflictError(err)) {
+            setCasConflict({
+              target: 'composition',
+              path,
+              message: `合成「${path}」版本冲突：${message}`,
+            });
+          }
           showToast(message);
         }
         throw err;
@@ -382,6 +449,7 @@ export function useDirectorBridgeSync({
   }, [canvas]);
 
   return {
+    compositionStates,
     loadCompositionDoc,
     saveCompositionDoc,
     flushPendingCompositionSaves,

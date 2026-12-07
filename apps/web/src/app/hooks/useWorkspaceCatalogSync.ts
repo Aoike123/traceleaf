@@ -51,9 +51,10 @@ import type {
   QuotaTelemetryModel,
   ThreadTurnMessage,
 } from '../../lib/telemetry-models.ts';
-import type { ComposerQueueItem } from '../../shell/Composer.tsx';
+import { readVideoCreationDefaults } from '../../studios/video/ports/videoPortShared.ts';
 import { DEFAULT_VIDEO_WORKFLOW } from '../contexts/VideoWorkspaceContext.tsx';
 import type { VideoWorkspaceContextValue } from '../contexts/VideoWorkspaceContext.tsx';
+import { selectScopedThread } from './threadStreamingReducer.ts';
 
 export function isSpaceId(value: string): value is SpaceId {
   return value.trim().length > 0;
@@ -119,9 +120,23 @@ export interface UseWorkspaceCatalogSyncParams {
   setOpsLog: Dispatch<SetStateAction<string[]>>;
   setExpandedProjectIds: Dispatch<SetStateAction<string[]>>;
   selectSpace: (space: SpaceId) => void;
+  employees?: EmployeeRecord[];
+  activeEmployee?: EmployeeRecord | null;
+  setActiveEmployeeId?: Dispatch<SetStateAction<string | null>>;
+  setActiveDepartmentId?: Dispatch<SetStateAction<string | null>>;
+  setActiveOverlay?: (overlay: null) => void;
   video: VideoWorkspaceContextValue;
   accountsData?: McnAccount[];
   codeRuns?: Record<string, PlaybookRun>;
+}
+
+export interface AtomicJumpTarget {
+  studioId: StudioId;
+  employeeId?: string | null;
+  workspaceId?: string | null;
+  threadId?: string | null;
+  videoProject?: VideoProjectEntry;
+  worktreeId?: string | null;
 }
 
 export function useWorkspaceCatalogSync({
@@ -163,6 +178,11 @@ export function useWorkspaceCatalogSync({
   setOpsLog,
   setExpandedProjectIds,
   selectSpace,
+  employees = [],
+  activeEmployee = null,
+  setActiveEmployeeId,
+  setActiveDepartmentId,
+  setActiveOverlay,
   video,
 }: UseWorkspaceCatalogSyncParams) {
   const {
@@ -508,12 +528,13 @@ export function useWorkspaceCatalogSync({
       const label = rawLabel.trim();
       if (!label) return;
       const id = `vid_${Date.now().toString(36)}`;
+      const defaults = readVideoCreationDefaults();
       const entry: VideoProjectEntry = {
         id,
         label,
         meta: '00:15',
         pulsing: false,
-        subtitle: '新建草稿',
+        subtitle: `新建草稿 · ${defaults.aspect} · ${defaults.fps}fps`,
         durationSec: 15,
         workspaceId: bridge.mode === 'tauri' ? undefined : id,
         shots: [],
@@ -524,7 +545,12 @@ export function useWorkspaceCatalogSync({
       setActiveThreadId(null);
       setVideoFocusSelection(null);
       clearPendingInspectorPatch();
-      setInspectorParams((prev) => ({ ...prev, duration: formatTimecode(entry.durationSec) }));
+      setInspectorParams((prev) => ({
+        ...prev,
+        resolution: defaults.resolutionLabel,
+        fps: defaults.fpsLabel,
+        duration: formatTimecode(entry.durationSec, defaults.fps),
+      }));
       selectSpace('video');
     },
     [
@@ -573,11 +599,112 @@ export function useWorkspaceCatalogSync({
     [codeProjects, selectSpace, setActiveWorktreeId, setCodeProjects, setExpandedProjectIds],
   );
 
+  const jumpToTarget = useCallback(
+    (target: AtomicJumpTarget) => {
+      const resolvedEmployee =
+        (target.employeeId ? employees.find((e) => e.id === target.employeeId) : undefined) ??
+        (activeEmployee &&
+        activeEmployee.view_kind === target.studioId &&
+        (!target.workspaceId || !activeEmployee.workspace_id || activeEmployee.workspace_id === target.workspaceId)
+          ? activeEmployee
+          : undefined) ??
+        (target.workspaceId
+          ? employees.find((e) => e.view_kind === target.studioId && e.workspace_id === target.workspaceId)
+          : undefined) ??
+        employees.find((e) => e.view_kind === target.studioId) ??
+        null;
+
+      const resolvedWorkspaceId =
+        target.workspaceId ??
+        target.videoProject?.workspaceId ??
+        (target.worktreeId
+          ? codeProjects.find((g) => g.worktrees.some((wt) => wt.id === target.worktreeId))?.workspaceId
+          : undefined) ??
+        resolvedEmployee?.workspace_id ??
+        undefined;
+
+      const matchedVideoProject =
+        target.videoProject ??
+        (target.studioId === 'video' && resolvedWorkspaceId
+          ? videoProjects.find((p) => p.workspaceId === resolvedWorkspaceId || p.id === resolvedWorkspaceId)
+          : undefined);
+
+      const resolvedWorktreeId =
+        target.worktreeId ??
+        (target.studioId === 'code'
+          ? codeProjects.find((g) => !resolvedWorkspaceId || g.workspaceId === resolvedWorkspaceId)?.worktrees[0]?.id
+          : undefined) ??
+        null;
+
+      const scopedThread = selectScopedThread(threads, {
+        studioId: target.studioId,
+        workspaceId: resolvedWorkspaceId,
+        preferredThreadId: target.threadId,
+        isolationRef: resolvedWorktreeId,
+        employeeId: resolvedEmployee?.id ?? null,
+        roleId: resolvedEmployee?.role_id ?? null,
+      });
+      const resolvedThreadId =
+        target.threadId && threads.some((t) => t.id === target.threadId)
+          ? target.threadId
+          : scopedThread?.id ?? null;
+
+      setActiveOverlay?.(null);
+      if (resolvedEmployee) {
+        setActiveEmployeeId?.(resolvedEmployee.id);
+        setActiveDepartmentId?.(resolvedEmployee.department_id);
+      }
+      if (matchedVideoProject) {
+        setActiveVideoProjectId(matchedVideoProject.id);
+        setVideoFocusSelection(null);
+        clearPendingInspectorPatch();
+        setInspectorParams((prev) => ({
+          ...prev,
+          duration: formatTimecode(matchedVideoProject.durationSec),
+        }));
+      }
+      if (resolvedWorktreeId) {
+        setActiveWorktreeId(resolvedWorktreeId);
+      }
+      activeThreadIdRef.current = resolvedThreadId;
+      setActiveThreadId(resolvedThreadId);
+      selectSpace(target.studioId);
+
+      if (resolvedEmployee && activeEmployee && resolvedEmployee.id !== activeEmployee.id) {
+        const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        setOpsLog((prev) => [
+          ...prev,
+          `${stamp} · 已随跳转切换工作区员工至「${resolvedEmployee.name}」(${target.studioId})`,
+        ]);
+      }
+    },
+    [
+      activeEmployee,
+      activeThreadIdRef,
+      clearPendingInspectorPatch,
+      codeProjects,
+      employees,
+      selectSpace,
+      setActiveDepartmentId,
+      setActiveEmployeeId,
+      setActiveOverlay,
+      setActiveThreadId,
+      setActiveVideoProjectId,
+      setActiveWorktreeId,
+      setInspectorParams,
+      setOpsLog,
+      setVideoFocusSelection,
+      threads,
+      videoProjects,
+    ],
+  );
+
   return {
     selectThread,
     handleSelectWorktree,
     handleSelectVideoProject,
     createVideoProject,
     createWorktree,
+    jumpToTarget,
   };
 }

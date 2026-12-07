@@ -26,6 +26,7 @@ import {
   type WorkspaceSummary,
 } from '../../lib/bridge.ts';
 import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
+import type { ComposerQueueItem } from '../../shell/Composer.tsx';
 import {
   cancelStudioTurn,
   createStudioThread,
@@ -40,6 +41,119 @@ import {
 import type { AssistantMessage } from '../../shell/right-rail/formatters.ts';
 import { reconcileTurnAckMessages } from '../kernelMessageMapper.ts';
 import { buildExecutionTrack, resolveConfigCascade } from './trackResolution.ts';
+
+export type AssistantFocusMode = 'inherit' | 'explicitNone';
+
+export function resolveAssistantFocus<T>(
+  focusOverride: T | null | undefined,
+  currentSelection: T | null | undefined,
+  focusMode: AssistantFocusMode = 'inherit',
+): T | null {
+  if (focusMode === 'explicitNone') return null;
+  if (focusOverride !== undefined) return focusOverride;
+  return currentSelection ?? null;
+}
+
+export type TurnQueueMap = Record<string, ComposerQueueItem[]>;
+
+export function enqueueThreadQueueItem(
+  queues: TurnQueueMap,
+  scopeKey: string,
+  text: string,
+  id: string = `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+): TurnQueueMap {
+  const trimmed = text.trim();
+  if (!trimmed || !scopeKey) return queues;
+  const current = queues[scopeKey] ?? [];
+  return {
+    ...queues,
+    [scopeKey]: [...current, { id, text: trimmed, status: 'queued' }],
+  };
+}
+
+export function removeThreadQueueItem(
+  queues: TurnQueueMap,
+  scopeKey: string,
+  itemId: string,
+): TurnQueueMap {
+  const current = queues[scopeKey];
+  if (!current || current.length === 0) return queues;
+  const next = current.filter((item) => item.id !== itemId);
+  if (next.length === current.length) return queues;
+  if (next.length === 0) {
+    const copy = { ...queues };
+    delete copy[scopeKey];
+    return copy;
+  }
+  return { ...queues, [scopeKey]: next };
+}
+
+export function markQueueHeadDispatching(
+  queues: TurnQueueMap,
+  scopeKey: string,
+  itemId: string,
+): TurnQueueMap {
+  const current = queues[scopeKey];
+  if (!current || current.length === 0 || current[0]!.id !== itemId) return queues;
+  return {
+    ...queues,
+    [scopeKey]: [{ ...current[0]!, status: 'dispatching', error: undefined }, ...current.slice(1)],
+  };
+}
+
+export function ackQueueHeadDispatch(
+  queues: TurnQueueMap,
+  scopeKey: string,
+  itemId: string,
+): TurnQueueMap {
+  const current = queues[scopeKey];
+  if (!current || current.length === 0 || current[0]!.id !== itemId) return queues;
+  const rest = current.slice(1);
+  if (rest.length === 0) {
+    const copy = { ...queues };
+    delete copy[scopeKey];
+    return copy;
+  }
+  return { ...queues, [scopeKey]: rest };
+}
+
+export function failQueueHeadDispatch(
+  queues: TurnQueueMap,
+  scopeKey: string,
+  itemId: string,
+  error: string,
+): TurnQueueMap {
+  const current = queues[scopeKey];
+  if (!current || current.length === 0 || current[0]!.id !== itemId) return queues;
+  return {
+    ...queues,
+    [scopeKey]: [{ ...current[0]!, status: 'failed', error }, ...current.slice(1)],
+  };
+}
+
+export function migrateThreadQueueScope(
+  queues: TurnQueueMap,
+  fromScopeKey: string,
+  toScopeKey: string,
+): TurnQueueMap {
+  if (!fromScopeKey || !toScopeKey || fromScopeKey === toScopeKey) return queues;
+  const pending = queues[fromScopeKey];
+  if (!pending || pending.length === 0) return queues;
+  const copy = { ...queues };
+  delete copy[fromScopeKey];
+  copy[toScopeKey] = [...(copy[toScopeKey] ?? []), ...pending];
+  return copy;
+}
+
+export function getNextAutoDispatchItem(
+  queue: readonly ComposerQueueItem[] | undefined,
+  isThreadRunning: boolean,
+): ComposerQueueItem | null {
+  if (isThreadRunning || !queue || queue.length === 0) return null;
+  const head = queue[0]!;
+  if (head.status === 'dispatching' || head.status === 'failed') return null;
+  return head;
+}
 
 export function resolveCodeWorkspaceId(params: {
   worktreeLabel: string;
@@ -851,6 +965,11 @@ export async function switchBranchAction(
   }
 }
 
+export interface SteerTurnResult {
+  ok: boolean;
+  error?: string;
+}
+
 export async function steerTurnAction(
   p: {
     threads: readonly ThreadRecord[];
@@ -861,19 +980,22 @@ export async function steerTurnAction(
   },
   threadId: string,
   text: string,
-): Promise<boolean> {
+): Promise<SteerTurnResult> {
   const trimmed = text.trim();
-  if (!trimmed) return false;
+  if (!trimmed) {
+    return { ok: false, error: '实时引导内容不能为空' };
+  }
   const logTarget: 'ops' | 'code' =
     p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ops';
   try {
     await steerStudioTurn(threadId, { source: 'user', text: trimmed });
     p.setMessagesByThread((prev) => appendSteerMessage(prev, threadId, trimmed));
     p.pushMessage(logTarget, `已向线程 ${threadId} 发送实时引导: ${trimmed}`);
-    return true;
+    return { ok: true };
   } catch (err) {
-    p.pushMessage(logTarget, `实时引导失败: ${formatBridgeError(err)}`);
-    return false;
+    const error = formatBridgeError(err);
+    p.pushMessage(logTarget, `实时引导失败: ${error}`);
+    return { ok: false, error };
   }
 }
 

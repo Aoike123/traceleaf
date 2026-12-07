@@ -10,6 +10,7 @@ import {
   useShellNavigation,
   useVideoWorkspace,
 } from './WorkbenchContext.tsx';
+import { useScopedCodeMessages } from './contexts/ThreadMessagesContext.tsx';
 import {
   getStudioDescriptor,
   registerStudioDescriptor,
@@ -23,6 +24,8 @@ function BuiltinCodeStudioStageHost() {
   const ops = useOperationsCatalog();
   const session = useKernelSession();
   const { derived, actions } = session;
+  const codeMessages = useScopedCodeMessages(derived.activeCodeThread?.id);
+  const queueScopeKey = derived.activeCodeThread?.id ?? `code:${session.worktree}`;
 
   return (
     <CodeStudioStage
@@ -37,8 +40,8 @@ function BuiltinCodeStudioStageHost() {
       catalogError={ops.catalogError}
       run={ops.codeRuns[session.worktree]}
       onLaunch={session.launchCodeRun}
-      messages={session.codeMessages}
-      queue={session.codeQueue}
+      messages={codeMessages}
+      queue={session.getTurnQueue(queueScopeKey)}
       model={nav.model}
       effort={nav.effort}
       modelOptions={session.availableModels}
@@ -46,9 +49,7 @@ function BuiltinCodeStudioStageHost() {
       onSend={actions.handleCodeSend}
       onSteerTurn={
         derived.activeCodeThread
-          ? async (text) => {
-              await session.steerTurn(derived.activeCodeThread!.id, text);
-            }
+          ? (text) => session.steerTurn(derived.activeCodeThread!.id, text)
           : undefined
       }
       onCancelTurn={
@@ -63,12 +64,9 @@ function BuiltinCodeStudioStageHost() {
             }
           : undefined
       }
-      onAddQueue={(text) =>
-        session.setCodeQueue((prev) => [...prev, { id: `kq_${Date.now()}`, text }])
-      }
-      onRemoveQueue={(id) =>
-        session.setCodeQueue((prev) => prev.filter((q) => q.id !== id))
-      }
+      onAddQueue={(text) => session.enqueueTurn(queueScopeKey, text)}
+      onRemoveQueue={(id) => session.removeTurnQueueItem(queueScopeKey, id)}
+      onRetryQueueHead={() => void session.retryTurnQueueHead(queueScopeKey, 'code')}
       onChangeModel={nav.setModel}
       onChangeEffort={nav.setEffort}
       onNotify={(text) => actions.pushMessage('code', text)}
@@ -103,7 +101,9 @@ function BuiltinVideoStudioStageHost() {
       onChangeMode={video.setVideoMode}
       onFocusSelection={video.setVideoFocusSelection}
       onClearPendingInspectorPatch={video.clearPendingInspectorPatch}
-      onSendDirectorTurn={(text, focus) => session.handleAssistantSend(text, focus)}
+      onSendDirectorTurn={(text, focus, focusMode) =>
+        session.handleAssistantSend(text, focus, focusMode)
+      }
       onForkDirectorThread={
         derived.activeVideoThread
           ? async (fromNodeId, title) => {

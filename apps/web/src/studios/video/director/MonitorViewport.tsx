@@ -362,7 +362,7 @@ export function MonitorViewport({
     const origX = selectedLayer.transform?.x ?? 0;
     const origY = selectedLayer.transform?.y ?? 0;
     const rect = frameRef.current?.getBoundingClientRect();
-    const scaleFactor = rect && rect.width > 0 ? 1280 / rect.width : 1;
+    const scaleFactor = rect && rect.width > 0 ? Math.max(1, doc.width) / rect.width : 1;
 
     const onMove = (ev: globalThis.PointerEvent) => {
       onUpdateLayerTransform(selectedLayer.id, {
@@ -452,7 +452,14 @@ export function MonitorViewport({
           onSelectLayer(null);
         }}
       >
-        <div ref={frameRef} className="vw-dir-frame">
+        <div
+          ref={frameRef}
+          className="vw-dir-frame"
+          style={{
+            aspectRatio: `${Math.max(1, doc.width)} / ${Math.max(1, doc.height)}`,
+            width: `min(100cqw, calc(100cqh * ${Math.max(1, doc.width)} / ${Math.max(1, doc.height)}))`,
+          }}
+        >
           <CompositeLayerStack
             doc={doc}
             subCompositions={subCompositions}

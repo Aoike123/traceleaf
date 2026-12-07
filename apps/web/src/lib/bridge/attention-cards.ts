@@ -6,6 +6,44 @@ import type { AttentionItem, SpaceId } from '../../contracts/os.ts';
 import { humanizePhase } from '../humanize.ts';
 import type { CeoApprovalCard } from './types.ts';
 
+export function buildAmbiguousResolutionPayload(
+  outcome: 'billed' | 'not_billed',
+): Record<string, unknown> {
+  return {
+    approved: outcome === 'billed',
+    verified: true,
+    outcome,
+    decision: outcome === 'billed' ? 'confirmed_succeeded' : 'confirmed_not_billed',
+  };
+}
+
+export function filterScopedPendingAttentions(params: {
+  pendingItems: readonly AttentionItem[] | undefined;
+  resolvedApprovals: Record<string, string>;
+  studioId: string;
+  workspaceId?: string | null;
+  threadId?: string | null;
+}): AttentionItem[] {
+  const { pendingItems, resolvedApprovals, studioId, workspaceId, threadId } = params;
+  if (!pendingItems) return [];
+  const wsId = workspaceId?.trim() || null;
+  const tid = threadId?.trim() || null;
+  return pendingItems.filter((item) => {
+    if (item.status !== 'pending' || resolvedApprovals[item.id]) return false;
+    if (item.kind === 'ambiguous_alert') {
+      if (wsId && item.workspace_id !== wsId) return false;
+      if (!wsId && item.studio_id !== studioId) return false;
+      if (item.thread_id === null || item.thread_id === '') return true;
+      return Boolean(tid && item.thread_id === tid);
+    }
+    if (tid && item.thread_id === tid) return true;
+    if (wsId && item.workspace_id === wsId && item.studio_id === studioId && (!item.thread_id || !tid)) {
+      return true;
+    }
+    return !wsId && !tid && item.studio_id === studioId;
+  });
+}
+
 function formatWaitedAge(createdAtMs: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - createdAtMs) / 1000));
   if (diffSec < 60) return `已等待 ${diffSec}s`;
@@ -82,6 +120,18 @@ export function mapAttentionToApprovalCards(
     const { department, space, spaceLabel } = studioDisplayMeta(item.studio_id);
     const waitedLabel = `${formatWaitedAge(item.created_at_ms, nowMs)} · ${department}`;
     const command = formatPayloadCommand(item);
+    const methodId = readPayloadString(payload, ['method_id']);
+    const methodVersion =
+      typeof payload.version === 'number' && Number.isFinite(payload.version)
+        ? payload.version
+        : null;
+    const baseMeta = {
+      studioId: item.studio_id,
+      workspaceId: item.workspace_id,
+      threadId: item.thread_id ?? null,
+      methodId,
+      methodVersion,
+    };
 
     if (item.kind === 'ambiguous_alert') {
       const detail =
@@ -90,27 +140,20 @@ export function mapAttentionToApprovalCards(
       cards.push({
         id: item.id,
         kind: item.kind,
+        ...baseMeta,
         title: item.summary,
         waitedLabel,
         department,
         reason: detail,
         command,
-        primaryLabel: '我已人工核对，确认已完成',
-        primaryDecision: '已人工核对供应商状态并确认完成',
-        primaryResolution: {
-          approved: true,
-          verified: true,
-          outcome: 'human_verified_completed',
-        },
+        primaryLabel: '我已人工核对，确认已计费完成',
+        primaryDecision: '已人工核对供应商状态并确认计费完成',
+        primaryResolution: buildAmbiguousResolutionPayload('billed'),
         primarySpace: space,
         spaceLabel,
-        secondaryLabel: '我已人工核对，确认未生效作废',
-        secondaryDecision: '已人工核对未生效并确认作废',
-        secondaryResolution: {
-          approved: false,
-          verified: true,
-          outcome: 'human_verified_void',
-        },
+        secondaryLabel: '我已人工核对，确认未扣费作废',
+        secondaryDecision: '已人工核对未扣费并确认作废',
+        secondaryResolution: buildAmbiguousResolutionPayload('not_billed'),
       });
       continue;
     }
@@ -125,6 +168,7 @@ export function mapAttentionToApprovalCards(
       cards.push({
         id: item.id,
         kind: item.kind,
+        ...baseMeta,
         title: item.summary,
         department,
         waitedLabel,
@@ -154,6 +198,7 @@ export function mapAttentionToApprovalCards(
       cards.push({
         id: item.id,
         kind: item.kind,
+        ...baseMeta,
         title: item.summary,
         waitedLabel,
         department,
@@ -181,6 +226,7 @@ export function mapAttentionToApprovalCards(
       cards.push({
         id: item.id,
         kind: item.kind,
+        ...baseMeta,
         title: item.summary,
         waitedLabel,
         department,
@@ -202,6 +248,7 @@ export function mapAttentionToApprovalCards(
     cards.push({
       id: item.id,
       kind: item.kind,
+      ...baseMeta,
       title: item.summary,
       waitedLabel,
       department,

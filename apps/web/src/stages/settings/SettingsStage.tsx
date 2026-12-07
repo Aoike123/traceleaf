@@ -3,6 +3,10 @@ import type { Locale } from '../../lib/i18n.ts';
 import { detectBridgeMode } from '../../lib/bridge.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { NavForwardIcon } from '../../shell/Icons.tsx';
+import {
+  DEFAULT_ASPECT_STORAGE_KEY,
+  DEFAULT_FPS_STORAGE_KEY,
+} from '../../studios/video/ports/videoPortShared.ts';
 
 export interface SettingsStageProps {
   lang: Locale;
@@ -26,8 +30,8 @@ const SECTIONS = [
   ['prefs-system', '系统诊断'],
 ] as const;
 
-const ASPECT_KEY = 'meridian:default-aspect';
-const FPS_KEY = 'meridian:default-fps';
+const ASPECT_KEY = DEFAULT_ASPECT_STORAGE_KEY;
+const FPS_KEY = DEFAULT_FPS_STORAGE_KEY;
 
 const SHORTCUTS = [
   ['快速搜索跳转', 'Ctrl / ⌘ + K'],

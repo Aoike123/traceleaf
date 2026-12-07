@@ -91,11 +91,11 @@ export function useApprovalAndPoolActions({
   refreshOperations,
   pushMessage,
 }: UseApprovalAndPoolActionsParams) {
-  const handleResolveApproval = (
+  const handleResolveApproval = async (
     id: string,
     decision: string,
     resolutionPayload?: Record<string, unknown>,
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     setResolvedApprovals((prev) => ({ ...prev, [id]: decision }));
     const targetItem = pendingItems?.find((item) => item.id === id);
     const resolution = {
@@ -107,16 +107,20 @@ export function useApprovalAndPoolActions({
       ...resolutionPayload,
     };
 
-    void resolveAttentionItem(id, resolution)
-      .then(refreshOperations)
-      .catch((err) => {
-        setResolvedApprovals((prev) => {
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        pushMessage('ops', `处置审批 ${id} 失败: ${formatBridgeError(err)}`);
+    try {
+      await resolveAttentionItem(id, resolution);
+      refreshOperations();
+      return { ok: true };
+    } catch (err) {
+      const error = formatBridgeError(err);
+      setResolvedApprovals((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
       });
+      pushMessage('ops', `处置审批 ${id} 失败: ${error}`);
+      return { ok: false, error };
+    }
   };
 
   const handleChangeRoute = async (

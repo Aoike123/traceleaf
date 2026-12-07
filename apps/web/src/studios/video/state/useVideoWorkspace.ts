@@ -1,6 +1,7 @@
 /**
  * Native Video Studio Workspace Hook:
- * Composes document save queues, canvas undo/redo/graph mutations, and Director bridge sync.
+ * Composes document save queues, pure-reducer canvas actions, scoped conflict recovery,
+ * and Director bridge sync.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
@@ -18,6 +19,9 @@ import {
   compositionLayerToFocusSelection,
   mapNodeKindToFocusKind,
   useDirectorBridgeSync,
+  type CasConflictInfo,
+  type CompositionLoadState,
+  type CompositionLoadStatus,
   type StaleNodeNotice,
 } from './useDirectorBridgeSync.ts';
 import {
@@ -34,8 +38,46 @@ export {
   canvasNodeToFocusSelection,
   compositionLayerToFocusSelection,
   mapNodeKindToFocusKind,
+  type CasConflictInfo,
+  type CompositionLoadState,
+  type CompositionLoadStatus,
   type StaleNodeNotice,
 };
+
+export interface ScopedConflictReloadResult {
+  canvas?: VideoCanvasDocument;
+  composition?: { path: string; doc: CompositionDocument; hash: string };
+}
+
+/**
+ * Pure scoped reload helper (`C-P0-04`): clears ONLY the conflicted target's
+ * pending queue slot and reads ONLY that document from `port`, never touching
+ * unsaved edits in other compositions or canvas documents.
+ */
+export async function reloadSingleConflictedSlot(params: {
+  conflict: Pick<CasConflictInfo, 'target' | 'path'>;
+  saves: WorkspaceSaves;
+  port: Pick<VideoStudioPort, 'readCanvas' | 'readComposition'>;
+  ctx: StudioSessionCtx;
+}): Promise<ScopedConflictReloadResult> {
+  const { conflict, saves, port, ctx } = params;
+  if (conflict.target === 'canvas') {
+    stopSaveTimer(saves.canvas);
+    saves.canvas.pending = undefined;
+    saves.canvas.hash = undefined;
+    const nextCanvas = await port.readCanvas(ctx);
+    return { canvas: nextCanvas };
+  }
+  const targetPath = conflict.path;
+  if (!targetPath) return {};
+  const slot = compositionSaveSlot(saves, targetPath);
+  stopSaveTimer(slot);
+  slot.pending = undefined;
+  slot.hash = undefined;
+  const res = await port.readComposition(ctx, targetPath);
+  slot.hash = res.hash;
+  return { composition: { path: targetPath, doc: res.doc, hash: res.hash } };
+}
 
 export interface UseVideoWorkspaceOptions {
   port: VideoStudioPort;
@@ -56,9 +98,8 @@ export function useVideoWorkspace({
 }: UseVideoWorkspaceOptions) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [casConflict, setCasConflict] = useState<string | null>(null);
+  const [casConflict, setCasConflict] = useState<CasConflictInfo | null>(null);
   const [scan, setScan] = useState<WorkspaceScanResult | null>(null);
-  const [canvas, setCanvas] = useState<VideoCanvasDocument | null>(null);
   const [compositions, setCompositions] = useState<Record<string, CompositionDocument>>({});
   const [dirtyCompositions, setDirtyCompositions] = useState<Record<string, boolean>>({});
   const [compositionNotice, setCompositionNotice] = useState<string | null>(null);
@@ -91,12 +132,19 @@ export function useVideoWorkspace({
       slot.timer = window.setTimeout(() => {
         void flushSave(slot)
           .then(() => {
-            if (mountedSavesRef.current === saves) setCasConflict(null);
+            if (mountedSavesRef.current === saves) {
+              setCasConflict((prev) => (prev?.target === 'canvas' ? null : prev));
+            }
           })
           .catch((err) => {
             if (mountedSavesRef.current === saves) {
               const message = err instanceof Error ? err.message : '保存画布失败';
-              if (isCasConflictError(err)) setCasConflict(`画布版本冲突：${message}`);
+              if (isCasConflictError(err)) {
+                setCasConflict({
+                  target: 'canvas',
+                  message: `画布版本冲突：${message}`,
+                });
+              }
               showToast(message);
             }
           });
@@ -106,7 +154,6 @@ export function useVideoWorkspace({
   );
 
   const canvasActions = useCanvasDocumentActions({
-    setCanvas,
     schedulePersistCanvas,
     selectedNodeIds,
     setSelectedNodeIds,
@@ -114,6 +161,7 @@ export function useVideoWorkspace({
     onFocusSelection,
     showToast,
   });
+  const { canvas, hydrateCanvas, resetHistory, commitCanvas } = canvasActions;
 
   const reloadWorkspace = useCallback(async () => {
     const sequence = ++loadSequenceRef.current;
@@ -126,7 +174,18 @@ export function useVideoWorkspace({
         if (isCurrent()) {
           const message = err instanceof Error ? err.message : String(err);
           setCompositionNotice(message);
-          if (isCasConflictError(err)) setCasConflict(message);
+          if (isCasConflictError(err)) {
+            const conflictedComp = Array.from(saves.compositions.entries()).find(([, s]) => s.pending);
+            setCasConflict(
+              conflictedComp
+                ? {
+                    target: 'composition',
+                    path: conflictedComp[0],
+                    message: `合成「${conflictedComp[0]}」版本冲突：${message}`,
+                  }
+                : { target: 'canvas', message: `画布版本冲突：${message}` },
+            );
+          }
           showToast(message);
         }
       });
@@ -138,8 +197,8 @@ export function useVideoWorkspace({
       const currentCanvas = saves.canvas.pending?.doc ?? nextCanvas;
       if (!saves.canvas.pending) saves.canvas.hash = undefined;
       setScan(nextScan);
-      setCanvas(currentCanvas);
-      canvasActions.resetHistory();
+      hydrateCanvas(currentCanvas);
+      resetHistory();
 
       if (currentCanvas.rootComposition) {
         const path = currentCanvas.rootComposition;
@@ -160,14 +219,104 @@ export function useVideoWorkspace({
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [port, ctx.workspace_id, ctx.root_path, saves, showToast, canvasActions.resetHistory]);
+  }, [ctx, hydrateCanvas, port, resetHistory, saves, showToast]);
 
-  const discardPendingAndReload = useCallback(async () => {
-    saves.canvas.pending = undefined;
-    for (const slot of saves.compositions.values()) slot.pending = undefined;
-    setCasConflict(null);
-    await reloadWorkspace();
-  }, [reloadWorkspace, saves]);
+  const reloadConflictedDocument = useCallback(async () => {
+    if (!casConflict) return;
+    try {
+      const result = await reloadSingleConflictedSlot({
+        conflict: casConflict,
+        saves,
+        port,
+        ctx,
+      });
+      if (mountedSavesRef.current !== saves) return;
+      if (result.canvas) {
+        hydrateCanvas(result.canvas);
+        resetHistory();
+        showToast('已重新加载画布最新版本，其余合成暂存未受影响');
+      } else if (result.composition) {
+        const { path, doc } = result.composition;
+        setCompositions((prev) => ({ ...prev, [path]: doc }));
+        setDirtyCompositions((prev) => ({ ...prev, [path]: false }));
+        setCompositionNotice(`已加载「${path}」最新版本`);
+        showToast(`已加载「${path}」最新版本`);
+      }
+      setCasConflict(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重新加载冲突文档失败');
+    }
+  }, [casConflict, ctx, hydrateCanvas, port, resetHistory, saves, showToast]);
+
+  const compareConflictedDocument = useCallback(async () => {
+    if (!casConflict) return;
+    setCasConflict((prev) => (prev ? { ...prev, comparing: true } : prev));
+    try {
+      if (casConflict.target === 'canvas') {
+        const localDoc = saves.canvas.pending?.doc ?? canvas;
+        const serverDoc = await port.readCanvas(ctx);
+        const localSummary = localDoc
+          ? `本地暂存：${localDoc.nodes.length} 节点 · ${localDoc.edges.length} 连线`
+          : '本地暂存：空';
+        const serverSummary = `磁盘最新：${serverDoc.nodes.length} 节点 · ${serverDoc.edges.length} 连线`;
+        setCasConflict((prev) =>
+          prev && prev.target === 'canvas'
+            ? { ...prev, comparing: false, localSummary, serverSummary }
+            : prev,
+        );
+      } else if (casConflict.path) {
+        const path = casConflict.path;
+        const localDoc = saves.compositions.get(path)?.pending?.doc ?? compositions[path];
+        const serverRes = await port.readComposition(ctx, path);
+        const localSummary = localDoc
+          ? `本地暂存：${localDoc.layers.length} 图层 · ${localDoc.duration.toFixed(1)}s`
+          : '本地暂存：空';
+        const serverSummary = `磁盘最新：${serverRes.doc.layers.length} 图层 · ${serverRes.doc.duration.toFixed(1)}s`;
+        setCasConflict((prev) =>
+          prev && prev.target === 'composition' && prev.path === path
+            ? { ...prev, comparing: false, localSummary, serverSummary }
+            : prev,
+        );
+      }
+    } catch (err) {
+      setCasConflict((prev) => (prev ? { ...prev, comparing: false } : prev));
+      showToast(err instanceof Error ? err.message : '对比最新版本失败');
+    }
+  }, [canvas, casConflict, compositions, ctx, port, saves, showToast]);
+
+  const saveConflictedCopy = useCallback(async () => {
+    if (!casConflict) return;
+    const stamp = Date.now().toString(36);
+    try {
+      if (casConflict.target === 'composition' && casConflict.path) {
+        const srcPath = casConflict.path;
+        const localDoc = saves.compositions.get(srcPath)?.pending?.doc ?? compositions[srcPath];
+        if (!localDoc) return;
+        const base = srcPath.replace(/\.composition\.json$/i, '');
+        const copyPath = `${base}.conflict-${stamp}.composition.json`;
+        await port.saveComposition(ctx, copyPath, {
+          ...localDoc,
+          id: `${localDoc.id}_copy_${stamp}`,
+          name: `${localDoc.name}（冲突副本）`,
+        });
+        setCompositions((prev) => ({ ...prev, [copyPath]: localDoc }));
+        showToast(`已将本地编辑另存为副本：${copyPath}`);
+      } else if (casConflict.target === 'canvas') {
+        const localDoc = saves.canvas.pending?.doc ?? canvas;
+        if (!localDoc) return;
+        const copyPath = `canvas.conflict-${stamp}.json`;
+        await port.writeFile(ctx, {
+          path: copyPath,
+          text: JSON.stringify(localDoc, null, 2),
+          create_if_missing: true,
+        });
+        showToast(`已将本地画布另存为副本：${copyPath}`);
+      }
+      await reloadConflictedDocument();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '另存冲突副本失败');
+    }
+  }, [canvas, casConflict, compositions, ctx, port, reloadConflictedDocument, saves, showToast]);
 
   useEffect(() => {
     mountedSavesRef.current = saves;
@@ -223,7 +372,7 @@ export function useVideoWorkspace({
     setDirtyCompositions,
     setCompositionNotice,
     setCasConflict,
-    commitCanvas: canvasActions.commitCanvas,
+    commitCanvas,
     focusedSelection,
     pendingInspectorPatch,
     onFocusSelection,
@@ -235,9 +384,10 @@ export function useVideoWorkspace({
     loading,
     error,
     casConflict,
-    discardPendingAndReload,
+    reloadConflictedDocument,
+    compareConflictedDocument,
+    saveConflictedCopy,
     scan,
-    canvas,
     compositions,
     dirtyCompositions,
     compositionNotice,

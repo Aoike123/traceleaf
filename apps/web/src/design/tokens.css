@@ -12,22 +12,22 @@
   --surface-monitor: #090a0d;
   --monitor-pure: #000000;
   --surface: #0b0c0e;
-  --surface-left: #111317;
+  --surface-left: #101318;
   --surface-center: #0b0c0e;
-  --surface-right: #111317;
-  --surface-panel: #13161b;
-  --surface-strip: #171a21;
-  --surface-card: #181c23;
-  --surface-card-top: #20252e;
-  --surface-card-bot: #171b22;
-  --surface-raise: #222731;
-  --transport-bg: #242933;
+  --surface-right: #101318;
+  --surface-panel: #141820;
+  --surface-strip: #191e28;
+  --surface-card: #1c222d;
+  --surface-card-top: #242b38;
+  --surface-card-bot: #1a202a;
+  --surface-raise: #28303f;
+  --transport-bg: #2a3242;
 
   /* ---- Ink & Rules ---- */
-  --fg: #eceeeb;
-  --dim: #b0b8c4;
-  --muted: #8e97a6;
-  --disabled: #6e7785;
+  --fg: #eef0ed;
+  --dim: #b6bfcc;
+  --muted: #939dad;
+  --disabled: #737d8c;
   --line: rgba(255, 255, 255, 0.09);
   --line-soft: rgba(255, 255, 255, 0.06);
   --raise: rgba(255, 255, 255, 0.05);
@@ -99,11 +99,11 @@
     -apple-system, sans-serif;
   --mono: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, Consolas, monospace;
 
-  --fs-hero: 24px;
-  --fs-title: 16px;
-  --fs-panel: 14px;
-  --fs-body: 13.5px;
-  --fs-ui: 13px;
+  --fs-hero: 22px;
+  --fs-title: 15px;
+  --fs-panel: 13.5px;
+  --fs-body: 13px;
+  --fs-ui: 12.5px;
   --fs-sub: 12px;
   --fs-micro: 11px;
 

@@ -38,7 +38,11 @@ import {
 export interface ComposerQueueItem {
   id: string;
   text: string;
+  status?: 'queued' | 'dispatching' | 'failed';
+  error?: string;
 }
+
+export type ComposerSendResult = void | boolean | { ok: boolean; error?: string };
 
 export interface ComposerProps {
   placeholder: string;
@@ -48,7 +52,7 @@ export interface ComposerProps {
   effort: string;
   modelOptions?: string[];
   effortOptions?: string[];
-  onSend: (text: string) => void | Promise<boolean>;
+  onSend: (text: string) => ComposerSendResult | Promise<ComposerSendResult>;
   sendDisabled?: boolean;
   boundRouteLabel?: string;
   browserTrigger?: ReactNode;
@@ -56,6 +60,7 @@ export interface ComposerProps {
   threadId?: string | null;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
+  onRetryQueueHead?: () => void;
   onChangeModel: (value: string) => void;
   onChangeEffort: (value: string) => void;
 }
@@ -101,6 +106,7 @@ export function Composer({
   threadId: threadIdProp,
   onAddQueue,
   onRemoveQueue,
+  onRetryQueueHead,
   onChangeModel,
   onChangeEffort,
 }: ComposerProps) {
@@ -232,9 +238,14 @@ export function Composer({
     setSending(true);
     setSendError('');
     try {
-      const accepted = await onSend(trimmed);
-      if (accepted === false) {
-        setSendError('指令未能送达，草稿已保留');
+      const result = await onSend(trimmed);
+      const ok = typeof result === 'object' && result !== null ? result.ok : result !== false;
+      if (!ok) {
+        const errorText =
+          typeof result === 'object' && result !== null && result.error
+            ? result.error
+            : '指令未能送达，草稿已保留';
+        setSendError(errorText);
       } else {
         setText((draft) => (draft.trim() === trimmed ? '' : draft));
       }
@@ -445,8 +456,16 @@ export function Composer({
         <div className="composer-queue">
           <div className="composer-queue-banner">
             <span>
-              <i className="sdot is-ok" aria-hidden="true" style={{ marginRight: 6 }} />
-              顺序待办队列（当前轮结束后逐条发送，共 {queue.length} 条）
+              <i
+                className={`sdot ${queue[0]?.status === 'failed' ? 'is-crit' : 'is-ok'}`}
+                aria-hidden="true"
+                style={{ marginRight: 6 }}
+              />
+              {queue[0]?.status === 'failed'
+                ? `队首发送失败（保留在队首，共 ${queue.length} 条）`
+                : queue[0]?.status === 'dispatching'
+                  ? `正在派发队首待办（共 ${queue.length} 条）`
+                  : `顺序待办队列（当前轮结束后逐条发送，共 ${queue.length} 条）`}
             </span>
           </div>
           {queue.map((item, idx) => (
@@ -456,7 +475,21 @@ export function Composer({
               </span>
               <span className="ellipsis" style={{ flex: 1 }}>
                 {item.text}
+                {idx === 0 && item.status === 'failed' && item.error && (
+                  <span style={{ color: 'var(--crit-soft)', marginLeft: 8 }}>
+                    · {item.error}
+                  </span>
+                )}
               </span>
+              {idx === 0 && item.status === 'failed' && onRetryQueueHead && (
+                <button
+                  type="button"
+                  className="btn-inst is-compact"
+                  onClick={onRetryQueueHead}
+                >
+                  重试
+                </button>
+              )}
               <button
                 type="button"
                 className="icon-btn"

@@ -83,6 +83,7 @@ export interface UseWorkbenchActionsParams {
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
+  onThreadCreatedMigrateQueue?: (fromScopeKey: string, threadId: string) => void;
   setOpsLog: Dispatch<SetStateAction<string[]>>;
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }

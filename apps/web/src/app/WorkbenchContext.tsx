@@ -30,6 +30,13 @@ import {
   useVideoWorkspace,
   type VideoWorkspaceContextValue,
 } from './contexts/VideoWorkspaceContext.tsx';
+import {
+  ThreadMessagesProvider,
+  useScopedAssistantMessages,
+  useScopedCodeMessages,
+  useThreadMessagesActions,
+  useThreadMessagesMap,
+} from './contexts/ThreadMessagesContext.tsx';
 
 export type {
   KernelSessionContextValue,
@@ -45,7 +52,11 @@ export {
   useOptionalOperationsCatalog,
   useOptionalShellNavigation,
   useOptionalVideoWorkspace,
+  useScopedAssistantMessages,
+  useScopedCodeMessages,
   useShellNavigation,
+  useThreadMessagesActions,
+  useThreadMessagesMap,
   useVideoWorkspace,
 };
 
@@ -86,9 +97,11 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     <ShellNavigationProvider>
       <OperationsCatalogProvider>
         <VideoWorkspaceProvider>
-          <KernelSessionProvider>
-            <WorkbenchFacadeProvider>{children}</WorkbenchFacadeProvider>
-          </KernelSessionProvider>
+          <ThreadMessagesProvider>
+            <KernelSessionProvider>
+              <WorkbenchFacadeProvider>{children}</WorkbenchFacadeProvider>
+            </KernelSessionProvider>
+          </ThreadMessagesProvider>
         </VideoWorkspaceProvider>
       </OperationsCatalogProvider>
     </ShellNavigationProvider>

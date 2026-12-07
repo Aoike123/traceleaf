@@ -1,4 +1,11 @@
-import { useCallback, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useReducer,
+  useRef,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 import type {
   CanvasComment,
   CanvasEdge,
@@ -16,8 +23,91 @@ import { canvasNodeToFocusSelection } from './useDirectorBridgeSync.ts';
 
 const MAX_UNDO = 40;
 
+export interface CanvasReducerState {
+  doc: VideoCanvasDocument | null;
+  undoStack: VideoCanvasDocument[];
+  redoStack: VideoCanvasDocument[];
+  persistSeq: number;
+  persistDoc: VideoCanvasDocument | null;
+}
+
+export const INITIAL_CANVAS_STATE: CanvasReducerState = {
+  doc: null,
+  undoStack: [],
+  redoStack: [],
+  persistSeq: 0,
+  persistDoc: null,
+};
+
+export type CanvasReducerAction =
+  | { type: 'HYDRATE'; doc: VideoCanvasDocument | null }
+  | { type: 'RESET_HISTORY' }
+  | {
+      type: 'COMMIT';
+      updater: (prev: VideoCanvasDocument) => VideoCanvasDocument;
+      recordUndo: boolean;
+      persist: boolean;
+    }
+  | { type: 'UNDO' }
+  | { type: 'REDO' };
+
+export function canvasDocumentReducer(
+  state: CanvasReducerState,
+  action: CanvasReducerAction,
+): CanvasReducerState {
+  switch (action.type) {
+    case 'HYDRATE':
+      return {
+        ...state,
+        doc: action.doc,
+      };
+    case 'RESET_HISTORY':
+      if (state.undoStack.length === 0 && state.redoStack.length === 0) return state;
+      return {
+        ...state,
+        undoStack: [],
+        redoStack: [],
+      };
+    case 'COMMIT': {
+      if (!state.doc) return state;
+      const next = action.updater(state.doc);
+      if (next === state.doc) return state;
+      return {
+        doc: next,
+        undoStack: action.recordUndo
+          ? [...state.undoStack.slice(-(MAX_UNDO - 1)), state.doc]
+          : state.undoStack,
+        redoStack: action.recordUndo ? [] : state.redoStack,
+        persistSeq: action.persist ? state.persistSeq + 1 : state.persistSeq,
+        persistDoc: action.persist ? next : state.persistDoc,
+      };
+    }
+    case 'UNDO': {
+      if (state.undoStack.length === 0 || !state.doc) return state;
+      const prevDoc = state.undoStack[state.undoStack.length - 1]!;
+      return {
+        doc: prevDoc,
+        undoStack: state.undoStack.slice(0, -1),
+        redoStack: [...state.redoStack, state.doc],
+        persistSeq: state.persistSeq + 1,
+        persistDoc: prevDoc,
+      };
+    }
+    case 'REDO': {
+      if (state.redoStack.length === 0 || !state.doc) return state;
+      const nextDoc = state.redoStack[state.redoStack.length - 1]!;
+      return {
+        doc: nextDoc,
+        undoStack: [...state.undoStack, state.doc],
+        redoStack: state.redoStack.slice(0, -1),
+        persistSeq: state.persistSeq + 1,
+        persistDoc: nextDoc,
+      };
+    }
+  }
+}
+
 export interface UseCanvasDocumentActionsParams {
-  setCanvas: Dispatch<SetStateAction<VideoCanvasDocument | null>>;
   schedulePersistCanvas: (doc: VideoCanvasDocument) => void;
   selectedNodeIds: string[];
   setSelectedNodeIds: Dispatch<SetStateAction<string[]>>;
@@ -27,7 +117,6 @@ export interface UseCanvasDocumentActionsParams {
 }
 
 export function useCanvasDocumentActions({
-  setCanvas,
   schedulePersistCanvas,
   selectedNodeIds,
   setSelectedNodeIds,
@@ -35,16 +124,24 @@ export function useCanvasDocumentActions({
   onFocusSelection,
   showToast,
 }: UseCanvasDocumentActionsParams) {
-  const undoStackRef = useRef<VideoCanvasDocument[]>([]);
-  const redoStackRef = useRef<VideoCanvasDocument[]>([]);
-  const [undoCount, setUndoCount] = useState(0);
-  const [redoCount, setRedoCount] = useState(0);
+  const [state, dispatch] = useReducer(canvasDocumentReducer, INITIAL_CANVAS_STATE);
+  const countsRef = useRef({ undo: 0, redo: 0 });
+  countsRef.current = { undo: state.undoStack.length, redo: state.redoStack.length };
+  const lastScheduledSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (state.persistSeq > lastScheduledSeqRef.current && state.persistDoc) {
+      lastScheduledSeqRef.current = state.persistSeq;
+      schedulePersistCanvas(state.persistDoc);
+    }
+  }, [state.persistSeq, state.persistDoc, schedulePersistCanvas]);
+
+  const hydrateCanvas = useCallback((doc: VideoCanvasDocument | null) => {
+    dispatch({ type: 'HYDRATE', doc });
+  }, []);
 
   const resetHistory = useCallback(() => {
-    undoStackRef.current = [];
-    redoStackRef.current = [];
-    setUndoCount(0);
-    setRedoCount(0);
+    dispatch({ type: 'RESET_HISTORY' });
   }, []);
 
   const commitCanvas = useCallback(
@@ -53,52 +150,24 @@ export function useCanvasDocumentActions({
       options: { recordUndo?: boolean; persist?: boolean } = {},
     ) => {
       const { recordUndo = true, persist = true } = options;
-      setCanvas((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        if (next === prev) return prev;
-        if (recordUndo) {
-          undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO - 1)), prev];
-          redoStackRef.current = [];
-          setUndoCount(undoStackRef.current.length);
-          setRedoCount(0);
-        }
-        if (persist) {
-          schedulePersistCanvas(next);
-        }
-        return next;
-      });
+      dispatch({ type: 'COMMIT', updater, recordUndo, persist });
     },
-    [schedulePersistCanvas, setCanvas],
+    [],
   );
 
   const undo = useCallback(() => {
-    const prevDoc = undoStackRef.current.pop();
-    if (!prevDoc) return false;
-    setCanvas((current) => {
-      if (current) redoStackRef.current.push(current);
-      schedulePersistCanvas(prevDoc);
-      return prevDoc;
-    });
-    setUndoCount(undoStackRef.current.length);
-    setRedoCount(redoStackRef.current.length);
+    if (countsRef.current.undo === 0) return false;
+    dispatch({ type: 'UNDO' });
     showToast('已撤销上一步画布操作');
     return true;
-  }, [schedulePersistCanvas, setCanvas, showToast]);
+  }, [showToast]);
 
   const redo = useCallback(() => {
-    const nextDoc = redoStackRef.current.pop();
-    if (!nextDoc) return false;
-    setCanvas((current) => {
-      if (current) undoStackRef.current.push(current);
-      schedulePersistCanvas(nextDoc);
-      return nextDoc;
-    });
-    setUndoCount(undoStackRef.current.length);
-    setRedoCount(redoStackRef.current.length);
+    if (countsRef.current.redo === 0) return false;
+    dispatch({ type: 'REDO' });
     showToast('已重做画布操作');
     return true;
-  }, [schedulePersistCanvas, setCanvas, showToast]);
+  }, [showToast]);
 
   const updateViewport = useCallback(
     (vp: VideoCanvasViewport) => {
@@ -358,8 +427,10 @@ export function useCanvasDocumentActions({
   );
 
   return {
-    undoCount,
-    redoCount,
+    canvas: state.doc,
+    hydrateCanvas,
+    undoCount: state.undoStack.length,
+    redoCount: state.redoStack.length,
     resetHistory,
     commitCanvas,
     undo,

@@ -20,6 +20,7 @@ import type { VideoFocusSelection, VideoModeTab } from '../../contracts/video-st
 import type { BrowserMode } from '../../lib/bridge.ts';
 import { DEFAULT_VIDEO_MODE } from '../../lib/studio-options.ts';
 import type { ComposerQueueItem } from '../../shell/Composer.tsx';
+import { readVideoCreationDefaults } from '../../studios/video/ports/videoPortShared.ts';
 
 export const DEFAULT_VIDEO_WORKFLOW: WorkflowRecord = {
   workspace_id: 'ws_vid_mv',
@@ -88,11 +89,14 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
     null,
   );
   const [videoWorkflow, setVideoWorkflow] = useState<WorkflowRecord | null>(null);
-  const [inspectorParams, setInspectorParams] = useState<Record<string, string>>({
-    resolution: '1920 × 1080',
-    fps: '30 fps',
-    duration: '00:00.0',
-    audio: '48 kHz 双声道',
+  const [inspectorParams, setInspectorParams] = useState<Record<string, string>>(() => {
+    const defaults = readVideoCreationDefaults();
+    return {
+      resolution: defaults.resolutionLabel,
+      fps: defaults.fpsLabel,
+      duration: '00:00.0',
+      audio: '48 kHz 双声道',
+    };
   });
   const [assistantQueue, setAssistantQueue] = useState<ComposerQueueItem[]>([]);
   const [browserState, setBrowserState] = useState<BrowserMode>('paused_handoff');

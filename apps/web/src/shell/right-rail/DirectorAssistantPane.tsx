@@ -5,35 +5,44 @@
  * - Uses unified `Composer` (ComboHub / Engine Track & Model / Effort quick switches).
  */
 import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import type { AssistantFocusMode } from '../../app/hooks/threadStreamingReducer.ts';
 import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
 import type {
   ThreadRecord,
   WorkflowRecord,
 } from '../../contracts/os.ts';
 import type { VideoFocusSelection } from '../../contracts/video-studio.ts';
+import { filterScopedPendingAttentions } from '../../lib/bridge/attention-cards.ts';
 import { humanizeNodeKind, humanizePhase } from '../../lib/humanize.ts';
 import { ASSISTANT_SUGGESTION_TEMPLATES } from '../../lib/studio-options.ts';
 import { sliceWorkedTail } from '../../studios/code/CodeConversationStream.tsx';
 import { Composer, type ComposerQueueItem } from '../Composer.tsx';
 import { ChevronIcon, CloseIcon, ExternalIcon } from '../Icons.tsx';
+import { InlineAttentionCards } from '../InlineAttentionCards.tsx';
 import type { AssistantMessage } from './formatters.ts';
 
 export interface AssistantPaneProps {
   selection: VideoFocusSelection | null;
   projectLabel: string;
+  workspaceId?: string;
   activeThread?: ThreadRecord | null;
   workflow?: WorkflowRecord | null;
   suggestions?: readonly string[];
   messages: AssistantMessage[];
   queue: ComposerQueueItem[];
-  onSend: (text: string) => Promise<boolean> | void;
-  onSteerTurn?: (text: string) => Promise<boolean>;
+  onSend: (
+    text: string,
+    focus?: VideoFocusSelection | null,
+    focusMode?: AssistantFocusMode,
+  ) => Promise<boolean> | void;
+  onSteerTurn?: (text: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelTurn?: () => Promise<void>;
   onForkThread?: (fromNodeId: string, title?: string) => Promise<void> | void;
   onApprovePhaseGate?: (nextPhase: string) => Promise<void> | void;
   onClearFocus?: () => void;
   onSuggestion: (text: string) => void;
   onRemoveQueue: (id: string) => void;
+  onRetryQueueHead?: () => void;
   onClearMessages: () => void;
   onOpenEngines?: () => void;
 }
@@ -41,6 +50,7 @@ export interface AssistantPaneProps {
 export function AssistantPane({
   selection,
   projectLabel,
+  workspaceId,
   activeThread,
   workflow,
   suggestions = ASSISTANT_SUGGESTION_TEMPLATES,
@@ -54,6 +64,7 @@ export function AssistantPane({
   onClearFocus,
   onSuggestion,
   onRemoveQueue,
+  onRetryQueueHead,
   onClearMessages,
   onOpenEngines,
 }: AssistantPaneProps) {
@@ -97,17 +108,17 @@ export function AssistantPane({
     activeThread?.status === 'running' || messages.some((m) => m.streaming);
   const effectiveSelection = excludeFocus ? null : selection;
 
-  const inlineAttentions = useMemo(() => {
-    if (!wb?.pendingItems) return [];
-    return wb.pendingItems.filter(
-      (item) =>
-        item.status === 'pending' &&
-        !wb.resolvedApprovals[item.id] &&
-        (item.studio_id === 'video' ||
-          item.kind === 'ambiguous_alert' ||
-          (activeThread?.id && item.thread_id === activeThread.id)),
-    );
-  }, [activeThread?.id, wb?.pendingItems, wb?.resolvedApprovals]);
+  const inlineAttentions = useMemo(
+    () =>
+      filterScopedPendingAttentions({
+        pendingItems: wb?.pendingItems,
+        resolvedApprovals: wb?.resolvedApprovals ?? {},
+        studioId: 'video',
+        workspaceId: workspaceId ?? workflow?.workspace_id ?? activeThread?.workspace_id,
+        threadId: activeThread?.id ?? null,
+      }),
+    [activeThread?.id, activeThread?.workspace_id, wb?.pendingItems, wb?.resolvedApprovals, workflow?.workspace_id, workspaceId],
+  );
 
   const nextGate = useMemo(() => {
     if (!workflow) return null;
@@ -155,58 +166,11 @@ export function AssistantPane({
         </div>
       </div>
 
-      {inlineAttentions.map((item) => (
-        <div
-          key={item.id}
-          role="alert"
-          className={`inline-attention-card ${
-            item.kind === 'ambiguous_alert' ? 'is-ambiguous' : ''
-          }`}
-        >
-          <div className="inline-attention-head">
-            <span
-              className={`sdot ${item.kind === 'ambiguous_alert' ? 'is-crit' : 'is-warn'}`}
-              aria-hidden="true"
-            />
-            <strong>
-              {typeof item.payload_json?.title === 'string' && item.payload_json.title
-                ? item.payload_json.title
-                : item.kind === 'ambiguous_alert'
-                  ? '待核实（已阻断自动重试）'
-                  : '待人工确认'}
-            </strong>
-          </div>
-          <p className="dim" style={{ fontSize: 11.5, margin: '4px 0 8px' }}>
-            {item.summary}
-          </p>
-          <div className="action-row">
-            <button
-              type="button"
-              className="btn-ink is-compact"
-              onClick={() =>
-                wb?.actions.handleResolveApproval(item.id, '已确认放行继续', {
-                  approved: true,
-                  verified: true,
-                })
-              }
-            >
-              {item.kind === 'ambiguous_alert' ? '确认已核实并解除锁定' : '确认继续'}
-            </button>
-            <button
-              type="button"
-              className="btn-ghost is-compact"
-              onClick={() =>
-                wb?.actions.handleResolveApproval(item.id, '已拒绝取消', {
-                  approved: false,
-                  verified: false,
-                })
-              }
-            >
-              {item.kind === 'ambiguous_alert' ? '确认未生效' : '取消'}
-            </button>
-          </div>
-        </div>
-      ))}
+      <InlineAttentionCards
+        items={inlineAttentions}
+        onResolve={wb?.actions.handleResolveApproval}
+        compactText
+      />
 
       {/* DirectorDock: non-destructive context attach / exclude */}
       <div className={`assistant-ctx${effectiveSelection ? ' is-focused' : ''}`}>
@@ -434,11 +398,16 @@ export function AssistantPane({
           modelOptions={wb?.availableModels}
           effortOptions={wb?.effortOptions}
           onSend={async (text) => {
-            const ok = await (isThreadRunning && onSteerTurn ? onSteerTurn(text) : onSend(text));
+            if (isThreadRunning && onSteerTurn) {
+              return onSteerTurn(text);
+            }
+            const focusMode: AssistantFocusMode = excludeFocus ? 'explicitNone' : 'inherit';
+            const ok = await onSend(text, excludeFocus ? null : selection, focusMode);
             return ok !== false;
           }}
           onAddQueue={onSuggestion}
           onRemoveQueue={onRemoveQueue}
+          onRetryQueueHead={onRetryQueueHead}
           onChangeModel={(val) => wb?.setModel(val)}
           onChangeEffort={(val) => wb?.setEffort(val)}
         />

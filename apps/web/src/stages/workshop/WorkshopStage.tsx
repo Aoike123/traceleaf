@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useOptionalKernelSession } from '../../app/contexts/KernelSessionContext.tsx';
 import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
 import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
 import type { MethodVersion, RolloutAction, UnifiedMethod, VideoProjectEntry } from '../../contracts/os.ts';
-import { detectBridgeMode } from '../../lib/bridge/core.ts';
+import { detectBridgeMode, resolveAttentionItem } from '../../lib/bridge/core.ts';
 import {
   bindProjectMethod,
   deleteUnifiedMethod,
@@ -47,6 +48,7 @@ function mergeMethods(methods: UnifiedMethod[], changes: MethodChanges, connecte
 export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, onChange }: WorkshopStageProps) {
   const { kernelConnected } = detectBridgeMode();
   const ops = useOptionalOperationsCatalog();
+  const session = useOptionalKernelSession();
   const registeredStudios = useStudioDescriptors();
   const studioDescriptors = ops?.studioDescriptors;
   const moduleFilters = useMemo(
@@ -90,6 +92,35 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
     : activeProject?.workspaceId || activeProject?.id || workspaceOptions[0]?.value || '';
   const currentBinding = binding?.workspace_id === workspaceId ? binding : null;
   const boundMethod = catalog.find((method) => method.id === currentBinding?.method_id);
+
+  const pendingVersionAttention = useMemo(() => {
+    if (!selected?.pending_change || !ops?.pendingItems) return null;
+    return (
+      ops.pendingItems.find(
+        (item) =>
+          item.status === 'pending' &&
+          !ops.resolvedApprovals[item.id] &&
+          item.payload_json?.gate === 'sop' &&
+          item.payload_json?.method_id === selected.id,
+      ) ?? null
+    );
+  }, [ops?.pendingItems, ops?.resolvedApprovals, selected]);
+
+  const boundComboHubs = useMemo(() => {
+    if (!selected || !ops) return [];
+    const hubById = new Map(ops.comboHubs.map((h) => [h.id, h]));
+    return [...ops.methodComboBindings]
+      .filter((b) => b.method_id === selected.id)
+      .sort((a, b) => {
+        if (a.is_recommended !== b.is_recommended) return a.is_recommended ? -1 : 1;
+        return a.sort_order - b.sort_order;
+      })
+      .map((b, idx) => ({
+        binding: b,
+        hub: hubById.get(b.combo_hub_id) ?? null,
+        rank: idx + 1,
+      }));
+  }, [ops, selected]);
 
   useEffect(() => {
     if (!kernelConnected) return;
@@ -197,6 +228,30 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
     await requestMethodChange(method.id, action, number);
     return '版本变更已提交审批';
   });
+
+  const approvePendingChange = (approved: boolean) =>
+    mutate(async () => {
+      if (!pendingVersionAttention) {
+        throw new Error('未找到对应的待审批队列记录');
+      }
+      const decision = approved ? '已批准做法版本变更' : '已驳回做法版本变更';
+      const payload = { approved, gate: 'sop' };
+      if (session?.actions.handleResolveApproval) {
+        const res = await session.actions.handleResolveApproval(
+          pendingVersionAttention.id,
+          decision,
+          payload,
+        );
+        if (!res.ok) throw new Error(res.error || '审批提交失败');
+      } else {
+        await resolveAttentionItem(pendingVersionAttention.id, {
+          ...payload,
+          decision,
+          verified: true,
+        });
+      }
+      return approved ? '已批准该版本变更生效' : '已驳回该版本变更申请';
+    });
 
   return (
     <section className="space-view workshop-shell" data-testid="workshop-stage">
@@ -350,9 +405,82 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                     )}
                   </div>
                   {selected.canary && <small className="dim">第 {selected.canary.version} 版试运行中，剩余 {selected.canary.remaining} 次</small>}
-                  {selected.pending_change && <small className="dim">第 {selected.pending_change.version} 版的变更待审批</small>}
+                  {selected.pending_change && (
+                    <div className="inline-attention-card" style={{ marginTop: 8 }}>
+                      <div className="inline-attention-head">
+                        <span className="sdot is-warn" aria-hidden="true" />
+                        <strong>
+                          第 {selected.pending_change.version} 版
+                          {selected.pending_change.action === 'rollback' ? '回退' : '试运行'}变更待审批
+                        </strong>
+                      </div>
+                      {pendingVersionAttention ? (
+                        <div className="action-row" style={{ marginTop: 8 }}>
+                          <button
+                            type="button"
+                            className="btn-ink is-compact"
+                            disabled={busy}
+                            onClick={() => void approvePendingChange(true)}
+                          >
+                            批准{selected.pending_change.action === 'rollback' ? '回退' : '试运行'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost is-compact"
+                            disabled={busy}
+                            onClick={() => void approvePendingChange(false)}
+                          >
+                            驳回申请
+                          </button>
+                        </div>
+                      ) : (
+                        <small className="dim" style={{ display: 'block', marginTop: 4 }}>
+                          已提交至待审批队列，等待审批记录同步。
+                        </small>
+                      )}
+                    </div>
+                  )}
                 </section>
                 {methodSummary(version) && <p className="workshop-summary">{methodSummary(version)}</p>}
+                <section className="workshop-reader-section">
+                  <h3>关联模型组合 Hub（推荐 / 备选 / 生效顺位）</h3>
+                  {boundComboHubs.length > 0 ? (
+                    <ul className="workshop-gates">
+                      {boundComboHubs.map(({ binding: b, hub, rank }) => (
+                        <li key={`${b.method_id}:${b.combo_hub_id}`}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <span className="status-chip num">生效顺位 #{rank}</span>
+                            <span className="attribution-pill">
+                              {b.is_recommended ? '推荐' : '备选'}
+                            </span>
+                            <strong>{hub?.name ?? b.combo_hub_id}</strong>
+                          </span>
+                          {session?.actions.handleLinkMethodComboHub && (
+                            <button
+                              type="button"
+                              className="btn-ghost is-compact"
+                              disabled={busy}
+                              onClick={() =>
+                                void mutate(async () => {
+                                  await session.actions.handleLinkMethodComboHub(
+                                    selected.id,
+                                    b.combo_hub_id,
+                                    { isRecommended: !b.is_recommended, sortOrder: b.sort_order },
+                                  );
+                                  return b.is_recommended ? '已设为备选组合' : '已设为推荐组合';
+                                })
+                              }
+                            >
+                              {b.is_recommended ? '转为备选' : '设为推荐'}
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="dim">当前做法尚未绑定模型组合 Hub，将按员工默认或全局角色路由执行。</p>
+                  )}
+                </section>
                 <section className="workshop-reader-section">
                   <h3>步骤链</h3>
                   {version?.steps.length ? <PlaybookSteps version={version} /> : <p className="dim">此版本暂无步骤。</p>}

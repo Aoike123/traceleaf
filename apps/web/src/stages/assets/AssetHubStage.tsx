@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useEscapeLayer } from '../../app/contexts/ShellNavigationContext.tsx';
 import type { VideoProjectEntry } from '../../contracts/os.ts';
 import { detectBridgeMode } from '../../lib/bridge/core.ts';
 import {
@@ -54,8 +56,17 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   const [loadError, setLoadError] = useState('');
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState<GlobalAssetRecord | null>(null);
+  const [permanentDeleteError, setPermanentDeleteError] = useState('');
   const [cardMenu, setCardMenu] = useState<{ x: number; y: number; asset: GlobalAssetRecord } | null>(null);
   const inTrash = tab === 'trash';
+
+  useEscapeLayer(2, Boolean(confirmPermanentDelete), () => {
+    if (busy) return true;
+    setConfirmPermanentDelete(null);
+    setPermanentDeleteError('');
+    return true;
+  });
 
   useEffect(() => {
     if (!cardMenu) return;
@@ -112,20 +123,39 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     }
   }
 
-  async function changeTrash(asset: GlobalAssetRecord, permanent = false) {
+  async function changeTrash(asset: GlobalAssetRecord, permanent = false): Promise<boolean> {
     const wasTrashed = asset.trashed;
     setBusy(true);
     setMessage(null);
+    if (permanent) setPermanentDeleteError('');
     try {
       if (wasTrashed && !permanent) await restoreGlobalAsset(asset.id);
       else await trashGlobalAsset(asset.id, permanent);
       setRecords((current) => current.filter((item) => item.id !== asset.id));
-      setSelectedId(null);
+      setSelectedId((prev) => (prev === asset.id ? null : prev));
       setMessage({ text: permanent ? '已彻底删除资产' : wasTrashed ? '资产已恢复' : '资产已移入回收站' });
+      return true;
     } catch (error) {
-      setMessage({ text: String(error), error: true });
+      const errText = error instanceof Error ? error.message : String(error);
+      if (permanent) setPermanentDeleteError(errText);
+      else setMessage({ text: errText, error: true });
+      return false;
     } finally {
       setBusy(false);
+    }
+  }
+
+  function requestPermanentDelete(asset: GlobalAssetRecord) {
+    setPermanentDeleteError('');
+    setConfirmPermanentDelete(asset);
+  }
+
+  async function confirmSinglePermanentDelete() {
+    if (!confirmPermanentDelete || busy) return;
+    const ok = await changeTrash(confirmPermanentDelete, true);
+    if (ok) {
+      setConfirmPermanentDelete(null);
+      setPermanentDeleteError('');
     }
   }
 
@@ -362,6 +392,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 busy={busy}
                 onEdit={() => setEditing(true)}
                 onChangeTrash={() => void changeTrash(selected)}
+                onPermanentDelete={() => requestPermanentDelete(selected)}
                 onApply={(workspaceId) => void apply(selected, workspaceId)}
               />
             )}
@@ -426,13 +457,82 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               onClick={() => {
                 const target = cardMenu.asset;
                 setCardMenu(null);
-                void changeTrash(target, true);
+                requestPermanentDelete(target);
               }}
             >
               彻底删除
             </button>
           )}
         </div>
+      )}
+      {confirmPermanentDelete && typeof document !== 'undefined' && createPortal(
+        <div
+          className="vw-modal-scrim"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busy) {
+              setConfirmPermanentDelete(null);
+              setPermanentDeleteError('');
+            }
+          }}
+        >
+          <div
+            className="vw-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="asset-perm-del-title"
+            style={{ width: 'min(440px, calc(100vw - 32px))', padding: 18 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <strong id="asset-perm-del-title">确认彻底删除资产</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭确认窗口"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmPermanentDelete(null);
+                  setPermanentDeleteError('');
+                }}
+              >
+                <CloseIcon />
+              </button>
+            </div>
+            <p className="dim" style={{ margin: '10px 0 6px', fontSize: 13 }}>
+              即将永久删除资产「<strong style={{ color: 'var(--fg)' }}>{confirmPermanentDelete.title}</strong>」。
+            </p>
+            <p className="dim" style={{ margin: '0 0 12px', fontSize: 12 }}>
+              此操作不可撤销，将从全局资产库与本地存储索引中永久清除；已复制到各视频项目目录的独立素材文件不受影响。
+            </p>
+            {permanentDeleteError && (
+              <div className="error-banner" role="alert" style={{ marginBottom: 12 }}>
+                <span>{permanentDeleteError}</span>
+              </div>
+            )}
+            <div className="action-row" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmPermanentDelete(null);
+                  setPermanentDeleteError('');
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={busy}
+                onClick={() => void confirmSinglePermanentDelete()}
+              >
+                {busy ? '正在彻底删除…' : '确认彻底删除'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
       )}
     </section>
   );

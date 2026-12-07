@@ -32,9 +32,10 @@ export interface CodeLaunchBarProps {
   modelOptions: string[];
   effortOptions: string[];
   onSend: (text: string) => Promise<boolean>;
-  onSteerTurn?: (text: string) => Promise<void>;
+  onSteerTurn?: (text: string) => Promise<{ ok: boolean; error?: string }>;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
+  onRetryQueueHead?: () => void;
   onChangeModel: (v: string) => void;
   onChangeEffort: (v: string) => void;
   browserTrigger: ReactNode;
@@ -65,6 +66,7 @@ export function CodeLaunchBar({
   onSteerTurn,
   onAddQueue,
   onRemoveQueue,
+  onRetryQueueHead,
   onChangeModel,
   onChangeEffort,
   browserTrigger,
@@ -159,14 +161,12 @@ export function CodeLaunchBar({
             mode === 'method'
               ? onLaunch
               : activeThread?.status === 'running' && onSteerTurn
-                ? async (text) => {
-                    await onSteerTurn(text);
-                    return true;
-                  }
+                ? (text) => onSteerTurn(text)
                 : onSend
           }
           onAddQueue={onAddQueue}
           onRemoveQueue={onRemoveQueue}
+          onRetryQueueHead={onRetryQueueHead}
           onChangeModel={onChangeModel}
           onChangeEffort={onChangeEffort}
           browserTrigger={browserTrigger}

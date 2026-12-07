@@ -53,7 +53,11 @@ export interface VideoStudioStageProps {
   onChangeMode: (mode: VideoModeTab) => void;
   onFocusSelection: (selection: VideoFocusSelection | null) => void;
   onClearPendingInspectorPatch: () => void;
-  onSendDirectorTurn?: (text: string, focus: VideoFocusSelection | null) => Promise<boolean>;
+  onSendDirectorTurn?: (
+    text: string,
+    focus: VideoFocusSelection | null,
+    focusMode?: 'inherit' | 'explicitNone',
+  ) => Promise<boolean>;
   onForkDirectorThread?: (fromNodeId: string, title?: string) => Promise<void>;
 }
 

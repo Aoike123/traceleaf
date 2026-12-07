@@ -354,8 +354,10 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
         }}
         onRefreshWorkspace={() => void wsRef.current.reloadWorkspace()}
         onOpenExport={() => setExportOpen(true)}
-        onSendDirectorTurn={(text, focus) =>
-          onSendDirectorTurn ? onSendDirectorTurn(text, focus ?? null) : Promise.resolve(false)
+        onSendDirectorTurn={(text, focus, focusMode) =>
+          onSendDirectorTurn
+            ? onSendDirectorTurn(text, focus ?? null, focusMode)
+            : Promise.resolve(false)
         }
         onForkDirectorThread={onForkDirectorThread}
       />
@@ -423,11 +425,39 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
         />
 
         {ws.casConflict && (
-          <div className="error-banner" role="alert" style={{ margin: '6px 12px 0' }}>
-            <span>{ws.casConflict}</span>
-            <button type="button" className="btn-inst is-compact" onClick={() => void ws.discardPendingAndReload()}>
-              重新加载最新版本
-            </button>
+          <div className="error-banner" role="alert" style={{ margin: '6px 12px 0', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 240px' }}>
+              <span>{ws.casConflict.message}</span>
+              {(ws.casConflict.localSummary || ws.casConflict.serverSummary) && (
+                <small className="dim">
+                  {ws.casConflict.localSummary} ｜ {ws.casConflict.serverSummary}
+                </small>
+              )}
+            </div>
+            <div className="action-row" style={{ flex: 'none' }}>
+              <button
+                type="button"
+                className="btn-ghost is-compact"
+                disabled={ws.casConflict.comparing}
+                onClick={() => void ws.compareConflictedDocument()}
+              >
+                {ws.casConflict.comparing ? '对比中…' : '对比版本'}
+              </button>
+              <button
+                type="button"
+                className="btn-inst is-compact"
+                onClick={() => void ws.saveConflictedCopy()}
+              >
+                另存副本
+              </button>
+              <button
+                type="button"
+                className="btn-inst is-compact"
+                onClick={() => void ws.reloadConflictedDocument()}
+              >
+                仅重载此文档
+              </button>
+            </div>
           </div>
         )}
 
@@ -487,6 +517,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
             <DirectorStage
               rootCompositionPath={rootCompPath}
               compositions={ws.compositions}
+              compositionStates={ws.compositionStates}
               port={port}
               ctx={sessionCtx}
               comments={ws.canvas?.comments ?? []}

@@ -19,6 +19,7 @@ export interface TitleBarProps {
   videoStaleCount?: number;
   onOpenVideoExport?: () => void;
   pendingCount: number;
+  pendingOpen?: boolean;
   lang: Locale;
   hasRightSlot: boolean;
   rightCollapsed: boolean;
@@ -39,6 +40,7 @@ export function TitleBar({
   videoStaleCount = 0,
   onOpenVideoExport,
   pendingCount,
+  pendingOpen = false,
   lang,
   hasRightSlot,
   rightCollapsed,
@@ -121,9 +123,10 @@ export function TitleBar({
         {pendingCount > 0 && onOpenPending && (
           <button
             type="button"
-            className="tb-chip num is-clickable"
+            className={`tb-chip num is-clickable ${pendingOpen ? 'is-open' : ''}`}
+            aria-expanded={pendingOpen}
             onClick={onOpenPending}
-            title="查看待确认事项"
+            title="打开待审批与核实队列"
           >
             <span className="sdot is-warn" aria-hidden="true" />
             <span>

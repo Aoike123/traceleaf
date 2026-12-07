@@ -24,7 +24,9 @@ import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import { useStepBindings } from '../../lib/use-playbooks.ts';
 import type { ComposerQueueItem } from '../../shell/Composer.tsx';
 import { BotIcon, ChevronIcon, PlusIcon } from '../../shell/Icons.tsx';
+import { InlineAttentionCards } from '../../shell/InlineAttentionCards.tsx';
 import { useInlineBrowser } from '../../shell/InlineBrowserCard.tsx';
+import { filterScopedPendingAttentions } from '../../lib/bridge/attention-cards.ts';
 import { CodeConversationStream } from './CodeConversationStream.tsx';
 import { CodeDockPanels } from './CodeDockPanels.tsx';
 import { CodeLaunchBar } from './CodeLaunchBar.tsx';
@@ -50,11 +52,12 @@ export interface CodeStudioStageProps {
   modelOptions: string[];
   effortOptions: string[];
   onSend: (text: string) => Promise<boolean>;
-  onSteerTurn?: (text: string) => Promise<void>;
+  onSteerTurn?: (text: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelTurn?: () => Promise<void>;
   onForkThread?: (fromNodeId: string, title?: string) => Promise<void>;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
+  onRetryQueueHead?: () => void;
   onChangeModel: (v: string) => void;
   onChangeEffort: (v: string) => void;
   onNotify?: (text: string) => void;
@@ -83,6 +86,7 @@ export function CodeStudioStage({
   onForkThread,
   onAddQueue,
   onRemoveQueue,
+  onRetryQueueHead,
   onChangeModel,
   onChangeEffort,
   onNotify,
@@ -164,18 +168,18 @@ export function CodeStudioStage({
     isRunning,
   );
 
-  // Inline AttentionItem & fail-closed ambiguous_alert cards for Code studio / active thread
-  const inlineAttentions = useMemo(() => {
-    if (!wb?.pendingItems) return [];
-    return wb.pendingItems.filter(
-      (item) =>
-        item.status === 'pending' &&
-        !wb.resolvedApprovals[item.id] &&
-        (item.studio_id === 'code' ||
-          item.kind === 'ambiguous_alert' ||
-          (activeThread?.id && item.thread_id === activeThread.id)),
-    );
-  }, [activeThread?.id, wb?.pendingItems, wb?.resolvedApprovals]);
+  // Inline AttentionItem & fail-closed ambiguous_alert cards strictly scoped by (workspace_id, thread_id)
+  const inlineAttentions = useMemo(
+    () =>
+      filterScopedPendingAttentions({
+        pendingItems: wb?.pendingItems,
+        resolvedApprovals: wb?.resolvedApprovals ?? {},
+        studioId: 'code',
+        workspaceId: sessionCtx.workspace_id || scope.id,
+        threadId: activeThread?.id ?? sessionCtx.thread_id,
+      }),
+    [activeThread?.id, scope.id, sessionCtx.thread_id, sessionCtx.workspace_id, wb?.pendingItems, wb?.resolvedApprovals],
+  );
 
   // Register Left Slot (Dept -> Employee switcher + Worktrees / Threads)
   const leftSlot = useMemo(() => {
@@ -480,63 +484,10 @@ export function CodeStudioStage({
       <div className="detail-scroll">
         <div className="detail-stream-col">
           {/* Inline AttentionItem & fail-closed ambiguous_alert cards */}
-          {inlineAttentions.map((item) => (
-            <div
-              key={item.id}
-              role="alert"
-              className={`inline-attention-card ${
-                item.kind === 'ambiguous_alert' ? 'is-ambiguous' : ''
-              }`}
-            >
-              <div className="inline-attention-head">
-                <span
-                  className={`sdot ${
-                    item.kind === 'ambiguous_alert' ? 'is-crit' : 'is-warn'
-                  }`}
-                  aria-hidden="true"
-                />
-                <strong>
-                  {typeof item.payload_json?.title === 'string' && item.payload_json.title
-                    ? item.payload_json.title
-                    : item.kind === 'ambiguous_alert'
-                      ? '状态未明安全锁定'
-                      : '待人工确认'}
-                </strong>
-                {item.kind === 'ambiguous_alert' && (
-                  <span className="attribution-pill">状态未明 · 已锁定</span>
-                )}
-              </div>
-              <p className="dim" style={{ fontSize: 12, margin: '4px 0 8px' }}>
-                {item.summary}
-              </p>
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="btn-ink is-compact"
-                  onClick={() =>
-                    wb?.actions.handleResolveApproval(item.id, '已确认放行继续', {
-                      approved: true,
-                      verified: true,
-                    })
-                  }
-                >
-                  {item.kind === 'ambiguous_alert' ? '确认无重复副作用并解除锁定' : '批准继续'}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost is-compact"
-                  onClick={() =>
-                    wb?.actions.handleResolveApproval(item.id, '已拒绝取消', {
-                      approved: false,
-                      verified: false,
-                    })
-                  }
-                >
-                  驳回
-                </button>
-              </div>
-            </div>
-          ))}
+          <InlineAttentionCards
+            items={inlineAttentions}
+            onResolve={wb?.actions.handleResolveApproval}
+          />
 
           {wt.diffError && (
             <div className="error-banner" role="alert">
@@ -693,6 +644,7 @@ export function CodeStudioStage({
         onSteerTurn={onSteerTurn}
         onAddQueue={onAddQueue}
         onRemoveQueue={onRemoveQueue}
+        onRetryQueueHead={onRetryQueueHead}
         onChangeModel={onChangeModel}
         onChangeEffort={onChangeEffort}
         browserTrigger={browser.trigger}

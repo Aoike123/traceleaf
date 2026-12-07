@@ -15,11 +15,13 @@ import type {
 import { DirectorAudioMixer } from './audioMixer.ts';
 import { MonitorViewport, type SubtitleCuePreview } from './MonitorViewport.tsx';
 import { MultiTrackTimeline } from './MultiTrackTimeline.tsx';
+import type { CompositionLoadState } from '../state/useDirectorBridgeSync.ts';
 
 export interface DirectorStageProps {
   leftDrawer?: ReactNode;
   rootCompositionPath: string;
   compositions: Record<string, CompositionDocument>;
+  compositionStates?: Record<string, CompositionLoadState>;
   port: VideoStudioPort;
   ctx: StudioSessionCtx;
   comments: CanvasComment[];
@@ -27,7 +29,7 @@ export interface DirectorStageProps {
   playheadSec: number;
   onPlayheadChange: (sec: number) => void;
   onSelectLayer: (layer: CompositionLayer | null, doc?: CompositionDocument) => void;
-  onLoadComposition: (path: string) => Promise<CompositionDocument | null>;
+  onLoadComposition: (path: string, force?: boolean) => Promise<CompositionDocument | null>;
   onSaveComposition: (path: string, doc: CompositionDocument) => Promise<unknown>;
   onAddFrameComment: (timeSec: number, text: string) => void;
   onReturnToCanvas: () => void;
@@ -56,6 +58,7 @@ export function DirectorStage({
   leftDrawer,
   rootCompositionPath,
   compositions,
+  compositionStates,
   port,
   ctx,
   comments,
@@ -92,6 +95,12 @@ export function DirectorStage({
     label: '主成片',
   };
   const activeDoc = compositions[activeEntry.path] ?? null;
+  const activeLoadState = compositionStates?.[activeEntry.path];
+
+  useEffect(() => {
+    if (!activeDoc) return;
+    setSafeGuide(activeDoc.height > activeDoc.width ? '9:16' : '16:9');
+  }, [activeDoc?.id, activeDoc?.width, activeDoc?.height]);
 
   /* Load active composition + referenced sub-compositions, media URLs, and subtitles */
   useEffect(() => {
@@ -278,10 +287,68 @@ export function DirectorStage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeDoc, playing, selectedLayerId, onPlayheadChange, handleSplitLayer, handleDeleteLayer]);
 
+  if (activeLoadState?.status === 'error' && !activeDoc) {
+    return (
+      <div className="vw-director" style={{ alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+        <div
+          className="error-banner"
+          role="alert"
+          style={{ maxWidth: 520, flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}
+        >
+          <strong>无法读取合成工程：{activeEntry.path}</strong>
+          <span className="dim">{activeLoadState.error || '合成文件不存在或格式无效'}</span>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn-inst is-compact"
+              onClick={() => void onLoadComposition(activeEntry.path, true)}
+            >
+              重试读取
+            </button>
+            <button type="button" className="btn-ghost is-compact" onClick={onReturnToCanvas}>
+              返回画布
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!activeDoc) {
     return (
-      <div className="vw-director" style={{ alignItems: 'center', justifyContent: 'center' }}>
+      <div className="vw-director" style={{ alignItems: 'center', justifyContent: 'center' }} aria-busy="true">
         <span style={{ color: 'var(--vw-text-3)' }}>正在读取合成工程时间线…</span>
+      </div>
+    );
+  }
+
+  if (activeDoc.layers.length === 0 && activeDoc.tracks.length === 0) {
+    return (
+      <div className="vw-director" style={{ alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+        <div className="all-clear-line" style={{ maxWidth: 460, flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
+          <strong>合成工程「{activeDoc.name}」为空</strong>
+          <span className="dim">当前合成尚未包含任何时间轴轨道或图层（{activeEntry.path}）。</span>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn-ink is-compact"
+              onClick={() =>
+                mutateActiveDoc((doc) => ({
+                  ...doc,
+                  tracks: [
+                    { id: 'trk_v1', label: '主画面 V1', kind: 'video', color: 'var(--muted)', order: 1 },
+                    { id: 'trk_voice', label: '旁白配音 A1', kind: 'voice', color: 'var(--ok)', order: 2 },
+                  ],
+                }))
+              }
+            >
+              初始化默认轨道
+            </button>
+            <button type="button" className="btn-ghost is-compact" onClick={onReturnToCanvas}>
+              返回画布
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

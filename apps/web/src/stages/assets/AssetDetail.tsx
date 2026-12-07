@@ -91,10 +91,19 @@ interface AssetDetailProps {
   busy: boolean;
   onEdit: () => void;
   onChangeTrash: () => void;
+  onPermanentDelete?: () => void;
   onApply: (workspaceId: string) => void;
 }
 
-export function AssetDetail({ asset, videoProjects, busy, onEdit, onChangeTrash, onApply }: AssetDetailProps) {
+export function AssetDetail({
+  asset,
+  videoProjects,
+  busy,
+  onEdit,
+  onChangeTrash,
+  onPermanentDelete,
+  onApply,
+}: AssetDetailProps) {
   const [project, setProject] = useState('');
   const projects = videoProjects.map((item) => ({ value: item.workspaceId || item.id, label: item.label }));
   const selectedProject = projects.some((item) => item.value === project) ? project : '';
@@ -131,6 +140,11 @@ export function AssetDetail({ asset, videoProjects, busy, onEdit, onChangeTrash,
         <button type="button" className={asset.trashed ? 'btn-ink' : 'btn-danger'} disabled={busy} onClick={onChangeTrash}>
           {asset.trashed ? '恢复资产' : '移入回收站'}
         </button>
+        {asset.trashed && onPermanentDelete && (
+          <button type="button" className="btn-danger" disabled={busy} onClick={onPermanentDelete}>
+            彻底删除
+          </button>
+        )}
       </div>
     </>
   );
