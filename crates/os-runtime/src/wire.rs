@@ -55,6 +55,10 @@ impl CanonicalTranscript {
         }
         Ok(value)
     }
+    /// Serializes a redacted, protocol-neutral JSON value for cross-track handoff.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if transcript serialization fails.
     pub fn pack(&self) -> Result<String, RuntimeError> {
         Ok(self.handoff()?.to_string())
     }
@@ -98,6 +102,10 @@ pub struct ReqwestWireTransport {
     client: reqwest::Client,
 }
 impl ReqwestWireTransport {
+    /// Builds a direct-connect HTTP transport with proxy and redirect bypasses disabled.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if the underlying `reqwest::Client` cannot be constructed.
     pub fn new() -> Result<Self, RuntimeError> {
         Ok(Self {
             client: reqwest::Client::builder()
@@ -172,6 +180,8 @@ fn grouped(out: &mut Vec<Value>, role: &str, key: &str, parts: Vec<Value>) {
         out.push(json!({"role":role,(key):parts}));
     }
 }
+/// Converts a canonical transcript into the wire message array for `p`.
+#[must_use]
 pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<Value> {
     use LlmProtocol::*;
     let mut out = vec![];
@@ -252,9 +262,9 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
                                     .as_str()
                                     .map(str::to_owned)
                             }));
-                            grouped(&mut out, "model", "parts", parts)
+                            grouped(&mut out, "model", "parts", parts);
                         } else {
-                            grouped(&mut out, "assistant", "content", parts)
+                            grouped(&mut out, "assistant", "content", parts);
                         }
                     }
                 }
@@ -269,7 +279,7 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
                         let mut fr=json!({"name":c.name,"response":result});
                         // Only echo IDs supplied by Gemini; older Gemini models use positional matching.
                         if google_ids.remove(&c.call_id) { fr["id"]=json!(c.call_id); }
-                        grouped(&mut out,"user","parts",vec![json!({"functionResponse":fr})])
+                        grouped(&mut out,"user","parts",vec![json!({"functionResponse":fr})]);
                     }
                 }
             }
@@ -278,7 +288,14 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Builds an HTTP request for `p` using credentials only in headers.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if the model name is invalid for the selected protocol.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs provider wire request from explicit turn parameters"
+)]
 pub fn build_request(
     p: &LlmProtocol,
     base: &str,
@@ -352,7 +369,7 @@ pub fn build_request(
             OpenaiResponses => body["reasoning"] = json!({"effort":e}),
             GoogleGenerativeAi => {
                 body["generationConfig"] =
-                    json!({"thinkingConfig":{"thinkingLevel":e.to_ascii_uppercase()}})
+                    json!({"thinkingConfig":{"thinkingLevel":e.to_ascii_uppercase()}});
             }
             AnthropicMessages => {
                 body["thinking"] = json!({"type":"adaptive"});

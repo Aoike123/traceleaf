@@ -49,6 +49,7 @@ pub enum TurnFinishStatus {
 }
 
 impl TurnFinishStatus {
+    #[must_use]
     fn as_str(&self) -> &'static str {
         match self {
             Self::Completed => "completed",

@@ -1,7 +1,12 @@
 //! Direct API turns share one transcript and keep the selected endpoint after a tool writes.
 
-use crate::scoped_mcp::WriteLeases;
-use crate::{runtime::Turn, wire::*, *};
+use crate::{
+    CanonicalMessage, CanonicalTranscript, DriverFailure, RuntimeError, RuntimeEvent, error,
+    now_ms,
+    runtime::Turn,
+    scoped_mcp::WriteLeases,
+    wire::{SseParser, StreamOutput, Usage, WireError, WireRequest, WireTransport, build_request},
+};
 use futures_util::FutureExt;
 use os_pool::{
     EndpointKind, EndpointKindFilter, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolError,
@@ -208,11 +213,11 @@ impl NativeLoopDriver {
             let mut failed = None;
             let (endpoint_id, output) = loop {
                 let model_filter = (!model.trim().is_empty()).then_some(model);
-                let preferred = if first_attempt {
+                let preferred = pinned_endpoint_id.as_deref().or(if first_attempt {
                     preferred_endpoint_id
                 } else {
                     None
-                };
+                });
                 first_attempt = false;
                 let acquire_res = tokio::select! {
                     biased;
@@ -307,19 +312,18 @@ impl NativeLoopDriver {
                 let stream = self.stream(req, protocol.clone(), turn, start).await;
                 drop(lease);
                 if let Some(u) = &stream.usage {
-                    // Each attempted endpoint can independently report billable usage.
-                    let key = format!("{}:{}:{step}:{endpoint_id}", turn.ctx.thread_id, turn.id);
-                    let mut call =
-                        turn.usage_call(key, "native", pool_id, &endpoint_id, &effective_model, u);
-                    call.context = Some(context);
-                    call.ttft_ms = stream.first.map(|d| d.as_millis() as u64);
-                    call.stream_duration_ms = stream.duration.map(|d| d.as_millis() as u64);
-                    call.stream_tok_per_sec = stream
-                        .duration
-                        .filter(|d| !d.is_zero())
-                        .map(|d| u.output as f64 / d.as_secs_f64());
-                    call.created_at_ms -= start.elapsed().as_millis() as i64;
-                    turn.record_usage(&*self.telemetry, call).await?;
+                    self.record_stream_usage(
+                        turn,
+                        step,
+                        pool_id,
+                        &endpoint_id,
+                        &effective_model,
+                        u,
+                        context,
+                        &stream,
+                        start,
+                    )
+                    .await?;
                 }
                 let wrote_already =
                     has_written.load(Ordering::Acquire) || pinned_endpoint_id.is_some();
@@ -328,7 +332,8 @@ impl NativeLoopDriver {
                         self.pool.report(
                             &endpoint_id,
                             EndpointOutcome::Ok {
-                                latency_ms: start.elapsed().as_millis() as u64,
+                                latency_ms: u64::try_from(start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
                             },
                         );
                         break (endpoint_id, output);
@@ -395,13 +400,15 @@ impl NativeLoopDriver {
                             check_excluded.insert(endpoint_id.clone());
                             let no_more_in_pool = self
                                 .pool
-                                .resolve_adaptive_candidate(
+                                .resolve_adaptive_candidate_for_thread(
                                     &[pool_id.to_owned()],
                                     None,
-                                    Some(&effective_model),
+                                    model_filter,
                                     &check_excluded,
                                     None,
                                     None,
+                                    Some(&turn.ctx.thread_id),
+                                    vision,
                                 )
                                 .is_err();
                             if no_more_in_pool {
@@ -479,6 +486,40 @@ impl NativeLoopDriver {
             }
         }
         Err(DriverFailure::Terminal(error("native step limit reached")))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records per-attempt stream telemetry cleanly"
+    )]
+    async fn record_stream_usage(
+        &self,
+        turn: &Turn,
+        step: usize,
+        pool_id: &str,
+        endpoint_id: &str,
+        effective_model: &str,
+        usage: &Usage,
+        context: os_telemetry::ContextBreakdown,
+        stream: &TimedStream,
+        start: Instant,
+    ) -> Result<(), RuntimeError> {
+        // Each attempted endpoint can independently report billable usage.
+        let key = format!("{}:{}:{step}:{endpoint_id}", turn.ctx.thread_id, turn.id);
+        let mut call = turn.usage_call(key, "native", pool_id, endpoint_id, effective_model, usage);
+        call.context = Some(context);
+        call.ttft_ms = stream
+            .first
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        call.stream_duration_ms = stream
+            .duration
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        call.stream_tok_per_sec = stream
+            .duration
+            .filter(|d| !d.is_zero())
+            .map(|d| usage.output as f64 / d.as_secs_f64());
+        call.created_at_ms -= i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        turn.record_usage(&*self.telemetry, call).await
     }
 }
 

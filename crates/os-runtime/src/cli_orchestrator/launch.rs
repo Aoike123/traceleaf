@@ -43,6 +43,7 @@ pub struct CliLaunch {
 }
 
 impl CliLaunch {
+    #[must_use]
     pub fn codex_args(&self) -> Vec<String> {
         let mut args = self.driver.args.clone();
         if args.is_empty() {
@@ -162,6 +163,7 @@ fn copy_base_env(env: &mut BTreeMap<OsString, OsString>) {
     }
 }
 
+#[must_use]
 pub fn isolated_env(home: &Path) -> BTreeMap<OsString, OsString> {
     let mut env = BTreeMap::new();
     copy_base_env(&mut env);
@@ -186,6 +188,7 @@ pub fn isolated_env(home: &Path) -> BTreeMap<OsString, OsString> {
     env
 }
 
+#[must_use]
 pub fn host_auth_env(extra_env: &BTreeMap<String, String>) -> BTreeMap<OsString, OsString> {
     let mut env = BTreeMap::new();
     copy_base_env(&mut env);

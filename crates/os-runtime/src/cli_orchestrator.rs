@@ -13,11 +13,12 @@ pub use launch::{
 };
 
 use crate::{
+    CanonicalTranscript, DeltaChannel, DriverFailure, RuntimeError, ScopedMcpGateConfig,
+    TurnGuardrails, error,
     mcp_http::{McpServer, secret},
     native_loop::{acquire_request, interruptible, outcome},
     runtime::Turn,
     scoped_mcp::ScopedMcpGate,
-    *,
 };
 pub use driver::{CliDriverRegistry, CliFrameDriver, CliProtocolDriver};
 use driver::{DriverAction, DriverSessionConfig, DriverState};
@@ -49,7 +50,7 @@ struct Handoff {
 impl Handoff {
     fn new(
         history: &CanonicalTranscript,
-        system: String,
+        system: &str,
         driver: &dyn CliProtocolDriver,
     ) -> Result<Self, RuntimeError> {
         let mut transcript = history.handoff()?;
@@ -120,6 +121,8 @@ pub(super) fn upstream(v: &Value) -> CliError {
         "/data/status",
         "/codexErrorInfo/httpConnectionFailed/httpStatusCode",
         "/codexErrorInfo/responseStreamDisconnected/httpStatusCode",
+        "/error/httpStatusCode",
+        "/error/status",
         "/status",
         "/code",
     ]
@@ -127,15 +130,20 @@ pub(super) fn upstream(v: &Value) -> CliError {
     .find_map(|p| v.pointer(p).and_then(Value::as_u64))
     .and_then(|n| u16::try_from(n).ok())
     .or_else(|| quota_exhausted.then_some(429));
+    let message = v["message"]
+        .as_str()
+        .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
+        .unwrap_or("CLI upstream failure");
     CliError {
         status: code,
         quota_exhausted,
         resets_at_ms,
         is_spawn_failure: false,
-        err: error(v["message"].as_str().unwrap_or("CLI upstream failure")),
+        err: error(message),
     }
 }
 
+#[must_use]
 pub fn default_isolated_home(
     data_dir: Option<&std::path::Path>,
     driver_id: &str,
@@ -306,7 +314,7 @@ impl CliOrchestrator {
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
             let input = Handoff::new(
                 history,
-                turn.redactor.text(
+                &turn.redactor.text(
                     &turn
                         .sections(&block.guide, &block.state)
                         .transform_context(),
@@ -371,65 +379,29 @@ impl CliOrchestrator {
             let mut g = gate.lock().await;
             let released = g.release().await;
             let wrote_already = g.has_writes() || has_written.load(Ordering::Acquire);
-            if let Err(e) = &result {
-                let outcome_to_report = if e.quota_exhausted {
-                    Some(EndpointOutcome::QuotaExhausted {
-                        resets_at_ms: e.resets_at_ms,
-                        window: QuotaWindowKind::FiveHour,
-                    })
-                } else if let Some(out) = e.status.and_then(|s| outcome(s, None)) {
-                    Some(out)
-                } else if e.is_spawn_failure && !turn.cancel.is_cancelled() {
-                    Some(EndpointOutcome::ServerError { status: 503 })
-                } else {
-                    None
-                };
-                if let Some(out) = outcome_to_report {
-                    let is_rate_limit_429 = matches!(out, EndpointOutcome::RateLimited { .. });
-                    let is_quota = matches!(out, EndpointOutcome::QuotaExhausted { .. });
-                    self.pool.report(&ep.id, out);
-                    if let Some(guards) = quota_guards {
-                        if is_quota {
-                            guards.mark_exhausted(pool, e.resets_at_ms, QuotaWindowKind::FiveHour);
-                        } else if is_rate_limit_429 {
-                            let mut check_excluded = excluded.clone();
-                            check_excluded.insert(ep.id.clone());
-                            let no_more_in_pool = self
-                                .pool
-                                .resolve_adaptive_candidate(
-                                    &[pool.to_owned()],
-                                    None,
-                                    model,
-                                    &check_excluded,
-                                    None,
-                                    None,
-                                )
-                                .is_err();
-                            if no_more_in_pool {
-                                guards.mark_exhausted(
-                                    pool,
-                                    e.resets_at_ms,
-                                    QuotaWindowKind::Unknown,
-                                );
-                            }
-                        }
-                    }
-                    if guardrails.auto_substitute
-                        && !wrote_already
-                        && !turn.cancel.is_cancelled()
-                        && released.is_ok()
-                        && server_closed.is_ok()
-                    {
-                        for text in steers {
-                            history.user(turn.redactor.text(&text));
-                        }
-                        if adaptive_single_pool {
-                            let reason = e.err.to_string();
-                            let err = error(reason.clone());
-                            return Err(DriverFailure::Rotatable { reason, error: err });
-                        }
+            if let Err(e) = &result
+                && let Some(action) = self.classify_cli_failure(
+                    e,
+                    pool,
+                    &ep.id,
+                    model,
+                    &excluded,
+                    quota_guards,
+                    guardrails.auto_substitute,
+                    wrote_already,
+                    turn,
+                    released.is_ok() && server_closed.is_ok(),
+                    adaptive_single_pool,
+                )
+            {
+                for text in steers {
+                    history.user(turn.redactor.text(&text));
+                }
+                match action {
+                    CliFailureAction::ReturnRotatable(failure) => return Err(failure),
+                    CliFailureAction::RotateWithinPool(reason) => {
                         excluded.insert(ep.id.clone());
-                        failed = Some((ep.id.clone(), e.err.to_string()));
+                        failed = Some((ep.id.clone(), reason));
                         continue;
                     }
                 }
@@ -444,12 +416,90 @@ impl CliOrchestrator {
             self.pool.report(
                 &ep.id,
                 EndpointOutcome::Ok {
-                    latency_ms: start.elapsed().as_millis() as u64,
+                    latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
                 },
             );
             return Ok(());
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates CLI failure outcome and cross-pool rotation eligibility"
+    )]
+    fn classify_cli_failure(
+        &self,
+        e: &CliError,
+        pool: &str,
+        endpoint_id: &str,
+        model: Option<&str>,
+        excluded: &HashSet<String>,
+        quota_guards: Option<&QuotaGuardRegistry>,
+        auto_substitute: bool,
+        wrote_already: bool,
+        turn: &Turn,
+        cleanup_ok: bool,
+        adaptive_single_pool: bool,
+    ) -> Option<CliFailureAction> {
+        let outcome_to_report = if e.quota_exhausted {
+            Some(EndpointOutcome::QuotaExhausted {
+                resets_at_ms: e.resets_at_ms,
+                window: QuotaWindowKind::FiveHour,
+            })
+        } else if let Some(out) = e.status.and_then(|s| outcome(s, None)) {
+            Some(out)
+        } else if e.is_spawn_failure && !turn.cancel.is_cancelled() {
+            Some(EndpointOutcome::ServerError { status: 503 })
+        } else {
+            None
+        }?;
+
+        let is_rate_limit_429 = matches!(outcome_to_report, EndpointOutcome::RateLimited { .. });
+        let is_quota = matches!(outcome_to_report, EndpointOutcome::QuotaExhausted { .. });
+        self.pool.report(endpoint_id, outcome_to_report);
+        if let Some(guards) = quota_guards {
+            if is_quota {
+                guards.mark_exhausted(pool, e.resets_at_ms, QuotaWindowKind::FiveHour);
+            } else if is_rate_limit_429 {
+                let mut check_excluded = excluded.clone();
+                check_excluded.insert(endpoint_id.to_owned());
+                let no_more_in_pool = self
+                    .pool
+                    .resolve_adaptive_candidate_for_thread(
+                        &[pool.to_owned()],
+                        None,
+                        model,
+                        &check_excluded,
+                        None,
+                        None,
+                        Some(&turn.ctx.thread_id),
+                        false,
+                    )
+                    .is_err();
+                if no_more_in_pool {
+                    guards.mark_exhausted(pool, e.resets_at_ms, QuotaWindowKind::Unknown);
+                }
+            }
+        }
+        if auto_substitute && !wrote_already && !turn.cancel.is_cancelled() && cleanup_ok {
+            let reason = e.err.to_string();
+            if adaptive_single_pool {
+                return Some(CliFailureAction::ReturnRotatable(
+                    DriverFailure::Rotatable {
+                        error: error(reason.clone()),
+                        reason,
+                    },
+                ));
+            }
+            return Some(CliFailureAction::RotateWithinPool(reason));
+        }
+        None
+    }
+}
+
+enum CliFailureAction {
+    ReturnRotatable(DriverFailure),
+    RotateWithinPool(String),
 }
 
 struct SessionIo<'a> {
@@ -463,7 +513,10 @@ impl SessionIo<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs external CLI stdio session loop"
+)]
 async fn session(
     launcher: &dyn CliLauncher,
     driver: &dyn CliProtocolDriver,
@@ -478,7 +531,7 @@ async fn session(
     pool: &str,
     endpoint: &str,
 ) -> Result<(), CliError> {
-    let launched = interruptible(&t.cancel, launcher.launch(base_launch))
+    let cli_io = interruptible(&t.cancel, launcher.launch(base_launch))
         .await
         .map_err(|err| CliError {
             err,
@@ -488,7 +541,7 @@ async fn session(
             is_spawn_failure: !t.cancel.is_cancelled(),
         })?;
     let mut io = SessionIo {
-        raw: launched,
+        raw: cli_io,
         cancel: &t.cancel,
     };
     let mut state = DriverState::new();
@@ -533,7 +586,7 @@ async fn session(
             Some(mut s) = t.steers.recv() => {
                 s.text = t.redactor.text(&s.text);
                 steers.push(s.text.clone());
-                gate.lock().await.user(s.text.clone());
+                gate.lock().await.user(&s.text);
                 if !state.turn_id.is_empty() && verifying.is_none() {
                     let req_id = state.alloc_id();
                     if let Some(frame) = driver.steer_frame(req_id, &state.session_id, &state.turn_id, &s.text) {
@@ -641,7 +694,7 @@ async fn session(
                         return Ok(());
                     }
                     if let Some(s) = &repair {
-                        g.user(s.clone());
+                        g.user(s);
                     }
                     drop(g);
                     if let Some(s) = repair {
@@ -667,7 +720,15 @@ async fn session(
                                 .then(|| state.session_id.clone()),
                             ..base_launch.clone()
                         };
-                        io.raw = interruptible(&t.cancel, launcher.launch(&relaunch)).await?;
+                        io.raw = interruptible(&t.cancel, launcher.launch(&relaunch))
+                            .await
+                            .map_err(|err| CliError {
+                                err,
+                                status: None,
+                                quota_exhausted: false,
+                                resets_at_ms: None,
+                                is_spawn_failure: !t.cancel.is_cancelled(),
+                            })?;
                     }
                     let pid = state.alloc_id();
                     state.prompt_id = pid;
@@ -682,7 +743,7 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::ImageInput;
+    use crate::{CanonicalMessage, wire::ImageInput};
 
     #[test]
     fn handoff_handles_valid_images_and_rejects_malformed_transcript_without_panicking() {
@@ -698,7 +759,7 @@ mod tests {
                 }],
             }],
         };
-        let handoff = Handoff::new(&history, "sys".into(), acp).unwrap();
+        let handoff = Handoff::new(&history, "sys", acp).unwrap();
         assert_eq!(handoff.images.len(), 1);
         assert!(handoff.text.contains("sys"));
         assert!(handoff.text.contains("\"attachment\":1"));

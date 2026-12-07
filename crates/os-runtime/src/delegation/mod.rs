@@ -75,6 +75,7 @@ impl Default for DelegationPolicy {
 }
 
 impl DelegationPolicy {
+    #[must_use]
     pub fn role_allowed(&self, role_id: &str) -> bool {
         let trimmed = role_id.trim();
         !trimmed.is_empty()
