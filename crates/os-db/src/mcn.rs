@@ -6,6 +6,7 @@ use crate::{
 use rusqlite::{OptionalExtension, Transaction, params};
 
 /// A budget transition writes both counters and latches the circuit when a reason is present.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AccountBudgetUpdate {
     pub spent_today_usd: f64,
     pub spent_month_usd: f64,
