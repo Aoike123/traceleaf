@@ -426,11 +426,11 @@ export interface DispatchTurnDeps {
     updater: (prev: ThreadSummary[] | null) => ThreadSummary[] | null,
   ) => void;
   setTauriTelemetry: (next: TelemetryOverview | null) => void;
-  pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  pushMessage: (target: 'ops' | 'code', text: string) => void;
 }
 
 export interface DispatchTurnInput {
-  target: 'ceo' | 'code';
+  target: 'ops' | 'code';
   studioId: StudioId;
   roleId: string;
   title: string;
@@ -650,7 +650,7 @@ export async function forkThreadAction(
       updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
     ) => void;
     setTauriThreads: (updater: (prev: ThreadSummary[] | null) => ThreadSummary[] | null) => void;
-    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+    pushMessage: (target: 'ops' | 'code', text: string) => void;
   },
   threadId: string,
   fromNodeId: string,
@@ -658,7 +658,7 @@ export async function forkThreadAction(
 ): Promise<ThreadRecord | null> {
   const sourceThread = p.threads.find((t) => t.id === threadId);
   if (!sourceThread) return null;
-  const logTarget: 'ceo' | 'code' = sourceThread.studio_id === 'code' ? 'code' : 'ceo';
+  const logTarget: 'ops' | 'code' = sourceThread.studio_id === 'code' ? 'code' : 'ops';
   try {
     const result = await forkThreadWithTree({ sourceThread, allNodes: p.threadNodes, fromNodeId, title });
     const forked = result.forkedThread;
@@ -702,13 +702,13 @@ export async function switchBranchAction(
     setMessagesByThread: (
       updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
     ) => void;
-    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+    pushMessage: (target: 'ops' | 'code', text: string) => void;
   },
   threadId: string,
   leafNodeId: string,
 ): Promise<void> {
-  const logTarget: 'ceo' | 'code' =
-    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ceo';
+  const logTarget: 'ops' | 'code' =
+    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ops';
   try {
     const updated = await switchThreadBranch(threadId, leafNodeId);
     const leaf = updated.active_leaf_id ?? leafNodeId;
@@ -741,15 +741,15 @@ export async function steerTurnAction(
     setMessagesByThread: (
       updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
     ) => void;
-    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+    pushMessage: (target: 'ops' | 'code', text: string) => void;
   },
   threadId: string,
   text: string,
 ): Promise<boolean> {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  const logTarget: 'ceo' | 'code' =
-    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ceo';
+  const logTarget: 'ops' | 'code' =
+    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ops';
   try {
     await steerStudioTurn(threadId, { source: 'user', text: trimmed });
     p.setMessagesByThread((prev) => appendSteerMessage(prev, threadId, trimmed));
@@ -769,12 +769,12 @@ export async function cancelTurnAction(
     setMessagesByThread: (
       updater: (prev: Record<string, ThreadTurnMessage[]>) => Record<string, ThreadTurnMessage[]>,
     ) => void;
-    pushMessage: (target: 'ceo' | 'code', text: string) => void;
+    pushMessage: (target: 'ops' | 'code', text: string) => void;
   },
   threadId: string,
 ): Promise<void> {
-  const logTarget: 'ceo' | 'code' =
-    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ceo';
+  const logTarget: 'ops' | 'code' =
+    p.threads.find((t) => t.id === threadId)?.studio_id === 'code' ? 'code' : 'ops';
   try {
     await cancelStudioTurn(threadId);
     p.setThreads((prev) => applyThreadStatusUpdate(prev, threadId, 'idle'));

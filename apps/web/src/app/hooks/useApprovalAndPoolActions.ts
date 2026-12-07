@@ -1,20 +1,44 @@
 import type { Dispatch, SetStateAction } from 'react';
 import type {
   AttentionItem,
+  ComboHubRecord,
+  DepartmentRecord,
+  EmployeeRecord,
+  ExecutionTrack,
   LlmProtocol,
+  MethodComboBinding,
   PoolEndpoint,
   RoleRoute,
   RoutingStrategy,
   StudioId,
+  ThreadRecord,
+  UpsertComboHubRequest,
+  UpsertDepartmentRequest,
+  UpsertEmployeeRequest,
+  UsagePriority,
 } from '../../contracts/os.ts';
 import {
+  deleteComboHub,
+  deleteDepartment,
+  deleteEmployee,
+  deletePoolEndpoint,
   formatBridgeError,
+  linkMethodComboHub,
+  probePoolEndpoint,
   resolveAttentionItem,
+  setEmployeeMethodHub,
   setPoolStrategy,
   setRoleRoute,
+  switchThreadComboHub,
+  switchTrack,
   togglePoolEndpoint,
+  upsertComboHub,
+  upsertDepartment,
+  upsertEmployee,
   upsertPoolEndpoint,
+  type ProbeEndpointResult,
   type RuntimeBridgeInfo,
+  type ThreadSummary,
   type UpsertPoolEndpointRequest,
 } from '../../lib/bridge.ts';
 
@@ -38,8 +62,14 @@ export interface UseApprovalAndPoolActionsParams {
   setPoolStrategies: Dispatch<SetStateAction<Record<string, RoutingStrategy>>>;
   pendingItems: AttentionItem[] | undefined;
   setResolvedApprovals: Dispatch<SetStateAction<Record<string, string>>>;
+  setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
+  setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
+  setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
+  setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
+  setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
+  setTauriThreads: Dispatch<SetStateAction<ThreadSummary[] | null>>;
   refreshOperations: () => void;
-  pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  pushMessage: (target: 'ops' | 'code', text: string) => void;
 }
 
 export function useApprovalAndPoolActions({
@@ -52,6 +82,12 @@ export function useApprovalAndPoolActions({
   setPoolStrategies,
   pendingItems,
   setResolvedApprovals,
+  setDepartments,
+  setEmployees,
+  setComboHubs,
+  setMethodComboBindings,
+  setThreads,
+  setTauriThreads,
   refreshOperations,
   pushMessage,
 }: UseApprovalAndPoolActionsParams) {
@@ -67,7 +103,7 @@ export function useApprovalAndPoolActions({
       verified: resolutionPayload?.verified ?? true,
       decision,
       kind: targetItem?.kind ?? 'approval',
-      resolved_by: 'ceo_human',
+      resolved_by: 'human_operator',
       ...resolutionPayload,
     };
 
@@ -79,7 +115,7 @@ export function useApprovalAndPoolActions({
           delete next[id];
           return next;
         });
-        pushMessage('ceo', `处置审批 ${id} 失败: ${formatBridgeError(err)}`);
+        pushMessage('ops', `处置审批 ${id} 失败: ${formatBridgeError(err)}`);
       });
   };
 
@@ -87,6 +123,7 @@ export function useApprovalAndPoolActions({
     roleId: string,
     poolId: string,
     explicitStudioId?: StudioId,
+    explicitFallbackPoolIds?: string[],
   ): Promise<void> => {
     if (!poolId) return;
     const existingRoute = explicitStudioId
@@ -98,7 +135,7 @@ export function useApprovalAndPoolActions({
       (roleId === 'video_director' || roleId === 'voice_actor' || roleId.startsWith('video')
         ? 'video'
         : 'code');
-    const fallbackPoolIds = existingRoute?.fallback_pool_ids ?? [];
+    const fallbackPoolIds = explicitFallbackPoolIds ?? existingRoute?.fallback_pool_ids ?? [];
 
     const optimistic: RoleRoute = {
       role_id: roleId,
@@ -128,7 +165,7 @@ export function useApprovalAndPoolActions({
       if (existingRoute) {
         setRoleRoutes((prev) => upsertRoleRoute(prev, existingRoute));
       }
-      pushMessage('ceo', `更新角色路由 ${studioId}:${roleId} 失败: ${formatBridgeError(err)}`);
+      pushMessage('ops', `更新角色路由 ${studioId}:${roleId} 失败: ${formatBridgeError(err)}`);
       throw err;
     }
   };
@@ -151,9 +188,40 @@ export function useApprovalAndPoolActions({
           setEndpoints((prev) =>
             prev.map((ep) => (ep.id === id ? { ...ep, enabled: target.enabled } : ep)),
           );
-          pushMessage('ceo', `切换端点 ${id} 状态失败: ${formatBridgeError(err)}`);
+          pushMessage('ops', `切换端点 ${id} 状态失败: ${formatBridgeError(err)}`);
         });
     }
+  };
+
+  const handleDeleteEndpoint = async (id: string): Promise<void> => {
+    const previous = endpoints;
+    setEndpoints((prev) => prev.filter((ep) => ep.id !== id));
+    try {
+      await deletePoolEndpoint(id);
+    } catch (err) {
+      setEndpoints(previous);
+      pushMessage('ops', `删除端点 ${id} 失败: ${formatBridgeError(err)}`);
+      throw err;
+    }
+  };
+
+  const handleProbeEndpoint = async (id: string): Promise<ProbeEndpointResult> => {
+    const res = await probePoolEndpoint(id);
+    setEndpoints((prev) =>
+      prev.map((ep) =>
+        ep.id === id
+          ? {
+              ...ep,
+              avg_latency_ms: res.latency_ms,
+              auth_invalid_at_ms: res.ok ? null : Date.now(),
+              models: res.detected_models.length > 0 ? res.detected_models : ep.models,
+              supported_models:
+                res.detected_models.length > 0 ? res.detected_models : ep.supported_models,
+            }
+          : ep,
+      ),
+    );
+    return res;
   };
 
   const handleChangeStrategy = (poolId: string, strategy: RoutingStrategy) => {
@@ -172,17 +240,28 @@ export function useApprovalAndPoolActions({
           else delete next[poolId];
           return next;
         });
-        pushMessage('ceo', `保存池策略 ${poolId} 失败: ${formatBridgeError(err)}`);
+        pushMessage('ops', `保存池策略 ${poolId} 失败: ${formatBridgeError(err)}`);
       });
   };
 
   const handleAddEndpoint = (
     baseUrl: string,
     modelName: string,
-    options?: { protocol?: LlmProtocol; poolId?: string; secret?: string },
+    options?: {
+      protocol?: LlmProtocol;
+      poolId?: string;
+      secret?: string;
+      supportedModels?: string[];
+    },
   ) => {
     const protocol = options?.protocol ?? 'openai_completions';
-    const poolId = options?.poolId?.trim() || 'pool_api_sticky';
+    const fallbackPool =
+      endpoints.find((ep) => ep.endpoint_kind.kind === 'llm_api')?.pool_id ?? 'pool_custom_llm';
+    const poolId = options?.poolId?.trim() || fallbackPool;
+    const models =
+      options?.supportedModels && options.supportedModels.length > 0
+        ? options.supportedModels
+        : [modelName.trim()].filter(Boolean);
     const req: UpsertPoolEndpointRequest = {
       id: `ep_custom_${Date.now().toString().slice(-4)}`,
       pool_id: poolId,
@@ -192,7 +271,7 @@ export function useApprovalAndPoolActions({
         base_url: baseUrl,
       },
       credential_ref: `keychain:meridian/${poolId}`,
-      models: [modelName],
+      models,
       weight: 80,
       max_concurrency: 4,
       enabled: true,
@@ -203,7 +282,7 @@ export function useApprovalAndPoolActions({
         setEndpoints((prev) => [...prev, saved]);
       })
       .catch((err) => {
-        pushMessage('ceo', `添加端点失败: ${formatBridgeError(err)}`);
+        pushMessage('ops', `添加端点失败: ${formatBridgeError(err)}`);
       });
   };
 
@@ -220,17 +299,154 @@ export function useApprovalAndPoolActions({
         prev[saved.pool_id] ? prev : { ...prev, [saved.pool_id]: 'sticky_priority' },
       );
     } catch (err) {
-      pushMessage('ceo', `注册驱动 ${request.pool_id} 失败: ${formatBridgeError(err)}`);
+      pushMessage('ops', `注册驱动 ${request.pool_id} 失败: ${formatBridgeError(err)}`);
       throw err;
     }
+  };
+
+  const handleSwitchTrack = async (threadId: string, track: ExecutionTrack): Promise<void> => {
+    try {
+      const updated = await switchTrack(threadId, track);
+      setThreads((prev) =>
+        prev.map((t) => (t.id === threadId ? { ...t, track: updated.track } : t)),
+      );
+      setTauriThreads((prev) =>
+        prev ? prev.map((t) => (t.id === threadId ? updated : t)) : prev,
+      );
+    } catch (err) {
+      pushMessage('ops', `切换会话路由失败: ${formatBridgeError(err)}`);
+      throw err;
+    }
+  };
+
+  const handleSwitchThreadComboHub = async (
+    threadId: string,
+    comboHubId: string,
+    persistForEmployeeId?: string | null,
+    usagePriority?: UsagePriority | null,
+    pinnedPoolId?: string | null,
+  ): Promise<void> => {
+    try {
+      const updated = await switchThreadComboHub(
+        threadId,
+        comboHubId,
+        persistForEmployeeId,
+        usagePriority,
+        pinnedPoolId,
+      );
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                combo_hub_id: updated.combo_hub_id,
+                usage_priority: updated.usage_priority,
+                pinned_pool_id: updated.pinned_pool_id,
+              }
+            : t,
+        ),
+      );
+      setTauriThreads((prev) =>
+        prev ? prev.map((t) => (t.id === threadId ? updated : t)) : prev,
+      );
+      if (persistForEmployeeId) {
+        setEmployees((prev) =>
+          prev.map((e) =>
+            e.id === persistForEmployeeId ? { ...e, combo_hub_id: comboHubId } : e,
+          ),
+        );
+      }
+    } catch (err) {
+      pushMessage('ops', `切换组合配置失败: ${formatBridgeError(err)}`);
+      throw err;
+    }
+  };
+
+  const handleUpsertDepartment = async (request: UpsertDepartmentRequest) => {
+    const saved = await upsertDepartment(request);
+    setDepartments((prev) =>
+      prev.some((d) => d.id === saved.id)
+        ? prev.map((d) => (d.id === saved.id ? saved : d))
+        : [...prev, saved],
+    );
+    return saved;
+  };
+
+  const handleDeleteDepartment = async (id: string) => {
+    await deleteDepartment(id);
+    setDepartments((prev) => prev.filter((d) => d.id !== id));
+    setEmployees((prev) => prev.filter((e) => e.department_id !== id));
+  };
+
+  const handleUpsertEmployee = async (request: UpsertEmployeeRequest) => {
+    const saved = await upsertEmployee(request);
+    setEmployees((prev) =>
+      prev.some((e) => e.id === saved.id)
+        ? prev.map((e) => (e.id === saved.id ? saved : e))
+        : [...prev, saved],
+    );
+    return saved;
+  };
+
+  const handleDeleteEmployee = async (id: string) => {
+    await deleteEmployee(id);
+    setEmployees((prev) => prev.filter((e) => e.id !== id));
+  };
+
+  const handleSetEmployeeMethodHub = async (
+    employeeId: string,
+    methodId: string | null,
+    comboHubId: string | null,
+  ) => {
+    const saved = await setEmployeeMethodHub(employeeId, methodId, comboHubId);
+    setEmployees((prev) => prev.map((e) => (e.id === saved.id ? saved : e)));
+    return saved;
+  };
+
+  const handleUpsertComboHub = async (request: UpsertComboHubRequest) => {
+    const saved = await upsertComboHub(request);
+    setComboHubs((prev) =>
+      prev.some((h) => h.id === saved.id)
+        ? prev.map((h) => (h.id === saved.id ? saved : h))
+        : [...prev, saved],
+    );
+    return saved;
+  };
+
+  const handleDeleteComboHub = async (id: string) => {
+    await deleteComboHub(id);
+    setComboHubs((prev) => prev.filter((h) => h.id !== id));
+    setMethodComboBindings((prev) => prev.filter((b) => b.combo_hub_id !== id));
+  };
+
+  const handleLinkMethodComboHub = async (
+    methodId: string,
+    comboHubId: string,
+    options?: { isRecommended?: boolean; sortOrder?: number; unlink?: boolean },
+  ) => {
+    const next = await linkMethodComboHub(methodId, comboHubId, options);
+    setMethodComboBindings(next);
+    return next;
   };
 
   return {
     handleResolveApproval,
     handleChangeRoute,
     handleToggleEndpoint,
+    handleDeleteEndpoint,
+    handleProbeEndpoint,
     handleChangeStrategy,
     handleAddEndpoint,
     handleAddCliEndpoint,
+    handleSwitchTrack,
+    handleSwitchThreadComboHub,
+    handleUpsertDepartment,
+    handleDeleteDepartment,
+    handleUpsertEmployee,
+    handleDeleteEmployee,
+    handleSetEmployeeMethodHub,
+    handleUpsertComboHub,
+    handleDeleteComboHub,
+    handleLinkMethodComboHub,
   };
 }

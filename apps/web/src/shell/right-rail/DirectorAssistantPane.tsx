@@ -1,15 +1,21 @@
+/**
+ * Director Assistant Pane (shared inside VideoRightInspector):
+ * - No fixed `maxHeight: 280` clamp — naturally fills flex viewport height.
+ * - Inline `AttentionItem` & `ambiguous_alert` fail-closed confirmation cards.
+ * - Uses unified `Composer` (ComboHub / Engine Track & Model / Effort quick switches).
+ */
 import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { sliceWorkedTail } from '../../studios/code/CodeConversationStream.tsx';
+import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
 import type {
-  SpaceId,
   ThreadRecord,
   WorkflowRecord,
 } from '../../contracts/os.ts';
 import type { VideoFocusSelection } from '../../contracts/video-studio.ts';
 import { humanizeNodeKind, humanizePhase } from '../../lib/humanize.ts';
 import { ASSISTANT_SUGGESTION_TEMPLATES } from '../../lib/studio-options.ts';
-import type { ComposerQueueItem } from '../Composer.tsx';
-import { ChevronIcon, CloseIcon, ExternalIcon, SendArrowIcon } from '../Icons.tsx';
+import { sliceWorkedTail } from '../../studios/code/CodeConversationStream.tsx';
+import { Composer, type ComposerQueueItem } from '../Composer.tsx';
+import { ChevronIcon, CloseIcon, ExternalIcon } from '../Icons.tsx';
 import type { AssistantMessage } from './formatters.ts';
 
 export interface AssistantPaneProps {
@@ -29,7 +35,7 @@ export interface AssistantPaneProps {
   onSuggestion: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onClearMessages: () => void;
-  onOpenSpace: (space: SpaceId) => void;
+  onOpenEngines?: () => void;
 }
 
 export function AssistantPane({
@@ -49,12 +55,10 @@ export function AssistantPane({
   onSuggestion,
   onRemoveQueue,
   onClearMessages,
-  onOpenSpace,
+  onOpenEngines,
 }: AssistantPaneProps) {
-  const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
+  const wb = useOptionalWorkbench();
   const [excludeFocus, setExcludeFocus] = useState(false);
-  const [sendError, setSendError] = useState('');
   const [openByMsg, setOpenByMsg] = useState<Record<string, boolean>>({});
   const [tailChunksByMsg, setTailChunksByMsg] = useState<Record<string, number>>({});
   const scrollAnchorRef = useRef<{
@@ -91,27 +95,19 @@ export function AssistantPane({
 
   const isThreadRunning =
     activeThread?.status === 'running' || messages.some((m) => m.streaming);
-
   const effectiveSelection = excludeFocus ? null : selection;
 
-  const submit = async () => {
-    const trimmed = draft.trim();
-    if (!trimmed || sending) return;
-    setSending(true);
-    setSendError('');
-    try {
-      const sent = await (isThreadRunning && onSteerTurn ? onSteerTurn(trimmed) : onSend(trimmed));
-      if (sent === false) {
-        setSendError('指令未送达，请重试');
-      } else {
-        setDraft((current) => (current === draft ? '' : current));
-      }
-    } catch (error) {
-      setSendError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSending(false);
-    }
-  };
+  const inlineAttentions = useMemo(() => {
+    if (!wb?.pendingItems) return [];
+    return wb.pendingItems.filter(
+      (item) =>
+        item.status === 'pending' &&
+        !wb.resolvedApprovals[item.id] &&
+        (item.studio_id === 'video' ||
+          item.kind === 'ambiguous_alert' ||
+          (activeThread?.id && item.thread_id === activeThread.id)),
+    );
+  }, [activeThread?.id, wb?.pendingItems, wb?.resolvedApprovals]);
 
   const nextGate = useMemo(() => {
     if (!workflow) return null;
@@ -123,22 +119,14 @@ export function AssistantPane({
   }, [workflow]);
 
   return (
-    <>
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: 8,
-        }}
-      >
+    <div className="assistant-flex-root">
+      <div className="assistant-head-row">
         <span style={{ fontSize: 12.5, fontWeight: 500 }}>导演助手</span>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <div className="action-row" style={{ flex: 'none' }}>
           {isThreadRunning && onCancelTurn && (
             <button
               type="button"
-              className="btn-xs"
-              style={{ minHeight: 24, color: 'var(--crit-soft)' }}
+              className="btn-danger is-compact"
               onClick={() => void onCancelTurn()}
             >
               中断
@@ -150,44 +138,86 @@ export function AssistantPane({
             </span>
           )}
           {messages.length > 0 && (
-            <button
-              type="button"
-              className="quiet-btn"
-              onClick={onClearMessages}
-            >
+            <button type="button" className="btn-ghost is-compact" onClick={onClearMessages}>
               清空
             </button>
           )}
-          <button
-            type="button"
-            className="btn-xs"
-            style={{ minHeight: 24 }}
-            onClick={() => onOpenSpace('engines')}
-            title="前往 AI 引擎设置"
-          >
-            AI 引擎 →
-          </button>
+          {onOpenEngines && (
+            <button
+              type="button"
+              className="btn-inst is-compact"
+              onClick={onOpenEngines}
+              title="前往引擎接入"
+            >
+              引擎接入
+            </button>
+          )}
         </div>
       </div>
 
-      {/* 32px DirectorDock: non-destructive context attach / exclude */}
+      {inlineAttentions.map((item) => (
+        <div
+          key={item.id}
+          role="alert"
+          className={`inline-attention-card ${
+            item.kind === 'ambiguous_alert' ? 'is-ambiguous' : ''
+          }`}
+        >
+          <div className="inline-attention-head">
+            <span
+              className={`sdot ${item.kind === 'ambiguous_alert' ? 'is-crit' : 'is-warn'}`}
+              aria-hidden="true"
+            />
+            <strong>
+              {typeof item.payload_json?.title === 'string' && item.payload_json.title
+                ? item.payload_json.title
+                : item.kind === 'ambiguous_alert'
+                  ? '状态未明安全锁定'
+                  : '待人工确认'}
+            </strong>
+          </div>
+          <p className="dim" style={{ fontSize: 11.5, margin: '4px 0 8px' }}>
+            {item.summary}
+          </p>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn-ink is-compact"
+              onClick={() =>
+                wb?.actions.handleResolveApproval(item.id, '已确认放行继续', {
+                  approved: true,
+                  verified: true,
+                })
+              }
+            >
+              确认继续
+            </button>
+            <button
+              type="button"
+              className="btn-ghost is-compact"
+              onClick={() =>
+                wb?.actions.handleResolveApproval(item.id, '已拒绝取消', {
+                  approved: false,
+                  verified: false,
+                })
+              }
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      ))}
+
+      {/* DirectorDock: non-destructive context attach / exclude */}
       <div
         className="assistant-ctx"
-        style={{
-          ...(effectiveSelection
+        style={
+          effectiveSelection
             ? { borderColor: 'rgba(229, 154, 56, 0.45)', background: 'rgba(229, 154, 56, 0.08)' }
-            : {}),
-        }}
+            : undefined
+        }
       >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 6,
-            minHeight: 32,
-          }}
-        >
+        <div className="assistant-ctx-top">
           <span
             className="ellipsis"
             style={{
@@ -201,7 +231,7 @@ export function AssistantPane({
                 ? `已排除节点 · ${selection.label}`
                 : `当前项目 · ${projectLabel || '未选择项目'}`}
           </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none' }}>
+          <div className="action-row" style={{ flex: 'none' }}>
             {selection && (
               <>
                 <span className="attribution-pill" style={{ borderColor: 'rgba(229, 154, 56, 0.4)' }}>
@@ -209,10 +239,9 @@ export function AssistantPane({
                 </span>
                 <button
                   type="button"
-                  className="quiet-btn"
+                  className="btn-ghost is-compact"
                   aria-pressed={!excludeFocus}
                   onClick={() => setExcludeFocus((v) => !v)}
-                  title={excludeFocus ? '重新附带选中节点' : '暂不附带此节点（保留画布选中）'}
                 >
                   {excludeFocus ? '附带' : '排除'}
                 </button>
@@ -236,29 +265,19 @@ export function AssistantPane({
         </div>
       </div>
 
-      {/* Flat AssistPlanCard + PhaseGateBar */}
       {workflow && (
-        <div className="assistant-ctx" style={{ marginBottom: 10 }}>
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 6,
-              marginBottom: 6,
-            }}
-          >
+        <div className="assistant-ctx">
+          <div className="assistant-ctx-top" style={{ marginBottom: 6 }}>
             <span style={{ fontSize: 11.5, fontWeight: 500 }}>
               当前阶段：{humanizePhase(workflow.active_phase)}
             </span>
             {nextGate && onApprovePhaseGate && (
               <button
                 type="button"
-                className="btn-xs"
-                style={{ minHeight: 24 }}
+                className="btn-inst is-compact"
                 onClick={() => void onApprovePhaseGate(nextGate)}
               >
-                确认进入下一阶段（{humanizePhase(nextGate)}）
+                进入 {humanizePhase(nextGate)}
               </button>
             )}
           </div>
@@ -289,143 +308,133 @@ export function AssistantPane({
         </div>
       )}
 
-      {messages.length > 0 && (
-        <div className="assistant-log" style={{ maxHeight: 280 }}>
-          {messages.map((m) => (
-            <div
-              key={m.id}
-              className={`assistant-msg ${m.role === 'user' ? 'is-user' : ''}`}
-            >
-              {m.focusLabel && (
-                <div className="dim" style={{ fontSize: 10.5, marginBottom: 3 }}>
-                  附带：{m.focusLabel}
-                </div>
-              )}
-
-              {m.role !== 'user' &&
-                (m.reasoningText || (m.workedSteps && m.workedSteps.length > 0)) && (() => {
-                  const expanded =
-                    openByMsg[m.id] ?? (Boolean(m.streaming) || m.id === latestWorkMsg?.id);
-                  const tail = sliceWorkedTail(
-                    m.reasoningText,
-                    m.workedSteps ?? [],
-                    tailChunksByMsg[m.id] ?? 0,
-                  );
-                  const hasEarlier = tail.hiddenReasoningChars > 0 || tail.hiddenStepCount > 0;
-                  return (
-                    <details className="worked-block" open={expanded} style={{ marginBottom: 6 }}>
-                      <summary
-                        className="worked-sum"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          setOpenByMsg((prev) => ({ ...prev, [m.id]: !expanded }));
-                        }}
-                      >
-                        <ChevronIcon className="chev" size={10} />
-                        <span>
-                          已思考与执行 · {m.workedSteps?.length ?? 0} 步
-                          {m.reasoningText ? ` · ${m.reasoningText.length} 字` : ''}
-                        </span>
-                      </summary>
-                      <div className="worked-body">
-                        {hasEarlier && (
-                          <button
-                            type="button"
-                            className="quiet-btn"
-                            style={{ alignSelf: 'flex-start', paddingInline: 0 }}
-                            onClick={(e) => handleLoadEarlier(m.id, e)}
-                          >
-                            加载更早（剩余
-                            {tail.hiddenStepCount > 0 ? ` ${tail.hiddenStepCount} 步` : ''}
-                            {tail.hiddenReasoningChars > 0 ? ` ${tail.hiddenReasoningChars} 字` : ''}）
-                          </button>
-                        )}
-                        {tail.visibleReasoning && (
-                          <div className="dim" style={{ whiteSpace: 'pre-wrap' }}>
-                            {tail.visibleReasoning}
-                          </div>
-                        )}
-                        {tail.visibleSteps.map((st) => (
-                          <div
-                            key={st.id}
-                            style={{
-                              color:
-                                st.ok === true
-                                  ? 'var(--ok)'
-                                  : st.ok === false
-                                    ? 'var(--crit-soft)'
-                                    : 'var(--dim)',
-                            }}
-                          >
-                            {st.title}
-                            {st.duration_ms != null ? ` (${st.duration_ms}ms)` : ''}
-                            {st.detail ? ` — ${st.detail}` : ''}
-                          </div>
-                        ))}
-                      </div>
-                    </details>
-                  );
-                })()}
-
-              <div style={{ whiteSpace: 'pre-wrap' }}>
-                {m.text || (m.streaming ? '正在生成回复…' : '')}
+      <div className="assistant-log">
+        {messages.map((m) => (
+          <div
+            key={m.id}
+            className={`assistant-msg ${m.role === 'user' ? 'is-user' : ''}`}
+          >
+            {m.focusLabel && (
+              <div className="dim" style={{ fontSize: 10.5, marginBottom: 3 }}>
+                附带：{m.focusLabel}
               </div>
+            )}
 
-              {m.role === 'assistant' && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 6,
-                    marginTop: 5,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span className="dim num" style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <span>
-                      {[
-                        m.streaming ? '实时流式输出中' : m.trackLabel,
-                        m.tokensSummary,
-                        m.costUsd != null ? `$${m.costUsd.toFixed(4)}` : null,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </span>
-                    {m.costUsd != null && !m.streaming && (
-                      <span className="attribution-pill" title="该轮推理账本凭证已落盘锁定">
-                        已归因
-                      </span>
-                    )}
-                  </span>
-                  {onForkThread && m.nodeId && !m.streaming && (
-                    <button
-                      type="button"
-                      className="quiet-btn"
-                      onClick={() =>
-                        void onForkThread(
-                          m.nodeId!,
-                          `${selection?.label ?? projectLabel} · 分支`,
-                        )
-                      }
-                      title="从这条回复分叉新的独立对话分支"
+            {m.role !== 'user' &&
+              (m.reasoningText || (m.workedSteps && m.workedSteps.length > 0)) &&
+              (() => {
+                const expanded =
+                  openByMsg[m.id] ?? (Boolean(m.streaming) || m.id === latestWorkMsg?.id);
+                const tail = sliceWorkedTail(
+                  m.reasoningText,
+                  m.workedSteps ?? [],
+                  tailChunksByMsg[m.id] ?? 0,
+                );
+                const hasEarlier = tail.hiddenReasoningChars > 0 || tail.hiddenStepCount > 0;
+                return (
+                  <details className="worked-block" open={expanded} style={{ marginBottom: 6 }}>
+                    <summary
+                      className="worked-sum"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setOpenByMsg((prev) => ({ ...prev, [m.id]: !expanded }));
+                      }}
                     >
-                      分叉对话
-                    </button>
-                  )}
-                </div>
-              )}
+                      <ChevronIcon className="chev" size={10} />
+                      <span>
+                        已思考与执行 · {m.workedSteps?.length ?? 0} 步
+                        {m.reasoningText ? ` · ${m.reasoningText.length} 字` : ''}
+                      </span>
+                    </summary>
+                    <div className="worked-body">
+                      {hasEarlier && (
+                        <button
+                          type="button"
+                          className="btn-ghost is-compact"
+                          style={{ alignSelf: 'flex-start', paddingInline: 0 }}
+                          onClick={(e) => handleLoadEarlier(m.id, e)}
+                        >
+                          加载更早（剩余
+                          {tail.hiddenStepCount > 0 ? ` ${tail.hiddenStepCount} 步` : ''}
+                          {tail.hiddenReasoningChars > 0 ? ` ${tail.hiddenReasoningChars} 字` : ''}）
+                        </button>
+                      )}
+                      {tail.visibleReasoning && (
+                        <div className="dim" style={{ whiteSpace: 'pre-wrap' }}>
+                          {tail.visibleReasoning}
+                        </div>
+                      )}
+                      {tail.visibleSteps.map((st) => (
+                        <div
+                          key={st.id}
+                          style={{
+                            color:
+                              st.ok === true
+                                ? 'var(--ok)'
+                                : st.ok === false
+                                  ? 'var(--crit-soft)'
+                                  : 'var(--dim)',
+                          }}
+                        >
+                          {st.title}
+                          {st.duration_ms != null ? ` (${st.duration_ms}ms)` : ''}
+                          {st.detail ? ` — ${st.detail}` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                );
+              })()}
+
+            <div style={{ whiteSpace: 'pre-wrap' }}>
+              {m.text || (m.streaming ? '正在生成回复…' : '')}
             </div>
-          ))}
-        </div>
-      )}
+
+            {m.role === 'assistant' && (
+              <div className="assistant-msg-foot">
+                <span className="dim num" style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span>
+                    {[
+                      m.streaming ? '实时流式输出中' : m.trackLabel,
+                      m.tokensSummary,
+                      m.costUsd != null ? `$${m.costUsd.toFixed(4)}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                  {m.costUsd != null && !m.streaming && (
+                    <span className="attribution-pill" title="该轮推理账本凭证已落盘锁定">
+                      已归因
+                    </span>
+                  )}
+                </span>
+                {onForkThread && m.nodeId && !m.streaming && (
+                  <button
+                    type="button"
+                    className="btn-ghost is-compact"
+                    onClick={() =>
+                      void onForkThread(
+                        m.nodeId!,
+                        `${selection?.label ?? projectLabel} · 分支`,
+                      )
+                    }
+                    title="从这条回复分叉新的独立对话分支"
+                  >
+                    分叉对话
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
 
       <div className="assistant-suggestions">
-        {suggestions.map((s) => (
+        {suggestions.slice(0, 3).map((s) => (
           <button
             key={s}
             type="button"
-            className="btn-xs assistant-suggestion"
+            className="btn-inst is-compact assistant-suggestion"
             onClick={() => onSuggestion(s)}
             title="加入待执行指令队列"
           >
@@ -435,88 +444,31 @@ export function AssistantPane({
         ))}
       </div>
 
-      <div className="composer" style={{ marginTop: 12 }}>
-        {queue.length > 0 && (
-          <div className="composer-queue">
-            <div className="composer-queue-banner">
-              <span>顺序待办队列（共 {queue.length} 条）</span>
-            </div>
-            {queue.map((q) => (
-              <div className="composer-queue-row" key={q.id}>
-                <span className="dim" style={{ fontSize: 10.5 }}>
-                  排队
-                </span>
-                <span className="ellipsis" style={{ flex: 1 }}>
-                  {q.text}
-                </span>
-                <button
-                  type="button"
-                  className="quiet-btn"
-                  onClick={() => {
-                    void onSend(q.text);
-                    onRemoveQueue(q.id);
-                  }}
-                >
-                  执行
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  onClick={() => onRemoveQueue(q.id)}
-                  title="移出队列"
-                  aria-label="移出队列"
-                >
-                  <CloseIcon />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        <textarea
-          className="composer-input"
-          aria-label="向导演助手发送指令"
-          rows={2}
-          value={draft}
+      <div style={{ marginTop: 8 }}>
+        <Composer
+          draftKey={`video-assistant:${projectLabel}`}
+          threadId={activeThread?.id ?? null}
+          writeToolLocked={activeThread?.status === 'blocked'}
           placeholder={
             isThreadRunning && onSteerTurn
               ? '当前正在执行，发送将实时插话引导…'
-              : '描述你的剪辑想法，附带的画布节点或时间线片段将自动带入上下文…'
+              : '描述你的剪辑想法，选中的画布节点将自动带入上下文…'
           }
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              void submit();
-            }
+          queue={queue}
+          model={wb?.model ?? ''}
+          effort={wb?.effort ?? 'high'}
+          modelOptions={wb?.availableModels}
+          effortOptions={wb?.effortOptions}
+          onSend={async (text) => {
+            const ok = await (isThreadRunning && onSteerTurn ? onSteerTurn(text) : onSend(text));
+            return ok !== false;
           }}
+          onAddQueue={onSuggestion}
+          onRemoveQueue={onRemoveQueue}
+          onChangeModel={(val) => wb?.setModel(val)}
+          onChangeEffort={(val) => wb?.setEffort(val)}
         />
-        {sendError && (
-          <div className="composer-error-banner" role="alert">
-            <span className="ellipsis">{sendError}</span>
-            <button type="button" className="btn-xs" onClick={() => void submit()}>
-              重试
-            </button>
-          </div>
-        )}
-        <div className="composer-bar">
-          <div className="composer-tools">
-            <span className="quick-trigger">
-              {effectiveSelection ? effectiveSelection.label : projectLabel || '当前项目'}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="composer-send"
-            onClick={() => void submit()}
-            title="发送"
-            aria-label="发送"
-            disabled={!draft.trim() || sending}
-          >
-            <SendArrowIcon />
-          </button>
-        </div>
       </div>
-    </>
+    </div>
   );
 }

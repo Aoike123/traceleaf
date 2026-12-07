@@ -291,20 +291,9 @@ export function DirectorStage({
       <div className="vw-dir-upper">
         {leftDrawer}
         <div className="vw-dir-monitor-col">
-          {/* Director Sub-Composition Breadcrumb Header */}
+          {/* Director Sub-Composition Breadcrumb Header (canvas/director mode toggle lives in TitleBar) */}
           <div className="vw-dir-vhead">
             <div className="vw-dir-breadcrumb">
-              <button
-                type="button"
-                className="vw-btn vw-btn-ghost"
-                style={{ height: 24, fontSize: 12 }}
-                onClick={onReturnToCanvas}
-              >
-                ← 返回画布
-              </button>
-              <span aria-hidden="true" style={{ color: 'var(--vw-line)' }}>
-                |
-              </span>
               {compStack.map((entry, idx) => (
                 <span key={`${entry.path}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   {idx > 0 && <span aria-hidden="true">/</span>}

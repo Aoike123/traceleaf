@@ -70,8 +70,7 @@ async function assertSpaceA11yAndGeometry(
     const selectors = [
       '.titlebar button',
       '.left-rail button',
-      '.right-rail .bar button',
-      '.right-rail-strip button',
+      '.right-slot .bar button',
       '.stage-tabs button',
       '.stage-toolbar button',
       '.worktree-strip button',
@@ -112,7 +111,7 @@ async function assertSpaceA11yAndGeometry(
 }
 
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
-  test('all 8 spaces pass WCAG 2.2 AA axe-core scan, zero overflow, and >= 24x24px target sizes', async ({
+  test('all studios, dual TitleBar popovers, and 5 plugin overlays pass WCAG 2.2 AA axe-core scan, zero overflow, and >= 24x24px target sizes', async ({
     page,
   }, testInfo) => {
     const errors: string[] = [];
@@ -126,30 +125,36 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
 
     const leftRail = page.locator('.left-rail');
 
-    // 1. CEO space (`总览`) + strict Composer tab-scoping
-    await assertSpaceA11yAndGeometry(page, testInfo, 'ceo');
+    // 1. Default Code Studio (`code` + `right-slot`)
+    await expect(page.locator('.worktree-strip')).toBeVisible();
     await expect(page.locator('.detail-bottom-inner .composer-input')).toBeVisible();
-    await page.locator('.stage-tabs [role="tab"]', { hasText: '账号产线' }).click();
-    await expect(page.locator('.detail-bottom-wrap')).toHaveCount(0);
-    await expect(page.locator('.center-stage .composer')).toHaveCount(0);
-    await assertSpaceA11yAndGeometry(page, testInfo, 'ceo-accounts');
-    await page.locator('.stage-tabs [role="tab"]', { hasText: '部门日报' }).click();
-    await expect(page.locator('.detail-bottom-wrap')).toHaveCount(0);
-    await expect(page.locator('.center-stage .composer')).toHaveCount(0);
-    await assertSpaceA11yAndGeometry(page, testInfo, 'ceo-reports');
-    await page.getByRole('button', { name: /返回收件箱下达任务/ }).click();
-    await expect(page.locator('.detail-bottom-inner .composer-input')).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'code');
 
-    // Also scan right-rail telemetry tabs (`实时`, `概览`, `额度`, `历史`)
-    await page.locator('.right-rail [role="tab"]', { hasText: '实时' }).click();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'right-rail-live');
-    await page.locator('.right-rail [role="tab"]', { hasText: '额度' }).click();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'right-rail-quota');
-    await page.locator('.right-rail [role="tab"]', { hasText: '历史' }).click();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'right-rail-history');
+    // 2. TitleBar `Overview` & `agy-lens` floating popovers (`实时`, `概览`, `额度`, `历史与清理`)
+    const overviewBtn = page.locator('.titlebar button', { hasText: 'Overview' });
+    if ((await overviewBtn.count()) > 0) {
+      await overviewBtn.click();
+      await assertSpaceA11yAndGeometry(page, testInfo, 'titlebar-overview');
+      await page.keyboard.press('Escape');
+    }
 
-    // 2. Video Canvas & Director
-    await leftRail.locator('.nav-item', { hasText: '春季发布会 60s' }).first().click();
+    await page.locator('.titlebar .tb-lens-pill').click();
+    const lensPopover = page.locator('.tb-popover-card.is-lens');
+    await expect(lensPopover).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'agy-lens-overview');
+    await lensPopover.locator('[role="tab"]', { hasText: '实时' }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'agy-lens-live');
+    await lensPopover.locator('[role="tab"]', { hasText: '额度' }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'agy-lens-quota');
+    await lensPopover.locator('[role="tab"]', { hasText: '历史与清理' }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'agy-lens-history');
+    await page.keyboard.press('Escape');
+
+    // 3. `部门/员工切换` overlay + switch to Video Studio (`canvas` & `director`)
+    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-org');
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频工作区' }).first().click();
+
     await expect(page.locator('.vw-figstage')).toBeVisible();
     const treeFileRow = page.locator('.vw-drawer-left .vw-tree-row:has(.vw-tree-acts)').first();
     if ((await treeFileRow.count()) > 0) {
@@ -161,47 +166,42 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(page.locator('.vw-director')).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'video-director');
 
-    // 3. Code Studio (leave video space first so expanded left rail reveals code worktrees)
-    await leftRail.getByRole('button', { name: '总览' }).click();
-    const firstWorktree = leftRail.locator('.wt-row').first();
-    await expect(firstWorktree).toBeVisible();
-    await firstWorktree.click();
-    await expect(page.locator('.worktree-strip')).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'code');
-
-    // 4. Assets (`片库`)
-    await leftRail.getByRole('button', { name: '片库' }).click();
+    // 4. `全局资产库`
+    await leftRail.getByRole('button', { name: '全局资产库' }).click();
     await expect(page.getByTestId('asset-hub-stage')).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'assets');
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-assets');
 
-    // 5. Workshop (`做法库`)
-    await leftRail.getByRole('button', { name: '做法库' }).click();
+    // 5. `做法与模型组合 Hub` (all 4 tabs)
+    await leftRail.getByRole('button', { name: '做法与模型组合 Hub' }).click();
+    const strategy = page.getByTestId('strategy-stage');
+    await expect(strategy).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-hub');
+    await strategy.getByRole('tab', { name: '角色分工与备用池' }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-routing');
+    await strategy.getByRole('tab', { name: '做法库' }).click();
     await expect(page.getByTestId('workshop-stage')).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'workshop');
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-workshop');
+    await strategy.getByRole('tab', { name: '全局执行护栏' }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-guardrails');
 
-    // 6. Strategy (`分工与策略` + `全局执行护栏`)
-    await leftRail.getByRole('button', { name: '分工与策略' }).click();
-    await expect(page.getByTestId('strategy-stage')).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'strategy');
-    await page.getByTestId('strategy-stage').getByRole('tab', { name: '全局执行护栏' }).click();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'strategy-guardrails');
+    // 6. `引擎接入` (`对话引擎与账号池` + `媒体与配音生成服务`)
+    await leftRail.getByRole('button', { name: '引擎接入' }).click();
+    const engines = page.getByTestId('engines-stage');
+    await expect(engines).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-engines');
+    await engines.getByRole('tab', { name: '媒体与配音生成服务' }).click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-engines-media');
 
-    // 7. Engines (`引擎与模型` + `媒体与配音生成服务`)
-    await leftRail.getByRole('button', { name: '引擎与模型' }).click();
-    await expect(page.getByTestId('engines-stage')).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'engines');
-    await page.getByTestId('engines-stage').getByRole('tab', { name: '媒体与配音生成服务' }).click();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'engines-media');
-
-    // 8. Settings (`偏好设置`)
+    // 7. `偏好设置`
     await leftRail.getByRole('button', { name: '偏好设置' }).click();
     await expect(page.getByTestId('settings-stage')).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'settings');
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-settings');
+    await page.keyboard.press('Escape');
 
     expect(errors).toEqual([]);
   });
 
-  test('verifies Tab focus-visible, DarkroomSelect, CommandPalette trap, Shift+\\ focus mode, 5-tier Esc, cy-drill zero-jump, IME guard, and context menus', async ({
+  test('verifies Tab focus-visible, Composer quick-switch popovers, CommandPalette trap, Shift+\\ focus mode, 5-tier Esc, cy-drill zero-jump, IME guard, and context menus', async ({
     page,
   }, testInfo) => {
     const errors: string[] = [];
@@ -234,35 +234,13 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     ).toBe(true);
     await page.keyboard.press('Shift+Tab');
 
-    // B. DarkroomSelect ArrowDown/ArrowUp/Enter/Esc + focus return to trigger
-    const modelSelectTrigger = page.locator('.composer .dk-select-btn[aria-label^="模型"]');
-    await modelSelectTrigger.focus();
-    await expect(modelSelectTrigger).toBeFocused();
-    await page.keyboard.press('ArrowDown');
-    const selectMenu = page.locator('.composer .dk-select-menu[role="listbox"]');
-    await expect(selectMenu).toBeVisible();
-    await page.keyboard.press('ArrowDown');
+    // B. Composer bottom quick-switch capsules & Esc dismissal
+    const trackBtn = page.locator('.composer button[title="切换主控引擎与模型"]');
+    await trackBtn.click();
+    const trackPopover = page.locator('.composer-popover[aria-label="主控引擎与模型"]');
+    await expect(trackPopover).toBeVisible();
     await page.keyboard.press('Escape');
-    await expect(selectMenu).toHaveCount(0);
-    await expect(modelSelectTrigger).toBeFocused();
-
-    // Open again and select via ArrowDown + Enter
-    const initialModelLabel = await modelSelectTrigger.innerText();
-    await page.keyboard.press('ArrowDown');
-    await expect(selectMenu).toBeVisible();
-    await page.keyboard.press('ArrowDown');
-    await page.keyboard.press('Enter');
-    await expect(selectMenu).toHaveCount(0);
-    await expect(modelSelectTrigger).toBeFocused();
-    const nextModelLabel = await modelSelectTrigger.innerText();
-    expect(nextModelLabel).not.toBe('');
-    if ((await selectMenu.count()) === 0 && initialModelLabel === nextModelLabel) {
-      // ensure selecting another option if first was same
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('ArrowUp');
-      await page.keyboard.press('Enter');
-      await expect(modelSelectTrigger).toBeFocused();
-    }
+    await expect(trackPopover).toHaveCount(0);
 
     // C. CommandPalette (Ctrl+K) focus trap (Tab) & focus return on Esc
     const quickJumpBtn = page.locator('.titlebar .tb-chip').first();
@@ -307,18 +285,19 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     });
     await expect(composerInput).toHaveValue('测试中文输入法不误发送');
 
-    // Add to sequential queue via + trigger
     await page.locator('.composer button[aria-label="添加到下一步待办"]').click();
     const queueInput = page.locator('.composer-queue-add input');
     await expect(queueInput).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'ceo-queue-add');
+    await assertSpaceA11yAndGeometry(page, testInfo, 'code-queue-add');
     await queueInput.fill('排队任务一');
     await page.locator('.composer-queue-add button', { hasText: '加入' }).click();
     await expect(page.locator('.composer-queue-banner')).toContainText('顺序待办队列');
 
-    // E. .cy-drill zero-height-jump (<= 1px) & Esc returns focus to originating .cbar
-    await page.locator('.right-rail [role="tab"]', { hasText: '额度' }).click();
-    const cyStage = page.locator('.cy-stage');
+    // E. agy-lens `.cy-drill` zero-height-jump (<= 1px) & Esc returns focus to originating .cbar
+    await page.locator('.titlebar .tb-lens-pill').click();
+    const lensPopover = page.locator('.tb-popover-card.is-lens');
+    await lensPopover.locator('[role="tab"]', { hasText: '额度' }).click();
+    const cyStage = lensPopover.locator('.cy-stage');
     await expect(cyStage).toBeVisible();
     const beforeBox = await cyStage.boundingBox();
     expect(beforeBox).not.toBeNull();
@@ -330,39 +309,37 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     const afterBox = await cyStage.boundingBox();
     expect(afterBox).not.toBeNull();
     expect(Math.abs((afterBox?.height ?? 0) - (beforeBox?.height ?? 0))).toBeLessThanOrEqual(1);
-    await assertSpaceA11yAndGeometry(page, testInfo, 'right-rail-quota-drill');
     await page.keyboard.press('Escape');
     await expect(cyStage).not.toHaveClass(/is-drill/);
     await expect(firstCbar).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(lensPopover).toHaveCount(0);
 
     // F. Shift+\ dual-sidebar + video drawer focus mode round-trip
     const leftRail = page.locator('.left-rail');
-    await leftRail.locator('.nav-item', { hasText: '春季发布会 60s' }).first().click();
+    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频工作区' }).first().click();
     await expect(page.locator('.vw-figstage')).toBeVisible();
-    const rightMain = page.locator('.right-rail-main');
+    const rightSlot = page.locator('.right-slot');
     const fileDrawer = page.locator('.vw-drawer-left');
-    await expect(leftRail).toHaveClass(/is-rail-compact/);
-    await expect(rightMain).toBeVisible();
+    await expect(rightSlot).toBeVisible();
     await expect(fileDrawer).toBeVisible();
 
     await page.locator('.vw-figstage').click({ position: { x: 20, y: 20 } });
     await page.keyboard.press('Shift+Backslash');
-    await expect(rightMain).toBeHidden();
-    await expect(fileDrawer).toHaveClass(/is-collapsed/);
+    await expect(rightSlot).toHaveCount(0);
+    await expect(fileDrawer).toHaveCount(0);
 
     await page.keyboard.press('Shift+Backslash');
-    await expect(rightMain).toBeVisible();
-    await expect(fileDrawer).not.toHaveClass(/is-collapsed/);
-    await expect(leftRail).toHaveClass(/is-rail-compact/);
+    await expect(rightSlot).toBeVisible();
+    await expect(fileDrawer).toBeVisible();
 
     // G. 5-tier Esc unwind stack + FloatingEditor non-modal canvas + Canvas context menu
-    // Double-click a non-composition node to open FloatingEditor
     const docNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).first();
     await docNode.dblclick();
     const floatingEditor = page.locator('.vw-floating-editor[role="dialog"]');
     await expect(floatingEditor).toBeVisible();
 
-    // Canvas underneath remains non-modal & interactive (no blocking scrim; stage pointer works)
     await expect(page.locator('.vw-modal-scrim')).toHaveCount(0);
     await page.locator('.vw-figstage').click({ position: { x: 16, y: 16 }, force: true });
     await expect(floatingEditor).toBeVisible();
@@ -370,13 +347,6 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     // Tier 1 Esc closes FloatingEditor
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
-
-    // Tier 2 Esc closes RightSheetContainer popover
-    const modelSheetBtn = page.locator('.right-rail-main button', { hasText: '模型' }).first();
-    await modelSheetBtn.click();
-    await expect(modelSheetBtn).toHaveAttribute('aria-pressed', 'true');
-    await page.keyboard.press('Escape');
-    await expect(modelSheetBtn).toHaveAttribute('aria-pressed', 'false');
 
     // Tier 2 Esc closes canvas right-click context menu
     await page.locator('.vw-figstage').click({ button: 'right', position: { x: 40, y: 40 } });
@@ -391,9 +361,9 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(docNode).not.toHaveClass(/is-sel/);
 
-    // H. Context menus on Code diff / strip & Assets + Esc dismiss
-    await leftRail.getByRole('button', { name: '总览' }).click();
-    await leftRail.locator('.wt-row').first().click();
+    // H. Context menus on Code diff & Assets + Esc dismiss
+    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '研发工作区' }).first().click();
     await expect(page.locator('.worktree-strip')).toBeVisible();
     const diffTarget = page.locator('.diff-head').first();
     await expect(diffTarget).toBeVisible();
@@ -402,7 +372,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(page.locator('.vw-context-menu[role="menu"]')).toHaveCount(0);
 
-    await leftRail.getByRole('button', { name: '片库' }).click();
+    await leftRail.getByRole('button', { name: '全局资产库' }).click();
     const assetHub = page.getByTestId('asset-hub-stage');
     await expect(assetHub).toBeVisible();
     const assetCard = assetHub.locator('.asset-card').first();

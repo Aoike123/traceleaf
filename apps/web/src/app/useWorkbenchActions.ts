@@ -5,6 +5,11 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
   AttentionItem,
   CodeProjectGroup,
+  ComboHubRecord,
+  DepartmentRecord,
+  EmployeeRecord,
+  ExecutionBaseline,
+  MethodComboBinding,
   PlaybookRun,
   PoolEndpoint,
   RoleRoute,
@@ -40,6 +45,14 @@ export interface UseWorkbenchActionsParams {
   setRoleRoutes: Dispatch<SetStateAction<RoleRoute[]>>;
   poolStrategies: Record<string, RoutingStrategy>;
   setPoolStrategies: Dispatch<SetStateAction<Record<string, RoutingStrategy>>>;
+  comboHubs?: ComboHubRecord[];
+  methodComboBindings?: MethodComboBinding[];
+  activeEmployee?: EmployeeRecord | null;
+  executionBaseline?: ExecutionBaseline;
+  setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
+  setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
+  setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
+  setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
   threads: ThreadRecord[];
   setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
   threadNodes: ThreadNode[];
@@ -60,24 +73,22 @@ export interface UseWorkbenchActionsParams {
   refreshOperations: () => void;
   model: string;
   effort: string;
-  route: string;
   worktree: string;
   activeWorktreeId: string | null;
   activeVideoProjectId: string;
   activeVideoProjectIdRef: MutableRefObject<string>;
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
-  setCeoQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
-  setCeoLog: Dispatch<SetStateAction<string[]>>;
+  setOpsLog: Dispatch<SetStateAction<string[]>>;
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }
 
 export function useWorkbenchActions(params: UseWorkbenchActionsParams) {
-  const pushMessage = (target: 'ceo' | 'code', text: string) => {
+  const pushMessage = (target: 'ops' | 'code', text: string) => {
     const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
     const entry = `${stamp} · ${text}`;
-    if (target === 'ceo') params.setCeoLog((prev) => [...prev, entry]);
+    if (target === 'ops') params.setOpsLog((prev) => [...prev, entry]);
     else params.setCodeLog((prev) => [...prev, entry]);
   };
 
@@ -86,7 +97,7 @@ export function useWorkbenchActions(params: UseWorkbenchActionsParams) {
     rootPath: string,
     displayName?: string,
   ): Promise<WorkspaceSummary | null> => {
-    const target: 'ceo' | 'code' = studioId === 'code' ? 'code' : 'ceo';
+    const target: 'ops' | 'code' = studioId === 'code' ? 'code' : 'ops';
     try {
       const ws = await registerStudioWorkspace(studioId, rootPath, displayName);
       params.setTauriWorkspaces((prev) =>

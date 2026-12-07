@@ -7,7 +7,11 @@ import {
 } from 'react';
 import type {
   CodeProjectGroup,
+  ComboHubRecord,
+  DepartmentRecord,
+  EmployeeRecord,
   McnAccount,
+  MethodComboBinding,
   PlaybookRun,
   PoolEndpoint,
   RoleRoute,
@@ -18,13 +22,21 @@ import type {
   ThreadNode,
   ThreadRecord,
   VideoProjectEntry,
-  CeoViewData,
   CleanupItemViewData,
   LiveSessionViewData,
   LlmCallTelemetry,
   MediaJobTelemetry,
 } from '../../contracts/os.ts';
-import type { RuntimeBridgeInfo, ThreadSummary, WorkspaceSummary } from '../../lib/bridge.ts';
+import {
+  listComboHubs,
+  listDepartments,
+  listEmployees,
+  listRecentMediaJobs,
+  type RuntimeBridgeInfo,
+  type ThreadSummary,
+  type WorkspaceSummary,
+} from '../../lib/bridge.ts';
+import { getPreviewKernelState } from '../../lib/bridge/core.ts';
 import {
   hydrateRelativeTimestamp,
   loadCodeWorkspacesSeed,
@@ -45,7 +57,6 @@ import type { VideoWorkspaceContextValue } from '../contexts/VideoWorkspaceConte
 
 export function isSpaceId(value: string): value is SpaceId {
   return (
-    value === 'ceo' ||
     value === 'video' ||
     value === 'code' ||
     value === 'assets' ||
@@ -96,7 +107,11 @@ export interface UseWorkspaceCatalogSyncParams {
   setRoleRoutes: Dispatch<SetStateAction<RoleRoute[]>>;
   setPoolStrategies: Dispatch<SetStateAction<Record<string, RoutingStrategy>>>;
   setBaseCacheBytes: Dispatch<SetStateAction<number>>;
-  setCeoViewData: Dispatch<SetStateAction<CeoViewData>>;
+  setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
+  setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
+  setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
+  setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
+  setRecentMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
   setRolesCatalog: Dispatch<SetStateAction<RoleViewData[]>>;
   setCleanupItems: Dispatch<SetStateAction<CleanupItemViewData[]>>;
   setLiveSessions: Dispatch<SetStateAction<LiveSessionViewData[]>>;
@@ -104,13 +119,12 @@ export interface UseWorkspaceCatalogSyncParams {
   setSeedQuota: Dispatch<SetStateAction<QuotaTelemetryModel>>;
   setSeedHistory: Dispatch<SetStateAction<HistoryTelemetryModel>>;
   setRunningTaskIds: Dispatch<SetStateAction<string[]>>;
-  setCeoQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
   setLlmCalls: Dispatch<SetStateAction<LlmCallTelemetry[]>>;
   setMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
   setVideoProjects: Dispatch<SetStateAction<VideoProjectEntry[]>>;
   setCodeProjects: Dispatch<SetStateAction<CodeProjectGroup[]>>;
   setWorktreeSeedContexts: Dispatch<SetStateAction<Record<string, WorktreeSeedContext>>>;
-  setCeoLog: Dispatch<SetStateAction<string[]>>;
+  setOpsLog: Dispatch<SetStateAction<string[]>>;
   setExpandedProjectIds: Dispatch<SetStateAction<string[]>>;
   selectSpace: (space: SpaceId) => void;
   video: VideoWorkspaceContextValue;
@@ -137,7 +151,11 @@ export function useWorkspaceCatalogSync({
   setRoleRoutes,
   setPoolStrategies,
   setBaseCacheBytes,
-  setCeoViewData,
+  setDepartments,
+  setEmployees,
+  setComboHubs,
+  setMethodComboBindings,
+  setRecentMediaJobs,
   setRolesCatalog,
   setCleanupItems,
   setLiveSessions,
@@ -145,13 +163,12 @@ export function useWorkspaceCatalogSync({
   setSeedQuota,
   setSeedHistory,
   setRunningTaskIds,
-  setCeoQueue,
   setLlmCalls,
   setMediaJobs,
   setVideoProjects,
   setCodeProjects,
   setWorktreeSeedContexts,
-  setCeoLog,
+  setOpsLog,
   setExpandedProjectIds,
   selectSpace,
   video,
@@ -173,14 +190,22 @@ export function useWorkspaceCatalogSync({
       loadShellTelemetrySeed(),
       loadVideoWorkspacesSeed(),
       loadCodeWorkspacesSeed(),
+      listDepartments(),
+      listEmployees(),
+      listComboHubs(),
+      listRecentMediaJobs(undefined, 20),
     ])
-      .then(([shellSeed, videoSeed, codeSeed]) => {
+      .then(([shellSeed, videoSeed, codeSeed, depts, emps, hubs, recentJobs]) => {
         if (cancelled) return;
         setEndpoints(shellSeed.endpoints);
         setRoleRoutes(shellSeed.roleRoutes);
         setPoolStrategies(shellSeed.poolStrategies);
         setBaseCacheBytes(shellSeed.leftRail.cacheBytes);
-        setCeoViewData(shellSeed.ceo);
+        setDepartments(depts);
+        setEmployees(emps);
+        setComboHubs(hubs);
+        setMethodComboBindings(structuredClone(getPreviewKernelState().methodComboBindings));
+        setRecentMediaJobs(recentJobs);
         setRolesCatalog(shellSeed.roles);
         setCleanupItems(shellSeed.cleanup);
         setLiveSessions(shellSeed.live);
@@ -188,11 +213,8 @@ export function useWorkspaceCatalogSync({
         setSeedQuota(shellSeed.quota as unknown as QuotaTelemetryModel);
         setSeedHistory(shellSeed.history as unknown as HistoryTelemetryModel);
         setRunningTaskIds(
-          shellSeed.ceo.running.filter((t) => t.state === 'running').map((t) => t.id),
+          shellSeed.threads.filter((th) => !th.archived && th.status === 'running').map((th) => th.id),
         );
-        if (shellSeed.ceo.queueSeed) {
-          setCeoQueue([{ id: 'q_seed', text: shellSeed.ceo.queueSeed }]);
-        }
 
         const hydratedThreads: ThreadRecord[] = shellSeed.threads.map((th) => {
           const ts = hydrateRelativeTimestamp(now, th.offsetMinutes);
@@ -279,7 +301,7 @@ export function useWorkspaceCatalogSync({
       .catch((err) => {
         if (!cancelled) {
           const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-          setCeoLog((prev) => [
+          setOpsLog((prev) => [
             ...prev,
             `${stamp} · 外部种子加载失败: ${err instanceof Error ? err.message : String(err)}`,
           ]);
@@ -296,9 +318,12 @@ export function useWorkspaceCatalogSync({
     setActiveWorktreeId,
     setBaseCacheBytes,
     setBranchLeavesByThread,
-    setCeoLog,
-    setCeoQueue,
-    setCeoViewData,
+    setComboHubs,
+    setDepartments,
+    setEmployees,
+    setMethodComboBindings,
+    setRecentMediaJobs,
+    setOpsLog,
     setCleanupItems,
     setCodeProjects,
     setEndpoints,

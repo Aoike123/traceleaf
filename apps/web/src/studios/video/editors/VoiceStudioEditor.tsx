@@ -3,6 +3,7 @@
  * Aligned strictly with `voice.rs` (`version`, `title`, `voice`, `sentences`, `audio`, `updatedAt`).
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useOptionalWorkbench } from '../../../app/WorkbenchContext.tsx';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CompositionDocument,
@@ -38,28 +39,6 @@ interface VoiceEditSession {
   synthesizing: boolean;
 }
 
-function playWebAudioPreview(durationSec: number, timbreId?: VoiceTimbreId | null) {
-  if (typeof window === 'undefined') return;
-  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctx) return;
-  const ac = new Ctx();
-  const osc = ac.createOscillator();
-  const gain = ac.createGain();
-  const seed = timbreId ? timbreId.charCodeAt(2) : 100;
-  osc.type = 'triangle';
-  osc.frequency.value = 165 + (seed % 6) * 28;
-  gain.gain.setValueAtTime(0.001, ac.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.12, ac.currentTime + 0.05);
-  gain.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + Math.min(1.6, durationSec));
-  osc.connect(gain);
-  gain.connect(ac.destination);
-  osc.start();
-  osc.stop(ac.currentTime + Math.min(1.6, durationSec));
-  window.setTimeout(() => {
-    void ac.close().catch(() => {});
-  }, 1800);
-}
-
 export function VoiceStudioEditor({
   open,
   voicePath,
@@ -71,6 +50,7 @@ export function VoiceStudioEditor({
   onSaveComposition,
   onClose,
 }: VoiceStudioEditorProps) {
+  const wb = useOptionalWorkbench();
   const [doc, setDoc] = useState<VoiceDocument | null>(null);
   const [activeSentenceId, setActiveSentenceId] = useState<string | null>(null);
   const [deletedUndo, setDeletedUndo] = useState<{ index: number; sentence: VoiceSentence } | null>(null);
@@ -234,9 +214,22 @@ export function VoiceStudioEditor({
         session.revision = updated.revision;
         setDoc(updated.doc);
       }
-      if (editSessionRef.current === session && !cancelSynthRef.current) setMessage(res.message);
+      if (editSessionRef.current === session && !cancelSynthRef.current) {
+        if (!res.supported) {
+          setError(res.message || '当前项目未配置真实语音合成（TTS）驱动，请前往引擎接入完成绑定');
+        } else {
+          setMessage(res.message);
+        }
+      }
     } catch (err) {
-      if (editSessionRef.current === session) setError(err instanceof Error ? err.message : String(err));
+      if (editSessionRef.current === session) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(
+          msg.includes('ambiguous') || msg.includes('超时')
+            ? `配音请求结果未明确（已锁定防重发）：${msg}`
+            : msg,
+        );
+      }
     } finally {
       session.synthesizing = false;
       if (editSessionRef.current === session) setSynthesizing(false);
@@ -249,22 +242,29 @@ export function VoiceStudioEditor({
       setPlayingId(null);
       return;
     }
-    setPlayingId(s.id);
-    if (s.audio?.file) {
-      const urlRes = await port.resolveMediaUrl(ctx, s.audio.file);
-      if (urlRes.ok) {
-        const audio = new Audio(urlRes.url);
-        audioRef.current = audio;
-        audio.onended = () => setPlayingId(null);
-        void audio.play().catch(() => {
-          playWebAudioPreview(1.4, s.voice ?? doc?.voice);
-          setPlayingId(null);
-        });
-        return;
-      }
+    setError('');
+    if (!s.audio?.file) {
+      setError('该句尚未合成真实音频文件，请先点击“批量合成”或在引擎接入配置 TTS 服务');
+      return;
     }
-    playWebAudioPreview(1.2, s.voice ?? doc?.voice);
-    window.setTimeout(() => setPlayingId(null), 1200);
+    setPlayingId(s.id);
+    const urlRes = await port.resolveMediaUrl(ctx, s.audio.file);
+    if (!urlRes.ok) {
+      setPlayingId(null);
+      setError(urlRes.reason || '未能解析配音音频文件，请检查工作区或 TTS 配置');
+      return;
+    }
+    const audio = new Audio(urlRes.url);
+    audioRef.current = audio;
+    audio.onended = () => setPlayingId(null);
+    audio.onerror = () => {
+      setPlayingId(null);
+      setError('音频播放失败，文件可能已损坏或路径无效');
+    };
+    void audio.play().catch(() => {
+      setPlayingId(null);
+      setError('浏览器阻止了音频自动播放或音频流不可读');
+    });
   };
 
   const handleInsertIntoComposition = async () => {
@@ -359,6 +359,10 @@ export function VoiceStudioEditor({
         <div
           role="alert"
           style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
             padding: '8px 12px',
             borderRadius: 'var(--vw-r)',
             background: 'var(--vw-err-weak)',
@@ -366,7 +370,19 @@ export function VoiceStudioEditor({
             fontSize: 12,
           }}
         >
-          {error}
+          <span>{error}</span>
+          {wb && (
+            <button
+              type="button"
+              className="btn-inst is-compact"
+              onClick={() => {
+                onClose();
+                wb.setActiveOverlay('engines');
+              }}
+            >
+              前往引擎接入
+            </button>
+          )}
         </div>
       )}
 
@@ -604,9 +620,16 @@ export function VoiceStudioEditor({
                   <button
                     type="button"
                     className="vw-btn"
-                    onClick={() => playWebAudioPreview(1.4, selectedTimbre)}
+                    onClick={() => {
+                      const firstWithAudio = doc?.sentences.find((s) => Boolean(s.audio?.file));
+                      if (firstWithAudio) {
+                        void handleAuditionSentence(firstWithAudio);
+                      } else {
+                        setError('当前音色尚无已合成音频，请先输入台词并点击左侧“批量合成”');
+                      }
+                    }}
                   >
-                    试听样音
+                    试听已合成片段
                   </button>
                 </div>
               </div>

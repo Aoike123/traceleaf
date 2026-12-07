@@ -411,3 +411,55 @@ export function MuteIcon({ size = 13, className }: IconProps) {
     </svg>
   );
 }
+
+export function BotIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="4.5" width="10" height="8" rx="2" />
+      <path d="M8 2.2v2.3M6 8.2h.01M10 8.2h.01M5.5 10.5h5" />
+    </svg>
+  );
+}
+
+export function HubIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="8" cy="8" r="2.1" />
+      <circle cx="3.2" cy="4" r="1.4" />
+      <circle cx="12.8" cy="4" r="1.4" />
+      <circle cx="3.2" cy="12" r="1.4" />
+      <circle cx="12.8" cy="12" r="1.4" />
+      <path d="M4.3 5l2.2 1.8M11.7 5L9.5 6.8M4.3 11l2.2-1.8M11.7 11L9.5 9.2" />
+    </svg>
+  );
+}
+
+export function MoreHorizontalIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round">
+      <circle cx="3.8" cy="8" r="1" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="8" r="1" fill="currentColor" stroke="none" />
+      <circle cx="12.2" cy="8" r="1" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function KeyIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="5.5" cy="9.5" r="2.7" />
+      <path d="M7.6 7.4L13 2M11 4l1.8 1.8" />
+    </svg>
+  );
+}
+
+export function BranchIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg {...svgProps(size, className)} strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="4.5" cy="3.5" r="1.5" />
+      <circle cx="4.5" cy="12.5" r="1.5" />
+      <circle cx="11.5" cy="6" r="1.5" />
+      <path d="M4.5 5v6M4.5 10c0-2.5 7-1 7-2.5" />
+    </svg>
+  );
+}

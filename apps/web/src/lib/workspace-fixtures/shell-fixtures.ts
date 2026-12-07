@@ -16,7 +16,7 @@ import type { CodeDiffFile, VideoSceneNode } from '../../contracts/os.ts';
 export function createLeftRailFixture(): LeftRailFixture {
   return {
     topNav: [
-      { space: 'ceo', label: '总览', badge: { kind: 'count' } },
+      { space: 'code', label: '代码工作区', badge: { kind: 'count' } },
       { space: 'assets', label: '片库', badge: { kind: 'none' } },
       { space: 'workshop', label: '做法库', badge: { kind: 'none' } },
       { space: 'strategy', label: '分工与策略', badge: { kind: 'none' } },

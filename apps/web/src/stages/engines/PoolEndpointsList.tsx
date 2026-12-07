@@ -1,7 +1,8 @@
-import type { MouseEvent } from 'react';
+import { useState, type MouseEvent } from 'react';
 import type { PoolEndpoint, RoutingStrategy } from '../../contracts/os.ts';
 import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
+import { KeyIcon } from '../../shell/Icons.tsx';
 import { AUTH_MODE_LABEL, PROTOCOL_LABEL, STRATEGY_LABEL } from './cliPresets.ts';
 
 export interface ProbeState {
@@ -17,6 +18,7 @@ export interface PoolEndpointsListProps {
   onToggleEndpoint: (id: string) => void;
   onEditEndpoint: (ep: PoolEndpoint) => void;
   onProbeEndpoint: (ep: PoolEndpoint) => void;
+  onDeleteEndpoint?: (id: string) => Promise<void> | void;
   onContextMenuEndpoint: (ep: PoolEndpoint, event: MouseEvent<HTMLDivElement>) => void;
   onResetFilters: () => void;
 }
@@ -40,14 +42,17 @@ export function PoolEndpointsList({
   onToggleEndpoint,
   onEditEndpoint,
   onProbeEndpoint,
+  onDeleteEndpoint,
   onContextMenuEndpoint,
   onResetFilters,
 }: PoolEndpointsListProps) {
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
   if (endpointsByPool.size === 0) {
     return (
       <div className="all-clear-line">
         <span>当前筛选条件下暂无匹配的 AI 服务</span>
-        <button type="button" className="quiet-btn" onClick={onResetFilters}>
+        <button type="button" className="btn-ghost is-compact" onClick={onResetFilters}>
           查看全部
         </button>
       </div>
@@ -76,6 +81,10 @@ export function PoolEndpointsList({
               const probe = probeById[ep.id];
               const canEdit =
                 ep.endpoint_kind.kind === 'llm_api' || ep.endpoint_kind.kind === 'cli_driver';
+              const modelsList =
+                ep.supported_models && ep.supported_models.length > 0
+                  ? ep.supported_models
+                  : ep.models;
               return (
                 <div
                   className="endpoint-card"
@@ -100,15 +109,26 @@ export function PoolEndpointsList({
                       />
                       {humanizeEndpointName(ep.id)}
                     </span>
-                    <span className="dim num" style={{ fontSize: 11 }}>
-                      优先级 {ep.weight} · 并发 {ep.active_permits ?? 0}/{ep.max_concurrency}
-                    </span>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      {ep.credential_bound !== undefined && (
+                        <span
+                          className={`status-chip ${ep.credential_bound ? '' : 'is-draft'}`}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        >
+                          <KeyIcon size={10} />
+                          {ep.credential_bound ? '凭据已绑定' : '未绑密钥'}
+                        </span>
+                      )}
+                      <span className="dim num" style={{ fontSize: 11 }}>
+                        权重 {ep.weight} · 并发 {ep.active_permits ?? 0}/{ep.max_concurrency}
+                      </span>
+                    </div>
                   </div>
                   <div className="dim ellipsis" style={{ fontSize: 11.5 }}>
                     {endpointSummary(ep)}
                   </div>
                   <div className="dim num ellipsis" style={{ fontSize: 11 }}>
-                    支持模型：{ep.models.join(' · ')} · 延迟 {ep.avg_latency_ms ?? '—'} ms
+                    支持模型：{modelsList.join(' · ')} · 延迟 {ep.avg_latency_ms ?? '—'} ms
                   </div>
                   {probe && (
                     <div
@@ -122,7 +142,7 @@ export function PoolEndpointsList({
                   <div className="action-row">
                     <button
                       type="button"
-                      className="btn-xs"
+                      className="btn-inst is-compact"
                       onClick={() => onToggleEndpoint(ep.id)}
                     >
                       {ep.enabled ? '停用' : '启用'}
@@ -130,7 +150,7 @@ export function PoolEndpointsList({
                     {canEdit && (
                       <button
                         type="button"
-                        className="quiet-btn"
+                        className="btn-ghost is-compact"
                         onClick={() => onEditEndpoint(ep)}
                       >
                         编辑
@@ -138,12 +158,43 @@ export function PoolEndpointsList({
                     )}
                     <button
                       type="button"
-                      className="quiet-btn"
+                      className="btn-ghost is-compact"
                       disabled={probe?.status === 'testing'}
                       onClick={() => onProbeEndpoint(ep)}
                     >
                       {probe?.status === 'testing' ? '测速中…' : '测速'}
                     </button>
+                    {onDeleteEndpoint && (
+                      confirmDeleteId === ep.id ? (
+                        <div className="inline-confirm">
+                          <button
+                            type="button"
+                            className="btn-danger is-compact"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              void onDeleteEndpoint(ep.id);
+                            }}
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost is-compact"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-danger is-compact"
+                          onClick={() => setConfirmDeleteId(ep.id)}
+                        >
+                          删除
+                        </button>
+                      )
+                    )}
                   </div>
                 </div>
               );

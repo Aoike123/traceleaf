@@ -71,10 +71,16 @@ export function LivePane({
           const mins = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
           const secs = String(elapsedSec % 60).padStart(2, '0');
           const parentTitle = t.parent_thread_id ? byId.get(t.parent_thread_id)?.title : null;
+          const trackModelOrPool =
+            t.track.track === 'adaptive'
+              ? (t.track.model ?? t.track.pool_chain[0] ?? '自适应')
+              : t.track.track === 'native'
+                ? (t.track.model ?? t.track.pool_id)
+                : t.track.model;
           return {
             id: t.id,
             title: t.title,
-            subtitle: `${humanizeRoleId(t.role_id)} · ${t.track.model ?? t.track.pool_id} · ${humanizeThreadStatus(t.status)}${parentTitle ? ` · 分叉自 ${parentTitle}` : ''}`,
+            subtitle: `${humanizeRoleId(t.role_id)} · ${trackModelOrPool} · ${humanizeThreadStatus(t.status)}${parentTitle ? ` · 分叉自 ${parentTitle}` : ''}`,
             space: t.studio_id === 'code' ? 'code' : 'video',
             source: trackSource,
             elapsed: `${mins}:${secs}`,

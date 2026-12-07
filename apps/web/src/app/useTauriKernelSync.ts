@@ -8,8 +8,13 @@ import { useEffect, useRef } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
   AttentionItem,
+  ComboHubRecord,
   ContextBreakdown,
+  DepartmentRecord,
+  EmployeeRecord,
   LlmCallTelemetry,
+  MediaJobTelemetry,
+  MethodComboBinding,
   PoolEndpoint,
   QuotaCycleSnapshot,
   RoleRoute,
@@ -72,9 +77,14 @@ export interface UseTauriKernelSyncParams {
   setRoleRoutes: Dispatch<SetStateAction<RoleRoute[]>>;
   setPoolStrategies: Dispatch<SetStateAction<Record<string, RoutingStrategy>>>;
   setQuotaCycles: Dispatch<SetStateAction<QuotaCycleSnapshot[]>>;
+  setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
+  setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
+  setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
+  setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
+  setRecentMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
   setResolvedApprovals: Dispatch<SetStateAction<Record<string, string>>>;
   setOperationsRevision: Dispatch<SetStateAction<number>>;
-  setCeoLog: Dispatch<SetStateAction<string[]>>;
+  setOpsLog: Dispatch<SetStateAction<string[]>>;
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }
 
@@ -97,9 +107,14 @@ export function useTauriKernelSync({
   setRoleRoutes,
   setPoolStrategies,
   setQuotaCycles,
+  setDepartments,
+  setEmployees,
+  setComboHubs,
+  setMethodComboBindings,
+  setRecentMediaJobs,
   setResolvedApprovals,
   setOperationsRevision,
-  setCeoLog,
+  setOpsLog,
   setCodeLog,
 }: UseTauriKernelSyncParams) {
   const seenDedupeKeysRef = useRef(new Set<string>());
@@ -174,11 +189,16 @@ export function useTauriKernelSync({
             setPoolStrategies(strategies as Record<string, RoutingStrategy>);
           }
           setQuotaCycles(boot.telemetry.quota_cycles);
+          if (boot.departments) setDepartments(boot.departments);
+          if (boot.employees) setEmployees(boot.employees);
+          if (boot.combo_hubs) setComboHubs(boot.combo_hubs);
+          if (boot.method_combo_bindings) setMethodComboBindings(boot.method_combo_bindings);
+          if (boot.recent_media_jobs) setRecentMediaJobs(boot.recent_media_jobs);
         })
         .catch((err) => {
           if (!cancelled) {
             const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-            setCeoLog((prev) => [
+            setOpsLog((prev) => [
               ...prev,
               `${stamp} · Tauri 初始化拉取失败: ${formatBridgeError(err)}`,
             ]);
@@ -264,12 +284,12 @@ export function useTauriKernelSync({
       if (cancelled || !evt || typeof evt !== 'object' || typeof evt.type !== 'string') return;
       const evtThreadId = evt.type === 'usage_recorded' ? evt.call.thread_id : evt.thread_id;
       const threadMatch = (tauriThreadsRef.current ?? []).find((t) => t.id === evtThreadId);
-      const logTarget: 'ceo' | 'code' = threadMatch?.studio_id === 'code' ? 'code' : 'ceo';
+      const logTarget: 'ops' | 'code' = threadMatch?.studio_id === 'code' ? 'code' : 'ops';
       const appendLog = (msg: string) => {
         const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         const entry = `${stamp} · ${msg}`;
         if (logTarget === 'code') setCodeLog((prev) => [...prev, entry]);
-        else setCeoLog((prev) => [...prev, entry]);
+        else setOpsLog((prev) => [...prev, entry]);
       };
 
       switch (evt.type) {
@@ -526,9 +546,14 @@ export function useTauriKernelSync({
     setRoleRoutes,
     setPoolStrategies,
     setQuotaCycles,
+    setDepartments,
+    setEmployees,
+    setComboHubs,
+    setMethodComboBindings,
+    setRecentMediaJobs,
     setResolvedApprovals,
     setOperationsRevision,
-    setCeoLog,
+    setOpsLog,
     setCodeLog,
   ]);
 }

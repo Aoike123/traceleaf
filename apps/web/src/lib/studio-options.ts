@@ -10,29 +10,13 @@ import type {
   VoiceTimbrePreset,
 } from '../contracts/video-studio.ts';
 
-export const DEFAULT_SPACE: SpaceId = 'ceo';
+export const DEFAULT_SPACE: SpaceId = 'code';
 export const DEFAULT_RIGHT_TAB: RightTabId = 'overview';
 export const DEFAULT_VIDEO_MODE: VideoModeTab = 'canvas';
-export const DEFAULT_MODEL = 'gpt-5.4';
-export const DEFAULT_EFFORT = 'High';
-export const DEFAULT_ROUTE = '@自动矩阵';
+export const DEFAULT_EFFORT = 'high';
+export const DEFAULT_TRACK_MODE = 'adaptive' as const;
 
-export const MODEL_OPTIONS: readonly string[] = [
-  'gpt-5.4',
-  'gpt-5.4-mini',
-  'gpt-6.2-astra',
-  'gpt-6.2-sol',
-  'gemini-3-pro',
-];
-
-export const EFFORT_OPTIONS: readonly string[] = ['Low', 'Medium', 'High', 'Max'];
-
-export const ROUTE_OPTIONS: readonly string[] = [
-  '@自动矩阵',
-  '@视频导演',
-  '@代码架构',
-  '@配音子员工',
-];
+export const EFFORT_OPTIONS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 export const DRIVER_IDS = [
   'custom',

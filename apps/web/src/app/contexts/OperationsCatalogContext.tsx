@@ -15,14 +15,17 @@ import {
 } from 'react';
 import type {
   AttentionItem,
-  CeoViewData,
   CleanupItemViewData,
   CliDriverPreset,
   CodeProjectGroup,
+  ComboHubRecord,
+  DepartmentRecord,
+  EmployeeRecord,
   LiveSessionViewData,
   LlmCallTelemetry,
   McnAccount,
   MediaJobTelemetry,
+  MethodComboBinding,
   PlaybookRun,
   PoolEndpoint,
   QuotaCycleSnapshot,
@@ -54,25 +57,6 @@ import {
 } from '../../lib/telemetry-models.ts';
 import { useBridgeQuery } from '../../lib/use-playbooks.ts';
 
-const EMPTY_CEO_VIEW_DATA: CeoViewData = {
-  subtitle: '需要你拍板的事项、进行中的任务与全局派活',
-  approvals: [],
-  browser: {
-    sessionLabel: '未配置接管会话',
-    url: '',
-    bannerText: '当前暂无需要人工登录或二次验证的网页会话',
-    pageTitle: '浏览器协助视口',
-    pageDetail: '',
-    cursorLabel: '空闲',
-    metrics: [],
-    confirmTitle: '',
-    confirmDetail: '',
-  },
-  running: [],
-  dock: [],
-  queueSeed: '',
-};
-
 export interface OperationsCatalogContextValue {
   bridge: RuntimeBridgeInfo;
   operationsRevision: number;
@@ -100,8 +84,17 @@ export interface OperationsCatalogContextValue {
   resolvedApprovals: Record<string, string>;
   setResolvedApprovals: Dispatch<SetStateAction<Record<string, string>>>;
 
-  ceoViewData: CeoViewData;
-  setCeoViewData: Dispatch<SetStateAction<CeoViewData>>;
+  departments: DepartmentRecord[];
+  setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
+  employees: EmployeeRecord[];
+  setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
+  comboHubs: ComboHubRecord[];
+  setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
+  methodComboBindings: MethodComboBinding[];
+  setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
+  recentMediaJobs: MediaJobTelemetry[];
+  setRecentMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
+
   rolesCatalog: RoleViewData[];
   setRolesCatalog: Dispatch<SetStateAction<RoleViewData[]>>;
   cleanupItems: CleanupItemViewData[];
@@ -132,11 +125,11 @@ export interface OperationsCatalogContextValue {
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
 
-  ceoLog: string[];
-  setCeoLog: Dispatch<SetStateAction<string[]>>;
+  opsLog: string[];
+  setOpsLog: Dispatch<SetStateAction<string[]>>;
   codeLog: string[];
   setCodeLog: Dispatch<SetStateAction<string[]>>;
-  clearLogs: (target: 'ceo' | 'code') => void;
+  clearLogs: (target: 'ops' | 'code') => void;
 }
 
 const OperationsCatalogContext = createContext<OperationsCatalogContextValue | null>(null);
@@ -159,7 +152,12 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   const [quotaCycles, setQuotaCycles] = useState<QuotaCycleSnapshot[]>([]);
   const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, string>>({});
 
-  const [ceoViewData, setCeoViewData] = useState<CeoViewData>(EMPTY_CEO_VIEW_DATA);
+  const [departments, setDepartments] = useState<DepartmentRecord[]>([]);
+  const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
+  const [comboHubs, setComboHubs] = useState<ComboHubRecord[]>([]);
+  const [methodComboBindings, setMethodComboBindings] = useState<MethodComboBinding[]>([]);
+  const [recentMediaJobs, setRecentMediaJobs] = useState<MediaJobTelemetry[]>([]);
+
   const [rolesCatalog, setRolesCatalog] = useState<RoleViewData[]>([]);
   const [cleanupItems, setCleanupItems] = useState<CleanupItemViewData[]>([]);
   const [baseCacheBytes, setBaseCacheBytes] = useState<number>(0);
@@ -178,11 +176,11 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   const [tauriWorkspaces, setTauriWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [codeRuns, setCodeRuns] = useState<Record<string, PlaybookRun>>({});
 
-  const [ceoLog, setCeoLog] = useState<string[]>([]);
+  const [opsLog, setOpsLog] = useState<string[]>([]);
   const [codeLog, setCodeLog] = useState<string[]>([]);
 
-  const clearLogs = useCallback((target: 'ceo' | 'code') => {
-    if (target === 'ceo') setCeoLog([]);
+  const clearLogs = useCallback((target: 'ops' | 'code') => {
+    if (target === 'ops') setOpsLog([]);
     else setCodeLog([]);
   }, []);
 
@@ -215,8 +213,16 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       setQuotaCycles,
       resolvedApprovals,
       setResolvedApprovals,
-      ceoViewData,
-      setCeoViewData,
+      departments,
+      setDepartments,
+      employees,
+      setEmployees,
+      comboHubs,
+      setComboHubs,
+      methodComboBindings,
+      setMethodComboBindings,
+      recentMediaJobs,
+      setRecentMediaJobs,
       rolesCatalog,
       setRolesCatalog,
       cleanupItems,
@@ -245,8 +251,8 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       setTauriWorkspaces,
       codeRuns,
       setCodeRuns,
-      ceoLog,
-      setCeoLog,
+      opsLog,
+      setOpsLog,
       codeLog,
       setCodeLog,
       clearLogs,
@@ -269,7 +275,11 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       poolStrategies,
       quotaCycles,
       resolvedApprovals,
-      ceoViewData,
+      departments,
+      employees,
+      comboHubs,
+      methodComboBindings,
+      recentMediaJobs,
       rolesCatalog,
       cleanupItems,
       baseCacheBytes,
@@ -284,7 +294,7 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       codeProjects,
       tauriWorkspaces,
       codeRuns,
-      ceoLog,
+      opsLog,
       codeLog,
       clearLogs,
     ],

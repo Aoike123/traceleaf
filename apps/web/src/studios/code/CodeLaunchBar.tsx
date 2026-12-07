@@ -29,17 +29,14 @@ export interface CodeLaunchBarProps {
   queue: ComposerQueueItem[];
   model: string;
   effort: string;
-  route: string;
   modelOptions: string[];
   effortOptions: string[];
-  routeOptions: string[];
   onSend: (text: string) => Promise<boolean>;
   onSteerTurn?: (text: string) => Promise<void>;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onChangeModel: (v: string) => void;
   onChangeEffort: (v: string) => void;
-  onChangeRoute: (v: string) => void;
   browserTrigger: ReactNode;
 }
 
@@ -62,17 +59,14 @@ export function CodeLaunchBar({
   queue,
   model,
   effort,
-  route,
   modelOptions,
   effortOptions,
-  routeOptions,
   onSend,
   onSteerTurn,
   onAddQueue,
   onRemoveQueue,
   onChangeModel,
   onChangeEffort,
-  onChangeRoute,
   browserTrigger,
 }: CodeLaunchBarProps) {
   const errText = launchError || bindingsError || catalogError;
@@ -145,6 +139,8 @@ export function CodeLaunchBar({
 
         <Composer
           draftKey={`code:${worktree}`}
+          threadId={activeThread?.id ?? null}
+          writeToolLocked={activeThread?.status === 'blocked'}
           placeholder={
             mode === 'method'
               ? '描述本次需求，AI 将按选定的标准流程逐步推进…'
@@ -157,10 +153,8 @@ export function CodeLaunchBar({
           queue={queue}
           model={model}
           effort={effort}
-          route={route}
           modelOptions={modelOptions}
           effortOptions={effortOptions}
-          routeOptions={routeOptions}
           onSend={
             mode === 'method'
               ? onLaunch
@@ -175,7 +169,6 @@ export function CodeLaunchBar({
           onRemoveQueue={onRemoveQueue}
           onChangeModel={onChangeModel}
           onChangeEffort={onChangeEffort}
-          onChangeRoute={onChangeRoute}
           browserTrigger={browserTrigger}
         />
       </div>

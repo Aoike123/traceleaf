@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useMemo,
   useRef,
@@ -10,6 +11,8 @@ import {
 } from 'react';
 import type {
   ContextBreakdown,
+  DepartmentRecord,
+  EmployeeRecord,
   LlmCallTelemetry,
   PlaybookLaunchRequest,
   ProfileTierId,
@@ -26,6 +29,11 @@ import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import type { ComposerQueueItem } from '../../shell/Composer.tsx';
 import type { AssistantMessage } from '../../shell/right-rail/formatters.ts';
 import type { CodeStudioPort } from '../../studios/code/ports/codeStudioPort.ts';
+import {
+  deriveAvailableModels,
+  resolveConfigCascade,
+  type ResolvedCascadeResult,
+} from '../hooks/trackResolution.ts';
 import { useKernelRuntimeBindings } from '../hooks/useThreadStreaming.ts';
 import { useWorkspaceCatalogSync } from '../hooks/useWorkspaceCatalogSync.ts';
 import { useDerivedTelemetry } from '../useDerivedTelemetry.ts';
@@ -57,10 +65,14 @@ export interface KernelSessionContextValue {
   handleSelectWorktree: (worktreeId: string, target: SpaceId) => void;
   createVideoProject: (label: string) => void;
   createWorktree: (label: string, groupId?: string) => void;
-  ceoQueue: ComposerQueueItem[];
-  setCeoQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
   codeQueue: ComposerQueueItem[];
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
+  activeDepartment: DepartmentRecord | null;
+  activeEmployee: EmployeeRecord | null;
+  selectEmployee: (employeeId: string) => void;
+  availableModels: string[];
+  activeThread: ThreadRecord | null;
+  activeCascade: ResolvedCascadeResult;
   codeMessages: ThreadTurnMessage[];
   codeSessionCtx: StudioSessionCtx;
   videoSessionCtx: StudioSessionCtx;
@@ -93,7 +105,6 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const [tauriContextByThread, setTauriContextByThread] = useState<Record<string, ContextBreakdown>>({});
   const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
-  const [ceoQueue, setCeoQueue] = useState<ComposerQueueItem[]>([]);
   const [codeQueue, setCodeQueue] = useState<ComposerQueueItem[]>([]);
 
   const activeThreadIdRef = useRef<string | null>(null);
@@ -122,7 +133,6 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setBranchLeavesByThread,
     setMessagesByThread,
     setRunningTaskIds: nav.setRunningTaskIds,
-    setCeoQueue,
     setExpandedProjectIds: nav.setExpandedProjectIds,
     selectSpace: nav.selectSpace,
     video,
@@ -147,15 +157,61 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setRoleRoutes: ops.setRoleRoutes,
     setPoolStrategies: ops.setPoolStrategies,
     setQuotaCycles: ops.setQuotaCycles,
+    setDepartments: ops.setDepartments,
+    setEmployees: ops.setEmployees,
+    setComboHubs: ops.setComboHubs,
+    setMethodComboBindings: ops.setMethodComboBindings,
+    setRecentMediaJobs: ops.setRecentMediaJobs,
     setResolvedApprovals: ops.setResolvedApprovals,
     setOperationsRevision: ops.refreshOperations,
-    setCeoLog: ops.setCeoLog,
+    setOpsLog: ops.setOpsLog,
     setCodeLog: ops.setCodeLog,
   });
+
+  const activeEmployee = useMemo<EmployeeRecord | null>(() => {
+    if (ops.employees.length === 0) return null;
+    if (nav.activeEmployeeId) {
+      const matched = ops.employees.find((e) => e.id === nav.activeEmployeeId);
+      if (matched) return matched;
+    }
+    return (
+      ops.employees.find((e) => (nav.space === 'video' ? e.view_kind === 'video' : e.view_kind === 'code')) ??
+      ops.employees[0] ??
+      null
+    );
+  }, [nav.activeEmployeeId, nav.space, ops.employees]);
+
+  const activeDepartment = useMemo<DepartmentRecord | null>(() => {
+    if (ops.departments.length === 0) return null;
+    const deptId = activeEmployee?.department_id ?? nav.activeDepartmentId;
+    return (deptId ? ops.departments.find((d) => d.id === deptId) : undefined) ?? ops.departments[0] ?? null;
+  }, [activeEmployee?.department_id, nav.activeDepartmentId, ops.departments]);
+
+  const selectEmployee = useCallback(
+    (employeeId: string) => {
+      const emp = ops.employees.find((e) => e.id === employeeId);
+      if (!emp) return;
+      nav.setActiveEmployeeId(emp.id);
+      nav.setActiveDepartmentId(emp.department_id);
+      nav.setActiveOverlay(null);
+      nav.selectSpace(emp.view_kind === 'video' ? 'video' : 'code');
+      if (emp.view_kind === 'video' && emp.workspace_id) {
+        const vp = ops.videoProjects.find((p) => p.workspaceId === emp.workspace_id || p.id === emp.workspace_id);
+        if (vp) catalog.handleSelectVideoProject(vp);
+      } else if (emp.view_kind === 'code' && emp.workspace_id) {
+        const cg = ops.codeProjects.find((g) => g.workspaceId === emp.workspace_id || g.id === emp.workspace_id);
+        const firstWt = cg?.worktrees[0];
+        if (firstWt) catalog.handleSelectWorktree(firstWt.id, 'code');
+      }
+    },
+    [catalog, nav, ops.codeProjects, ops.employees, ops.videoProjects],
+  );
 
   const worktree = activeWorktreeId ?? 'wt-os-pool';
   const baseActions = useWorkbenchActions({
     ...ops,
+    activeEmployee,
+    executionBaseline: nav.executionBaseline,
     threads,
     setThreads,
     threadNodes,
@@ -170,12 +226,10 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setTauriTelemetry,
     model: nav.model,
     effort: nav.effort,
-    route: nav.route,
     worktree,
     activeWorktreeId,
     activeVideoProjectId: video.activeVideoProjectId,
     activeVideoProjectIdRef: video.activeVideoProjectIdRef,
-    setCeoQueue,
     setCodeQueue,
   });
 
@@ -194,6 +248,47 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     cleanedIds: nav.cleanedIds,
     refreshTick,
   });
+
+  const availableModels = useMemo(
+    () => deriveAvailableModels(ops.endpoints, ops.comboHubs),
+    [ops.comboHubs, ops.endpoints],
+  );
+
+  const activeThread = useMemo<ThreadRecord | null>(() => {
+    if (activeThreadId) {
+      const hit = threads.find((t) => t.id === activeThreadId);
+      if (hit) return hit;
+    }
+    return nav.space === 'video' ? derived.activeVideoThread : derived.activeCodeThread;
+  }, [activeThreadId, derived.activeCodeThread, derived.activeVideoThread, nav.space, threads]);
+
+  const activeCascade = useMemo<ResolvedCascadeResult>(
+    () =>
+      resolveConfigCascade({
+        thread: activeThread,
+        employee: activeEmployee,
+        methodId: activeEmployee?.method_id ?? derived.currentRun?.method_id ?? null,
+        comboHubs: ops.comboHubs,
+        methodComboBindings: ops.methodComboBindings,
+        endpoints: ops.endpoints,
+        roleRoutes: ops.roleRoutes,
+        globalExecutionBaseline: nav.executionBaseline,
+        requestedModel: nav.model || null,
+        requestedEffort: nav.effort,
+      }),
+    [
+      activeEmployee,
+      activeThread,
+      derived.currentRun?.method_id,
+      nav.effort,
+      nav.executionBaseline,
+      nav.model,
+      ops.comboHubs,
+      ops.endpoints,
+      ops.methodComboBindings,
+      ops.roleRoutes,
+    ],
+  );
 
   const bindings = useKernelRuntimeBindings({
     bridge: ops.bridge,
@@ -237,13 +332,17 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     steerTurn: baseActions.handleSteerTurn,
     cancelTurn: baseActions.handleCancelTurn,
     registerWorkspace: baseActions.handleRegisterWorkspace,
-    ceoQueue,
-    setCeoQueue,
     codeQueue,
     setCodeQueue,
+    activeDepartment,
+    activeEmployee,
+    selectEmployee,
+    availableModels,
+    activeThread,
+    activeCascade,
     actions: baseActions,
     derived,
-  }), [activeThreadId, activeWorktreeId, baseActions, bindings, branchLeavesByThread, catalog, ceoQueue, codeQueue, derived, tauriThreads, threads, worktree]);
+  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, selectEmployee, tauriThreads, threads, worktree]);
 
   return <KernelSessionContext.Provider value={value}>{children}</KernelSessionContext.Provider>;
 }

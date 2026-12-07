@@ -22,7 +22,6 @@ import {
   ShellNavigationProvider,
   useOptionalShellNavigation,
   useShellNavigation,
-  type CeoTab,
   type ShellNavigationContextValue,
 } from './contexts/ShellNavigationContext.tsx';
 import {
@@ -33,7 +32,6 @@ import {
 } from './contexts/VideoWorkspaceContext.tsx';
 
 export type {
-  CeoTab,
   KernelSessionContextValue,
   OperationsCatalogContextValue,
   ShellNavigationContextValue,

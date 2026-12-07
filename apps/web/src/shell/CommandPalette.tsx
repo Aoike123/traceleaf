@@ -1,12 +1,12 @@
 /**
  * Keyboard-first monochrome Command Palette (Ctrl/Cmd + K) for instant navigation
- * across spaces, video projects, git worktrees, and workbench actions.
+ * across top-left plugins, departments/employees, video projects, git worktrees,
+ * and workbench actions.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
-import { SPACE_REGISTRY } from '../app/spaces.ts';
+import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import { useWorkbench } from '../app/WorkbenchContext.tsx';
-import type { SpaceId } from '../contracts/os.ts';
 import { t } from '../lib/i18n.ts';
 import { ZoomIcon } from './Icons.tsx';
 
@@ -18,15 +18,6 @@ interface PaletteCommand {
   searchText: string;
   run: () => void;
 }
-
-const ORDERED_SPACES: SpaceId[] = [
-  'ceo',
-  'assets',
-  'workshop',
-  'strategy',
-  'engines',
-  'settings',
-];
 
 export function CommandPalette() {
   const wb = useWorkbench();
@@ -60,16 +51,27 @@ export function CommandPalette() {
   const commands = useMemo<PaletteCommand[]>(() => {
     const list: PaletteCommand[] = [];
 
-    for (const spaceId of ORDERED_SPACES) {
-      const meta = SPACE_REGISTRY[spaceId];
-      const label = t(wb.lang, meta.navKey);
+    for (const plugin of LEFT_PLUGIN_STACK) {
+      const label = wb.lang === 'zh' ? plugin.labelZh : plugin.labelEn;
       list.push({
-        id: `space:${spaceId}`,
-        group: t(wb.lang, 'palette.spaces'),
+        id: `plugin:${plugin.id}`,
+        group: '插件面板',
         label,
-        hint: wb.lang === 'zh' ? meta.crumbRootZh : meta.crumbRootEn,
-        searchText: `${label} ${meta.keywords.join(' ')}`,
-        run: () => wb.selectSpace(spaceId),
+        hint: plugin.descriptionZh,
+        searchText: `${label} ${plugin.keywords.join(' ')}`,
+        run: () => wb.setActiveOverlay(plugin.id),
+      });
+    }
+
+    for (const emp of wb.employees) {
+      const dept = wb.departments.find((d) => d.id === emp.department_id);
+      list.push({
+        id: `emp:${emp.id}`,
+        group: '数字员工',
+        label: `${dept ? `${dept.name} / ` : ''}${emp.name}`,
+        hint: emp.view_kind === 'video' ? '视频工作区' : '研发工作区',
+        searchText: `employee dept 部门 员工 ${dept?.name ?? ''} ${emp.name} ${emp.role_id}`,
+        run: () => wb.selectEmployee(emp.id),
       });
     }
 
@@ -80,7 +82,10 @@ export function CommandPalette() {
         label: proj.label,
         hint: `${proj.meta} · ${proj.subtitle}`,
         searchText: `video 视频 ${proj.label} ${proj.subtitle}`,
-        run: () => wb.handleSelectVideoProject(proj),
+        run: () => {
+          wb.setActiveOverlay(null);
+          wb.handleSelectVideoProject(proj);
+        },
       });
     }
 
@@ -92,7 +97,10 @@ export function CommandPalette() {
           label: `${grp.label} / ${wt.label}`,
           hint: wt.branch ? `${wt.branch} · ${wt.stat}` : wt.stat,
           searchText: `code worktree 代码 ${grp.label} ${wt.label} ${wt.branch ?? ''} ${wt.stat}`,
-          run: () => wb.handleSelectWorktree(wt.id, wt.space),
+          run: () => {
+            wb.setActiveOverlay(null);
+            wb.handleSelectWorktree(wt.id, wt.space);
+          },
         });
       }
     }
@@ -105,7 +113,10 @@ export function CommandPalette() {
         label: `${th.title}`,
         hint: t(wb.lang, 'rail.forkBranch'),
         searchText: `fork branch 分叉 ${th.title} ${th.studio_id}`,
-        run: () => wb.selectThread(th.id, th.studio_id),
+        run: () => {
+          wb.setActiveOverlay(null);
+          wb.selectThread(th.id, th.studio_id);
+        },
       });
     }
 
@@ -129,10 +140,18 @@ export function CommandPalette() {
       {
         id: 'act:right',
         group: t(wb.lang, 'palette.actions'),
-        label: wb.rightCollapsed ? '展开右侧遥测栏' : '隐藏右侧遥测栏',
+        label: wb.rightCollapsed ? '展开右侧工作区面板' : '隐藏右侧工作区面板',
         hint: 'Ctrl+\\',
-        searchText: 'right rail telemetry 右栏 遥测 折叠 展开',
+        searchText: 'right slot inspector panel 右栏 面板 折叠 展开',
         run: () => wb.setRightCollapsed((v) => !v),
+      },
+      {
+        id: 'act:lens',
+        group: t(wb.lang, 'palette.actions'),
+        label: '切换 agy-lens 算力监控浮窗',
+        hint: 'agy-lens',
+        searchText: 'agy-lens telemetry quota history 算力 监控 额度',
+        run: () => wb.setLensPopoverOpen((v) => !v),
       },
       {
         id: 'act:refresh',
@@ -168,8 +187,7 @@ export function CommandPalette() {
   return (
     <div
       className="cmd-palette-backdrop"
-      role="presentation"
-      onMouseDown={(e) => {
+      onClick={(e) => {
         if (e.target === e.currentTarget) wb.setPaletteOpen(false);
       }}
     >
@@ -181,90 +199,76 @@ export function CommandPalette() {
         aria-label={t(wb.lang, 'titlebar.quickJump')}
         onKeyDown={(e) => {
           if (e.key === 'Tab') {
-            e.preventDefault();
             const container = paletteRef.current;
-            if (!container) {
-              inputRef.current?.focus();
-              return;
-            }
+            if (!container) return;
             const focusables = Array.from(
-              container.querySelectorAll<HTMLElement>('input:not(:disabled), button:not(:disabled)'),
+              container.querySelectorAll<HTMLElement>(
+                'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+              ),
             );
-            if (focusables.length === 0) {
-              inputRef.current?.focus();
-              return;
+            if (focusables.length === 0) return;
+            const first = focusables[0]!;
+            const last = focusables[focusables.length - 1]!;
+            if (e.shiftKey && document.activeElement === first) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+              e.preventDefault();
+              first.focus();
             }
-            const activeEl = document.activeElement as HTMLElement | null;
-            const idx = activeEl ? focusables.indexOf(activeEl) : -1;
-            const nextIdx = e.shiftKey
-              ? idx <= 0
-                ? focusables.length - 1
-                : idx - 1
-              : idx < 0 || idx >= focusables.length - 1
-                ? 0
-                : idx + 1;
-            focusables[nextIdx]?.focus();
-          } else if (e.key === 'ArrowDown') {
-            e.preventDefault();
-            setCursor((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
-          } else if (e.key === 'ArrowUp') {
-            e.preventDefault();
-            setCursor((i) =>
-              filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0,
-            );
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            e.stopPropagation();
-            wb.setPaletteOpen(false);
           }
         }}
       >
-        <div className="cmd-palette-search">
-          <ZoomIcon size={14} />
+        <div className="cmd-palette-head">
+          <ZoomIcon size={15} />
           <input
             ref={inputRef}
+            className="cmd-palette-input"
             value={query}
-            aria-label={t(wb.lang, 'palette.placeholder')}
             placeholder={t(wb.lang, 'palette.placeholder')}
             onChange={(e) => {
               setQuery(e.target.value);
               setCursor(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setCursor((prev) =>
+                  filtered.length === 0 ? 0 : (prev + 1) % filtered.length,
+                );
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setCursor((prev) =>
+                  filtered.length === 0 ? 0 : (prev - 1 + filtered.length) % filtered.length,
+                );
+              } else if (e.key === 'Enter') {
                 e.preventDefault();
                 execute(filtered[safeCursor]);
               }
             }}
           />
-          <kbd className="kbd-chip">Esc</kbd>
+          <span className="tb-kbd">Esc</span>
         </div>
 
         <div className="cmd-palette-list" role="listbox">
           {filtered.length === 0 ? (
             <div className="cmd-palette-empty">{t(wb.lang, 'palette.empty')}</div>
           ) : (
-            filtered.map((cmd, idx) => {
-              const showGroup = idx === 0 || filtered[idx - 1].group !== cmd.group;
-              return (
-                <div key={cmd.id}>
-                  {showGroup && <div className="cmd-palette-group">{cmd.group}</div>}
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={idx === safeCursor}
-                    className="cmd-palette-item"
-                    onMouseEnter={() => setCursor(idx)}
-                    onClick={() => execute(cmd)}
-                  >
-                    <span className="ellipsis">{cmd.label}</span>
-                    <span className="dim num" style={{ fontSize: 11, flex: 'none' }}>
-                      {cmd.hint}
-                    </span>
-                  </button>
-                </div>
-              );
-            })
+            filtered.map((cmd, idx) => (
+              <button
+                key={cmd.id}
+                type="button"
+                role="option"
+                aria-selected={idx === safeCursor}
+                className={`cmd-palette-item ${idx === safeCursor ? 'is-selected' : ''}`}
+                onMouseEnter={() => setCursor(idx)}
+                onClick={() => execute(cmd)}
+              >
+                <span className="cmd-palette-group">{cmd.group}</span>
+                <span className="cmd-palette-label ellipsis">{cmd.label}</span>
+                <span className="cmd-palette-hint ellipsis">{cmd.hint}</span>
+              </button>
+            ))
           )}
         </div>
       </div>

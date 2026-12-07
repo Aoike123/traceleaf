@@ -6,7 +6,6 @@
  */
 import type {
   AttentionItem,
-  CeoViewData,
   CleanupItemViewData,
   CodeDiffFile,
   CodeProjectGroup,
@@ -22,7 +21,6 @@ import type {
   RoutingStrategy,
   ThreadNode,
   ThreadRecord,
-  TopNavEntry,
   VideoProjectEntry,
   WorkspaceRecord,
 } from '../contracts/os.ts';
@@ -58,11 +56,10 @@ async function readJsonFromUrl<T>(url: URL): Promise<T> {
 
 export interface ShellTelemetrySeed {
   leftRail: {
-    topNav: TopNavEntry[];
+    topNav: Array<{ space: string; label: string; badge: unknown }>;
     cacheLabel: string;
     cacheBytes: number;
   };
-  ceo: CeoViewData;
   overview: Record<string, unknown>;
   quota: Record<string, unknown>;
   history: Record<string, unknown>;

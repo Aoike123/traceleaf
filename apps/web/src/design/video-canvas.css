@@ -454,6 +454,14 @@
   border-right: 1px solid var(--vw-line);
   z-index: var(--vw-z-base);
 }
+.left-slot-scroll .vw-drawer-left {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  border-right: 0;
+  background: transparent;
+}
 
 .vw-drawer-left.is-collapsed {
   width: 36px;
@@ -911,6 +919,12 @@
   transition:
     background-color var(--vw-dur-fast) var(--vw-ease),
     border-color var(--vw-dur-fast) var(--vw-ease);
+}
+.vw-port::before {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
 }
 
 .vw-port:hover,

@@ -43,6 +43,8 @@ export interface OpticalCueStripProps {
   focusedSelection: VideoFocusSelection | null;
   dirtyMessage?: string | null;
   statusText?: string | null;
+  drawerCollapsed?: boolean;
+  onToggleDrawer?: () => void;
   onClearSelection: () => void;
   onJumpToMode?: (mode: VideoModeTab) => void;
 }
@@ -61,6 +63,8 @@ export function OpticalCueStrip({
   focusedSelection,
   dirtyMessage,
   statusText,
+  drawerCollapsed,
+  onToggleDrawer,
   onClearSelection,
 }: OpticalCueStripProps) {
   const effectiveDuration = durationSec > 0 ? durationSec : targetDurationSec;
@@ -69,6 +73,22 @@ export function OpticalCueStrip({
   return (
     <div className="vw-cue-strip" role="status" aria-live="polite">
       <div className="vw-cue-left">
+        {onToggleDrawer && (
+          <>
+            <button
+              type="button"
+              className="btn-ghost is-compact"
+              onClick={onToggleDrawer}
+              aria-pressed={!drawerCollapsed}
+              title={drawerCollapsed ? '展开左侧项目文件树' : '收起左侧项目文件树'}
+            >
+              {drawerCollapsed ? '项目文件 ▸' : '项目文件 ▾'}
+            </button>
+            <span aria-hidden="true" style={{ color: 'var(--vw-line)' }}>
+              |
+            </span>
+          </>
+        )}
         <span className="vw-cue-tc" title="当前时码">
           {formatTimecode(playheadSec, fps, 'auto')}
         </span>

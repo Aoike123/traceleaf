@@ -5,9 +5,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   CONFIG_NAV_SPACES,
+  LEFT_PLUGIN_STACK,
   LIBRARY_NAV_SPACES,
-  PRIMARY_NAV_SPACES,
   SPACE_REGISTRY,
+  STUDIO_NAV_SPACES,
   UTILITY_NAV_SPACES,
 } from '../src/app/spaces.ts';
 import {
@@ -160,9 +161,8 @@ function assertStrictVoiceDocSchema(doc: VoiceDocument): void {
   }
 }
 
-test('SPACE_REGISTRY covers all primary, utility, and studio spaces with complete metadata', () => {
+test('SPACE_REGISTRY and LEFT_PLUGIN_STACK cover studios, plugins, and complete metadata without legacy ceo', () => {
   const expected: SpaceId[] = [
-    'ceo',
     'video',
     'code',
     'assets',
@@ -172,7 +172,11 @@ test('SPACE_REGISTRY covers all primary, utility, and studio spaces with complet
     'settings',
   ];
   assert.deepEqual(Object.keys(SPACE_REGISTRY).sort(), [...expected].sort());
-  assert.deepEqual([...PRIMARY_NAV_SPACES], ['ceo']);
+  assert.deepEqual([...STUDIO_NAV_SPACES], ['code', 'video']);
+  assert.deepEqual(
+    LEFT_PLUGIN_STACK.map((p) => p.id),
+    ['org', 'assets', 'combo_hub', 'engines', 'settings'],
+  );
   assert.deepEqual([...LIBRARY_NAV_SPACES], ['assets', 'workshop']);
   assert.deepEqual([...CONFIG_NAV_SPACES], ['strategy', 'engines', 'settings']);
   assert.deepEqual([...UTILITY_NAV_SPACES], ['strategy', 'engines', 'settings']);
@@ -207,6 +211,8 @@ test('humanize helpers translate internal identifiers into plain Chinese labels'
   assert.equal(humanizeRoleId('video_director'), '视频导演');
   assert.equal(humanizeNodeKind('composition'), '最终成片');
   assert.equal(humanizeEffort('High'), '深度');
+  assert.equal(humanizeEffort('high'), '深度');
+  assert.equal(humanizeEffort('xhigh'), '超高');
 });
 
 test('ExternalSeedVideoAdapter & ExternalSeedCodeAdapter load seeds/*.json with all 9 node kinds, composition, and strict voice.rs schema', async () => {

@@ -1,6 +1,8 @@
 /**
- * AI Engines & Pools stage: dual tabs for Dialogue Engine Pools vs Media/TTS Services,
- * Vault secret binding, inline edit/probe, and context menus.
+ * AI Engines & Pools stage:
+ * - Real `probePoolEndpoint` IPC connectivity & auth check (no browser `HEAD no-cors` placebo)
+ * - Real `deletePoolEndpoint` IPC with inline 2-step confirm
+ * - `credential_bound` badge & fixed `.vw-context-menu-item` classes
  */
 import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type {
@@ -9,7 +11,12 @@ import type {
   PoolEndpoint,
   RoutingStrategy,
 } from '../../contracts/os.ts';
-import type { UpsertPoolEndpointRequest } from '../../lib/bridge.ts';
+import {
+  formatBridgeError,
+  probePoolEndpoint,
+  type ProbeEndpointResult,
+  type UpsertPoolEndpointRequest,
+} from '../../lib/bridge.ts';
 import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
 import { PlusIcon } from '../../shell/Icons.tsx';
 import { AddServiceDrawer } from './AddServiceDrawer.tsx';
@@ -21,11 +28,18 @@ export interface EnginesStageProps {
   strategies: Record<string, RoutingStrategy>;
   cliPresets?: CliDriverPreset[];
   onToggleEndpoint: (id: string) => void;
+  onDeleteEndpoint?: (id: string) => Promise<void> | void;
+  onProbeEndpoint?: (id: string) => Promise<ProbeEndpointResult>;
   onChangeStrategy: (poolId: string, strategy: RoutingStrategy) => void;
   onAddEndpoint?: (
     baseUrl: string,
-    model: string,
-    options?: { protocol?: LlmProtocol; poolId?: string; secret?: string },
+    modelName: string,
+    options?: {
+      protocol?: LlmProtocol;
+      poolId?: string;
+      secret?: string;
+      supportedModels?: string[];
+    },
   ) => void;
   onAddCliEndpoint?: (request: UpsertPoolEndpointRequest) => Promise<void> | void;
 }
@@ -38,6 +52,8 @@ export function EnginesStage({
   strategies,
   cliPresets,
   onToggleEndpoint,
+  onDeleteEndpoint,
+  onProbeEndpoint,
   onChangeStrategy,
   onAddEndpoint,
   onAddCliEndpoint,
@@ -115,56 +131,41 @@ export function EnginesStage({
       return;
     }
     if (request.endpoint_kind.kind === 'llm_api' && onAddEndpoint) {
-      onAddEndpoint(request.endpoint_kind.base_url, request.models[0] ?? 'gpt-4o-mini', {
+      onAddEndpoint(request.endpoint_kind.base_url, request.models[0] ?? '', {
         protocol: request.endpoint_kind.protocol,
         poolId: request.pool_id,
         secret: request.secret,
+        supportedModels: request.models,
       });
     }
   };
 
   const handleProbe = async (ep: PoolEndpoint) => {
-    const kind = ep.endpoint_kind;
-    const rawUrl =
-      kind.kind === 'llm_api'
-        ? kind.base_url
-        : kind.kind === 'cli_driver' || kind.kind === 'media_driver'
-          ? kind.base_url
-          : null;
+    setProbeById((prev) => ({
+      ...prev,
+      [ep.id]: { status: 'testing', message: '正在执行内核连通探测…' },
+    }));
 
-    if (!rawUrl) {
+    try {
+      const result = onProbeEndpoint
+        ? await onProbeEndpoint(ep.id)
+        : await probePoolEndpoint(ep.id);
+      const modelNote =
+        result.detected_models.length > 0
+          ? ` · 探测到 ${result.detected_models.length} 个模型`
+          : '';
       setProbeById((prev) => ({
         ...prev,
         [ep.id]: {
-          status: 'info',
-          message: '本地命令行通道 · 无远程 HTTP 地址，请通过会话实际调度验证',
+          status: result.ok ? 'ok' : result.status === 'info' ? 'info' : 'error',
+          message: `${result.message}${result.latency_ms > 0 ? ` (${result.latency_ms} ms)` : ''}${modelNote}`,
         },
       }));
-      return;
-    }
-
-    setProbeById((prev) => ({
-      ...prev,
-      [ep.id]: { status: 'testing', message: '正在探测连通延迟…' },
-    }));
-
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 4000);
-    const started = performance.now();
-    try {
-      await fetch(rawUrl, { method: 'HEAD', mode: 'no-cors', signal: controller.signal });
-      const rtt = Math.max(1, Math.round(performance.now() - started));
+    } catch (err) {
       setProbeById((prev) => ({
         ...prev,
-        [ep.id]: { status: 'ok', message: `网络可达 · 往返 ${rtt} ms` },
+        [ep.id]: { status: 'error', message: `探测失败: ${formatBridgeError(err)}` },
       }));
-    } catch {
-      setProbeById((prev) => ({
-        ...prev,
-        [ep.id]: { status: 'error', message: '无法连接目标地址或探测超时 (4s)' },
-      }));
-    } finally {
-      window.clearTimeout(timer);
     }
   };
 
@@ -180,7 +181,9 @@ export function EnginesStage({
           <button
             key={label}
             id={`${tabId}-tab-${index}`}
-            ref={(el) => { tabRefs.current[index] = el; }}
+            ref={(el) => {
+              tabRefs.current[index] = el;
+            }}
             type="button"
             role="tab"
             className="tab"
@@ -259,7 +262,7 @@ export function EnginesStage({
               />
               <button
                 type="button"
-                className="btn-xs"
+                className="btn-ink"
                 aria-expanded={addOpen}
                 onClick={() => {
                   setEditingEndpoint(null);
@@ -296,6 +299,7 @@ export function EnginesStage({
               setAddOpen(true);
             }}
             onProbeEndpoint={(ep) => void handleProbe(ep)}
+            onDeleteEndpoint={onDeleteEndpoint}
             onContextMenuEndpoint={handleContextMenu}
             onResetFilters={() => {
               setFilter('all');
@@ -318,6 +322,7 @@ export function EnginesStage({
             probeById={probeById}
             onToggleEndpoint={onToggleEndpoint}
             onProbeEndpoint={(ep) => void handleProbe(ep)}
+            onDeleteEndpoint={onDeleteEndpoint}
             onUpsertEndpoint={handleUpsert}
           />
         </div>
@@ -332,7 +337,7 @@ export function EnginesStage({
         >
           <button
             type="button"
-            className="vw-context-item"
+            className="vw-context-menu-item"
             role="menuitem"
             onClick={() => {
               onToggleEndpoint(ctxMenu.ep.id);
@@ -345,7 +350,7 @@ export function EnginesStage({
             ctxMenu.ep.endpoint_kind.kind === 'cli_driver') && (
             <button
               type="button"
-              className="vw-context-item"
+              className="vw-context-menu-item"
               role="menuitem"
               onClick={() => {
                 setEditingEndpoint(ctxMenu.ep);
@@ -358,7 +363,7 @@ export function EnginesStage({
           )}
           <button
             type="button"
-            className="vw-context-item"
+            className="vw-context-menu-item"
             role="menuitem"
             onClick={() => {
               void handleProbe(ctxMenu.ep);
@@ -369,7 +374,7 @@ export function EnginesStage({
           </button>
           <button
             type="button"
-            className="vw-context-item"
+            className="vw-context-menu-item"
             role="menuitem"
             onClick={() => {
               void navigator.clipboard?.writeText(ctxMenu.ep.id);
@@ -378,6 +383,20 @@ export function EnginesStage({
           >
             复制服务标识 ({ctxMenu.ep.id})
           </button>
+          {onDeleteEndpoint && (
+            <button
+              type="button"
+              className="vw-context-menu-item is-danger"
+              role="menuitem"
+              onClick={() => {
+                const targetId = ctxMenu.ep.id;
+                setCtxMenu(null);
+                void onDeleteEndpoint(targetId);
+              }}
+            >
+              删除此服务
+            </button>
+          )}
         </div>
       )}
     </section>

@@ -120,8 +120,6 @@ export type ExecutionTrack =
       model: string | null;
       reasoning_effort: string | null;
       preferred_cli_backend?: CliBackend | null;
-      /** @deprecated Compatibility alias until Step 3A-1 updates LivePane/useDerivedTelemetry; use `pool_chain[0]`. */
-      pool_id?: string;
     };
 
 export type EmployeeViewKind = 'code' | 'video';
@@ -628,14 +626,19 @@ export interface RenderJob {
 
 /* ---------- Cross-Studio Session, Space & Tool Call Contracts ---------- */
 
-/** @deprecated Legacy 8-space union; `'ceo'` member will be removed in Step 3A-1. */
 export type SpaceId =
-  | /** @deprecated */ 'ceo'
   | 'video'
   | 'code'
   | 'assets'
   | 'workshop'
   | 'strategy'
+  | 'engines'
+  | 'settings';
+
+export type PluginOverlayId =
+  | 'org'
+  | 'assets'
+  | 'combo_hub'
   | 'engines'
   | 'settings';
 
@@ -779,16 +782,6 @@ export interface DockLineSeed {
   label: string;
   meta: string;
   detail: string[];
-}
-
-/** @deprecated Legacy CEO view-model retained until Step 3A-1 removes `stages/ceo/*`. */
-export interface CeoViewData {
-  subtitle: string;
-  approvals: ApprovalCardSeed[];
-  browser: BrowserHandoffSeed;
-  running: RunningTaskSeed[];
-  dock: DockLineSeed[];
-  queueSeed: string;
 }
 
 export interface RoleViewData {

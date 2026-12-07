@@ -41,6 +41,14 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+function defaultPoolForProtocol(protocol: LlmProtocol, endpoints: PoolEndpoint[]): string {
+  const matched = endpoints.find(
+    (ep) => ep.endpoint_kind.kind === 'llm_api' && ep.endpoint_kind.protocol === protocol,
+  );
+  if (matched) return matched.pool_id;
+  return `pool_${protocol}`;
+}
+
 export function AddServiceDrawer({
   endpoints,
   cliPresets,
@@ -50,9 +58,11 @@ export function AddServiceDrawer({
 }: AddServiceDrawerProps) {
   const [addMode, setAddMode] = useState<'api' | 'cli'>('api');
   const [baseUrl, setBaseUrl] = useState('');
-  const [model, setModel] = useState('');
+  const [modelsText, setModelsText] = useState('');
   const [apiProtocol, setApiProtocol] = useState<LlmProtocol>('openai_completions');
-  const [apiPoolId, setApiPoolId] = useState('pool_api_sticky');
+  const [apiPoolId, setApiPoolId] = useState(() =>
+    defaultPoolForProtocol('openai_completions', endpoints),
+  );
   const [apiSecret, setApiSecret] = useState('');
   const [weight, setWeight] = useState('80');
   const [maxConcurrency, setMaxConcurrency] = useState('4');
@@ -66,6 +76,7 @@ export function AddServiceDrawer({
   const [cliAuthMode, setCliAuthMode] = useState<CliAuthMode>('isolated_home');
   const [cliBaseUrl, setCliBaseUrl] = useState('');
   const [cliApiKeyEnv, setCliApiKeyEnv] = useState('');
+  const [cliModelsText, setCliModelsText] = useState('');
   const [cliSecret, setCliSecret] = useState('');
 
   const [busy, setBusy] = useState(false);
@@ -77,25 +88,30 @@ export function AddServiceDrawer({
   );
 
   const apiPoolOptions = useMemo(() => {
-    const ids = new Set<string>(['pool_api_sticky']);
+    const ids = new Set<string>([defaultPoolForProtocol(apiProtocol, endpoints)]);
     for (const ep of endpoints) {
-      if (ep.pool_id) ids.add(ep.pool_id);
+      if (ep.pool_id && ep.endpoint_kind.kind !== 'media_driver') ids.add(ep.pool_id);
     }
     return [...ids].map((value) => ({ value, label: humanizePoolId(value) }));
-  }, [endpoints]);
+  }, [apiProtocol, endpoints]);
 
   useEffect(() => {
     setFormError(null);
     if (!editingEndpoint) return;
     setWeight(String(editingEndpoint.weight));
     setMaxConcurrency(String(editingEndpoint.max_concurrency));
+    const modelsJoined = (
+      editingEndpoint.supported_models?.length
+        ? editingEndpoint.supported_models
+        : editingEndpoint.models
+    ).join(', ');
     const kind = editingEndpoint.endpoint_kind;
     if (kind.kind === 'llm_api') {
       setAddMode('api');
       setApiPoolId(editingEndpoint.pool_id);
       setApiProtocol(kind.protocol);
       setBaseUrl(kind.base_url);
-      setModel(editingEndpoint.models[0] ?? '');
+      setModelsText(modelsJoined);
       setApiSecret('');
     } else if (kind.kind === 'cli_driver') {
       setAddMode('cli');
@@ -108,6 +124,7 @@ export function AddServiceDrawer({
       setCliAuthMode(kind.auth_mode);
       setCliBaseUrl(kind.base_url ?? '');
       setCliApiKeyEnv(kind.api_key_env ?? '');
+      setCliModelsText(modelsJoined);
       setCliSecret('');
     }
   }, [editingEndpoint]);
@@ -129,13 +146,23 @@ export function AddServiceDrawer({
     setFormError(null);
   };
 
+  const parseModelList = (raw: string): string[] =>
+    Array.from(
+      new Set(
+        raw
+          .split(/[\n,，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    );
+
   const parsedWeight = Math.max(1, Math.min(1000, Number.parseInt(weight, 10) || 80));
   const parsedConc = Math.max(1, Math.min(64, Number.parseInt(maxConcurrency, 10) || 4));
 
   const submitApi = async () => {
     if (busy) return;
     const cleanUrl = baseUrl.trim();
-    const cleanModel = model.trim();
+    const parsedModels = parseModelList(modelsText);
     if (!cleanUrl) {
       setFormError('请输入接口服务地址，例如 https://api.example.com/v1');
       return;
@@ -144,11 +171,11 @@ export function AddServiceDrawer({
       setFormError('接口地址需以 http:// 或 https:// 开头');
       return;
     }
-    if (!cleanModel) {
-      setFormError('请输入至少一个模型名称');
+    if (parsedModels.length === 0) {
+      setFormError('请输入至少一个支持的模型名称');
       return;
     }
-    const poolId = apiPoolId.trim() || 'pool_api_sticky';
+    const poolId = apiPoolId.trim() || defaultPoolForProtocol(apiProtocol, endpoints);
     const request: UpsertPoolEndpointRequest = {
       id: editingEndpoint?.id ?? `ep_custom_${Date.now().toString().slice(-4)}`,
       pool_id: poolId,
@@ -158,7 +185,7 @@ export function AddServiceDrawer({
         base_url: cleanUrl,
       },
       credential_ref: editingEndpoint?.credential_ref ?? `keychain:meridian/${poolId}`,
-      models: [cleanModel, ...(editingEndpoint?.models.slice(1) ?? [])],
+      models: parsedModels,
       weight: parsedWeight,
       max_concurrency: parsedConc,
       enabled: editingEndpoint ? editingEndpoint.enabled : true,
@@ -193,6 +220,13 @@ export function AddServiceDrawer({
     const args = cliArgs.trim() ? cliArgs.trim().split(/\s+/) : [];
     const apiKeyEnvTrimmed = cliApiKeyEnv.trim();
     const livePreset = presetById.get(selectedPreset);
+    const parsedModels = parseModelList(cliModelsText);
+    const finalModels =
+      parsedModels.length > 0
+        ? parsedModels
+        : editingEndpoint?.models.length
+          ? editingEndpoint.models
+          : [driverId];
     const request: UpsertPoolEndpointRequest = {
       id: editingEndpoint?.id ?? `ep_cli_${driverId}_${Date.now().toString().slice(-4)}`,
       pool_id: poolId,
@@ -216,7 +250,7 @@ export function AddServiceDrawer({
           : cliAuthMode === 'isolated_home'
             ? `home:${driverId}`
             : `host:${driverId}`),
-      models: editingEndpoint?.models.length ? editingEndpoint.models : [driverId],
+      models: finalModels,
       weight: parsedWeight,
       max_concurrency: parsedConc,
       enabled: editingEndpoint ? editingEndpoint.enabled : true,
@@ -235,232 +269,276 @@ export function AddServiceDrawer({
   };
 
   return (
-    <div className="engine-drawer" role="region" aria-label={editingEndpoint ? '编辑服务配置' : '添加 AI 服务'}>
-      <div className="sec-row-head" style={{ marginBottom: 8 }}>
+    <div
+      className="engine-drawer"
+      role="region"
+      aria-label={editingEndpoint ? '编辑服务配置' : '添加 AI 服务'}
+    >
+      <div className="sec-row-head" style={{ marginBottom: 10 }}>
         <span className="section-title">
           {editingEndpoint ? `编辑服务 · ${humanizeEndpointName(editingEndpoint.id)}` : '新增 AI 服务线路'}
         </span>
-        <button type="button" className="quiet-btn" onClick={onCancel}>
+        <button type="button" className="btn-ghost is-compact" onClick={onCancel}>
           关闭
         </button>
       </div>
 
       {formError && (
-        <div className="error-banner" role="alert" style={{ marginBottom: 8 }}>
+        <div className="error-banner" role="alert" style={{ marginBottom: 10 }}>
           <span>{formError}</span>
         </div>
       )}
 
-      <div className="inline-form">
-        {!editingEndpoint && (
-          <div className="seg is-2col" role="tablist" aria-label="接入方式">
-            <button
-              type="button"
-              role="tab"
-              className="seg-btn"
-              aria-selected={addMode === 'api'}
-              onClick={() => { setAddMode('api'); setFormError(null); }}
-            >
-              接口密钥 (API)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="seg-btn"
-              aria-selected={addMode === 'cli'}
-              onClick={() => { setAddMode('cli'); setFormError(null); }}
-            >
-              本地命令行工具
-            </button>
-          </div>
-        )}
+      {!editingEndpoint && (
+        <div className="seg is-2col" role="tablist" aria-label="接入方式" style={{ maxWidth: 300, marginBottom: 12 }}>
+          <button
+            type="button"
+            role="tab"
+            className="seg-btn"
+            aria-selected={addMode === 'api'}
+            onClick={() => {
+              setAddMode('api');
+              setFormError(null);
+            }}
+          >
+            接口密钥 (API)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="seg-btn"
+            aria-selected={addMode === 'cli'}
+            onClick={() => {
+              setAddMode('cli');
+              setFormError(null);
+            }}
+          >
+            本地命令行工具
+          </button>
+        </div>
+      )}
 
-        {addMode === 'api' ? (
-          <>
+      {addMode === 'api' ? (
+        <div className="drawer-form-grid">
+          <label className="form-field">
+            <span className="form-label">接口服务地址 (Base URL)</span>
             <input
               className="dk-input"
-              aria-label="接口地址"
-              placeholder="接口地址，例如 https://api.example.com/v1"
+              placeholder="https://api.example.com/v1"
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              style={{ flex: '1 1 220px' }}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">支持模型列表（逗号分隔多个）</span>
             <input
               className="dk-input"
-              aria-label="模型名称"
-              placeholder="模型名称"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              style={{ flex: '0 1 140px' }}
+              placeholder="例如：claude-sonnet-4, gpt-5.4"
+              value={modelsText}
+              onChange={(e) => setModelsText(e.target.value)}
             />
-            <input
-              type="password"
-              className="dk-input"
-              aria-label="API 密钥 (写入系统凭据库)"
-              placeholder={editingEndpoint ? '新密钥（留空保留原密钥）' : 'API 密钥（安全写入凭据库）'}
-              value={apiSecret}
-              onChange={(e) => setApiSecret(e.target.value)}
-              style={{ flex: '1 1 180px' }}
-            />
+          </label>
+          <label className="form-field">
+            <span className="form-label">接口协议</span>
             <DarkroomSelect
               ariaLabel="接口协议"
               value={apiProtocol}
               options={[...LLM_PROTOCOL_OPTIONS]}
-              onChange={(value) => setApiProtocol(value as LlmProtocol)}
+              onChange={(value) => {
+                const nextProto = value as LlmProtocol;
+                setApiProtocol(nextProto);
+                if (!editingEndpoint) {
+                  setApiPoolId(defaultPoolForProtocol(nextProto, endpoints));
+                }
+              }}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">归属引擎池</span>
             <DarkroomSelect
-              ariaLabel="目标引擎池"
+              ariaLabel="归属引擎池"
               value={apiPoolId}
               options={apiPoolOptions}
               onChange={setApiPoolId}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">API 密钥（加密写入系统凭据库）</span>
             <input
-              type="number"
+              type="password"
               className="dk-input"
-              aria-label="优先级权重"
-              title="优先级权重 (1-1000)"
-              min={1}
-              max={1000}
-              value={weight}
-              onChange={(e) => setWeight(e.target.value)}
-              style={{ width: 76 }}
+              placeholder={editingEndpoint ? '留空保留原密钥' : '输入 API Key'}
+              value={apiSecret}
+              onChange={(e) => setApiSecret(e.target.value)}
             />
-            <input
-              type="number"
-              className="dk-input"
-              aria-label="最大并发数"
-              title="最大并发数 (1-64)"
-              min={1}
-              max={64}
-              value={maxConcurrency}
-              onChange={(e) => setMaxConcurrency(e.target.value)}
-              style={{ width: 68 }}
-            />
+          </label>
+          <div className="drawer-inline-nums">
+            <label className="form-field">
+              <span className="form-label">优先级权重 (1-1000)</span>
+              <input
+                type="number"
+                className="dk-input"
+                min={1}
+                max={1000}
+                value={weight}
+                onChange={(e) => setWeight(e.target.value)}
+              />
+            </label>
+            <label className="form-field">
+              <span className="form-label">最大并发 (1-64)</span>
+              <input
+                type="number"
+                className="dk-input"
+                min={1}
+                max={64}
+                value={maxConcurrency}
+                onChange={(e) => setMaxConcurrency(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="drawer-form-foot">
             <button
               type="button"
-              className="btn-accent-xs"
+              className="btn-ink"
               disabled={busy}
               onClick={() => void submitApi()}
             >
               {busy ? '保存中…' : editingEndpoint ? '保存修改' : '保存线路'}
             </button>
-          </>
-        ) : (
-          <>
-            {!editingEndpoint && (
-              <div
-                className="period-bar"
-                role="tablist"
-                aria-label="常用命令行工具"
-                style={{ flex: '1 1 100%', flexWrap: 'wrap' }}
-              >
-                {CLI_PILL_SPECS.map((pill) => {
-                  const detectedPath = presetById.get(pill.id)?.detected_path;
-                  return (
-                    <button
-                      key={pill.id}
-                      type="button"
-                      role="tab"
-                      className="pill"
-                      aria-selected={selectedPreset === pill.id}
-                      title={detectedPath ?? pill.label}
-                      onClick={() => selectPreset(pill.id)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                    >
-                      <span>{pill.label}</span>
-                      {detectedPath && (
-                        <>
-                          <span className="sdot is-ok" aria-hidden="true" />
-                          <span style={{ fontSize: 10, color: 'var(--dim)' }}>已安装</span>
-                        </>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+          </div>
+        </div>
+      ) : (
+        <div className="drawer-form-grid">
+          {!editingEndpoint && (
+            <div
+              className="period-bar drawer-full-span"
+              role="tablist"
+              aria-label="常用命令行工具"
+              style={{ flexWrap: 'wrap' }}
+            >
+              {CLI_PILL_SPECS.map((pill) => {
+                const detectedPath = presetById.get(pill.id)?.detected_path;
+                return (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    role="tab"
+                    className="pill"
+                    aria-selected={selectedPreset === pill.id}
+                    title={detectedPath ?? pill.label}
+                    onClick={() => selectPreset(pill.id)}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <span>{pill.label}</span>
+                    {detectedPath && <span className="sdot is-ok" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <label className="form-field">
+            <span className="form-label">归属账号池</span>
             <input
               className="dk-input"
-              aria-label="所属账号池"
-              placeholder="所属账号池标识"
               value={cliPoolId}
               onChange={(e) => setCliPoolId(e.target.value)}
-              style={{ flex: '1 1 130px' }}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">工具代号</span>
             <input
               className="dk-input"
-              aria-label="工具代号"
-              placeholder="工具代号"
               value={cliDriverId}
               onChange={(e) => setCliDriverId(e.target.value)}
-              style={{ flex: '0 1 100px' }}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">启动命令</span>
             <input
               className="dk-input"
-              aria-label="启动命令"
-              placeholder="启动命令"
               value={cliCommand}
               onChange={(e) => setCliCommand(e.target.value)}
-              style={{ flex: '1 1 120px' }}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">启动参数（空格分隔）</span>
             <input
               className="dk-input"
-              aria-label="启动参数"
-              placeholder="启动参数（空格分隔）"
               value={cliArgs}
               onChange={(e) => setCliArgs(e.target.value)}
-              style={{ flex: '1 1 140px' }}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">通信协议</span>
             <DarkroomSelect
-              ariaLabel="通信方式"
+              ariaLabel="通信协议"
               value={cliProtocol}
               options={CLI_PROTOCOL_OPTIONS.map((value) => ({ value, label: PROTOCOL_LABEL[value] }))}
               onChange={(value) => setCliProtocol(value as CliProtocol)}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">认证方式</span>
             <DarkroomSelect
-              ariaLabel="登录方式"
+              ariaLabel="认证方式"
               value={cliAuthMode}
               options={CLI_AUTH_MODE_OPTIONS.map((value) => ({ value, label: AUTH_MODE_LABEL[value] }))}
               onChange={(value) => setCliAuthMode(value as CliAuthMode)}
             />
+          </label>
+          <label className="form-field">
+            <span className="form-label">支持模型（逗号分隔，可选）</span>
             <input
               className="dk-input"
-              aria-label="接口地址"
-              placeholder="自定义服务地址（可选）"
+              placeholder="例如：gpt-6.2-astra, claude-opus-4-6"
+              value={cliModelsText}
+              onChange={(e) => setCliModelsText(e.target.value)}
+            />
+          </label>
+          <label className="form-field">
+            <span className="form-label">自定义接口地址（可选）</span>
+            <input
+              className="dk-input"
+              placeholder="https://..."
               value={cliBaseUrl}
               onChange={(e) => setCliBaseUrl(e.target.value)}
-              style={{ flex: '1 1 160px' }}
             />
-            <input
-              className="dk-input"
-              aria-label="密钥变量名"
-              placeholder="环境变量名（可选）"
-              value={cliApiKeyEnv}
-              onChange={(e) => setCliApiKeyEnv(e.target.value)}
-              style={{ flex: '0 1 130px' }}
-            />
-            {cliAuthMode === 'api_key_isolated' && (
-              <input
-                type="password"
-                className="dk-input"
-                aria-label="命令行密钥 (写入凭据库)"
-                placeholder={editingEndpoint ? '新密钥（留空保留原密钥）' : '写入凭据库密钥（可选）'}
-                value={cliSecret}
-                onChange={(e) => setCliSecret(e.target.value)}
-                style={{ flex: '1 1 160px' }}
-              />
-            )}
+          </label>
+          {cliAuthMode === 'api_key_isolated' && (
+            <>
+              <label className="form-field">
+                <span className="form-label">密钥环境变量名</span>
+                <input
+                  className="dk-input"
+                  value={cliApiKeyEnv}
+                  onChange={(e) => setCliApiKeyEnv(e.target.value)}
+                />
+              </label>
+              <label className="form-field">
+                <span className="form-label">写入凭据库密钥</span>
+                <input
+                  type="password"
+                  className="dk-input"
+                  placeholder={editingEndpoint ? '留空保留原密钥' : '可选'}
+                  value={cliSecret}
+                  onChange={(e) => setCliSecret(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+          <div className="drawer-form-foot">
             <button
               type="button"
-              className="btn-accent-xs"
+              className="btn-ink"
               disabled={busy}
               onClick={() => void submitCli()}
             >
               {busy ? '保存中…' : editingEndpoint ? '保存修改' : '添加工具'}
             </button>
-          </>
-        )}
-      </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

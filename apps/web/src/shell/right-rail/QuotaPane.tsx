@@ -242,7 +242,11 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                     }
                   >
                     自动唤醒
-                    <span className="switch-track" aria-hidden="true" />
+                    <span
+                      className="dk-switch-track"
+                      aria-hidden="true"
+                      aria-checked={!!autoWake[pool.id]}
+                    />
                   </button>
                 </div>
                 {pool.limits.map((limit) => {

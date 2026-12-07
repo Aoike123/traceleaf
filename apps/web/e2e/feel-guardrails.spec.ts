@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
-test.describe('Meridian D65 UI Feel & IA Guardrails', () => {
-  test('enforces single darkroom palette, clean nav IA, inline browser, video auto-compact, and zero overflow', async ({
+test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
+  test('enforces single darkroom palette, vertical top-left plugin stack, WorkspaceViewRegistry 3-column flow, dual TitleBar popovers, and zero overflow', async ({
     page,
   }) => {
     const errors: string[] = [];
@@ -29,16 +29,19 @@ test.describe('Meridian D65 UI Feel & IA Guardrails', () => {
     );
     expect(hasOverflow).toBe(false);
 
-    // 3. LeftRail 7 global navigation entries (no standalone browser/roles/cleanup pages)
+    // 3. Top-left fixed vertical plugin stack (5 entries) + hairline divider + dynamic Code leftSlot
     const leftRail = page.locator('.left-rail');
-    await expect(leftRail.getByRole('button', { name: '总览' })).toBeVisible();
-    await expect(leftRail.getByRole('button', { name: '片库' })).toBeVisible();
-    await expect(leftRail.getByRole('button', { name: '做法库' })).toBeVisible();
-    await expect(leftRail.getByRole('button', { name: '分工与策略' })).toBeVisible();
-    await expect(leftRail.getByRole('button', { name: '引擎与模型' })).toBeVisible();
+    await expect(leftRail.getByRole('button', { name: /部门\/员工切换/ })).toBeVisible();
+    await expect(leftRail.getByRole('button', { name: '全局资产库' })).toBeVisible();
+    await expect(leftRail.getByRole('button', { name: '做法与模型组合 Hub' })).toBeVisible();
+    await expect(leftRail.getByRole('button', { name: '引擎接入' })).toBeVisible();
     await expect(leftRail.getByRole('button', { name: '偏好设置' })).toBeVisible();
+    await expect(leftRail.locator('.left-stack-divider')).toBeVisible();
+    await expect(leftRail.locator('.wt-row').first()).toBeVisible();
 
-    // 4. In-thread browser collaboration: ZERO empty placeholder when idle, reveals when triggered
+    // 4. Default Code Studio center stream + inline browser + unified Composer quick-switches + Right Slot
+    await expect(page.locator('.worktree-strip')).toBeVisible();
+    await expect(page.locator('.right-slot')).toBeVisible();
     await expect(page.locator('[data-testid="inline-browser-card"]')).toHaveCount(0);
     const openBrowserBtn = page.getByRole('button', { name: '打开流内浏览器' }).first();
     await openBrowserBtn.click();
@@ -46,15 +49,23 @@ test.describe('Meridian D65 UI Feel & IA Guardrails', () => {
     await page.getByRole('button', { name: '收起流内浏览器' }).first().click();
     await expect(page.locator('[data-testid="inline-browser-card"]')).toHaveCount(0);
 
-    // 5. Right rail History 4th subview (`清理`) with ledger-preservation guarantee
-    await page.locator('.right-rail [role="tab"]', { hasText: '历史' }).click();
-    const cleanSubviewBtn = page.locator('.right-rail button', { hasText: '清理' }).first();
+    // 5. TitleBar far-right `agy-lens` floating micro-capsule & downward 4-tab popover (NO fixed telemetry sidebar)
+    await expect(page.locator('.right-rail')).toHaveCount(0);
+    const lensTrigger = page.locator('.titlebar .tb-lens-pill');
+    await expect(lensTrigger).toBeVisible();
+    await lensTrigger.click();
+    const lensPopover = page.locator('.tb-popover-card.is-lens');
+    await expect(lensPopover).toBeVisible();
+    await lensPopover.locator('[role="tab"]', { hasText: '历史与清理' }).click();
+    const cleanSubviewBtn = lensPopover.locator('button.seg-btn', { hasText: '清理' }).first();
     await expect(cleanSubviewBtn).toBeVisible();
     await cleanSubviewBtn.click();
-    await expect(page.locator('.right-rail')).toContainText('账本');
+    await expect(lensPopover).toContainText('账本');
+    await page.keyboard.press('Escape');
+    await expect(lensPopover).toHaveCount(0);
 
-    // 6. Global AssetHub (`片库`) contact sheet 16:10, CRUD & detail drawer
-    await leftRail.getByRole('button', { name: '片库' }).click();
+    // 6. Global AssetHub (`全局资产库`) overlay + Esc returns to active Code studio
+    await leftRail.getByRole('button', { name: '全局资产库' }).click();
     const assetHub = page.getByTestId('asset-hub-stage');
     await expect(assetHub).toBeVisible();
     await assetHub.getByRole('button', { name: '+ 录入资产' }).click();
@@ -66,71 +77,61 @@ test.describe('Meridian D65 UI Feel & IA Guardrails', () => {
     await firstCard.click();
     await expect(assetHub.locator('.asset-detail-drawer')).toBeVisible();
 
-    // 7. Workshop (`做法库`) handbook layout
-    await leftRail.getByRole('button', { name: '做法库' }).click();
-    await expect(page.getByTestId('workshop-stage')).toBeVisible();
-    await expect(page.locator('select')).toHaveCount(0);
-
-    // 8. Strategy & Guardrails (`分工与策略`) strict 2-tab separation
-    await leftRail.getByRole('button', { name: '分工与策略' }).click();
+    // 7. `做法与模型组合 Hub` overlay (4 tabs: 模型组合 Hub / 角色分工与备用池 / 做法库 / 全局执行护栏)
+    await leftRail.getByRole('button', { name: '做法与模型组合 Hub' }).click();
     const strategy = page.getByTestId('strategy-stage');
     await expect(strategy).toBeVisible();
-    await expect(strategy.getByRole('tab', { name: '分工方案' })).toBeVisible();
+    await expect(strategy.getByRole('tab', { name: '模型组合 Hub' })).toBeVisible();
+    await expect(strategy.getByRole('tab', { name: '角色分工与备用池' })).toBeVisible();
+    await expect(strategy.getByRole('tab', { name: '做法库' })).toBeVisible();
     await expect(strategy.getByRole('tab', { name: '全局执行护栏' })).toBeVisible();
+    await strategy.getByRole('tab', { name: '做法库' }).click();
+    await expect(page.getByTestId('workshop-stage')).toBeVisible();
     await strategy.getByRole('tab', { name: '全局执行护栏' }).click();
     await expect(strategy).toContainText('浏览器策略');
     await expect(page.locator('select')).toHaveCount(0);
 
-    // 8b. Engines (`引擎与模型`) dual tabs & zero raw <select>
-    await leftRail.getByRole('button', { name: '引擎与模型' }).click();
+    // 8. `引擎接入` dual tabs & zero raw <select>
+    await leftRail.getByRole('button', { name: '引擎接入' }).click();
     const engines = page.getByTestId('engines-stage');
     await expect(engines).toBeVisible();
     await expect(engines.getByRole('tab', { name: '对话引擎与账号池' })).toBeVisible();
     await expect(engines.getByRole('tab', { name: '媒体与配音生成服务' })).toBeVisible();
     await expect(page.locator('select')).toHaveCount(0);
 
-    // 8c. Settings (`偏好设置`) DarkroomSelect & amber .dk-switch-track
+    // 9. `偏好设置` DarkroomSelect & amber .dk-switch-track
     await leftRail.getByRole('button', { name: '偏好设置' }).click();
     const settings = page.getByTestId('settings-stage');
     await expect(settings).toBeVisible();
     await expect(settings.locator('.dk-switch-track').first()).toBeVisible();
     await expect(page.locator('select')).toHaveCount(0);
 
-    // 9. Video Studio: auto-compact LeftRail to 48px, single TitleBar (zero `.vw-topbar`), 2-tab right rail + 40px edge strip
-    const initialLeftBox = await leftRail.boundingBox();
-    expect(initialLeftBox?.width).toBeGreaterThan(180);
+    // 10. Switch to Video Employee via `部门/员工切换` overlay -> Video Studio 3-column viewport
+    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    const videoEmpCard = page.locator('.org-emp-card button.org-emp-main', { hasText: '视频工作区' }).first();
+    await expect(videoEmpCard).toBeVisible();
+    await videoEmpCard.click();
 
-    await leftRail.locator('.nav-item', { hasText: '春季发布会 60s' }).first().click();
-    const compactLeftBox = await leftRail.boundingBox();
-    expect(compactLeftBox?.width).toBeLessThanOrEqual(54);
-
-    // Stage budget >= 65% of viewport width at 1440px
-    const viewport = page.viewportSize();
-    if (viewport && viewport.width >= 1400) {
-      const workBox = await page.locator('.vw-work').boundingBox();
-      expect((workBox?.width ?? 0) / viewport.width).toBeGreaterThanOrEqual(0.65);
-    }
-
-    // Single topbar check (zero .vw-topbar anywhere)
+    await expect(page.locator('.vw-figstage')).toBeVisible();
     await expect(page.locator('.vw-topbar')).toHaveCount(0);
     await expect(page.locator('.titlebar [role="tab"]', { hasText: '画布' })).toBeVisible();
     await expect(page.locator('.titlebar [role="tab"]', { hasText: '导演台' })).toBeVisible();
 
-    // Video RightRail renders ONLY 2 creation tabs (`属性`, `助手`) + 40px edge strip
-    const rightTabs = page.locator('.right-rail .bar [role="tab"]');
-    await expect(rightTabs).toHaveCount(2);
-    await expect(page.locator('.right-rail-strip')).toBeVisible();
-    const stripBox = await page.locator('.right-rail-strip').boundingBox();
-    expect(stripBox?.width).toBeCloseTo(40, 2);
+    // Video RightSlot has 2 tabs (`属性与生成`, `导演助手`)
+    await expect(page.locator('.right-slot .bar [role="tab"]')).toHaveCount(2);
 
-    // 1-click toggle to Telemetry switches to 4 tabs
-    await page.locator('.right-rail-strip button[aria-label="遥测"]').click();
-    await expect(page.locator('.right-rail .bar [role="tab"]')).toHaveCount(4);
+    // Stage budget >= 55% of viewport width at 1440px (with left + right panels open) & zero gutter when hidden
+    const viewport = page.viewportSize();
+    if (viewport && viewport.width >= 1400) {
+      const workBox = await page.locator('.vw-work').boundingBox();
+      expect((workBox?.width ?? 0) / viewport.width).toBeGreaterThanOrEqual(0.55);
+    }
 
-    // Return to Overview restores expanded LeftRail width
-    await leftRail.getByRole('button', { name: '总览' }).click();
-    const restoredLeftBox = await leftRail.boundingBox();
-    expect(restoredLeftBox?.width).toBeGreaterThan(180);
+    // Collapsing Video leftSlot leaves ZERO `.vw-drawer-left` gutter inside LeftRail
+    await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
+    await expect(page.locator('.left-slot-scroll .vw-drawer-left')).toHaveCount(0);
+    await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
+    await expect(page.locator('.left-slot-scroll .vw-drawer-left')).toBeVisible();
 
     // Final overflow & zero console/page errors assertion
     const endOverflow = await page.evaluate(

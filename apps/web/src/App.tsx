@@ -1,35 +1,46 @@
 /**
- * Top-level Meridian workbench shell: mounts WorkbenchProvider and composes the
- * 3-column agy-monochrome layout, CommandPalette, and accessibility status region.
+ * Top-level Meridian workbench shell: mounts WorkbenchProvider & WorkspaceViewRegistryProvider
+ * and composes the dynamic 3-column layout (fixed top-left plugin stack + registered `leftSlot`,
+ * center active employee studio + contextual plugin overlays, and zero-gutter dynamic `rightSlot`),
+ * with center-right `Overview` & far-right `agy-lens` floating popovers in the 40px TitleBar.
  */
 import { CenterStageRouter } from './app/CenterStageRouter.tsx';
 import { SPACE_REGISTRY } from './app/spaces.ts';
 import { WorkbenchProvider, useWorkbench } from './app/WorkbenchContext.tsx';
+import {
+  useWorkspaceSlots,
+  WorkspaceViewRegistryProvider,
+} from './app/WorkspaceViewRegistry.tsx';
 import { CommandPalette } from './shell/CommandPalette.tsx';
 import { LeftRail } from './shell/LeftRail.tsx';
-import { RightTelemetryRail } from './shell/RightTelemetryRail.tsx';
 import { TitleBar } from './shell/TitleBar.tsx';
+import { AgyLensTitleCapsule, OverviewTitleTrigger } from './shell/TitleBarPopovers.tsx';
 
 function WorkbenchShell() {
   const wb = useWorkbench();
-  const isVideo = wb.space === 'video';
-  const meta = SPACE_REGISTRY[wb.space];
+  const slots = useWorkspaceSlots();
+  const effectiveStudio =
+    wb.activeEmployee?.view_kind ?? (wb.space === 'video' ? 'video' : 'code');
+  const isVideo = effectiveStudio === 'video';
+  const meta = SPACE_REGISTRY[effectiveStudio];
 
-  const crumbRoot = wb.lang === 'zh' ? meta.crumbRootZh : meta.crumbRootEn;
-  const crumbCurrent = isVideo
+  const crumbRoot = wb.activeDepartment?.name ?? (wb.lang === 'zh' ? meta.crumbRootZh : meta.crumbRootEn);
+  const crumbTarget = isVideo
     ? wb.derived.activeVideoProject.label
-    : wb.space === 'code'
-      ? `Meridian · ${wb.worktree}`
-      : wb.lang === 'zh'
-        ? meta.crumbCurrentZh
-        : meta.crumbCurrentEn;
+    : wb.worktree;
+  const crumbCurrent = wb.activeEmployee
+    ? `${wb.activeEmployee.name} · ${crumbTarget}`
+    : crumbTarget;
+
+  const hasRightSlot = Boolean(slots.rightSlot) && !wb.activeOverlay;
+  const showRightColumn = hasRightSlot && !wb.rightCollapsed;
 
   return (
     <div className="app-frame">
       <TitleBar
         crumbRoot={crumbRoot}
         crumbCurrent={crumbCurrent}
-        activeSpace={wb.space}
+        activeSpace={effectiveStudio}
         videoMode={wb.videoMode}
         onChangeVideoMode={wb.setVideoMode}
         videoFrozen={!!wb.derived.videoAccount?.frozen}
@@ -37,53 +48,46 @@ function WorkbenchShell() {
         onOpenVideoExport={() => {
           window.dispatchEvent(new CustomEvent('vw:open-export'));
         }}
-        parallelCount={wb.derived.parallelCount}
         pendingCount={wb.derived.pendingCount}
-        costUsd={wb.derived.liveCostUsd}
         lang={wb.lang}
+        hasRightSlot={hasRightSlot}
         rightCollapsed={wb.rightCollapsed}
         onToggleRight={() => wb.setRightCollapsed((v) => !v)}
-        onOpenInbox={() => {
-          wb.setCeoTab('收件箱');
-          wb.selectSpace('ceo');
-        }}
-        onOpenLive={() => wb.openRightTab('live')}
-        onOpenOverview={() => wb.openRightTab('overview')}
+        onOpenPending={() => wb.setActiveOverlay('org')}
         onOpenPalette={() => wb.setPaletteOpen(true)}
+        overviewSlot={<OverviewTitleTrigger summary={slots.overviewSummary} />}
+        lensSlot={<AgyLensTitleCapsule />}
       />
 
       <div
         className={[
           'workspace-grid',
-          isVideo ? 'is-video has-video-rail' : '',
+          isVideo ? 'is-video' : 'is-code',
           wb.leftCompact ? 'left-collapsed' : '',
-          wb.rightCollapsed ? 'right-collapsed' : '',
+          showRightColumn ? 'has-right-slot' : 'right-collapsed',
         ]
           .filter(Boolean)
           .join(' ')}
       >
         <LeftRail
           lang={wb.lang}
-          activeSpace={wb.space}
-          activeWorktreeId={wb.activeWorktreeId}
-          activeVideoProjectId={wb.activeVideoProjectId}
-          videoProjects={wb.videoProjects}
-          codeProjects={wb.codeProjects}
           compact={wb.leftCompact}
-          expandedProjectIds={wb.expandedProjectIds}
+          activeOverlay={wb.activeOverlay}
+          activeEmployee={wb.activeEmployee}
           pendingCount={wb.derived.pendingCount}
-          onSelectSpace={wb.selectSpace}
-          onSelectWorktree={wb.handleSelectWorktree}
-          onSelectVideoProject={wb.handleSelectVideoProject}
-          onToggleProject={wb.handleToggleProject}
+          kernelConnected={wb.bridge.kernelConnected}
+          onSelectOverlay={wb.setActiveOverlay}
           onToggleCompact={() => wb.setLeftCompact((v) => !v)}
-          onCreateVideoProject={wb.createVideoProject}
-          onCreateWorktree={wb.createWorktree}
+          leftSlot={wb.activeOverlay ? null : slots.leftSlot}
         />
 
         <CenterStageRouter />
 
-        <RightTelemetryRail />
+        {showRightColumn && (
+          <aside className="right-slot" aria-label={isVideo ? '视频检视与助手' : '代码工作区文件与分支'}>
+            {slots.rightSlot}
+          </aside>
+        )}
       </div>
 
       <CommandPalette />
@@ -98,7 +102,9 @@ function WorkbenchShell() {
 export function App() {
   return (
     <WorkbenchProvider>
-      <WorkbenchShell />
+      <WorkspaceViewRegistryProvider>
+        <WorkbenchShell />
+      </WorkspaceViewRegistryProvider>
     </WorkbenchProvider>
   );
 }

@@ -5,7 +5,6 @@
 import { useMemo } from 'react';
 import type {
   AttentionItem,
-  CeoViewData,
   CleanupItemViewData,
   ContextBreakdown,
   LlmCallTelemetry,
@@ -55,7 +54,6 @@ export interface UseDerivedTelemetryParams {
   seedOverview: OverviewTelemetryModel;
   seedQuota: QuotaTelemetryModel;
   seedHistory: HistoryTelemetryModel;
-  ceoViewData: CeoViewData;
   cleanupItems: CleanupItemViewData[];
   baseCacheBytes: number;
   tauriTelemetry: TelemetryOverview | null;
@@ -202,7 +200,6 @@ export function useDerivedTelemetry({
   seedOverview,
   seedQuota,
   seedHistory,
-  ceoViewData,
   cleanupItems,
   baseCacheBytes,
   tauriTelemetry,
@@ -351,17 +348,23 @@ export function useDerivedTelemetry({
   }, [bridge.mode, seedHistory, tauriTelemetry, tauriThreads, tauriRuntimeCalls]);
 
   const runningTasks = useMemo<RunningTaskSeed[]>(() => {
-    if (bridge.mode !== 'tauri') return ceoViewData.running;
-    return (tauriThreads ?? [])
+    const sourceThreads = bridge.mode === 'tauri' ? (tauriThreads ?? []) : threads;
+    return sourceThreads
       .filter((t) => !t.archived && (t.status === 'running' || t.status === 'blocked'))
       .map((t) => {
         const elapsedSec = Math.max(0, Math.floor((Date.now() - t.updated_at_ms) / 1000));
         const mins = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
         const secs = String(elapsedSec % 60).padStart(2, '0');
+        const trackModelOrPool =
+          t.track.track === 'adaptive'
+            ? (t.track.model ?? t.track.pool_chain[0] ?? '自适应')
+            : t.track.track === 'native'
+              ? (t.track.model ?? t.track.pool_id)
+              : t.track.model;
         return {
           id: t.id,
           title: t.title,
-          subtitle: `${humanizeRoleId(t.role_id)} · ${t.track.model ?? t.track.pool_id}`,
+          subtitle: `${humanizeRoleId(t.role_id)} · ${trackModelOrPool}`,
           space: t.studio_id === 'code' ? 'code' : 'video',
           elapsed: `${mins}:${secs}`,
           costUsd: 0,
@@ -374,7 +377,7 @@ export function useDerivedTelemetry({
               : 'team',
         };
       });
-  }, [bridge.mode, ceoViewData.running, tauriThreads]);
+  }, [bridge.mode, tauriThreads, threads]);
 
   const codeWorkspaceId = useMemo(
     () => tauriWorkspaces.find((ws) => ws.studio_id === 'code')?.id ?? 'ws_code_meridian',

@@ -1,7 +1,9 @@
 /**
- * Native Meridian Video Studio Stage (`D65 Optical Darkroom`):
- * Implements locked `VideoStudioStageProps` from `../../contracts/video-studio.ts`.
- * Renders the optical cue strip, workspace drawer, canvas and director stage.
+ * Native Meridian Video Studio Stage (`D65 Optical Darkroom`, 3-column WorkspaceViewRegistry):
+ * - Registers `leftSlot` (`WorkspaceFileTree` when visible, or `null` for zero blank gutter)
+ * - Renders `centerStage` (`OpticalCueStrip` + `InfiniteCanvas` / `DirectorStage` + modals)
+ * - Registers `rightSlot` (`VideoRightInspector`: Properties, AI image/video gen, AssetHub picker, Assistant)
+ * - Registers `overviewSummary` (files, stale artifacts, active assistant runs)
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -9,18 +11,22 @@ import {
   useOptionalShellNavigation,
 } from '../../app/contexts/ShellNavigationContext.tsx';
 import { useOptionalVideoWorkspace } from '../../app/contexts/VideoWorkspaceContext.tsx';
+import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
+import { useRegisterWorkspaceView } from '../../app/WorkspaceViewRegistry.tsx';
 import type { StudioSessionCtx } from '../../contracts/os.ts';
 import type {
   CanvasNode,
   VideoStudioStageProps,
   WorkspaceFileEntry,
 } from '../../contracts/video-studio.ts';
+import { BotIcon } from '../../shell/Icons.tsx';
 import { InfiniteCanvas } from './canvas/InfiniteCanvas.tsx';
 import { OpticalCueStrip } from './components/OpticalCueStrip.tsx';
 import { DirectorStage } from './director/DirectorStage.tsx';
 import { ExportDialog } from './director/ExportDialog.tsx';
 import { NodeDocumentModal, type NodeDocumentEditorHandle } from './editors/NodeDocumentModal.tsx';
 import { VoiceStudioEditor } from './editors/VoiceStudioEditor.tsx';
+import { VideoRightInspector } from './panels/VideoRightInspector.tsx';
 import { WorkspaceFileTree } from './panels/WorkspaceFileTree.tsx';
 import { createVideoStudioPort, inferVideoNodeKind } from './ports/videoStudioPort.ts';
 import { useVideoWorkspace } from './state/useVideoWorkspace.ts';
@@ -42,6 +48,8 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     onChangeMode,
     onFocusSelection = noop,
     onClearPendingInspectorPatch = noop,
+    onSendDirectorTurn,
+    onForkDirectorThread,
   } = props;
 
   const editorCtx = useMemo<StudioSessionCtx>(
@@ -85,6 +93,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   });
 
   const shellNav = useOptionalShellNavigation();
+  const wb = useOptionalWorkbench();
   const videoWorkspaceCtx = useOptionalVideoWorkspace();
   const setVideoStaleCount = videoWorkspaceCtx?.setVideoStaleCount;
   useEffect(() => {
@@ -92,6 +101,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     setVideoStaleCount(ws.staleNodes.length);
     return () => setVideoStaleCount(0);
   }, [setVideoStaleCount, ws.staleNodes.length]);
+
   const [localDrawerCollapsed, setLocalDrawerCollapsed] = useState(false);
   const drawerCollapsed = shellNav ? shellNav.videoDrawerCollapsed : localDrawerCollapsed;
   const setDrawerCollapsed = shellNav ? shellNav.setVideoDrawerCollapsed : setLocalDrawerCollapsed;
@@ -101,6 +111,11 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   const [docModalNode, setDocModalNode] = useState<CanvasNode | null>(null);
   const documentEditor = useRef<NodeDocumentEditorHandle>(null);
 
+  const wsRef = useRef(ws);
+  wsRef.current = ws;
+  const wbRef = useRef(wb);
+  wbRef.current = wb;
+
   const hasSelection =
     ws.selectedNodeIds.length > 0 ||
     Boolean(ws.selectedEdgeId) ||
@@ -108,9 +123,9 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     Boolean(focusedSelection);
 
   useEscapeLayer(5, hasSelection && !exportOpen && !voiceModalPath && !docModalNode, () => {
-    ws.selectNodes([]);
-    ws.setSelectedEdgeId(null);
-    ws.selectLayer(null);
+    wsRef.current.selectNodes([]);
+    wsRef.current.setSelectedEdgeId(null);
+    wsRef.current.selectLayer(null);
     if (focusedSelection) onFocusSelection(null);
     return true;
   });
@@ -132,15 +147,15 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
       if (e.key !== 'Escape') return;
       if (exportOpen || typing) return;
       if (hasSelection) {
-        ws.selectNodes([]);
-        ws.setSelectedEdgeId(null);
-        ws.selectLayer(null);
+        wsRef.current.selectNodes([]);
+        wsRef.current.setSelectedEdgeId(null);
+        wsRef.current.selectLayer(null);
         if (focusedSelection) onFocusSelection(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [shellNav, exportOpen, hasSelection, ws, focusedSelection, onFocusSelection]);
+  }, [shellNav, exportOpen, hasSelection, focusedSelection, onFocusSelection]);
 
   const rootCompPath = ws.canvas?.rootComposition || 'main.composition.json';
   const rootCompDoc = ws.compositions[rootCompPath] ?? null;
@@ -181,7 +196,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
         onChangeMode('director');
         return;
       }
-      const existing = ws.canvas?.nodes.find((n) => n.asset === entry.path);
+      const existing = wsRef.current.canvas?.nodes.find((n) => n.asset === entry.path);
       void openEditor(
         existing ?? {
           id: `preview_${entry.path}`,
@@ -195,7 +210,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
         },
       );
     },
-    [onChangeMode, openEditor, ws.canvas?.nodes],
+    [onChangeMode, openEditor],
   );
 
   const selectedAsset = useMemo(() => {
@@ -215,10 +230,149 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     return () => window.removeEventListener('vw:open-export', onOpenExport);
   }, []);
 
+  // Register Left Slot: `null` when hidden/collapsed -> renders ZERO blank gutter in LeftRail
+  const leftSlot = useMemo(() => {
+    if (drawerCollapsed) return null;
+    const curWb = wbRef.current;
+    return (
+      <div className="video-left-slot">
+        {curWb?.activeEmployee && (
+          <button
+            type="button"
+            className="left-emp-card"
+            onClick={() => wbRef.current?.setActiveOverlay('org')}
+            title="切换部门或数字员工"
+          >
+            <BotIcon size={13} />
+            <div className="left-emp-meta ellipsis">
+              <span className="dim" style={{ fontSize: 10.5 }}>
+                {curWb.activeDepartment?.name ?? '视频部'}
+              </span>
+              <strong className="ellipsis">{curWb.activeEmployee.name}</strong>
+            </div>
+            <span className="dim" style={{ fontSize: 10.5 }}>切换</span>
+          </button>
+        )}
+        <WorkspaceFileTree
+          collapsed={false}
+          onToggleCollapse={() => setDrawerCollapsed(true)}
+          files={ws.workspaceFiles}
+          usedCounts={ws.usedAssetCounts}
+          selectedAsset={selectedAsset}
+          fsCrudEnabled={port.capabilities.fsCrud}
+          onResolveStockedAudio={async (entry) => {
+            let path = entry.path;
+            if (entry.kind === 'voice') {
+              const { doc } = await port.readVoice(editorCtx, path);
+              const audio = doc.sentences.find((sentence) => sentence.audio?.file)?.audio;
+              if (!audio && port.mode === 'tauri') return null;
+              if (audio) path = audio.file;
+            }
+            const media = await port.resolveMediaUrl(editorCtx, path);
+            return media.ok ? media.url : null;
+          }}
+          onSelectFile={(entry) => {
+            const hit = wsRef.current.canvas?.nodes.find((n) => n.asset === entry.path);
+            if (hit) wsRef.current.selectNodes([hit.id]);
+          }}
+          onOpenFile={handleOpenFileEntry}
+          onPlaceOnCanvas={(entry) => {
+            wsRef.current.addNodeToCanvas({
+              asset: entry.path,
+              label: entry.name,
+              kind: entry.kind,
+            });
+            onChangeMode('canvas');
+          }}
+          onMutateFs={ws.runFsOp}
+        />
+      </div>
+    );
+  }, [
+    drawerCollapsed,
+    editorCtx,
+    handleOpenFileEntry,
+    onChangeMode,
+    port,
+    selectedAsset,
+    setDrawerCollapsed,
+    wb?.activeDepartment?.name,
+    wb?.activeEmployee?.id,
+    wb?.activeEmployee?.name,
+    ws.runFsOp,
+    ws.usedAssetCounts,
+    ws.workspaceFiles,
+  ]);
+
+  // Register Right Slot: VideoRightInspector (Properties, AI image/video gen, AssetHub, Assistant)
+  const rightSlot = useMemo(() => {
+    if (!wbRef.current) return null;
+    return (
+      <VideoRightInspector
+        port={port}
+        ctx={editorCtx}
+        selection={focusedSelection}
+        projectLabel={project.label}
+        workspaceId={editorCtx.workspace_id}
+        staleCount={ws.staleNodes.length}
+        frozen={frozen}
+        onPlaceOnCanvas={(payload) => {
+          wsRef.current.addNodeToCanvas(payload);
+          onChangeMode('canvas');
+        }}
+        onRefreshWorkspace={() => void wsRef.current.reloadWorkspace()}
+        onOpenExport={() => setExportOpen(true)}
+        onSendDirectorTurn={(text, focus) =>
+          onSendDirectorTurn ? onSendDirectorTurn(text, focus ?? null) : Promise.resolve(false)
+        }
+        onForkDirectorThread={onForkDirectorThread}
+      />
+    );
+  }, [
+    editorCtx,
+    focusedSelection,
+    frozen,
+    onChangeMode,
+    onForkDirectorThread,
+    onSendDirectorTurn,
+    port,
+    project.label,
+    ws.staleNodes.length,
+  ]);
+
+  // Register Center-Right TitleBar `Overview` summary
+  const overviewSummary = useMemo(
+    () => ({
+      subagentsCount: wb?.derived.activeVideoThread?.status === 'running' ? 1 : 0,
+      filesCount: ws.workspaceFiles.length,
+      artifactsCount: ws.staleNodes.length + (wb?.recentMediaJobs.length ?? 0),
+      items: [
+        ...ws.staleNodes.slice(0, 3).map((node) => ({
+          id: `stale:${node.nodeId}`,
+          category: 'artifact' as const,
+          title: node.label,
+          meta: '待更新素材',
+          actionLabel: '定位',
+          onAction: () => {
+            onChangeMode('canvas');
+            wsRef.current.selectNodes([node.nodeId]);
+          },
+        })),
+      ],
+    }),
+    [onChangeMode, wb?.derived.activeVideoThread?.status, wb?.recentMediaJobs.length, ws.staleNodes, ws.workspaceFiles.length],
+  );
+
+  const slots = useMemo(
+    () => ({ leftSlot, rightSlot, overviewSummary }),
+    [leftSlot, overviewSummary, rightSlot],
+  );
+  useRegisterWorkspaceView(slots);
+
   return (
     <section className="space-view" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <div className="vw-root">
-        {/* 26px Optical Cue Strip (top mode switcher now lives in the unified 40px TitleBar) */}
+        {/* 26px Optical Cue Strip */}
         <OpticalCueStrip
           mode={mode}
           playheadSec={playheadSec}
@@ -228,60 +382,24 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           focusedSelection={focusedSelection}
           dirtyMessage={dirtyMsg}
           statusText={ws.error || undefined}
+          drawerCollapsed={drawerCollapsed}
+          onToggleDrawer={() => setDrawerCollapsed((c) => !c)}
           onClearSelection={() => {
             ws.selectNodes([]);
             ws.selectLayer(null);
           }}
         />
 
-        {/* Workspace Body (NO duplicate bottom composer) */}
         {ws.casConflict && (
           <div className="error-banner" role="alert" style={{ margin: '6px 12px 0' }}>
             <span>{ws.casConflict}</span>
-            <button type="button" className="btn-xs" onClick={() => void ws.discardPendingAndReload()}>
+            <button type="button" className="btn-inst is-compact" onClick={() => void ws.discardPendingAndReload()}>
               重新加载最新版本
             </button>
           </div>
         )}
-        <div className="vw-work">
-          {mode === 'canvas' && (
-            <WorkspaceFileTree
-              collapsed={drawerCollapsed}
-              onToggleCollapse={() => setDrawerCollapsed((c) => !c)}
-              files={ws.workspaceFiles}
-              usedCounts={ws.usedAssetCounts}
-              selectedAsset={selectedAsset}
-              fsCrudEnabled={port.capabilities.fsCrud}
-              onResolveStockedAudio={async (entry) => {
-                let path = entry.path;
-                if (entry.kind === 'voice') {
-                  const { doc } = await port.readVoice(editorCtx, path);
-                  const audio = doc.sentences.find((sentence) => sentence.audio?.file)?.audio;
-                  if (!audio && port.mode === 'tauri') return null;
-                  if (audio) path = audio.file;
-                }
-                const media = await port.resolveMediaUrl(editorCtx, path);
-                return media.ok ? media.url : null;
-              }}
-              onSelectFile={(entry) => {
-                const hit = ws.canvas?.nodes.find((n) => n.asset === entry.path);
-                if (hit) {
-                  ws.selectNodes([hit.id]);
-                }
-              }}
-              onOpenFile={handleOpenFileEntry}
-              onPlaceOnCanvas={(entry) => {
-                ws.addNodeToCanvas({
-                  asset: entry.path,
-                  label: entry.name,
-                  kind: entry.kind,
-                });
-                onChangeMode('canvas');
-              }}
-              onMutateFs={ws.runFsOp}
-            />
-          )}
 
+        <div className="vw-work">
           {mode === 'canvas' && (
             ws.loading && !ws.canvas ? (
               <div
@@ -335,41 +453,6 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
 
           {mode === 'director' && (
             <DirectorStage
-              leftDrawer={
-                <WorkspaceFileTree
-                  collapsed={drawerCollapsed}
-                  onToggleCollapse={() => setDrawerCollapsed((c) => !c)}
-                  files={ws.workspaceFiles}
-                  usedCounts={ws.usedAssetCounts}
-                  selectedAsset={selectedAsset}
-                  fsCrudEnabled={port.capabilities.fsCrud}
-                  onResolveStockedAudio={async (entry) => {
-                    let path = entry.path;
-                    if (entry.kind === 'voice') {
-                      const { doc } = await port.readVoice(editorCtx, path);
-                      const audio = doc.sentences.find((sentence) => sentence.audio?.file)?.audio;
-                      if (!audio && port.mode === 'tauri') return null;
-                      if (audio) path = audio.file;
-                    }
-                    const media = await port.resolveMediaUrl(editorCtx, path);
-                    return media.ok ? media.url : null;
-                  }}
-                  onSelectFile={(entry) => {
-                    const hit = ws.canvas?.nodes.find((n) => n.asset === entry.path);
-                    if (hit) ws.selectNodes([hit.id]);
-                  }}
-                  onOpenFile={handleOpenFileEntry}
-                  onPlaceOnCanvas={(entry) => {
-                    ws.addNodeToCanvas({
-                      asset: entry.path,
-                      label: entry.name,
-                      kind: entry.kind,
-                    });
-                    onChangeMode('canvas');
-                  }}
-                  onMutateFs={ws.runFsOp}
-                />
-              }
               rootCompositionPath={rootCompPath}
               compositions={ws.compositions}
               port={port}
@@ -391,6 +474,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
               onReturnToCanvas={() => onChangeMode('canvas')}
             />
           )}
+
           {exportOpen && (
             <ExportDialog
               open

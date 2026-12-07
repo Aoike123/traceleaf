@@ -2,6 +2,9 @@ import { useCallback, useMemo, useRef, type Dispatch, type MutableRefObject, typ
 import type {
   CodeProjectGroup,
   ComboHubRecord,
+  EmployeeRecord,
+  ExecutionBaseline,
+  MethodComboBinding,
   PlaybookLaunchRequest,
   PlaybookRun,
   PoolEndpoint,
@@ -60,6 +63,9 @@ export interface UseThreadStreamingParams {
   endpoints: PoolEndpoint[];
   roleRoutes: RoleRoute[];
   comboHubs?: ComboHubRecord[];
+  methodComboBindings?: MethodComboBinding[];
+  activeEmployee?: EmployeeRecord | null;
+  executionBaseline?: ExecutionBaseline;
   threads: ThreadRecord[];
   setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
   threadNodes: ThreadNode[];
@@ -76,16 +82,14 @@ export interface UseThreadStreamingParams {
   setTauriTelemetry: Dispatch<SetStateAction<TelemetryOverview | null>>;
   model: string;
   effort: string;
-  route: string;
   worktree: string;
   activeWorktreeId: string | null;
   activeVideoProjectId: string;
   activeVideoProjectIdRef: MutableRefObject<string>;
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
-  setCeoQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
-  pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  pushMessage: (target: 'ops' | 'code', text: string) => void;
 }
 
 export function useThreadStreaming(p: UseThreadStreamingParams) {
@@ -99,31 +103,21 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
     steerTurnAction(p, threadId, text);
   const handleCancelTurn = (threadId: string) => cancelTurnAction(p, threadId);
 
-  const handleCeoSend = (text: string) => {
-    p.setCeoQueue((prev) => prev.slice(1));
-    const studioId: StudioId = p.route.includes('代码') ? 'code' : 'video';
-    const roleId = p.route.includes('代码') ? 'rust_architect' : p.route.includes('配音') ? 'voice_actor' : 'video_director';
-    const worktreeLabel = p.activeWorktreeId ?? p.worktree;
-    const workspaceId =
-      studioId === 'code'
-        ? resolveCodeWorkspaceId({ worktreeLabel, codeProjects: p.codeProjects, tauriWorkspaces: p.tauriWorkspaces })
-        : p.tauriWorkspaces.find((w) => w.studio_id === 'video')?.id;
-    void dispatchStudioTurnAction(dispatchDeps, {
-      target: 'ceo', studioId, roleId, title: `CEO · ${text.slice(0, 24)}`, text,
-      focusJson: { route: p.route, model: p.model, effort: p.effort, source: 'ceo_inbox' },
-      workspaceId, ...(studioId === 'code' ? { isolationRef: worktreeLabel } : {}),
-    });
-  };
-
   const handleCodeSend = async (text: string) => {
     const previousRun = p.codeRuns[p.worktree];
     const worktreeLabel = p.activeWorktreeId ?? p.worktree;
     const activeThread = (p.tauriThreadsRef.current ?? []).find((t) => t.id === p.activeThreadIdRef.current);
     const workspaceId = resolveCodeWorkspaceId({ worktreeLabel, codeProjects: p.codeProjects, tauriWorkspaces: p.tauriWorkspaces, activeThread });
     const sent = await dispatchStudioTurnAction(dispatchDeps, {
-      target: 'code', studioId: 'code', roleId: 'rust_architect', title: `Code · ${worktreeLabel}`, text,
+      target: 'code',
+      studioId: 'code',
+      roleId: p.activeEmployee?.view_kind === 'code' ? p.activeEmployee.role_id : 'rust_architect',
+      title: `Code · ${worktreeLabel}`,
+      text,
       focusJson: { worktree: worktreeLabel, model: p.model, effort: p.effort, source: 'code_studio' },
-      focusLabel: worktreeLabel, isolationRef: worktreeLabel, workspaceId,
+      focusLabel: worktreeLabel,
+      isolationRef: worktreeLabel,
+      workspaceId,
     });
     if (!sent) return false;
     p.setCodeQueue((prev) => prev.slice(1));
@@ -140,22 +134,28 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
     text: string, workspaceId: string | undefined, focusLabel?: string, focusJson?: Record<string, unknown>, preferredThreadId?: string | null,
   ): Promise<boolean> => {
     if (!workspaceId) {
-      p.pushMessage('ceo', '派发失败: 请先注册当前视频项目的工作区');
+      p.pushMessage('ops', '派发失败: 请先注册当前视频项目的工作区');
       return false;
     }
     try {
       return await dispatchStudioTurnAction(dispatchDeps, {
-        target: 'ceo', studioId: 'video', roleId: 'video_director', title: `Video · ${p.activeVideoProjectId}`, text,
+        target: 'ops',
+        studioId: 'video',
+        roleId: p.activeEmployee?.view_kind === 'video' ? p.activeEmployee.role_id : 'video_director',
+        title: `Video · ${p.activeVideoProjectId}`,
+        text,
         focusJson: { project_id: p.activeVideoProjectId, model: p.model, effort: p.effort, source: 'video_assistant', ...(focusJson ?? {}) },
-        focusLabel, preferredThreadId, workspaceId,
+        focusLabel,
+        preferredThreadId,
+        workspaceId,
       });
     } catch (err) {
-      p.pushMessage('ceo', `派发失败: ${formatBridgeError(err)}`);
+      p.pushMessage('ops', `派发失败: ${formatBridgeError(err)}`);
       return false;
     }
   };
 
-  return { handleCeoSend, handleCodeSend, handleVideoDirectorSend, handleForkThread, handleSwitchBranch, handleSteerTurn, handleCancelTurn };
+  return { handleCodeSend, handleVideoDirectorSend, handleForkThread, handleSwitchBranch, handleSteerTurn, handleCancelTurn };
 }
 
 export interface UseKernelRuntimeBindingsParams {
@@ -192,7 +192,7 @@ export interface UseKernelRuntimeBindingsParams {
     preferredThreadId?: string | null,
   ) => Promise<boolean>;
   handleResolveApproval: (id: string, decision: string, payload?: Record<string, unknown>) => void;
-  pushMessage: (target: 'ceo' | 'code', text: string) => void;
+  pushMessage: (target: 'ops' | 'code', text: string) => void;
   pendingItems: Array<{ id: string; studio_id: string; kind: string }> | undefined;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
   refreshOperations: () => void;
@@ -319,7 +319,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
           to_phase: nextPhase,
         });
       }
-      p.pushMessage('ceo', `视频流程已确认进入阶段：${nextPhase}`);
+      p.pushMessage('ops', `视频流程已确认进入阶段：${nextPhase}`);
     },
     [p.handleResolveApproval, p.pendingItems, p.pushMessage, p.video],
   );

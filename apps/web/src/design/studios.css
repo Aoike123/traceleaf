@@ -178,3 +178,120 @@
   max-height: 190px;
   overflow: auto;
 }
+
+/* Inline fail-closed Attention & ambiguous alerts + Code Right Inspector */
+.inline-attention-card {
+  padding: 10px 12px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--nav-active-border);
+  background: var(--accent-weak);
+}
+.inline-attention-card.is-ambiguous {
+  border-color: color-mix(in srgb, var(--crit) 45%, transparent);
+  background: var(--crit-weak);
+}
+.inline-attention-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.code-left-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.video-left-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.code-right-files,
+.code-right-git {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.code-right-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.code-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.code-file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--r-seg);
+  background: var(--surface-card);
+}
+.code-file-row.is-active {
+  background: var(--nav-active-bg);
+}
+.code-file-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  text-align: left;
+}
+.code-file-stat {
+  margin-left: auto;
+  flex: none;
+  font-size: 11px;
+}
+.code-file-preview {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-ctrl);
+  background: var(--surface-panel);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.code-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--surface-card);
+  font-size: 11.5px;
+}
+.code-preview-body {
+  margin: 0;
+  padding: 10px;
+  max-height: 260px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 17px;
+  color: var(--dim);
+}
+.code-git-card,
+.code-git-probe {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--r-ctrl);
+  background: var(--surface-card);
+}
+.code-git-row,
+.code-git-probe-msg {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.code-git-probe-msg {
+  justify-content: flex-start;
+}

@@ -1,79 +1,50 @@
 /**
- * Center stage router consuming domain-specific workbench contexts.
- * Global IA: `ceo`, `video`, `code`, `assets`, `workshop`, `strategy`, `engines`, `settings`.
- * Browser collaboration lives in-thread (`InlineBrowserCard`); Cleanup lives inside RightRail History.
+ * Center Stage Router:
+ * - Always renders the active digital employee's studio (`code` or `video`).
+ * - When a top-left plugin overlay (`org`, `assets`, `combo_hub`, `engines`, `settings`)
+ *   is active, mounts a clean contextual overlay panel above the stage; `Esc` (Tier 2)
+ *   or clicking "返回工作区" closes the overlay directly back to the active employee viewport.
  */
-import { ActivityLogBar } from '../shell/ActivityLogBar.tsx';
-import { AssetHubStage } from '../stages/assets/AssetHubStage.tsx';
-import { CeoInboxStage } from '../stages/ceo/CeoInboxStage.tsx';
-import { EnginesStage } from '../stages/engines/EnginesStage.tsx';
-import { SettingsStage } from '../stages/settings/SettingsStage.tsx';
-import { StrategyStage } from '../stages/strategy/StrategyStage.tsx';
-import { WorkshopStage } from '../stages/workshop/WorkshopStage.tsx';
-import { CodeStudioStage } from '../studios/code/CodeStudioStage.tsx';
-import { VideoStudioStage } from '../studios/video/VideoStudioStage.tsx';
+import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
+import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import {
   useKernelSession,
   useOperationsCatalog,
   useShellNavigation,
   useVideoWorkspace,
-} from './WorkbenchContext.tsx';
+} from '../app/WorkbenchContext.tsx';
+import { AssetHubStage } from '../stages/assets/AssetHubStage.tsx';
+import { EnginesStage } from '../stages/engines/EnginesStage.tsx';
+import { OrgSwitchDrawer } from '../stages/org/OrgSwitchDrawer.tsx';
+import { SettingsStage } from '../stages/settings/SettingsStage.tsx';
+import { StrategyStage } from '../stages/strategy/StrategyStage.tsx';
+import { CodeStudioStage } from '../studios/code/CodeStudioStage.tsx';
+import { VideoStudioStage } from '../studios/video/VideoStudioStage.tsx';
 
 export function CenterStageRouter() {
   const nav = useShellNavigation();
   const ops = useOperationsCatalog();
   const video = useVideoWorkspace();
   const session = useKernelSession();
-  const { space } = nav;
+  const { space, activeOverlay, setActiveOverlay } = nav;
   const { derived, actions } = session;
   const playbookError = ops.methodsError || ops.accountError || derived.bindings.error;
 
-  const activeLogs =
-    space === 'code' ? ops.codeLog : space === 'ceo' ? ops.ceoLog : [];
+  useEscapeLayer(2, Boolean(activeOverlay), () => {
+    setActiveOverlay(null);
+    return true;
+  });
+
+  const activePluginMeta = activeOverlay
+    ? LEFT_PLUGIN_STACK.find((p) => p.id === activeOverlay) ?? null
+    : null;
+
+  const effectiveStudio =
+    session.activeEmployee?.view_kind ?? (space === 'video' ? 'video' : 'code');
 
   return (
     <main className="center-stage">
-      {space === 'ceo' && (
-        <CeoInboxStage
-          tab={nav.ceoTab}
-          onChangeTab={nav.setCeoTab}
-          viewData={ops.ceoViewData}
-          runningTasks={derived.runningTasks}
-          kernelConnected={ops.bridge.kernelConnected}
-          approvals={derived.approvalCards}
-          accounts={ops.accountsData}
-          accountError={ops.accountError}
-          inboxError={ops.inboxError}
-          onAccountsChanged={ops.refreshOperations}
-          resolvedApprovals={ops.resolvedApprovals}
-          runningTaskIds={nav.runningTaskIds}
-          browserState={video.browserState}
-          queue={session.ceoQueue}
-          model={nav.model}
-          effort={nav.effort}
-          route={nav.route}
-          modelOptions={nav.modelOptions}
-          effortOptions={nav.effortOptions}
-          routeOptions={nav.routeOptions}
-          parallelCount={derived.parallelCount}
-          pendingCount={derived.pendingCount}
-          liveCostUsd={derived.liveCostUsd}
-          onResolveApproval={actions.handleResolveApproval}
-          onOpenSpace={nav.selectSpace}
-          onSend={actions.handleCeoSend}
-          onAddQueue={(text) =>
-            session.setCeoQueue((prev) => [...prev, { id: `cq_${Date.now()}`, text }])
-          }
-          onRemoveQueue={(id) =>
-            session.setCeoQueue((prev) => prev.filter((q) => q.id !== id))
-          }
-          onChangeModel={nav.setModel}
-          onChangeEffort={nav.setEffort}
-          onChangeRoute={nav.setRoute}
-        />
-      )}
-
-      {space === 'code' && (
+      {effectiveStudio === 'code' ? (
         <CodeStudioStage
           key={session.worktree}
           worktree={session.worktree}
@@ -90,14 +61,14 @@ export function CenterStageRouter() {
           queue={session.codeQueue}
           model={nav.model}
           effort={nav.effort}
-          route={nav.route}
-          modelOptions={nav.modelOptions}
+          modelOptions={session.availableModels}
           effortOptions={nav.effortOptions}
-          routeOptions={nav.routeOptions}
           onSend={actions.handleCodeSend}
           onSteerTurn={
             derived.activeCodeThread
-              ? async (text) => { await session.steerTurn(derived.activeCodeThread!.id, text); }
+              ? async (text) => {
+                  await session.steerTurn(derived.activeCodeThread!.id, text);
+                }
               : undefined
           }
           onCancelTurn={
@@ -120,12 +91,9 @@ export function CenterStageRouter() {
           }
           onChangeModel={nav.setModel}
           onChangeEffort={nav.setEffort}
-          onChangeRoute={nav.setRoute}
           onNotify={(text) => actions.pushMessage('code', text)}
         />
-      )}
-
-      {space === 'video' && (
+      ) : (
         <VideoStudioStage
           key={derived.activeVideoProject.id}
           project={derived.activeVideoProject}
@@ -156,64 +124,79 @@ export function CenterStageRouter() {
         />
       )}
 
-      {space === 'assets' && (
-        <AssetHubStage videoProjects={ops.videoProjects} />
-      )}
+      {activeOverlay && (
+        <section
+          className="plugin-overlay-layer"
+          role="dialog"
+          aria-label={activePluginMeta?.labelZh ?? '工作台插件'}
+        >
+          <header className="plugin-overlay-head">
+            <div className="plugin-overlay-crumb">
+              <strong>{activePluginMeta?.labelZh}</strong>
+              <span className="dim">{activePluginMeta?.descriptionZh}</span>
+            </div>
+            <button
+              type="button"
+              className="btn-ghost is-compact"
+              onClick={() => setActiveOverlay(null)}
+            >
+              返回当前工作区 · Esc
+            </button>
+          </header>
 
-      {space === 'workshop' && (
-        <WorkshopStage
-          methods={ops.methodsData}
-          videoProjects={ops.videoProjects}
-          activeVideoProjectId={video.activeVideoProjectId}
-          onChange={ops.refreshOperations}
-        />
-      )}
+          <div className="plugin-overlay-body">
+            {activeOverlay === 'org' && <OrgSwitchDrawer />}
 
-      {space === 'strategy' && (
-        <StrategyStage
-          profiles={ops.profilesData}
-          error={ops.rolesError}
-          onChange={ops.refreshOperations}
-          roles={ops.rolesCatalog}
-          routes={ops.roleRoutes}
-          poolOptions={derived.poolOptions}
-          onChangeRoute={actions.handleChangeRoute}
-        />
-      )}
+            {activeOverlay === 'assets' && (
+              <AssetHubStage videoProjects={ops.videoProjects} />
+            )}
 
-      {space === 'engines' && (
-        <EnginesStage
-          endpoints={ops.endpoints}
-          strategies={ops.poolStrategies}
-          cliPresets={ops.cliPresets}
-          onToggleEndpoint={actions.handleToggleEndpoint}
-          onChangeStrategy={actions.handleChangeStrategy}
-          onAddEndpoint={actions.handleAddEndpoint}
-          onAddCliEndpoint={actions.handleAddCliEndpoint}
-        />
-      )}
+            {activeOverlay === 'combo_hub' && (
+              <StrategyStage
+                profiles={ops.profilesData}
+                error={ops.rolesError}
+                onChange={ops.refreshOperations}
+                roles={ops.rolesCatalog}
+                routes={ops.roleRoutes}
+                poolOptions={derived.poolOptions}
+                onChangeRoute={actions.handleChangeRoute}
+              />
+            )}
 
-      {space === 'settings' && (
-        <SettingsStage
-          lang={nav.lang}
-          leftCompact={nav.leftCompact}
-          rightCollapsed={nav.rightCollapsed}
-          videoAutoCompact={nav.videoAutoCompact}
-          cacheBytes={derived.cacheBytes}
-          kernelConnected={ops.bridge.kernelConnected}
-          onChangeLang={nav.setLang}
-          onToggleLeftCompact={nav.setLeftCompact}
-          onToggleRightCollapsed={nav.setRightCollapsed}
-          onToggleVideoAutoCompact={nav.setVideoAutoCompact}
-          onOpenRightHistory={() => nav.openRightTab('history')}
-        />
-      )}
+            {activeOverlay === 'engines' && (
+              <EnginesStage
+                endpoints={ops.endpoints}
+                strategies={ops.poolStrategies}
+                cliPresets={ops.cliPresets}
+                onToggleEndpoint={actions.handleToggleEndpoint}
+                onDeleteEndpoint={actions.handleDeleteEndpoint}
+                onProbeEndpoint={actions.handleProbeEndpoint}
+                onChangeStrategy={actions.handleChangeStrategy}
+                onAddEndpoint={actions.handleAddEndpoint}
+                onAddCliEndpoint={actions.handleAddCliEndpoint}
+              />
+            )}
 
-      {(space === 'ceo' || space === 'code') && (
-        <ActivityLogBar
-          lines={activeLogs}
-          onClear={() => ops.clearLogs(space === 'code' ? 'code' : 'ceo')}
-        />
+            {activeOverlay === 'settings' && (
+              <SettingsStage
+                lang={nav.lang}
+                leftCompact={nav.leftCompact}
+                rightCollapsed={nav.rightCollapsed}
+                videoAutoCompact={nav.videoAutoCompact}
+                cacheBytes={derived.cacheBytes}
+                kernelConnected={ops.bridge.kernelConnected}
+                onChangeLang={nav.setLang}
+                onToggleLeftCompact={nav.setLeftCompact}
+                onToggleRightCollapsed={nav.setRightCollapsed}
+                onToggleVideoAutoCompact={nav.setVideoAutoCompact}
+                onOpenRightHistory={() => {
+                  setActiveOverlay(null);
+                  nav.openRightTab('history');
+                }}
+              />
+            )}
+          </div>
+        </section>
       )}
     </main>
   );

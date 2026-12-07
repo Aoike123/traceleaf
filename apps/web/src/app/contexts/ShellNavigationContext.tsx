@@ -14,21 +14,21 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react';
-import type { KnownStudioId, RightTabId, SpaceId } from '../../contracts/os.ts';
+import type {
+  ExecutionBaseline,
+  KnownStudioId,
+  PluginOverlayId,
+  RightTabId,
+  SpaceId,
+} from '../../contracts/os.ts';
 import type { Locale } from '../../lib/i18n.ts';
 import {
   DEFAULT_EFFORT,
-  DEFAULT_MODEL,
   DEFAULT_RIGHT_TAB,
-  DEFAULT_ROUTE,
   DEFAULT_SPACE,
   EFFORT_OPTIONS,
-  MODEL_OPTIONS,
-  ROUTE_OPTIONS,
 } from '../../lib/studio-options.ts';
 import { useLocalPreference } from '../useLocalPreference.ts';
-
-export type CeoTab = '收件箱' | '账号产线' | '部门日报';
 
 /**
  * 5-tier Escape unwind priority (FEEL_SPEC §1):
@@ -75,19 +75,25 @@ export interface ShellNavigationContextValue {
   setExpandedProjectIds: (next: string[] | ((prev: string[]) => string[])) => void;
   handleToggleProject: (projectId: string) => void;
   lastStudio: KnownStudioId;
-  ceoTab: CeoTab;
-  setCeoTab: Dispatch<SetStateAction<CeoTab>>;
+  activeOverlay: PluginOverlayId | null;
+  setActiveOverlay: Dispatch<SetStateAction<PluginOverlayId | null>>;
+  activeDepartmentId: string | null;
+  setActiveDepartmentId: Dispatch<SetStateAction<string | null>>;
+  activeEmployeeId: string | null;
+  setActiveEmployeeId: Dispatch<SetStateAction<string | null>>;
+  lensPopoverOpen: boolean;
+  setLensPopoverOpen: Dispatch<SetStateAction<boolean>>;
+  overviewPopoverOpen: boolean;
+  setOverviewPopoverOpen: Dispatch<SetStateAction<boolean>>;
   runningTaskIds: string[];
   setRunningTaskIds: Dispatch<SetStateAction<string[]>>;
   model: string;
   setModel: Dispatch<SetStateAction<string>>;
   effort: string;
   setEffort: Dispatch<SetStateAction<string>>;
-  route: string;
-  setRoute: Dispatch<SetStateAction<string>>;
-  modelOptions: string[];
+  executionBaseline: ExecutionBaseline;
+  setExecutionBaseline: Dispatch<SetStateAction<ExecutionBaseline>>;
   effortOptions: string[];
-  routeOptions: string[];
   cleanedIds: string[];
   setCleanedIds: Dispatch<SetStateAction<string[]>>;
 }
@@ -99,7 +105,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [rightCollapsed, setRightCollapsed] = useLocalPreference<boolean>('rightCollapsed', false);
   const [videoAutoCompact, setVideoAutoCompact] = useLocalPreference<boolean>(
     'videoAutoCompact',
-    true,
+    false,
   );
   const [expandedProjectIds, setExpandedProjectIds] = useLocalPreference<string[]>(
     'expandedProjectIds',
@@ -112,12 +118,23 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [leftCompact, setLeftCompact] = useState(false);
   const [videoDrawerCollapsed, setVideoDrawerCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [lastStudio, setLastStudio] = useState<KnownStudioId>('video');
-  const [ceoTab, setCeoTab] = useState<CeoTab>('收件箱');
+  const [lastStudio, setLastStudio] = useState<KnownStudioId>('code');
+  const [activeOverlay, setActiveOverlay] = useState<PluginOverlayId | null>(null);
+  const [activeDepartmentId, setActiveDepartmentId] = useLocalPreference<string | null>(
+    'activeDepartmentId',
+    null,
+  );
+  const [activeEmployeeId, setActiveEmployeeId] = useLocalPreference<string | null>(
+    'activeEmployeeId',
+    null,
+  );
+  const [lensPopoverOpen, setLensPopoverOpen] = useState(false);
+  const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
   const [runningTaskIds, setRunningTaskIds] = useState<string[]>([]);
-  const [model, setModel] = useState(DEFAULT_MODEL);
+  const [model, setModel] = useState('');
   const [effort, setEffort] = useState(DEFAULT_EFFORT);
-  const [route, setRoute] = useState(DEFAULT_ROUTE);
+  const [executionBaseline, setExecutionBaseline] =
+    useState<ExecutionBaseline>('risk_tested');
   const [cleanedIds, setCleanedIds] = useState<string[]>([]);
 
   useEffect(() => {
@@ -217,6 +234,9 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const openRightTab = useCallback(
     (tab: RightTabId) => {
       setRightCollapsed(false);
+      if (tab === 'live' || tab === 'overview' || tab === 'quota' || tab === 'history') {
+        setLensPopoverOpen(true);
+      }
       if (prevSpaceRef.current === 'video') {
         setVideoRightMode(tab === 'assistant' || tab === 'inspector' ? 'creation' : 'telemetry');
       }
@@ -331,9 +351,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [setRightCollapsed, toggleFocusMode]);
 
-  const modelOptions = useMemo(() => [...MODEL_OPTIONS], []);
   const effortOptions = useMemo(() => [...EFFORT_OPTIONS], []);
-  const routeOptions = useMemo(() => [...ROUTE_OPTIONS], []);
 
   const value = useMemo<ShellNavigationContextValue>(
     () => ({
@@ -362,19 +380,25 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setExpandedProjectIds,
       handleToggleProject,
       lastStudio,
-      ceoTab,
-      setCeoTab,
+      activeOverlay,
+      setActiveOverlay,
+      activeDepartmentId,
+      setActiveDepartmentId,
+      activeEmployeeId,
+      setActiveEmployeeId,
+      lensPopoverOpen,
+      setLensPopoverOpen,
+      overviewPopoverOpen,
+      setOverviewPopoverOpen,
       runningTaskIds,
       setRunningTaskIds,
       model,
       setModel,
       effort,
       setEffort,
-      route,
-      setRoute,
-      modelOptions,
+      executionBaseline,
+      setExecutionBaseline,
       effortOptions,
-      routeOptions,
       cleanedIds,
       setCleanedIds,
     }),
@@ -399,14 +423,18 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setExpandedProjectIds,
       handleToggleProject,
       lastStudio,
-      ceoTab,
+      activeOverlay,
+      activeDepartmentId,
+      setActiveDepartmentId,
+      activeEmployeeId,
+      setActiveEmployeeId,
+      lensPopoverOpen,
+      overviewPopoverOpen,
       runningTaskIds,
       model,
       effort,
-      route,
-      modelOptions,
+      executionBaseline,
       effortOptions,
-      routeOptions,
       cleanedIds,
     ],
   );

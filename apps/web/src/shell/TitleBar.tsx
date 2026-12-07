@@ -1,7 +1,9 @@
 /**
  * Single 40px Meridian TitleBar: breadcrumb on left, contextual Video Canvas/Director
- * switcher in center when activeSpace === 'video', and global actions on right.
+ * switcher in center when activeSpace === 'video', and center-right `Overview` +
+ * far-right `agy-lens` floating popover triggers on the right.
  */
+import type { ReactNode } from 'react';
 import type { SpaceId } from '../contracts/os.ts';
 import type { VideoModeTab } from '../contracts/video-studio.ts';
 import { t, type Locale } from '../lib/i18n.ts';
@@ -16,16 +18,15 @@ export interface TitleBarProps {
   videoFrozen?: boolean;
   videoStaleCount?: number;
   onOpenVideoExport?: () => void;
-  parallelCount: number;
   pendingCount: number;
-  costUsd: number;
   lang: Locale;
+  hasRightSlot: boolean;
   rightCollapsed: boolean;
   onToggleRight: () => void;
-  onOpenInbox: () => void;
-  onOpenLive: () => void;
-  onOpenOverview: () => void;
+  onOpenPending?: () => void;
   onOpenPalette: () => void;
+  overviewSlot?: ReactNode;
+  lensSlot?: ReactNode;
 }
 
 export function TitleBar({
@@ -37,16 +38,15 @@ export function TitleBar({
   videoFrozen = false,
   videoStaleCount = 0,
   onOpenVideoExport,
-  parallelCount,
   pendingCount,
-  costUsd,
   lang,
+  hasRightSlot,
   rightCollapsed,
   onToggleRight,
-  onOpenInbox,
-  onOpenLive,
-  onOpenOverview,
+  onOpenPending,
   onOpenPalette,
+  overviewSlot,
+  lensSlot,
 }: TitleBarProps) {
   const isVideo = activeSpace === 'video';
 
@@ -118,54 +118,35 @@ export function TitleBar({
           <span className="tb-kbd">⌘K</span>
         </button>
 
-        <button
-          type="button"
-          className="tb-chip num is-clickable"
-          onClick={onOpenLive}
-          title={t(lang, 'titlebar.openLive')}
-        >
-          <span className="ring-pulse" aria-hidden="true" />
-          <span>
-            {parallelCount} {t(lang, 'titlebar.parallel')}
-          </span>
-        </button>
+        {pendingCount > 0 && onOpenPending && (
+          <button
+            type="button"
+            className="tb-chip num is-clickable"
+            onClick={onOpenPending}
+            title="查看待确认事项"
+          >
+            <span className="sdot is-warn" aria-hidden="true" />
+            <span>
+              {t(lang, 'titlebar.pending')} {pendingCount}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          className="tb-chip num is-clickable"
-          onClick={onOpenInbox}
-          title={t(lang, 'titlebar.openInbox')}
-        >
-          <span
-            className={`sdot ${pendingCount > 0 ? 'is-warn' : 'is-ok'}`}
-            aria-hidden="true"
-          />
-          <span>
-            {t(lang, 'titlebar.pending')} {pendingCount}
-          </span>
-        </button>
+        {overviewSlot}
+        {lensSlot}
 
-        <button
-          type="button"
-          className="tb-chip num is-clickable"
-          onClick={onOpenOverview}
-          title={t(lang, 'titlebar.openOverview')}
-        >
-          <span>
-            {t(lang, 'titlebar.cost')} ${costUsd.toFixed(2)}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="tb-icon-btn"
-          onClick={onToggleRight}
-          title={t(lang, 'titlebar.toggleRight')}
-          aria-label={t(lang, 'titlebar.toggleRight')}
-          aria-pressed={!rightCollapsed}
-        >
-          <PanelRightIcon />
-        </button>
+        {hasRightSlot && (
+          <button
+            type="button"
+            className="tb-icon-btn"
+            onClick={onToggleRight}
+            title={t(lang, 'titlebar.toggleRight')}
+            aria-label={t(lang, 'titlebar.toggleRight')}
+            aria-pressed={!rightCollapsed}
+          >
+            <PanelRightIcon />
+          </button>
+        )}
       </div>
     </header>
   );

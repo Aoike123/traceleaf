@@ -1,10 +1,21 @@
-import { useId, useRef, useState } from 'react';
+/**
+ * Unified `做法与模型组合 Hub` Plugin Overlay:
+ * - Tab 0 (`模型组合 Hub`): ComboHub CRUD + N:M `method_combo_bindings`
+ * - Tab 1 (`角色分工与备用池`): RoleRoutingPanel with ordered `fallback_pool_ids`
+ * - Tab 2 (`做法库`): WorkshopStage SOP editor & rollout
+ * - Tab 3 (`执行护栏`): GuardrailsPanel
+ */
+import { useId, useMemo, useRef, useState } from 'react';
+import { useWorkbench } from '../../app/WorkbenchContext.tsx';
 import type {
+  ParamPriority,
   RoleProfile,
   RoleRoute,
   RoleViewData,
   StudioId,
 } from '../../contracts/os.ts';
+import { PlusIcon } from '../../shell/Icons.tsx';
+import { WorkshopStage } from '../workshop/WorkshopStage.tsx';
 import { GuardrailsPanel } from './GuardrailsPanel.tsx';
 import { RoleRoutingPanel } from './RoleRoutingPanel.tsx';
 
@@ -14,22 +25,60 @@ export interface StrategyStageProps {
   onChange: () => void;
   roles: RoleViewData[];
   routes: RoleRoute[];
-  onChangeRoute: (roleId: string, poolId: string, studioId?: StudioId) => void | Promise<void>;
+  onChangeRoute: (
+    roleId: string,
+    poolId: string,
+    studioId?: StudioId,
+    fallbackPoolIds?: string[],
+  ) => void | Promise<void>;
   poolOptions: string[];
 }
 
-const TABS = ['分工方案', '全局执行护栏'] as const;
+const TABS = ['模型组合 Hub', '角色分工与备用池', '做法库', '全局执行护栏'] as const;
 
-export function StrategyStage({ profiles, routes, roles, poolOptions, onChangeRoute, onChange, error }: StrategyStageProps) {
+export function StrategyStage({
+  profiles,
+  routes,
+  roles,
+  poolOptions,
+  onChangeRoute,
+  onChange,
+  error,
+}: StrategyStageProps) {
+  const wb = useWorkbench();
   const [tab, setTab] = useState(0);
   const [routingDirty, setRoutingDirty] = useState(false);
   const [tabWarnOpen, setTabWarnOpen] = useState(false);
   const id = useId();
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
 
+  // ComboHub CRUD state
+  const [creatingHub, setCreatingHub] = useState(false);
+  const [hubName, setHubName] = useState('');
+  const [hubDesc, setHubDesc] = useState('');
+  const [hubPriority, setHubPriority] = useState<ParamPriority>('role');
+  const [hubModel, setHubModel] = useState('');
+  const [confirmDeleteHubId, setConfirmDeleteHubId] = useState<string | null>(null);
+  const [hubBusy, setHubBusy] = useState(false);
+
+  const bindingsByHub = useMemo(() => {
+    const map = new Map<string, Array<{ methodId: string; title: string; recommended: boolean }>>();
+    for (const b of wb.methodComboBindings) {
+      const m = wb.methodsData.find((item) => item.id === b.method_id);
+      const list = map.get(b.combo_hub_id) ?? [];
+      list.push({
+        methodId: b.method_id,
+        title: m?.title ?? b.method_id,
+        recommended: b.is_recommended,
+      });
+      map.set(b.combo_hub_id, list);
+    }
+    return map;
+  }, [wb.methodComboBindings, wb.methodsData]);
+
   const requestTab = (next: number) => {
     if (next === tab) return;
-    if (tab === 0 && next === 1 && routingDirty) {
+    if (tab === 1 && routingDirty) {
       setTabWarnOpen(true);
       return;
     }
@@ -37,14 +86,41 @@ export function StrategyStage({ profiles, routes, roles, poolOptions, onChangeRo
     setTab(next);
   };
 
+  const submitCreateHub = async () => {
+    const trimmed = hubName.trim();
+    if (!trimmed || hubBusy) return;
+    setHubBusy(true);
+    try {
+      await wb.actions.handleUpsertComboHub({
+        name: trimmed,
+        description: hubDesc.trim(),
+        param_priority: hubPriority,
+        primary_track: {
+          track: 'adaptive',
+          pool_chain: poolOptions.slice(0, 2),
+          model: hubModel.trim() || wb.availableModels[0] || null,
+          reasoning_effort: 'high',
+        },
+      });
+      setHubName('');
+      setHubDesc('');
+      setHubModel('');
+      setCreatingHub(false);
+    } finally {
+      setHubBusy(false);
+    }
+  };
+
   return (
     <section className="space-view" data-testid="strategy-stage">
-      <div className="stage-tabs" role="tablist" aria-label="分工与策略">
+      <div className="stage-tabs" role="tablist" aria-label="做法与模型组合 Hub">
         {TABS.map((label, index) => (
           <button
             key={label}
             id={`${id}-tab-${index}`}
-            ref={(element) => { tabs.current[index] = element; }}
+            ref={(element) => {
+              tabs.current[index] = element;
+            }}
             type="button"
             className="tab"
             role="tab"
@@ -56,8 +132,10 @@ export function StrategyStage({ profiles, routes, roles, poolOptions, onChangeRo
               let next: number;
               switch (event.key) {
                 case 'ArrowLeft':
+                  next = (index - 1 + TABS.length) % TABS.length;
+                  break;
                 case 'ArrowRight':
-                  next = 1 - index;
+                  next = (index + 1) % TABS.length;
                   break;
                 case 'Home':
                   next = 0;
@@ -77,22 +155,252 @@ export function StrategyStage({ profiles, routes, roles, poolOptions, onChangeRo
           </button>
         ))}
       </div>
+
       {tabWarnOpen && (
         <div className="error-banner" role="alert" style={{ margin: '8px 18px 0' }}>
           <span>分工方案中有未应用的草稿，切换标签页后草稿仍会保留但不会自动生效。</span>
           <div className="action-row">
-            <button type="button" className="btn-xs" onClick={() => setTabWarnOpen(false)}>留在此页</button>
-            <button type="button" className="btn-inst" onClick={() => { setTabWarnOpen(false); setTab(1); }}>仍然切换</button>
+            <button type="button" className="btn-inst is-compact" onClick={() => setTabWarnOpen(false)}>
+              留在此页
+            </button>
+            <button
+              type="button"
+              className="btn-ghost is-compact"
+              onClick={() => {
+                setTabWarnOpen(false);
+                setTab(0);
+              }}
+            >
+              仍然切换
+            </button>
           </div>
         </div>
       )}
-      <div className="detail-scroll" role="tabpanel" aria-labelledby={`${id}-tab-0`}
-        id={`${id}-panel-0`} hidden={tab !== 0}>
-        <RoleRoutingPanel {...{ profiles, routes, roles, poolOptions, onChangeRoute, onChange, error, onDirtyChange: setRoutingDirty }} />
+
+      <div
+        className="detail-scroll"
+        role="tabpanel"
+        aria-labelledby={`${id}-tab-0`}
+        id={`${id}-panel-0`}
+        hidden={tab !== 0}
+      >
+        <div className="detail-stream-col">
+          <div className="stage-toolbar">
+            <span className="gate-caption">
+              管理对话模型组合 Hub，并将其挂载到常用标准做法上作为推荐或备选组合
+            </span>
+            <button
+              type="button"
+              className="btn-ink"
+              onClick={() => setCreatingHub((v) => !v)}
+            >
+              <PlusIcon size={13} />
+              <span>新建组合 Hub</span>
+            </button>
+          </div>
+
+          {creatingHub && (
+            <section className="stage-section org-form-card">
+              <div className="org-form-grid">
+                <label className="form-field">
+                  <span className="form-label">组合名称</span>
+                  <input
+                    className="text-input"
+                    value={hubName}
+                    placeholder="例如：代码高稳主力组合"
+                    onChange={(e) => setHubName(e.target.value)}
+                  />
+                </label>
+                <label className="form-field">
+                  <span className="form-label">首选模型</span>
+                  <input
+                    className="text-input"
+                    value={hubModel}
+                    placeholder={wb.availableModels[0] ?? '自动匹配引擎模型'}
+                    onChange={(e) => setHubModel(e.target.value)}
+                  />
+                </label>
+                <label className="form-field">
+                  <span className="form-label">组合描述</span>
+                  <input
+                    className="text-input"
+                    value={hubDesc}
+                    placeholder="可选，描述适用场景或降级偏好"
+                    onChange={(e) => setHubDesc(e.target.value)}
+                  />
+                </label>
+                <label className="form-field">
+                  <span className="form-label">参数覆盖优先级</span>
+                  <div className="seg-pills">
+                    {(
+                      [
+                        ['role', '按角色槽位'],
+                        ['panel', '按底栏面板'],
+                        ['call', '按单次调用'],
+                      ] as Array<[ParamPriority, string]>
+                    ).map(([val, lbl]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className="btn-inst is-compact"
+                        aria-pressed={hubPriority === val}
+                        onClick={() => setHubPriority(val)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </label>
+              </div>
+              <div className="action-row" style={{ justifyContent: 'flex-end', marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setCreatingHub(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn-ink"
+                  disabled={!hubName.trim() || hubBusy}
+                  onClick={() => void submitCreateHub()}
+                >
+                  创建组合
+                </button>
+              </div>
+            </section>
+          )}
+
+          <div className="combo-hub-list">
+            {wb.comboHubs.map((hub) => {
+              const linkedMethods = bindingsByHub.get(hub.id) ?? [];
+              const linkedMethodIds = new Set(linkedMethods.map((m) => m.methodId));
+              const trackSummary = hub.primary_track
+                ? hub.primary_track.track === 'adaptive'
+                  ? `自适应 · ${hub.primary_track.model ?? '默认'}`
+                  : `${hub.primary_track.track} · ${hub.primary_track.model ?? '默认'}`
+                : '按角色默认';
+
+              return (
+                <section className="stage-section combo-hub-card" key={hub.id}>
+                  <div className="combo-hub-head">
+                    <div>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <strong>{hub.name}</strong>
+                        {hub.is_builtin && <span className="status-chip">内置</span>}
+                        <span className="dim num" style={{ fontSize: 11.5 }}>{trackSummary}</span>
+                      </div>
+                      {hub.description && (
+                        <p className="dim" style={{ fontSize: 12, marginTop: 2 }}>{hub.description}</p>
+                      )}
+                    </div>
+                    {!hub.is_builtin && (
+                      confirmDeleteHubId === hub.id ? (
+                        <div className="inline-confirm">
+                          <button
+                            type="button"
+                            className="btn-danger is-compact"
+                            onClick={() => {
+                              void wb.actions.handleDeleteComboHub(hub.id);
+                              setConfirmDeleteHubId(null);
+                            }}
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost is-compact"
+                            onClick={() => setConfirmDeleteHubId(null)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-ghost is-compact"
+                          onClick={() => setConfirmDeleteHubId(hub.id)}
+                        >
+                          删除
+                        </button>
+                      )
+                    )}
+                  </div>
+
+                  <div className="combo-hub-bindings">
+                    <span className="dim" style={{ fontSize: 11.5 }}>关联做法：</span>
+                    <div className="seg-pills">
+                      {wb.methodsData.map((method) => {
+                        const active = linkedMethodIds.has(method.id);
+                        return (
+                          <button
+                            key={method.id}
+                            type="button"
+                            className="btn-inst is-compact"
+                            aria-pressed={active}
+                            onClick={() =>
+                              void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
+                                isRecommended: true,
+                                unlink: active,
+                              })
+                            }
+                          >
+                            {method.title}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        </div>
       </div>
-      <div className="detail-scroll" role="tabpanel" aria-labelledby={`${id}-tab-1`}
-        id={`${id}-panel-1`} hidden={tab !== 1}>
-        <GuardrailsPanel active={tab === 1} />
+
+      <div
+        className="detail-scroll"
+        role="tabpanel"
+        aria-labelledby={`${id}-tab-1`}
+        id={`${id}-panel-1`}
+        hidden={tab !== 1}
+      >
+        <RoleRoutingPanel
+          profiles={profiles}
+          routes={routes}
+          roles={roles}
+          poolOptions={poolOptions}
+          onChangeRoute={onChangeRoute}
+          onChange={onChange}
+          error={error}
+          onDirtyChange={setRoutingDirty}
+        />
+      </div>
+
+      <div
+        className="detail-scroll"
+        role="tabpanel"
+        aria-labelledby={`${id}-tab-2`}
+        id={`${id}-panel-2`}
+        hidden={tab !== 2}
+      >
+        <WorkshopStage
+          methods={wb.methodsData}
+          videoProjects={wb.videoProjects}
+          activeVideoProjectId={wb.activeVideoProjectId}
+          onChange={wb.refreshOperations}
+        />
+      </div>
+
+      <div
+        className="detail-scroll"
+        role="tabpanel"
+        aria-labelledby={`${id}-tab-3`}
+        id={`${id}-panel-3`}
+        hidden={tab !== 3}
+      >
+        <GuardrailsPanel active={tab === 3} />
       </div>
     </section>
   );

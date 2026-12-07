@@ -9,19 +9,19 @@
   color-scheme: dark;
 
   /* ---- D65 Six-Layer Obsidian Surface Ladder ---- */
-  --surface-monitor: #0a0b0e;
+  --surface-monitor: #090a0d;
   --monitor-pure: #000000;
   --surface: #0b0c0e;
-  --surface-left: #121417;
+  --surface-left: #111317;
   --surface-center: #0b0c0e;
-  --surface-right: #121417;
-  --surface-panel: #121417;
-  --surface-strip: #16191f;
-  --surface-card: #181b20;
-  --surface-card-top: #1e2229;
-  --surface-card-bot: #171a20;
-  --surface-raise: #20242b;
-  --transport-bg: #22262e;
+  --surface-right: #111317;
+  --surface-panel: #13161b;
+  --surface-strip: #171a21;
+  --surface-card: #181c23;
+  --surface-card-top: #20252e;
+  --surface-card-bot: #171b22;
+  --surface-raise: #222731;
+  --transport-bg: #242933;
 
   /* ---- Ink & Rules ---- */
   --fg: #eceeeb;
@@ -125,8 +125,8 @@
 
   /* ---- Shell Geometry ---- */
   --titlebar-h: 40px;
-  --left-w: 220px;
-  --right-w: 360px;
-  --center-max: 760px;
-  --center-gap: 12px;
+  --left-w: 236px;
+  --right-w: 368px;
+  --center-max: 820px;
+  --center-gap: 16px;
 }

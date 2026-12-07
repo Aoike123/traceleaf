@@ -129,7 +129,7 @@ for (const absPath of walkFiles(SRC_ROOT)) {
     }
 
     // 4. Legacy shims / removed stages
-    if (/\/vw-api\/|@deepseek-ai\/|\bBrowserTakeoverStage\b|\bRolesStage\b|\bCleanupStage\b/.test(line)) {
+    if (/\/vw-api\/|@deepseek-ai\/|\bBrowserTakeoverStage\b|\bRolesStage\b|\bCleanupStage\b|\bCeoInboxStage\b|stages\/ceo\b/.test(line)) {
       violations.push(`${relPath}:${lineNo}: forbidden legacy shim/stage reference -> ${trimmed}`);
     }
 

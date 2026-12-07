@@ -1,8 +1,8 @@
 /**
- * Declarative Space Registry for Meridian's 4-group, 7-entry global navigation,
- * top breadcrumbs, and Cmd/Ctrl+K Command Palette.
+ * Declarative Space & Vertical Plugin Overlay Registry for Meridian's
+ * 3-column WorkspaceViewRegistry shell and Cmd/Ctrl+K Command Palette.
  */
-import type { SpaceId } from '../contracts/os.ts';
+import type { PluginOverlayId, SpaceId } from '../contracts/os.ts';
 import type { TranslationKey } from '../lib/i18n.ts';
 
 export interface SpaceMeta {
@@ -16,29 +16,20 @@ export interface SpaceMeta {
 }
 
 export const SPACE_REGISTRY: Record<SpaceId, SpaceMeta> = {
-  ceo: {
-    id: 'ceo',
-    navKey: 'nav.ceo',
-    crumbRootZh: '指挥',
-    crumbRootEn: 'Command',
-    crumbCurrentZh: '总览与收件箱',
-    crumbCurrentEn: 'Overview & Inbox',
-    keywords: ['ceo', 'inbox', 'approval', 'browser', '总览', '收件箱', '审批', '浏览器', '账号', '日报'],
-  },
   video: {
     id: 'video',
     navKey: 'nav.video',
-    crumbRootZh: '视频项目',
-    crumbRootEn: 'Video Project',
-    crumbCurrentZh: '画布',
-    crumbCurrentEn: 'Canvas',
+    crumbRootZh: '视频制作',
+    crumbRootEn: 'Video Studio',
+    crumbCurrentZh: '画布与导演台',
+    crumbCurrentEn: 'Canvas & Director',
     keywords: ['video', 'canvas', 'director', 'timeline', '视频', '画布', '导演台', '时间线'],
   },
   code: {
     id: 'code',
     navKey: 'nav.code',
-    crumbRootZh: '代码项目',
-    crumbRootEn: 'Code Project',
+    crumbRootZh: '代码研发',
+    crumbRootEn: 'Code Studio',
     crumbCurrentZh: '工作分支',
     crumbCurrentEn: 'Worktree',
     keywords: ['code', 'worktree', 'diff', 'pty', 'browser', '代码', '分支', '终端', '浏览器'],
@@ -48,15 +39,15 @@ export const SPACE_REGISTRY: Record<SpaceId, SpaceMeta> = {
     navKey: 'nav.assets',
     crumbRootZh: '跨项目库',
     crumbRootEn: 'Libraries',
-    crumbCurrentZh: '片库',
+    crumbCurrentZh: '全局资产库',
     crumbCurrentEn: 'Asset Hub',
-    keywords: ['assets', 'library', 'voice', 'timbre', 'template', '片库', '素材库', '音色', '模板', '回收站'],
+    keywords: ['assets', 'library', 'voice', 'timbre', 'template', '片库', '资产库', '音色', '模板', '回收站'],
   },
   workshop: {
     id: 'workshop',
     navKey: 'nav.workshop',
-    crumbRootZh: '跨项目库',
-    crumbRootEn: 'Libraries',
+    crumbRootZh: '工作台插件',
+    crumbRootEn: 'Plugins',
     crumbCurrentZh: '做法库',
     crumbCurrentEn: 'Workshop',
     keywords: ['workshop', 'method', 'sop', 'skill', '做法库', '标准流程', '步骤', '清洗'],
@@ -64,33 +55,79 @@ export const SPACE_REGISTRY: Record<SpaceId, SpaceMeta> = {
   strategy: {
     id: 'strategy',
     navKey: 'nav.strategy',
-    crumbRootZh: '机器配置',
-    crumbRootEn: 'Configuration',
-    crumbCurrentZh: '分工与策略',
-    crumbCurrentEn: 'Strategy & Guardrails',
-    keywords: ['strategy', 'roles', 'matrix', 'guardrails', '分工', '策略', '矩阵', '档位', '护栏'],
+    crumbRootZh: '工作台插件',
+    crumbRootEn: 'Plugins',
+    crumbCurrentZh: '做法与模型组合 Hub',
+    crumbCurrentEn: 'Playbook & Combo Hub',
+    keywords: ['strategy', 'roles', 'combo', 'hub', 'guardrails', '分工', '组合', '备用池', '护栏'],
   },
   engines: {
     id: 'engines',
     navKey: 'nav.engines',
-    crumbRootZh: '机器配置',
-    crumbRootEn: 'Configuration',
-    crumbCurrentZh: '引擎与模型',
+    crumbRootZh: '工作台插件',
+    crumbRootEn: 'Plugins',
+    crumbCurrentZh: '引擎接入',
     crumbCurrentEn: 'Engines & Providers',
     keywords: ['engines', 'pool', 'cli', 'api', 'tts', '引擎', '算力池', '账号', '密钥', '模型'],
   },
   settings: {
     id: 'settings',
     navKey: 'nav.settings',
-    crumbRootZh: '机器配置',
-    crumbRootEn: 'Configuration',
+    crumbRootZh: '工作台插件',
+    crumbRootEn: 'Plugins',
     crumbCurrentZh: '偏好设置',
     crumbCurrentEn: 'Preferences',
     keywords: ['settings', 'preferences', 'aspect', 'fps', '设置', '画幅', '语言', '快捷键'],
   },
 };
 
-export const PRIMARY_NAV_SPACES: readonly SpaceId[] = ['ceo'];
+export interface PluginEntryMeta {
+  id: PluginOverlayId;
+  labelZh: string;
+  labelEn: string;
+  descriptionZh: string;
+  keywords: string[];
+}
+
+export const LEFT_PLUGIN_STACK: readonly PluginEntryMeta[] = [
+  {
+    id: 'org',
+    labelZh: '部门/员工切换',
+    labelEn: 'Departments & Bots',
+    descriptionZh: '按部门管理员工 (Bot)、角色与绑定工作区',
+    keywords: ['department', 'employee', 'bot', 'org', '部门', '员工', '切换', '新建'],
+  },
+  {
+    id: 'assets',
+    labelZh: '全局资产库',
+    labelEn: 'Global Asset Hub',
+    descriptionZh: '跨项目复用画面、镜头、音色与模板，一键用到项目',
+    keywords: ['assets', 'library', 'voice', 'template', '资产库', '片库', '音色', '模板'],
+  },
+  {
+    id: 'combo_hub',
+    labelZh: '做法与模型组合 Hub',
+    labelEn: 'Playbook & Combo Hub',
+    descriptionZh: '配置 N:M 做法、ComboHub 备用池链与全局执行护栏',
+    keywords: ['combo', 'hub', 'method', 'sop', 'fallback', 'guardrails', '做法', '模型组合', '备用池'],
+  },
+  {
+    id: 'engines',
+    labelZh: '引擎接入',
+    labelEn: 'Engine Connectors',
+    descriptionZh: '管理对话引擎池、CLI 驱动、媒体/TTS 服务与真实测速',
+    keywords: ['engines', 'pool', 'cli', 'api', 'tts', 'media', '引擎接入', '测速', '密钥'],
+  },
+  {
+    id: 'settings',
+    labelZh: '偏好设置',
+    labelEn: 'Preferences',
+    descriptionZh: 'D65 暗房语言、布局记忆、画幅默认值与系统诊断',
+    keywords: ['settings', 'preferences', 'language', '偏好设置', '快捷键', '诊断'],
+  },
+];
+
+export const STUDIO_NAV_SPACES: readonly SpaceId[] = ['code', 'video'];
 export const LIBRARY_NAV_SPACES: readonly SpaceId[] = ['assets', 'workshop'];
 export const CONFIG_NAV_SPACES: readonly SpaceId[] = ['strategy', 'engines', 'settings'];
 export const UTILITY_NAV_SPACES: readonly SpaceId[] = CONFIG_NAV_SPACES;

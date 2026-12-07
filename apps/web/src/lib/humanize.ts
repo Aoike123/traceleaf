@@ -126,6 +126,11 @@ export function humanizeEndpointName(id: string): string {
 }
 
 const EFFORT_LABELS: Record<string, string> = {
+  low: '轻量',
+  medium: '均衡',
+  high: '深度',
+  xhigh: '超高',
+  max: '极致',
   Low: '轻量',
   Medium: '均衡',
   High: '深度',
@@ -134,6 +139,16 @@ const EFFORT_LABELS: Record<string, string> = {
 
 export function humanizeEffort(effort: string): string {
   return EFFORT_LABELS[effort] ?? effort;
+}
+
+const EXECUTION_BASELINE_LABELS: Record<string, string> = {
+  lean: '精简直出',
+  risk_tested: '风险必测',
+  custom: '自定义基线',
+};
+
+export function humanizeExecutionBaseline(mode: string): string {
+  return EXECUTION_BASELINE_LABELS[mode] ?? mode;
 }
 
 const ROUTE_LABELS: Record<string, string> = {
