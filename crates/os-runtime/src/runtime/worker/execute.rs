@@ -144,7 +144,7 @@ impl AgentRuntimeImpl {
                     .native
                     .run_classified(NativeRunRequest {
                         turn,
-                        studio: &*studio,
+                        studio,
                         lease_manager: &self.inner.cli.leases,
                         history,
                         pool_id,
@@ -281,7 +281,7 @@ impl AgentRuntimeImpl {
                         .native
                         .run_classified(NativeRunRequest {
                             turn,
-                            studio: &*studio,
+                            studio: studio.clone(),
                             lease_manager: &self.inner.cli.leases,
                             history,
                             pool_id: &candidate.pool_id,
@@ -342,8 +342,17 @@ impl AgentRuntimeImpl {
                         .filter(|msg| matches!(msg, CanonicalMessage::User { .. }))
                         .collect();
                     history.messages.extend(preserved_steers);
-                    excluded.insert(candidate.endpoint_id.clone());
-                    prev_endpoint = Some((candidate.endpoint_id, reason));
+                    // Exclude the actual acquired endpoint rather than only the initial candidate
+                    // in case `acquire_preferred` fell back within the pool.
+                    let actual_endpoint = if reason.starts_with("no healthy endpoint") {
+                        candidate.endpoint_id
+                    } else {
+                        turn.last_endpoint_id
+                            .clone()
+                            .unwrap_or(candidate.endpoint_id)
+                    };
+                    excluded.insert(actual_endpoint.clone());
+                    prev_endpoint = Some((actual_endpoint, reason));
                 }
             }
         }

@@ -143,7 +143,10 @@ impl AgentRuntimeImpl {
                     // publish a completion pointing at a node that did not commit.
                     finished.status = TurnFinishStatus::Failed;
                     finished.failure = Some(turn.redactor.text(&format!("saving turn: {e}")));
-                    finished.assistant.messages.clear();
+                    finished
+                        .assistant
+                        .messages
+                        .retain(|msg| matches!(msg, CanonicalMessage::User { .. }));
                     finished.user = fallback_user;
                     saved = finished
                         .persist(&self.inner.db, &t, &turn, late.as_ref())

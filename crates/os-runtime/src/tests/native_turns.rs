@@ -415,7 +415,9 @@ async fn stuck_driver_turn_timeout_bounds_execute_and_shutdown() {
         .await
         .expect("shutdown must not hang on a stuck driver");
     tokio::task::yield_now().await;
-    assert!(leases.held.lock().unwrap().is_empty());
+    // The stuck writer task ignores cancellation and never exits, so it must retain its write lease
+    // rather than releasing it under an active write.
+    assert!(leases.held.lock().unwrap().contains("resource:stuck"));
 }
 
 #[tokio::test]

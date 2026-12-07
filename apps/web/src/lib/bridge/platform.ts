@@ -142,6 +142,8 @@ export interface ExecuteCleanupResult {
   deleted_threads: number;
   preserved_ledger: boolean;
   skipped_active_ids: string[];
+  failed_cleanup_thread_ids?: string[];
+  cleanup_errors?: string[];
 }
 
 export interface CycleDrillSegment {
@@ -698,6 +700,8 @@ export function executeSessionCleanup(
         deleted_threads: deleted,
         preserved_ledger: request.preserve_ledger,
         skipped_active_ids: skipped,
+        failed_cleanup_thread_ids: [],
+        cleanup_errors: [],
       };
     },
   );

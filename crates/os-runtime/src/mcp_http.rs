@@ -1,5 +1,5 @@
 //! Turn-scoped MCP Streamable HTTP endpoint. Only the CLI's studio tools live here.
-use crate::{RuntimeError, error, native_loop::interruptible, scoped_mcp::ScopedMcpGate};
+use crate::{RuntimeError, error, scoped_mcp::ScopedMcpGate};
 use os_studio_sdk::ToolCall;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
@@ -291,21 +291,36 @@ async fn serve(
     }
     let msg: Value = serde_json::from_slice(&req.body).map_err(error)?;
     let method = msg["method"].as_str().unwrap_or("");
-    let mut g = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(()),
-        guard = gate.lock() => guard,
-    };
-    if method == "initialize" {
-        if g.authenticate(token).is_err() {
+    let (redactor, prepared_call) = {
+        let mut g = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            guard = gate.lock() => guard,
+        };
+        if method == "initialize" {
+            if g.authenticate(token).is_err() {
+                drop(g);
+                return reply(&mut stream, "403 Forbidden", None, Value::Null).await;
+            }
+        } else if req.headers.get("mcp-session-id").map(String::as_str) != Some(session) {
+            drop(g);
             return reply(&mut stream, "403 Forbidden", None, Value::Null).await;
         }
-    } else if req.headers.get("mcp-session-id").map(String::as_str) != Some(session) {
-        return reply(&mut stream, "403 Forbidden", None, Value::Null).await;
-    }
-    if msg.get("id").is_none() {
-        return reply(&mut stream, "202 Accepted", None, Value::Null).await;
-    }
+        if msg.get("id").is_none() {
+            drop(g);
+            return reply(&mut stream, "202 Accepted", None, Value::Null).await;
+        }
+        let prepared_call = if method == "tools/call" {
+            Some(ToolCall {
+                call_id: g.mcp_call_id(&msg["id"]),
+                name: msg["params"]["name"].as_str().unwrap_or("").into(),
+                arguments: msg["params"].get("arguments").cloned().unwrap_or(json!({})),
+            })
+        } else {
+            None
+        };
+        (g.redactor.clone(), prepared_call)
+    };
     let result = match method {
         "initialize" => {
             let version = match msg["params"]["protocolVersion"].as_str() {
@@ -319,39 +334,45 @@ async fn serve(
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => interruptible(tools_cancel, g.list_tools())
+        "tools/list" => ScopedMcpGate::list_tools_from_mutex(gate, tools_cancel)
             .await
             .map(|tools| {
-                let definitions:Vec<_>=tools.iter().map(|tool|json!({
-                "name":tool.name,"description":tool.description,"inputSchema":tool.parameters_schema
-            })).collect();
+                let definitions: Vec<_> = tools
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "name":tool.name,"description":tool.description,"inputSchema":tool.parameters_schema
+                        })
+                    })
+                    .collect();
                 json!({"tools":definitions})
             }),
         "tools/call" => {
-            let call = ToolCall {
-                call_id: g.mcp_call_id(&msg["id"]),
-                name: msg["params"]["name"].as_str().unwrap_or("").into(),
-                arguments: msg["params"].get("arguments").cloned().unwrap_or(json!({})),
-            };
-            g.call_tool_cancellable(call, tools_cancel).await.map(|r| {
-                let content: Vec<_> = r
-                    .content
-                    .into_iter()
-                    .map(|v| {
-                        if v.get("type").is_some() {
-                            v
-                        } else {
-                            json!({"type":"text","text":v.to_string()})
-                        }
-                    })
-                    .collect();
-                json!({"content":content,"isError":!r.ok})
-            })
+            let call = prepared_call.unwrap_or_else(|| ToolCall {
+                call_id: String::new(),
+                name: String::new(),
+                arguments: Value::Null,
+            });
+            ScopedMcpGate::call_tool_from_mutex(gate, call, tools_cancel)
+                .await
+                .map(|r| {
+                    let content: Vec<_> = r
+                        .content
+                        .into_iter()
+                        .map(|v| {
+                            if v.get("type").is_some() {
+                                v
+                            } else {
+                                json!({"type":"text","text":v.to_string()})
+                            }
+                        })
+                        .collect();
+                    json!({"content":content,"isError":!r.ok})
+                })
         }
         _ => Err(error("unsupported MCP method")),
     }
-    .map_err(|e| g.redactor.text(&e.to_string()));
-    drop(g);
+    .map_err(|e| redactor.text(&e.to_string()));
     let frame = match result {
         Ok(v) => json!({"jsonrpc":"2.0","id":msg["id"],"result":v}),
         Err(e) => {

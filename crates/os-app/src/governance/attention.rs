@@ -2,7 +2,10 @@ use os_db::{
     AttentionItem as DbAttentionItem, OsDb,
     rusqlite::{self, types::Type},
 };
-use os_governance::{AttentionItem, AttentionKind, resolve_attention_and_apply};
+use os_governance::{
+    AttentionItem, AttentionKind, attention::resolve_attention_with_proof,
+    resolve_attention_and_apply,
+};
 use serde_json::Value;
 
 use crate::{MeridianApp, error::AppError};
@@ -111,17 +114,72 @@ impl MeridianApp {
     pub async fn resolve_attention_item(
         &self,
         id: &str,
-        resolution: Value,
+        mut resolution: Value,
     ) -> Result<AttentionItem, AppError> {
         if id.trim().is_empty() {
             return Err(AppError::InvalidArgument(
                 "attention id must not be empty".into(),
             ));
         }
+        if let Some(obj) = resolution.as_object_mut()
+            && !obj.get("proof").is_some_and(|val| !val.is_null())
+            && let Some(alias) = obj.get("resolution_proof").cloned()
+        {
+            obj.insert("proof".into(), alias);
+        }
         let db = self.db.clone();
         let id_owned = id.to_owned();
         let (item, job_id) = tokio::task::spawn_blocking(move || {
             resolve_attention_and_apply(&db, &id_owned, resolution)
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("resolve attention failed: {e}")))??;
+
+        if let Some(job_id) = job_id {
+            self.pool_router.resolve_ambiguous(&job_id);
+        }
+        Ok(item)
+    }
+
+    /// Resolves an attention item while propagating optional remote job and unbilled proof data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidArgument`] when `id` is empty or proof metadata is malformed,
+    /// [`AppError::NotFound`] when the attention item does not exist, or [`AppError::Database`] on
+    /// persistence failures.
+    pub async fn resolve_attention_item_with_proof(
+        &self,
+        id: &str,
+        mut resolution: Value,
+        remote_job_id: Option<&str>,
+        upstream_unbilled_proof: bool,
+        proof: Option<Value>,
+    ) -> Result<AttentionItem, AppError> {
+        if id.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "attention id must not be empty".into(),
+            ));
+        }
+        let normalized_proof = match proof {
+            Some(val) if !val.is_null() => Some(val),
+            _ => resolution
+                .as_object_mut()
+                .and_then(|obj| obj.get("resolution_proof").cloned())
+                .filter(|val| !val.is_null()),
+        };
+        let db = self.db.clone();
+        let id_owned = id.to_owned();
+        let remote_owned = remote_job_id.map(str::to_owned);
+        let (item, job_id) = tokio::task::spawn_blocking(move || {
+            resolve_attention_with_proof(
+                &db,
+                &id_owned,
+                resolution,
+                remote_owned.as_deref(),
+                upstream_unbilled_proof,
+                normalized_proof,
+            )
         })
         .await
         .map_err(|e| AppError::Runtime(format!("resolve attention failed: {e}")))??;

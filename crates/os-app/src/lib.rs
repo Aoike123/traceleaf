@@ -23,6 +23,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use base64::Engine as _;
@@ -404,7 +405,71 @@ impl MeridianApp {
             .vault
             .clone()
             .unwrap_or_else(|| Arc::new(FileCredentialVault::new(data_dir.join("vault"))));
-        Self::build(db_path_display, db, data_dir, video_config, vault, options)
+        let app = Self::build(db_path_display, db, data_dir, video_config, vault, options)?;
+        app.run_startup_cleanup_sweep();
+        Ok(app)
+    }
+
+    fn run_startup_cleanup_sweep(&self) {
+        let has_pending = match self.db.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM cleanup_jobs WHERE status IN ('pending', 'failed')",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(count > 0)
+        }) {
+            Ok(pending) => pending,
+            Err(err) => {
+                self.record_background_error(
+                    "startup_cleanup",
+                    format!("query pending cleanup_jobs failed: {err}"),
+                );
+                return;
+            }
+        };
+        if !has_pending {
+            return;
+        }
+
+        let app_clone = self.clone();
+        let sweep_res = std::thread::Builder::new()
+            .name("meridian-startup-cleanup".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        AppError::Runtime(format!("startup cleanup runtime failed: {e}"))
+                    })?;
+                rt.block_on(app_clone.sweep_pending_cleanup_jobs())
+            })
+            .map_err(|e| AppError::Runtime(format!("spawn startup cleanup thread failed: {e}")));
+
+        match sweep_res {
+            Ok(handle) => match handle.join() {
+                Ok(Ok((_failed_ids, errors))) => {
+                    for err in errors {
+                        self.record_background_error("startup_cleanup", err);
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.record_background_error(
+                        "startup_cleanup",
+                        format!("startup cleanup sweep failed: {err}"),
+                    );
+                }
+                Err(_) => {
+                    self.record_background_error(
+                        "startup_cleanup",
+                        "startup cleanup thread panicked",
+                    );
+                }
+            },
+            Err(err) => {
+                self.record_background_error("startup_cleanup", err.to_string());
+            }
+        }
     }
 
     pub fn in_memory() -> Result<Self, AppError> {
@@ -722,18 +787,47 @@ impl MeridianApp {
     }
 
     pub async fn shutdown(&self) -> Vec<(String, os_studio_sdk::StudioError)> {
+        // Bound each studio plugin and pending telemetry drain so one hung plugin cannot hang exit.
+        const STUDIO_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+        const TELEMETRY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
         self.runtime.shutdown().await;
-        let errors = self.studios.shutdown_all().await;
-        let pending = std::mem::take(
+        let report = self
+            .studios
+            .shutdown_all_with_timeout(STUDIO_SHUTDOWN_TIMEOUT)
+            .await;
+        for (plugin_id, err) in &report.errors {
+            self.record_background_error("studio_shutdown", format!("{plugin_id}: {err}"));
+        }
+        let mut pending = std::mem::take(
             &mut *self
                 .pending_telemetry
                 .lock()
                 .expect("pending telemetry lock poisoned"),
         );
-        for handle in pending {
-            let _ = handle.await;
+        if !pending.is_empty() {
+            let drain = async {
+                for handle in pending.drain(..) {
+                    let _ = handle.await;
+                }
+            };
+            if tokio::time::timeout(TELEMETRY_DRAIN_TIMEOUT, drain)
+                .await
+                .is_err()
+            {
+                for handle in pending {
+                    handle.abort();
+                }
+                self.record_background_error(
+                    "telemetry_shutdown",
+                    format!(
+                        "pending telemetry drain timed out after {}ms",
+                        TELEMETRY_DRAIN_TIMEOUT.as_millis()
+                    ),
+                );
+            }
         }
-        errors
+        report.errors
     }
 }
 

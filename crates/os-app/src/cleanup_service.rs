@@ -89,13 +89,13 @@ impl MeridianApp {
         let preserve_ledger = request.preserve_ledger;
         let ids = request.thread_ids;
         let active_call_leases = self.studio_leases.active_call_leases();
+        let captures_base = self.data_dir.join("browser_captures");
 
-        let (result, cleaned_ids) = self
+        let mut result = self
             .db
             .write_async(move |tx| {
                 let mut deleted = 0_usize;
                 let mut skipped_active_ids = Vec::new();
-                let mut cleaned_ids = Vec::new();
                 let mut seen = HashSet::new();
                 let mut eligibility = tx.prepare(&format!(
                     "SELECT ({ACTIVE_THREAD}) FROM threads t WHERE t.id = ?1 AND t.archived = 0"
@@ -131,44 +131,141 @@ impl MeridianApp {
                         tx.execute("DELETE FROM telemetry_media_jobs WHERE thread_id = ?1", [&tid])?;
                         tx.execute("DELETE FROM threads WHERE id = ?1", [&tid])?;
                     }
-                    cleaned_ids.push(tid);
+                    let capture_dir = captures_base
+                        .join(crate::browser_service::capture_thread_directory(&tid))
+                        .to_string_lossy()
+                        .into_owned();
+                    let worktree_key = format!("code:{tid}");
+                    tx.execute(
+                        "INSERT INTO cleanup_jobs (
+                             thread_id, capture_dir, worktree_key, status, last_error, attempts, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, 'pending', NULL, 0, ?4, ?4)
+                         ON CONFLICT(thread_id) DO UPDATE SET
+                             capture_dir = excluded.capture_dir,
+                             worktree_key = excluded.worktree_key,
+                             status = 'pending',
+                             last_error = NULL,
+                             updated_at_ms = excluded.updated_at_ms",
+                        params![tid, capture_dir, worktree_key, now],
+                    )?;
                     deleted += 1;
                 }
-                Ok((
-                    ExecuteCleanupResult {
-                        deleted_threads: deleted,
-                        preserved_ledger: preserve_ledger,
-                        skipped_active_ids,
-                    },
-                    cleaned_ids,
-                ))
+                Ok(ExecuteCleanupResult {
+                    deleted_threads: deleted,
+                    preserved_ledger: preserve_ledger,
+                    skipped_active_ids,
+                    failed_cleanup_thread_ids: Vec::new(),
+                    cleanup_errors: Vec::new(),
+                })
             })
             .await?;
 
-        for tid in &cleaned_ids {
-            self.runtime.evict_thread(tid).await;
-            self.pool_router.evict_thread_sticky(tid);
-            let _ = self
-                .code_studio
-                .release_workspace(&format!("code:{tid}"))
-                .await;
-            let _ = self.studio_leases.release_all_for_thread(tid).await;
-        }
-        if !cleaned_ids.is_empty() {
-            let captures_base = self.data_dir.join("browser_captures");
-            let _ = tokio::task::spawn_blocking(move || {
-                for tid in cleaned_ids {
-                    let dir =
-                        captures_base.join(crate::browser_service::capture_thread_directory(&tid));
-                    if dir.exists() {
-                        let _ = std::fs::remove_dir_all(&dir);
-                    }
-                }
-            })
-            .await;
-        }
+        let (failed_thread_ids, cleanup_errors) = self.sweep_pending_cleanup_jobs().await?;
+        result.failed_cleanup_thread_ids = failed_thread_ids;
+        result.cleanup_errors = cleanup_errors;
 
         Ok(result)
+    }
+
+    pub(crate) async fn sweep_pending_cleanup_jobs(
+        &self,
+    ) -> Result<(Vec<String>, Vec<String>), AppError> {
+        let jobs = self
+            .db
+            .run(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT thread_id, capture_dir, worktree_key
+                     FROM cleanup_jobs
+                     WHERE status IN ('pending', 'failed')
+                     ORDER BY created_at_ms ASC, thread_id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await?;
+
+        let mut failed_thread_ids = Vec::new();
+        let mut cleanup_errors = Vec::new();
+
+        for (tid, capture_dir, worktree_key) in jobs {
+            let mut errs = Vec::new();
+            self.runtime.evict_thread(&tid).await;
+            self.pool_router.evict_thread_sticky(&tid);
+
+            if let Some(worktree) = worktree_key.as_deref().filter(|w| !w.is_empty())
+                && let Err(err) = self.code_studio.release_workspace(worktree).await
+            {
+                errs.push(format!("release_workspace({worktree}): {err}"));
+            }
+
+            if let Err(err) = self.studio_leases.release_all_for_thread(&tid).await {
+                errs.push(format!("release_leases({tid}): {err}"));
+            }
+
+            let dir_path = std::path::PathBuf::from(&capture_dir);
+            match tokio::task::spawn_blocking(move || {
+                if dir_path.exists() {
+                    std::fs::remove_dir_all(&dir_path)?;
+                }
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(io_err)) => errs.push(format!("remove_dir_all({capture_dir}): {io_err}")),
+                Err(join_err) => {
+                    errs.push(format!("remove_dir_all task({capture_dir}): {join_err}"));
+                }
+            }
+
+            let updated_at_ms = now_ms();
+            let tid_for_db = tid.clone();
+            if errs.is_empty() {
+                self.db
+                    .write_async(move |tx| {
+                        tx.execute(
+                            "UPDATE cleanup_jobs
+                             SET status = 'completed',
+                                 last_error = NULL,
+                                 attempts = attempts + 1,
+                                 updated_at_ms = ?2
+                             WHERE thread_id = ?1",
+                            params![tid_for_db, updated_at_ms],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+            } else {
+                let err_summary = errs.join("; ");
+                let err_for_db = err_summary.clone();
+                self.db
+                    .write_async(move |tx| {
+                        tx.execute(
+                            "UPDATE cleanup_jobs
+                             SET status = 'failed',
+                                 last_error = ?2,
+                                 attempts = attempts + 1,
+                                 updated_at_ms = ?3
+                             WHERE thread_id = ?1",
+                            params![tid_for_db, err_for_db, updated_at_ms],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                cleanup_errors.push(format!("thread `{tid}`: {err_summary}"));
+                failed_thread_ids.push(tid);
+            }
+        }
+
+        Ok((failed_thread_ids, cleanup_errors))
     }
 
     pub async fn get_quota_cycle_drill(&self, cycle_id: &str) -> Result<CycleDrill, AppError> {

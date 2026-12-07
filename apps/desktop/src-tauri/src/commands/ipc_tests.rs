@@ -1203,6 +1203,8 @@ fn remaining_ipc_commands_cover_bootstrap_attention_assets_methods_guardrails_br
         )
         .unwrap();
     assert_eq!(cleanup["deleted_threads"], 1);
+    assert_eq!(cleanup["failed_cleanup_thread_ids"], json!([]));
+    assert_eq!(cleanup["cleanup_errors"], json!([]));
 
     state
         .app

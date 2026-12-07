@@ -90,7 +90,7 @@ impl MeridianApp {
             .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
 
         if def.is_write {
-            return self.studio_leases.call_write(&*studio, &ctx, call).await;
+            return self.studio_leases.call_write(studio, &ctx, call).await;
         }
 
         studio.call_tool(&ctx, call).await.map_err(AppError::from)

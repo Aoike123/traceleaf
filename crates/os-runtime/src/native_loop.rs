@@ -4,7 +4,7 @@ use crate::{
     CanonicalMessage, CanonicalTranscript, DriverFailure, RuntimeError, RuntimeEvent, error,
     now_ms,
     runtime::Turn,
-    scoped_mcp::WriteLeases,
+    scoped_mcp::{WriteLeaseSession, validate_arguments},
     wire::{SseParser, StreamOutput, Usage, WireError, WireRequest, WireTransport, build_request},
 };
 use futures_util::FutureExt;
@@ -116,7 +116,7 @@ struct TimedStream {
 }
 pub(crate) struct NativeRunRequest<'a> {
     pub(crate) turn: &'a mut Turn,
-    pub(crate) studio: &'a dyn StudioPlugin,
+    pub(crate) studio: Arc<dyn StudioPlugin>,
     pub(crate) lease_manager: &'a Arc<dyn os_governance::LeaseManager>,
     pub(crate) history: &'a mut CanonicalTranscript,
     pub(crate) pool_id: &'a str,
@@ -347,7 +347,6 @@ impl NativeLoopDriver {
                 let start = Instant::now();
                 let endpoint_id = ep.id.clone();
                 let stream = self.stream(req, protocol.clone(), turn, start).await;
-                drop(lease);
                 if let Some(u) = &stream.usage {
                     self.record_stream_usage(
                         turn,
@@ -366,26 +365,28 @@ impl NativeLoopDriver {
                     has_written.load(Ordering::Acquire) || pinned_snapshot.is_some();
                 match stream.output {
                     Ok(output) => {
-                        self.pool.report(
-                            &endpoint_id,
+                        self.pool.report_for_lease(
+                            &lease,
                             EndpointOutcome::Ok {
                                 latency_ms: u64::try_from(start.elapsed().as_millis())
                                     .unwrap_or(u64::MAX),
                             },
                         );
+                        drop(lease);
                         break (current_snapshot, output);
                     }
                     Err(WireError::QuotaExhausted {
                         resets_at_ms,
                         window,
                     }) => {
-                        self.pool.report(
-                            &endpoint_id,
+                        self.pool.report_for_lease(
+                            &lease,
                             EndpointOutcome::QuotaExhausted {
                                 resets_at_ms,
                                 window,
                             },
                         );
+                        drop(lease);
                         if let Some(guards) = quota_guards {
                             guards.mark_exhausted(pool_id, resets_at_ms, window);
                         }
@@ -413,12 +414,14 @@ impl NativeLoopDriver {
                         retry_after_ms,
                     }) => {
                         let Some(endpoint_outcome) = outcome(status, retry_after_ms) else {
+                            drop(lease);
                             return Err(DriverFailure::Terminal(error(WireError::Http {
                                 status,
                                 retry_after_ms,
                             })));
                         };
-                        self.pool.report(&endpoint_id, endpoint_outcome);
+                        self.pool.report_for_lease(&lease, endpoint_outcome);
+                        drop(lease);
                         if !auto_substitute {
                             return Err(DriverFailure::Terminal(error(format!(
                                 "HTTP {status}: automatic substitution disabled"
@@ -435,20 +438,21 @@ impl NativeLoopDriver {
                         {
                             let mut check_excluded = excluded.clone();
                             check_excluded.insert(endpoint_id.clone());
-                            let no_more_in_pool = self
-                                .pool
-                                .resolve_adaptive_candidate_for_thread_async(
-                                    &[pool_id.to_owned()],
-                                    None,
-                                    model_filter,
-                                    &check_excluded,
-                                    None,
-                                    None,
-                                    Some(&turn.ctx.thread_id),
-                                    vision,
-                                )
-                                .await
-                                .is_err();
+                            let no_more_in_pool = matches!(
+                                self.pool
+                                    .resolve_adaptive_candidate_for_thread_async(
+                                        &[pool_id.to_owned()],
+                                        None,
+                                        model_filter,
+                                        &check_excluded,
+                                        None,
+                                        None,
+                                        Some(&turn.ctx.thread_id),
+                                        vision,
+                                    )
+                                    .await,
+                                Err(PoolError::NoHealthyEndpoint(_))
+                            );
                             if no_more_in_pool {
                                 let resets = retry_after_ms.map(|ms| {
                                     now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))
@@ -470,14 +474,19 @@ impl NativeLoopDriver {
                     Err(WireError::Protocol(msg)) => {
                         let is_pre_stream = stream.first.is_none();
                         if !turn.cancel.is_cancelled() && is_pre_stream && !wrote_already {
-                            self.pool
-                                .report(&endpoint_id, EndpointOutcome::ServerError { status: 502 });
+                            self.pool.report_for_lease(
+                                &lease,
+                                EndpointOutcome::ServerError { status: 502 },
+                            );
+                            drop(lease);
                             if auto_substitute && adaptive_single_pool {
                                 return Err(DriverFailure::Rotatable {
                                     reason: msg.clone(),
                                     error: error(WireError::Protocol(msg)),
                                 });
                             }
+                        } else {
+                            drop(lease);
                         }
                         return Err(DriverFailure::Terminal(error(WireError::Protocol(msg))));
                     }
@@ -497,11 +506,11 @@ impl NativeLoopDriver {
             turn.redactor.message(&mut assistant);
             history.messages.push(assistant);
             let had_tools = !calls.is_empty();
-            let mut leases = WriteLeases::new(lease_manager.clone(), &turn.ctx);
+            let leases = WriteLeaseSession::new(lease_manager.clone(), &turn.ctx);
             let batch = run_tools(
                 turn,
-                studio,
-                &mut leases,
+                &studio,
+                &leases,
                 history,
                 &tools,
                 calls,
@@ -568,8 +577,8 @@ impl NativeLoopDriver {
 )]
 async fn run_tools(
     turn: &mut Turn,
-    studio: &dyn StudioPlugin,
-    leases: &mut WriteLeases,
+    studio: &Arc<dyn StudioPlugin>,
+    leases: &WriteLeaseSession,
     history: &mut CanonicalTranscript,
     tools: &[ToolDef],
     calls: Vec<ToolCall>,
@@ -648,8 +657,8 @@ async fn run_tools(
 )]
 async fn invoke_tool(
     turn: &mut Turn,
-    studio: &dyn StudioPlugin,
-    leases: &mut WriteLeases,
+    studio: &Arc<dyn StudioPlugin>,
+    leases: &WriteLeaseSession,
     definition: Option<&ToolDef>,
     call: &ToolCall,
     wrote: &mut bool,
@@ -665,14 +674,14 @@ async fn invoke_tool(
             *wrote = true;
             has_written.store(true, Ordering::Release);
         }
-        return call_tool_cancellable(studio, &turn.ctx, call, &turn.cancel).await;
+        return call_tool_cancellable(&**studio, &turn.ctx, call, &turn.cancel).await;
     }
     if uncertain_write {
         return Err(error("write tools blocked after uncertain write failure"));
     }
-    crate::scoped_mcp::validate_arguments(def, &call.arguments)?;
+    validate_arguments(def, &call.arguments)?;
     if let Some(binding) = &turn.workspace {
-        binding.bind(&mut turn.ctx, studio).await?;
+        binding.bind(&mut turn.ctx, &**studio).await?;
     }
     leases
         .acquire(studio.resolve_lease_keys(&call.name, &call.arguments))
@@ -682,5 +691,30 @@ async fn invoke_tool(
     }
     *wrote = true;
     has_written.store(true, Ordering::Release);
-    call_tool_cancellable(studio, &turn.ctx, call, &turn.cancel).await
+
+    // Bind `WriteLeaseRetainer` to the actual executing writer task so outer turn timeout
+    // never drops the resource lease or stops heartbeats while `call_tool` is still executing.
+    let studio_task = studio.clone();
+    let ctx_task = turn.ctx.clone();
+    let call_task = call.clone();
+    let cancel_task = turn.cancel.clone();
+    let retainer = leases.retainer();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = std::panic::AssertUnwindSafe(call_tool_cancellable(
+            &*studio_task,
+            &ctx_task,
+            &call_task,
+            &cancel_task,
+        ))
+        .catch_unwind()
+        .await;
+        retainer.release_if_orphaned().await;
+        let _ = done_tx.send(res);
+    });
+    match done_rx.await {
+        Ok(Ok(res)) => res,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(_) => Err(error("write tool task aborted")),
+    }
 }

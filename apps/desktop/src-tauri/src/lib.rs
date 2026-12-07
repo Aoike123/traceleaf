@@ -40,12 +40,72 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-fn forward_events<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState) {
+const FORWARDER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct BackgroundForwarders {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    handles: std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+impl BackgroundForwarders {
+    fn new() -> (Self, tokio::sync::watch::Receiver<bool>) {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                stop_tx,
+                handles: std::sync::Mutex::new(Vec::new()),
+            },
+            stop_rx,
+        )
+    }
+
+    fn track(&self, handle: tauri::async_runtime::JoinHandle<()>) {
+        if let Ok(mut guard) = self.handles.lock() {
+            guard.push(handle);
+        }
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.stop_tx.send(true);
+        let mut handles = self
+            .handles
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        if handles.is_empty() {
+            return;
+        }
+        let drain = async {
+            while let Some(handle) = handles.pop() {
+                let _ = handle.await;
+            }
+        };
+        if tokio::time::timeout(FORWARDER_SHUTDOWN_TIMEOUT, drain)
+            .await
+            .is_err()
+        {
+            for handle in handles {
+                handle.abort();
+            }
+        }
+    }
+}
+
+fn forward_events<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    forwarders: &BackgroundForwarders,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let app_core = state.app.clone();
     let wakeup = app_core.db().subscribe_attention_wakeup();
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    let mut attention_stop = stop_rx.clone();
+    forwarders.track(tauri::async_runtime::spawn(async move {
         loop {
+            if *attention_stop.borrow() {
+                break;
+            }
             let notified = wakeup.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -57,14 +117,25 @@ fn forward_events<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState
                 }
                 Err(e) => app_core.record_background_error("attention_updates", e.to_string()),
             }
-            notified.await;
+            tokio::select! {
+                biased;
+                _ = attention_stop.changed() => {
+                    if *attention_stop.borrow() {
+                        break;
+                    }
+                }
+                () = notified => {}
+            }
         }
-    });
+    }));
 
-    tauri::async_runtime::spawn(forward_runtime_events(
-        app.clone(),
-        state.app.runtime().subscribe(),
-    ));
+    let runtime_events = state.app.runtime().subscribe();
+    let runtime_handle = app.clone();
+    forwarders.track(tauri::async_runtime::spawn(forward_runtime_events(
+        runtime_handle,
+        runtime_events,
+        std::mem::replace(&mut stop_rx, forwarders.stop_tx.subscribe()),
+    )));
 }
 
 #[derive(Default)]
@@ -96,6 +167,7 @@ impl PendingTelemetryScope {
 async fn forward_runtime_events<R: tauri::Runtime>(
     handle: tauri::AppHandle<R>,
     mut events: tokio::sync::broadcast::Receiver<os_runtime::RuntimeEvent>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let pending = std::sync::Arc::new((
         std::sync::Mutex::new(PendingTelemetryScope::None),
@@ -104,6 +176,7 @@ async fn forward_runtime_events<R: tauri::Runtime>(
     ));
     let worker_pending = pending.clone();
     let worker_handle = handle.clone();
+    let mut telemetry_stop = stop_rx.clone();
     let telemetry_task = tauri::async_runtime::spawn(async move {
         let (slot, notify, closed) = &*worker_pending;
         loop {
@@ -126,46 +199,71 @@ async fn forward_runtime_events<R: tauri::Runtime>(
                         let _ = worker_handle.emit(EVENT_TELEMETRY_UPDATED, overview);
                     }
                 }
-                None if closed.load(std::sync::atomic::Ordering::Acquire) => break,
-                None => notified.await,
+                None if closed.load(std::sync::atomic::Ordering::Acquire)
+                    || *telemetry_stop.borrow() =>
+                {
+                    break;
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = telemetry_stop.changed() => {
+                            if *telemetry_stop.borrow() {
+                                break;
+                            }
+                        }
+                        () = notified => {}
+                    }
+                }
             }
         }
     });
 
     loop {
-        match events.recv().await {
-            Ok(event) => {
-                let _ = handle.emit(EVENT_RUNTIME_EVENT, &event);
-                let thread_id = match &event {
-                    os_runtime::RuntimeEvent::UsageRecorded { call } => {
-                        Some(call.thread_id.clone())
-                    }
-                    os_runtime::RuntimeEvent::TurnCompleted { thread_id, .. } => {
-                        Some(thread_id.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(thread_id) = thread_id {
-                    let (slot, notify, _) = &*pending;
-                    slot.lock()
-                        .expect("pending telemetry scope lock poisoned")
-                        .record_thread(thread_id);
-                    notify.notify_one();
+        if *stop_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
                 }
             }
-            Err(RecvError::Lagged(skipped)) => {
-                let _ = handle.emit(
-                    EVENT_RUNTIME_LAGGED,
-                    serde_json::json!({ "skipped": skipped }),
-                );
+            recv = events.recv() => match recv {
+                Ok(event) => {
+                    let _ = handle.emit(EVENT_RUNTIME_EVENT, &event);
+                    let thread_id = match &event {
+                        os_runtime::RuntimeEvent::UsageRecorded { call } => {
+                            Some(call.thread_id.clone())
+                        }
+                        os_runtime::RuntimeEvent::TurnCompleted { thread_id, .. } => {
+                            Some(thread_id.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(thread_id) = thread_id {
+                        let (slot, notify, _) = &*pending;
+                        slot.lock()
+                            .expect("pending telemetry scope lock poisoned")
+                            .record_thread(thread_id);
+                        notify.notify_one();
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    let _ = handle.emit(
+                        EVENT_RUNTIME_LAGGED,
+                        serde_json::json!({ "skipped": skipped }),
+                    );
+                }
+                Err(RecvError::Closed) => break,
             }
-            Err(RecvError::Closed) => break,
         }
     }
 
     pending.2.store(true, std::sync::atomic::Ordering::Release);
     pending.1.notify_one();
-    let _ = telemetry_task.await;
+    let _ = tokio::time::timeout(FORWARDER_SHUTDOWN_TIMEOUT, telemetry_task).await;
 }
 
 /// Builds and runs the Meridian Tauri desktop shell, returning any startup error.
@@ -178,8 +276,10 @@ pub fn try_run() -> tauri::Result<()> {
             let fallback = app.path().app_data_dir().ok();
             let app_state = AppState::open_default(fallback, &app.path().resource_dir()?)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let (forwarders, stop_rx) = BackgroundForwarders::new();
             app.manage(app_state);
-            forward_events(app.handle(), &app.state::<AppState>());
+            forward_events(app.handle(), &app.state::<AppState>(), &forwarders, stop_rx);
+            app.manage(forwarders);
             setup_tray(app)?;
             Ok(())
         })
@@ -257,15 +357,18 @@ pub fn try_run() -> tauri::Result<()> {
         .build(tauri::generate_context!())?;
 
     app.run(|app, event| {
-        if let tauri::RunEvent::Exit = event
-            && let Some(state) = app.try_state::<AppState>()
-        {
-            let errors = tauri::async_runtime::block_on(state.app.shutdown());
-            for (studio_id, err) in errors {
-                state.app.record_background_error(
-                    &format!("studio_shutdown:{studio_id}"),
-                    err.to_string(),
-                );
+        if let tauri::RunEvent::Exit = event {
+            if let Some(forwarders) = app.try_state::<BackgroundForwarders>() {
+                tauri::async_runtime::block_on(forwarders.shutdown());
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                let errors = tauri::async_runtime::block_on(state.app.shutdown());
+                for (studio_id, err) in errors {
+                    state.app.record_background_error(
+                        &format!("studio_shutdown:{studio_id}"),
+                        err.to_string(),
+                    );
+                }
             }
         }
     });
@@ -343,7 +446,8 @@ mod tests {
                 .unwrap();
         }
         drop(sender);
-        forward_runtime_events(app.handle().clone(), events).await;
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        forward_runtime_events(app.handle().clone(), events, stop_rx).await;
         assert_eq!(
             received.try_recv().unwrap(),
             ("os://runtime-lagged", json!({"skipped": 3}))
@@ -414,7 +518,8 @@ mod tests {
                 let _ = tx.send((name, serde_json::from_str::<Value>(e.payload()).unwrap()));
             });
         }
-        forward_events(app.handle(), &state);
+        let (forwarders, stop_rx) = BackgroundForwarders::new();
+        forward_events(app.handle(), &state, &forwarders, stop_rx);
         state
             .app
             .db()
@@ -548,8 +653,12 @@ mod tests {
         }
 
         let (sender, events) = tokio::sync::broadcast::channel(8);
-        let forwarder =
-            tauri::async_runtime::spawn(forward_runtime_events(app.handle().clone(), events));
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let forwarder = tauri::async_runtime::spawn(forward_runtime_events(
+            app.handle().clone(),
+            events,
+            stop_rx,
+        ));
 
         let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -648,5 +757,27 @@ mod tests {
 
         drop(sender);
         forwarder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_forwarders_and_hung_plugin_shutdown_is_bounded() {
+        let (forwarders, mut stop_rx) = BackgroundForwarders::new();
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exited_flag = exited.clone();
+        forwarders.track(tauri::async_runtime::spawn(async move {
+            let _ = stop_rx.changed().await;
+            exited_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        forwarders.track(tauri::async_runtime::spawn(async {
+            std::future::pending::<()>().await;
+        }));
+
+        tokio::time::timeout(std::time::Duration::from_secs(4), forwarders.shutdown())
+            .await
+            .expect("BackgroundForwarders::shutdown must complete within bounded timeout");
+        assert!(
+            exited.load(std::sync::atomic::Ordering::SeqCst),
+            "cooperative forwarder task must exit on shutdown signal"
+        );
     }
 }
