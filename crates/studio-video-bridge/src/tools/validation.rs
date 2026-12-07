@@ -150,20 +150,37 @@ pub(super) fn validate_media_gen(args: &Value) -> Result<(), String> {
             return Err(format!("expected positive number for `{key}`"));
         }
     }
+    if let Some(seed) = args.get("seed")
+        && !seed.as_f64().is_some_and(f64::is_finite)
+    {
+        return Err("expected finite number for `seed`".into());
+    }
     if let Some(opts) = args.get("provider_options") {
         let obj = opts
             .as_object()
             .ok_or_else(|| "expected object for `provider_options`".to_string())?;
         for forbidden in [
+            "references",
+            "reference_asset_ids",
             "voice_id",
             "speaker_id",
+            "voice_artifact_id",
+            "audio_asset_id",
+            "reference_asset_id",
+            "ref_audio_url",
+            "reference_audio",
+            "prompt_audio",
+            "speaker_wav",
+            "audio_prompt_path",
+            "reference_audio_url",
             "audio_url",
             "voice",
             "speaker",
-            "reference_audio",
-            "ref_audio_url",
             "voice_sample",
             "audio_prompt",
+            "audio_base64",
+            "sample",
+            "sample_path",
         ] {
             if obj.contains_key(forbidden) {
                 return Err(format!(

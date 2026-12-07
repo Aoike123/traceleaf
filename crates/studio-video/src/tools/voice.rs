@@ -215,10 +215,11 @@ fn valid_date(raw: &str) -> bool {
 }
 
 pub(super) fn now_iso() -> String {
-    let ms = SystemTime::now()
+    let raw_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as i64;
+        .as_millis();
+    let ms = i64::try_from(raw_ms).unwrap_or(i64::MAX);
     let seconds = ms / 1000;
     // Convert days since Unix epoch to the proleptic Gregorian civil date.
     let z = seconds / 86400 + 719468;

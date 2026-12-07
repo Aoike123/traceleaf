@@ -139,6 +139,7 @@ fn sensitive(value: &str) -> Result<HeaderValue, DriverError> {
     Ok(header)
 }
 
+#[derive(Debug)]
 pub struct HttpClient {
     base: Url,
     client: Client,
@@ -203,6 +204,98 @@ async fn read_bounded(
     Ok(bytes)
 }
 
+fn validate_http_config(config: &HttpConfig) -> Result<(), DriverError> {
+    if config.max_poll_attempts == 0
+        || config.max_response_bytes == 0
+        || config.poll_timeout.is_zero()
+        || config.request_timeout.is_zero()
+        || config.connect_timeout.is_zero()
+    {
+        return Err(DriverError::permanent(
+            "timeouts and limits must be positive",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    }
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn validate_origin_url(
+    raw: &str,
+    allow_query: bool,
+    config: &HttpConfig,
+    invalid_msg: &str,
+    insecure_msg: &str,
+) -> Result<(Url, bool), DriverError> {
+    let url = Url::parse(raw).map_err(|_| DriverError::permanent(invalid_msg))?;
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    let ip = host.parse::<IpAddr>().ok().map(normalize_ip);
+    if ip.is_some_and(is_disallowed_ip) {
+        return Err(DriverError::permanent(insecure_msg));
+    }
+    let loopback = host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|v| v.is_loopback());
+    let private = match ip {
+        Some(IpAddr::V4(v)) => v.is_private(),
+        Some(IpAddr::V6(v)) => v.is_unique_local(),
+        None => host.ends_with(".local") || !host.contains('.'),
+    };
+    if host.is_empty()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || (!allow_query && url.query().is_some())
+        || url.fragment().is_some()
+        || !(url.scheme() == "https"
+            || url.scheme() == "http" && (loopback || config.allow_private_http && private))
+    {
+        return Err(DriverError::permanent(insecure_msg));
+    }
+    Ok((url, loopback))
+}
+
+fn build_reqwest_client(
+    builder: reqwest::ClientBuilder,
+    config: &HttpConfig,
+    loopback: bool,
+    init_err_msg: &str,
+) -> Result<Client, DriverError> {
+    let mut builder = builder
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|_| DriverError::permanent(init_err_msg))
+}
+
+fn content_type_mime(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
 impl HttpClient {
     /// The base includes the provider's API prefix, e.g. /v1 for OpenAI.
     pub fn new(
@@ -219,50 +312,20 @@ impl HttpClient {
         config: HttpConfig,
         builder: reqwest::ClientBuilder,
     ) -> Result<Self, DriverError> {
-        let base = Url::parse(base_url)
-            .map_err(|_| DriverError::permanent("invalid provider base URL"))?;
-        let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']);
-        let ip = host.parse::<IpAddr>().ok();
-        let loopback =
-            host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|v| v.is_loopback());
-        let private = match ip {
-            Some(IpAddr::V4(v)) => v.is_private(),
-            Some(IpAddr::V6(v)) => v.is_unique_local(),
-            None => host.ends_with(".local") || !host.contains('.'),
-        };
-        if host.is_empty()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-            || !(base.scheme() == "https"
-                || base.scheme() == "http" && (loopback || config.allow_private_http && private))
-        {
-            return Err(DriverError::permanent(
-                "invalid or insecure provider base URL",
-            ));
-        }
-        if config.max_poll_attempts == 0
-            || config.max_response_bytes == 0
-            || config.poll_timeout.is_zero()
-            || config.request_timeout.is_zero()
-            || config.connect_timeout.is_zero()
-        {
-            return Err(DriverError::permanent(
-                "timeouts and limits must be positive",
-            ));
-        }
-        let mut builder = builder
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-        if loopback {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|_| DriverError::permanent("could not initialize HTTP client"))?;
+        validate_http_config(&config)?;
+        let (base, loopback) = validate_origin_url(
+            base_url,
+            false,
+            &config,
+            "invalid provider base URL",
+            "invalid or insecure provider base URL",
+        )?;
+        let client = build_reqwest_client(
+            builder,
+            &config,
+            loopback,
+            "could not initialize HTTP client",
+        )?;
         Ok(Self {
             base,
             client,
@@ -454,12 +517,7 @@ impl HttpClient {
                 },
             );
         }
-        let mime = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(';').next())
-            .map(|s| s.trim().to_ascii_lowercase());
+        let mime = content_type_mime(&response);
         let bytes = read_bounded(&mut response, self.config.max_response_bytes)
             .await
             .map_err(|m| phase.uncertain(m))?;
@@ -531,42 +589,20 @@ impl HttpClient {
         url: &str,
         config: &HttpConfig,
     ) -> Result<(Option<String>, Vec<u8>), DriverError> {
-        let parsed =
-            Url::parse(url).map_err(|_| DriverError::permanent("invalid asset download URL"))?;
-        let host = parsed
-            .host_str()
-            .unwrap_or_default()
-            .trim_matches(['[', ']']);
-        let ip = host.parse::<IpAddr>().ok();
-        let loopback =
-            host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|v| v.is_loopback());
-        let private = match ip {
-            Some(IpAddr::V4(v)) => v.is_private(),
-            Some(IpAddr::V6(v)) => v.is_unique_local(),
-            None => host.ends_with(".local") || !host.contains('.'),
-        };
-        if host.is_empty()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.fragment().is_some()
-            || !(parsed.scheme() == "https"
-                || parsed.scheme() == "http" && (loopback || config.allow_private_http && private))
-        {
-            return Err(DriverError::permanent(
-                "invalid or insecure asset download URL",
-            ));
-        }
-        let mut builder = Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-        if loopback {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|_| DriverError::permanent("could not initialize download HTTP client"))?;
+        validate_http_config(config)?;
+        let (parsed, loopback) = validate_origin_url(
+            url,
+            true,
+            config,
+            "invalid asset download URL",
+            "invalid or insecure asset download URL",
+        )?;
+        let client = build_reqwest_client(
+            Client::builder(),
+            config,
+            loopback,
+            "could not initialize download HTTP client",
+        )?;
         let mut response = client
             .get(parsed)
             .send()
@@ -579,15 +615,16 @@ impl HttpClient {
                 None,
             ));
         }
-        let mime = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(';').next())
-            .map(|s| s.trim().to_ascii_lowercase());
+        let mime = content_type_mime(&response);
         let bytes = read_bounded(&mut response, config.max_response_bytes)
             .await
             .map_err(|m| DriverError::ambiguous(m, None))?;
+        if bytes.is_empty() {
+            return Err(DriverError::ambiguous(
+                "empty asset download response",
+                None,
+            ));
+        }
         Ok((mime, bytes))
     }
 }
@@ -609,5 +646,139 @@ mod tests {
         assert!(sensitive(&credentials.key).unwrap().is_sensitive());
         credentials.zeroize();
         assert!(credentials.key.is_empty() && credentials.headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_endpoint_handles_reachable_status_and_redacts_transport_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+
+        let url = format!("http://127.0.0.1:{}", addr.port());
+        let (status, msg) = HttpClient::probe_endpoint(
+            &url,
+            Credentials::bearer(Zeroizing::new("secret-token".into())),
+            HttpConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(msg, "HTTP 200 reachable");
+        server.await.unwrap();
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_url = format!("http://127.0.0.1:{}", closed_addr.port());
+        let err = HttpClient::probe_endpoint(
+            &closed_url,
+            Credentials::bearer(Zeroizing::new("secret-token".into())),
+            HttpConfig::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DriverError::Retryable { .. }), "{err:?}");
+        assert!(!err.to_string().contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn download_asset_url_enforces_ssrf_and_maps_post_submit_failures_to_ambiguous() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cfg = HttpConfig {
+            allow_private_http: false,
+            max_response_bytes: 16,
+            ..HttpConfig::default()
+        };
+
+        for unsafe_url in [
+            "ftp://cdn.example/a.png",
+            "http://public.example/a.png",
+            "http://10.0.0.1/a.png",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://user:pass@cdn.example/a.png",
+            "https://cdn.example/a.png#frag",
+        ] {
+            let err = HttpClient::download_asset_url(unsafe_url, &cfg)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, DriverError::Permanent { .. }),
+                "{unsafe_url}: {err:?}"
+            );
+            assert!(!err.can_retry_across_accounts());
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png; charset=utf-8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPNG!",
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr",
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 32\r\nConnection: close\r\n\r\n0123456789abcdef0123456789abcdef",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let (mime, bytes) = HttpClient::download_asset_url(&format!("{base}/ok.png?token=1"), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(mime.as_deref(), Some("image/png"));
+        assert_eq!(bytes, b"PNG!");
+
+        for path in ["/err.png", "/empty.png", "/oversize.png"] {
+            let err = HttpClient::download_asset_url(&format!("{base}{path}"), &cfg)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DriverError::Ambiguous {
+                        after_write: true,
+                        ..
+                    }
+                ),
+                "{path}: {err:?}"
+            );
+            assert!(!err.can_retry_across_accounts());
+        }
+
+        server.await.unwrap();
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let err = HttpClient::download_asset_url(
+            &format!("http://127.0.0.1:{}/down.png", closed_addr.port()),
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DriverError::Ambiguous {
+                    after_write: true,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!err.can_retry_across_accounts());
     }
 }
