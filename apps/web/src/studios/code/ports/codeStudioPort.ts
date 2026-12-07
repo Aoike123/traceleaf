@@ -13,7 +13,7 @@ import type {
   StudioSessionCtx,
   StudioToolCallResult,
 } from '../../../contracts/os.ts';
-import { createThread, invokeKernel } from '../../../lib/bridge.ts';
+import { createThread, studioCallTool } from '../../../lib/bridge.ts';
 import {
   loadCodeWorkspacesSeed,
   type CodeWorkspacesSeed,
@@ -77,13 +77,6 @@ export interface CodeStudioPort {
     command: string,
     options?: { cwd?: string; timeoutSecs?: number },
   ): Promise<CodeShellResult>;
-}
-
-function nextCallId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `code_call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -170,22 +163,14 @@ export class TauriCodeStudioAdapter implements CodeStudioPort {
     name: string,
     args: Record<string, unknown>,
   ): Promise<StudioToolCallResult> {
-    const res = await invokeKernel<StudioToolCallResult>(
-      'studio_call_tool',
-      {
-        studioId: 'code',
-        ctx,
-        call: {
-          call_id: nextCallId(),
-          name,
-          arguments: args,
-        },
-      },
+    return studioCallTool(
+      'code',
+      ctx,
+      { name, arguments: args },
       () => {
         throw new Error(`Tauri 内核未连接，无法调用代码工具 ${name}`);
       },
     );
-    return res;
   }
 
   private assertOk(toolName: string, res: StudioToolCallResult): Record<string, unknown> {

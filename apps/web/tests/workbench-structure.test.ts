@@ -38,6 +38,7 @@ import {
   humanizeTier,
 } from '../src/lib/humanize.ts';
 import { t, TRANSLATIONS, type TranslationKey } from '../src/lib/i18n.ts';
+import * as bridgeExports from '../src/lib/bridge.ts';
 import {
   cancelTurn,
   formatBridgeError,
@@ -879,7 +880,31 @@ test('repo hygiene: deleted vendored/shim files, zero symlinks, zero forbidden t
     if (rel !== 'lib/bridge/video.ts') {
       assert.equal(/remotion/i.test(content), false, `${rel} must not reference remotion`);
     }
+    if (!rel.startsWith('lib/bridge/')) {
+      assert.equal(
+        /\binvokeKernel\b/.test(content),
+        false,
+        `${rel} must not reference invokeKernel outside lib/bridge/`,
+      );
+      assert.equal(
+        /\b__TAURI_INTERNALS__\b/.test(content),
+        false,
+        `${rel} must not reference __TAURI_INTERNALS__ outside lib/bridge/`,
+      );
+    }
   }
+
+  assert.equal(
+    'invokeKernel' in bridgeExports,
+    false,
+    'lib/bridge.ts must not export raw invokeKernel outside lib/bridge/',
+  );
+  const bridgeIndexRaw = fs.readFileSync(path.join(SRC_ROOT, 'lib', 'bridge', 'index.ts'), 'utf8');
+  assert.equal(
+    /\binvokeKernel\b/.test(bridgeIndexRaw),
+    false,
+    'lib/bridge/index.ts must not export invokeKernel',
+  );
 
   // Zero runtime imports of preview-data or workspace-fixtures in runtime UI folders
   const runtimeDirs = ['app', 'shell', 'stages', 'studios'];

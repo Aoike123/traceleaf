@@ -24,6 +24,7 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
       invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      convertFileSrc?: (filePath: string, protocol?: string) => string;
       transformCallback?: (callback?: (response: unknown) => void, once?: boolean) => number;
       unregisterCallback?: (id: number) => void;
     };
@@ -87,6 +88,7 @@ export interface UpsertPoolEndpointRequest {
   weight?: number;
   max_concurrency?: number;
   enabled?: boolean;
+  secret?: string;
 }
 
 export interface RoleRouteView extends RoleRoute {

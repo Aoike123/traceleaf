@@ -27,11 +27,12 @@ import type {
 } from '../../../contracts/video-studio.ts';
 import {
   cancelQueuedRender,
+  convertFileSrc,
   createThread,
   evaluateQaGate,
   importLegacyAssets,
-  invokeKernel,
   scanLegacyAssets,
+  studioCallTool,
 } from '../../../lib/bridge.ts';
 import {
   buildTreeEntriesFromPaths,
@@ -42,18 +43,6 @@ import {
   normalizeRelPath,
   normalizeVoiceDoc,
 } from './videoPortShared.ts';
-
-function getTauriConvertFileSrc(): ((filePath: string, protocol?: string) => string) | undefined {
-  if (typeof window === 'undefined') return undefined;
-  const internals = (
-    window as unknown as {
-      __TAURI_INTERNALS__?: {
-        convertFileSrc?: (filePath: string, protocol?: string) => string;
-      };
-    }
-  ).__TAURI_INTERNALS__;
-  return typeof internals?.convertFileSrc === 'function' ? internals.convertFileSrc : undefined;
-}
 
 export class TauriVideoStudioAdapter implements VideoStudioPort {
   readonly mode = 'tauri' as const;
@@ -106,17 +95,10 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
     write: boolean,
   ): Promise<T> {
     const resolvedCtx = await this.ensureSessionCtx(ctx, write);
-    const result = await invokeKernel<StudioToolCallResult<T & { error?: string }>>(
-      'studio_call_tool',
-      {
-        studioId: 'video',
-        ctx: resolvedCtx,
-        call: {
-          call_id: crypto.randomUUID(),
-          name,
-          arguments: args,
-        },
-      },
+    const result = await studioCallTool<T & { error?: string }>(
+      'video',
+      resolvedCtx,
+      { name, arguments: args },
       () => {
         throw new Error('视频内核未连接');
       },
@@ -245,10 +227,12 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
     if (!clean || clean.includes('..')) {
       return { ok: false, reason: 'invalid_path', message: '媒体路径不合法' };
     }
-    const converter = getTauriConvertFileSrc();
-    if (converter && ctx.root_path) {
+    if (ctx.root_path) {
       const abs = joinFsPath(ctx.root_path, clean);
-      return { ok: true, url: converter(abs) };
+      const url = convertFileSrc(abs);
+      if (url) {
+        return { ok: true, url };
+      }
     }
     return {
       ok: false,

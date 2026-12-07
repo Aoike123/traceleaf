@@ -4,12 +4,13 @@
 export * from './types.ts';
 export {
   cancelTurn,
+  convertFileSrc,
   createThread,
   detectBridgeMode,
   fetchBootstrapState,
+  forkThread,
   formatBridgeError,
   getTelemetryOverview,
-  invokeKernel,
   KernelCommandError,
   listAttentionQueue,
   listCliDriverPresets,
@@ -23,10 +24,12 @@ export {
   setPoolStrategy,
   setRoleRoute,
   steerTurn,
+  studioCallTool,
   subscribeKernelEvent,
   switchBranch,
   togglePoolEndpoint,
   upsertPoolEndpoint,
+  type StudioToolCallInput,
 } from './core.ts';
 export * from './playbooks.ts';
 export * from './platform.ts';

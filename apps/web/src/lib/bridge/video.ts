@@ -8,6 +8,7 @@ import {
   fetchBootstrapState,
   getPreviewSession,
   invokeKernel,
+  studioCallTool,
 } from './core.ts';
 import { listAccounts } from './playbooks.ts';
 
@@ -93,9 +94,10 @@ async function callVideoTool<T>(
   name: string,
   args: Record<string, unknown>,
 ) {
-  const result = await invokeKernel<{ ok: boolean; content: (T & { error?: string })[] }>(
-    'studio_call_tool',
-    { studioId: 'video', ctx, call: { call_id: crypto.randomUUID(), name, arguments: args } },
+  const result = await studioCallTool<T & { error?: string }>(
+    'video',
+    ctx,
+    { name, arguments: args },
     () => {
       throw new Error('视频内核已断开');
     },

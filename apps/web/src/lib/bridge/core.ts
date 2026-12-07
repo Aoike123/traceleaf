@@ -2,7 +2,14 @@
  * Core Tauri IPC transport, thread lifecycle commands, pool/route queries,
  * kernel event subscription, and the shared offline preview session singleton.
  */
-import type { AttentionItem, CliDriverPreset, RoutingStrategy } from '../../contracts/os.ts';
+import type {
+  AttentionItem,
+  CliDriverPreset,
+  RoutingStrategy,
+  StudioId,
+  StudioSessionCtx,
+  StudioToolCallResult,
+} from '../../contracts/os.ts';
 import { createPlaybookPreview } from '../preview-data.ts';
 import {
   EMPTY_BOOTSTRAP_STATE,
@@ -42,6 +49,13 @@ export function detectBridgeMode(): RuntimeBridgeInfo {
     kernelConnected: hasTauri,
     mode: hasTauri ? 'tauri' : 'preview',
   };
+}
+
+export function convertFileSrc(filePath: string, protocol?: string): string | null {
+  if (typeof window === 'undefined') return null;
+  const converter = window.__TAURI_INTERNALS__?.convertFileSrc;
+  if (typeof converter !== 'function') return null;
+  return protocol !== undefined ? converter(filePath, protocol) : converter(filePath);
 }
 
 export class KernelCommandError extends Error {
@@ -180,6 +194,75 @@ export function createThread(
       track: normalized.track,
     }));
   return invokeKernel<ThreadHandle>('create_thread', { spec: normalized }, fallback);
+}
+
+export function forkThread(
+  threadId: string,
+  fromNodeId: string,
+  title?: string,
+  previewFallback?: () => ThreadHandle | Promise<ThreadHandle>,
+): Promise<ThreadHandle> {
+  const fallback =
+    previewFallback ??
+    (() => ({
+      thread_id: `thr_fork_${Date.now().toString(36)}`,
+      active_leaf_id: fromNodeId || null,
+      track: {
+        track: 'native' as const,
+        pool_id: 'pool_api_sticky',
+        model: 'gpt-5.4',
+        reasoning_effort: 'high',
+      },
+    }));
+  return invokeKernel<ThreadHandle>(
+    'fork_thread',
+    {
+      threadId,
+      fromNodeId,
+      title: title?.trim() ? title.trim() : null,
+    },
+    fallback,
+  );
+}
+
+export interface StudioToolCallInput {
+  call_id?: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+function nextToolCallId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function studioCallTool<T = unknown>(
+  studioId: StudioId,
+  ctx: StudioSessionCtx,
+  call: StudioToolCallInput,
+  previewFallback?: () => StudioToolCallResult<T> | Promise<StudioToolCallResult<T>>,
+): Promise<StudioToolCallResult<T>> {
+  const normalizedCall = {
+    call_id: call.call_id?.trim() ? call.call_id : nextToolCallId(),
+    name: call.name,
+    arguments: call.arguments,
+  };
+  const fallback =
+    previewFallback ??
+    (() => {
+      throw new Error(`Tauri 内核未连接，无法调用工具 ${call.name}`);
+    });
+  return invokeKernel<StudioToolCallResult<T>>(
+    'studio_call_tool',
+    {
+      studioId,
+      ctx,
+      call: normalizedCall,
+    },
+    fallback,
+  );
 }
 
 export function sendTurn(
@@ -402,6 +485,7 @@ export function upsertPoolEndpoint(
     ...(request.weight !== undefined ? { weight: request.weight } : {}),
     ...(request.max_concurrency !== undefined ? { max_concurrency: request.max_concurrency } : {}),
     ...(request.enabled !== undefined ? { enabled: request.enabled } : {}),
+    ...(request.secret !== undefined ? { secret: request.secret } : {}),
   };
   const fallback =
     previewFallback ??

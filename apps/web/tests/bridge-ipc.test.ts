@@ -1,19 +1,29 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { AttentionItem, CliDriverPreset, LlmCallTelemetry } from '../src/contracts/os.ts';
 import {
+  browserCaptureToThread,
+  browserNavigate,
   buildTauriHistoryFixture,
   buildTauriOverviewFixture,
+  convertFileSrc,
   createThread,
   deriveTauriCostMetrics,
   detectBridgeMode,
   fetchBootstrapState,
+  forkThread,
   getTelemetryOverview,
   listCliDriverPresets,
+  listPoolStrategies,
   mapAttentionToApprovalCards,
   resolveAttentionItem,
   sendTurn,
+  setPoolStrategy,
   setRoleRoute,
+  studioCallTool,
   subscribeKernelEvent,
   togglePoolEndpoint,
   upsertPoolEndpoint,
@@ -21,6 +31,7 @@ import {
   enqueueRender,
   cancelQueuedRender,
   type BootstrapState,
+  type KernelEventName,
   type TelemetryOverview,
   type UpsertPoolEndpointRequest,
 } from '../src/lib/bridge.ts';
@@ -745,4 +756,293 @@ test('listRenderJobs, enqueueRender, and cancelQueuedRender forward unified stud
   assert.equal(studioCalls[1]?.args?.studioId, 'video');
   const cancelCall = calls.find((c) => c.cmd === 'cancel_queued_render');
   assert.deepEqual(cancelCall, { cmd: 'cancel_queued_render', args: { id: 'j_1' } });
+});
+
+test('forkThread, studioCallTool, convertFileSrc, secret forwarding, pool strategies, and browserCaptureToThread enforce IPC parity', async () => {
+  // Preview mode checks
+  assert.equal(convertFileSrc('D:\\Video\\clip.mp4'), null);
+  const previewFork = await forkThread('thr_src', 'node_3', '  Fork Title  ');
+  assert.ok(previewFork.thread_id.startsWith('thr_fork_'));
+  assert.equal(previewFork.active_leaf_id, 'node_3');
+
+  await assert.rejects(
+    () =>
+      studioCallTool(
+        'code',
+        {
+          studio_id: 'code',
+          workspace_id: 'ws_1',
+          root_path: 'D:\\Code\\demo',
+          thread_id: 'thr_1',
+          role_id: 'rust_architect',
+        },
+        { name: 'code_diff', arguments: {} },
+      ),
+    /Tauri 内核未连接/,
+  );
+
+  const previewStrat = await setPoolStrategy('pool_api_sticky', 'lowest_latency');
+  assert.deepEqual(previewStrat, { pool_api_sticky: 'lowest_latency' });
+
+  // Preview browser capture fails honestly when no frame exists
+  await browserNavigate('thr_browser_preview', 'https://example.com');
+  await assert.rejects(() => browserCaptureToThread('thr_browser_preview'), /无可截取/);
+
+  // Tauri mode checks
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockTauriInternals(
+    {
+      convertFileSrc: (filePath: string, protocol?: string) =>
+        `${protocol ?? 'asset'}://localhost/${encodeURIComponent(filePath)}`,
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        calls.push({ cmd, args });
+        if (cmd === 'fork_thread') {
+          return {
+            thread_id: 'thr_forked_99',
+            active_leaf_id: String(args?.fromNodeId),
+            track: {
+              track: 'native',
+              pool_id: 'pool_api_sticky',
+              model: 'gpt-5.4',
+              reasoning_effort: 'high',
+            },
+          } as T;
+        }
+        if (cmd === 'studio_call_tool') {
+          return {
+            ok: true,
+            content: [{ ok: true, echoed: (args?.call as { name: string }).name }],
+            wrote_targets: [],
+            workspace_released: false,
+          } as T;
+        }
+        if (cmd === 'upsert_pool_endpoint') {
+          const req = args?.request as UpsertPoolEndpointRequest;
+          return {
+            id: req.id,
+            pool_id: req.pool_id,
+            endpoint_kind: req.endpoint_kind,
+            credential_ref: req.credential_ref,
+            models: req.models,
+            weight: req.weight ?? 100,
+            max_concurrency: req.max_concurrency ?? 2,
+            enabled: req.enabled ?? true,
+          } as T;
+        }
+        if (cmd === 'list_pool_strategies') {
+          return { pool_api_sticky: 'sticky_priority', pool_codex_oauth: 'most_remaining' } as T;
+        }
+        if (cmd === 'set_pool_strategy') {
+          return { [String(args?.poolId)]: args?.strategy } as T;
+        }
+        if (cmd === 'browser_capture_to_thread') {
+          return {
+            summary: 'Captured example.com',
+            image_path: 'C:\\data\\browser_captures\\thr_1\\cap.png',
+            url: 'https://example.com',
+            width: 1280,
+            height: 800,
+          } as T;
+        }
+        throw new Error(`unexpected command: ${cmd}`);
+      },
+    },
+    async () => {
+      assert.equal(
+        convertFileSrc('D:\\Video\\clip.mp4'),
+        'asset://localhost/D%3A%5CVideo%5Cclip.mp4',
+      );
+      assert.equal(
+        convertFileSrc('D:\\Video\\clip.mp4', 'stream'),
+        'stream://localhost/D%3A%5CVideo%5Cclip.mp4',
+      );
+
+      const forked = await forkThread('thr_parent', 'node_7', '  New Branch  ');
+      assert.equal(forked.thread_id, 'thr_forked_99');
+
+      const toolRes = await studioCallTool<{ ok: boolean; echoed: string }>(
+        'code',
+        {
+          studio_id: 'code',
+          workspace_id: 'ws_1',
+          root_path: 'D:\\Code\\demo',
+          thread_id: 'thr_1',
+          role_id: 'rust_architect',
+        },
+        { call_id: 'call_custom_1', name: 'code_diff', arguments: { scope: 'all' } },
+      );
+      assert.equal(toolRes.ok, true);
+      assert.equal(toolRes.content[0]?.echoed, 'code_diff');
+
+      const secretReq: UpsertPoolEndpointRequest = {
+        id: 'ep_api_1',
+        pool_id: 'pool_api_sticky',
+        endpoint_kind: {
+          kind: 'llm_api',
+          protocol: 'openai_responses',
+          base_url: 'https://api.openai.com/v1',
+        },
+        credential_ref: 'vault:ep_api_1',
+        models: ['gpt-5.4'],
+        secret: 'sk-test-secret-value',
+      };
+      const savedEp = await upsertPoolEndpoint(secretReq);
+      assert.equal('secret' in savedEp, false);
+
+      const strategies = await listPoolStrategies();
+      assert.equal(strategies.pool_api_sticky, 'sticky_priority');
+      const updatedStrategies = await setPoolStrategy('pool_api_sticky', 'weighted_round_robin');
+      assert.equal(updatedStrategies.pool_api_sticky, 'weighted_round_robin');
+
+      const capture = await browserCaptureToThread('thr_1');
+      assert.equal(capture.url, 'https://example.com');
+      assert.equal(capture.width, 1280);
+      assert.equal(capture.height, 800);
+      assert.ok(capture.image_path.endsWith('cap.png'));
+    },
+  );
+
+  // Preview fallback for upsertPoolEndpoint with secret must never echo secret back in PoolEndpointView
+  const previewEp = await upsertPoolEndpoint({
+    id: 'ep_preview_secret',
+    pool_id: 'pool_api_sticky',
+    endpoint_kind: {
+      kind: 'llm_api',
+      protocol: 'openai_responses',
+      base_url: 'https://api.openai.com/v1',
+    },
+    credential_ref: 'vault:ep_preview_secret',
+    models: ['gpt-5.4'],
+    secret: 'sk-preview-only',
+  });
+  assert.equal('secret' in previewEp, false);
+
+  assert.deepEqual(calls[0], {
+    cmd: 'fork_thread',
+    args: { threadId: 'thr_parent', fromNodeId: 'node_7', title: 'New Branch' },
+  });
+  assert.equal(calls[1]?.cmd, 'studio_call_tool');
+  assert.equal(calls[1]?.args?.studioId, 'code');
+  assert.deepEqual(calls[1]?.args?.call, {
+    call_id: 'call_custom_1',
+    name: 'code_diff',
+    arguments: { scope: 'all' },
+  });
+  assert.equal(calls[2]?.cmd, 'upsert_pool_endpoint');
+  assert.equal(
+    (calls[2]?.args?.request as UpsertPoolEndpointRequest).secret,
+    'sk-test-secret-value',
+  );
+  assert.deepEqual(calls[3], { cmd: 'list_pool_strategies', args: {} });
+  assert.deepEqual(calls[4], {
+    cmd: 'set_pool_strategy',
+    args: { poolId: 'pool_api_sticky', strategy: 'weighted_round_robin' },
+  });
+  assert.deepEqual(calls[5], {
+    cmd: 'browser_capture_to_thread',
+    args: { threadId: 'thr_1' },
+  });
+});
+
+test('IPC_CONTRACT 3-way parity: bridge covers all 53 Tauri commands and 4 os://* runtime events', () => {
+  const EXPECTED_COMMANDS_53 = [
+    // Core & Governance (33)
+    'get_bootstrap_state',
+    'list_attention_queue',
+    'resolve_attention_item',
+    'list_dept_tickets',
+    'evaluate_qa_gate',
+    'list_ceo_digest',
+    'list_accounts',
+    'set_account_circuit_breaker',
+    'list_pool_endpoints',
+    'list_pool_strategies',
+    'set_pool_strategy',
+    'list_cli_driver_presets',
+    'upsert_pool_endpoint',
+    'toggle_pool_endpoint',
+    'list_role_routes',
+    'set_role_route',
+    'list_role_profiles',
+    'list_unified_methods',
+    'resolve_role_binding',
+    'request_method_change',
+    'launch_playbook_run',
+    'set_run_tier',
+    'create_thread',
+    'fork_thread',
+    'send_turn',
+    'steer_turn',
+    'cancel_turn',
+    'list_thread_nodes',
+    'switch_branch',
+    'register_workspace',
+    'studio_call_tool',
+    'cancel_queued_render',
+    'get_telemetry_overview',
+    // Group A: AssetHub (5)
+    'list_global_assets',
+    'upsert_global_asset',
+    'trash_global_asset',
+    'restore_global_asset',
+    'apply_asset_to_project',
+    // Group B: Method CRUD, Binding & Guardrails (6)
+    'upsert_unified_method',
+    'delete_unified_method',
+    'get_project_method_binding',
+    'bind_project_method',
+    'get_execution_guardrails',
+    'update_execution_guardrails',
+    // Group C: In-Thread Browser Session (6)
+    'get_browser_session',
+    'browser_navigate',
+    'browser_takeover',
+    'browser_resume',
+    'browser_capture_to_thread',
+    'resolve_browser_approval',
+    // Group D: Cleanup & Quota Cycle Drill (3)
+    'list_cleanup_candidates',
+    'execute_session_cleanup',
+    'get_quota_cycle_drill',
+  ] as const;
+
+  assert.equal(EXPECTED_COMMANDS_53.length, 53);
+  assert.equal(new Set(EXPECTED_COMMANDS_53).size, 53);
+
+  const testsDir = path.dirname(fileURLToPath(import.meta.url));
+  const srcRoot = path.resolve(testsDir, '..', 'src');
+  const bridgeDir = path.join(srcRoot, 'lib', 'bridge');
+  const bridgeSource = fs
+    .readdirSync(bridgeDir)
+    .filter((file) => file.endsWith('.ts'))
+    .map((file) => fs.readFileSync(path.join(bridgeDir, file), 'utf8'))
+    .join('\n');
+
+  for (const cmd of EXPECTED_COMMANDS_53) {
+    assert.ok(
+      bridgeSource.includes(`'${cmd}'`),
+      `bridge/ must invoke registered IPC command '${cmd}'`,
+    );
+  }
+
+  const EXPECTED_EVENTS_4: readonly KernelEventName[] = [
+    'os://attention-updated',
+    'os://telemetry-updated',
+    'os://runtime-event',
+    'os://runtime-lagged',
+  ];
+  assert.equal(EXPECTED_EVENTS_4.length, 4);
+
+  const typesRaw = fs.readFileSync(path.join(bridgeDir, 'types.ts'), 'utf8');
+  const syncRaw = fs.readFileSync(path.join(srcRoot, 'app', 'useTauriKernelSync.ts'), 'utf8');
+  for (const eventName of EXPECTED_EVENTS_4) {
+    assert.ok(
+      typesRaw.includes(`'${eventName}'`),
+      `bridge/types.ts must declare KernelEventName '${eventName}'`,
+    );
+    assert.ok(
+      syncRaw.includes(`'${eventName}'`),
+      `useTauriKernelSync.ts must subscribe to '${eventName}'`,
+    );
+  }
 });

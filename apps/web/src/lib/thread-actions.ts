@@ -6,7 +6,7 @@ import type { ThreadNode, ThreadRecord, WorkedStep } from '../contracts/os.ts';
 import {
   cancelTurn,
   createThread,
-  invokeKernel,
+  forkThread as forkBridgeThread,
   listThreadNodes,
   registerWorkspace,
   sendTurn,
@@ -42,27 +42,7 @@ export function forkThread(
   title?: string,
   previewFallback?: () => ThreadHandle | Promise<ThreadHandle>,
 ): Promise<ThreadHandle> {
-  const fallback =
-    previewFallback ??
-    (() => ({
-      thread_id: `thr_fork_${Date.now().toString(36)}`,
-      active_leaf_id: fromNodeId || null,
-      track: {
-        track: 'native' as const,
-        pool_id: 'pool_api_sticky',
-        model: 'gpt-5.4',
-        reasoning_effort: 'high',
-      },
-    }));
-  return invokeKernel<ThreadHandle>(
-    'fork_thread',
-    {
-      threadId,
-      fromNodeId,
-      title: title?.trim() ? title.trim() : null,
-    },
-    fallback,
-  );
+  return forkBridgeThread(threadId, fromNodeId, title, previewFallback);
 }
 
 export async function forkThreadWithTree(params: {
