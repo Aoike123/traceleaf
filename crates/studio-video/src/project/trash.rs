@@ -24,7 +24,6 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const TRASH_META_FILE: &str = "trash-meta.json";
@@ -188,10 +187,7 @@ pub struct ManagedTrashStore {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    os_core::time::now_ms_u64()
 }
 
 fn next_trash_id() -> String {

@@ -284,7 +284,7 @@ async fn speech(http: &HttpClient, input: &Input<'_>) -> Result<MediaDriverResul
 #[async_trait]
 impl MediaDriver for Ark {
     fn descriptor(&self) -> &'static DriverDescriptor {
-        metadata::descriptor("ark")
+        &*metadata::ARK
     }
     fn default_base_url(&self, operation: Operation) -> &'static str {
         if operation == Operation::Speech {

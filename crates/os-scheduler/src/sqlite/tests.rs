@@ -458,6 +458,7 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
     let cfg = file_database("canary-replay");
     let db = OsDb::open(&cfg).unwrap();
     account(&db, "a", 10.0);
+    account(&db, "b", 10.0);
     let mut body: serde_json::Value =
         serde_json::from_str(&db.sop_method(METHOD).unwrap().unwrap().method_json).unwrap();
     body["version"] = json!(2);
@@ -498,6 +499,20 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
         (guard().status, guard().trial_run_count),
         (CanaryStatus::Active, 2)
     );
+    // A report from a second account for the same run does not consume another slot.
+    scheduler
+        .record_qa(
+            "other-account",
+            &QaRun {
+                run_id: "r3",
+                account_id: Some("b"),
+                method_id: METHOD,
+                method_version: 1,
+            },
+            &evidence,
+            4,
+        )
+        .unwrap();
     let candidates = [(METHOD.to_owned(), 0, 1), (METHOD.to_owned(), 1, 2)];
     let progress = scheduler.active_canary_trials(&candidates).unwrap();
     assert_eq!(progress[&(METHOD.to_owned(), 1)], 2);

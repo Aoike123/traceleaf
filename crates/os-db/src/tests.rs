@@ -133,7 +133,51 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 23);
+    assert_eq!(table_count, 25);
+    Ok(())
+}
+
+#[test]
+fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(), DbError> {
+    fn migrations(db: &OsDb) -> Result<Vec<(i64, String, i64)>, DbError> {
+        db.select(
+            "SELECT version, name, applied_at_ms FROM schema_migrations ORDER BY version",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    }
+
+    let temp = TempDb::new()?;
+    let config = DbConfig::file(temp.0.join("db.sqlite"));
+    let db = OsDb::open(&config)?;
+    let applied = migrations(&db)?;
+    assert_eq!(applied.len(), 2);
+    assert_eq!(
+        (applied[0].0, applied[0].1.as_str()),
+        (1, "0001_schema.sql")
+    );
+    assert_eq!(
+        (applied[1].0, applied[1].1.as_str()),
+        (2, "0002_seed_defaults.sql")
+    );
+    assert!(applied.iter().all(|(_, _, time)| *time > 0));
+    assert!(db.role_profile("writer:budget")?.is_some());
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM role_profiles WHERE profile_id='writer:budget'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    db.migrate_idempotent()?;
+    drop(db);
+
+    let db = OsDb::open(&config)?;
+    assert_eq!(migrations(&db)?, applied);
+    assert!(db.role_profile("writer:budget")?.is_none());
+    db.seed_playbook_defaults()?;
+    assert!(db.role_profile("writer:budget")?.is_some());
+    assert_eq!(migrations(&db)?, applied);
     Ok(())
 }
 
@@ -236,6 +280,101 @@ fn attention_orders_pending_by_priority_then_age_and_resolves_once() -> Result<(
     Ok(())
 }
 
+#[test]
+fn attention_outbox_drains_trigger_events_in_sequence_order() -> Result<(), DbError> {
+    let db = database()?;
+    let mut first = attention("z", 1, 30);
+    let second = attention("a", 1, 20);
+    let removed = attention("removed", 1, 10);
+    db.insert_attention(&first)?;
+    db.with_conn(|conn| {
+        second.write(conn, "")?;
+        removed.write(conn, "")?;
+        conn.execute("DELETE FROM attention_queue WHERE id='removed'", [])?;
+        conn.execute(
+            "UPDATE attention_queue SET summary='Updated' WHERE id='z'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    first.summary = "Updated".into();
+    assert_eq!(
+        db.drain_attention_outbox()?,
+        [first.clone(), second, first.clone()]
+    );
+    assert!(db.drain_attention_outbox()?.is_empty());
+    assert_eq!(
+        db.with_conn(|conn| Ok(conn.query_row(
+            "SELECT count(*) FROM attention_outbox",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?))?,
+        0
+    );
+
+    assert!(db.resolve_attention(&first.id, 40)?);
+    first.status = "resolved".into();
+    first.resolved_at_ms = Some(40);
+    assert_eq!(db.drain_attention_outbox()?, [first]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn async_db_operations_use_blocking_threads_and_wake_after_commit() -> Result<(), DbError> {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let db = database()?;
+    let wakeup = db.clone().subscribe_attention_wakeup();
+    let wait = Duration::from_secs(1);
+    timeout(wait, wakeup.notified()).await.unwrap(); // Initial migration commit.
+    let runtime_thread = std::thread::current().id();
+    let (read_thread, title) = db
+        .run(|conn| {
+            let title: String =
+                conn.query_row("SELECT title FROM threads WHERE id='a'", [], |row| {
+                    row.get(0)
+                })?;
+            Ok((std::thread::current().id(), title))
+        })
+        .await?;
+    assert_ne!(read_thread, runtime_thread);
+    assert_eq!(title, "a");
+
+    let first = attention("first", 1, 10);
+    db.insert_attention(&first)?;
+    timeout(wait, wakeup.notified()).await.unwrap();
+    assert_eq!(db.drain_attention_outbox()?, [first]);
+
+    let rolled_back = db
+        .write_async(|tx| -> Result<(), DbError> {
+            attention("rolled-back", 1, 20).write(tx, "")?;
+            Err(DbError::Conflict("rollback".into()))
+        })
+        .await;
+    assert!(matches!(rolled_back, Err(DbError::Conflict(_))));
+    assert!(db.attention_item("rolled-back")?.is_none());
+    assert!(db.drain_attention_outbox()?.is_empty());
+    tokio::select! {
+        biased;
+        _ = wakeup.notified() => panic!("unexpected wakeup after rollback or drain"),
+        _ = std::future::ready(()) => {},
+    }
+
+    let committed = attention("committed", 1, 30);
+    let item = committed.clone();
+    let write_thread = db
+        .write_async(move |tx| {
+            item.write(tx, "")?;
+            Ok(std::thread::current().id())
+        })
+        .await?;
+    assert_ne!(write_thread, runtime_thread);
+    timeout(wait, wakeup.notified()).await.unwrap();
+    assert_eq!(db.drain_attention_outbox()?, [committed]);
+    Ok(())
+}
+
 struct TempDb(std::path::PathBuf);
 impl TempDb {
     fn new() -> std::io::Result<Self> {
@@ -314,6 +453,7 @@ fn workspace_and_quota_deletion_cascade_through_foreign_keys() -> Result<(), DbE
     assert_eq!(db.quota_cycle("cycle")?, Some(cycle));
     let obs = db.append_quota_observation("cycle", 9, 0.5, false)?;
     assert_eq!(db.quota_observation(obs)?.unwrap().used_fraction, 0.5);
+    assert!(db.append_quota_observation("cycle", 9, 0.9, false).is_err());
     assert!(
         db.append_quota_observation("missing", 9, 0.5, false)
             .is_err()
@@ -390,12 +530,15 @@ fn catalog_and_media_rows_round_trip_and_update_in_place() -> Result<(), DbError
         workspace_id: "w".into(),
         studio_id: "s".into(),
         method_id: Some("m".into()),
+        method_version: Some(1),
         active_phase: None,
         high_water_phase: None,
         state_json: "{}".into(),
         updated_at_ms: 1,
     };
     db.save_workflow(&workflow)?;
+    assert_eq!(db.workflow("w")?, Some(workflow.clone()));
+    workflow.method_version = Some(2);
     workflow.active_phase = Some("draft".into());
     db.save_workflow(&workflow)?;
     assert_eq!(db.workflow("w")?, Some(workflow));
@@ -424,7 +567,21 @@ fn catalog_and_media_rows_round_trip_and_update_in_place() -> Result<(), DbError
     job.status = "done".into();
     job.finished_at_ms = Some(20);
     db.save_media_job(&job)?;
-    assert_eq!(db.media_job("job")?, Some(job));
+    assert_eq!(db.media_job("job")?, Some(job.clone()));
+
+    job.status = "ambiguous".into();
+    db.save_media_job(&job)?;
+    for id in ["alert-1", "alert-2"] {
+        let mut alert = attention(id, 3, 21);
+        alert.kind = "ambiguous_alert".into();
+        alert.payload_json = r#"{"job_id":"job"}"#.into();
+        db.insert_attention(&alert)?;
+    }
+    assert!(db.resolve_attention("alert-1", 22)?);
+    assert_eq!(db.media_job("job")?.unwrap().status, "ambiguous");
+    assert!(db.resolve_attention("alert-2", 23)?);
+    assert_eq!(db.media_job("job")?.unwrap().status, "resolved");
+
     db.with_conn(|c| Ok(c.execute("DELETE FROM threads WHERE id='b'", [])?))?;
     assert!(db.media_job("job")?.unwrap().thread_id.is_none());
     db.delete_workspace("w")?;

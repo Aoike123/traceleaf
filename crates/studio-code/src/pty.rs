@@ -5,8 +5,7 @@
 //! without touching the plugin or the tool surface, while [`CommandPtyRunner`] provides a
 //! fully working pipes-based backend today.
 
-mod process_tree;
-use process_tree::{ProcessTree, spawn_tree};
+use os_core::process::ProcessTree;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -207,7 +206,7 @@ struct RunningProcess {
 impl RunningProcess {
     fn start(spec: &PtySpawnSpec) -> CodeResult<Self> {
         let mut cmd = CommandPtyRunner::build_command(spec)?;
-        let (mut child, tree) = spawn_tree(&mut cmd)
+        let (mut child, tree) = ProcessTree::spawn(&mut cmd)
             .map_err(|e| CodeError::Process(format!("cannot spawn `{}`: {e}", spec.program)))?;
         if let (Some(payload), Some(mut stdin)) = (spec.stdin_payload.clone(), child.stdin.take()) {
             std::thread::spawn(move || {
@@ -217,7 +216,7 @@ impl RunningProcess {
         Ok(Self { child, tree })
     }
     fn terminate(&mut self) {
-        self.tree.terminate(&mut self.child);
+        self.tree.terminate(Some(&mut self.child));
     }
 }
 
@@ -324,8 +323,10 @@ impl PtyBackend for CommandPtyRunner {
             &[stdout_reader, stderr_reader],
             || process.child.try_wait(),
         );
+        // Terminate the entire process group / job object on both normal exit
+        // (to reap detached/redirected helpers) and timeout.
+        process.terminate();
         if !matches!(status, Ok(Some(_))) {
-            process.terminate();
             std::thread::spawn(move || {
                 let _ = process.child.wait();
             });
@@ -373,9 +374,7 @@ impl PtyBackend for CommandPtyRunner {
             })
             .ok()
             .flatten();
-            if status.is_none() {
-                shared.lock().unwrap().terminate();
-            }
+            shared.lock().unwrap().terminate();
             let _ = tx.send(PtyEvent::Exit(status.and_then(|s| s.code())));
             sessions.lock().unwrap().remove(&key);
             if status.is_none() {

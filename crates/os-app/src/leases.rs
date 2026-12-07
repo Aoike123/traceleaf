@@ -1,0 +1,463 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use os_core::OsError;
+use os_db::{OsDb, rusqlite::OptionalExtension};
+use os_governance::{LeaseManager, ResourceLease, SqliteLeaseManager, scoped_lease_key};
+use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolResult};
+use tokio::sync::Mutex;
+
+use crate::error::AppError;
+
+pub(crate) struct StudioLeases {
+    sqlite: Arc<SqliteLeaseManager>,
+    runtime_leases: Mutex<HashMap<(String, String), os_db::ResourceLease>>,
+}
+
+fn stored_lease(lease: &ResourceLease) -> os_db::ResourceLease {
+    os_db::ResourceLease {
+        lease_key: lease.lease_key.clone(),
+        holder_thread: lease.holder_thread.clone(),
+        studio_id: lease.studio_id.clone(),
+        acquired_at_ms: lease.acquired_at_ms,
+        heartbeat_at_ms: lease.heartbeat_at_ms,
+        expires_at_ms: lease.expires_at_ms,
+    }
+}
+
+fn domain_lease(lease: os_db::ResourceLease) -> ResourceLease {
+    ResourceLease {
+        lease_key: lease.lease_key,
+        holder_thread: lease.holder_thread,
+        studio_id: lease.studio_id,
+        acquired_at_ms: lease.acquired_at_ms,
+        heartbeat_at_ms: lease.heartbeat_at_ms,
+        expires_at_ms: lease.expires_at_ms,
+    }
+}
+
+impl StudioLeases {
+    pub fn new(sqlite: Arc<SqliteLeaseManager>) -> Self {
+        Self {
+            sqlite,
+            runtime_leases: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn db(&self) -> &OsDb {
+        self.sqlite.db()
+    }
+
+    async fn resolve_resource_key(&self, key: &str, holder: &str) -> Result<String, OsError> {
+        if key == "video:legacy-imports" {
+            return Ok(key.to_owned());
+        }
+        let holder_owned = holder.to_owned();
+        let row = self
+            .db()
+            .run(move |conn| {
+                conn.query_row(
+                    "SELECT w.id, w.studio_id, w.root_path
+                     FROM workspaces w
+                     JOIN threads t ON w.id = t.workspace_id
+                     WHERE t.id = ?1",
+                    [&holder_owned],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(os_db::DbError::from)
+            })
+            .await?;
+
+        let Some((workspace_id, studio_id, root_path)) = row else {
+            return Err(OsError::NotFound(format!(
+                "thread `{holder}` workspace not found"
+            )));
+        };
+
+        let normalized = if let Some((prefix, rel)) = key
+            .strip_prefix("video:file:")
+            .map(|p| ("video:file", p))
+            .or_else(|| key.strip_prefix("video:export:").map(|p| ("video:export", p)))
+        {
+            if studio_id != "video" {
+                return Err(OsError::InvalidArgument(format!(
+                    "video resource key `{key}` used outside video workspace"
+                )));
+            }
+            let safe = studio_video::tools::resolve_safe_workspace_path(PathBuf::from(root_path), rel)
+                .map_err(|e| match e {
+                    studio_video::tools::ToolError::Path(err) => err,
+                    studio_video::tools::ToolError::Io(err) => OsError::Storage(err.to_string()),
+                    other => OsError::InvalidArgument(other.to_string()),
+                })?;
+            #[cfg(windows)]
+            let name = safe.rel_path.to_lowercase();
+            #[cfg(not(windows))]
+            let name = safe.rel_path;
+            format!("{prefix}:{name}")
+        } else {
+            key.to_owned()
+        };
+
+        Ok(scoped_lease_key(&studio_id, &workspace_id, &normalized))
+    }
+
+    async fn claim(
+        &self,
+        raw_key: &str,
+        holder: &str,
+        studio: &str,
+        ttl: i64,
+    ) -> Result<ResourceLease, OsError> {
+        let scoped_key = self.resolve_resource_key(raw_key, holder).await?;
+        let now = os_governance::now_ms();
+        let ttl = if ttl > 0 {
+            ttl
+        } else {
+            self.sqlite.default_ttl_ms()
+        };
+        let lookup_key = scoped_key.clone();
+        let existing = self
+            .db()
+            .run(move |conn| {
+                conn.query_row(
+                    "SELECT lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
+                     FROM resource_leases WHERE lease_key = ?1",
+                    [&lookup_key],
+                    |row| {
+                        Ok(os_db::ResourceLease {
+                            lease_key: row.get(0)?,
+                            holder_thread: row.get(1)?,
+                            studio_id: row.get(2)?,
+                            acquired_at_ms: row.get(3)?,
+                            heartbeat_at_ms: row.get(4)?,
+                            expires_at_ms: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(os_db::DbError::from)
+            })
+            .await?;
+        if existing.is_some_and(|l| l.holder_thread == holder && l.expires_at_ms > now) {
+            return Err(OsError::Conflict(format!(
+                "LEASE_CONFLICT: {scoped_key} is already in use by {holder}"
+            )));
+        }
+
+        let lease = os_db::ResourceLease {
+            lease_key: scoped_key.clone(),
+            holder_thread: holder.to_owned(),
+            studio_id: studio.to_owned(),
+            acquired_at_ms: now,
+            heartbeat_at_ms: now,
+            expires_at_ms: now.saturating_add(ttl),
+        };
+        let attempt = lease.clone();
+        let acquired = self
+            .db()
+            .run(move |conn| conn.try_acquire_conn(&attempt))
+            .await?;
+        if acquired {
+            Ok(domain_lease(lease))
+        } else {
+            Err(OsError::Conflict(format!(
+                "LEASE_CONFLICT: resource `{scoped_key}` is locked by another thread"
+            )))
+        }
+    }
+}
+
+trait ConnLeaseExt {
+    fn try_acquire_conn(&self, lease: &os_db::ResourceLease) -> Result<bool, os_db::DbError>;
+}
+
+impl ConnLeaseExt for os_db::rusqlite::Connection {
+    fn try_acquire_conn(&self, lease: &os_db::ResourceLease) -> Result<bool, os_db::DbError> {
+        let changed = self.execute(
+            "INSERT INTO resource_leases
+                (lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(lease_key) DO UPDATE SET
+                holder_thread = excluded.holder_thread,
+                studio_id = excluded.studio_id,
+                acquired_at_ms = excluded.acquired_at_ms,
+                heartbeat_at_ms = excluded.heartbeat_at_ms,
+                expires_at_ms = excluded.expires_at_ms
+             WHERE resource_leases.expires_at_ms <= excluded.acquired_at_ms",
+            os_db::rusqlite::params![
+                lease.lease_key,
+                lease.holder_thread,
+                lease.studio_id,
+                lease.acquired_at_ms,
+                lease.heartbeat_at_ms,
+                lease.expires_at_ms,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaseManager for StudioLeases {
+    async fn acquire(
+        &self,
+        key: &str,
+        holder: &str,
+        studio: &str,
+        ttl: i64,
+    ) -> Result<ResourceLease, OsError> {
+        let mut held = self.runtime_leases.lock().await;
+        let lease = self.claim(key, holder, studio, ttl).await?;
+        held.insert((holder.into(), key.into()), stored_lease(&lease));
+        Ok(lease)
+    }
+
+    async fn heartbeat(&self, key: &str, holder: &str, ttl: i64) -> Result<(), OsError> {
+        let lease = {
+            let held = self.runtime_leases.lock().await;
+            held.get(&(holder.into(), key.into()))
+                .cloned()
+                .ok_or_else(|| OsError::NotFound(key.into()))?
+        };
+        let now = os_governance::now_ms();
+        let ttl = if ttl > 0 {
+            ttl
+        } else {
+            self.sqlite.default_ttl_ms()
+        };
+        let expires = now.saturating_add(ttl);
+        let db = self.db().clone();
+        let ok = db
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE resource_leases SET heartbeat_at_ms=?4, expires_at_ms=?5
+                     WHERE lease_key=?1 AND holder_thread=?2 AND acquired_at_ms=?3
+                       AND heartbeat_at_ms<=?4 AND expires_at_ms>?4 AND ?5>?4 AND ?5>=expires_at_ms",
+                    os_db::rusqlite::params![
+                        lease.lease_key,
+                        lease.holder_thread,
+                        lease.acquired_at_ms,
+                        now,
+                        expires,
+                    ],
+                )?;
+                Ok(changed == 1)
+            })
+            .await?;
+        if ok {
+            Ok(())
+        } else {
+            Err(OsError::Conflict(format!("studio lease {key} expired")))
+        }
+    }
+
+    async fn release(&self, key: &str, holder: &str) -> Result<(), OsError> {
+        let lease = {
+            let mut held = self.runtime_leases.lock().await;
+            held.remove(&(holder.into(), key.into()))
+                .ok_or_else(|| OsError::NotFound(key.into()))?
+        };
+        if self.db().release_lease_async(lease).await? {
+            Ok(())
+        } else {
+            Err(OsError::Conflict(format!("studio lease {key} was lost")))
+        }
+    }
+
+    async fn release_all_for_thread(&self, holder: &str) -> Result<usize, OsError> {
+        let mut held = self.runtime_leases.lock().await;
+        let holder_owned = holder.to_owned();
+        let count = self
+            .db()
+            .run(move |conn| {
+                let count = conn.execute(
+                    "DELETE FROM resource_leases WHERE holder_thread = ?1",
+                    [&holder_owned],
+                )?;
+                Ok(count)
+            })
+            .await?;
+        held.retain(|(owner, _), _| owner != holder);
+        Ok(count)
+    }
+}
+
+#[async_trait::async_trait]
+trait DbLeaseAsyncExt {
+    async fn renew_lease_async(
+        &self,
+        lease: &os_db::ResourceLease,
+        now_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<bool, os_db::DbError>;
+    async fn release_lease_async(&self, lease: os_db::ResourceLease) -> Result<bool, os_db::DbError>;
+}
+
+#[async_trait::async_trait]
+impl DbLeaseAsyncExt for OsDb {
+    async fn renew_lease_async(
+        &self,
+        lease: &os_db::ResourceLease,
+        now_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<bool, os_db::DbError> {
+        let lease = lease.clone();
+        self.run(move |conn| {
+            let changed = conn.execute(
+                "UPDATE resource_leases SET heartbeat_at_ms=?4, expires_at_ms=?5
+                 WHERE lease_key=?1 AND holder_thread=?2 AND acquired_at_ms=?3
+                   AND heartbeat_at_ms<=?4 AND expires_at_ms>?4 AND ?5>?4 AND ?5>=expires_at_ms",
+                os_db::rusqlite::params![
+                    lease.lease_key,
+                    lease.holder_thread,
+                    lease.acquired_at_ms,
+                    now_ms,
+                    expires_at_ms,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn release_lease_async(&self, lease: os_db::ResourceLease) -> Result<bool, os_db::DbError> {
+        self.run(move |conn| {
+            let changed = conn.execute(
+                "DELETE FROM resource_leases
+                 WHERE lease_key=?1 AND holder_thread=?2 AND acquired_at_ms=?3",
+                os_db::rusqlite::params![
+                    lease.lease_key,
+                    lease.holder_thread,
+                    lease.acquired_at_ms,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+}
+
+struct HeldWrites<'a> {
+    db: &'a OsDb,
+    leases: Vec<os_db::ResourceLease>,
+    heartbeat: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldWrites<'_> {
+    async fn release_async(&mut self) -> Result<(), AppError> {
+        if let Some(task) = self.heartbeat.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let mut failure = None;
+        for lease in self.leases.drain(..) {
+            let key = lease.lease_key.clone();
+            match self.db.release_lease_async(lease).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    failure = Some(AppError::Conflict(format!("studio lease {key} was lost")));
+                }
+                Err(e) => failure = Some(e.into()),
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for HeldWrites<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.heartbeat.take() {
+            task.abort();
+        }
+        for lease in self.leases.drain(..) {
+            if let Err(e) = self.db.release_lease(&lease) {
+                eprintln!("Releasing studio lease `{}` on drop failed: {e}", lease.lease_key);
+            }
+        }
+    }
+}
+
+impl StudioLeases {
+    pub async fn call_write(
+        &self,
+        studio: &dyn StudioPlugin,
+        ctx: &StudioSessionCtx,
+        call: ToolCall,
+    ) -> Result<ToolResult, AppError> {
+        let keys: BTreeSet<_> = studio
+            .resolve_lease_keys(&call.name, &call.arguments)
+            .into_iter()
+            .collect();
+        if keys.is_empty() {
+            return Err(AppError::InvalidArgument(
+                "write tool supplied no resource lease keys".into(),
+            ));
+        }
+
+        let ttl = self.sqlite.default_ttl_ms();
+        let mut held = HeldWrites {
+            db: self.db(),
+            leases: Vec::new(),
+            heartbeat: None,
+        };
+        let admission = self.runtime_leases.lock().await;
+        for key in keys {
+            let lease = self
+                .claim(&key, &ctx.thread_id, &ctx.studio_id, ttl)
+                .await?;
+            held.leases.push(stored_lease(&lease));
+        }
+        drop(admission);
+
+        let heartbeat_lost: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let lost_flag = heartbeat_lost.clone();
+        let leases = held.leases.clone();
+        let db = self.db().clone();
+        let interval = Duration::from_millis(self.sqlite.default_heartbeat_interval_ms() as u64);
+        held.heartbeat = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let now = os_governance::now_ms();
+                let expires = now.saturating_add(ttl);
+                for lease in &leases {
+                    match db.renew_lease_async(lease, now, expires).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            *lost_flag.lock().unwrap() = Some(format!(
+                                "studio lease {} expired",
+                                lease.lease_key
+                            ));
+                            return;
+                        }
+                        Err(e) => {
+                            *lost_flag.lock().unwrap() = Some(e.to_string());
+                            return;
+                        }
+                    }
+                }
+            }
+        }));
+
+        // Await tool completion without aborting an in-flight write, then stop
+        // heartbeats and release leases before inspecting any heartbeat loss.
+        let call_result = studio.call_tool(ctx, call).await;
+        let release_result = held.release_async().await;
+        if let Some(reason) = heartbeat_lost.lock().unwrap().take() {
+            return Err(AppError::Conflict(reason));
+        }
+        release_result?;
+        call_result.map_err(AppError::from)
+    }
+}

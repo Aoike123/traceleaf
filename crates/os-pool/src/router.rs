@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex};
 use os_core::CredentialVault;
 use os_db::OsDb;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-use crate::{PoolAcquireRequest, PoolEndpoint, PoolError, QuotaWindowKind};
+use crate::{
+    EndpointKind, EndpointKindFilter, PoolAcquireRequest, PoolEndpoint, PoolError, QuotaWindowKind,
+};
 use crate::{
     pool_db,
     util::{clamp_fraction, lock, now_ms, saturating_add_ms},
@@ -114,12 +116,15 @@ pub struct EndpointStatus {
     pub remaining_fraction: Option<f64>,
     pub resets_at_ms: Option<i64>,
     pub quota_window: Option<QuotaWindowKind>,
+    /// Permits held by acquisitions, including reservations while a lower limit takes effect.
     pub in_flight: u32,
 }
 
 struct EndpointState {
     endpoint: PoolEndpoint,
     semaphore: Arc<Semaphore>,
+    semaphore_capacity: u32,
+    permits_per_acquire: watch::Sender<u32>,
     health: EndpointHealth,
     latency_ema_ms: Option<f64>,
     last_latency_ms: Option<u64>,
@@ -132,10 +137,12 @@ struct EndpointState {
 
 impl EndpointState {
     fn new(endpoint: PoolEndpoint) -> Self {
-        let permits = endpoint.max_concurrency.max(1) as usize;
+        let permits = endpoint.max_concurrency.max(1);
         Self {
             endpoint,
-            semaphore: Arc::new(Semaphore::new(permits)),
+            semaphore: Arc::new(Semaphore::new(permits as usize)),
+            semaphore_capacity: permits,
+            permits_per_acquire: watch::Sender::new(1),
             health: EndpointHealth::Healthy,
             latency_ema_ms: None,
             last_latency_ms: None,
@@ -145,6 +152,47 @@ impl EndpointState {
             resets_at_ms: None,
             quota_window: None,
         }
+    }
+
+    fn update_endpoint(&mut self, endpoint: PoolEndpoint) {
+        let limit = endpoint.max_concurrency.max(1);
+        if limit < self.semaphore_capacity {
+            let surplus = self.semaphore_capacity - limit;
+            self.semaphore_capacity -= self.semaphore.forget_permits(surplus as usize) as u32;
+        } else if limit > self.semaphore_capacity {
+            self.semaphore
+                .add_permits((limit - self.semaphore_capacity) as usize);
+            self.semaphore_capacity = limit;
+        }
+        self.endpoint = endpoint;
+
+        // The next acquisition retires any surplus that is still in use.
+        let required = self.semaphore_capacity - limit + 1;
+        self.permits_per_acquire.send_if_modified(|current| {
+            let changed = *current != required;
+            *current = required;
+            changed
+        });
+    }
+
+    fn accept_permit(&mut self, mut permit: OwnedSemaphorePermit) -> Option<OwnedSemaphorePermit> {
+        let required = *self.permits_per_acquire.borrow() as usize;
+        if permit.num_permits() < required {
+            return None;
+        }
+        if required > 1 {
+            let surplus = required - 1;
+            permit
+                .split(surplus)
+                .expect("surplus was reserved")
+                .forget();
+            self.semaphore_capacity -= surplus as u32;
+            self.permits_per_acquire.send_replace(1);
+        }
+        if permit.num_permits() > 1 {
+            drop(permit.split(permit.num_permits() - 1));
+        }
+        Some(permit)
     }
 
     fn refresh(&mut self, now_ms: i64) {
@@ -174,14 +222,23 @@ impl EndpointState {
 
     fn is_available(&self, req: &PoolAcquireRequest, now_ms: i64) -> bool {
         self.is_pool_available(&req.pool_id, now_ms)
+            && req.required_kind.is_none_or(|required| {
+                required
+                    == match &self.endpoint.endpoint_kind {
+                        EndpointKind::LlmApi { .. } => EndpointKindFilter::LlmApi,
+                        EndpointKind::CliDriver { .. } | EndpointKind::CliOAuth { .. } => {
+                            EndpointKindFilter::Cli
+                        }
+                        EndpointKind::MediaDriver { .. } => EndpointKindFilter::MediaDriver,
+                    }
+            })
             && !req.exclude_endpoint_ids.contains(&self.endpoint.id)
             && model_matches(&self.endpoint, req.model.as_deref())
             && (!req.require_vision || supports_vision(&self.endpoint))
     }
 
     fn status(&self, alert: Option<&AmbiguousAlert>) -> EndpointStatus {
-        let max = self.endpoint.max_concurrency.max(1);
-        let available = self.semaphore.available_permits().min(max as usize) as u32;
+        let available = self.semaphore.available_permits() as u32;
         EndpointStatus {
             endpoint: self.endpoint.clone(),
             health: alert
@@ -194,7 +251,7 @@ impl EndpointState {
             remaining_fraction: self.remaining_fraction,
             resets_at_ms: self.resets_at_ms,
             quota_window: self.quota_window.clone(),
-            in_flight: max.saturating_sub(available),
+            in_flight: self.semaphore_capacity.saturating_sub(available),
         }
     }
 }
@@ -415,6 +472,19 @@ impl ManagedPoolRouter {
         }
         endpoints.push(EndpointState::new(endpoint));
         true
+    }
+
+    /// Insert or update an endpoint while preserving its health and active leases.
+    pub fn upsert_endpoint(&self, endpoint: PoolEndpoint) {
+        let mut endpoints = lock(&self.inner.endpoints);
+        if let Some(state) = endpoints
+            .iter_mut()
+            .find(|state| state.endpoint.id == endpoint.id)
+        {
+            state.update_endpoint(endpoint);
+        } else {
+            endpoints.push(EndpointState::new(endpoint));
+        }
     }
 
     /// Remove an endpoint and wake any waiters blocked on its old semaphore.

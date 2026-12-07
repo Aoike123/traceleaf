@@ -30,6 +30,7 @@ export interface RemotionRendererModule {
   selectComposition: (opts: {
     serveUrl: string;
     id: string;
+    inputProps?: Record<string, unknown>;
     chromiumOptions?: ChromiumOptions;
     browserExecutable?: string;
   }) => Promise<RemotionCompositionInfo>;
@@ -38,6 +39,7 @@ export interface RemotionRendererModule {
     serveUrl: string;
     codec: string;
     outputLocation: string;
+    inputProps?: Record<string, unknown>;
     chromiumOptions?: ChromiumOptions;
     browserExecutable?: string;
   }) => Promise<unknown>;
@@ -147,7 +149,11 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
 
   return async (job) => {
     const initial = resolveSafeExportOutput(job.root_path, job.output_rel_path);
-    const outAbs = initial.absPath;
+    const finalAbs = initial.absPath;
+    const stagingAbs = job.staging_output_path
+      ? path.resolve(job.staging_output_path)
+      : undefined;
+    const outAbs = stagingAbs ?? finalAbs;
 
     const entry = resolveWorkspaceEntry(job.root_path, job.composition_id);
     if (!entry) {
@@ -158,6 +164,7 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
 
     let serveUrl: string;
     let targetCompositionId = job.composition_id;
+    let inputProps: Record<string, unknown> | undefined;
 
     if (entry.kind === 'composition') {
       const raw = JSON.parse(fs.readFileSync(entry.abs, 'utf8').replace(/^\uFEFF/, '')) as unknown;
@@ -166,6 +173,9 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
         throw new Error(`Composition "${entry.rel}" has invalid duration or empty layers`);
       }
       targetCompositionId = doc.name || job.composition_id;
+      // Timeline edits live in the composition document, not in the bundle.
+      // Passing it as inputProps is what makes them reach Remotion.
+      inputProps = { composition: doc };
       serveUrl = await resolveBundle();
     } else {
       serveUrl = await resolveBundle(entry.abs);
@@ -191,9 +201,25 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
       );
     }
 
-    verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, outAbs);
+    verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
     fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-    verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, outAbs);
+
+    if (stagingAbs) {
+      const parentStat = fs.lstatSync(path.dirname(outAbs), { throwIfNoEntry: false });
+      if (parentStat?.isSymbolicLink()) {
+        throw new Error(`Staging output parent must not be a symbolic link: "${stagingAbs}"`);
+      }
+      const existing = fs.lstatSync(outAbs, { throwIfNoEntry: false });
+      if (existing?.isSymbolicLink()) {
+        throw new Error(`Staging output must not be a symbolic link: "${stagingAbs}"`);
+      }
+      if (existing && !existing.isFile()) {
+        throw new Error(`Staging output is not a regular file: "${stagingAbs}"`);
+      }
+      fs.rmSync(outAbs, { force: true });
+    } else {
+      verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
+    }
 
     const browserExecutable = chromeExecutable();
     const attempts = chromiumAttempts();
@@ -204,22 +230,27 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
         const composition = await renderer.selectComposition({
           serveUrl,
           id: targetCompositionId,
+          ...(inputProps ? { inputProps } : {}),
           chromiumOptions: opts,
           ...(browserExecutable ? { browserExecutable } : {}),
         });
         // Re-verify resolved parent & output path immediately before invoking renderer.renderMedia
-        verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, outAbs);
+        verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
         await renderer.renderMedia({
           composition,
           serveUrl,
           codec: 'h264',
           outputLocation: outAbs,
+          ...(inputProps ? { inputProps } : {}),
           chromiumOptions: opts,
           ...(browserExecutable ? { browserExecutable } : {}),
         });
         const outStat = fs.lstatSync(outAbs, { throwIfNoEntry: false });
         if (!outStat || outStat.isSymbolicLink() || !outStat.isFile()) {
           throw new Error(`Rendered output missing or unsafe at "${job.output_rel_path}"`);
+        }
+        if (outStat.size === 0) {
+          throw new Error(`Rendered output is empty at "${job.output_rel_path}"`);
         }
         return { outputPath: outAbs };
       } catch (err) {
@@ -281,6 +312,7 @@ export class RenderQueue {
       composition_id: spec.composition_id?.trim() || 'Main',
       output_rel_path: relPath,
       deliverable_id: spec.deliverable_id,
+      staging_output_path: spec.staging_output_path,
       status: 'queued',
       created_at_ms: Date.now(),
     };

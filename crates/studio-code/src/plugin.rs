@@ -19,10 +19,24 @@ use crate::pty::{CommandPtyRunner, PtyBackend};
 use crate::tools;
 use crate::worktree::{WorktreeConfig, WorktreeRecord, WorktreeSupervisor};
 
+async fn run_blocking<T: Send + 'static>(
+    label: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, StudioError> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|e| StudioError::Message(format!("{label} failed: {e}")))
+    } else {
+        Ok(f())
+    }
+}
+
 /// Native Rust Code Studio plugin.
+#[derive(Clone)]
 pub struct CodeStudio {
-    supervisor: WorktreeSupervisor,
-    pty: Box<dyn PtyBackend>,
+    supervisor: Arc<WorktreeSupervisor>,
+    pty: Arc<dyn PtyBackend>,
 }
 
 impl std::fmt::Debug for CodeStudio {
@@ -44,28 +58,30 @@ impl CodeStudio {
     /// Creates a plugin with the default git runner, OS worktree root and pipes PTY backend.
     pub fn new() -> Self {
         Self {
-            supervisor: WorktreeSupervisor::default(),
-            pty: Box::new(CommandPtyRunner::new()),
+            supervisor: Arc::new(WorktreeSupervisor::default()),
+            pty: Arc::new(CommandPtyRunner::new()),
         }
     }
 
     /// Creates a plugin with explicit git runner + worktree configuration.
     pub fn with_config(git: GitRunner, config: WorktreeConfig) -> Self {
         Self {
-            supervisor: WorktreeSupervisor::new(git, config),
-            pty: Box::new(CommandPtyRunner::new()),
+            supervisor: Arc::new(WorktreeSupervisor::new(git, config)),
+            pty: Arc::new(CommandPtyRunner::new()),
         }
     }
 
     /// Swaps the PTY backend (e.g. a future `portable-pty` implementation).
     pub fn with_pty_backend(mut self, backend: Box<dyn PtyBackend>) -> Self {
-        self.pty = backend;
+        self.pty = Arc::from(backend);
         self
     }
 
     /// Installs the governance attention port.
     pub fn with_attention(mut self, port: Arc<dyn AttentionPort>) -> Self {
-        self.supervisor = self.supervisor.with_attention(port);
+        Arc::get_mut(&mut self.supervisor)
+            .expect("with_attention must be called before sharing CodeStudio")
+            .set_attention(port);
         self
     }
 
@@ -137,6 +153,7 @@ impl CodeStudio {
             ok: true,
             content: vec![out.to_json()],
             wrote_targets: Vec::new(),
+            workspace_released: false,
         })
     }
 
@@ -150,6 +167,7 @@ impl CodeStudio {
             ok: true,
             content: vec![out.to_json()],
             wrote_targets: vec![out.path],
+            workspace_released: false,
         })
     }
 
@@ -162,6 +180,7 @@ impl CodeStudio {
             ok: true,
             content: vec![out.to_json()],
             wrote_targets: vec![out.path],
+            workspace_released: false,
         })
     }
 
@@ -183,6 +202,7 @@ impl CodeStudio {
             ok,
             content: vec![content],
             wrote_targets: vec![tools::arg_str_opt(args, "cwd").unwrap_or_else(|| ".".into())],
+            workspace_released: false,
         })
     }
 
@@ -196,6 +216,7 @@ impl CodeStudio {
                 json!({"revert":{"path":report.file_path,"outcome":report.outcome.as_str(),"tracked_in_base":report.tracked_in_base}}),
             ],
             wrote_targets: vec![report.file_path],
+            workspace_released: false,
         })
     }
 
@@ -250,6 +271,7 @@ impl CodeStudio {
             ok: true,
             content,
             wrote_targets: Vec::new(),
+            workspace_released: false,
         })
     }
 
@@ -263,6 +285,7 @@ impl CodeStudio {
                     ok: true,
                     content: vec![status],
                     wrote_targets: Vec::new(),
+                    workspace_released: false,
                 })
             }
             "prepare" => {
@@ -284,6 +307,7 @@ impl CodeStudio {
                         "isolation_ref": created.isolation_ref,
                     })],
                     wrote_targets: Vec::new(),
+                    workspace_released: false,
                 })
             }
             "release" => {
@@ -292,6 +316,7 @@ impl CodeStudio {
                     ok: true,
                     content: vec![tools::release_json(outcome)],
                     wrote_targets: Vec::new(),
+                    workspace_released: true,
                 })
             }
             "merge_check" => {
@@ -306,6 +331,7 @@ impl CodeStudio {
                         "conflicts": state.conflicts(),
                     })],
                     wrote_targets: Vec::new(),
+                    workspace_released: false,
                 })
             }
             "list" => Ok(ToolResult {
@@ -314,6 +340,7 @@ impl CodeStudio {
                     "worktrees": self.supervisor.records().iter().map(WorktreeRecord::to_json).collect::<Vec<_>>(),
                 })],
                 wrote_targets: Vec::new(),
+                workspace_released: false,
             }),
             other => Err(CodeError::InvalidArgument(format!(
                 "unknown code_worktree action: {other}"
@@ -401,11 +428,15 @@ impl StudioPlugin for CodeStudio {
         ctx: &StudioSessionCtx,
         call: ToolCall,
     ) -> Result<ToolResult, StudioError> {
-        match self.dispatch(ctx, &call) {
+        let this = self.clone();
+        let ctx = ctx.clone();
+        let tool_name = call.name.clone();
+        let outcome = run_blocking("code tool task", move || this.dispatch(&ctx, &call)).await?;
+        match outcome {
             Ok(result) => Ok(result),
             Err(err)
                 if matches!(
-                    call.name.as_str(),
+                    tool_name.as_str(),
                     "code_write" | "code_edit" | "code_revert" | "code_shell"
                 ) =>
             {
@@ -416,9 +447,10 @@ impl StudioPlugin for CodeStudio {
                 content: vec![json!({
                     "error": err.to_string(),
                     "kind": err.kind(),
-                    "tool": call.name,
+                    "tool": tool_name,
                 })],
                 wrote_targets: Vec::new(),
+                workspace_released: false,
             }),
         }
     }
@@ -427,15 +459,20 @@ impl StudioPlugin for CodeStudio {
         &self,
         ctx: &StudioSessionCtx,
     ) -> Result<StudioContextBlock, StudioError> {
-        let cwd = self.effective_cwd(ctx);
-        let (state, state_hash) = self.context_state(ctx, &cwd);
-        Ok(StudioContextBlock {
-            guide:
-                "Code Studio: work inside assigned Git worktree and verify diffs before completion."
-                    .to_string(),
-            state,
-            state_hash,
+        let this = self.clone();
+        let ctx = ctx.clone();
+        run_blocking("code context task", move || {
+            let cwd = this.effective_cwd(&ctx);
+            let (state, state_hash) = this.context_state(&ctx, &cwd);
+            Ok(StudioContextBlock {
+                guide:
+                    "Code Studio: work inside assigned Git worktree and verify diffs before completion."
+                        .to_string(),
+                state,
+                state_hash,
+            })
         })
+        .await?
     }
 
     fn resolve_lease_keys(&self, tool: &str, args: &Value) -> Vec<String> {
@@ -463,54 +500,75 @@ impl StudioPlugin for CodeStudio {
         ctx: &StudioSessionCtx,
         targets: &[String],
     ) -> Result<Vec<String>, StudioError> {
-        let cwd = self.effective_cwd(ctx);
-        let mut issues: Vec<String> = Vec::new();
+        let this = self.clone();
+        let ctx = ctx.clone();
+        let targets = targets.to_vec();
+        run_blocking("code verify_edits task", move || {
+            let cwd = this.effective_cwd(&ctx);
+            let mut issues: Vec<String> = Vec::new();
 
-        for target in targets {
-            if target.trim().is_empty() {
-                issues.push("empty write target".to_string());
-                continue;
-            }
-            if let Err(err) = assert_within_root(&cwd, target) {
-                issues.push(format!("{target}: {err}"));
-            }
-        }
-
-        for path in self.diff_engine().conflicted_files(&cwd) {
-            issues.push(format!("unresolved merge conflict in {path}"));
-        }
-
-        if let Some(record) = self.record(ctx) {
-            let target_branch = self
-                .supervisor
-                .diff()
-                .git()
-                .default_branch(&record.repo_root);
-            let state = self
-                .supervisor
-                .check_merge(&record.handle_id, &target_branch)?;
-            if let MergeState::Conflicted(conflicts) = &state {
-                for path in conflicts {
-                    issues.push(format!(
-                        "merge conflict predicted for {path} ({} → {target_branch})",
-                        record.branch
-                    ));
+            for target in &targets {
+                if target.trim().is_empty() {
+                    issues.push("empty write target".to_string());
+                    continue;
+                }
+                if let Err(err) = assert_within_root(&cwd, target) {
+                    issues.push(format!("{target}: {err}"));
                 }
             }
-        }
 
-        Ok(issues)
+            for path in this.diff_engine().conflicted_files(&cwd) {
+                issues.push(format!("unresolved merge conflict in {path}"));
+            }
+
+            if let Some(record) = this.record(&ctx) {
+                let target_branch = this
+                    .supervisor
+                    .diff()
+                    .git()
+                    .default_branch(&record.repo_root);
+                let state = this
+                    .supervisor
+                    .check_merge(&record.handle_id, &target_branch)?;
+                if let MergeState::Conflicted(conflicts) = &state {
+                    for path in conflicts {
+                        issues.push(format!(
+                            "merge conflict predicted for {path} ({} → {target_branch})",
+                            record.branch
+                        ));
+                    }
+                }
+            }
+
+            Ok(issues)
+        })
+        .await?
     }
 
     async fn prepare_workspace(
         &self,
         req: PrepareWorkspaceReq,
     ) -> Result<WorkspaceHandle, StudioError> {
-        Ok(self.supervisor.prepare(&req)?)
+        let supervisor = self.supervisor.clone();
+        run_blocking("prepare_workspace task", move || Ok(supervisor.prepare(&req)?)).await?
     }
 
     async fn release_workspace(&self, handle_id: &str) -> Result<(), StudioError> {
-        self.supervisor.release(handle_id)?;
+        let supervisor = self.supervisor.clone();
+        let handle_id = handle_id.to_owned();
+        run_blocking("release_workspace task", move || {
+            supervisor.release(&handle_id)?;
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn shutdown(&self) -> Result<(), StudioError> {
+        let supervisor = self.supervisor.clone();
+        run_blocking("code shutdown task", move || {
+            supervisor.release_all();
+        })
+        .await?;
         Ok(())
     }
 }

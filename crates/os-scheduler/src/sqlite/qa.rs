@@ -154,59 +154,46 @@ impl SqliteScheduler {
         if candidates.is_empty() {
             return Ok(HashMap::new());
         }
+        let policy = CanaryPolicy::default();
         let mut guards: HashMap<_, _> = candidates
             .iter()
             .map(|(id, baseline, version)| {
-                let guard =
-                    SopCanaryGuard::new(id, *baseline, *version, CanaryPolicy::default(), 0);
-                ((id.clone(), *version), (guard, HashSet::<String>::new()))
+                let guard = SopCanaryGuard::new(id, *baseline, *version, policy.clone(), 0);
+                ((id.clone(), *version), guard)
             })
             .collect();
         Ok(self.db.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             let keys = serde_json::json!(guards.keys().collect::<Vec<_>>()).to_string();
             for row in trial_samples(&tx, &keys)? {
-                if let Some((guard, runs)) = guards.get_mut(&row.revision)
+                if let Some(guard) = guards.get_mut(&row.revision)
                     && guard.status == CanaryStatus::Active
                 {
-                    runs.insert(row.run_id);
                     guard.record_outcome(row.sample);
                 }
             }
-            guards.retain(|_, (guard, _)| guard.status == CanaryStatus::Active);
-            if !guards.is_empty() {
-                let active = serde_json::json!(guards.keys().collect::<Vec<_>>()).to_string();
-                let sql = format!(
-                    "{WANTED_TRIALS}
-                    SELECT r.method_id, r.version, r.id FROM wanted w
-                    JOIN playbook_runs r ON r.method_id=w.method AND r.version=w.version"
-                );
-                let mut launches = tx.prepare_cached(&sql)?;
-                let mut rows = launches.query([&active])?;
-                while let Some(row) = rows.next()? {
-                    let revision = (row.get(0)?, row.get(1)?);
-                    if let Some((_, runs)) = guards.get_mut(&revision) {
-                        runs.insert(row.get(2)?);
-                    }
-                }
-            }
+            guards.retain(|_, guard| guard.status == CanaryStatus::Active);
+            let active = serde_json::json!(guards.keys().collect::<Vec<_>>()).to_string();
+            let sql = format!(
+                "{WANTED_TRIALS}
+                SELECT w.method, w.version,
+                    (SELECT count(*) FROM playbook_trial_runs
+                     WHERE method_id=w.method AND version=w.version)
+                FROM wanted w"
+            );
+            let remaining = rows(&tx, &sql, [&active], |row| {
+                let revision = (row.get(0)?, row.get(1)?);
+                let count = u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX);
+                Ok((revision, policy.min_trial_runs.saturating_sub(count)))
+            })?;
             tx.commit()?;
-            Ok(guards
-                .into_iter()
-                .map(|(key, (guard, runs))| {
-                    let count = u32::try_from(runs.len())
-                        .unwrap_or(u32::MAX)
-                        .max(guard.trial_run_count);
-                    (key, guard.policy.min_trial_runs.saturating_sub(count))
-                })
-                .collect())
+            Ok(remaining.into_iter().collect())
         })?)
     }
 }
 
 struct TrialSample {
     revision: (String, i64),
-    run_id: String,
     sample: CanaryRunSample,
 }
 
@@ -219,14 +206,14 @@ fn trial_samples(
     keys: &str,
 ) -> Result<Vec<TrialSample>, os_db::DbError> {
     let sql = format!(
-        "{WANTED_TRIALS}, trials AS (
+        "{WANTED_TRIALS}, ranked_reports AS (
         SELECT q.*, w.version, q.rowid AS recorded_order, row_number() OVER (
             PARTITION BY w.method, w.version, q.run_id, q.account_id
             ORDER BY q.created_at DESC, q.rowid DESC) AS revision
         FROM wanted w JOIN qa_reports q ON q.method_id=w.method
         WHERE json_extract(q.rubric_json,'$.method_version')=w.version
             AND json_extract(q.rubric_json,'$.metrics.is_new_method_trial')=1
-    ) SELECT * FROM trials WHERE revision=1 ORDER BY created_at, recorded_order"
+    ) SELECT * FROM ranked_reports WHERE revision=1 ORDER BY created_at, recorded_order"
     );
     Ok(rows(conn, &sql, [keys], |row| {
         let raw: String = row.get("rubric_json")?;
@@ -239,7 +226,6 @@ fn trial_samples(
                 .all(|r| r.code == QaCheckCode::NewMethodTrialRequiresCeo);
         Ok(TrialSample {
             revision: (row.get("method_id")?, row.get("version")?),
-            run_id: row.get("run_id")?,
             sample: CanaryRunSample {
                 deliverable_id: report.deliverable_id,
                 account_id: row

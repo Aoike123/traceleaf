@@ -1,297 +1,110 @@
-//! Tauri command registration and the serialized desktop IPC contract.
+//! Thin Tauri IPC wrappers delegating to [`os_app::MeridianApp`].
 
-mod attention;
-mod catalog;
-pub(crate) mod mcn;
-pub(crate) mod playbooks;
-mod sessions;
-mod telemetry;
-
-use attention::read_attention_item;
-pub(crate) use attention::take_attention_updates;
-pub use attention::{list_attention_queue_impl, resolve_attention_item_impl};
-pub use catalog::{
-    CliDriverPresetView, UpsertPoolEndpointRequest, get_bootstrap_state_impl,
-    list_cli_driver_presets_impl, list_pool_endpoints_impl, list_role_routes_impl,
-    set_role_route_impl, toggle_pool_endpoint_impl, upsert_pool_endpoint_impl,
-};
-pub use sessions::{
-    code_call_tool_impl, create_thread_impl, fork_thread_impl, send_turn_impl, video_call_tool_impl,
-};
-pub use telemetry::get_telemetry_overview_impl;
-
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use os_governance::{AttentionItem, AttentionKind, RoleRoute};
-use os_pool::PoolEndpoint;
-use os_runtime::{CreateThreadSpec, ExecutionTrack, RuntimeEvent, ThreadHandle, TurnInput};
-use os_studio_sdk::{StudioManifest, StudioSessionCtx, ToolCall, ToolResult};
-use os_telemetry::QuotaCycleSnapshot;
-use serde::{Deserialize, Serialize};
+use os_governance::{AttentionItem, AttentionKind};
+use os_runtime::{CreateThreadSpec, ThreadHandle, TurnInput};
+use os_studio_sdk::{StudioSessionCtx, ToolCall, ToolResult};
+use serde::Deserialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::AppState;
 
-pub use mcn::{AccountView, DepartmentDigest, QaReportView, TicketView};
-pub use playbooks::{ProfileTier, ResolveRoleRequest, ResolvedBinding, UnifiedMethod};
+pub use os_app::dto::{
+    AccountView, BootstrapState, CliDriverPresetView, DepartmentDigest,
+    EVENT_ATTENTION_UPDATED, EVENT_RUNTIME_EVENT, EVENT_TELEMETRY_UPDATED, EvaluateQaRequest,
+    PlaybookLaunchRequest, PlaybookRun, PoolEndpointView, ProfileTier, QaReportView,
+    RenderJobView, ResolveRoleRequest, ResolvedBinding, RoleRouteView, RolloutAction,
+    SendTurnResult, SessionTelemetry, SetRoleRouteRequest, TelemetryOverview, ThreadSummary,
+    TicketView, UnifiedMethod, UpsertPoolEndpointRequest, WorkspaceSummary,
+};
+pub use os_app::error::AppError as CommandError;
 
-pub const EVENT_ATTENTION_UPDATED: &str = "os://attention-updated";
-pub const EVENT_RUNTIME_EVENT: &str = "os://runtime-event";
-pub const EVENT_TELEMETRY_UPDATED: &str = "os://telemetry-updated";
-
-#[derive(Debug, thiserror::Error, Serialize)]
-#[serde(tag = "code", content = "message", rename_all = "snake_case")]
-pub enum CommandError {
-    #[error("database error: {0}")]
-    Database(String),
-    #[error("invalid argument: {0}")]
-    InvalidArgument(String),
-    #[error("not found: {0}")]
-    NotFound(String),
-    #[error("studio error: {0}")]
-    Studio(String),
-    #[error("conflict: {0}")]
-    Conflict(String),
-    #[error("runtime error: {0}")]
-    Runtime(String),
-}
-
-impl From<os_db::DbError> for CommandError {
-    fn from(value: os_db::DbError) -> Self {
-        match value {
-            os_db::DbError::Conflict(message) => Self::Conflict(message),
-            other => Self::Database(other.to_string()),
-        }
-    }
-}
-
-impl From<rusqlite::Error> for CommandError {
-    fn from(value: rusqlite::Error) -> Self {
-        Self::Database(value.to_string())
-    }
-}
-
-impl From<os_core::OsError> for CommandError {
-    fn from(value: os_core::OsError) -> Self {
-        match value {
-            os_core::OsError::Conflict(message) => Self::Conflict(message),
-            os_core::OsError::InvalidArgument(message) => Self::InvalidArgument(message),
-            os_core::OsError::NotFound(message) => Self::NotFound(message),
-            other => Self::Database(other.to_string()),
-        }
-    }
-}
-
-impl From<os_studio_sdk::StudioError> for CommandError {
-    fn from(value: os_studio_sdk::StudioError) -> Self {
-        Self::Studio(value.to_string())
-    }
-}
-
-impl From<os_runtime::RuntimeError> for CommandError {
-    fn from(value: os_runtime::RuntimeError) -> Self {
-        Self::Runtime(value.to_string())
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkspaceSummary {
-    pub id: String,
-    pub studio_id: String,
-    pub root_path: String,
-    pub display_name: String,
-    pub fingerprint: Option<String>,
-    pub created_at_ms: i64,
-    pub last_opened_ms: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ThreadSummary {
-    pub id: String,
-    pub workspace_id: String,
-    pub studio_id: String,
-    pub parent_thread_id: Option<String>,
-    pub role_id: String,
-    pub title: String,
-    pub active_leaf_id: Option<String>,
-    pub track: ExecutionTrack,
-    pub ext_session_id: Option<String>,
-    pub isolation_ref: Option<String>,
-    pub status: String,
-    pub archived: bool,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PoolEndpointView {
-    #[serde(flatten)]
-    pub endpoint: PoolEndpoint,
-    pub cooldown_until_ms: Option<i64>,
-    pub cooldown_reason: Option<String>,
-    pub auth_invalid_at_ms: Option<i64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RoleRouteView {
-    #[serde(flatten)]
-    pub route: RoleRoute,
-    pub primary_track: Option<ExecutionTrack>,
-    pub updated_at_ms: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SetRoleRouteRequest {
-    pub role_id: String,
-    pub studio_id: String,
-    pub primary_pool_id: String,
-    #[serde(default)]
-    pub fallback_pool_ids: Vec<String>,
-    #[serde(default)]
-    pub primary_track: Option<ExecutionTrack>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TelemetryOverview {
-    pub llm_call_count: u64,
-    pub media_job_count: u64,
-    pub total_input_tokens: u64,
-    pub total_cache_read_tokens: u64,
-    pub total_cache_write_tokens: u64,
-    pub total_output_tokens: u64,
-    /// Tracked separately from `total_output_tokens` (never double-counted).
-    pub total_reasoning_tokens: u64,
-    pub total_llm_cost_usd: f64,
-    pub total_media_cost_usd: f64,
-    pub total_cost_usd: f64,
-    pub ambiguous_media_jobs: u64,
-    pub quota_cycles: Vec<QuotaCycleSnapshot>,
-    pub session_thread_id: Option<String>,
-    #[serde(flatten)]
-    pub session: Option<SessionTelemetry>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SessionTelemetry {
-    pub session_llm_call_count: u64,
-    pub session_media_job_count: u64,
-    pub session_input_tokens: u64,
-    pub session_cache_read_tokens: u64,
-    pub session_cache_write_tokens: u64,
-    pub session_output_tokens: u64,
-    pub session_reasoning_tokens: u64,
-    pub session_llm_cost_usd: f64,
-    pub session_media_cost_usd: f64,
-    pub session_cost_usd: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BootstrapState {
-    pub app_version: String,
-    pub db_path: String,
-    pub studios: Vec<StudioManifest>,
-    pub workspaces: Vec<WorkspaceSummary>,
-    pub threads: Vec<ThreadSummary>,
-    pub attention_pending_count: usize,
-    pub pool_endpoints: Vec<PoolEndpointView>,
-    pub role_routes: Vec<RoleRouteView>,
-    pub telemetry: TelemetryOverview,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SendTurnResult {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub user_node_id: String,
-    pub turn_seq: i64,
-    pub event: RuntimeEvent,
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+#[tauri::command]
+pub async fn get_bootstrap_state(
+    state: State<'_, AppState>,
+) -> Result<BootstrapState, CommandError> {
+    state.app.get_bootstrap_state().await
 }
 
 #[tauri::command]
-pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, CommandError> {
-    get_bootstrap_state_impl(&state)
-}
-
-#[tauri::command]
-pub fn list_attention_queue(
+pub async fn list_attention_queue(
     state: State<'_, AppState>,
     include_resolved: Option<bool>,
 ) -> Result<Vec<AttentionItem>, CommandError> {
-    list_attention_queue_impl(&state, include_resolved)
+    state.app.list_attention_queue(include_resolved).await
 }
 
 #[tauri::command]
-pub fn resolve_attention_item(
+pub async fn resolve_attention_item(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     resolution: Value,
 ) -> Result<AttentionItem, CommandError> {
-    let item = resolve_attention_item_impl(&state, &id, resolution)?;
-    if item.kind == AttentionKind::AmbiguousAlert {
-        if let Ok(overview) = get_telemetry_overview_impl(&state, None) {
-            let _ = app.emit(EVENT_TELEMETRY_UPDATED, &overview);
-        }
+    let item = state.app.resolve_attention_item(&id, resolution).await?;
+    if item.kind == AttentionKind::AmbiguousAlert
+        && let Ok(overview) = state.app.get_telemetry_overview(None).await
+    {
+        let _ = app.emit(EVENT_TELEMETRY_UPDATED, &overview);
     }
     Ok(item)
 }
 
 #[tauri::command]
-pub fn get_telemetry_overview(
+pub async fn get_telemetry_overview(
     state: State<'_, AppState>,
     thread_id: Option<String>,
 ) -> Result<TelemetryOverview, CommandError> {
-    get_telemetry_overview_impl(&state, thread_id.as_deref())
+    state
+        .app
+        .get_telemetry_overview(thread_id.as_deref())
+        .await
 }
 
 #[tauri::command]
-pub fn list_pool_endpoints(
+pub async fn list_pool_endpoints(
     state: State<'_, AppState>,
 ) -> Result<Vec<PoolEndpointView>, CommandError> {
-    list_pool_endpoints_impl(&state)
+    state.app.list_pool_endpoints().await
 }
 
 #[tauri::command]
-pub fn list_cli_driver_presets() -> Result<Vec<CliDriverPresetView>, CommandError> {
-    Ok(list_cli_driver_presets_impl())
+pub fn list_cli_driver_presets(
+    state: State<'_, AppState>,
+) -> Result<Vec<CliDriverPresetView>, CommandError> {
+    Ok(state.app.list_cli_driver_presets())
 }
 
 #[tauri::command]
-pub fn upsert_pool_endpoint(
+pub async fn upsert_pool_endpoint(
     state: State<'_, AppState>,
     request: UpsertPoolEndpointRequest,
 ) -> Result<PoolEndpointView, CommandError> {
-    upsert_pool_endpoint_impl(&state, request)
+    state.app.upsert_pool_endpoint(request).await
 }
 
 #[tauri::command]
-pub fn toggle_pool_endpoint(
+pub async fn toggle_pool_endpoint(
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
 ) -> Result<PoolEndpointView, CommandError> {
-    toggle_pool_endpoint_impl(&state, &id, enabled)
+    state.app.toggle_pool_endpoint(&id, enabled).await
 }
 
 #[tauri::command]
-pub fn list_role_routes(state: State<'_, AppState>) -> Result<Vec<RoleRouteView>, CommandError> {
-    list_role_routes_impl(&state)
+pub async fn list_role_routes(
+    state: State<'_, AppState>,
+) -> Result<Vec<RoleRouteView>, CommandError> {
+    state.app.list_role_routes().await
 }
 
 #[tauri::command]
-pub fn set_role_route(
+pub async fn set_role_route(
     state: State<'_, AppState>,
     route: SetRoleRouteRequest,
 ) -> Result<RoleRouteView, CommandError> {
-    set_role_route_impl(&state, route)
+    state.app.set_role_route(route).await
 }
 
 #[tauri::command]
@@ -299,17 +112,20 @@ pub async fn create_thread(
     state: State<'_, AppState>,
     spec: CreateThreadSpec,
 ) -> Result<ThreadHandle, CommandError> {
-    create_thread_impl(&state, spec).await
+    state.app.create_thread(spec).await
 }
 
 #[tauri::command]
-pub fn fork_thread(
+pub async fn fork_thread(
     state: State<'_, AppState>,
     thread_id: String,
     from_node_id: String,
     title: Option<String>,
 ) -> Result<ThreadHandle, CommandError> {
-    fork_thread_impl(&state, &thread_id, &from_node_id, title)
+    state
+        .app
+        .fork_thread(&thread_id, &from_node_id, title)
+        .await
 }
 
 #[tauri::command]
@@ -318,77 +134,124 @@ pub async fn send_turn(
     thread_id: String,
     input: TurnInput,
 ) -> Result<SendTurnResult, CommandError> {
-    send_turn_impl(&state, &thread_id, input).await
+    state.app.send_turn(&thread_id, input).await
 }
 
 #[tauri::command]
-pub async fn video_call_tool(
+pub async fn studio_call_tool(
     state: State<'_, AppState>,
+    studio_id: String,
     ctx: StudioSessionCtx,
     call: ToolCall,
 ) -> Result<ToolResult, CommandError> {
-    video_call_tool_impl(&state, ctx, call).await
+    state.app.studio_call_tool(&studio_id, ctx, call).await
 }
 
 #[tauri::command]
-pub async fn code_call_tool(
+pub async fn cancel_queued_render(
     state: State<'_, AppState>,
-    ctx: StudioSessionCtx,
-    call: ToolCall,
-) -> Result<ToolResult, CommandError> {
-    code_call_tool_impl(&state, ctx, call).await
+    id: String,
+) -> Result<Vec<RenderJobView>, CommandError> {
+    state.app.cancel_queued_render(&id).await
 }
 
 #[tauri::command]
-pub fn list_role_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileTier>, CommandError> {
-    playbooks::profiles(&state)
+pub async fn list_role_profiles(
+    state: State<'_, AppState>,
+) -> Result<Vec<ProfileTier>, CommandError> {
+    state.app.list_role_profiles().await
 }
 
 #[tauri::command]
-pub fn list_unified_methods(
+pub async fn list_unified_methods(
     state: State<'_, AppState>,
 ) -> Result<Vec<UnifiedMethod>, CommandError> {
-    playbooks::methods(&state)
+    state.app.list_unified_methods().await
 }
 
 #[tauri::command]
-pub fn resolve_role_binding(
+pub async fn resolve_role_binding(
     state: State<'_, AppState>,
     request: ResolveRoleRequest,
 ) -> Result<ResolvedBinding, CommandError> {
-    playbooks::resolve(&state, request)
+    state.app.resolve_role_binding(request).await
 }
 
 #[tauri::command]
-pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountView>, CommandError> {
-    mcn::accounts(&state)
+pub async fn request_method_change(
+    state: State<'_, AppState>,
+    method_id: String,
+    action: RolloutAction,
+    version: i64,
+) -> Result<AttentionItem, CommandError> {
+    state
+        .app
+        .request_method_change(&method_id, action, version)
+        .await
 }
 
 #[tauri::command]
-pub fn list_dept_tickets(state: State<'_, AppState>) -> Result<Vec<TicketView>, CommandError> {
-    mcn::tickets(&state)
+pub async fn launch_playbook_run(
+    state: State<'_, AppState>,
+    request: PlaybookLaunchRequest,
+) -> Result<PlaybookRun, CommandError> {
+    state.app.launch_playbook_run(request).await
 }
 
 #[tauri::command]
-pub fn evaluate_qa_gate(
+pub async fn set_run_tier(
+    state: State<'_, AppState>,
+    run_id: String,
+    role_id: String,
+    tier: Option<String>,
+) -> Result<PlaybookRun, CommandError> {
+    state.app.set_run_tier(&run_id, &role_id, tier).await
+}
+
+#[tauri::command]
+pub async fn set_account_circuit_breaker(
+    state: State<'_, AppState>,
+    account_id: String,
+    frozen: bool,
+) -> Result<AccountView, CommandError> {
+    state
+        .app
+        .set_account_circuit_breaker(&account_id, frozen)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<AccountView>, CommandError> {
+    state.app.list_accounts().await
+}
+
+#[tauri::command]
+pub async fn list_dept_tickets(
+    state: State<'_, AppState>,
+) -> Result<Vec<TicketView>, CommandError> {
+    state.app.list_dept_tickets().await
+}
+
+#[tauri::command]
+pub async fn evaluate_qa_gate(
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<QaReportView, CommandError> {
-    // The bridge sends flat named arguments. Decode the body as one typed request
-    // so both projectId/methodId and project_id/method_id work over Tauri v2.
     let tauri::ipc::InvokeBody::Json(body) = request.body() else {
         return Err(CommandError::InvalidArgument(
             "QA expects JSON arguments".into(),
         ));
     };
-    let args = mcn::EvaluateQaRequest::deserialize(body)
+    let args = EvaluateQaRequest::deserialize(body)
         .map_err(|e| CommandError::InvalidArgument(e.to_string()))?;
-    mcn::evaluate(&state, args)
+    state.app.evaluate_qa_gate(args).await
 }
 
 #[tauri::command]
-pub fn list_ceo_digest(state: State<'_, AppState>) -> Result<Vec<DepartmentDigest>, CommandError> {
-    mcn::digest(&state)
+pub async fn list_ceo_digest(
+    state: State<'_, AppState>,
+) -> Result<Vec<DepartmentDigest>, CommandError> {
+    state.app.list_ceo_digest().await
 }
 
 #[cfg(test)]

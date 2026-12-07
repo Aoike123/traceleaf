@@ -17,6 +17,9 @@ import {
   subscribeKernelEvent,
   togglePoolEndpoint,
   upsertPoolEndpoint,
+  listRenderJobs,
+  enqueueRender,
+  cancelQueuedRender,
   type BootstrapState,
   type TelemetryOverview,
   type UpsertPoolEndpointRequest,
@@ -639,4 +642,107 @@ test('listCliDriverPresets, upsertPoolEndpoint, and togglePoolEndpoint forward e
     cmd: 'toggle_pool_endpoint',
     args: { id: 'ep_cli_agy_1', enabled: false },
   });
+});
+
+test('listRenderJobs, enqueueRender, and cancelQueuedRender forward unified studio_call_tool and cancel_queued_render IPC', async () => {
+  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+
+  await withMockTauriInternals(
+    {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        calls.push({ cmd, args });
+        if (cmd === 'get_bootstrap_state') {
+          return {
+            app_version: '0.1.0',
+            db_path: 'memory',
+            studios: [],
+            workspaces: [
+              {
+                id: 'ws_vid',
+                studio_id: 'video',
+                root_path: 'D:\\work\\video',
+                display_name: 'Video',
+                fingerprint: null,
+                created_at_ms: 1,
+                last_opened_ms: 1,
+              },
+            ],
+            threads: [
+              {
+                id: 'thr_vid',
+                workspace_id: 'ws_vid',
+                studio_id: 'video',
+                parent_thread_id: null,
+                role_id: 'director',
+                title: 'Main',
+                active_leaf_id: null,
+                track: { track: 'native', pool_id: 'api', model: 'gpt-5.4', reasoning_effort: null },
+                ext_session_id: null,
+                isolation_ref: null,
+                status: 'idle',
+                archived: false,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+              },
+            ],
+            attention_pending_count: 0,
+            pool_endpoints: [],
+            role_routes: [],
+            telemetry: {
+              llm_call_count: 0,
+              media_job_count: 0,
+              total_input_tokens: 0,
+              total_cache_read_tokens: 0,
+              total_cache_write_tokens: 0,
+              total_output_tokens: 0,
+              total_reasoning_tokens: 0,
+              total_llm_cost_usd: 0,
+              total_media_cost_usd: 0,
+              total_cost_usd: 0,
+              ambiguous_media_jobs: 0,
+              quota_cycles: [],
+              session_thread_id: null,
+            },
+          } as T;
+        }
+        if (cmd === 'studio_call_tool') {
+          const call = args?.call as { name: string };
+          if (call.name === 'vw_export_status') {
+            return {
+              ok: true,
+              content: [
+                {
+                  jobs: [{ job_id: 'j_1', deliverable_id: 'proj_1', workspace_id: 'ws_vid', status: 'running' }],
+                  stats: { limit: 2 },
+                },
+              ],
+            } as T;
+          }
+          if (call.name === 'vw_export_render') {
+            return { ok: true, content: [{ job: { job_id: 'j_1', status: 'running' }, stats: { limit: 2 } }] } as T;
+          }
+        }
+        if (cmd === 'cancel_queued_render') {
+          return [{ id: String(args?.id), project_id: 'proj_1', state: 'cancelled' }] as T;
+        }
+        throw new Error(`unexpected command: ${cmd}`);
+      },
+    },
+    async () => {
+      const queue = await listRenderJobs('ws_vid');
+      assert.equal(queue.limit, 2);
+      assert.equal(queue.jobs[0]?.state, 'running');
+
+      await enqueueRender('proj_1', 'ws_vid');
+      const cancelled = await cancelQueuedRender('j_1');
+      assert.equal(cancelled[0]?.state, 'cancelled');
+    },
+  );
+
+  const studioCalls = calls.filter((c) => c.cmd === 'studio_call_tool');
+  assert.equal(studioCalls.length, 2);
+  assert.equal(studioCalls[0]?.args?.studioId, 'video');
+  assert.equal(studioCalls[1]?.args?.studioId, 'video');
+  const cancelCall = calls.find((c) => c.cmd === 'cancel_queued_render');
+  assert.deepEqual(cancelCall, { cmd: 'cancel_queued_render', args: { id: 'j_1' } });
 });

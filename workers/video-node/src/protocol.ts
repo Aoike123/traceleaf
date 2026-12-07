@@ -1,5 +1,8 @@
 export const JSONRPC_VERSION = '2.0' as const;
 
+/** Version of the Rust bridge <-> one-shot Remotion runner contract. */
+export const RENDER_PROTOCOL_VERSION = 1 as const;
+
 export const RPC_ERR_PARSE = -32700;
 export const RPC_ERR_INVALID_REQUEST = -32600;
 export const RPC_ERR_METHOD_NOT_FOUND = -32601;
@@ -79,9 +82,14 @@ export interface RenderJobSpec {
   composition_id?: string;
   output_rel_path: string;
   deliverable_id?: string;
+  /**
+   * Host-owned staging file. When present the executor renders there and the
+   * Rust bridge publishes it to `output_rel_path` atomically.
+   */
+  staging_output_path?: string;
 }
 
-export type RenderJobStatus = 'queued' | 'running' | 'completed' | 'failed';
+export type RenderJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 export interface RenderJobRecord {
   job_id: string;
@@ -90,6 +98,8 @@ export interface RenderJobRecord {
   composition_id: string;
   output_rel_path: string;
   deliverable_id?: string;
+  /** Host-owned staging file consumed by the one-shot runner. */
+  staging_output_path?: string;
   status: RenderJobStatus;
   created_at_ms: number;
   started_at_ms?: number;

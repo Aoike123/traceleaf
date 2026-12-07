@@ -1,10 +1,10 @@
 //! Turn-scoped MCP Streamable HTTP endpoint. Only the CLI's studio tools live here.
-use crate::{RuntimeError, error, scoped_mcp::ScopedMcpGate};
+use crate::{RuntimeError, error, native_loop::interruptible, scoped_mcp::ScopedMcpGate};
 use os_studio_sdk::ToolCall;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::Mutex,
     task::JoinHandle,
@@ -54,17 +54,21 @@ pub(crate) struct McpServer {
     #[cfg(test)]
     pub test_client: TestClient,
     stop: CancellationToken,
-    task: JoinHandle<()>,
+    tools_cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
 }
 impl McpServer {
     pub async fn start(
         gate: Arc<Mutex<ScopedMcpGate>>,
         token: String,
+        turn_cancel: &CancellationToken,
     ) -> Result<Self, RuntimeError> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(error)?;
         let addr = listener.local_addr().map_err(error)?;
         let session = secret()?;
-        let stop = CancellationToken::new();
+        let tools_cancel = turn_cancel.child_token();
+        // A normal CLI exit stops admissions and lets an admitted call finish.
+        let stop = tools_cancel.child_token();
         let cancel = stop.clone();
         #[cfg(test)]
         let test_client = TestClient {
@@ -73,14 +77,16 @@ impl McpServer {
             token: token.clone(),
             gate: gate.clone(),
             cancel: stop.clone(),
+            tools_cancel: tools_cancel.clone(),
         };
+        let calls = tools_cancel.clone();
         let task = tokio::spawn(async move {
             loop {
                 let conn =
                     tokio::select! {biased;_=cancel.cancelled()=>break,v=listener.accept()=>v};
                 let Ok((stream, _)) = conn else { break };
                 // Serialize calls, completion verification and shutdown on the same gate.
-                let _ = serve(stream, addr, &token, &session, &gate, &cancel).await;
+                let _ = serve(stream, addr, &token, &session, &gate, &cancel, &calls).await;
             }
         });
         Ok(Self {
@@ -88,17 +94,29 @@ impl McpServer {
             #[cfg(test)]
             test_client,
             stop,
-            task,
+            tools_cancel,
+            task: Some(task),
         })
+    }
+    pub async fn wait(&mut self) -> Result<(), RuntimeError> {
+        if let Some(task) = &mut self.task {
+            let result = task.await;
+            self.task = None;
+            result.map_err(error)?;
+        }
+        Ok(())
+    }
+    pub fn cancel_calls(&self) {
+        self.tools_cancel.cancel();
     }
     pub async fn close(mut self) -> Result<(), RuntimeError> {
         self.stop.cancel();
-        (&mut self.task).await.map_err(error)
+        self.wait().await
     }
 }
 impl Drop for McpServer {
     fn drop(&mut self) {
-        self.stop.cancel();
+        self.cancel_calls();
     }
 }
 async fn reply(
@@ -158,8 +176,10 @@ async fn read_request(
         .is_some_and(|s| s.eq_ignore_ascii_case("chunked"))
     {
         loop {
-            let mut size = String::new();
-            r.read_line(&mut size).await.map_err(error)?;
+            let size = os_core::process::read_bounded_line(&mut r, 16384)
+                .await
+                .map_err(error)?
+                .ok_or_else(|| error("missing HTTP chunk size"))?;
             let n = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16)
                 .map_err(error)?;
             if n == 0 {
@@ -201,6 +221,7 @@ async fn serve(
     session: &str,
     gate: &Mutex<ScopedMcpGate>,
     cancel: &CancellationToken,
+    tools_cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
     let req = tokio::select! {
         biased;
@@ -222,7 +243,11 @@ async fn serve(
     }
     let msg: Value = serde_json::from_slice(&req.body).map_err(error)?;
     let method = msg["method"].as_str().unwrap_or("");
-    let mut g = gate.lock().await;
+    let mut g = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        guard = gate.lock() => guard,
+    };
     if method == "initialize" {
         if g.authenticate(token).is_err() {
             return reply(&mut stream, "403 Forbidden", None, Value::Null).await;
@@ -246,32 +271,36 @@ async fn serve(
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => g.list_tools().await.map(|tools| {
-            let definitions:Vec<_>=tools.iter().map(|tool|json!({
+        "tools/list" => interruptible(tools_cancel, g.list_tools())
+            .await
+            .map(|tools| {
+                let definitions:Vec<_>=tools.iter().map(|tool|json!({
                 "name":tool.name,"description":tool.description,"inputSchema":tool.parameters_schema
             })).collect();
-            json!({"tools":definitions})
-        }),
+                json!({"tools":definitions})
+            }),
         "tools/call" => {
             let call = ToolCall {
                 call_id: g.mcp_call_id(&msg["id"]),
                 name: msg["params"]["name"].as_str().unwrap_or("").into(),
                 arguments: msg["params"].get("arguments").cloned().unwrap_or(json!({})),
             };
-            g.call_tool(call).await.map(|r| {
-                let content: Vec<_> = r
-                    .content
-                    .into_iter()
-                    .map(|v| {
-                        if v.get("type").is_some() {
-                            v
-                        } else {
-                            json!({"type":"text","text":v.to_string()})
-                        }
-                    })
-                    .collect();
-                json!({"content":content,"isError":!r.ok})
-            })
+            interruptible(tools_cancel, g.call_tool(call))
+                .await
+                .map(|r| {
+                    let content: Vec<_> = r
+                        .content
+                        .into_iter()
+                        .map(|v| {
+                            if v.get("type").is_some() {
+                                v
+                            } else {
+                                json!({"type":"text","text":v.to_string()})
+                            }
+                        })
+                        .collect();
+                    json!({"content":content,"isError":!r.ok})
+                })
         }
         _ => Err(error("unsupported MCP method")),
     }
@@ -294,6 +323,7 @@ pub(crate) struct TestClient {
     token: String,
     gate: Arc<Mutex<ScopedMcpGate>>,
     cancel: CancellationToken,
+    tools_cancel: CancellationToken,
 }
 
 #[cfg(test)]
@@ -334,7 +364,8 @@ impl TestClient {
                         &self.token,
                         &self.session,
                         &self.gate,
-                        &self.cancel
+                        &self.cancel,
+                        &self.tools_cancel
                     )
                 )?;
                 reply

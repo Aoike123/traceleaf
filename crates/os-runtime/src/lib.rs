@@ -191,20 +191,10 @@ fn error(message: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Internal(message.to_string())
 }
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    os_core::time::now_ms()
 }
 fn id(kind: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    format!(
-        "{kind}-{:x}-{:x}-{:x}",
-        now_ms(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
+    os_core::id::next_id(kind)
 }
 #[cfg(test)]
 mod tests;

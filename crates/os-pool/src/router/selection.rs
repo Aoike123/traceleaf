@@ -2,7 +2,8 @@
 
 use super::{EndpointState, MAX_SELECTION_ATTEMPTS, ManagedPoolRouter, sticky_key};
 use crate::{
-    EndpointOutcome, PoolAcquireRequest, PoolError, PoolLease, PoolRouter, RoutingStrategy,
+    CliAuthMode, EndpointKind, EndpointOutcome, PoolAcquireRequest, PoolError, PoolLease,
+    PoolRouter, RoutingStrategy,
     util::{lock, now_ms},
 };
 use async_trait::async_trait;
@@ -10,11 +11,14 @@ use std::{
     cmp::Ordering,
     sync::{Arc, atomic::Ordering as AtomicOrdering},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 impl ManagedPoolRouter {
-    fn select_endpoint(&self, req: &PoolAcquireRequest) -> Option<(String, Arc<Semaphore>)> {
+    fn select_endpoint(
+        &self,
+        req: &PoolAcquireRequest,
+    ) -> Option<(String, Arc<Semaphore>, watch::Receiver<u32>)> {
         let now = now_ms();
         let mut endpoints = lock(&self.inner.endpoints);
         for state in endpoints.iter_mut() {
@@ -34,7 +38,10 @@ impl ManagedPoolRouter {
         let with_capacity = candidates
             .iter()
             .copied()
-            .filter(|index| endpoints[*index].semaphore.available_permits() > 0)
+            .filter(|index| {
+                let state = &endpoints[*index];
+                state.semaphore.available_permits() >= *state.permits_per_acquire.borrow() as usize
+            })
             .collect::<Vec<_>>();
         let capacity_candidates = if with_capacity.is_empty() {
             &candidates
@@ -75,8 +82,8 @@ impl ManagedPoolRouter {
             }
         };
 
-        let endpoint_id = endpoints[chosen].endpoint.id.clone();
-        let semaphore = endpoints[chosen].semaphore.clone();
+        let state = &endpoints[chosen];
+        let endpoint_id = state.endpoint.id.clone();
 
         if matches!(&req.strategy, RoutingStrategy::StickyPriority) {
             if let Some(thread_id) = req.thread_id.as_deref() {
@@ -85,7 +92,11 @@ impl ManagedPoolRouter {
             }
         }
 
-        Some((endpoint_id, semaphore))
+        Some((
+            endpoint_id,
+            state.semaphore.clone(),
+            state.permits_per_acquire.subscribe(),
+        ))
     }
 
     fn choose_weighted(
@@ -203,14 +214,18 @@ impl ManagedPoolRouter {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()));
             }
 
-            let Some((endpoint_id, semaphore)) = self.select_endpoint(&req) else {
+            let Some((endpoint_id, semaphore, mut permits_per_acquire)) =
+                self.select_endpoint(&req)
+            else {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id.clone()));
             };
 
+            let required = *permits_per_acquire.borrow_and_update();
             let acquired = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(PoolError::Cancelled),
-                acquired = Arc::clone(&semaphore).acquire_owned() => acquired
+                _ = permits_per_acquire.changed() => continue,
+                acquired = Arc::clone(&semaphore).acquire_many_owned(required) => acquired
             };
             let permit = match acquired {
                 Ok(permit) => permit,
@@ -218,31 +233,43 @@ impl ManagedPoolRouter {
                 Err(_) => continue,
             };
 
-            // The endpoint may have cooled down / been disabled while we were
-            // waiting for a concurrency slot. Revalidate before handing out a
-            // lease, and release the permit immediately on failure.
-            let endpoint = {
+            // Revalidate eligibility and capacity after the wait, including any
+            // changes made before the resize notification reached this request.
+            let lease = {
                 let now = now_ms();
                 let mut endpoints = lock(&self.inner.endpoints);
                 for state in endpoints.iter_mut() {
                     state.refresh(now);
                 }
                 endpoints
-                    .iter()
-                    .find(|state| state.endpoint.id.as_str() == endpoint_id.as_str())
-                    .filter(|state| state.is_available(&req, now))
-                    .map(|state| state.endpoint.clone())
+                    .iter_mut()
+                    .find(|state| state.endpoint.id == endpoint_id)
+                    .filter(|state| {
+                        Arc::ptr_eq(&state.semaphore, &semaphore) && state.is_available(&req, now)
+                    })
+                    .and_then(|state| {
+                        state
+                            .accept_permit(permit)
+                            .map(|permit| (state.endpoint.clone(), permit))
+                    })
             };
 
-            let Some(endpoint) = endpoint else {
-                drop(permit);
+            let Some((endpoint, permit)) = lease else {
                 continue;
             };
 
             // An ambiguous outcome may have arrived while this task waited.
             check_breaker()?;
 
+            let uses_host_auth = matches!(
+                &endpoint.endpoint_kind,
+                EndpointKind::CliDriver {
+                    auth_mode: CliAuthMode::HostAuth,
+                    ..
+                }
+            );
             let secret = match &self.inner.vault {
+                Some(_) if uses_host_auth && endpoint.credential_ref.trim().is_empty() => None,
                 Some(vault) => {
                     let secret = vault
                         .resolve(&endpoint.credential_ref)

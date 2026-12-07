@@ -1,15 +1,14 @@
 //! Role/studio routing and fallback chains backed by `role_routes`.
 //!
-//! `primary_track_json` stores the primary pool id as a JSON string and
-//! `fallback_chain_json` stores an ordered JSON array of pool ids. Readers also
-//! accept object forms such as `{ "pool_id": "..." }` for forward
-//! compatibility.
+//! A pool-only route uses `{ "pool_id": "..." }` in `primary_track_json`.
+//! Full execution tracks share that field. The fallback chain stores an
+//! ordered JSON array of pool ids.
 
 use std::collections::HashSet;
 
 use os_core::OsError;
 use os_db::OsDb;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::RoleRoute;
 
@@ -19,7 +18,15 @@ INSERT INTO role_routes
 VALUES
     (?1, ?2, ?3, ?4, ?5)
 ON CONFLICT(role_id, studio_id) DO UPDATE SET
-    primary_track_json = excluded.primary_track_json,
+    -- A pool-only edit can retain the track settings for the same pool.
+    primary_track_json = CASE
+        WHEN NOT json_valid(role_routes.primary_track_json) THEN excluded.primary_track_json
+        WHEN json_extract(role_routes.primary_track_json, '$.track') IN ('native', 'external_cli')
+         AND json_extract(role_routes.primary_track_json, '$.pool_id') =
+             json_extract(excluded.primary_track_json, '$.pool_id')
+        THEN role_routes.primary_track_json
+        ELSE excluded.primary_track_json
+    END,
     fallback_chain_json = excluded.fallback_chain_json,
     updated_at_ms = excluded.updated_at_ms
 "#;
@@ -45,8 +52,7 @@ impl SqliteRoleRouteTable {
     pub fn upsert(&self, route: &RoleRoute) -> Result<(), OsError> {
         validate_route(route)?;
 
-        let primary_track_json = serde_json::to_string(&route.primary_pool_id)
-            .map_err(|error| OsError::InvalidArgument(format!("ROLE_ROUTE_PRIMARY: {error}")))?;
+        let primary_track_json = json!({"pool_id": route.primary_pool_id}).to_string();
         let fallback_chain_json = serde_json::to_string(&route.fallback_pool_ids)
             .map_err(|error| OsError::InvalidArgument(format!("ROLE_ROUTE_FALLBACK: {error}")))?;
         let updated_at_ms = crate::util::now_ms();

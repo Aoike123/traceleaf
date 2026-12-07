@@ -1,6 +1,4 @@
 use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use os_core::OsError;
 use os_db::OsDb;
@@ -10,26 +8,11 @@ use super::*;
 
 mod playbooks_and_mcn;
 
-unsafe fn clone_raw(_: *const ()) -> RawWaker {
-    RawWaker::new(std::ptr::null(), &VTABLE)
-}
-unsafe fn wake_raw(_: *const ()) {}
-unsafe fn wake_by_ref_raw(_: *const ()) {}
-unsafe fn drop_raw(_: *const ()) {}
-
-static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
-
 fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut context = Context::from_waker(&waker);
-    let mut future = pin!(future);
-
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("Tokio test runtime")
+        .block_on(future)
 }
 
 fn test_db() -> OsDb {
@@ -192,6 +175,15 @@ fn lease_conflict_expiry_takeover_heartbeat_and_release_all() {
     block_on(manager.release("lease:default", "thread-a")).expect("release default");
 }
 
+#[test]
+fn lease_keys_are_workspace_scoped_and_safe_to_scope_twice() {
+    let key = scoped_lease_key("code", "ws-1", "file:notes.txt");
+    assert_eq!(key, "code:ws-1:file:notes.txt");
+    assert_eq!(scoped_lease_key("code", "ws-1", &key), key);
+    assert_ne!(scoped_lease_key("code", "ws-2", "file:notes.txt"), key);
+    assert_ne!(scoped_lease_key("video", "ws-1", "file:notes.txt"), key);
+}
+
 fn attention_item(
     id: &str,
     kind: AttentionKind,
@@ -290,6 +282,29 @@ fn attention_queue_priority_order_all_kinds_and_atomic_resolution() {
         block_on(queue.resolve("missing", json!({}))),
         Err(OsError::NotFound(_))
     ));
+
+    assert!(matches!(
+        resolve_attention_and_apply(&db, "d", json!({"decision":"approved"})),
+        Err(OsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        resolve_attention_and_apply(&db, "d", json!({"approved":false})),
+        Err(OsError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        db.attention_item("d").unwrap().unwrap().status,
+        ATTENTION_STATUS_PENDING
+    );
+
+    let mut alert = attention_item("job-alert", AttentionKind::AmbiguousAlert, 1, 500);
+    alert.payload_json = json!({"job_id":"job-1"});
+    block_on(queue.enqueue(alert)).unwrap();
+    let resolution = json!({"decision":"confirmed_not_billed"});
+    let (item, job) = resolve_attention_and_apply(&db, "job-alert", resolution.clone()).unwrap();
+    assert_eq!(item.status, ATTENTION_STATUS_RESOLVED);
+    assert_eq!(job.as_deref(), Some("job-1"));
+    let (_, retry_job) = resolve_attention_and_apply(&db, "job-alert", resolution).unwrap();
+    assert_eq!(retry_job, None);
 }
 
 fn make_steps(count: usize) -> Vec<WorkflowStep> {
@@ -362,7 +377,27 @@ fn role_routes_round_trip_fallback_chain_and_delete() {
             Ok(value)
         })
         .expect("read primary track json");
-    assert_eq!(primary_json, "\"pool-primary\"");
+    assert_eq!(
+        serde_json::from_str::<Value>(&primary_json).unwrap(),
+        json!({"pool_id": "pool-primary"})
+    );
+
+    let mut stored = db.role_route("coder", "studio-code").unwrap().unwrap();
+    stored.primary_track_json = json!({
+        "track": "native", "pool_id": "pool-primary", "model": "test-model", "reasoning_effort": null
+    }).to_string();
+    db.save_role_route(&stored).unwrap();
+    let mut updated = routes.get("coder", "studio-code").unwrap().unwrap();
+    assert_eq!(updated.primary_pool_id, "pool-primary");
+    updated.fallback_pool_ids.push("pool-extra".into());
+    routes.upsert(&updated).unwrap();
+    assert_eq!(
+        db.role_route("coder", "studio-code")
+            .unwrap()
+            .unwrap()
+            .primary_track_json,
+        stored.primary_track_json
+    );
 
     let reviewer = RoleRoute {
         role_id: "reviewer".to_string(),

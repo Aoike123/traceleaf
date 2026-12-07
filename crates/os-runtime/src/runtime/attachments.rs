@@ -1,6 +1,7 @@
 //! Read attachment bytes through the workspace path guard before encoding them.
 
 use crate::{CanonicalMessage, RuntimeError, TurnInput, error, wire::ImageInput};
+use os_core::path_guard::open_workspace_file;
 use std::path::Path;
 
 pub(super) async fn user_message(
@@ -10,10 +11,10 @@ pub(super) async fn user_message(
 ) -> Result<CanonicalMessage, RuntimeError> {
     let mut images = vec![];
     for path in input.image_paths {
-        let file = studio_code::path_guard::open_workspace_file(root, &path)
+        let file = open_workspace_file(root, &path)
             .or_else(|e| {
                 if prepared != root && Path::new(&path).is_absolute() {
-                    studio_code::path_guard::open_workspace_file(prepared, &path)
+                    open_workspace_file(prepared, &path)
                 } else {
                     Err(e)
                 }
@@ -36,28 +37,11 @@ pub(super) async fn user_message(
         };
         images.push(ImageInput {
             mime: mime.into(),
-            base64: base64(&bytes),
+            base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
         });
     }
     Ok(CanonicalMessage::User {
         text: input.text,
         images,
     })
-}
-fn base64(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for b in bytes.chunks(3) {
-        let v = (u32::from(b[0]) << 16)
-            | (u32::from(*b.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*b.get(2).unwrap_or(&0));
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            out.push(if i > b.len() {
-                '='
-            } else {
-                ABC[((v >> shift) & 63) as usize] as char
-            });
-        }
-    }
-    out
 }

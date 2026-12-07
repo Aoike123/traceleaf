@@ -231,6 +231,7 @@ record! {
     workspace_id: String,
     studio_id: String,
     method_id: Option<String>,
+    method_version: Option<i64>,
     active_phase: Option<String>,
     high_water_phase: Option<String>,
     state_json: String,
@@ -369,4 +370,17 @@ record! {
     ctr: Option<f64>,
     engagement_rate: Option<f64>,
     recorded_at: i64,
+}
+
+record! {
+    PlaybookRun, playbook_runs,
+    id: String,
+    workspace_id: String,
+    method_id: String,
+    version: i64,
+    step_id: String,
+    worktree_id: Option<String>,
+    instruction: Option<String>,
+    scope_json: Option<String>,
+    run_override_json: Option<String>,
 }

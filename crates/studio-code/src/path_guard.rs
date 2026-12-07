@@ -11,38 +11,23 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::{CodeError, CodeResult};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
     GetFileInformationByHandle,
 };
 
-/// Use ordinary drive and UNC spellings for path comparisons and Git for Windows.
-fn plain_path(path: &Path) -> Cow<'_, Path> {
-    #[cfg(windows)]
-    {
-        use std::ffi::OsString;
-        use std::path::Prefix;
+pub use os_core::path_guard::{is_within, normalize_lexical};
 
-        let mut parts = path.components();
-        if let Some(Component::Prefix(prefix)) = parts.next() {
-            let mut plain = match prefix.kind() {
-                Prefix::VerbatimDisk(drive) if parts.as_path().has_root() => {
-                    OsString::from(format!("{}:", char::from(drive)))
-                }
-                Prefix::VerbatimUNC(server, share) => {
-                    let mut unc = OsString::from(r"\\");
-                    unc.push(server);
-                    unc.push(r"\");
-                    unc.push(share);
-                    unc
-                }
-                _ => return Cow::Borrowed(path),
-            };
-            plain.push(parts.as_path());
-            return Cow::Owned(PathBuf::from(plain));
-        }
+fn map_core_path_err(err: os_core::OsError) -> CodeError {
+    match err {
+        os_core::OsError::NotFound(msg) => CodeError::NotFound(msg),
+        os_core::OsError::Storage(msg) => CodeError::Io(msg),
+        other => CodeError::PathViolation(other.to_string()),
     }
-    Cow::Borrowed(path)
+}
+
+fn plain_path(path: &Path) -> Cow<'_, Path> {
+    os_core::path_guard::plain_path(path)
 }
 
 pub(crate) fn local_path(path: &Path) -> CodeResult<Cow<'_, Path>> {
@@ -56,41 +41,6 @@ pub(crate) fn local_path(path: &Path) -> CodeResult<Cow<'_, Path>> {
         ));
     }
     Ok(path)
-}
-
-fn canonical_local_path(path: &Path) -> CodeResult<PathBuf> {
-    let real = fs::canonicalize(path)
-        .map_err(|e| CodeError::Io(format!("cannot canonicalize {}: {e}", path.display())))?;
-    Ok(local_path(&real)?.into_owned())
-}
-
-/// Normalizes a path **lexically** (no filesystem access): collapses `.`, resolves
-/// `..` against the accumulated prefix, and drops redundant separators.
-///
-/// A leading `..` that cannot be absorbed is *kept* so the containment check can
-/// reject it rather than silently treating the path as root-relative.
-pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in plain_path(path).components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let can_pop = out
-                    .components()
-                    .next_back()
-                    .is_some_and(|c| matches!(c, Component::Normal(_)));
-                if can_pop {
-                    out.pop();
-                } else {
-                    out.push(Component::ParentDir.as_os_str());
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
 }
 
 /// True when `raw` contains a NUL byte or starts with a UNC / network prefix.
@@ -110,51 +60,11 @@ pub fn has_parent_dir_segment(raw: &str) -> bool {
 /// Mirrors `resolveRealRoot` in the Node worker: rejects empty / NUL / UNC roots and
 /// requires the directory to exist before resolving symlinks.
 pub fn resolve_real_root(root: &Path) -> CodeResult<PathBuf> {
-    let root = local_path(root)?;
-    if root.to_string_lossy().trim().is_empty() {
-        return Err(CodeError::PathViolation("invalid root: empty path".into()));
-    }
-    if !root.exists() {
-        return Err(CodeError::NotFound(format!(
-            "workspace base does not exist: {}",
-            root.display()
-        )));
-    }
-    reject_links(&std::path::absolute(&root)?)?;
-    let real = canonical_local_path(&root)?;
-    if !real.is_dir() {
-        return Err(CodeError::PathViolation(
-            "workspace root must be a directory".into(),
-        ));
-    }
-    Ok(real)
-}
-
-/// Containment test used for both lexical and realpath-resolved candidates.
-///
-/// `rel == ""` means the candidate *is* the root, which counts as inside.
-pub fn is_within(root: &Path, candidate: &Path) -> bool {
-    let candidate = plain_path(candidate);
-    let rel = candidate.strip_prefix(plain_path(root));
-    match rel {
-        Ok(rel) => {
-            if rel.as_os_str().is_empty() {
-                return true;
-            }
-            !rel.components().any(|c| matches!(c, Component::ParentDir)) && !rel.is_absolute()
-        }
-        Err(_) => false,
-    }
+    os_core::path_guard::resolve_real_root(root).map_err(map_core_path_err)
 }
 
 pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    meta.is_symlink()
+    os_core::path_guard::is_reparse_or_symlink(meta)
 }
 
 pub(crate) fn reject_links(path: &Path) -> CodeResult<()> {

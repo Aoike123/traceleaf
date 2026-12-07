@@ -1,6 +1,6 @@
 /**
  * Video Studio native bridge helpers: Auto-QA probing, legacy library scan/import,
- * and Remotion export queue control via `video_call_tool`.
+ * and Remotion export queue control via `studio_call_tool`.
  */
 import type { LegacyInventory, QaGateReport, RenderJob } from '../../contracts/os.ts';
 import {
@@ -94,8 +94,8 @@ async function callVideoTool<T>(
   args: Record<string, unknown>,
 ) {
   const result = await invokeKernel<{ ok: boolean; content: (T & { error?: string })[] }>(
-    'video_call_tool',
-    { ctx, call: { call_id: crypto.randomUUID(), name, arguments: args } },
+    'studio_call_tool',
+    { studioId: 'video', ctx, call: { call_id: crypto.randomUUID(), name, arguments: args } },
     () => {
       throw new Error('视频内核已断开');
     },

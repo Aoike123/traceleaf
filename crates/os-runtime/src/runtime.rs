@@ -1,10 +1,13 @@
-//! Serialize turns per thread and retain shared history nodes across forks.
+//! Serialize turns per thread and keep the selected conversation branch in OsDb.
 
 mod attachments;
+mod persistence;
 use attachments::user_message;
 
 use crate::redaction::Redactor;
 use crate::{cli_orchestrator::CliOrchestrator, native_loop::NativeLoopDriver, *};
+use futures_util::FutureExt;
+use os_core::path_guard::{is_within, resolve_real_root};
 use os_db::OsDb;
 use os_studio_sdk::{PrepareWorkspaceReq, StudioPlugin, StudioSessionCtx, ToolCall, ToolResult};
 use os_telemetry::{CallPurpose, CostSource, TelemetryStore};
@@ -19,9 +22,11 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub struct RuntimeConfig {
-    /// Workspace IDs resolve to host-selected studio working directories.
+    /// Fallback roots for workspaces not yet registered in OsDb.
     pub workspaces: HashMap<String, PathBuf>,
     pub studios: HashMap<String, Arc<dyn StudioPlugin>>,
+    /// Frame drivers for external CLI sessions, initially the four built-in protocols.
+    pub cli_drivers: cli_orchestrator::CliDriverRegistry,
     /// Optional narrowing of the plugin's role-aware list_tools result.
     pub role_tools: HashMap<(String, String), HashSet<String>>,
     pub delegation_resolver: Option<Arc<dyn DelegationResolver>>,
@@ -53,24 +58,18 @@ impl WorkspaceBinding {
                 })
                 .await
                 .map_err(error)?;
-            let project =
-                studio_code::path_guard::resolve_real_root(&self.project).map_err(error)?;
-            let cwd =
-                studio_code::path_guard::resolve_real_root(&handle.effective_cwd).map_err(error)?;
-            if cwd.starts_with(&project) || project.starts_with(&cwd) {
+            let project = resolve_real_root(&self.project).map_err(error)?;
+            let cwd = resolve_real_root(&handle.effective_cwd).map_err(error)?;
+            if is_within(&project, &cwd) || is_within(&cwd, &project) {
                 return Err(error("prepared worktree overlaps the project"));
             }
             *slot = Some(handle);
         }
-        ctx.root_path =
-            studio_code::path_guard::resolve_real_root(&slot.as_ref().unwrap().effective_cwd)
-                .map_err(error)?;
+        ctx.root_path = resolve_real_root(&slot.as_ref().unwrap().effective_cwd).map_err(error)?;
         Ok(())
     }
-    pub(crate) async fn tool_returned(&self, call: &ToolCall) {
-        if call.name == "code_worktree" && call.arguments["action"] == "release" {
-            self.handle.lock().await.take();
-        }
+    pub(crate) async fn tool_returned(&self) {
+        self.handle.lock().await.take();
     }
 }
 
@@ -82,7 +81,7 @@ pub(crate) struct Turn {
     pub parent: Option<String>,
     pub events: broadcast::Sender<RuntimeEvent>,
     pub cancel: CancellationToken,
-    pub steers: mpsc::UnboundedReceiver<SteerMessage>,
+    pub steers: mpsc::Receiver<SteerMessage>,
     pub allowlist: Option<HashSet<String>>,
     pub system_prompt: String,
     pub skills_sop: String,
@@ -197,11 +196,34 @@ impl Turn {
         });
     }
 }
-type Job = (String, TurnInput);
+const MAX_QUEUED_TURNS: usize = 64;
+struct Job {
+    id: String,
+    user_node_id: String,
+    input: TurnInput,
+}
+impl Job {
+    fn new(input: TurnInput) -> Self {
+        Self {
+            id: id("turn"),
+            user_node_id: id("node"),
+            input,
+        }
+    }
+    fn user_node(&self) -> Node {
+        Node {
+            id: self.user_node_id.clone(),
+            messages: vec![CanonicalMessage::User {
+                text: self.input.text.clone(),
+                images: vec![],
+            }],
+        }
+    }
+}
 struct Active {
     turn_id: String,
     cancel: CancellationToken,
-    steer: mpsc::UnboundedSender<SteerMessage>,
+    steer: mpsc::Sender<SteerMessage>,
 }
 struct Node {
     id: String,
@@ -213,13 +235,14 @@ struct Work {
     track: ExecutionTrack,
     history: CanonicalTranscript,
     parent_node_id: Option<String>,
+    user_node_index: usize,
     depth: u8,
 }
 struct Thread {
     workspace: Option<WorkspaceBinding>,
     spec: CreateThreadSpec,
     depth: u8,
-    nodes: Vec<Arc<Node>>,
+    nodes: Vec<Node>,
     queue: VecDeque<Job>,
     active: Option<Active>,
     failures: HashMap<String, String>,
@@ -227,13 +250,12 @@ struct Thread {
     turn_statuses: HashMap<String, TurnFinishStatus>,
 }
 impl Thread {
-    fn leaf(&self) -> Option<String> {
-        self.nodes.last().map(|n| n.id.clone())
+    fn leaf(&self) -> Option<&str> {
+        self.nodes.last().map(|n| n.id.as_str())
     }
-    fn history(&self) -> CanonicalTranscript {
+    fn history(&self, nodes: usize) -> CanonicalTranscript {
         CanonicalTranscript {
-            messages: self
-                .nodes
+            messages: self.nodes[..nodes]
                 .iter()
                 .flat_map(|node| node.messages.iter().cloned())
                 .collect(),
@@ -297,7 +319,7 @@ impl AgentRuntimeImpl {
         self.inner.events.subscribe()
     }
     pub fn transcript(&self, id: &str) -> Result<CanonicalTranscript, RuntimeError> {
-        self.with_thread(id, |t| Ok(t.history()))
+        self.with_thread(id, |t| Ok(t.history(t.nodes.len())))
     }
     pub fn turn_error(&self, id: &str, turn: &str) -> Result<Option<String>, RuntimeError> {
         self.with_thread(id, |t| Ok(t.failures.get(turn).cloned()))
@@ -306,17 +328,15 @@ impl AgentRuntimeImpl {
         WeakRuntimeHandle(Arc::downgrade(&self.inner))
     }
     pub(crate) fn thread_snapshot(&self, id: &str) -> Result<ThreadSnapshot, RuntimeError> {
-        let threads = self.inner.threads.lock().unwrap();
-        let t = threads
-            .get(id)
-            .ok_or_else(|| RuntimeError::ThreadNotFound(id.into()))?;
-        Ok(ThreadSnapshot {
-            parent_thread_id: t.spec.parent_thread_id.clone(),
-            depth: t.depth,
-            active_turn_id: t.active.as_ref().map(|a| a.turn_id.clone()),
-            queued_turn_ids: t.queue.iter().map(|(tid, _)| tid.clone()).collect(),
-            last_turn: t.last_turn.clone(),
-            turn_statuses: t.turn_statuses.clone(),
+        self.with_thread(id, |t| {
+            Ok(ThreadSnapshot {
+                parent_thread_id: t.spec.parent_thread_id.clone(),
+                depth: t.depth,
+                active_turn_id: t.active.as_ref().map(|a| a.turn_id.clone()),
+                queued_turn_ids: t.queue.iter().map(|job| job.id.clone()).collect(),
+                last_turn: t.last_turn.clone(),
+                turn_statuses: t.turn_statuses.clone(),
+            })
         })
     }
     fn with_thread<R>(
@@ -325,23 +345,25 @@ impl AgentRuntimeImpl {
         f: impl FnOnce(&mut Thread) -> Result<R, RuntimeError>,
     ) -> Result<R, RuntimeError> {
         let mut threads = self.inner.threads.lock().unwrap();
-        f(threads
-            .get_mut(id)
-            .ok_or_else(|| RuntimeError::ThreadNotFound(id.into()))?)
+        let thread = match threads.entry(id.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(persistence::hydrate(&self.inner.db, id)?)
+            }
+        };
+        f(thread)
     }
-    fn add(
-        &self,
-        spec: CreateThreadSpec,
-        nodes: Vec<Arc<Node>>,
-    ) -> Result<ThreadHandle, RuntimeError> {
-        if !self
-            .inner
-            .config
-            .workspaces
-            .contains_key(&spec.workspace_id)
-        {
-            return Err(error("unknown workspace"));
-        }
+    fn workspace_root(&self, workspace_id: &str) -> Result<PathBuf, RuntimeError> {
+        self.inner
+            .db
+            .workspace(workspace_id)
+            .map_err(error)?
+            .map(|w| PathBuf::from(w.root_path))
+            .or_else(|| self.inner.config.workspaces.get(workspace_id).cloned())
+            .ok_or_else(|| error(format!("unknown workspace {workspace_id}")))
+    }
+    fn add(&self, spec: CreateThreadSpec) -> Result<ThreadHandle, RuntimeError> {
+        let root = self.workspace_root(&spec.workspace_id)?;
         if !self
             .inner
             .config
@@ -354,10 +376,9 @@ impl AgentRuntimeImpl {
         let tid = id("thread");
         let handle = ThreadHandle {
             thread_id: tid.clone(),
-            active_leaf_id: nodes.last().map(|n| n.id.clone()),
+            active_leaf_id: None,
             track: spec.track.clone(),
         };
-        let root = &self.inner.config.workspaces[&spec.workspace_id];
         let track_json = serde_json::to_string(&spec.track).map_err(error)?;
         let at = now_ms();
         self.inner.db.with_conn(|conn| {
@@ -371,34 +392,14 @@ impl AgentRuntimeImpl {
             tx.commit()?;
             Ok(())
         }).map_err(error)?;
-        let mut threads = self.inner.threads.lock().unwrap();
-        let depth = spec
-            .parent_thread_id
-            .as_deref()
-            .and_then(|pid| threads.get(pid).map(|p| p.depth.saturating_add(1)))
-            .unwrap_or(0);
-        threads.insert(
-            tid,
-            Thread {
-                workspace: (spec.studio_id == "code").then(|| WorkspaceBinding {
-                    project: root.clone(),
-                    handle: Default::default(),
-                }),
-                spec,
-                depth,
-                nodes,
-                queue: Default::default(),
-                active: None,
-                failures: Default::default(),
-                last_turn: None,
-                turn_statuses: Default::default(),
-            },
-        );
         Ok(handle)
     }
-    fn take_job(&self, tid: &str, t: &mut Thread) -> Option<Work> {
-        let (id, input) = t.queue.pop_front()?;
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn start_job(&self, tid: &str, t: &mut Thread, job: Job) -> Work {
+        // The outstanding user nodes form the tail of the active ancestry, in queue order.
+        let user_node_index = t.nodes.len() - t.queue.len() - 1;
+        debug_assert_eq!(t.nodes[user_node_index].id, job.user_node_id);
+        let Job { id, input, .. } = job;
+        let (tx, rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
         t.active = Some(Active {
             turn_id: id.clone(),
@@ -410,7 +411,7 @@ impl AgentRuntimeImpl {
         let ctx = StudioSessionCtx {
             studio_id: spec.studio_id.clone(),
             workspace_id: spec.workspace_id.clone(),
-            root_path: cfg.workspaces[&spec.workspace_id].clone(),
+            root_path: PathBuf::new(), // Resolved from the workspace catalog at execution time.
             thread_id: tid.into(),
             role_id: spec.role_id.clone(),
             focus_json: input.focus_json.clone(),
@@ -428,7 +429,7 @@ impl AgentRuntimeImpl {
                 set
             });
         let turn = Turn {
-            workspace: t.workspace.clone(),
+            workspace: None,
             redactor: Redactor(cfg.redaction_secrets.clone()),
             ctx,
             id,
@@ -441,29 +442,146 @@ impl AgentRuntimeImpl {
             skills_sop: cfg.skills_sop.clone(),
             subagents: cfg.subagents.clone(),
         };
-        Some(Work {
+        Work {
             turn,
             input,
             track: spec.track.clone(),
-            history: t.history(),
-            parent_node_id: t.leaf(),
+            history: t.history(user_node_index + 1),
+            parent_node_id: user_node_index
+                .checked_sub(1)
+                .map(|i| t.nodes[i].id.clone()),
+            user_node_index,
             depth: t.depth,
-        })
+        }
     }
-    fn enqueue(&self, tid: &str, input: TurnInput) -> Result<String, RuntimeError> {
+    fn enqueue(&self, tid: &str, mut input: TurnInput) -> Result<String, RuntimeError> {
         self.with_thread(tid, |t| {
-            let job = id("turn");
-            t.queue.push_back((job.clone(), input));
-            if t.active.is_none() {
-                let work = self.take_job(tid, t).unwrap();
+            if t.queue.len() >= MAX_QUEUED_TURNS {
+                return Err(error("thread turn queue is full"));
+            }
+            let runner = t
+                .active
+                .is_none()
+                .then(tokio::runtime::Handle::try_current)
+                .transpose()
+                .map_err(error)?;
+            let redactor = Redactor(self.inner.config.redaction_secrets.clone());
+            input.text = redactor.text(&input.text);
+            let job = Job::new(input);
+            let turn_id = job.id.clone();
+            persistence::admit(&self.inner.db, tid, t.leaf(), &job, &redactor)?;
+            t.nodes.push(job.user_node());
+            if let Some(runner) = runner {
+                let work = self.start_job(tid, t, job);
                 let rt = self.clone();
-                tokio::spawn(async move {
+                runner.spawn(async move {
                     rt.worker(work).await;
                 });
+            } else {
+                t.queue.push_back(job);
             }
-            Ok(job)
+            Ok(turn_id)
         })
     }
+    async fn execute(
+        &self,
+        turn: &mut Turn,
+        input: TurnInput,
+        track: &ExecutionTrack,
+        history: &mut CanonicalTranscript,
+        depth: u8,
+    ) -> Result<(), RuntimeError> {
+        let cfg = &self.inner.config;
+        let base = cfg
+            .studios
+            .get(&turn.ctx.studio_id)
+            .ok_or_else(|| error(format!("unknown studio {}", turn.ctx.studio_id)))?;
+        let project = self.workspace_root(&turn.ctx.workspace_id)?;
+        turn.ctx.root_path = project.clone();
+        if base.manifest().concurrency_mode == os_studio_sdk::ConcurrencyMode::GitWorktree {
+            turn.workspace = self.with_thread(&turn.ctx.thread_id, |t| {
+                if t.workspace.as_ref().is_none_or(|b| b.project != project) {
+                    t.workspace = Some(WorkspaceBinding {
+                        project: project.clone(),
+                        handle: Default::default(),
+                    });
+                }
+                Ok(t.workspace.clone())
+            })?;
+        }
+        let studio: Arc<dyn StudioPlugin> = match &cfg.delegation_resolver {
+            Some(resolver)
+                if depth < cfg.delegation_policy.max_depth
+                    && cfg.delegation_policy.role_allowed(&turn.ctx.role_id) =>
+            {
+                Arc::new(crate::delegation::OrchestratedStudioPlugin::new(
+                    base.clone(),
+                    self.weak(),
+                    resolver.clone(),
+                    cfg.delegation_policy.clone(),
+                    depth,
+                ))
+            }
+            _ => base.clone(),
+        };
+        if let Some(binding) = &turn.workspace {
+            let defs =
+                native_loop::interruptible(&turn.cancel, studio.list_tools(&turn.ctx)).await?;
+            if defs.iter().any(|t| t.is_write && turn.allowed(&t.name)) {
+                native_loop::interruptible(&turn.cancel, binding.bind(&mut turn.ctx, &*studio))
+                    .await?;
+            }
+        }
+        let mut msg = native_loop::interruptible(
+            &turn.cancel,
+            user_message(&project, &turn.ctx.root_path, input),
+        )
+        .await?;
+        turn.redactor.message(&mut msg);
+        *history.messages.last_mut().expect("admitted user message") = msg;
+        match track {
+            ExecutionTrack::Native {
+                pool_id,
+                model,
+                reasoning_effort,
+            } => {
+                self.inner
+                    .native
+                    .run(
+                        turn,
+                        &*studio,
+                        &self.inner.cli.leases,
+                        history,
+                        pool_id,
+                        model,
+                        reasoning_effort.as_deref(),
+                    )
+                    .await
+            }
+            ExecutionTrack::ExternalCli {
+                backend,
+                pool_id,
+                model,
+                reasoning_effort,
+            } => {
+                self.inner
+                    .cli
+                    .run(
+                        turn,
+                        studio,
+                        &cfg.cli_drivers,
+                        history,
+                        &*self.inner.native.telemetry,
+                        backend,
+                        pool_id,
+                        model.as_deref(),
+                        reasoning_effort.as_deref(),
+                    )
+                    .await
+            }
+        }
+    }
+
     async fn worker(self, mut work: Work) {
         loop {
             let Work {
@@ -472,101 +590,38 @@ impl AgentRuntimeImpl {
                 track,
                 mut history,
                 parent_node_id,
+                user_node_index,
                 depth,
             } = work;
+            let tid = turn.ctx.thread_id.clone();
             let inherited = history.messages.len();
             turn.emit(RuntimeEvent::TurnStarted {
-                thread_id: turn.ctx.thread_id.clone(),
+                thread_id: tid.clone(),
                 turn_id: turn.id.clone(),
                 parent_node_id,
                 track: track.clone(),
             });
-            let base_studio = self.inner.config.studios[&turn.ctx.studio_id].clone();
-            let studio: Arc<dyn StudioPlugin> = match &self.inner.config.delegation_resolver {
-                Some(resolver)
-                    if depth < self.inner.config.delegation_policy.max_depth
-                        && self
-                            .inner
-                            .config
-                            .delegation_policy
-                            .role_allowed(&turn.ctx.role_id) =>
-                {
-                    Arc::new(crate::delegation::OrchestratedStudioPlugin::new(
-                        base_studio,
-                        self.weak(),
-                        resolver.clone(),
-                        self.inner.config.delegation_policy.clone(),
-                        depth,
-                    ))
-                }
-                _ => base_studio,
-            };
-            let result = async {
-                let project = turn.ctx.root_path.clone();
-                if let Some(binding) = &turn.workspace {
-                    let defs =
-                        native_loop::interruptible(&turn.cancel, studio.list_tools(&turn.ctx))
-                            .await?;
-                    if defs.iter().any(|t| t.is_write && turn.allowed(&t.name)) {
-                        native_loop::interruptible(
-                            &turn.cancel,
-                            binding.bind(&mut turn.ctx, &*studio),
-                        )
-                        .await?;
-                    }
-                }
-                let mut msg = native_loop::interruptible(
-                    &turn.cancel,
-                    user_message(&project, &turn.ctx.root_path, input),
-                )
-                .await?;
-                turn.redactor.message(&mut msg);
-                history.messages.push(msg);
-                match &track {
-                    ExecutionTrack::Native {
-                        pool_id,
-                        model,
-                        reasoning_effort,
-                    } => {
-                        self.inner
-                            .native
-                            .run(
-                                &mut turn,
-                                &*studio,
-                                &self.inner.cli.leases,
-                                &mut history,
-                                pool_id,
-                                model,
-                                reasoning_effort.as_deref(),
-                            )
-                            .await
-                    }
-                    ExecutionTrack::ExternalCli {
-                        backend,
-                        pool_id,
-                        model,
-                        reasoning_effort,
-                    } => {
-                        self.inner
-                            .cli
-                            .run(
-                                &mut turn,
-                                studio.clone(),
-                                &mut history,
-                                &*self.inner.native.telemetry,
-                                backend,
-                                pool_id,
-                                model.as_deref(),
-                                reasoning_effort.as_deref(),
-                            )
-                            .await
-                    }
-                }
+            let result = std::panic::AssertUnwindSafe(self.execute(
+                &mut turn,
+                input,
+                &track,
+                &mut history,
+                depth,
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(error("turn execution panicked")));
+            for msg in &mut history.messages[inherited - 1..] {
+                turn.redactor.message(msg);
             }
-            .await;
-            let tid = turn.ctx.thread_id.clone();
+            let assistant = Node {
+                id: id("node"),
+                messages: history.messages.split_off(inherited),
+            };
+            let user = history.messages.pop().expect("admitted user message");
             let next = self
                 .with_thread(&tid, |t| {
+                    t.active = None;
                     let status = if turn.cancel.is_cancelled() {
                         TurnFinishStatus::Cancelled
                     } else if result.is_err() {
@@ -574,48 +629,66 @@ impl AgentRuntimeImpl {
                     } else {
                         TurnFinishStatus::Completed
                     };
-                    if let Err(e) = result {
-                        t.failures
-                            .insert(turn.id.clone(), turn.redactor.text(&e.to_string()));
-                    }
-                    for message in &mut history.messages[inherited..] {
-                        turn.redactor.message(message);
-                    }
-                    let node_id = id("node");
-                    t.nodes.push(Arc::new(Node {
-                        id: node_id.clone(),
-                        messages: history.messages.split_off(inherited),
-                    }));
-                    // A steer accepted after the last boundary is first in the followup queue.
-                    let late: Vec<_> = std::iter::from_fn(|| turn.steers.try_recv().ok())
+                    let mut finished = persistence::FinishedTurn {
+                        user_node_index,
+                        user,
+                        assistant,
+                        status,
+                        failure: result.err().map(|e| turn.redactor.text(&e.to_string())),
+                    };
+                    // No steer can race this final drain while the thread lock is held.
+                    let steers: Vec<_> = std::iter::from_fn(|| turn.steers.try_recv().ok())
                         .map(|s| s.text)
                         .collect();
-                    if !late.is_empty() && !turn.cancel.is_cancelled() {
-                        t.queue.push_front((
-                            id("turn"),
-                            TurnInput {
-                                text: late.join("\n"),
-                                image_paths: vec![],
-                                focus_json: turn.ctx.focus_json.clone(),
-                            },
-                        ));
-                    }
-                    t.last_turn = Some((turn.id.clone(), status.clone()));
-                    t.turn_statuses.insert(turn.id.clone(), status.clone());
-                    t.active = None;
-                    turn.emit(RuntimeEvent::TurnCompleted {
-                        thread_id: tid.clone(),
-                        turn_id: turn.id.clone(),
-                        node_id,
-                        status,
+                    let mut late = (!steers.is_empty() && !turn.cancel.is_cancelled()).then(|| {
+                        Job::new(TurnInput {
+                            text: turn.redactor.text(&steers.join("\n")),
+                            image_paths: vec![],
+                            focus_json: turn.ctx.focus_json.clone(),
+                        })
                     });
-                    Ok(self.take_job(&tid, t))
+                    let mut saved = finished.persist(&self.inner.db, t, &turn, late.as_ref());
+                    if let Err(e) = saved {
+                        // Report a durable failure if SQLite rejected the full result. Never
+                        // publish a completion pointing at a node that did not commit.
+                        finished.status = TurnFinishStatus::Failed;
+                        finished.failure = Some(turn.redactor.text(&format!("saving turn: {e}")));
+                        finished.assistant.messages.clear();
+                        finished.user = t.nodes[user_node_index].messages[0].clone();
+                        saved = finished.persist(&self.inner.db, t, &turn, late.as_ref());
+                    }
+                    if let Some(reason) = finished.failure {
+                        t.failures
+                            .insert(turn.id.clone(), turn.redactor.text(&reason));
+                    }
+                    t.last_turn = Some((turn.id.clone(), finished.status.clone()));
+                    t.turn_statuses
+                        .insert(turn.id.clone(), finished.status.clone());
+                    if saved.is_ok() {
+                        let node_id = finished.assistant.id.clone();
+                        t.nodes[user_node_index].messages = vec![finished.user];
+                        t.nodes.insert(user_node_index + 1, finished.assistant);
+                        if let Some(job) = &late {
+                            t.nodes.insert(user_node_index + 2, job.user_node());
+                        }
+                        turn.emit(RuntimeEvent::TurnCompleted {
+                            thread_id: tid.clone(),
+                            turn_id: turn.id.clone(),
+                            node_id,
+                            status: finished.status,
+                        });
+                    } else {
+                        late = None;
+                    }
+                    // A late steer runs immediately, even when all 64 queue slots are occupied.
+                    Ok(late
+                        .or_else(|| t.queue.pop_front())
+                        .map(|job| self.start_job(&tid, t, job)))
                 })
                 .expect("thread exists for lifetime of worker");
-            if let Some(job) = next {
-                work = job;
-            } else {
-                break;
+            match next {
+                Some(job) => work = job,
+                None => break,
             }
         }
     }
@@ -623,7 +696,7 @@ impl AgentRuntimeImpl {
 #[async_trait]
 impl AgentRuntime for AgentRuntimeImpl {
     async fn create_thread(&self, spec: CreateThreadSpec) -> Result<ThreadHandle, RuntimeError> {
-        self.add(spec, vec![])
+        self.add(spec)
     }
     async fn fork_thread(
         &self,
@@ -631,19 +704,21 @@ impl AgentRuntime for AgentRuntimeImpl {
         from: &str,
         title: Option<String>,
     ) -> Result<ThreadHandle, RuntimeError> {
-        let (mut spec, nodes) = self.with_thread(tid, |t| {
-            let n = t
-                .nodes
-                .iter()
-                .position(|n| n.id == from)
-                .ok_or_else(|| error("node outside thread history"))?;
-            Ok((t.spec.clone(), t.nodes[..=n].to_vec()))
-        })?;
-        spec.parent_thread_id = Some(tid.into());
-        if let Some(title) = title {
-            spec.title = title;
-        }
-        self.add(spec, nodes)
+        self.with_thread(tid, |t| {
+            if !t.nodes.iter().any(|n| n.id == from) {
+                return Err(error("node outside thread history"));
+            }
+            let child = self
+                .inner
+                .db
+                .fork_thread(tid, from, &id("thread"), title.as_deref(), now_ms())
+                .map_err(error)?;
+            Ok(ThreadHandle {
+                thread_id: child.id,
+                active_leaf_id: child.active_leaf_id,
+                track: t.spec.track.clone(),
+            })
+        })
     }
     async fn send_turn(&self, tid: &str, input: TurnInput) -> Result<String, RuntimeError> {
         self.enqueue(tid, input)
@@ -658,7 +733,7 @@ impl AgentRuntime for AgentRuntimeImpl {
                 .filter(|a| !a.cancel.is_cancelled())
                 .ok_or_else(|| error("thread has no running turn"))?
                 .steer
-                .send(message)
+                .try_send(message)
                 .map_err(error)
         })
     }
@@ -671,15 +746,16 @@ impl AgentRuntime for AgentRuntimeImpl {
         })
     }
     async fn switch_track(&self, tid: &str, next: ExecutionTrack) -> Result<(), RuntimeError> {
-        // Active work owns its track and pool lease. The next queued turn takes the new track.
+        // Active work owns its track. The next queued turn takes the new track.
         self.with_thread(tid, |t| {
             let encoded = serde_json::to_string(&next).map_err(error)?;
             self.inner
                 .db
                 .with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE threads SET track_json=?1, updated_at_ms=?2 WHERE id=?3",
+                    conn.query_row(
+                        "UPDATE threads SET track_json=?1, updated_at_ms=max(updated_at_ms,?2) WHERE id=?3 RETURNING id",
                         (&encoded, now_ms(), tid),
+                        |_| Ok(()),
                     )?;
                     Ok(())
                 })

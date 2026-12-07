@@ -464,7 +464,12 @@ pub(super) fn dispatch(root: &Path, args: &Value) -> Result<Value> {
     let media = opt_string(args, &["media_path", "mediaPath"])?
         .ok_or_else(|| ToolError::Invalid("missing media_path".into()))?;
     let mut opts: QaProbeOptions = serde_json::from_value(args.clone())?;
-    opts.root_path.get_or_insert_with(|| root.into());
+    if opts.root_path.as_ref().is_some_and(|p| p != root) {
+        return Err(ToolError::Invalid(
+            "root_path cannot override session workspace".into(),
+        ));
+    }
+    opts.root_path = Some(root.to_path_buf());
     Ok(serde_json::to_value(probe_qa_metrics(
         Path::new(media),
         &opts,

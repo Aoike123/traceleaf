@@ -3,7 +3,12 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { PathGuardError, resolveSafeWorkspacePath } from './path-guard.ts';
-import type { RenderJobRecord, RenderJobSpec, RenderQueueStats } from './protocol.ts';
+import {
+  RENDER_PROTOCOL_VERSION,
+  type RenderJobRecord,
+  type RenderJobSpec,
+  type RenderQueueStats,
+} from './protocol.ts';
 import {
   defaultRemotionExecutor,
   RenderOutputConflictError,
@@ -12,15 +17,18 @@ import {
 } from './render-queue.ts';
 
 export interface RemotionRunnerRequest {
+  protocol_version: typeof RENDER_PROTOCOL_VERSION;
   job_id?: string;
   workspace_id: string;
   root_path: string;
   output_rel_path: string;
   composition_id?: string;
   deliverable_id?: string;
+  staging_output_path?: string;
 }
 
 export interface RemotionRunnerResult {
+  protocol_version: typeof RENDER_PROTOCOL_VERSION;
   ok: boolean;
   job: RenderJobRecord | null;
   stats?: RenderQueueStats;
@@ -60,14 +68,51 @@ export function parseRunnerRequest(raw: unknown): RemotionRunnerRequest {
     throw new RunnerInputError('request payload must be a JSON object');
   }
   const rec = raw as Record<string, unknown>;
+  if (rec.protocol_version !== RENDER_PROTOCOL_VERSION) {
+    throw new RunnerInputError(
+      `unsupported protocol_version: expected ${RENDER_PROTOCOL_VERSION}, got ${String(rec.protocol_version)}`,
+    );
+  }
   return {
+    protocol_version: RENDER_PROTOCOL_VERSION,
     job_id: optionalNonEmptyString(rec.job_id, 'job_id'),
     workspace_id: requireNonEmptyString(rec.workspace_id, 'workspace_id'),
     root_path: requireNonEmptyString(rec.root_path, 'root_path'),
     output_rel_path: requireNonEmptyString(rec.output_rel_path, 'output_rel_path'),
     composition_id: optionalNonEmptyString(rec.composition_id, 'composition_id'),
     deliverable_id: optionalNonEmptyString(rec.deliverable_id, 'deliverable_id'),
+    staging_output_path: optionalNonEmptyString(rec.staging_output_path, 'staging_output_path'),
   };
+}
+
+/**
+ * Prepares a host-owned staging file outside the workspace. The Rust bridge
+ * owns publication to the final output and removes this file on failure.
+ */
+function prepareStagingOutput(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (!path.isAbsolute(raw)) {
+    throw new RunnerInputError('staging_output_path must be an absolute path');
+  }
+  const abs = path.resolve(raw);
+  const parent = path.dirname(abs);
+  const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
+  if (parentStat?.isSymbolicLink()) {
+    throw new RunnerInputError(`staging_output_path parent must not be a symlink: ${parent}`);
+  }
+  if (parentStat && !parentStat.isDirectory()) {
+    throw new RunnerInputError(`staging_output_path parent is not a directory: ${parent}`);
+  }
+  fs.mkdirSync(parent, { recursive: true });
+  const leaf = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (leaf?.isSymbolicLink()) {
+    throw new RunnerInputError(`staging_output_path must not be a symlink: ${abs}`);
+  }
+  if (leaf && !leaf.isFile()) {
+    throw new RunnerInputError(`staging_output_path is not a regular file: ${abs}`);
+  }
+  fs.rmSync(abs, { force: true });
+  return abs;
 }
 
 export function parseRunnerCliArgs(
@@ -148,12 +193,14 @@ export async function runOneShotExport(
 ): Promise<RemotionRunnerResult> {
   const req = parseRunnerRequest(rawRequest);
   const queue = new RenderQueue(1, options.executor ?? defaultRemotionExecutor);
+  let stagingOutputPath: string | undefined;
 
   try {
     const { relPath } = resolveSafeWorkspacePath(req.root_path, req.output_rel_path, {
       allowRoot: false,
       allowSymlinkLeaf: false,
     });
+    stagingOutputPath = prepareStagingOutput(req.staging_output_path);
 
     const spec: RenderJobSpec = {
       job_id: req.job_id,
@@ -162,6 +209,7 @@ export async function runOneShotExport(
       composition_id: req.composition_id,
       output_rel_path: relPath,
       deliverable_id: req.deliverable_id,
+      staging_output_path: stagingOutputPath,
     };
 
     const { completion } = queue.enqueue(spec);
@@ -169,21 +217,34 @@ export async function runOneShotExport(
 
     if (finalJob.status === 'completed') {
       return {
+        protocol_version: RENDER_PROTOCOL_VERSION,
         ok: true,
         job: finalJob,
         stats: queue.stats(),
       };
     }
 
+    if (stagingOutputPath) {
+      fs.rmSync(stagingOutputPath, { force: true });
+    }
     return {
+      protocol_version: RENDER_PROTOCOL_VERSION,
       ok: false,
       job: finalJob,
       stats: queue.stats(),
       error: finalJob.error ?? 'render job failed',
     };
   } catch (err) {
-    if (err instanceof PathGuardError || err instanceof RenderOutputConflictError) {
+    if (stagingOutputPath) {
+      fs.rmSync(stagingOutputPath, { force: true });
+    }
+    if (
+      err instanceof PathGuardError ||
+      err instanceof RenderOutputConflictError ||
+      err instanceof RunnerInputError
+    ) {
       return {
+        protocol_version: RENDER_PROTOCOL_VERSION,
         ok: false,
         job: null,
         stats: queue.stats(),
@@ -217,6 +278,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     writeLine({
+      protocol_version: RENDER_PROTOCOL_VERSION,
       ok: false,
       job: null,
       error: message,

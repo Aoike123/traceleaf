@@ -22,24 +22,18 @@ fn account(id: &str) -> Account {
 }
 
 #[test]
-fn upgrades_an_existing_0001_database_and_preserves_user_catalog_entries() -> Result<(), DbError> {
-    let conn = rusqlite::Connection::open_in_memory()?;
-    conn.execute_batch(INIT_SQL)?;
-    let old = SopMethod {
-        id: VIDEO.into(), studio_id: "custom".into(), title: "My original SOP".into(),
-        version: 6, method_json: "{}".into(), gates_json: "[]".into(), updated_at_ms: 123,
-    };
-    old.write(&conn, "")?;
-    let db = OsDb::init_connection(conn, 5000)?;
+fn reseeding_keeps_configured_profiles_and_builtin_snapshots() -> Result<(), DbError> {
+    let db = database()?;
+    let head = db.sop_method(VIDEO)?.unwrap();
+    let snapshot = db.sop_method_version(VIDEO, 1)?.unwrap();
     let mut profile = db.role_profile_for_tier("writer", "BALANCED")?.unwrap();
     profile.model = Some("configured-model".into());
     db.save_role_profile(&profile)?;
-    db.migrate_idempotent()?;
     db.seed_playbook_defaults()?;
     assert_eq!(db.role_profile(&profile.profile_id)?, Some(profile));
     assert_eq!(db.list_role_profiles("writer")?.len(), 3);
-    assert_eq!(db.sop_method(VIDEO)?, Some(old));
-    assert!(db.list_sop_method_versions(VIDEO)?.is_empty());
+    assert_eq!(db.sop_method(VIDEO)?, Some(head));
+    assert_eq!(db.list_sop_method_versions(VIDEO)?, [snapshot]);
     assert_eq!(db.list_sop_methods(None)?.len(), 2);
     assert_eq!(db.list_sop_methods(Some("code"))?[0].id, "code-crud-feature-v1");
     assert_eq!(db.list_sop_method_versions("code-crud-feature-v1")?.len(), 1);
@@ -105,7 +99,7 @@ fn snapshots_reject_update_delete_replace_and_unversioned_head_writes() -> Resul
 }
 
 #[test]
-fn failed_snapshot_insert_rolls_back_the_head_and_legacy_baseline() -> Result<(), DbError> {
+fn failed_snapshot_insert_rolls_back_the_head_and_baseline() -> Result<(), DbError> {
     let db = database()?;
     let existing = db.sop_method_version(VIDEO, 1)?.unwrap();
     let old = SopMethod {
@@ -124,6 +118,57 @@ fn failed_snapshot_insert_rolls_back_the_head_and_legacy_baseline() -> Result<()
     assert!(db.commit_sop_method_version(&next, &collision, Some((&old, &baseline))).is_err());
     assert_eq!(db.sop_method("own")?, Some(old));
     assert!(db.list_sop_method_versions("own")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn playbook_run_dao_updates_overrides_and_counts_distinct_trials() -> Result<(), DbError> {
+    let db = database()?;
+    let mut run = PlaybookRun {
+        id: "run".into(),
+        workspace_id: "w".into(),
+        method_id: VIDEO.into(),
+        version: 1,
+        step_id: "brief".into(),
+        worktree_id: Some("worktree".into()),
+        instruction: Some("Draft the brief".into()),
+        scope_json: Some(r#"{"paths":["brief.md"]}"#.into()),
+        run_override_json: None,
+    };
+    assert_eq!(db.count_playbook_trial_runs(VIDEO, 1)?, 0);
+    assert!(db.playbook_run(&run.id)?.is_none());
+    assert!(db.update_playbook_run_override(&run.id, None)?.is_none());
+    db.insert_playbook_run(&run)?;
+    assert_eq!(db.playbook_run(&run.id)?, Some(run.clone()));
+    assert!(db.insert_playbook_run(&run).is_err());
+
+    run.run_override_json = Some(r#"{"tier":"budget"}"#.into());
+    assert_eq!(
+        db.update_playbook_run_override(&run.id, run.run_override_json.as_deref())?,
+        Some(run.clone())
+    );
+    run.run_override_json = None;
+    assert_eq!(db.update_playbook_run_override(&run.id, None)?, Some(run.clone()));
+    assert_eq!(db.playbook_run(&run.id)?, Some(run.clone()));
+
+    let mut report = QaReport {
+        report_id: "report".into(),
+        run_id: run.id,
+        account_id: None,
+        method_id: Some(VIDEO.into()),
+        score: 90.0,
+        verdict: "pass".into(),
+        rubric_json: r#"{"method_version":1,"metrics":{"is_new_method_trial":true}}"#.into(),
+        created_at: 10,
+    };
+    db.insert_qa_report(&report)?;
+    assert_eq!(db.count_playbook_trial_runs(VIDEO, 1)?, 1);
+    report.report_id = "another-report".into();
+    report.run_id = "qa-only-run".into();
+    db.insert_qa_report(&report)?;
+    assert_eq!(db.count_playbook_trial_runs(VIDEO, 1)?, 2);
+    assert_eq!(db.count_playbook_trial_runs(VIDEO, 2)?, 0);
+    assert_eq!(db.count_playbook_trial_runs("code-crud-feature-v1", 1)?, 0);
     Ok(())
 }
 

@@ -4,9 +4,9 @@ use super::CliError;
 use crate::{DeltaChannel, wire};
 use os_pool::{CliProtocol, ResolvedCliDriver};
 use serde_json::Value;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-pub(super) struct DriverSessionConfig<'a> {
+pub struct DriverSessionConfig<'a> {
     pub driver: &'a ResolvedCliDriver,
     pub cwd: &'a Path,
     pub model: Option<&'a str>,
@@ -16,7 +16,7 @@ pub(super) struct DriverSessionConfig<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct DriverState {
+pub struct DriverState {
     pub session_id: String,
     pub turn_id: String,
     pub prompt_id: u64,
@@ -38,7 +38,7 @@ impl DriverState {
     }
 }
 
-pub(super) enum DriverAction {
+pub enum DriverAction {
     Send(Value),
     SessionReady {
         session_id: String,
@@ -64,7 +64,7 @@ pub(super) enum DriverAction {
     Error(CliError),
 }
 
-pub(super) trait CliProtocolDriver: Send + Sync {
+pub trait CliProtocolDriver: Send + Sync {
     fn initialize_frame(&self) -> Option<Value>;
 
     fn format_image(&self, mime: &str, base64: &str) -> Value;
@@ -101,11 +101,70 @@ pub(super) fn rpc(id: u64, method: &str, params: Value) -> Value {
     serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
 }
 
-pub(super) fn driver_for(protocol: &CliProtocol) -> Box<dyn CliProtocolDriver> {
-    match protocol {
-        CliProtocol::Acp => Box::new(super::acp::AcpDriver),
-        CliProtocol::CodexAppServer => Box::new(super::codex::CodexAppServerDriver),
-        CliProtocol::DshHeadlessJson => Box::new(super::dsh::DshHeadlessDriver),
-        CliProtocol::DshRpc => Box::new(super::dsh::DshRpcDriver),
+pub type CliFrameDriver = dyn CliProtocolDriver;
+
+#[derive(Clone)]
+pub struct CliDriverRegistry {
+    drivers: Vec<(CliProtocol, Arc<CliFrameDriver>)>,
+}
+
+impl Default for CliDriverRegistry {
+    fn default() -> Self {
+        Self {
+            drivers: vec![
+                (
+                    CliProtocol::CodexAppServer,
+                    Arc::new(super::codex::CodexAppServerDriver),
+                ),
+                (CliProtocol::Acp, Arc::new(super::acp::AcpDriver)),
+                (CliProtocol::DshRpc, Arc::new(super::dsh::DshRpcDriver)),
+                (
+                    CliProtocol::DshHeadlessJson,
+                    Arc::new(super::dsh::DshHeadlessDriver),
+                ),
+            ],
+        }
+    }
+}
+
+impl CliDriverRegistry {
+    /// Install the frame driver used for this protocol by subsequent sessions.
+    pub fn register(&mut self, protocol: CliProtocol, driver: Arc<CliFrameDriver>) {
+        if let Some((_, slot)) = self.drivers.iter_mut().find(|(p, _)| *p == protocol) {
+            *slot = driver;
+        } else {
+            self.drivers.push((protocol, driver));
+        }
+    }
+
+    pub fn get(&self, protocol: &CliProtocol) -> Option<&CliFrameDriver> {
+        self.drivers
+            .iter()
+            .find(|(p, _)| p == protocol)
+            .map(|(_, d)| d.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_supplies_each_protocol_and_allows_replacement() {
+        let mut drivers = CliDriverRegistry::default();
+        for protocol in [
+            CliProtocol::CodexAppServer,
+            CliProtocol::Acp,
+            CliProtocol::DshRpc,
+            CliProtocol::DshHeadlessJson,
+        ] {
+            assert!(drivers.get(&protocol).is_some());
+        }
+        assert!(!drivers.get(&CliProtocol::Acp).unwrap().single_shot());
+        drivers.register(
+            CliProtocol::Acp,
+            Arc::new(super::super::dsh::DshHeadlessDriver),
+        );
+        assert!(drivers.get(&CliProtocol::Acp).unwrap().single_shot());
     }
 }

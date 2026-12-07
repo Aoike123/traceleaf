@@ -1,7 +1,8 @@
 //! Role bindings and versioned SOP catalog reads share one database snapshot per request.
 
 use crate::{
-    Account, DbError, OsDb, RoleProfile, ScopeRoleBinding, SopMethod, SopMethodVersion, select_rows,
+    Account, DbError, OsDb, PlaybookRun, RoleProfile, ScopeRoleBinding, SopMethod, SopMethodVersion,
+    select_rows,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::io::{Error, ErrorKind};
@@ -15,7 +16,7 @@ pub struct RoleBindingRows {
 }
 
 fn next_version(conn: &Connection, id: &str) -> Result<i64, DbError> {
-    // Include an unarchived legacy head on its first versioned publication.
+    // A head saved through save_sop_method may still need its first snapshot.
     let latest: i64 = conn.query_row(
         "SELECT max(coalesce((SELECT max(version_num) FROM sop_method_versions WHERE method_id=?1),0),
                     coalesce((SELECT version FROM sop_methods WHERE id=?1),0))",
@@ -27,6 +28,35 @@ fn next_version(conn: &Connection, id: &str) -> Result<i64, DbError> {
 }
 
 impl OsDb {
+    insert!(insert_playbook_run, PlaybookRun);
+    lookup!(playbook_run, PlaybookRun, id: &str);
+
+    pub fn update_playbook_run_override(
+        &self,
+        id: &str,
+        run_override_json: Option<&str>,
+    ) -> Result<Option<PlaybookRun>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "UPDATE playbook_runs SET run_override_json=?2 WHERE id=?1 RETURNING *",
+                    params![id, run_override_json],
+                    PlaybookRun::read,
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn count_playbook_trial_runs(&self, method_id: &str, version: i64) -> Result<i64, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM playbook_trial_runs WHERE method_id=?1 AND version=?2",
+                params![method_id, version],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     lookup!(role_profile, RoleProfile, profile_id: &str);
 
     pub fn role_profile_for_tier(
@@ -228,7 +258,7 @@ impl OsDb {
         self.with_conn(|conn| next_version(conn, id))
     }
 
-    /// Compare the complete previous head, archive it on first publication from v1 storage,
+    /// Compare the complete previous head, archive it if it has no snapshot,
     /// then commit the new snapshot and active row together. False indicates a stale head.
     pub fn commit_sop_method_version(
         &self,

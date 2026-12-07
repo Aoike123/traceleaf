@@ -516,6 +516,113 @@ fn publish_and_rollback_allocate_past_immutable_canaries() {
 }
 
 #[test]
+fn approved_sop_rollback_and_attention_resolution_commit_together() {
+    let db = test_db();
+    seed_workspace(&db, "ws-attention", "studio-attention");
+    seed_thread(&db, "ws-attention", "thread-attention", "studio-attention");
+    let mut newer = read_definition(&db, VIDEO, 1);
+    newer["version"] = json!(2);
+    newer["title"] = json!("Updated method");
+    publish_method_version(&db, &newer, "update", "owner").unwrap();
+
+    let queue = SqliteAttentionQueue::new(db.clone());
+    let mut item = attention_item("approve-rollback", AttentionKind::Approval, 1, 1);
+    item.payload_json = json!({"gate":"sop", "method_id":VIDEO, "action":"rollback", "version":1});
+    block_on(queue.enqueue(item)).unwrap();
+
+    db.with_conn(|conn| Ok(conn.execute_batch(
+        "CREATE TEMP TRIGGER abort_attention_resolution BEFORE UPDATE OF status ON attention_queue
+         WHEN NEW.id = 'approve-rollback' AND NEW.status = 'resolved'
+         BEGIN
+             SELECT RAISE(ABORT, 'SOP head was not updated first')
+              WHERE NOT EXISTS (SELECT 1 FROM sop_methods WHERE id = 'mcn-short-video-v1' AND version = 3);
+             SELECT RAISE(ABORT, 'forced attention update failure');
+         END;",
+    )?)).unwrap();
+
+    let approval = json!({"approved":true});
+    let error = resolve_attention_and_apply(&db, "approve-rollback", approval.clone()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("forced attention update failure")
+    );
+    assert_eq!(db.sop_method(VIDEO).unwrap().unwrap().version, 2);
+    assert!(db.sop_method_version(VIDEO, 3).unwrap().is_none());
+    let pending = db.attention_item("approve-rollback").unwrap().unwrap();
+    assert_eq!(pending.status, ATTENTION_STATUS_PENDING);
+    assert_eq!(pending.resolved_at_ms, None);
+
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER abort_attention_resolution")?))
+        .unwrap();
+    let (resolved, job_id) =
+        resolve_attention_and_apply(&db, "approve-rollback", approval.clone()).unwrap();
+    assert_eq!(job_id, None);
+    assert_eq!(resolved.status, ATTENTION_STATUS_RESOLVED);
+    assert_eq!(resolved.payload_json["resolution"], approval);
+    let stored = db.attention_item("approve-rollback").unwrap().unwrap();
+    assert_eq!(stored.status, ATTENTION_STATUS_RESOLVED);
+    assert_eq!(
+        stored.resolved_at_ms,
+        resolved.payload_json["resolved_at_ms"].as_i64()
+    );
+    let mut original = read_definition(&db, VIDEO, 1);
+    original["version"] = json!(3);
+    let head = db.sop_method(VIDEO).unwrap().unwrap();
+    assert_eq!(head.version, 3);
+    assert_eq!(
+        serde_json::from_str::<Value>(&head.method_json).unwrap(),
+        original
+    );
+
+    let (retried, _) =
+        resolve_attention_and_apply(&db, "approve-rollback", json!({"approved":false})).unwrap();
+    assert_eq!(retried.payload_json, resolved.payload_json);
+    assert_eq!(db.sop_method(VIDEO).unwrap().unwrap().version, 3);
+}
+
+#[test]
+fn approved_sop_publish_activates_an_immutable_draft() {
+    let db = test_db();
+    seed_workspace(&db, "ws-attention", "studio-attention");
+    seed_thread(&db, "ws-attention", "thread-attention", "studio-attention");
+    let mut draft = db.sop_method_version(VIDEO, 1).unwrap().unwrap();
+    let mut definition = read_definition(&db, VIDEO, 1);
+    definition["version"] = json!(2);
+    definition["title"] = json!("Reviewed draft");
+    draft.version_id = "reviewed-draft".into();
+    draft.version_num = 2;
+    draft.definition_json = definition.to_string();
+    draft.canary_state = "draft".into();
+    db.insert_sop_method_version(&draft).unwrap();
+
+    let queue = SqliteAttentionQueue::new(db.clone());
+    let mut item = attention_item("approve-publish", AttentionKind::Approval, 1, 1);
+    item.payload_json = json!({"gate":"sop", "method_id":VIDEO, "action":"publish", "version":2});
+    block_on(queue.enqueue(item)).unwrap();
+    block_on(queue.resolve("approve-publish", json!({"approved":true}))).unwrap();
+
+    let head = db.sop_method(VIDEO).unwrap().unwrap();
+    assert_eq!(head.version, 3);
+    assert_eq!(head.title, "Reviewed draft");
+    assert_eq!(db.sop_method_version(VIDEO, 2).unwrap(), Some(draft));
+    assert_eq!(
+        db.sop_method_version(VIDEO, 3)
+            .unwrap()
+            .unwrap()
+            .canary_state,
+        "active"
+    );
+    assert_eq!(
+        db.attention_item("approve-publish")
+            .unwrap()
+            .unwrap()
+            .status,
+        ATTENTION_STATUS_RESOLVED
+    );
+}
+
+#[test]
 fn settings_edits_roll_old_spend_before_advancing_the_ledger_timestamp() {
     let db = test_db();
     let mut row = account("settings", 2.0, 10.0);

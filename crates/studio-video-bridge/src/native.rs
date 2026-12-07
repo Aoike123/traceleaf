@@ -86,5 +86,6 @@ pub(super) async fn local(
         ok: output.ok,
         content: output.content,
         wrote_targets: output.wrote_targets,
+        workspace_released: false,
     })
 }

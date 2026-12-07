@@ -8,7 +8,7 @@ pub struct OpenRouter;
 #[async_trait]
 impl MediaDriver for OpenRouter {
     fn descriptor(&self) -> &'static DriverDescriptor {
-        metadata::descriptor("openrouter")
+        &*metadata::OPENROUTER
     }
     fn default_base_url(&self, _: Operation) -> &'static str {
         "https://openrouter.ai/api/v1"

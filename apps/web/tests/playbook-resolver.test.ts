@@ -177,7 +177,7 @@ test('native QA probes the latest completed project render and submits the mappe
   const target = { workspace_id: 'video', deliverable_id: 'cut', status: 'completed' };
   const report = { score: 45, threshold: 80, decision: 'needs_review', rubric: [] };
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: {
-    invoke: async (command: string, args: { ctx: { workspace_id: string }; call: { name: string; arguments: unknown } }) => {
+    invoke: async (command: string, args: { studioId?: string; ctx: { workspace_id: string }; call: { name: string; arguments: unknown } }) => {
       if (command === 'list_accounts') return [{ calendar: [{ project_id: 'cut',
         run: { workspace_id: 'video', method_id: 'method', version: 2 } }] }];
       if (command === 'get_bootstrap_state') return {
@@ -188,7 +188,8 @@ test('native QA probes the latest completed project render and submits the mappe
         submitted.push(args);
         return report;
       }
-      assert.equal(command, 'video_call_tool');
+      assert.equal(command, 'studio_call_tool');
+      assert.equal(args?.studioId, 'video');
       assert.equal(args.ctx.workspace_id, 'video');
       calls.push(args.call.name);
       if (args.call.name === 'vw_export_status') return { ok: true, content: [{ jobs: [
@@ -226,7 +227,7 @@ test('native QA probes the recorded workspace artifact after the render queue is
   const scopes: string[] = [];
   const report = { score: 0, threshold: 80, decision: 'needs_review', rubric: [] };
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: {
-    invoke: async (cmd: string, args: { ctx: { workspace_id: string }; call: { name: string; arguments: unknown }; metrics?: Record<string, unknown> }) => {
+    invoke: async (cmd: string, args: { studioId?: string; ctx: { workspace_id: string }; call: { name: string; arguments: unknown }; metrics?: Record<string, unknown> }) => {
       if (cmd === 'list_accounts') return [];
       if (cmd === 'get_bootstrap_state') return {
         workspaces: ['active', 'recorded'].map((id) => ({ id, studio_id: 'video', root_path: id })),
@@ -238,7 +239,8 @@ test('native QA probes the recorded workspace artifact after the render queue is
         assert.equal(args.metrics.actual_width, 320);
         return report;
       }
-      assert.equal(cmd, 'video_call_tool');
+      assert.equal(cmd, 'studio_call_tool');
+    assert.equal(args?.studioId, 'video');
       scopes.push(args.ctx.workspace_id);
       if (args.call.name === 'vw_export_status') return { ok: true, content: [{ jobs: [] }] };
       assert.equal(args.call.name, 'vw_probe_qa_metrics');
@@ -270,12 +272,13 @@ test('legacy IPC scans read-only and imports by content hash in the registered v
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const calls: string[] = [];
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: {
-    invoke: async (cmd: string, args: { ctx: { workspace_id: string; thread_id: string }; call: { name: string; arguments: unknown } }) => {
+    invoke: async (cmd: string, args: { studioId?: string; ctx: { workspace_id: string; thread_id: string }; call: { name: string; arguments: unknown } }) => {
       if (cmd === 'get_bootstrap_state') return {
         workspaces: [{ id: 'ws-video', studio_id: 'video', root_path: 'D:/video' }],
         threads: [{ id: 'video-thread', studio_id: 'video', workspace_id: 'ws-video', role_id: 'director', archived: false }],
       };
-      assert.equal(cmd, 'video_call_tool');
+      assert.equal(cmd, 'studio_call_tool');
+    assert.equal(args?.studioId, 'video');
       assert.equal(args.ctx.workspace_id, 'ws-video');
       assert.equal(args.ctx.thread_id, 'video-thread');
       calls.push(args.call.name);

@@ -1,16 +1,7 @@
 //! Small std-only helpers shared by the governance stores.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Wall-clock milliseconds since the Unix epoch.
-///
-/// Meridian deliberately keeps timestamps as plain `i64` milliseconds so the
-/// SQLite schema and the TypeScript contracts share one representation.
 pub fn now_ms() -> i64 {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    elapsed.as_millis().min(i64::MAX as u128) as i64
+    os_core::time::now_ms()
 }
 
 /// Alias kept for callers that prefer a more explicit timestamp name.

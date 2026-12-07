@@ -345,9 +345,17 @@ pub struct PoolEndpoint {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointKindFilter {
+    LlmApi,
+    Cli,
+    MediaDriver,
+}
+
 #[derive(Clone, Debug)]
 pub struct PoolAcquireRequest {
     pub pool_id: String,
+    pub required_kind: Option<EndpointKindFilter>,
     pub model: Option<String>,
     pub thread_id: Option<String>,
     pub require_vision: bool,

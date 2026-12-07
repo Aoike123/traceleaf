@@ -72,7 +72,7 @@ impl OsDb {
     pub fn save_workflow(&self, workflow: &Workflow) -> Result<(), DbError> {
         self.with_conn(|conn| {
             workflow.write(conn, "ON CONFLICT(workspace_id) DO UPDATE SET studio_id=excluded.studio_id,
-                method_id=excluded.method_id, active_phase=excluded.active_phase,
+                method_id=excluded.method_id, method_version=excluded.method_version, active_phase=excluded.active_phase,
                 high_water_phase=excluded.high_water_phase, state_json=excluded.state_json, updated_at_ms=excluded.updated_at_ms")?;
             Ok(())
         })

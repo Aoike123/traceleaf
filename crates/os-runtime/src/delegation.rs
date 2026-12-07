@@ -192,6 +192,7 @@ impl OrchestratedStudioPlugin {
                 "status": "running",
             })],
             wrote_targets: vec![],
+            workspace_released: false,
         })
     }
 
@@ -280,6 +281,7 @@ impl OrchestratedStudioPlugin {
                 "cancelled": true,
             })],
             wrote_targets: vec![],
+            workspace_released: false,
         })
     }
 }
@@ -570,6 +572,7 @@ fn build_turn_outcome(
             "error": error,
         })],
         wrote_targets: vec![],
+        workspace_released: false,
     })
 }
 

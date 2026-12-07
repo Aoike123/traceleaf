@@ -6,9 +6,15 @@
 
 use async_trait::async_trait;
 use os_core::OsError;
-use os_db::OsDb;
+use os_db::{
+    DbError, OsDb,
+    rusqlite::{self, Connection, OptionalExtension, Row, Transaction, TransactionBehavior},
+};
 use serde_json::{Value, json};
 
+use crate::playbooks::{
+    activate_method_version_on, rollback_method_version_on, start_canary_version_on,
+};
 use crate::util::now_ms;
 use crate::{AttentionItem, AttentionKind, AttentionQueue};
 
@@ -54,21 +60,6 @@ impl SqliteAttentionQueue {
 
     pub fn db(&self) -> &OsDb {
         &self.db
-    }
-
-    fn load_stored_item(&self, id: &str) -> Result<Option<(String, String)>, OsError> {
-        self.db
-            .with_conn(|conn| {
-                let mut statement =
-                    conn.prepare("SELECT payload_json, status FROM attention_queue WHERE id = ?1")?;
-                let mut rows = statement.query((id,))?;
-                if let Some(row) = rows.next()? {
-                    Ok(Some((row.get(0)?, row.get(1)?)))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(OsError::from)
     }
 }
 
@@ -118,19 +109,38 @@ struct StoredAttentionItem {
 }
 
 impl StoredAttentionItem {
-    fn into_item(self) -> Result<AttentionItem, OsError> {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            studio_id: row.get("studio_id")?,
+            workspace_id: row.get("workspace_id")?,
+            thread_id: row.get("thread_id")?,
+            kind: row.get("kind")?,
+            priority: row.get("priority")?,
+            summary: row.get("summary")?,
+            payload_json: row.get("payload_json")?,
+            status: row.get("status")?,
+            created_at_ms: row.get("created_at_ms")?,
+        })
+    }
+
+    fn into_item(self, preserve_invalid_payload: bool) -> Result<AttentionItem, OsError> {
         let kind = AttentionKind::from_db_str(&self.kind).ok_or_else(|| {
             OsError::Storage(format!(
                 "ATTENTION_KIND_INVALID: unknown kind `{}` for item `{}`",
                 self.kind, self.id
             ))
         })?;
-        let payload_json = serde_json::from_str::<Value>(&self.payload_json).map_err(|error| {
-            OsError::Storage(format!(
-                "ATTENTION_PAYLOAD_INVALID: item `{}`: {error}",
-                self.id
-            ))
-        })?;
+        let payload_json = match serde_json::from_str(&self.payload_json) {
+            Ok(payload) => payload,
+            Err(_) if preserve_invalid_payload => json!({"original_payload": self.payload_json}),
+            Err(error) => {
+                return Err(OsError::Storage(format!(
+                    "ATTENTION_PAYLOAD_INVALID: item `{}`: {error}",
+                    self.id
+                )));
+            }
+        };
 
         Ok(AttentionItem {
             id: self.id,
@@ -144,6 +154,133 @@ impl StoredAttentionItem {
             status: self.status,
             created_at_ms: self.created_at_ms,
         })
+    }
+}
+
+/// Resolve an attention item and apply its approved SOP change in one transaction.
+/// The job id is returned only when a pending ambiguity alert was resolved.
+pub fn resolve_attention_and_apply(
+    db: &OsDb,
+    id: &str,
+    resolution: Value,
+) -> Result<(AttentionItem, Option<String>), OsError> {
+    validate_resolution_id(id)?;
+    db.with_conn(|conn| resolve_on(conn, db, id, resolution))?
+}
+
+fn validate_resolution_id(id: &str) -> Result<(), OsError> {
+    if id.trim().is_empty() {
+        return Err(OsError::InvalidArgument(
+            "attention item id must not be empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_on(
+    conn: &Connection,
+    db: &OsDb,
+    id: &str,
+    resolution: Value,
+) -> Result<Result<(AttentionItem, Option<String>), OsError>, DbError> {
+    // OsDb holds the connection mutex but exposes a shared connection reference.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let result = apply_resolution(&tx, id, resolution);
+    if result.is_ok() {
+        tx.commit()?;
+        db.notify_attention_wakeup();
+    }
+    Ok(result)
+}
+
+fn apply_resolution(
+    tx: &Transaction<'_>,
+    id: &str,
+    resolution: Value,
+) -> Result<(AttentionItem, Option<String>), OsError> {
+    let stored = tx
+        .query_row(
+            "SELECT * FROM attention_queue WHERE id = ?1",
+            [id],
+            StoredAttentionItem::read,
+        )
+        .optional()
+        .map_err(DbError::from)?
+        .ok_or_else(|| OsError::NotFound(format!("ATTENTION_ITEM_NOT_FOUND: `{id}`")))?;
+    let mut item = stored.into_item(true)?;
+    let ambiguous = item.kind == AttentionKind::AmbiguousAlert;
+    if ambiguous
+        && !resolution["approved"].is_boolean()
+        && !matches!(
+            resolution["decision"].as_str(),
+            Some("confirmed_succeeded" | "confirmed_failed" | "confirmed_not_billed")
+        )
+    {
+        return Err(OsError::InvalidArgument(
+            "ambiguous alert requires a human decision".into(),
+        ));
+    }
+
+    // A retry returns the first resolution without reapplying its effects.
+    if item.status != ATTENTION_STATUS_PENDING {
+        return Ok((item, None));
+    }
+    let job_id = if ambiguous {
+        Some(
+            item.payload_json["job_id"]
+                .as_str()
+                .filter(|job| !job.trim().is_empty())
+                .ok_or_else(|| {
+                    OsError::InvalidArgument("ambiguous alert is missing its job_id".into())
+                })?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+
+    if item.payload_json["gate"] == "sop" && resolution["approved"].as_bool() == Some(true) {
+        apply_sop_approval(tx, &item.payload_json)?;
+    }
+    let resolved_at_ms = now_ms();
+    if !item.payload_json.is_object() {
+        item.payload_json = json!({"original_payload": item.payload_json});
+    }
+    item.payload_json["resolution"] = resolution;
+    item.payload_json["resolved_at_ms"] = json!(resolved_at_ms);
+    let changed = tx
+        .execute(
+            RESOLVE_ATTENTION_SQL,
+            (item.payload_json.to_string(), resolved_at_ms, id),
+        )
+        .map_err(DbError::from)?;
+    if changed != 1 {
+        return Err(OsError::Conflict(format!(
+            "ATTENTION_RESOLUTION_CONFLICT: `{id}`"
+        )));
+    }
+    item.status = ATTENTION_STATUS_RESOLVED.into();
+    Ok((item, job_id))
+}
+
+fn apply_sop_approval(tx: &Transaction<'_>, payload: &Value) -> Result<(), OsError> {
+    let method_id = payload["method_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| OsError::InvalidArgument("SOP approval requires a method_id".into()))?;
+    let version = payload["version"]
+        .as_i64()
+        .filter(|version| *version > 0)
+        .ok_or_else(|| {
+            OsError::InvalidArgument("SOP approval requires a positive version".into())
+        })?;
+    match payload["action"].as_str() {
+        Some("rollback") => rollback_method_version_on(tx, method_id, version, "ceo").map(|_| ()),
+        Some("publish") => activate_method_version_on(tx, method_id, version, "ceo"),
+        Some("canary") => start_canary_version_on(tx, method_id, version, "ceo"),
+        _ => Err(OsError::InvalidArgument(
+            "SOP approval requires a canary, rollback or publish action".into(),
+        )),
     }
 }
 
@@ -170,10 +307,11 @@ impl AttentionQueue for SqliteAttentionQueue {
         let payload_json = serde_json::to_string(&item.payload_json)
             .map_err(|error| OsError::InvalidArgument(format!("ATTENTION_PAYLOAD: {error}")))?;
 
+        let id = item.id.clone();
         let changed = self
             .db
-            .with_conn(|conn| {
-                let changed = conn.execute(
+            .write_async(move |tx| {
+                let changed = tx.execute(
                     INSERT_ATTENTION_SQL,
                     (
                         item.id.as_str(),
@@ -190,12 +328,13 @@ impl AttentionQueue for SqliteAttentionQueue {
                 )?;
                 Ok(changed)
             })
+            .await
             .map_err(|error| {
                 let message = error.to_string();
                 if message.contains("UNIQUE constraint failed") {
                     OsError::Conflict(format!(
                         "ATTENTION_ITEM_EXISTS: attention item `{}` already exists",
-                        item.id
+                        id
                     ))
                 } else {
                     OsError::from(error)
@@ -205,95 +344,35 @@ impl AttentionQueue for SqliteAttentionQueue {
         if changed == 0 {
             return Err(OsError::Storage(format!(
                 "ATTENTION_STORAGE_CORRUPT: item `{}` was not inserted",
-                item.id
+                id
             )));
         }
         Ok(())
     }
 
     async fn resolve(&self, id: &str, resolution: Value) -> Result<(), OsError> {
-        if id.trim().is_empty() {
-            return Err(OsError::InvalidArgument(
-                "attention item id must not be empty".to_string(),
-            ));
-        }
-
-        let Some((payload_json, status)) = self.load_stored_item(id)? else {
-            return Err(OsError::NotFound(format!(
-                "ATTENTION_ITEM_NOT_FOUND: `{id}`"
-            )));
-        };
-
-        // Resolution is idempotent: a second resolve never rewrites the first
-        // resolution timestamp or payload.
-        if status != ATTENTION_STATUS_PENDING {
-            return Ok(());
-        }
-
-        let resolved_at_ms = now_ms();
-        let payload = match serde_json::from_str::<Value>(&payload_json) {
-            Ok(payload) => payload,
-            Err(_) => json!({ "original_payload": payload_json }),
-        };
-        let payload = match payload {
-            Value::Object(mut map) => {
-                map.insert("resolution".to_string(), resolution);
-                map.insert("resolved_at_ms".to_string(), json!(resolved_at_ms));
-                Value::Object(map)
-            }
-            other => json!({
-                "original_payload": other,
-                "resolution": resolution,
-                "resolved_at_ms": resolved_at_ms,
-            }),
-        };
-
-        let payload_json = serde_json::to_string(&payload)
-            .map_err(|error| OsError::InvalidArgument(format!("ATTENTION_PAYLOAD: {error}")))?;
-
+        validate_resolution_id(id)?;
+        let id = id.to_owned();
+        let db = self.db.clone();
         self.db
-            .with_conn(|conn| {
-                let changed = conn.execute(
-                    RESOLVE_ATTENTION_SQL,
-                    (payload_json.as_str(), resolved_at_ms, id),
-                )?;
-                Ok(changed)
-            })
-            .map_err(OsError::from)?;
-
-        // A concurrent resolver may have won the `status = 'pending'` guard;
-        // in that case the first resolution is authoritative.
+            .run(move |conn| resolve_on(conn, &db, &id, resolution))
+            .await??;
         Ok(())
     }
 
     async fn list_pending(&self) -> Result<Vec<AttentionItem>, OsError> {
         let stored = self
             .db
-            .with_conn(|conn| {
+            .run(|conn| {
                 let mut statement = conn.prepare(LIST_PENDING_ATTENTION_SQL)?;
-                let mut rows = statement.query(())?;
-                let mut items = Vec::new();
-                while let Some(row) = rows.next()? {
-                    items.push(StoredAttentionItem {
-                        id: row.get(0)?,
-                        studio_id: row.get(1)?,
-                        workspace_id: row.get(2)?,
-                        thread_id: row.get(3)?,
-                        kind: row.get(4)?,
-                        priority: row.get(5)?,
-                        summary: row.get(6)?,
-                        payload_json: row.get(7)?,
-                        status: row.get(8)?,
-                        created_at_ms: row.get(9)?,
-                    });
-                }
-                Ok(items)
+                let rows = statement.query_map([], StoredAttentionItem::read)?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             })
-            .map_err(OsError::from)?;
+            .await?;
 
         stored
             .into_iter()
-            .map(StoredAttentionItem::into_item)
+            .map(|item| item.into_item(false))
             .collect()
     }
 }

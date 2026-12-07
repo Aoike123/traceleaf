@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn sse_rejects_oversized_lines_and_multiline_data_across_pushes() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut line = SseParser::new(LlmProtocol::OpenaiCompletions);
+    line.push(&vec![b'x'; LIMIT], |_, _| {}).unwrap();
+    assert!(matches!(
+        line.push(b"x", |_, _| {}),
+        Err(WireError::Protocol(_))
+    ));
+
+    let mut data = SseParser::new(LlmProtocol::OpenaiCompletions);
+    for _ in 0..2 {
+        data.push(b"data:", |_, _| {}).unwrap();
+        data.push(&vec![b'x'; LIMIT / 2 - 1], |_, _| {}).unwrap();
+        data.push(b"\n", |_, _| {}).unwrap();
+    }
+    assert!(matches!(
+        data.push(b"data:\n", |_, _| {}),
+        Err(WireError::Protocol(_))
+    ));
+}
+
+#[test]
 fn arbitrary_byte_boundaries_all_protocols() {
     use LlmProtocol::*;
     let responses = ev(json!({"type":"response.output_text.delta","delta":"魚"}))

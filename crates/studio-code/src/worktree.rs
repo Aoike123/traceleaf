@@ -174,6 +174,7 @@ pub struct WorktreeSupervisor {
     config: WorktreeConfig,
     attention: Arc<dyn AttentionPort>,
     records: Mutex<BTreeMap<String, WorktreeRecord>>,
+    op_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for WorktreeSupervisor {
@@ -204,6 +205,7 @@ impl WorktreeSupervisor {
             config,
             attention: Arc::new(NullAttention),
             records: Mutex::new(BTreeMap::new()),
+            op_locks: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -211,6 +213,22 @@ impl WorktreeSupervisor {
     pub fn with_attention(mut self, port: Arc<dyn AttentionPort>) -> Self {
         self.attention = port;
         self
+    }
+
+    /// Installs a real attention port in place.
+    pub fn set_attention(&mut self, port: Arc<dyn AttentionPort>) {
+        self.attention = port;
+    }
+
+    fn op_lock(&self, handle_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = match self.op_locks.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        locks
+            .entry(handle_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Read-only access to the configuration.
@@ -243,16 +261,20 @@ impl WorktreeSupervisor {
             ));
         }
         let repo_root = resolve_real_root(&self.git.repo_root(&req.root_path)?)?;
-        let mut records = self.lock();
         let key = handle_id(&req.thread_id);
-        if let Some(record) = records.get(&key) {
+        let op_mutex = self.op_lock(&key);
+        let _op_guard = match op_mutex.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(record) = self.lock().get(&key).cloned() {
             if record.repo_root != repo_root || record.workspace_id != req.workspace_id {
                 return Err(CodeError::Conflict(
                     "thread is bound to another workspace".into(),
                 ));
             }
             resolve_real_root(&record.worktree_path)?;
-            return Ok(handle_from_record(record));
+            return Ok(handle_from_record(&record));
         }
 
         let root = std::path::absolute(local_path(&self.config.root)?)?;
@@ -320,7 +342,7 @@ impl WorktreeSupervisor {
             created_at_ms: now_ms(),
         };
         let handle = handle_from_record(&record);
-        records.insert(record.handle_id.clone(), record);
+        self.lock().insert(record.handle_id.clone(), record);
         Ok(handle)
     }
 
@@ -428,8 +450,12 @@ impl WorktreeSupervisor {
 
     /// Releases a worktree: prunes git metadata and (optionally) deletes the directory.
     pub fn release(&self, handle_id: &str) -> CodeResult<ReleaseOutcome> {
-        let mut records = self.lock();
-        let Some(record) = records.get(handle_id) else {
+        let op_mutex = self.op_lock(handle_id);
+        let _op_guard = match op_mutex.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(record) = self.lock().get(handle_id).cloned() else {
             return Ok(ReleaseOutcome::NotFound);
         };
 
@@ -463,7 +489,7 @@ impl WorktreeSupervisor {
                 _ => ReleaseOutcome::KeptDirty,
             }
         };
-        records.remove(handle_id);
+        self.lock().remove(handle_id);
         Ok(outcome)
     }
 
@@ -546,10 +572,7 @@ fn handle_from_record(record: &WorktreeRecord) -> WorkspaceHandle {
 
 /// Epoch milliseconds; falls back to 0 if the clock is before the Unix epoch.
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    os_core::time::now_ms()
 }
 
 /// Verifies that a directory tree contains no Meridian-owned hidden state.

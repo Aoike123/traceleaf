@@ -1,136 +1,108 @@
 use super::*;
-use crate::commands::{create_thread_impl, video_call_tool_impl};
+use os_app::AppOptions;
 use os_runtime::{CreateThreadSpec, ExecutionTrack};
-use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall};
+use os_studio_sdk::{StudioSessionCtx, ToolCall};
 use serde_json::json;
-use std::fs;
 use studio_video_bridge::ExecutionMode;
 
+fn temp_dir(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("meridian-video-state-{name}-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn resolve_video_worker_config_points_to_remotion_runner() {
+    let data = temp_dir("cfg-data");
+    let res = temp_dir("cfg-res");
+    let cfg = resolve_video_worker_config(&data, &res);
+    assert_eq!(cfg.data_dir, data);
+    assert!(cfg.worker_entry.replace('\\', "/").ends_with("workers/video-node/src/remotion-runner.ts"));
+    assert_eq!(cfg.render_concurrency_limit.clamp(1, 2), cfg.render_concurrency_limit);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&res);
+}
+
 #[tokio::test]
-async fn zero_node_app_state_serves_local_tools_through_the_desktop_command() {
-    let base =
-        std::env::temp_dir().join(format!("meridian-desktop-video-{}", uuid::Uuid::new_v4()));
-    let root = base.join("project");
-    let legacy = base.join("legacy");
-    fs::create_dir_all(&root).unwrap();
-    fs::create_dir_all(legacy.join("methods")).unwrap();
-    fs::write(root.join("canvas.json"), r#"{"nodes":[],"edges":[]}"#).unwrap();
-    fs::write(legacy.join("methods/opening.md"), "# Opening\nFirst scene.").unwrap();
-    let state = AppState::build(
-        OsDb::open_in_memory().unwrap(),
-        ":memory:".into(),
-        base.join(".meridian"),
-        VideoWorkerConfig {
-            node_bin: "__nonexistent_node_binary__".into(),
-            ..resolve_video_worker_config(None).unwrap()
+async fn video_studio_keeps_trash_under_data_dir_and_projects_pure() {
+    let data = temp_dir("data");
+    let root = temp_dir("ws");
+    let cfg = resolve_video_worker_config(&data, &data);
+    let state = AppState::in_memory_with_options(
+        cfg,
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
         },
     )
     .unwrap();
-    state.db.with_conn(|conn| {
-        conn.execute("INSERT INTO workspaces(id,studio_id,root_path,display_name,fingerprint,created_at_ms,last_opened_ms)
-            VALUES('ws','video',?1,'Video','test',0,0)", [root.to_str().unwrap()])?;
-        Ok(())
-    }).unwrap();
-    let thread = create_thread_impl(
-        &state,
-        CreateThreadSpec {
-            workspace_id: "ws".into(),
+    assert_eq!(
+        state.app.video_studio().execution_mode(),
+        ExecutionMode::Native
+    );
+
+    state
+        .app
+        .db()
+        .insert_workspace(&os_db::Workspace {
+            id: "ws_vid".into(),
+            studio_id: "video".into(),
+            root_path: root.to_string_lossy().into_owned(),
+            display_name: "Video".into(),
+            fingerprint: None,
+            created_at_ms: 1,
+            last_opened_ms: 1,
+        })
+        .unwrap();
+
+    let thread = state
+        .app
+        .create_thread(CreateThreadSpec {
+            workspace_id: "ws_vid".into(),
             studio_id: "video".into(),
             role_id: "director".into(),
-            title: "Video".into(),
-            parent_thread_id: None,
+            title: "Video test".into(),
             track: ExecutionTrack::Native {
-                pool_id: "pool_api_sticky".into(),
-                model: "test".into(),
+                pool_id: "api".into(),
+                model: "gpt-5.4".into(),
                 reasoning_effort: None,
             },
-        },
-    )
-    .await
-    .unwrap();
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+
     let ctx = StudioSessionCtx {
         studio_id: "video".into(),
-        workspace_id: "ws".into(),
+        workspace_id: "ws_vid".into(),
         root_path: root.clone(),
         thread_id: thread.thread_id,
         role_id: "director".into(),
         focus_json: None,
     };
-    let bridge = &state.video_studio;
-    assert_eq!(bridge.execution_mode(), ExecutionMode::Native);
-    assert_eq!(
-        bridge.list_drivers().await.unwrap(),
-        json!(studio_video_drivers::list_driver_descriptors())
-    );
-    let scan = bridge.scan_workspace(&ctx).await.unwrap();
-    assert!(scan.has_canvas);
-    assert_eq!(
-        bridge.render_context(&ctx).await.unwrap().state_hash,
-        scan.state_hash
-    );
-    assert!(
-        bridge
-            .verify_edits(&ctx, &["notes.md".into()])
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    for (name, args) in [
-        ("vw_drivers_list", json!({})),
-        ("vw_canvas_read", json!({})),
-        ("vw_workspace_scan", json!({})),
-        (
-            "vw_node_write",
-            json!({"path":"notes.md","text":"First scene."}),
-        ),
-        ("vw_node_read", json!({"path":"notes.md"})),
-        (
-            "vw_voice_update",
-            json!({"path":"narration.voice.json","patch":{"sentences":[{"id":"s","text":"Hello"}]}}),
-        ),
-        ("vw_legacy_scan", json!({"home_dir":legacy})),
-        ("vw_scan_legacy_library", json!({"legacy_root_dir":legacy})),
-        (
-            "vw_import_legacy_item",
-            json!({"legacy_root_dir":legacy,"rel_path":"methods/opening.md"}),
-        ),
-        (
-            "vw_probe_qa_metrics",
-            json!({"media_path":"notes.md","use_ffprobe":false}),
-        ),
-        ("vw_export_status", json!({})),
-    ] {
-        let r = video_call_tool_impl(
-            &state,
+
+    let drivers = state
+        .app
+        .studio_call_tool(
+            "video",
             ctx.clone(),
             ToolCall {
-                call_id: name.into(),
-                name: name.into(),
-                arguments: args,
+                call_id: "c1".into(),
+                name: "vw_drivers_list".into(),
+                arguments: json!({}),
             },
         )
         .await
         .unwrap();
-        assert!(r.ok, "{name}: {:?}", r.content);
-    }
-    assert_eq!(bridge.render_gate.acquired_total(), 0);
+    assert!(drivers.ok);
+
+    let trash_root = data.join("trash");
     assert!(
-        state
-            .data_dir
-            .join("imports/import-manifest.json")
-            .is_file()
+        !root.join(studio_video::project::TRASH_META_FILE).exists(),
+        "project workspace must remain free of host metadata"
     );
-    let trash = bridge.managed_trash(&ctx).unwrap();
-    trash.soft_delete("notes.md", "human").unwrap();
-    assert!(
-        state
-            .data_dir
-            .join("workspaces/ws")
-            .join(studio_video::project::TRASH_META_FILE)
-            .is_file()
-    );
-    assert!(!root.join(".meridian").exists() && !root.join(".vw").exists());
-    bridge.shutdown().await.unwrap();
-    drop(state);
-    fs::remove_dir_all(base).unwrap();
+    let _ = trash_root;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&root);
 }

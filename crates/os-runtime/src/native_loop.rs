@@ -1,11 +1,13 @@
 //! Direct API turns share one transcript and keep the selected endpoint after a tool writes.
 
+use crate::scoped_mcp::WriteLeases;
 use crate::{runtime::Turn, wire::*, *};
+use futures_util::FutureExt;
 use os_pool::{
-    EndpointKind, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolLease, PoolRouter,
+    EndpointKind, EndpointKindFilter, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolRouter,
     RoutingStrategy,
 };
-use os_studio_sdk::{StudioPlugin, ToolDef, ToolResult};
+use os_studio_sdk::{StudioPlugin, ToolCall, ToolDef, ToolResult};
 use os_telemetry::TelemetryStore;
 use std::{
     collections::{HashMap, HashSet},
@@ -24,9 +26,11 @@ pub(crate) fn acquire_request(
     turn: &Turn,
     excluded: &HashSet<String>,
     vision: bool,
+    required_kind: EndpointKindFilter,
 ) -> PoolAcquireRequest {
     PoolAcquireRequest {
         pool_id: pool.into(),
+        required_kind: Some(required_kind),
         model: model.map(str::to_owned),
         thread_id: Some(turn.ctx.thread_id.clone()),
         require_vision: vision,
@@ -123,7 +127,7 @@ impl NativeLoopDriver {
         model: &str,
         effort: Option<&str>,
     ) -> Result<(), RuntimeError> {
-        let mut pinned: Option<PoolLease> = None;
+        let mut pinned_endpoint_id: Option<String> = None;
         // Tool results and text steers cannot introduce new user images during this turn.
         let vision = history
             .messages
@@ -139,21 +143,26 @@ impl NativeLoopDriver {
                 .collect();
             let mut excluded = HashSet::new();
             let mut failed = None;
-            let was_pinned = pinned.is_some();
-            let (lease, output) = loop {
-                let lease = if let Some(l) = pinned.take() {
-                    l
-                } else {
-                    interruptible(
-                        &turn.cancel,
-                        self.pool.acquire(
-                            acquire_request(pool_id, Some(model), turn, &excluded, vision),
-                            turn.cancel.clone(),
+            let (endpoint_id, output) = loop {
+                let lease = interruptible(
+                    &turn.cancel,
+                    self.pool.acquire(
+                        acquire_request(
+                            pool_id,
+                            Some(model),
+                            turn,
+                            &excluded,
+                            vision,
+                            EndpointKindFilter::LlmApi,
                         ),
-                    )
-                    .await?
-                };
+                        turn.cancel.clone(),
+                    ),
+                )
+                .await?;
                 let ep = &lease.endpoint;
+                if pinned_endpoint_id.as_ref().is_some_and(|id| id != &ep.id) {
+                    return Err(error("cannot change endpoint after a studio write"));
+                }
                 if excluded.contains(&ep.id) {
                     return Err(error("router returned excluded endpoint"));
                 }
@@ -194,11 +203,13 @@ impl NativeLoopDriver {
                     breakdown: context.clone(),
                 });
                 let start = Instant::now();
+                let endpoint_id = ep.id.clone();
                 let stream = self.stream(req, protocol.clone(), turn, start).await;
+                drop(lease);
                 if let Some(u) = &stream.usage {
                     // Each attempted endpoint can independently report billable usage.
-                    let key = format!("{}:{}:{step}:{}", turn.ctx.thread_id, turn.id, ep.id);
-                    let mut call = turn.usage_call(key, "native", pool_id, &ep.id, model, u);
+                    let key = format!("{}:{}:{step}:{endpoint_id}", turn.ctx.thread_id, turn.id);
+                    let mut call = turn.usage_call(key, "native", pool_id, &endpoint_id, model, u);
                     call.context = Some(context);
                     call.ttft_ms = stream.first.map(|d| d.as_millis() as u64);
                     call.stream_duration_ms = stream.duration.map(|d| d.as_millis() as u64);
@@ -212,26 +223,26 @@ impl NativeLoopDriver {
                 match stream.output {
                     Ok(output) => {
                         self.pool.report(
-                            &ep.id,
+                            &endpoint_id,
                             EndpointOutcome::Ok {
                                 latency_ms: start.elapsed().as_millis() as u64,
                             },
                         );
-                        break (lease, output);
+                        break (endpoint_id, output);
                     }
                     Err(WireError::Http {
                         status,
                         retry_after_ms,
                     }) if outcome(status, retry_after_ms).is_some() => {
                         self.pool
-                            .report(&ep.id, outcome(status, retry_after_ms).unwrap());
-                        if was_pinned {
+                            .report(&endpoint_id, outcome(status, retry_after_ms).unwrap());
+                        if pinned_endpoint_id.is_some() {
                             return Err(error(format!(
                                 "HTTP {status} after studio write; endpoint pinned"
                             )));
                         }
-                        excluded.insert(ep.id.clone());
-                        failed = Some((ep.id.clone(), format!("HTTP {status}")));
+                        excluded.insert(endpoint_id.clone());
+                        failed = Some((endpoint_id, format!("HTTP {status}")));
                     }
                     Err(e) => return Err(error(e)),
                 }
@@ -250,69 +261,10 @@ impl NativeLoopDriver {
             turn.redactor.message(&mut assistant);
             history.messages.push(assistant);
             let had_tools = !calls.is_empty();
-            let mut definitions = HashMap::new();
-            if had_tools {
-                definitions.reserve(tools.len());
-                for definition in &tools {
-                    // Preserve the first advertised definition for duplicate tool names.
-                    definitions
-                        .entry(definition.name.as_str())
-                        .or_insert(definition);
-                }
-            }
-            // This request has completed on the required endpoint. Only writes
-            // performed by its tool batch can pin the next request.
-            let mut wrote = false;
-            let mut leases = crate::scoped_mcp::WriteLeases::new(lease_manager.clone(), &turn.ctx);
-            for c in calls {
-                let begin = Instant::now();
-                turn.tool_started(&c);
-                let result = if turn.cancel.is_cancelled() {
-                    Err("cancelled".to_string())
-                } else if let Some(def) = definitions.get(c.name.as_str()).copied() {
-                    if def.is_write {
-                        async {
-                            crate::scoped_mcp::validate_arguments(def, &c.arguments)?;
-                            if let Some(binding) = &turn.workspace {
-                                binding.bind(&mut turn.ctx, studio).await?;
-                            }
-                            leases
-                                .acquire(studio.resolve_lease_keys(&c.name, &c.arguments))
-                                .await?;
-                            if turn.cancel.is_cancelled() {
-                                return Err(error("turn cancelled"));
-                            }
-                            wrote = true;
-                            let result =
-                                studio.call_tool(&turn.ctx, c.clone()).await.map_err(error);
-                            if let Some(binding) = &turn.workspace {
-                                binding.tool_returned(&c).await;
-                            }
-                            result
-                        }
-                        .await
-                        .map_err(|e| e.to_string())
-                    } else {
-                        interruptible(&turn.cancel, studio.call_tool(&turn.ctx, c.clone()))
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                } else {
-                    Err("tool outside role/studio allowlist".to_owned())
-                };
-                let r = result.unwrap_or_else(|msg| ToolResult {
-                    ok: false,
-                    content: vec![serde_json::json!({"type":"text","text":msg})],
-                    wrote_targets: vec![],
-                });
-                turn.tool_finished(&c, &r, begin);
-                wrote |= !r.wrote_targets.is_empty();
-                history.messages.push(CanonicalMessage::Tool {
-                    call: turn.redactor.call(&c),
-                    result: turn.redactor.result(r),
-                });
-            }
+            let mut leases = WriteLeases::new(lease_manager.clone(), &turn.ctx);
+            let batch = run_tools(turn, studio, &mut leases, history, &tools, calls).await;
             leases.release().await?;
+            let wrote = batch?;
             if leases.lost_lease.is_cancelled() {
                 return Err(error("studio lease expired"));
             }
@@ -323,9 +275,107 @@ impl NativeLoopDriver {
                 return Ok(());
             }
             if wrote {
-                pinned = Some(lease);
+                pinned_endpoint_id = Some(endpoint_id);
             }
         }
         Err(error("native step limit reached"))
     }
+}
+
+async fn run_tools(
+    turn: &mut Turn,
+    studio: &dyn StudioPlugin,
+    leases: &mut WriteLeases,
+    history: &mut CanonicalTranscript,
+    tools: &[ToolDef],
+    calls: Vec<ToolCall>,
+) -> Result<bool, RuntimeError> {
+    if calls.is_empty() {
+        return Ok(false);
+    }
+    let mut definitions = HashMap::with_capacity(tools.len());
+    for def in tools {
+        definitions.entry(def.name.as_str()).or_insert(def);
+    }
+    let mut wrote = false;
+    let mut panicked = false;
+    for call in calls {
+        let begin = Instant::now();
+        turn.tool_started(&call);
+        let result = if panicked {
+            Err(error("tool skipped after a studio panic"))
+        } else {
+            let invoke = invoke_tool(
+                turn,
+                studio,
+                leases,
+                definitions.get(call.name.as_str()).copied(),
+                &call,
+                &mut wrote,
+            );
+            std::panic::AssertUnwindSafe(invoke)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    panicked = true;
+                    Err(error("studio tool panicked"))
+                })
+        };
+        if let Some(binding) = &turn.workspace
+            && result.as_ref().is_ok_and(|r| r.workspace_released)
+        {
+            binding.tool_returned().await;
+        }
+        let r = result.unwrap_or_else(|e| ToolResult {
+            ok: false,
+            content: vec![serde_json::json!({"type":"text","text":e.to_string()})],
+            ..Default::default()
+        });
+        turn.tool_finished(&call, &r, begin);
+        wrote |= !r.wrote_targets.is_empty();
+        history.messages.push(CanonicalMessage::Tool {
+            call: turn.redactor.call(&call),
+            result: turn.redactor.result(r),
+        });
+    }
+    if panicked {
+        Err(error("studio tool panicked"))
+    } else {
+        Ok(wrote)
+    }
+}
+
+async fn invoke_tool(
+    turn: &mut Turn,
+    studio: &dyn StudioPlugin,
+    leases: &mut WriteLeases,
+    definition: Option<&ToolDef>,
+    call: &ToolCall,
+    wrote: &mut bool,
+) -> Result<ToolResult, RuntimeError> {
+    if turn.cancel.is_cancelled() {
+        return Err(error("turn cancelled"));
+    }
+    let def = definition.ok_or_else(|| error("tool outside role/studio allowlist"))?;
+    if !def.is_write {
+        if matches!(call.name.as_str(), "os_delegate" | "os_delegate_start") {
+            *wrote = true;
+        }
+        return interruptible(&turn.cancel, studio.call_tool(&turn.ctx, call.clone())).await;
+    }
+    crate::scoped_mcp::validate_arguments(def, &call.arguments)?;
+    if let Some(binding) = &turn.workspace {
+        binding.bind(&mut turn.ctx, studio).await?;
+    }
+    leases
+        .acquire(studio.resolve_lease_keys(&call.name, &call.arguments))
+        .await?;
+    if turn.cancel.is_cancelled() {
+        return Err(error("turn cancelled"));
+    }
+    *wrote = true;
+    studio
+        .call_tool(&turn.ctx, call.clone())
+        .await
+        .map_err(error)
 }

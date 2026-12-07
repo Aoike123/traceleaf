@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 fn endpoint(id: &str, pool_id: &str) -> PoolEndpoint {
     PoolEndpoint {
@@ -89,9 +90,14 @@ async fn cli_oauth_config_json_is_preserved() {
     assert_eq!(loaded.endpoint_kind, endpoint.endpoint_kind);
 }
 
-#[test]
-fn bulk_resolution_requires_an_explicit_inbox_row_even_across_batches() {
+#[tokio::test]
+async fn bulk_resolution_requires_an_explicit_inbox_row_even_across_batches() {
     let db = OsDb::open_in_memory().unwrap();
+    let wakeup = db.subscribe_attention_wakeup();
+    // Consume the notification from database initialization.
+    tokio::time::timeout(Duration::ZERO, wakeup.notified())
+        .await
+        .unwrap();
     db.with_conn(|conn| {
         conn.execute("INSERT INTO workspaces(id,studio_id,root_path,display_name,created_at_ms,last_opened_ms)
             VALUES('batch','video','batch','Batch',1,1)", [])?;
@@ -103,6 +109,9 @@ fn bulk_resolution_requires_an_explicit_inbox_row_even_across_batches() {
         Ok(())
     }).unwrap();
     let router = crate::ManagedPoolRouter::with_db([], db.clone()).unwrap();
+    tokio::time::timeout(Duration::ZERO, wakeup.notified())
+        .await
+        .expect("reconciled alerts must wake the attention consumer");
     let alerts = router.ambiguous_alerts();
     assert_eq!(alerts.len(), ALERT_BATCH + 2);
     let missing = &alerts[0];

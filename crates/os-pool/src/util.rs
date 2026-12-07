@@ -1,16 +1,10 @@
 //! Small shared helpers for the direct-connect pool runtime.
 
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Wall-clock milliseconds since the Unix epoch.
-///
-/// The pool deliberately depends only on `std`; no external clock crate is used.
 pub(crate) fn now_ms() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_millis().min(i64::MAX as u128) as i64,
-        Err(_) => 0,
-    }
+    os_core::time::now_ms()
 }
 
 /// Saturating `i64` millisecond addition.

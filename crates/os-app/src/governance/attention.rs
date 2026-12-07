@@ -1,0 +1,112 @@
+use os_db::{AttentionItem as DbAttentionItem, OsDb, rusqlite};
+use os_governance::{AttentionItem, AttentionKind, resolve_attention_and_apply};
+use serde_json::Value;
+
+use crate::{MeridianApp, error::AppError};
+
+fn parse_attention_kind(raw: &str) -> AttentionKind {
+    match raw {
+        "approval" => AttentionKind::Approval,
+        "ask_user" => AttentionKind::AskUser,
+        "phase_gate" => AttentionKind::PhaseGate,
+        "ambiguous_alert" => AttentionKind::AmbiguousAlert,
+        "merge_conflict" => AttentionKind::MergeConflict,
+        _ => AttentionKind::Approval,
+    }
+}
+
+pub(super) fn row_to_attention_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttentionItem> {
+    let kind: String = row.get("kind")?;
+    let payload: String = row.get("payload_json")?;
+    Ok(AttentionItem {
+        id: row.get("id")?,
+        studio_id: row.get("studio_id")?,
+        workspace_id: row.get("workspace_id")?,
+        thread_id: row.get("thread_id")?,
+        kind: parse_attention_kind(&kind),
+        priority: row.get("priority")?,
+        summary: row.get("summary")?,
+        payload_json: serde_json::from_str(&payload).unwrap_or(Value::Null),
+        status: row.get("status")?,
+        created_at_ms: row.get("created_at_ms")?,
+    })
+}
+
+fn db_to_domain_attention(row: DbAttentionItem) -> AttentionItem {
+    let priority = i32::try_from(row.priority).unwrap_or(i32::MAX);
+    AttentionItem {
+        id: row.id,
+        studio_id: row.studio_id,
+        workspace_id: row.workspace_id,
+        thread_id: row.thread_id,
+        kind: parse_attention_kind(&row.kind),
+        priority,
+        summary: row.summary,
+        payload_json: serde_json::from_str(&row.payload_json).unwrap_or(Value::Null),
+        status: row.status,
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+pub(super) fn list_attention_queue_sync(
+    db: &OsDb,
+    include_resolved: Option<bool>,
+) -> Result<Vec<AttentionItem>, AppError> {
+    let include_all = include_resolved.unwrap_or(false);
+    db.with_conn(|conn| {
+        let sql = if include_all {
+            "SELECT id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms
+             FROM attention_queue ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, priority DESC, created_at_ms ASC"
+        } else {
+            "SELECT id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms
+             FROM attention_queue WHERE status = 'pending' ORDER BY priority DESC, created_at_ms ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_attention_item)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .map_err(AppError::from)
+}
+
+impl MeridianApp {
+    pub async fn list_attention_queue(
+        &self,
+        include_resolved: Option<bool>,
+    ) -> Result<Vec<AttentionItem>, AppError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || list_attention_queue_sync(&db, include_resolved))
+            .await
+            .map_err(|e| AppError::Runtime(format!("list attention queue failed: {e}")))?
+    }
+
+    pub async fn take_attention_updates(&self) -> Result<Vec<AttentionItem>, AppError> {
+        let db = self.db.clone();
+        let rows = tokio::task::spawn_blocking(move || db.drain_attention_outbox())
+            .await
+            .map_err(|e| AppError::Runtime(format!("drain attention outbox failed: {e}")))??;
+        Ok(rows.into_iter().map(db_to_domain_attention).collect())
+    }
+
+    pub async fn resolve_attention_item(
+        &self,
+        id: &str,
+        resolution: Value,
+    ) -> Result<AttentionItem, AppError> {
+        if id.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "attention id must not be empty".into(),
+            ));
+        }
+        let db = self.db.clone();
+        let id_owned = id.to_owned();
+        let (item, job_id) =
+            tokio::task::spawn_blocking(move || resolve_attention_and_apply(&db, &id_owned, resolution))
+                .await
+                .map_err(|e| AppError::Runtime(format!("resolve attention failed: {e}")))??;
+
+        if let Some(job_id) = job_id {
+            self.pool_router.resolve_ambiguous(&job_id);
+        }
+        Ok(item)
+    }
+}

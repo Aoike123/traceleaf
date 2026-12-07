@@ -1,6 +1,38 @@
 use super::*;
 
 #[tokio::test]
+async fn cancelling_a_cli_turn_interrupts_an_inflight_mcp_write() {
+    let f = Fixture::new(vec![], true);
+    f.studio.block_tool.store(true, Ordering::SeqCst);
+    let tid = f.thread(cli()).await;
+    let mut rx = f.rt.subscribe();
+    let turn = f.rt.send_turn(&tid, input("write")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !matches!(
+            rx.recv().await.unwrap(),
+            RuntimeEvent::ToolCallStarted { .. }
+        ) {}
+    })
+    .await
+    .unwrap();
+    f.rt.cancel(&tid).await.unwrap();
+    let (node, status) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), finish(&mut rx, &turn))
+            .await
+            .expect("an MCP write kept the cancelled CLI alive");
+    assert_eq!(status, TurnFinishStatus::Cancelled);
+    assert_eq!(
+        f.db.thread(&tid)
+            .unwrap()
+            .unwrap()
+            .active_leaf_id
+            .as_deref(),
+        Some(node.as_str())
+    );
+    assert_eq!(f.studio.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn cli_rechecks_other_account_homes_immediately_before_launch() {
     let f = Fixture::new(vec![], false);
     let first = f.router.homes.0.join("a");
@@ -936,9 +968,11 @@ async fn live_agy_acp_initialize_handshake() {
         )
         .unwrap(),
     ));
-    let server = crate::mcp_http::McpServer::start(gate, "live-smoke-token".into())
-        .await
-        .unwrap();
+    let server = crate::mcp_http::McpServer::start(
+        gate, "live-smoke-token".into(), &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let driver = os_pool::builtin_cli_presets()
         .into_iter()
         .find(|p| p.driver_id == "agy")

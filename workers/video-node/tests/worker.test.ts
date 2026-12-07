@@ -4,9 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseComposition } from '../nodes/composition/shared/document.ts';
-import { editVoice, timing, validateVoice } from '../nodes/voice/shared/voice.ts';
 import {
   assertPathWithinRoot,
   PathGuardError,
@@ -17,9 +16,15 @@ import {
   RenderOutputConflictError,
   RenderQueue,
 } from '../src/render-queue.ts';
-import { createWorkerDispatcher, resolveVideoLeaseKeys } from '../src/rpc.ts';
+import {
+  parseRunnerRequest,
+  runOneShotExport,
+  RunnerInputError,
+  type RemotionRunnerResult,
+} from '../src/remotion-runner.ts';
 
 const WORKER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const RUNNER_ENTRY = path.join(WORKER_ROOT, 'src', 'remotion-runner.ts');
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -35,6 +40,36 @@ function collectTsFiles(dir: string): string[] {
   return out;
 }
 
+function createPrebuiltBundleDir(rootDir: string, name = 'dist-bundle'): string {
+  const bundleDir = path.join(rootDir, name);
+  fs.mkdirSync(bundleDir, { recursive: true });
+  fs.writeFileSync(path.join(bundleDir, 'index.html'), '<html></html>');
+  fs.writeFileSync(path.join(bundleDir, 'bundle.js'), 'console.log("ok");');
+  fs.writeFileSync(path.join(bundleDir, 'vw-bundle.json'), JSON.stringify({ format: 1 }));
+  return bundleDir;
+}
+
+const compositionDocument = {
+  version: 1,
+  id: 'main',
+  name: 'Main',
+  width: 1920,
+  height: 1080,
+  fps: 30,
+  duration: 5,
+  sources: {
+    bg: { kind: 'image', path: 'assets/bg.png' },
+  },
+  layers: [
+    {
+      id: 'bg',
+      name: 'Background',
+      time: { start: 0, duration: 5 },
+      source: 'bg',
+    },
+  ],
+};
+
 test('Exit Gate #1: zero @deepseek-ai/* or cordis references in slim video-node (src, nodes)', () => {
   const pkgRaw = fs.readFileSync(path.join(WORKER_ROOT, 'package.json'), 'utf8');
   assert.equal(pkgRaw.includes('@deepseek-ai/'), false);
@@ -44,7 +79,7 @@ test('Exit Gate #1: zero @deepseek-ai/* or cordis references in slim video-node 
     ...collectTsFiles(path.join(WORKER_ROOT, 'src')),
     ...collectTsFiles(path.join(WORKER_ROOT, 'nodes')),
   ];
-  assert.ok(tsFiles.length >= 50, `expected >= 50 ts files across src/nodes, got ${tsFiles.length}`);
+  assert.ok(tsFiles.length >= 5, `expected retained ts files, got ${tsFiles.length}`);
   for (const file of tsFiles) {
     const content = fs.readFileSync(file, 'utf8');
     assert.equal(
@@ -56,6 +91,17 @@ test('Exit Gate #1: zero @deepseek-ai/* or cordis references in slim video-node 
       /\bcordis\b/i.test(content),
       false,
       `found forbidden cordis reference in ${file}`,
+    );
+  }
+});
+
+test('src has zero imports from nodes/composition/host/', () => {
+  for (const file of collectTsFiles(path.join(WORKER_ROOT, 'src'))) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.equal(
+      content.includes('nodes/composition/host'),
+      false,
+      `forbidden host import in ${file}`,
     );
   }
 });
@@ -81,6 +127,7 @@ test('Preserved creative nodepacks, schemas, styles, Remotion runtime, and prune
     'html.json',
     'image.json',
     'md.json',
+    'pack.json',
     'subtitle.json',
     'text.json',
     'video.json',
@@ -95,55 +142,30 @@ test('Preserved creative nodepacks, schemas, styles, Remotion runtime, and prune
     );
   }
 
-  assert.equal(
-    fs.existsSync(path.join(WORKER_ROOT, 'nodes', 'composition', 'composition.json')),
-    true,
-  );
-  assert.equal(
-    fs.existsSync(path.join(WORKER_ROOT, 'nodes', 'voice', 'voice.json')),
-    true,
-  );
-  assert.equal(
-    fs.existsSync(path.join(WORKER_ROOT, 'src', 'host', 'export', 'remotion', 'runtime.ts')),
-    true,
-  );
+  for (const preserved of [
+    path.join('nodes', 'composition', 'composition.json'),
+    path.join('nodes', 'voice', 'voice.json'),
+    path.join('nodes', 'composition', 'shared', 'document.ts'),
+    path.join('src', 'host', 'export', 'remotion', 'runtime.ts'),
+    path.join('src', 'path-guard.ts'),
+    path.join('src', 'protocol.ts'),
+    path.join('src', 'render-queue.ts'),
+    path.join('src', 'remotion-runner.ts'),
+  ]) {
+    assert.equal(fs.existsSync(path.join(WORKER_ROOT, preserved)), true, `missing ${preserved}`);
+  }
 
-  const compDoc = parseComposition({
-    version: 1,
-    id: 'main',
-    name: 'Main',
-    width: 1920,
-    height: 1080,
-    fps: 30,
-    duration: 5,
-    sources: {
-      bg: { kind: 'image', path: 'assets/bg.png' },
-    },
-    layers: [
-      {
-        id: 'bg',
-        name: 'Background',
-        time: { start: 0, duration: 5 },
-        source: 'bg',
-      },
-    ],
-  });
+  const compDoc = parseComposition(compositionDocument);
   assert.equal(compDoc.name, 'Main');
   assert.equal(compDoc.duration, 5);
+  assert.equal(compDoc.layers.length, 1);
 
-  const voiceDoc = validateVoice({
-    version: 1,
-    title: 'Intro',
-    voice: null,
-    updatedAt: '2026-01-01T00:00:00Z',
-    sentences: [{ id: 's1', text: 'Hello', state: 'empty' }],
-  });
-  const edited = editVoice(voiceDoc, { title: 'Intro v2' });
-  assert.equal(edited.title, 'Intro v2');
-  assert.equal(timing(edited).duration, 0);
-
-  // Superseded backend directories must stay pruned
+  // Superseded backend directories and dead entry points must stay pruned.
   for (const pruned of [
+    path.join('nodes', 'composition', 'host'),
+    path.join('nodes', 'voice', 'shared', 'voice.ts'),
+    path.join('src', 'rpc.ts'),
+    path.join('src', 'index.ts'),
     'drivers',
     path.join('src', 'shared'),
     path.join('src', 'workspace-scanner.ts'),
@@ -180,17 +202,251 @@ test('Gate 4: path guard accepts in-root paths and blocks traversal, NUL, UNC, a
   }
 });
 
-test('resolveVideoLeaseKeys resolves export lease keys accurately', () => {
-  assert.deepEqual(resolveVideoLeaseKeys('vw_export_render', { output_rel_path: 'out/film.mp4' }), [
-    'video:export:out/film.mp4',
-  ]);
-  assert.deepEqual(resolveVideoLeaseKeys('vw_render_export', { output_rel_path: 'out/film.mp4' }), [
-    'video:export:out/film.mp4',
-  ]);
-  assert.deepEqual(resolveVideoLeaseKeys('vw_export_render', { node: 'comp_1', output_rel_path: 'out/film.mp4' }), [
-    'video:node:comp_1',
-  ]);
-  assert.deepEqual(resolveVideoLeaseKeys('vw_export_status', {}), []);
+test('protocol_version, request validation, and staging parsing follow the Rust contract', () => {
+  assert.throws(() => parseRunnerRequest(null), RunnerInputError);
+  assert.throws(() => parseRunnerRequest({ workspace_id: 'ws' }), RunnerInputError);
+  assert.throws(
+    () =>
+      parseRunnerRequest({
+        protocol_version: 2,
+        workspace_id: 'ws',
+        root_path: '/tmp/ws',
+        output_rel_path: 'out/film.mp4',
+      }),
+    RunnerInputError,
+  );
+
+  const valid = parseRunnerRequest({
+    protocol_version: 1,
+    job_id: 'job_1',
+    workspace_id: 'ws_1',
+    root_path: '/tmp/ws',
+    output_rel_path: 'out/film.mp4',
+    composition_id: 'Main',
+    deliverable_id: 'deliv_1',
+    staging_output_path: path.join(os.tmpdir(), 'staging', 'job_1.mp4.tmp'),
+  });
+  assert.equal(valid.protocol_version, 1);
+  assert.equal(valid.job_id, 'job_1');
+  assert.equal(valid.composition_id, 'Main');
+  assert.ok(valid.staging_output_path?.endsWith('job_1.mp4.tmp'));
+});
+
+test('createRemotionExecutor passes { composition: doc } as inputProps to selectComposition and renderMedia', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-inputprops-'));
+  try {
+    const bundleDir = createPrebuiltBundleDir(tmp);
+    fs.writeFileSync(
+      path.join(tmp, 'main.composition.json'),
+      JSON.stringify(compositionDocument),
+    );
+    let selected: Record<string, unknown> | undefined;
+    let rendered: Record<string, unknown> | undefined;
+    const executor = createRemotionExecutor({
+      resolveBundle: async () => bundleDir,
+      loadRenderer: async () => ({
+        selectComposition: async (opts) => {
+          selected = opts as unknown as Record<string, unknown>;
+          return {
+            id: String(opts.id),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            durationInFrames: 90,
+            inputProps: opts.inputProps,
+          };
+        },
+        renderMedia: async (opts) => {
+          rendered = opts as unknown as Record<string, unknown>;
+          fs.writeFileSync(opts.outputLocation, Buffer.from('ftypmp42-inputprops'));
+        },
+      }),
+    });
+
+    const queue = new RenderQueue(1, executor);
+    const { completion } = queue.enqueue({
+      job_id: 'inputprops',
+      workspace_id: 'ws_input',
+      root_path: tmp,
+      composition_id: 'main',
+      output_rel_path: 'out/main.mp4',
+    });
+    const record = await completion;
+    assert.equal(record.status, 'completed');
+
+    assert.ok(selected && rendered);
+    const selectedProps = selected.inputProps as { composition: { name: string; duration: number } };
+    const renderedProps = rendered.inputProps as { composition: { name: string; duration: number } };
+    assert.equal(selectedProps.composition.name, 'Main');
+    assert.equal(selectedProps.composition.duration, 5);
+    assert.deepEqual(renderedProps, selectedProps);
+    assert.equal(fs.readFileSync(path.join(tmp, 'out', 'main.mp4'), 'utf8'), 'ftypmp42-inputprops');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runOneShotExport renders into staging_output_path and returns that path with protocol_version', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-staging-'));
+  const ws = path.join(base, 'ws');
+  const staging = path.join(base, '.meridian', 'render-staging', 'job_stage.mp4.tmp');
+  fs.mkdirSync(ws, { recursive: true });
+  try {
+    createPrebuiltBundleDir(ws);
+    const executor = createRemotionExecutor({
+      resolveBundle: async () => path.join(ws, 'dist-bundle'),
+      loadRenderer: async () => ({
+        selectComposition: async ({ id }) => ({
+          id,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          durationInFrames: 30,
+        }),
+        renderMedia: async ({ outputLocation }) => {
+          fs.writeFileSync(outputLocation, Buffer.from('ftypmp42-staged'));
+        },
+      }),
+    });
+    const res = await runOneShotExport(
+      {
+        protocol_version: 1,
+        job_id: 'job_stage',
+        workspace_id: 'ws_stage',
+        root_path: ws,
+        composition_id: 'dist-bundle',
+        output_rel_path: 'out/final.mp4',
+        staging_output_path: staging,
+      },
+      { executor },
+    );
+    assert.equal(res.protocol_version, 1);
+    assert.equal(res.ok, true);
+    assert.equal(res.job?.status, 'completed');
+    assert.equal(res.job?.output_path, staging);
+    const stat = fs.lstatSync(staging);
+    assert.equal(stat.isFile(), true);
+    assert.equal(stat.isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(staging, 'utf8'), 'ftypmp42-staged');
+    assert.equal(fs.existsSync(path.join(ws, 'out', 'final.mp4')), false);
+    assert.equal(fs.existsSync(path.join(ws, 'out')), false);
+    assert.equal(fs.readdirSync(ws).includes('.meridian'), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('runOneShotExport rejects a symlinked staging leaf without writing the workspace', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-staging-link-'));
+  const ws = path.join(base, 'ws');
+  const outside = path.join(base, 'outside');
+  const staging = path.join(base, 'staging', 'linked.mp4.tmp');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(path.dirname(staging), { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, 'keep.txt'), 'outside');
+  try {
+    createPrebuiltBundleDir(ws);
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(outside, staging, linkType);
+    const res = await runOneShotExport({
+      protocol_version: 1,
+      job_id: 'job_link',
+      workspace_id: 'ws_link',
+      root_path: ws,
+      composition_id: 'dist-bundle',
+      output_rel_path: 'out/final.mp4',
+      staging_output_path: staging,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.job, null);
+    assert.ok(res.error && res.error.toLowerCase().includes('symlink'));
+    assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'outside');
+    assert.equal(fs.existsSync(path.join(ws, 'out')), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('one-shot runner subprocess exits cleanly with a single protocol_version 1 line', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-runner-cli-'));
+  const ws = path.join(base, 'ws');
+  const staging = path.join(base, 'staging', 'cli.mp4.tmp');
+  fs.mkdirSync(ws, { recursive: true });
+  try {
+    createPrebuiltBundleDir(ws);
+    const hookPath = path.join(base, 'remotion-fixture-hook.mjs');
+    fs.writeFileSync(
+      hookPath,
+      [
+        "import fs from 'node:fs';",
+        "import { registerHooks } from 'node:module';",
+        'registerHooks({',
+        '  resolve(specifier, context, nextResolve) {',
+        "    if (specifier === '@remotion/renderer') {",
+        "      return { url: 'meridian-fixture://remotion-renderer', shortCircuit: true };",
+        '    }',
+        '    return nextResolve(specifier, context);',
+        '  },',
+        '  load(url, context, nextLoad) {',
+        "    if (url === 'meridian-fixture://remotion-renderer') {",
+        '      return {',
+        "        format: 'module',",
+        '        shortCircuit: true,',
+        '        source: `',
+        "          import fs from 'node:fs';",
+        '          export async function selectComposition({ id, inputProps }) {',
+        '            return { id, width: 1920, height: 1080, fps: 30, durationInFrames: 90, inputProps };',
+        '          }',
+        '          export async function renderMedia({ outputLocation }) {',
+        "            fs.writeFileSync(outputLocation, 'ftypmp42-cli-staged');",
+        '          }',
+        '        `,',
+        '      };',
+        '    }',
+        '    return nextLoad(url, context);',
+        '  },',
+        '});',
+      ].join('\n'),
+    );
+
+    const requestJson = JSON.stringify({
+      protocol_version: 1,
+      job_id: 'ren_cli_stage',
+      workspace_id: 'ws_cli',
+      root_path: ws,
+      composition_id: 'dist-bundle',
+      output_rel_path: 'exports/cli-final.mp4',
+      staging_output_path: staging,
+    });
+    const child = spawn(
+      process.execPath,
+      ['--import', pathToFileURL(hookPath).href, RUNNER_ENTRY, '--request', requestJson],
+      { cwd: WORKER_ROOT, stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk));
+    child.stdin?.end();
+    const exitCode = await new Promise<number | null>((resolve) => child.on('close', resolve));
+    assert.equal(exitCode, 0, Buffer.concat(stderr).toString('utf8'));
+
+    const lines = Buffer.concat(stdout)
+      .toString('utf8')
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0);
+    assert.equal(lines.length, 1, 'the one-shot runner must print exactly one JSON line');
+    const parsed = JSON.parse(lines[0]) as RemotionRunnerResult;
+    assert.equal(parsed.protocol_version, 1);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.job?.status, 'completed');
+    assert.equal(parsed.job?.output_path, staging);
+    assert.equal(fs.existsSync(staging), true);
+    assert.equal(fs.existsSync(path.join(ws, 'exports', 'cli-final.mp4')), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test('RenderQueue clamps concurrency to 1..=2 and caps peak active jobs without deadlock', async () => {
@@ -241,24 +497,18 @@ test('RenderQueue clamps concurrency to 1..=2 and caps peak active jobs without 
   }
 });
 
-test('RenderQueue default executor invokes Remotion runtime and reports descriptive failed state when renderer absent', async () => {
+test('RenderQueue default executor reports a descriptive failure when the renderer is absent', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-remotion-'));
   try {
-    const bundleDir = path.join(tmp, 'dist-bundle');
-    fs.mkdirSync(bundleDir, { recursive: true });
-    fs.writeFileSync(path.join(bundleDir, 'index.html'), '<html></html>');
-    fs.writeFileSync(path.join(bundleDir, 'bundle.js'), 'console.log("ok");');
-    fs.writeFileSync(path.join(bundleDir, 'vw-bundle.json'), JSON.stringify({ format: 1 }));
-
+    createPrebuiltBundleDir(tmp);
     const queue = new RenderQueue(2);
-    const { record, completion } = queue.enqueue({
+    const { completion } = queue.enqueue({
       job_id: 'ren_real_runtime',
       workspace_id: 'ws_rt',
       root_path: tmp,
       composition_id: 'dist-bundle',
       output_rel_path: 'out/final.mp4',
     });
-    assert.equal(record.status, 'running');
     const finalRecord = await completion;
     assert.equal(finalRecord.status, 'failed');
     assert.ok(finalRecord.error && finalRecord.error.includes('@remotion/renderer'));
@@ -268,84 +518,7 @@ test('RenderQueue default executor invokes Remotion runtime and reports descript
   }
 });
 
-test('RenderQueue completes real MP4 artifact export via local bundle executor and vw_render_export alias', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-remotion-ok-'));
-  try {
-    const bundleDir = path.join(tmp, 'dist-bundle');
-    fs.mkdirSync(bundleDir, { recursive: true });
-    fs.writeFileSync(path.join(bundleDir, 'index.html'), '<html></html>');
-    fs.writeFileSync(path.join(bundleDir, 'bundle.js'), 'console.log("ok");');
-    fs.writeFileSync(path.join(bundleDir, 'vw-bundle.json'), JSON.stringify({ format: 1 }));
-
-    const executor = createRemotionExecutor({
-      loadRenderer: async () => ({
-        selectComposition: async ({ id }) => ({
-          id,
-          width: 1280,
-          height: 720,
-          fps: 30,
-          durationInFrames: 90,
-        }),
-        renderMedia: async ({ outputLocation }) => {
-          fs.writeFileSync(outputLocation, Buffer.from('ftypmp42-rendered-artifact'));
-        },
-      }),
-    });
-
-    const queue = new RenderQueue(2, executor);
-    const { completion } = queue.enqueue({
-      job_id: 'ren_ok_1',
-      workspace_id: 'ws_ok',
-      root_path: tmp,
-      composition_id: 'dist-bundle',
-      output_rel_path: 'out/final.mp4',
-    });
-    const finalRecord = await completion;
-    assert.equal(finalRecord.status, 'completed');
-    assert.ok(finalRecord.output_path);
-    assert.equal(fs.readFileSync(finalRecord.output_path, 'utf8'), 'ftypmp42-rendered-artifact');
-
-    const dispatcher = createWorkerDispatcher({ renderLimit: 2, renderExecutor: executor });
-    const ctx = {
-      studio_id: 'video',
-      workspace_id: 'ws_ok',
-      root_path: tmp,
-      thread_id: 'thr_1',
-      role_id: 'director',
-    };
-    const aliasRes = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c_alias',
-          name: 'vw_render_export',
-          arguments: {
-            composition_id: 'dist-bundle',
-            output_rel_path: 'out/alias-final.mp4',
-            wait: true,
-          },
-        },
-      },
-    });
-    assert.ok('result' in aliasRes);
-    const aliasPayload = aliasRes.result as {
-      ok: boolean;
-      wrote_targets: string[];
-      content: Array<{ job: { status: string; output_path: string } }>;
-    };
-    assert.equal(aliasPayload.ok, true);
-    assert.deepEqual(aliasPayload.wrote_targets, ['out/alias-final.mp4']);
-    assert.equal(aliasPayload.content[0].job.status, 'completed');
-    assert.equal(fs.existsSync(aliasPayload.content[0].job.output_path), true);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('Gate 4: export path validation blocks symlinks escaping root, symlinks to .meridian/.vw, and TOCTOU parent swaps', async () => {
+test('Gate 4: export path validation blocks symlinks escaping root and TOCTOU parent swaps', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-sym-'));
   const ws = path.join(base, 'ws');
   const outside = path.join(base, 'outside');
@@ -360,11 +533,7 @@ test('Gate 4: export path validation blocks symlinks escaping root, symlinks to 
   fs.symlinkSync(path.join(ws, '.meridian'), path.join(ws, 'exports', 'hidden-meridian'), dirLinkType);
   fs.symlinkSync(path.join(ws, '.vw'), path.join(ws, 'exports', 'hidden-vw'), dirLinkType);
 
-  const bundleDir = path.join(ws, 'dist-bundle');
-  fs.mkdirSync(bundleDir, { recursive: true });
-  fs.writeFileSync(path.join(bundleDir, 'index.html'), '<html></html>');
-  fs.writeFileSync(path.join(bundleDir, 'bundle.js'), 'console.log("ok");');
-  fs.writeFileSync(path.join(bundleDir, 'vw-bundle.json'), JSON.stringify({ format: 1 }));
+  createPrebuiltBundleDir(ws, 'dist-bundle');
 
   try {
     const queue = new RenderQueue(2);
@@ -384,43 +553,9 @@ test('Gate 4: export path validation blocks symlinks escaping root, symlinks to 
       );
     }
 
-    const dispatcher = createWorkerDispatcher();
-    const ctx = {
-      studio_id: 'video',
-      workspace_id: 'ws_sym',
-      root_path: ws,
-      thread_id: 'thr_1',
-      role_id: 'director',
-    };
-    const rpcHidden = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'render/enqueue',
-      params: {
-        workspace_id: 'ws_sym',
-        root_path: ws,
-        output_rel_path: 'exports/hidden-meridian/out.mp4',
-      },
-    });
-    assert.ok('error' in rpcHidden);
-
-    const rpcEscape = await dispatcher.handleRequest({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'c_esc',
-          name: 'vw_export_render',
-          arguments: { output_rel_path: 'exports/escape/out.mp4' },
-        },
-      },
-    });
-    assert.ok('error' in rpcEscape);
-
     let renderMediaCalled = false;
     const toctouExecutor = createRemotionExecutor({
+      resolveBundle: async () => path.join(ws, 'dist-bundle'),
       loadRenderer: async () => ({
         selectComposition: async ({ id }) => {
           const toctouParent = path.join(ws, 'toctou-out');
@@ -460,7 +595,7 @@ test('Gate 4: export path validation blocks symlinks escaping root, symlinks to 
   }
 });
 
-test('RenderQueue rejects concurrent duplicate outputPath and allows sequential re-render after completion', async () => {
+test('RenderQueue rejects concurrent duplicate outputPath and allows sequential re-render', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-dup-out-'));
   try {
     const queue = new RenderQueue(2);
@@ -517,166 +652,6 @@ test('RenderQueue rejects concurrent duplicate outputPath and allows sequential 
     assert.equal(done2.status, 'completed');
     assert.equal(fs.readFileSync(path.join(tmp, 'out', 'final.mp4'), 'utf8'), 'second');
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('Slim stdio JSON-RPC subprocess handles health, render enqueue/status, vw_export_render/status, and error handling', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-stdio-'));
-  const child = spawn(process.execPath, ['src/index.ts'], {
-    cwd: WORKER_ROOT,
-    env: { ...process.env, MERIDIAN_RENDER_LIMIT: '8' },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  try {
-    const stdoutChunks: string[] = [];
-    const stderrChunks: string[] = [];
-    child.stdout.on('data', (d) => stdoutChunks.push(String(d)));
-    child.stderr.on('data', (d) => stderrChunks.push(String(d)));
-
-    const ctx = {
-      studio_id: 'video',
-      workspace_id: 'ws_stdio',
-      root_path: tmp,
-      thread_id: 'thr_stdio',
-      role_id: 'director',
-    };
-
-    const send = (payload: unknown) => {
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
-    };
-
-    const waitResponses = (expectedCount: number) =>
-      new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('timeout waiting for stdio responses')), 10000);
-        const check = () => {
-          const text = stdoutChunks.join('');
-          const lines = text
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter(Boolean);
-          if (lines.length >= expectedCount) {
-            clearTimeout(timer);
-            child.stdout.off('data', check);
-            resolve(lines.map((l) => JSON.parse(l) as Record<string, unknown>));
-          }
-        };
-        child.stdout.on('data', check);
-        check();
-      });
-
-    send({ jsonrpc: '2.0', id: 1, method: 'worker/health' });
-    send({ jsonrpc: '2.0', id: 2, method: 'studio/list_tools' });
-    child.stdin.write('{not valid json\n');
-    send({ jsonrpc: '2.0', id: 3, method: 'unknown/method' });
-    send({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: { call_id: 'call_removed', name: 'vw_workspace_scan', arguments: {} },
-      },
-    });
-
-    const initialBatch = await waitResponses(5);
-    const byId = new Map(initialBatch.map((l) => [l.id, l]));
-
-    const health = byId.get(1)?.result as { ok: boolean; worker: string; render: { limit: number } };
-    assert.equal(health.ok, true);
-    assert.equal(health.worker, '@meridian/video-node');
-    assert.equal(health.render.limit, 2);
-
-    const toolNames = ((byId.get(2)?.result as Array<{ name: string }>) || []).map((t) => t.name);
-    assert.deepEqual(toolNames, ['vw_export_status', 'vw_export_render']);
-    assert.equal((byId.get(null)?.error as { code: number }).code, -32700);
-    assert.equal((byId.get(3)?.error as { code: number }).code, -32601);
-    assert.equal((byId.get(4)?.error as { code: number }).code, -32602);
-
-    send({
-      jsonrpc: '2.0',
-      id: 10,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: {
-          call_id: 'call_export_1',
-          name: 'vw_export_render',
-          arguments: { job_id: 'job_stdio_1', output_rel_path: 'exports/out1.mp4', wait: true },
-        },
-      },
-    });
-    const exportWaitBatch = await waitResponses(6);
-    const export1 = new Map(exportWaitBatch.map((l) => [l.id, l])).get(10)?.result as {
-      ok: boolean;
-      content: Array<{ job: { job_id: string; status: string }; stats: { limit: number } }>;
-    };
-    assert.equal(export1.ok, false);
-    assert.equal(export1.content[0].job.status, 'failed');
-    assert.equal(export1.content[0].stats.limit, 2);
-
-    send({
-      jsonrpc: '2.0',
-      id: 11,
-      method: 'render/enqueue',
-      params: {
-        job_id: 'job_stdio_2',
-        workspace_id: 'ws_stdio',
-        root_path: tmp,
-        output_rel_path: 'exports/out2.mp4',
-      },
-    });
-    send({
-      jsonrpc: '2.0',
-      id: 12,
-      method: 'render/status',
-      params: { job_id: 'job_stdio_1' },
-    });
-    send({
-      jsonrpc: '2.0',
-      id: 13,
-      method: 'studio/call_tool',
-      params: {
-        ctx,
-        call: { call_id: 'call_status_1', name: 'vw_export_status', arguments: { job_id: 'job_stdio_1' } },
-      },
-    });
-
-    const exportBatch = await waitResponses(9);
-    const exportById = new Map(exportBatch.map((l) => [l.id, l]));
-    const enqueue2 = exportById.get(11)?.result as {
-      job: { job_id: string; status: string };
-      stats: { limit: number };
-    };
-    assert.equal(enqueue2.job.job_id, 'job_stdio_2');
-    assert.equal(enqueue2.stats.limit, 2);
-
-    const status1 = exportById.get(12)?.result as { job: { job_id: string; status: string } };
-    assert.equal(status1.job.job_id, 'job_stdio_1');
-    assert.equal(status1.job.status, 'failed');
-
-    const toolStatus1 = exportById.get(13)?.result as {
-      ok: boolean;
-      content: Array<{ job: { job_id: string; status: string } }>;
-    };
-    assert.equal(toolStatus1.ok, true);
-    assert.equal(toolStatus1.content[0].job.job_id, 'job_stdio_1');
-    assert.equal(toolStatus1.content[0].job.status, 'failed');
-
-    child.stdin.end();
-    const exitCode = await new Promise<number | null>((resolve) => {
-      child.on('close', resolve);
-    });
-    assert.equal(exitCode, 0);
-    assert.equal(stderrChunks.join(''), '');
-
-    const rootEntries = fs.readdirSync(tmp);
-    assert.equal(rootEntries.includes('.meridian'), false);
-    assert.equal(rootEntries.includes('.vw'), false);
-  } finally {
-    if (child && child.exitCode === null && !child.killed) {
-      child.kill();
-    }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -106,10 +106,8 @@ fn dedupe_key_is_idempotent_and_output_reasoning_stay_separate() {
     assert!((cost - 0.05).abs() < 1e-12);
 }
 
-#[test]
-fn media_and_quota_writes_are_idempotent() {
-    let store = SqliteTelemetryStore::open_in_memory().unwrap();
-    let job = MediaJobTelemetry {
+fn running_media_job() -> MediaJobTelemetry {
+    MediaJobTelemetry {
         job_id: "job_1".to_string(),
         workspace_id: "ws".to_string(),
         studio_id: "video".to_string(),
@@ -122,13 +120,88 @@ fn media_and_quota_writes_are_idempotent() {
         endpoint_id: "ep".to_string(),
         driver_id: "ark".to_string(),
         model: None,
-        status: "completed".to_string(),
-        duration_ms: Some(10),
-        cost_usd: Some(0.35),
+        status: "running".to_string(),
+        duration_ms: None,
+        cost_usd: None,
         output_rel_path: None,
         created_at_ms: 1_000,
+        finished_at_ms: None,
+    }
+}
+
+#[test]
+fn media_job_upserts_completion_and_preserves_ambiguous_status() {
+    let store = SqliteTelemetryStore::open_in_memory().unwrap();
+    let running = running_media_job();
+    store.record_media_job_sync(&running).unwrap();
+
+    let completed = MediaJobTelemetry {
+        status: "completed".to_string(),
+        output_rel_path: Some("output/video.mp4".to_string()),
+        duration_ms: Some(10),
         finished_at_ms: Some(1_010),
+        cost_usd: Some(0.35),
+        model: Some("seedance".to_string()),
+        ..running.clone()
     };
+    store.record_media_job_sync(&completed).unwrap();
+    store
+        .record_media_job_sync(&MediaJobTelemetry {
+            status: completed.status.clone(),
+            ..running
+        })
+        .unwrap();
+
+    store
+        .db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status, output_rel_path, duration_ms, finished_at_ms, cost_usd, model
+                 FROM telemetry_media_jobs WHERE job_id = ?1",
+                [&completed.job_id],
+                |row| {
+                    assert_eq!(row.get::<_, String>(0)?, "completed");
+                    assert_eq!(row.get::<_, String>(1)?, "output/video.mp4");
+                    assert_eq!(row.get::<_, i64>(2)?, 10);
+                    assert_eq!(row.get::<_, i64>(3)?, 1_010);
+                    assert_eq!(row.get::<_, f64>(4)?, 0.35);
+                    assert_eq!(row.get::<_, String>(5)?, "seedance");
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let ambiguous = MediaJobTelemetry {
+        job_id: "job_2".to_string(),
+        status: "ambiguous".to_string(),
+        ..running_media_job()
+    };
+    store.record_media_job_sync(&ambiguous).unwrap();
+    store
+        .record_media_job_sync(&MediaJobTelemetry {
+            job_id: ambiguous.job_id.clone(),
+            ..completed
+        })
+        .unwrap();
+    let status: String = store
+        .db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM telemetry_media_jobs WHERE job_id = ?1",
+                [&ambiguous.job_id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "ambiguous");
+}
+
+#[test]
+fn media_and_quota_writes_are_idempotent() {
+    let store = SqliteTelemetryStore::open_in_memory().unwrap();
+    let job = running_media_job();
     store.record_media_job_sync(&job).unwrap();
     store.record_media_job_sync(&job).unwrap();
 

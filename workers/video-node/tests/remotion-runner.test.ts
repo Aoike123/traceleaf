@@ -115,6 +115,7 @@ test('parseRunnerCliArgs & parseRunnerRequest validate CLI modes and input field
   assert.throws(() => parseRunnerRequest({ workspace_id: 'ws' }), RunnerInputError);
 
   const valid = parseRunnerRequest({
+    protocol_version: 1,
     job_id: 'job_1',
     workspace_id: 'ws_1',
     root_path: '/tmp/ws',
@@ -148,6 +149,7 @@ test('runOneShotExport completes real bundle export via local custom executor fi
 
     const res = await runOneShotExport(
       {
+        protocol_version: 1,
         job_id: 'ren_inproc_1',
         workspace_id: 'ws_inproc',
         root_path: tmp,
@@ -158,6 +160,7 @@ test('runOneShotExport completes real bundle export via local custom executor fi
       { executor },
     );
 
+    assert.equal(res.protocol_version, 1);
     assert.equal(res.ok, true);
     assert.ok(res.job);
     assert.equal(res.job.job_id, 'ren_inproc_1');
@@ -216,6 +219,7 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
     );
 
     const requestJson = JSON.stringify({
+      protocol_version: 1,
       job_id: 'ren_cli_ok',
       workspace_id: 'ws_cli',
       root_path: ws,
@@ -229,6 +233,7 @@ test('subprocess CLI completes real bundle export via local custom executor fixt
 
     assert.equal(outcome.exitCode, 0, `expected exit 0, stderr=${outcome.stderr}`);
     const parsed = parseSingleStdoutJsonLine(outcome.stdout);
+    assert.equal(parsed.protocol_version, 1);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.job?.status, 'completed');
     assert.equal(parsed.stats?.limit, 1);
@@ -248,6 +253,7 @@ test('in-process and subprocess CLI report clean structured failed state when Re
     createPrebuiltBundleDir(tmp, 'dist-bundle');
 
     const inProc = await runOneShotExport({
+      protocol_version: 1,
       job_id: 'ren_absent_inproc',
       workspace_id: 'ws_abs',
       root_path: tmp,
@@ -263,6 +269,7 @@ test('in-process and subprocess CLI report clean structured failed state when Re
     // Subprocess via stdin NDJSON without immediate EOF: runner must NOT stay alive as a daemon.
     const stdinPayload =
       JSON.stringify({
+        protocol_version: 1,
         job_id: 'ren_absent_cli',
         workspace_id: 'ws_abs',
         root_path: tmp,
@@ -308,6 +315,7 @@ test('Exit Gate #4: rejects traversal, .meridian/, and .vw/ output paths without
 
     for (const target of blockedTargets) {
       const res = await runOneShotExport({
+        protocol_version: 1,
         workspace_id: 'ws_guard',
         root_path: ws,
         output_rel_path: target,
@@ -323,6 +331,7 @@ test('Exit Gate #4: rejects traversal, .meridian/, and .vw/ output paths without
         RUNNER_ENTRY,
         '--request',
         JSON.stringify({
+          protocol_version: 1,
           workspace_id: 'ws_guard',
           root_path: ws,
           output_rel_path: target,

@@ -1,6 +1,6 @@
 //! `StudioPlugin` implementation for the Video Studio bridge.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use os_studio_sdk::{
@@ -9,25 +9,19 @@ use os_studio_sdk::{
 };
 use serde_json::{Value, json};
 use studio_video::tools::path_guard::RegisteredProjectRoots;
+use tokio::process::Command;
 
-use crate::protocol::{
-    METHOD_LIST_DRIVERS, METHOD_QUEUE_STATUS, METHOD_STUDIO_CALL_TOOL, RenderStatusEnvelope,
-    WorkerContextBlock, WorkerHealth, WorkspaceScanSummary, canonical_method,
-};
+use crate::protocol::{RenderStatusEnvelope, WorkerHealth, WorkspaceScanSummary};
 use crate::render_gate::{RenderGate, RenderGateStats};
-use crate::transport::{MockTransport, RpcCall, UnavailableTransport, WorkerTransport};
-use crate::{VideoWorkerConfig, bridge_error};
-use crate::{native, render_jobs::RenderJobs, tools};
+use crate::render_jobs::{MediaJobRecorder, RenderJobs};
+use crate::runner::{self, ProcessRenderRunner, RenderRunner};
+use crate::{VideoWorkerConfig, native, tools};
 
-/// Guide text shared with `workers/video-node/src/rpc.ts`.
-const GUIDE: &str =
-    "Video Studio: pure project files only; coordinate node edits via ResourceLease.";
-
-/// Selects how host and SDK calls execute. Only explicit transport constructors use RPC.
+/// Execution mode. The bridge is native-only; it never multiplexes a control
+/// worker. Each export starts exactly one `remotion-runner.ts` child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionMode {
     Native,
-    Transport,
 }
 
 /// Rust bridge for the Video Studio.
@@ -36,9 +30,6 @@ pub struct VideoStudioBridge {
     pub config: VideoWorkerConfig,
     /// Dedicated `Semaphore(1..=2)` isolating Remotion MP4 exports.
     pub render_gate: Arc<RenderGate>,
-    /// Explicit JSON-RPC seam for compatibility clients and protocol tests.
-    pub transport: Arc<dyn WorkerTransport>,
-    mode: ExecutionMode,
     roots: RegisteredProjectRoots,
     jobs: RenderJobs,
 }
@@ -47,9 +38,7 @@ impl std::fmt::Debug for VideoStudioBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VideoStudioBridge")
             .field("config", &self.config)
-            .field("mode", &self.mode)
             .field("render_limit", &self.render_gate.limit())
-            .field("transport", &self.transport.id())
             .finish()
     }
 }
@@ -60,59 +49,47 @@ impl VideoStudioBridge {
     /// The render limit is clamped into `1..=2` by
     /// [`crate::render_gate::clamp_render_limit`].
     pub fn new(config: VideoWorkerConfig) -> Self {
-        Self::build(
-            config,
-            ExecutionMode::Native,
-            Arc::new(UnavailableTransport::new("native execution")),
-        )
+        let runner: Arc<dyn RenderRunner> =
+            Arc::new(ProcessRenderRunner::new(config.clone()));
+        Self::build(config, runner)
     }
 
-    fn build(
+    /// Injects a deterministic render runner (unit tests, offline hosts).
+    pub fn with_runner(config: VideoWorkerConfig, runner: Arc<dyn RenderRunner>) -> Self {
+        Self::build(config, runner)
+    }
+
+    /// Alias for [`Self::with_runner`] that names the injection seam explicitly.
+    pub fn with_render_runner(
         config: VideoWorkerConfig,
-        mode: ExecutionMode,
-        transport: Arc<dyn WorkerTransport>,
+        runner: Arc<dyn RenderRunner>,
     ) -> Self {
+        Self::build(config, runner)
+    }
+
+    fn build(config: VideoWorkerConfig, runner: Arc<dyn RenderRunner>) -> Self {
         let gate = RenderGate::new(config.render_concurrency_limit);
         Self {
             config,
             render_gate: gate,
-            transport,
-            mode,
             roots: Default::default(),
-            jobs: Default::default(),
+            jobs: RenderJobs::new(runner),
         }
     }
 
-    /// Creates a bridge with a mock transport (tests / offline UI development).
-    pub fn with_mock(config: VideoWorkerConfig, mock: MockTransport) -> Self {
-        Self::build(config, ExecutionMode::Transport, Arc::new(mock))
-    }
-
-    /// Creates a bridge whose transport fails explicitly (no node binary available).
-    pub fn unavailable(config: VideoWorkerConfig, reason: impl Into<String>) -> Self {
-        Self::build(
-            config,
-            ExecutionMode::Transport,
-            Arc::new(UnavailableTransport::new(reason)),
-        )
-    }
-
-    /// Swaps the transport (returns `self` for chaining).
-    pub fn with_transport(mut self, transport: Arc<dyn WorkerTransport>) -> Self {
-        self.transport = transport;
-        self.mode = ExecutionMode::Transport;
+    /// Registers the host callback for terminal render jobs.
+    pub fn with_media_job_recorder(self, recorder: MediaJobRecorder) -> Self {
+        self.jobs.set_recorder(recorder);
         self
     }
 
+    /// Always [`ExecutionMode::Native`].
     pub fn execution_mode(&self) -> ExecutionMode {
-        self.mode
+        ExecutionMode::Native
     }
 
     fn register_root(&self, root: &Path) -> Result<(), StudioError> {
-        if self.mode == ExecutionMode::Native {
-            self.roots.register(root).map_err(native::error)?;
-        }
-        Ok(())
+        self.roots.register(root).map_err(native::error)
     }
 
     /// Opens this session's trash ledger under the same host storage base as imports.
@@ -133,7 +110,7 @@ impl VideoStudioBridge {
     /// Stops accepting exports and waits until every one-shot child has exited.
     pub async fn shutdown(&self) -> Result<(), StudioError> {
         self.jobs.shutdown().await;
-        self.transport.shutdown().await.map_err(bridge_error)
+        Ok(())
     }
 
     /// Clamped render concurrency limit (`1..=2`).
@@ -146,34 +123,34 @@ impl VideoStudioBridge {
         self.render_gate.stats()
     }
 
-    /// `worker/health` probe (`ping`).
+    /// `worker/health` probe. `ok` reflects real `node_bin` and runner presence.
     pub async fn ping(&self) -> Result<WorkerHealth, StudioError> {
-        if self.mode == ExecutionMode::Native {
-            return Ok(WorkerHealth {
-                ok: true,
-                worker: "studio-video".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                node: None,
-                driver_ids: studio_video_drivers::builtin_drivers()
-                    .iter()
-                    .map(|d| d.descriptor().id.clone())
-                    .collect(),
-                render: Some(self.render_stats()),
-            });
-        }
-        let value = self
-            .transport
-            .call(RpcCall::new(
-                canonical_method(crate::protocol::METHOD_PING),
-                json!({ "worker": "@meridian/video-node" }),
-            ))
-            .await
-            .map_err(bridge_error)?;
-        serde_json::from_value(value)
-            .map_err(|e| StudioError::Message(format!("invalid worker/health payload: {e}")))
+        let node = match tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(&self.config.node_bin).arg("--version").output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) if output.status.success() => {
+                Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            }
+            _ => None,
+        };
+        let script = runner::runner_script(&self.config.worker_entry);
+        Ok(WorkerHealth {
+            ok: node.is_some() && script.is_file(),
+            worker: "studio-video".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            node,
+            driver_ids: studio_video_drivers::builtin_drivers()
+                .iter()
+                .map(|d| d.descriptor().id.clone())
+                .collect(),
+            render: Some(self.render_stats()),
+        })
     }
 
-    /// Read-only workspace scan (`studio/call_tool` → `vw_workspace_scan`).
+    /// Read-only workspace scan (`vw_workspace_scan`).
     pub async fn scan_workspace(
         &self,
         ctx: &StudioSessionCtx,
@@ -200,16 +177,7 @@ impl VideoStudioBridge {
 
     /// Built-in driver listing.
     pub async fn list_drivers(&self) -> Result<Value, StudioError> {
-        if self.mode == ExecutionMode::Native {
-            return Ok(native::drivers());
-        }
-        self.transport
-            .call(RpcCall::new(
-                canonical_method(METHOD_LIST_DRIVERS),
-                json!({}),
-            ))
-            .await
-            .map_err(bridge_error)
+        Ok(native::drivers())
     }
 
     /// Render queue status.
@@ -217,17 +185,12 @@ impl VideoStudioBridge {
         &self,
         job_id: Option<&str>,
     ) -> Result<RenderStatusEnvelope, StudioError> {
-        if self.mode == ExecutionMode::Native {
-            return Ok(self.jobs.status(job_id, &self.render_gate));
-        }
-        let params = json!({ "job_id": job_id });
-        let value = self
-            .transport
-            .call(RpcCall::new(canonical_method(METHOD_QUEUE_STATUS), params))
-            .await
-            .map_err(bridge_error)?;
-        serde_json::from_value(value)
-            .map_err(|e| StudioError::Message(format!("invalid render status payload: {e}")))
+        Ok(self.jobs.status(job_id, &self.render_gate, None))
+    }
+
+    /// Cancels a render job and waits until its process tree has exited.
+    pub async fn cancel_render(&self, job_id: &str) -> Result<crate::RenderJobRecord, StudioError> {
+        self.jobs.cancel(None, job_id).await
     }
 
     async fn dispatch(
@@ -235,76 +198,52 @@ impl VideoStudioBridge {
         ctx: &StudioSessionCtx,
         call: &ToolCall,
     ) -> Result<ToolResult, StudioError> {
-        if self.mode == ExecutionMode::Native {
-            self.register_root(&ctx.root_path)?;
-            tools::validate_call(&call.name, &call.arguments).map_err(StudioError::Validation)?;
-            let payload = match call.name.as_str() {
-                "vw_drivers_list" => json!({"drivers": native::drivers()}),
-                "vw_export_status" => {
-                    let id = call.arguments["job_id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty());
-                    let status = self.jobs.status(id, &self.render_gate);
-                    if id.is_some() {
-                        json!({"job": status.job, "stats": status.stats})
-                    } else {
-                        json!(status)
-                    }
-                }
-                "vw_export_render" => {
-                    return self
-                        .jobs
-                        .export(&self.config, &self.render_gate, ctx, &call.arguments)
-                        .await;
-                }
-                _ => return native::local(&self.config.data_dir, &self.roots, ctx, call).await,
-            };
-            return Ok(ToolResult {
-                ok: true,
-                content: vec![payload],
-                wrote_targets: vec![],
-            });
-        }
-        let params = tools::tool_call_params(&call.name, ctx, &call.call_id, &call.arguments)
-            .map_err(StudioError::Validation)?;
-        let permit = if tools::is_render_tool(&call.name) {
-            Some(
-                self.render_gate
-                    .acquire()
-                    .await
-                    .map_err(|e| StudioError::Message(e.to_string()))?,
-            )
+        self.register_root(&ctx.root_path)?;
+        tools::validate_call(&call.name, &call.arguments).map_err(StudioError::Validation)?;
+        let workspace_id = if ctx.workspace_id.is_empty() {
+            "ws_default"
         } else {
-            None
+            ctx.workspace_id.as_str()
         };
-
-        let response = self
-            .transport
-            .call(RpcCall::new(METHOD_STUDIO_CALL_TOOL, params))
-            .await
-            .map_err(bridge_error)
-            .and_then(|value| {
-                serde_json::from_value::<ToolResult>(value).map_err(|e| {
-                    StudioError::Message(format!("invalid studio/call_tool payload: {e}"))
-                })
-            });
-        if let Some(permit) = permit {
-            match &response {
-                Ok(result) if result.ok => {
-                    if result
-                        .content
-                        .first()
-                        .and_then(|block| block.pointer("/job/status"))
-                        .and_then(Value::as_str)
-                        == Some("completed")
-                    {
-                        permit.complete();
-                    }
+        let payload = match call.name.as_str() {
+            "vw_drivers_list" => json!({"drivers": native::drivers()}),
+            "vw_export_status" => {
+                let id = call.arguments["job_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty());
+                let status = self
+                    .jobs
+                    .status(id, &self.render_gate, Some(workspace_id));
+                if id.is_some() {
+                    json!({"job": status.job, "stats": status.stats})
+                } else {
+                    json!(status)
                 }
-                _ => permit.fail(),
             }
-        }
-        response
+            "vw_export_cancel" => {
+                let id = call.arguments["job_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        StudioError::Validation("expected non-empty string for `job_id`".into())
+                    })?;
+                let job = self.jobs.cancel(Some(workspace_id), id).await?;
+                json!({"job": job, "stats": self.render_gate.stats()})
+            }
+            "vw_export_render" => {
+                return self
+                    .jobs
+                    .export(&self.config, &self.render_gate, ctx, &call.arguments)
+                    .await;
+            }
+            _ => return native::local(&self.config.data_dir, &self.roots, ctx, call).await,
+        };
+        Ok(ToolResult {
+            ok: true,
+            content: vec![payload],
+            wrote_targets: vec![],
+            workspace_released: false,
+        })
     }
 }
 
@@ -339,6 +278,7 @@ impl StudioPlugin for VideoStudioBridge {
                     "tool": call.name,
                 })],
                 wrote_targets: Vec::new(),
+                workspace_released: false,
             }),
         }
     }
@@ -347,46 +287,12 @@ impl StudioPlugin for VideoStudioBridge {
         &self,
         ctx: &StudioSessionCtx,
     ) -> Result<StudioContextBlock, StudioError> {
-        if self.mode == ExecutionMode::Native {
-            self.register_root(&ctx.root_path)?;
-            return native::context(ctx).await;
-        }
-        let params =
-            crate::protocol::JsonRpcRequest::studio_render_context_params(&tools::worker_ctx(ctx));
-        match self
-            .transport
-            .call(RpcCall::new(
-                canonical_method(crate::protocol::METHOD_STUDIO_RENDER_CONTEXT),
-                params,
-            ))
-            .await
-        {
-            Ok(value) => {
-                let block: WorkerContextBlock = serde_json::from_value(value)
-                    .map_err(|e| StudioError::Message(format!("invalid context block: {e}")))?;
-                Ok(StudioContextBlock {
-                    guide: block.guide,
-                    state: block.state,
-                    state_hash: block.state_hash,
-                })
-            }
-            // Degrade gracefully when the worker is offline: never fail the turn.
-            Err(err) => Ok(StudioContextBlock {
-                guide: GUIDE.to_string(),
-                state: format!(
-                    "workspace={} transport={} render_limit={} degraded={}",
-                    ctx.root_path.display(),
-                    self.transport.id(),
-                    self.render_gate.limit(),
-                    err
-                ),
-                state_hash: format!("degraded:{}", ctx.workspace_id),
-            }),
-        }
+        self.register_root(&ctx.root_path)?;
+        native::context(ctx).await
     }
 
     fn resolve_lease_keys(&self, tool: &str, args: &Value) -> Vec<String> {
-        if self.mode == ExecutionMode::Native && tool == "vw_import_legacy_item" {
+        if tool == "vw_import_legacy_item" {
             // Imports from different sessions publish into the same host library.
             return vec!["video:legacy-imports".into()];
         }
@@ -398,24 +304,8 @@ impl StudioPlugin for VideoStudioBridge {
         ctx: &StudioSessionCtx,
         targets: &[String],
     ) -> Result<Vec<String>, StudioError> {
-        if self.mode == ExecutionMode::Native {
-            self.register_root(&ctx.root_path)?;
-            return native::verify(ctx, targets).await;
-        }
-        let params = crate::protocol::JsonRpcRequest::studio_verify_edits_params(
-            &tools::worker_ctx(ctx),
-            targets,
-        );
-        let value = self
-            .transport
-            .call(RpcCall::new(
-                canonical_method(crate::protocol::METHOD_STUDIO_VERIFY_EDITS),
-                params,
-            ))
-            .await
-            .map_err(bridge_error)?;
-        serde_json::from_value::<Vec<String>>(value)
-            .map_err(|e| StudioError::Message(format!("invalid verify_edits payload: {e}")))
+        self.register_root(&ctx.root_path)?;
+        native::verify(ctx, targets).await
     }
 
     async fn prepare_workspace(
@@ -434,6 +324,10 @@ impl StudioPlugin for VideoStudioBridge {
 
     async fn release_workspace(&self, _handle_id: &str) -> Result<(), StudioError> {
         Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), StudioError> {
+        VideoStudioBridge::shutdown(self).await
     }
 }
 

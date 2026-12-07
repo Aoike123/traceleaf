@@ -1,8 +1,22 @@
-use super::sessions::registered_root;
 use super::*;
-use os_pool::{CliBackend, EndpointKind};
-use rusqlite::params;
-use serde_json::json;
+use os_core::time::now_ms;
+use os_db::rusqlite::params;
+use os_governance::{AttentionKind, LeaseManager, SqliteLeaseManager, scoped_lease_key};
+use os_pool::{CliBackend, EndpointKind, PoolEndpoint};
+use os_runtime::{CreateThreadSpec, ExecutionTrack, RuntimeEvent, TurnInput};
+use os_studio_sdk::{StudioSessionCtx, ToolCall};
+use serde_json::{Value, json};
+
+fn registered_root(state: &AppState, workspace_id: &str, studio_id: &str) -> std::path::PathBuf {
+    let ws = state
+        .app
+        .db()
+        .workspace(workspace_id)
+        .unwrap()
+        .expect("registered workspace");
+    assert_eq!(ws.studio_id, studio_id);
+    std::path::PathBuf::from(ws.root_path)
+}
 
 #[tokio::test]
 async fn ceo_inbox_resolves_an_ambiguous_job_from_an_older_ledger() {
@@ -10,7 +24,7 @@ async fn ceo_inbox_resolves_an_ambiguous_job_from_an_older_ledger() {
 
     let state = AppState::in_memory().unwrap();
     seed_workspace(&state, "ws-media", "video");
-    let db = &state.db;
+    let db = state.app.db();
     db.with_conn(|conn| {
             conn.execute("INSERT INTO telemetry_media_jobs
                 (job_id,workspace_id,studio_id,pack,operation,pool_id,endpoint_id,driver_id,status,created_at_ms)
@@ -26,7 +40,7 @@ async fn ceo_inbox_resolves_an_ambiguous_job_from_an_older_ledger() {
     assert_eq!(pending[0].payload_json["job_id"], "legacy");
     assert!(router.is_pool_fail_closed("media"));
     queue
-        .resolve(&pending[0].id, json!({"verified": true}))
+        .resolve(&pending[0].id, json!({"approved": true, "verified": true}))
         .await
         .unwrap();
     assert!(!router.is_job_fail_closed("legacy"));
@@ -34,8 +48,8 @@ async fn ceo_inbox_resolves_an_ambiguous_job_from_an_older_ledger() {
 }
 
 fn seed_workspace(state: &AppState, workspace_id: &str, studio_id: &str) {
-    state
-            .db
+    state.app
+            .db()
             .with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO workspaces (id, studio_id, root_path, display_name, fingerprint, created_at_ms, last_opened_ms)
@@ -47,10 +61,10 @@ fn seed_workspace(state: &AppState, workspace_id: &str, studio_id: &str) {
             .expect("seed workspace");
 }
 
-#[test]
-fn bootstrap_state_and_studio_manifests_serialize() {
+#[tokio::test]
+async fn bootstrap_state_and_studio_manifests_serialize() {
     let state = AppState::in_memory().expect("in_memory AppState");
-    let boot = get_bootstrap_state_impl(&state).expect("bootstrap");
+    let boot = state.app.get_bootstrap_state().await.expect("bootstrap");
 
     assert_eq!(boot.studios.len(), 2);
     assert_eq!(boot.studios[0].id, "video");
@@ -68,8 +82,7 @@ fn bootstrap_state_and_studio_manifests_serialize() {
 async fn attention_queue_list_and_resolve_roundtrip() {
     let state = AppState::in_memory().expect("in_memory");
     seed_workspace(&state, "ws_1", "video");
-    let thr = create_thread_impl(
-        &state,
+    let thr = state.app.create_thread(
         CreateThreadSpec {
             workspace_id: "ws_1".to_string(),
             studio_id: "video".to_string(),
@@ -86,8 +99,8 @@ async fn attention_queue_list_and_resolve_roundtrip() {
     .await
     .expect("create thread");
 
-    state
-            .db
+    state.app
+            .db()
             .with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO attention_queue (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
@@ -98,27 +111,27 @@ async fn attention_queue_list_and_resolve_roundtrip() {
             })
             .expect("insert attention");
 
-    let pending = list_attention_queue_impl(&state, Some(false)).expect("list pending");
+    let pending = state.app.list_attention_queue(Some(false)).await.expect("list pending");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].kind, AttentionKind::AmbiguousAlert);
 
-    let resolved = resolve_attention_item_impl(&state, "att_1", json!({ "approved": false }))
+    let resolved = state.app.resolve_attention_item("att_1", json!({ "approved": false }))
+        .await
         .expect("resolve attention");
     assert_eq!(resolved.status, "resolved");
     assert_eq!(resolved.payload_json["resolution"]["approved"], false);
 
-    let remaining = list_attention_queue_impl(&state, Some(false)).expect("list pending after");
+    let remaining = state.app.list_attention_queue(Some(false)).await.expect("list pending after");
     assert!(remaining.is_empty());
 
-    let all = list_attention_queue_impl(&state, Some(true)).expect("list all");
+    let all = state.app.list_attention_queue(Some(true)).await.expect("list all");
     assert_eq!(all.len(), 1);
 }
 
-#[test]
-fn role_route_set_and_list_roundtrip() {
+#[tokio::test]
+async fn role_route_set_and_list_roundtrip() {
     let state = AppState::in_memory().expect("in_memory");
-    let saved = set_role_route_impl(
-        &state,
+    let saved = state.app.set_role_route(
         SetRoleRouteRequest {
             role_id: "rust_architect".to_string(),
             studio_id: "code".to_string(),
@@ -132,10 +145,11 @@ fn role_route_set_and_list_roundtrip() {
             }),
         },
     )
+    .await
     .expect("set role route");
     assert_eq!(saved.route.primary_pool_id, "pool_codex_oauth");
 
-    let routes = list_role_routes_impl(&state).expect("list role routes");
+    let routes = state.app.list_role_routes().await.expect("list role routes");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].route.fallback_pool_ids, vec!["pool_api_sticky"]);
     assert!(routes[0].primary_track.is_some());
@@ -146,8 +160,7 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
     let state = AppState::in_memory().expect("in_memory");
     seed_workspace(&state, "ws_code", "code");
 
-    let thr = create_thread_impl(
-        &state,
+    let thr = state.app.create_thread(
         CreateThreadSpec {
             workspace_id: "ws_code".to_string(),
             studio_id: "code".to_string(),
@@ -164,8 +177,7 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
     .await
     .expect("create thread");
 
-    let turn1 = send_turn_impl(
-        &state,
+    let turn1 = state.app.send_turn(
         &thr.thread_id,
         TurnInput {
             text: "First turn".to_string(),
@@ -177,8 +189,7 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
     .expect("turn 1");
     assert_eq!(turn1.turn_seq, 1);
 
-    let turn2 = send_turn_impl(
-        &state,
+    let turn2 = state.app.send_turn(
         &thr.thread_id,
         TurnInput {
             text: "Second turn".to_string(),
@@ -190,18 +201,18 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
     .expect("turn 2");
     assert_eq!(turn2.turn_seq, 2);
 
-    let forked = fork_thread_impl(
-        &state,
+    let forked = state.app.fork_thread(
         &thr.thread_id,
         &turn1.user_node_id,
         Some("Forked at turn 1".to_string()),
     )
+    .await
     .expect("fork");
     assert_ne!(forked.thread_id, thr.thread_id);
     assert!(forked.active_leaf_id.is_some());
 
-    let forked_count: i64 = state
-        .db
+    let forked_count: i64 = state.app
+        .db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM thread_nodes WHERE thread_id = ?1",
@@ -218,8 +229,7 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
 async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints() {
     let state = AppState::in_memory().expect("in_memory");
     seed_workspace(&state, "ws_v", "video");
-    let thr = create_thread_impl(
-        &state,
+    let thr = state.app.create_thread(
         CreateThreadSpec {
             workspace_id: "ws_v".to_string(),
             studio_id: "video".to_string(),
@@ -236,11 +246,11 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
     .await
     .expect("create thread");
 
-    let other = create_thread_impl(&state, spec("ws_v", "video"))
+    let other = state.app.create_thread(spec("ws_v", "video"))
         .await
         .unwrap();
-    state
-            .db
+    state.app
+            .db()
             .with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO pool_endpoints (id, pool_id, kind, protocol, base_url, credential_ref, config_json, weight, max_concurrency, enabled, created_at_ms, updated_at_ms)
@@ -267,11 +277,11 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
             })
             .expect("seed telemetry & endpoint");
 
-    let endpoints = list_pool_endpoints_impl(&state).expect("list endpoints");
+    let endpoints = state.app.list_pool_endpoints().await.expect("list endpoints");
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].endpoint.models, vec!["gpt-5.4"]);
 
-    let overview = get_telemetry_overview_impl(&state, None).expect("telemetry overview");
+    let overview = state.app.get_telemetry_overview(None).await.expect("telemetry overview");
     assert_eq!(overview.llm_call_count, 2);
     assert_eq!(overview.total_output_tokens, 207);
     assert_eq!(overview.total_reasoning_tokens, 511);
@@ -282,7 +292,7 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
             .get("session_llm_call_count")
             .is_none()
     );
-    let scoped = get_telemetry_overview_impl(&state, Some(&other.thread_id)).unwrap();
+    let scoped = state.app.get_telemetry_overview(Some(&other.thread_id)).await.unwrap();
     assert_eq!(scoped.total_cost_usd, overview.total_cost_usd);
     let view = serde_json::to_value(scoped).unwrap();
     assert_eq!(view["session_thread_id"], other.thread_id);
@@ -292,12 +302,14 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
     assert_eq!(view["session_output_tokens"], 7);
     assert_eq!(view["session_reasoning_tokens"], 11);
     assert_eq!(view["session_cost_usd"], 1.0);
-    let first = get_telemetry_overview_impl(&state, Some(&thr.thread_id))
+    let first = state.app.get_telemetry_overview(Some(&thr.thread_id))
+        .await
         .unwrap()
         .session
         .unwrap();
     assert_eq!(first.session_cost_usd, 0.30);
-    let empty = get_telemetry_overview_impl(&state, Some("no-calls"))
+    let empty = state.app.get_telemetry_overview(Some("no-calls"))
+        .await
         .unwrap()
         .session
         .unwrap();
@@ -327,11 +339,11 @@ async fn studio_commands_check_workspace_root_thread_and_role_before_dispatch() 
     for studio in ["video", "code"] {
         let ws = format!("ws_{studio}");
         seed_workspace(&state, &ws, studio);
-        let thr = create_thread_impl(&state, spec(&ws, studio)).await.unwrap();
+        let thr = state.app.create_thread(spec(&ws, studio)).await.unwrap();
         let registered = StudioSessionCtx {
             studio_id: studio.into(),
             workspace_id: ws.clone(),
-            root_path: registered_root(&state, &ws, studio).unwrap(),
+            root_path: registered_root(&state, &ws, studio),
             thread_id: thr.thread_id,
             role_id: "director".into(),
             focus_json: None,
@@ -365,9 +377,9 @@ async fn studio_commands_check_workspace_root_thread_and_role_before_dispatch() 
             },
         ] {
             let result = if studio == "video" {
-                video_call_tool_impl(&state, ctx, call.clone()).await
+                state.app.studio_call_tool("video", ctx, call.clone()).await
             } else {
-                code_call_tool_impl(&state, ctx, call.clone()).await
+                state.app.studio_call_tool("code", ctx, call.clone()).await
             };
             assert!(matches!(
                 result,
@@ -379,33 +391,24 @@ async fn studio_commands_check_workspace_root_thread_and_role_before_dispatch() 
 
 #[tokio::test]
 async fn write_conflict_precedes_worker_call_and_completion_releases_the_lease() {
-    use os_governance::LeaseManager;
-    use studio_video_bridge::{MockTransport, VideoStudioBridge, VideoWorkerConfig};
-    let mut state = AppState::in_memory().unwrap();
+    let state = AppState::in_memory().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "meridian-desktop-lease-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
     seed_workspace(&state, "ws", "video");
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
     state
-        .db
+        .app
+        .db()
         .relink_workspace("ws", root.to_str().unwrap(), now_ms())
         .unwrap();
-    let t1 = create_thread_impl(&state, spec("ws", "video"))
-        .await
-        .unwrap();
-    let t2 = create_thread_impl(&state, spec("ws", "video"))
-        .await
-        .unwrap();
-    let mock = MockTransport::new().with_result(
-        "studio/call_tool",
-        json!({"ok":true, "content":[{"hash":"x"}], "wrote_targets":["notes.txt"]}),
-    );
-    state.video_studio = std::sync::Arc::new(VideoStudioBridge::with_mock(
-        VideoWorkerConfig::default(),
-        mock.clone(),
-    ));
+    let t1 = state.app.create_thread(spec("ws", "video")).await.unwrap();
+    let t2 = state.app.create_thread(spec("ws", "video")).await.unwrap();
     let ctx = StudioSessionCtx {
         studio_id: "video".into(),
         workspace_id: "ws".into(),
-        root_path: registered_root(&state, "ws", "video").unwrap(),
+        root_path: root.clone(),
         thread_id: t2.thread_id,
         role_id: "director".into(),
         focus_json: None,
@@ -413,93 +416,95 @@ async fn write_conflict_precedes_worker_call_and_completion_releases_the_lease()
     let call = ToolCall {
         call_id: "write".into(),
         name: "vw_node_write".into(),
-        arguments: json!({"path":"notes.txt","text":"hello"}),
+        arguments: json!({"path":"notes.txt","text":"hello","create_if_missing":true}),
     };
-    let key = "video:file:notes.txt";
-    state
-        .lease_manager
-        .acquire(key, &t1.thread_id, "video", 30_000)
+    let leases = SqliteLeaseManager::new(state.app.db().clone());
+    let key = scoped_lease_key("video", "ws", "video:file:notes.txt");
+    leases
+        .acquire(&key, &t1.thread_id, "video", 30_000)
         .await
         .unwrap();
-    let error = video_call_tool_impl(&state, ctx.clone(), call.clone())
+    let error = state
+        .app
+        .studio_call_tool("video", ctx.clone(), call.clone())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("LEASE_CONFLICT"));
     let alias = ToolCall {
-        arguments: json!({"path":"./notes.txt","text":"hello"}),
+        arguments: json!({"path":"./notes.txt","text":"hello","create_if_missing":true}),
         ..call.clone()
     };
     assert!(matches!(
-        video_call_tool_impl(&state, ctx.clone(), alias).await,
+        state.app.studio_call_tool("video", ctx.clone(), alias).await,
         Err(CommandError::Conflict(_))
     ));
-    assert_eq!(mock.call_count().await, 0);
+    assert!(!root.join("notes.txt").exists());
     assert_eq!(
-        state.lease_manager.get(key).unwrap().unwrap().holder_thread,
+        leases.get(&key).unwrap().unwrap().holder_thread,
         t1.thread_id
     );
-    state
-        .lease_manager
-        .release(key, &t1.thread_id)
-        .await
-        .unwrap();
+    leases.release(&key, &t1.thread_id).await.unwrap();
 
     assert!(
-        video_call_tool_impl(&state, ctx.clone(), call.clone())
+        state
+            .app
+            .studio_call_tool("video", ctx.clone(), call.clone())
             .await
             .unwrap()
             .ok
     );
-    assert_eq!(mock.call_count().await, 1);
-    assert!(state.lease_manager.get(key).unwrap().is_none());
-    mock.with_error("studio/call_tool", -32602, "stale revision");
-    assert!(!video_call_tool_impl(&state, ctx, call).await.unwrap().ok);
-    assert!(state.lease_manager.get(key).unwrap().is_none());
+    assert!(root.join("notes.txt").exists());
+    assert!(leases.get(&key).unwrap().is_none());
+
+    let bad_hash = ToolCall {
+        arguments: json!({"path":"notes.txt","text":"world","expected_hash":"wrong"}),
+        ..call
+    };
+    assert!(
+        !state
+            .app
+            .studio_call_tool("video", ctx, bad_hash)
+            .await
+            .unwrap()
+            .ok
+    );
+    assert!(leases.get(&key).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn code_write_respects_an_existing_file_lease() {
-    use os_governance::LeaseManager;
     let state = AppState::in_memory().unwrap();
     seed_workspace(&state, "repo", "code");
-    let holder = create_thread_impl(&state, spec("repo", "code"))
+    let holder = state.app.create_thread(spec("repo", "code")).await.unwrap();
+    let writer = state.app.create_thread(spec("repo", "code")).await.unwrap();
+    let leases = SqliteLeaseManager::new(state.app.db().clone());
+    let key = scoped_lease_key("code", "repo", "code:file:notes.txt");
+    leases
+        .acquire(&key, &holder.thread_id, "code", 30_000)
         .await
         .unwrap();
-    let writer = create_thread_impl(&state, spec("repo", "code"))
-        .await
-        .unwrap();
-    state
-        .lease_manager
-        .acquire("code:file:notes.txt", &holder.thread_id, "code", 30_000)
-        .await
-        .unwrap();
-    let result = code_call_tool_impl(
-        &state,
-        StudioSessionCtx {
-            studio_id: "code".into(),
-            workspace_id: "repo".into(),
-            root_path: registered_root(&state, "repo", "code").unwrap(),
-            thread_id: writer.thread_id,
-            role_id: "director".into(),
-            focus_json: None,
-        },
-        ToolCall {
-            call_id: "write".into(),
-            name: "code_write".into(),
-            arguments: json!({"path":"notes.txt","content":"hello"}),
-        },
-    )
-    .await;
+    let result = state
+        .app
+        .studio_call_tool(
+            "code",
+            StudioSessionCtx {
+                studio_id: "code".into(),
+                workspace_id: "repo".into(),
+                root_path: registered_root(&state, "repo", "code"),
+                thread_id: writer.thread_id,
+                role_id: "director".into(),
+                focus_json: None,
+            },
+            ToolCall {
+                call_id: "write".into(),
+                name: "code_write".into(),
+                arguments: json!({"path":"notes.txt","content":"hello"}),
+            },
+        )
+        .await;
     assert!(matches!(result, Err(CommandError::Conflict(_))));
-    assert_eq!(
-        state
-            .lease_manager
-            .get("code:file:notes.txt")
-            .unwrap()
-            .unwrap()
-            .holder_thread,
-        holder.thread_id
-    );
+    assert_eq!(leases.get(&key).unwrap().unwrap().holder_thread, holder.thread_id);
 }
 
 #[test]
@@ -542,14 +547,18 @@ async fn resolving_one_confirmed_job_keeps_its_sibling_blocked() {
         max_concurrency: 2,
         enabled: true,
     };
-    PoolEndpointStore::upsert_endpoint(&state.db, &ep).expect("upsert endpoint");
-    assert!(state.pool_router.add_endpoint(ep));
+    PoolEndpointStore::upsert_endpoint(state.app.db(), &ep).expect("upsert endpoint");
+    assert!(state.app.pool_router().add_endpoint(ep));
 
-    let mut notification = state.attention_updates.subscribe();
+    let wakeup = state.app.db().subscribe_attention_wakeup();
     let mut ids = Vec::new();
     for job in ["j1", "j2"] {
+        let notified = wakeup.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         state
-            .pool_router
+            .app
+            .pool_router()
             .try_record_outcome(
                 "ep_ark_media",
                 EndpointOutcome::Ambiguous {
@@ -558,11 +567,10 @@ async fn resolving_one_confirmed_job_keeps_its_sibling_blocked() {
                 },
             )
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), notification.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
             .await
-            .expect("persisting an alert must wake the forwarder")
-            .unwrap();
-        let pushed = take_attention_updates(&state.db).unwrap();
+            .expect("persisting an alert must wake the forwarder");
+        let pushed = state.app.take_attention_updates().await.unwrap();
         assert_eq!(pushed.len(), 1);
         assert_eq!(pushed[0].payload_json["job_id"], job);
         assert_eq!(pushed[0].status, "pending");
@@ -575,16 +583,17 @@ async fn resolving_one_confirmed_job_keeps_its_sibling_blocked() {
         json!({"decision":"retry"}),
     ] {
         assert!(matches!(
-            resolve_attention_item_impl(&state, &ids[0], invalid),
+            state.app.resolve_attention_item(&ids[0], invalid).await,
             Err(CommandError::InvalidArgument(_))
         ));
     }
-    assert_eq!(list_attention_queue_impl(&state, None).unwrap().len(), 2);
-    assert!(state.pool_router.is_job_fail_closed("j1"));
+    assert_eq!(state.app.list_attention_queue(None).await.unwrap().len(), 2);
+    assert!(state.app.pool_router().is_job_fail_closed("j1"));
 
     // Older malformed alerts must not release an entire endpoint.
     state
-        .db
+        .app
+        .db()
         .with_conn(|conn| {
             conn.execute(
                 "INSERT INTO attention_queue
@@ -596,28 +605,55 @@ async fn resolving_one_confirmed_job_keeps_its_sibling_blocked() {
             Ok(())
         })
         .unwrap();
-    assert!(resolve_attention_item_impl(&state, "missing-job", json!({"approved":true})).is_err());
-    assert!(state.pool_router.is_job_fail_closed("j2"));
-    assert!(state.pool_router.is_job_fail_closed("j1"));
+    assert!(
+        state
+            .app
+            .resolve_attention_item("missing-job", json!({"approved":true}))
+            .await
+            .is_err()
+    );
+    assert!(state.app.pool_router().is_job_fail_closed("j2"));
+    assert!(state.app.pool_router().is_job_fail_closed("j1"));
 
     let decision = json!({"decision":"confirmed_not_billed"});
-    let resolved = resolve_attention_item_impl(&state, &ids[0], decision.clone()).unwrap();
+    let resolved = state
+        .app
+        .resolve_attention_item(&ids[0], decision.clone())
+        .await
+        .unwrap();
     assert_eq!(resolved.payload_json["resolution"], decision);
     assert_eq!(resolved.status, "resolved");
-    resolve_attention_item_impl(&state, &ids[0], decision).unwrap();
-    assert!(!state.pool_router.is_job_fail_closed("j1"));
-    assert!(state.pool_router.is_job_fail_closed("j2"));
-    assert!(state.pool_router.is_pool_fail_closed("pool_media_drivers"));
+    state
+        .app
+        .resolve_attention_item(&ids[0], decision)
+        .await
+        .unwrap();
+    assert!(!state.app.pool_router().is_job_fail_closed("j1"));
+    assert!(state.app.pool_router().is_job_fail_closed("j2"));
+    assert!(state.app.pool_router().is_pool_fail_closed("pool_media_drivers"));
     assert_eq!(
-        state.db.attention_item(&ids[1]).unwrap().unwrap().status,
+        state
+            .app
+            .db()
+            .attention_item(&ids[1])
+            .unwrap()
+            .unwrap()
+            .status,
         "pending"
     );
     assert_eq!(
-        get_telemetry_overview_impl(&state, None)
+        state
+            .app
+            .get_telemetry_overview(None)
+            .await
             .unwrap()
             .ambiguous_media_jobs,
         1
     );
-    resolve_attention_item_impl(&state, &ids[1], json!({"approved":false})).unwrap();
-    assert!(!state.pool_router.is_pool_fail_closed("pool_media_drivers"));
+    state
+        .app
+        .resolve_attention_item(&ids[1], json!({"approved":false}))
+        .await
+        .unwrap();
+    assert!(!state.app.pool_router().is_pool_fail_closed("pool_media_drivers"));
 }

@@ -3,13 +3,12 @@
 
 mod acp;
 mod codex;
-mod driver;
+pub mod driver;
 mod dsh;
 mod launch;
 
 pub use launch::{CliIo, CliLaunch, CliLauncher, ProcessCliLauncher, host_auth_env, isolated_env};
 
-use self::driver::{CliProtocolDriver, DriverAction, DriverSessionConfig, DriverState, driver_for};
 use crate::{
     mcp_http::{McpServer, secret},
     native_loop::{acquire_request, interruptible, outcome},
@@ -17,8 +16,14 @@ use crate::{
     scoped_mcp::ScopedMcpGate,
     *,
 };
+pub use driver::{CliDriverRegistry, CliFrameDriver, CliProtocolDriver};
+use driver::{DriverAction, DriverSessionConfig, DriverState};
+use futures_util::FutureExt;
 use os_governance::LeaseManager;
-use os_pool::{CliBackend, CodexAccountRegistry, EndpointOutcome, PoolRouter, ResolvedCliDriver};
+use os_pool::{
+    CliBackend, CodexAccountRegistry, EndpointKindFilter, EndpointOutcome, PoolRouter,
+    ResolvedCliDriver,
+};
 use os_studio_sdk::StudioPlugin;
 use os_telemetry::TelemetryStore;
 use serde_json::{Value, json};
@@ -61,9 +66,9 @@ impl Handoff {
 }
 
 #[derive(Debug)]
-pub(super) struct CliError {
-    err: RuntimeError,
-    status: Option<u16>,
+pub struct CliError {
+    pub err: RuntimeError,
+    pub status: Option<u16>,
 }
 
 impl From<RuntimeError> for CliError {
@@ -122,6 +127,7 @@ impl CliOrchestrator {
         &self,
         turn: &mut Turn,
         studio: Arc<dyn StudioPlugin>,
+        drivers: &CliDriverRegistry,
         history: &mut CanonicalTranscript,
         telemetry: &dyn TelemetryStore,
         backend: &CliBackend,
@@ -135,7 +141,7 @@ impl CliOrchestrator {
             let lease = interruptible(
                 &turn.cancel,
                 self.pool.acquire(
-                    acquire_request(pool, model, turn, &excluded, false),
+                    acquire_request(pool, model, turn, &excluded, false, EndpointKindFilter::Cli),
                     turn.cancel.clone(),
                 ),
             )
@@ -185,7 +191,9 @@ impl CliOrchestrator {
                 g.redactor = turn.redactor.clone();
                 g.workspace = turn.workspace.clone();
             }
-            let driver = driver_for(&resolved.protocol);
+            let driver = drivers
+                .get(&resolved.protocol)
+                .ok_or_else(|| error("unknown CLI protocol"))?;
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
             let input = Handoff::new(
                 history,
@@ -194,9 +202,9 @@ impl CliOrchestrator {
                         .sections(&block.guide, &block.state)
                         .transform_context(),
                 ),
-                &*driver,
+                driver,
             )?;
-            let server = McpServer::start(gate.clone(), token.clone()).await?;
+            let mut server = McpServer::start(gate.clone(), token.clone(), &turn.cancel).await?;
             let home = resolved
                 .isolated_home
                 .clone()
@@ -222,11 +230,11 @@ impl CliOrchestrator {
             };
             let start = Instant::now();
             let mut steers = vec![];
-            let result = async {
+            let cli_session = async {
                 launch.verified_home()?;
                 session(
                     self.launcher.as_ref(),
-                    &*driver,
+                    driver,
                     &launch,
                     &resolved,
                     turn,
@@ -239,8 +247,18 @@ impl CliOrchestrator {
                     &ep.id,
                 )
                 .await
-            }
-            .await;
+            };
+            let result = tokio::select! {
+                biased;
+                result = std::panic::AssertUnwindSafe(cli_session).catch_unwind() => result.unwrap_or_else(|_| {
+                    server.cancel_calls();
+                    Err(error("CLI session panicked").into())
+                }),
+                stopped = server.wait() => {
+                    let err = stopped.err().unwrap_or_else(|| error("MCP server stopped during CLI session"));
+                    Err(err.into())
+                },
+            };
             // Finish any admitted MCP write before deciding whether rerouting is safe.
             let server_closed = server.close().await;
             let mut g = gate.lock().await;

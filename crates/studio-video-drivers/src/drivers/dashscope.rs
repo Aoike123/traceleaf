@@ -332,7 +332,7 @@ async fn speech(http: &HttpClient, data: &Input<'_>) -> Result<MediaDriverResult
 #[async_trait]
 impl MediaDriver for DashScope {
     fn descriptor(&self) -> &'static DriverDescriptor {
-        metadata::descriptor("dashscope")
+        &*metadata::DASHSCOPE
     }
     fn default_base_url(&self, _: Operation) -> &'static str {
         "https://dashscope.aliyuncs.com"

@@ -23,48 +23,45 @@ fn owned(entries: Entries) -> BTreeMap<String, Vec<String>> {
         .map(|(k, v)| ((*k).into(), v.iter().map(|s| (*s).to_owned()).collect()))
         .collect()
 }
-pub(super) fn descriptor(id: &str) -> &'static DriverDescriptor {
-    DESCRIPTORS
-        .iter()
-        .find(|d| d.id == id)
-        .expect("registered driver metadata")
+fn build(m: &Metadata) -> DriverDescriptor {
+    let mut models = owned(m.models);
+    for p in crate::profiles::model_profiles(m.id) {
+        models
+            .entry(p.operation.category().into())
+            .or_default()
+            .push(p.id.clone());
+    }
+    DriverDescriptor {
+        id: m.id.into(),
+        label: m.label.into(),
+        description: Some(m.description.into()),
+        categories: m.supports.iter().map(|(k, _)| (*k).into()).collect(),
+        supports: owned(m.supports),
+        fields: m
+            .fields
+            .iter()
+            .map(|&(k, l, t, o)| DriverField {
+                key: k.into(),
+                label: l.into(),
+                field_type: t.map(str::to_owned),
+                optional: o,
+            })
+            .collect(),
+        default_models: models,
+        supports_managed_voice: m.managed_voice,
+        inline_assets: m.inline,
+    }
 }
-static DESCRIPTORS: LazyLock<Vec<DriverDescriptor>> = LazyLock::new(|| {
-    REGISTRY
-        .iter()
-        .map(|m| {
-            let mut models = owned(m.models);
-            for p in crate::profiles::model_profiles(m.id) {
-                models
-                    .entry(p.operation.category().into())
-                    .or_default()
-                    .push(p.id.clone());
-            }
-            DriverDescriptor {
-                id: m.id.into(),
-                label: m.label.into(),
-                description: Some(m.description.into()),
-                categories: m.supports.iter().map(|(k, _)| (*k).into()).collect(),
-                supports: owned(m.supports),
-                fields: m
-                    .fields
-                    .iter()
-                    .map(|&(k, l, t, o)| DriverField {
-                        key: k.into(),
-                        label: l.into(),
-                        field_type: t.map(str::to_owned),
-                        optional: o,
-                    })
-                    .collect(),
-                default_models: models,
-                supports_managed_voice: m.managed_voice,
-                inline_assets: m.inline,
-            }
-        })
-        .collect()
-});
-const REGISTRY: &[Metadata] = &[
-    Metadata {
+
+/// Each registered driver owns exactly one lazily-built descriptor. There is no
+/// id-based lookup and therefore no panic path for an unregistered driver.
+macro_rules! descriptor {
+    ($name:ident, $meta:expr) => {
+        pub(super) static $name: LazyLock<DriverDescriptor> = LazyLock::new(|| build(&$meta));
+    };
+}
+
+descriptor!(CUSTOM, Metadata {
         id: "custom",
         label: "自定义（工作台生成协议）",
         description: "本机 llm-backend 网关，或任何实现工作台生成协议的服务（/v1/media/catalog + /jobs + /assets）。",
@@ -87,8 +84,8 @@ const REGISTRY: &[Metadata] = &[
         ],
         managed_voice: true,
         inline: false,
-    },
-    Metadata {
+    });
+descriptor!(OPENAI_COMPATIBLE, Metadata {
         id: "openai-compatible",
         label: "OpenAI 兼容网关",
         description: "标准 OpenAI / New API / One API 兼容网关：支持生图、视频生成、语音合成、语音转写与模型列表拉取。",
@@ -144,8 +141,8 @@ const REGISTRY: &[Metadata] = &[
         ],
         managed_voice: true,
         inline: false,
-    },
-    Metadata {
+    });
+descriptor!(OPENROUTER, Metadata {
         id: "openrouter",
         label: "OpenRouter",
         description: "OpenRouter 统一多模态网关：支持分模态模型发现、require_parameters 严格路由及异步视频轮询。",
@@ -191,8 +188,8 @@ const REGISTRY: &[Metadata] = &[
         ],
         managed_voice: false,
         inline: false,
-    },
-    Metadata {
+    });
+descriptor!(FAL, Metadata {
         id: "fal",
         label: "fal.ai",
         description: "fal.ai 队列推理平台：支持 OpenAPI 3.x 动态参数自省、fal.storage 分级上传、Queue 排队与取消。",
@@ -243,8 +240,8 @@ const REGISTRY: &[Metadata] = &[
         ],
         managed_voice: true,
         inline: false,
-    },
-    Metadata {
+    });
+descriptor!(REPLICATE, Metadata {
         id: "replicate",
         label: "Replicate",
         description: "Replicate Predictions 平台：支持 Cog openapi_schema（allOf + $ref + x-order）自省、Prefer: wait 同步回退与 /v1/files 上传。",
@@ -287,8 +284,8 @@ const REGISTRY: &[Metadata] = &[
         ],
         managed_voice: true,
         inline: false,
-    },
-    Metadata {
+    });
+descriptor!(DASHSCOPE, Metadata {
         id: "dashscope",
         label: "阿里云百炼（DashScope）",
         description: "支持万相 / Qwen 图像与视频、CosyVoice / Qwen3-TTS 语音。模型、服务地址与访问密钥必须处于同一地域（北京与新加坡密钥不通用）。",
@@ -327,8 +324,8 @@ const REGISTRY: &[Metadata] = &[
         fields: &[("base", "地址", None, None)],
         managed_voice: true,
         inline: true,
-    },
-    Metadata {
+    });
+descriptor!(ARK, Metadata {
         id: "ark",
         label: "火山引擎方舟（Ark）",
         description: "支持 Seedream 图像与 Seedance 视频生成，以及火山语音合成。若语音合成与图像/视频使用不同密钥，请为语音单独添加一条服务商配置并仅挂载到语音能力。",
@@ -360,8 +357,8 @@ const REGISTRY: &[Metadata] = &[
         ],
         managed_voice: false,
         inline: true,
-    },
-    Metadata {
+    });
+descriptor!(MINIMAX, Metadata {
         id: "minimax",
         label: "MiniMax（海螺）",
         description: "支持海螺图像、视频与语音合成。中国站（api.minimax.cn）与国际站（api.minimax.io）需分开配置，密钥不保证通用。",
@@ -395,5 +392,4 @@ const REGISTRY: &[Metadata] = &[
         fields: &[("base", "地址", None, None)],
         managed_voice: true,
         inline: true,
-    },
-];
+    });

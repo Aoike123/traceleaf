@@ -4,9 +4,10 @@ use std::time::Duration;
 use super::*;
 use crate::util::now_ms;
 use crate::{
-    EndpointKind, EndpointOutcome, LlmProtocol, PoolAcquireRequest, QuotaWindowKind,
-    RoutingStrategy,
+    CliAuthMode, CliBackend, CliProtocol, EndpointKind, EndpointKindFilter, EndpointOutcome,
+    LlmProtocol, PoolAcquireRequest, QuotaWindowKind, RoutingStrategy,
 };
+use os_core::vault::FileCredentialVault;
 use tokio_util::sync::CancellationToken;
 
 fn token() -> CancellationToken {
@@ -32,11 +33,92 @@ fn endpoint(id: &str, pool_id: &str, max_concurrency: u32) -> PoolEndpoint {
 fn request(pool_id: &str, strategy: RoutingStrategy) -> PoolAcquireRequest {
     PoolAcquireRequest {
         pool_id: pool_id.to_string(),
+        required_kind: None,
         model: None,
         thread_id: None,
         require_vision: false,
         strategy,
         exclude_endpoint_ids: HashSet::new(),
+    }
+}
+
+fn host_auth_endpoint() -> PoolEndpoint {
+    let mut cli = endpoint("cli-driver", "pool", 1);
+    cli.credential_ref.clear();
+    cli.endpoint_kind = EndpointKind::CliDriver {
+        driver_id: "test-cli".into(),
+        protocol: CliProtocol::Acp,
+        command: "test-cli".into(),
+        args: Vec::new(),
+        auth_mode: CliAuthMode::HostAuth,
+        isolated_home: None,
+        account_id: None,
+        api_key_env: None,
+        base_url: None,
+        api_protocol: None,
+        extra_env: Default::default(),
+        sandbox_args: Vec::new(),
+    };
+    cli
+}
+
+#[tokio::test]
+async fn required_kind_filters_a_mixed_pool() {
+    let mut cli_oauth = endpoint("cli-oauth", "pool", 1);
+    cli_oauth.endpoint_kind = EndpointKind::CliOAuth {
+        backend: CliBackend::Codex,
+        isolated_home: "isolated".into(),
+        account_id: "oauth".into(),
+    };
+    let mut media = endpoint("media", "pool", 1);
+    media.endpoint_kind = EndpointKind::MediaDriver {
+        driver_id: "renderer".into(),
+        base_url: None,
+    };
+    let router = ManagedPoolRouter::new([
+        endpoint("api", "pool", 1),
+        host_auth_endpoint(),
+        cli_oauth,
+        media,
+    ]);
+
+    for (kind, expected_ids) in [
+        (EndpointKindFilter::LlmApi, ["api"].as_slice()),
+        (
+            EndpointKindFilter::Cli,
+            ["cli-driver", "cli-oauth"].as_slice(),
+        ),
+        (EndpointKindFilter::MediaDriver, ["media"].as_slice()),
+    ] {
+        let mut req = request("pool", RoutingStrategy::MostRemaining);
+        req.required_kind = Some(kind);
+        for id in expected_ids {
+            let lease = router.acquire(req.clone(), token()).await.unwrap();
+            assert_eq!(lease.endpoint.id, *id);
+            req.exclude_endpoint_ids.insert(lease.endpoint.id.clone());
+        }
+        assert!(matches!(
+            router.acquire(req, token()).await,
+            Err(PoolError::NoHealthyEndpoint(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn host_auth_cli_skips_vault_for_blank_credential_refs() {
+    let vault = Arc::new(FileCredentialVault::new(std::env::temp_dir()));
+    let mut req = request("pool", RoutingStrategy::WeightedRoundRobin);
+    req.required_kind = Some(EndpointKindFilter::Cli);
+    let mut endpoint = host_auth_endpoint();
+    let router = ManagedPoolRouter::with_vault([endpoint.clone()], vault.clone());
+
+    for credential_ref in [String::new(), " ".repeat(126)] {
+        assert!(vault.resolve(&credential_ref).await.is_err());
+        endpoint.credential_ref = credential_ref;
+        router.upsert_endpoint(endpoint.clone());
+        let lease = router.acquire(req.clone(), token()).await.unwrap();
+        assert_eq!(lease.endpoint.id, endpoint.id);
+        assert!(lease.secret.is_none());
     }
 }
 
@@ -146,6 +228,103 @@ async fn semaphore_blocks_over_limit_and_drop_releases_permit() {
 }
 
 #[tokio::test]
+async fn upsert_preserves_in_flight_permits_at_the_same_limit() {
+    let mut endpoint = endpoint("only", "pool", 1);
+    let router = ManagedPoolRouter::new([]);
+    router.upsert_endpoint(endpoint.clone());
+    let req = request("pool", RoutingStrategy::WeightedRoundRobin);
+    let first = router.acquire(req.clone(), token()).await.unwrap();
+
+    endpoint.weight = 42;
+    router.upsert_endpoint(endpoint);
+    let status = router.endpoint_status("only").unwrap();
+    assert_eq!(status.endpoint.weight, 42);
+    assert_eq!(status.in_flight, 1);
+    let waiting = router.acquire(req, token());
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut waiting)
+            .await
+            .is_err()
+    );
+
+    let semaphore = first.permit.semaphore().clone();
+    drop(first);
+    let next = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&semaphore, next.permit.semaphore()));
+    assert_eq!(next.endpoint.weight, 42);
+}
+
+#[tokio::test]
+async fn upsert_resizes_capacity_with_queued_and_active_leases() {
+    let mut endpoint = endpoint("only", "pool", 3);
+    let router = ManagedPoolRouter::new([endpoint.clone()]);
+    let req = request("pool", RoutingStrategy::WeightedRoundRobin);
+    let first = router.acquire(req.clone(), token()).await.unwrap();
+    let second = router.acquire(req.clone(), token()).await.unwrap();
+    let third = router.acquire(req.clone(), token()).await.unwrap();
+    let waiting = router.acquire(req.clone(), token());
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut waiting)
+            .await
+            .is_err()
+    );
+
+    endpoint.max_concurrency = 1;
+    router.upsert_endpoint(endpoint.clone());
+    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 3);
+    for lease in [first, second] {
+        drop(lease);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut waiting)
+                .await
+                .is_err()
+        );
+    }
+    drop(third);
+    let active = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.permit.num_permits(), 1);
+
+    let waiting = router.acquire(req.clone(), token());
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut waiting)
+            .await
+            .is_err()
+    );
+    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 1);
+    endpoint.max_concurrency = 2;
+    router.upsert_endpoint(endpoint.clone());
+    let added = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        active.permit.semaphore(),
+        added.permit.semaphore()
+    ));
+
+    endpoint.max_concurrency = 4;
+    router.upsert_endpoint(endpoint);
+    let extra_one = router.acquire(req.clone(), token()).await.unwrap();
+    let extra_two = router.acquire(req.clone(), token()).await.unwrap();
+    assert_eq!(router.endpoint_status("only").unwrap().in_flight, 4);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, router.acquire(req, token()))
+            .await
+            .is_err()
+    );
+    drop((active, added, extra_one, extra_two));
+}
+
+#[tokio::test]
 async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
     let path = std::env::temp_dir().join(format!(
         "meridian-media-{}-{}.db",
@@ -176,7 +355,14 @@ async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
             Ok(())
         }).unwrap();
     let router = ManagedPoolRouter::with_db(endpoints(), db.clone()).unwrap();
+    let wakeup = db.subscribe_attention_wakeup();
+    tokio::time::timeout(Duration::ZERO, wakeup.notified())
+        .await
+        .unwrap();
     router.report("a", ambiguous("job"));
+    tokio::time::timeout(Duration::ZERO, wakeup.notified())
+        .await
+        .expect("new alerts must wake the attention consumer");
     let inbox = db.pending_attention("video").unwrap();
     assert_eq!(inbox.len(), 1);
     let item = &inbox[0];

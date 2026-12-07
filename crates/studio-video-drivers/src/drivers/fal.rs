@@ -54,7 +54,7 @@ fn outputs(v: &Value, id: &str) -> Result<Vec<GeneratedAsset>, DriverError> {
 #[async_trait]
 impl MediaDriver for Fal {
     fn descriptor(&self) -> &'static DriverDescriptor {
-        metadata::descriptor("fal")
+        &*metadata::FAL
     }
     fn default_base_url(&self, _: Operation) -> &'static str {
         "https://queue.fal.run"

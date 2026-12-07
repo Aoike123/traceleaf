@@ -9,10 +9,12 @@ members = [
   "crates/os-scheduler",
   "crates/os-studio-sdk",
   "crates/os-runtime",
+  "crates/os-app",
   "crates/studio-code",
   "crates/studio-video-drivers",
   "crates/studio-video",
   "crates/studio-video-bridge",
+  "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
@@ -39,6 +41,7 @@ similar = "3.2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",

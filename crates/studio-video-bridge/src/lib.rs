@@ -1,5 +1,6 @@
 //! Video Studio runs local tools in Rust and starts one Remotion child per export.
-//! The SDK and the optional JSON-RPC transport share the same tool contract.
+//! The bridge is native + one-shot `remotion-runner.ts`; there is no long-lived
+//! control worker transport.
 
 mod native;
 pub mod plugin;
@@ -8,19 +9,27 @@ pub mod render_gate;
 mod render_jobs;
 mod runner;
 pub mod tools;
-pub mod transport;
 
-use os_studio_sdk::StudioError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub use plugin::{ExecutionMode, VideoStudioBridge};
 pub use protocol::{
-    CodecError, JsonRpcErrorObject, JsonRpcId, JsonRpcRequest, JsonRpcResponse, RenderJobRecord,
-    RenderJobSpec, RenderJobStatus, RenderQueueStats, WorkerManifest,
+    CodecError, JsonRpcErrorObject, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
+    RENDER_PROTOCOL_VERSION, RenderJobRecord, RenderJobSpec, RenderJobStatus, RenderQueueStats,
+    WorkerManifest,
 };
 pub use render_gate::{RenderGate, RenderGateStats, clamp_render_limit};
-pub use transport::{MockTransport, RpcCall, TransportError, WorkerTransport};
+pub use render_jobs::{MAX_HISTORY, MAX_QUEUED, MediaJobRecorder};
+pub use runner::{ProcessRenderRunner, RenderRunner};
+
+/// Default per-job render timeout.
+pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+fn default_render_timeout() -> Duration {
+    DEFAULT_RENDER_TIMEOUT
+}
 
 /// Storage, concurrency and executable locations supplied by the host.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,11 +38,14 @@ pub struct VideoWorkerConfig {
     pub node_bin: String,
     /// Worker entry point, e.g. `workers/video-node/src/index.ts`.
     pub worker_entry: String,
-    /// Host-owned storage for imports and the per-workspace trash ledger.
+    /// Host-owned storage for imports, render staging, and the per-workspace trash ledger.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     /// Requested Remotion render concurrency; clamped into `1..=2` by the gate.
     pub render_concurrency_limit: usize,
+    /// Per-job timeout. The whole child process tree is reaped on expiry.
+    #[serde(default = "default_render_timeout")]
+    pub render_timeout: Duration,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -50,20 +62,8 @@ impl Default for VideoWorkerConfig {
             worker_entry: "workers/video-node/src/index.ts".to_string(),
             data_dir: default_data_dir(),
             render_concurrency_limit: 2,
+            render_timeout: DEFAULT_RENDER_TIMEOUT,
         }
-    }
-}
-
-/// Maps a transport failure onto the SDK error surface.
-///
-/// A JSON-RPC `-32602` becomes `StudioError::Validation` so the caller can
-/// distinguish "the tool arguments were wrong" from "the worker is down".
-pub(crate) fn bridge_error(err: TransportError) -> StudioError {
-    match &err {
-        TransportError::Rpc { code, .. } if *code == protocol::RPC_ERR_INVALID_PARAMS => {
-            StudioError::Validation(err.to_string())
-        }
-        _ => StudioError::Message(err.to_string()),
     }
 }
 
@@ -80,11 +80,12 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn default_config_matches_the_worker_entry() {
+    fn default_config_matches_the_one_shot_runner() {
         let cfg = VideoWorkerConfig::default();
         assert_eq!(cfg.node_bin, "node");
         assert_eq!(cfg.worker_entry, "workers/video-node/src/index.ts");
         assert_eq!(cfg.render_concurrency_limit, 2);
+        assert_eq!(cfg.render_timeout, DEFAULT_RENDER_TIMEOUT);
         assert_eq!(clamp_render_limit(cfg.render_concurrency_limit), 2);
     }
 
@@ -96,39 +97,19 @@ mod tests {
         assert_eq!(back.node_bin, cfg.node_bin);
         assert_eq!(back.worker_entry, cfg.worker_entry);
         assert_eq!(back.render_concurrency_limit, cfg.render_concurrency_limit);
+        assert_eq!(back.render_timeout, cfg.render_timeout);
         assert_eq!(back.data_dir, cfg.data_dir);
         let mut old = serde_json::to_value(&cfg).unwrap();
         old.as_object_mut().unwrap().remove("data_dir");
-        assert_eq!(
-            serde_json::from_value::<VideoWorkerConfig>(old)
-                .unwrap()
-                .data_dir,
-            cfg.data_dir
-        );
-    }
-
-    #[test]
-    fn invalid_params_map_to_validation_errors() {
-        let err = bridge_error(TransportError::Rpc {
-            code: protocol::RPC_ERR_INVALID_PARAMS,
-            message: "expected non-empty string for `node`".into(),
-        });
-        assert!(matches!(err, StudioError::Validation(_)));
-
-        let err = bridge_error(TransportError::Rpc {
-            code: protocol::RPC_ERR_METHOD_NOT_FOUND,
-            message: "method not found".into(),
-        });
-        assert!(matches!(err, StudioError::Message(_)));
-
-        let err = bridge_error(TransportError::Timeout("slow".into()));
-        assert!(matches!(err, StudioError::Message(_)));
+        old.as_object_mut().unwrap().remove("render_timeout");
+        let back = serde_json::from_value::<VideoWorkerConfig>(old).unwrap();
+        assert_eq!(back.data_dir, cfg.data_dir);
+        assert_eq!(back.render_timeout, DEFAULT_RENDER_TIMEOUT);
     }
 
     #[test]
     fn manifest_cost_unit_label_is_valid_utf8() {
-        let manifest =
-            VideoStudioBridge::unavailable(VideoWorkerConfig::default(), "test").manifest();
+        let manifest = VideoStudioBridge::new(VideoWorkerConfig::default()).manifest();
         let label = manifest.cost_unit_label.expect("label");
         assert_eq!(label, "成片导出");
         assert_eq!(label.chars().count(), 4);
@@ -141,7 +122,7 @@ mod tests {
 
     #[test]
     fn plugin_trait_object_is_usable() {
-        let bridge = VideoStudioBridge::unavailable(VideoWorkerConfig::default(), "test");
+        let bridge = VideoStudioBridge::new(VideoWorkerConfig::default());
         let plugin: &dyn StudioPlugin = &bridge;
         assert_eq!(plugin.manifest().id, "video");
         assert_eq!(
@@ -191,6 +172,7 @@ mod tests {
             ok: true,
             content: vec![],
             wrote_targets: vec![],
+            workspace_released: false,
         };
         assert!(result.ok);
 

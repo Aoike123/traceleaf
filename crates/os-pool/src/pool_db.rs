@@ -134,14 +134,14 @@ pub(crate) fn save_ambiguity(
     alert: &AmbiguousAlert,
     driver: &str,
 ) -> Result<(), PoolError> {
-    write(db, |tx| {
+    let inserted = write(db, |tx| {
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM attention_queue WHERE id=?1 AND kind='ambiguous_alert'
             AND json_extract(payload_json, '$.job_id')=?2)",
             (&alert.alert_id, &alert.job_id),
             |row| row.get::<_, bool>(0),
         )? {
-            return Ok(());
+            return Ok(false);
         }
         let updated = tx.execute(
             "UPDATE telemetry_media_jobs SET status='ambiguous' WHERE job_id=?1",
@@ -160,25 +160,17 @@ pub(crate) fn save_ambiguity(
                 params![alert.job_id, MEDIA_INBOX, alert.pool_id, alert.endpoint_id, driver, alert.created_at_ms],
             )?;
         }
-        insert_alert(tx, alert)
-    })
+        insert_alert(tx, alert)?;
+        Ok(true)
+    })?;
+    if inserted {
+        db.notify_attention_wakeup();
+    }
+    Ok(())
 }
 
 pub(crate) fn initialize_ambiguities(db: &OsDb) -> Result<(), PoolError> {
-    write(db, |tx| {
-        // A CEO can resolve the row through any attention_queue client, including
-        // while the router is offline. Keep the ledger in that same transaction.
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS os_pool_open_media_alerts ON attention_queue(kind)
-            WHERE kind='ambiguous_alert' AND status <> 'resolved';
-            CREATE TRIGGER IF NOT EXISTS os_pool_resolve_media_ambiguity
-            AFTER UPDATE OF status ON attention_queue
-            WHEN OLD.kind='ambiguous_alert' AND OLD.status <> 'resolved' AND NEW.status='resolved'
-            BEGIN
-                UPDATE telemetry_media_jobs SET status='resolved'
-                 WHERE status='ambiguous' AND job_id=json_extract(OLD.payload_json, '$.job_id')
-                   AND NOT EXISTS (SELECT 1 FROM attention_queue a WHERE a.kind='ambiguous_alert'
-                       AND a.status <> 'resolved' AND json_extract(a.payload_json, '$.job_id')=telemetry_media_jobs.job_id);
-            END;")?;
+    let inserted = write(db, |tx| {
         // Build the set of open job IDs once per statement. Both inserts share
         // the writer transaction, so an orphan cannot be acknowledged between them.
         const ORPHANS: &str = "WITH orphans AS (
@@ -192,15 +184,18 @@ pub(crate) fn initialize_ambiguities(db: &OsDb) -> Result<(), PoolError> {
             SELECT 'os-pool:media-inbox:' || workspace_id, workspace_id, studio_id, 'ceo', 'Media alerts',
                 '{{}}', 'idle', created_at_ms, created_at_ms FROM orphans WHERE thread_id IS NULL ORDER BY ledger_row
             ON CONFLICT(id) DO NOTHING"), [])?;
-        tx.execute(&format!("{ORPHANS}
+        Ok(tx.execute(&format!("{ORPHANS}
             INSERT INTO attention_queue (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
             SELECT 'ambiguous-' || lower(hex(randomblob(16))), studio_id, workspace_id,
                 coalesce(thread_id, 'os-pool:media-inbox:' || workspace_id), 'ambiguous_alert', 3,
                 'Media job ' || job_id || ': Unresolved upstream media job',
                 json_object('job_id',job_id,'pool_id',pool_id,'endpoint_id',endpoint_id,'detail','Unresolved upstream media job'),
-                'pending', created_at_ms FROM orphans ORDER BY ledger_row"), [])?;
-        Ok(())
-    })
+                'pending', created_at_ms FROM orphans ORDER BY ledger_row"), [])?)
+    })?;
+    if inserted > 0 {
+        db.notify_attention_wakeup();
+    }
+    Ok(())
 }
 
 pub(crate) fn open_ambiguities(db: &OsDb) -> Result<Vec<AmbiguousAlert>, PoolError> {

@@ -1,12 +1,10 @@
 [package]
 name = "meridian-desktop"
-version = "0.1.0"
+version.workspace = true
 description = "Meridian Personal Super-Agent Company OS desktop shell"
 authors = ["Aoike123"]
-edition = "2024"
-license = "MIT"
-
-[workspace]
+edition.workspace = true
+license.workspace = true
 
 [lib]
 name = "meridian_desktop_lib"
@@ -16,26 +14,26 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-async-trait = "0.1"
-os-core = { path = "../../../crates/os-core" }
-os-db = { path = "../../../crates/os-db" }
+os-app = { path = "../../../crates/os-app" }
 os-governance = { path = "../../../crates/os-governance" }
-os-pool = { path = "../../../crates/os-pool" }
 os-runtime = { path = "../../../crates/os-runtime" }
-os-scheduler = { path = "../../../crates/os-scheduler" }
 os-studio-sdk = { path = "../../../crates/os-studio-sdk" }
-os-telemetry = { path = "../../../crates/os-telemetry" }
-rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-studio-code = { path = "../../../crates/studio-code" }
-studio-video = { path = "../../../crates/studio-video" }
+serde.workspace = true
+serde_json.workspace = true
 studio-video-bridge = { path = "../../../crates/studio-video-bridge" }
 tauri = { version = "2", features = ["tray-icon"] }
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-uuid = { version = "1", features = ["v4"] }
+tokio.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+os-core = { path = "../../../crates/os-core" }
+os-db = { path = "../../../crates/os-db" }
+os-pool = { path = "../../../crates/os-pool" }
+os-scheduler = { path = "../../../crates/os-scheduler" }
+os-telemetry = { path = "../../../crates/os-telemetry" }
+studio-code = { path = "../../../crates/studio-code" }
+studio-video = { path = "../../../crates/studio-video" }
 studio-video-drivers = { path = "../../../crates/studio-video-drivers" }
 tauri = { version = "2", features = ["test"] }
+tokio-util.workspace = true
+uuid.workspace = true

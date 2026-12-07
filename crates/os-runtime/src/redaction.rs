@@ -53,7 +53,7 @@ impl Redactor {
         safe.push_str(&dfa.flush());
         safe
     }
-    fn value(&self, v: &mut Value) {
+    pub(crate) fn value(&self, v: &mut Value) {
         match v {
             Value::String(s) => *s = self.text(s),
             Value::Array(items) => items.iter_mut().for_each(|v| self.value(v)),

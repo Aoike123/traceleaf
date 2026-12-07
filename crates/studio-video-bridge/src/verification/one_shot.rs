@@ -52,7 +52,7 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
                 spawn(process.execPath, ['-e', script, outputLocation], {
                     stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true
                 });
-                if (outputLocation.endsWith('failed.mp4')) {
+                if (outputLocation.endsWith('failed.mp4.tmp') || outputLocation.endsWith('crash.mp4.tmp')) {
                     while (fs.existsSync(hold) && !fs.existsSync(outputLocation + '.descendant.pid')) {
                         await setTimeout(10);
                     }
@@ -90,15 +90,27 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
     })
 }
 
+/// Host staging file for a job: `data_dir/render-staging/{job_id}.mp4.tmp`.
+fn staging_path(f: &Fixture, job_id: &str) -> PathBuf {
+    f.0.join(".meridian")
+        .join("render-staging")
+        .join(format!("{job_id}.mp4.tmp"))
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}.{suffix}", path.display()))
+}
+
 /// Releasing the hold on unwind lets the fixture processes exit independently
 /// of bridge cleanup, even if an assertion fires before the PID was collected.
 struct HoldFile(PathBuf);
 
 impl HoldFile {
-    fn new(f: &Fixture, relative: &str) -> Self {
-        let name = format!("project/{relative}.hold");
-        f.write(&name, "");
-        Self(f.0.join(name))
+    fn new(f: &Fixture, job_id: &str) -> Self {
+        let hold = sidecar(&staging_path(f, job_id), "hold");
+        fs::create_dir_all(hold.parent().unwrap()).unwrap();
+        fs::write(&hold, "").unwrap();
+        Self(hold)
     }
 }
 
@@ -184,13 +196,14 @@ fn exited(id: u32) -> bool {
         .success()
 }
 
-async fn running_tree(root: &Path, output: &str) -> Vec<u32> {
-    let runner = pid(&root.join(format!("{output}.pid"))).await;
+async fn running_tree(f: &Fixture, job_id: &str) -> Vec<u32> {
+    let staging = staging_path(f, job_id);
+    let runner = pid(&sidecar(&staging, "pid")).await;
     #[cfg(windows)]
     let tree = vec![
-        pid(&root.join(format!("{output}.launcher.pid"))).await,
+        pid(&sidecar(&staging, "launcher.pid")).await,
         runner,
-        pid(&root.join(format!("{output}.descendant.pid"))).await,
+        pid(&sidecar(&staging, "descendant.pid")).await,
     ];
     #[cfg(not(windows))]
     let tree = vec![runner];
@@ -246,7 +259,7 @@ async fn shipped_runner_failure_is_recorded_and_unsafe_paths_never_start_it() {
 async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
     let f = Fixture::new();
     let (b, ctx) = (renderer_fixture(&f), f.ctx());
-    let hold = HoldFile::new(&f, "out/held.mp4");
+    let hold = HoldFile::new(&f, "first");
     let held = success(
         &b,
         &ctx,
@@ -255,7 +268,7 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
     )
     .await;
     assert_eq!(held["content"][0]["job"]["status"], "running");
-    let first_pid = pid(&ctx.root_path.join("out/held.mp4.pid")).await;
+    let first_pid = pid(&sidecar(&staging_path(&f, "first"), "pid")).await;
     for (id, path) in [("first", "another.mp4"), ("other", "out/./held.mp4")] {
         assert!(
             !call(&b, &ctx, "vw_export_render", args(id, path, false))
@@ -295,7 +308,7 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
         block["stats"],
         json!({"limit":1,"active":0,"queued":0,"completed":2,"failed":0,"peak_active":1})
     );
-    let second_pid = pid(&ctx.root_path.join("out/next.mp4.pid")).await;
+    let second_pid = pid(&sidecar(&staging_path(&f, "second"), "pid")).await;
     assert_ne!(first_pid, second_pid);
     assert!(exited(first_pid) && exited(second_pid));
     let r = success(
@@ -311,6 +324,7 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
         fs::read(ctx.root_path.join("out/next.mp4")).unwrap(),
         b"fixture export"
     );
+    assert!(!staging_path(&f, "second").exists(), "staging file must be published");
     b.shutdown().await.unwrap();
 }
 
@@ -319,7 +333,7 @@ async fn shutdown_and_drop_reap_active_children_and_cancel_queued_jobs() {
     for explicit in [true, false] {
         let f = Fixture::new();
         let (b, ctx) = (renderer_fixture(&f), f.ctx());
-        let _hold = HoldFile::new(&f, "held.mp4");
+        let _hold = HoldFile::new(&f, "first");
         success(
             &b,
             &ctx,
@@ -327,7 +341,7 @@ async fn shutdown_and_drop_reap_active_children_and_cancel_queued_jobs() {
             args("first", "held.mp4", false),
         )
         .await;
-        let tree = running_tree(&ctx.root_path, "held.mp4").await;
+        let tree = running_tree(&f, "first").await;
         success(
             &b,
             &ctx,
@@ -347,12 +361,9 @@ async fn shutdown_and_drop_reap_active_children_and_cancel_queued_jobs() {
                 records.len() == 2
                     && records
                         .iter()
-                        .all(|j| j.status == crate::RenderJobStatus::Failed)
+                        .all(|j| j.status == crate::RenderJobStatus::Cancelled)
             );
-            assert_eq!(
-                records[0].error.as_deref(),
-                Some("render cancelled on shutdown")
-            );
+            assert_eq!(records[0].error.as_deref(), Some("render cancelled"));
             assert_eq!(
                 records[1].error.as_deref(),
                 Some("render cancelled while queued")
@@ -361,16 +372,20 @@ async fn shutdown_and_drop_reap_active_children_and_cancel_queued_jobs() {
             drop(b);
             wait_for_exit(&tree).await;
         }
-        assert!(!ctx.root_path.join("queued.mp4.pid").exists());
+        assert!(!sidecar(&staging_path(&f, "next"), "pid").exists());
     }
 }
 
 #[tokio::test]
 async fn timing_out_runner_future_reaps_its_process_tree() {
+    use crate::runner::RenderRunner;
+
     let f = Fixture::new();
     let (b, ctx) = (renderer_fixture(&f), f.ctx());
-    let _hold = HoldFile::new(&f, "held.mp4");
+    let _hold = HoldFile::new(&f, "timeout");
+    let staging = staging_path(&f, "timeout");
     let spec = crate::RenderJobSpec {
+        protocol_version: crate::protocol::RENDER_PROTOCOL_VERSION,
         root_path: studio_video::tools::resolve_safe_workspace_path(&ctx.root_path, "held.mp4")
             .unwrap()
             .real_root
@@ -382,12 +397,14 @@ async fn timing_out_runner_future_reaps_its_process_tree() {
         composition_id: Some("bundle".into()),
         deliverable_id: None,
         output_rel_path: "held.mp4".into(),
+        staging_output_path: Some(staging.to_string_lossy().into_owned()),
     };
-    let (_stop, mut stop) = tokio::sync::watch::channel(false);
-    let mut render = Box::pin(crate::runner::run(&b.config, &spec, &mut stop));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let runner = crate::ProcessRenderRunner::new(b.config.clone());
+    let mut render = Box::pin(runner.run(&spec, &cancel));
     let tree = tokio::select! {
         result = &mut render => panic!("held render exited early: {result:?}"),
-        tree = running_tree(&ctx.root_path, "held.mp4") => tree,
+        tree = running_tree(&f, "timeout") => tree,
     };
     assert!(
         tokio::time::timeout(Duration::from_millis(10), render)
@@ -415,7 +432,7 @@ async fn early_launcher_exit_preserves_the_render_and_its_shutdown_guard() {
     .await;
     assert_eq!(result["content"][0]["job"]["status"], "completed");
 
-    let _hold = HoldFile::new(&f, "held.mp4");
+    let _hold = HoldFile::new(&f, "held");
     success(
         &b,
         &ctx,
@@ -423,8 +440,9 @@ async fn early_launcher_exit_preserves_the_render_and_its_shutdown_guard() {
         args("held", "held.mp4", false),
     )
     .await;
-    let runner = pid(&ctx.root_path.join("held.mp4.pid")).await;
-    let descendant = pid(&ctx.root_path.join("held.mp4.descendant.pid")).await;
+    let staging = staging_path(&f, "held");
+    let runner = pid(&sidecar(&staging, "pid")).await;
+    let descendant = pid(&sidecar(&staging, "descendant.pid")).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!exited(runner) && !exited(descendant));
     eventually(b.shutdown()).await.unwrap();
@@ -440,7 +458,7 @@ async fn early_launcher_exit_then_node_crash_releases_slot_with_open_pipes() {
         "worker/node-shim.cmd",
         "@start \"\" /b node.exe %*\r\n@exit /b 0\r\n",
     );
-    let _hold = HoldFile::new(&f, "failed.mp4");
+    let _hold = HoldFile::new(&f, "crash");
     success(
         &b,
         &ctx,
@@ -448,7 +466,7 @@ async fn early_launcher_exit_then_node_crash_releases_slot_with_open_pipes() {
         args("crash", "failed.mp4", false),
     )
     .await;
-    let descendant = pid(&ctx.root_path.join("failed.mp4.descendant.pid")).await;
+    let descendant = pid(&sidecar(&staging_path(&f, "crash"), "descendant.pid")).await;
     let next = tokio::time::timeout(
         Duration::from_secs(6),
         success(&b, &ctx, "vw_export_render", args("next", "next.mp4", true)),
@@ -474,7 +492,7 @@ async fn early_launcher_exit_then_node_crash_releases_slot_with_open_pipes() {
 async fn failed_runner_exits_even_with_descendant_holding_both_pipes() {
     let f = Fixture::new();
     let (b, ctx) = (renderer_fixture(&f), f.ctx());
-    let _hold = HoldFile::new(&f, "failed.mp4");
+    let _hold = HoldFile::new(&f, "failed");
     let result = eventually(call(
         &b,
         &ctx,
@@ -484,7 +502,7 @@ async fn failed_runner_exits_even_with_descendant_holding_both_pipes() {
     .await;
     assert!(!result.ok);
     assert_eq!(result.content[0]["job"]["status"], "failed");
-    let descendant = pid(&ctx.root_path.join("failed.mp4.descendant.pid")).await;
+    let descendant = pid(&sidecar(&staging_path(&f, "failed"), "descendant.pid")).await;
     assert!(
         exited(descendant),
         "PID {descendant} survived runner failure"

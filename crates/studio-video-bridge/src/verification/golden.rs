@@ -13,12 +13,6 @@ fn wire_numbers(v: &mut Value) {
     }
 }
 
-fn parity(mut native: Value, mut worker: Value, name: &str) {
-    wire_numbers(&mut native);
-    wire_numbers(&mut worker);
-    assert_eq!(native, worker, "{name}");
-}
-
 #[tokio::test]
 async fn catalog_workspace_canvas_slice_legacy_and_qa_match_golden_fixtures() {
     let f = Fixture::new();
@@ -170,34 +164,26 @@ async fn voice_sentences_timing_and_revision_match_their_wire_contracts() {
 }
 
 #[tokio::test]
-async fn slim_worker_export_status_and_render_match_native_wire_contracts() {
+async fn export_status_and_render_fail_closed_on_the_native_bridge() {
     let f = Fixture::new();
-    // Use real `node` binary on native bridge so `vw_export_render` exercises live `remotion-runner.ts`.
     let native = VideoStudioBridge::new(f.config());
-    let (worker, ctx) = (f.worker(), f.ctx());
+    let ctx = f.ctx();
 
     for args in [json!({}), json!({"job_id": "missing"})] {
-        let a = success(&native, &ctx, "vw_export_status", args.clone()).await;
-        let b = success(&worker, &ctx, "vw_export_status", args).await;
-        parity(a, b, "vw_export_status");
+        let status = success(&native, &ctx, "vw_export_status", args).await;
+        assert_eq!(status["content"][0]["stats"]["completed"], 0);
+        assert_eq!(status["content"][0]["stats"]["failed"], 0);
     }
 
     for bad_path in ["../escape.mp4", ".meridian/state.mp4", ".vw/cache.mp4"] {
-        let a = call(
+        let result = call(
             &native,
             &ctx,
             "vw_export_render",
             json!({"job_id":"bad","output_rel_path":bad_path,"wait":true}),
         )
         .await;
-        let b = call(
-            &worker,
-            &ctx,
-            "vw_export_render",
-            json!({"job_id":"bad","output_rel_path":bad_path,"wait":true}),
-        )
-        .await;
-        assert!(!a.ok && !b.ok, "unsafe path must fail: {bad_path}");
+        assert!(!result.ok, "unsafe path must fail: {bad_path}");
     }
 
     let render_args = json!({
@@ -206,26 +192,15 @@ async fn slim_worker_export_status_and_render_match_native_wire_contracts() {
         "output_rel_path": "out/fail.mp4",
         "wait": true
     });
-    let native_res = call(&native, &ctx, "vw_export_render", render_args.clone()).await;
-    let worker_res = call(&worker, &ctx, "vw_export_render", render_args).await;
-    assert!(!native_res.ok && !worker_res.ok);
-    assert!(native_res.wrote_targets.is_empty() && worker_res.wrote_targets.is_empty());
+    let native_res = call(&native, &ctx, "vw_export_render", render_args).await;
+    assert!(!native_res.ok);
+    assert!(native_res.wrote_targets.is_empty());
     assert_eq!(native_res.content[0]["job"]["status"], "failed");
-    assert_eq!(worker_res.content[0]["job"]["status"], "failed");
     assert!(
         native_res.content[0]["job"]["error"]
             .as_str()
             .unwrap()
             .contains("composition or entry not found")
     );
-    assert!(
-        worker_res.content[0]["job"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("composition or entry not found")
-    );
     assert_eq!(native_res.content[0]["stats"]["failed"], 1);
-    assert_eq!(worker_res.content[0]["stats"]["failed"], 1);
-
-    worker.shutdown().await.unwrap();
 }

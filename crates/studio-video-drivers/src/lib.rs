@@ -28,7 +28,10 @@ pub mod profiles;
 pub mod transform;
 pub mod types;
 
-pub use drivers::{MediaDriver, builtin_drivers, driver_by_id, list_driver_descriptors};
+pub use drivers::{
+    MediaDriver, MediaDriverRegistry, builtin_drivers, driver_by_id, list_driver_descriptors,
+    registry,
+};
 pub use http::{Credentials, HttpClient, HttpConfig};
 pub use profiles::{ModelProfile, model_profile, model_profiles};
 pub use types::*;

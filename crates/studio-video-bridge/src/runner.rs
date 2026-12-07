@@ -1,12 +1,15 @@
 //! One NDJSON request and one terminal response per Remotion process.
 
 use std::{
+    fs,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
 };
 
+use async_trait::async_trait;
+use os_core::process::AsyncProcessTree;
 use serde::Deserialize;
 #[cfg(unix)]
 use std::os::fd::AsRawFd as PipeHandle;
@@ -14,13 +17,54 @@ use std::os::fd::AsRawFd as PipeHandle;
 use std::os::windows::io::AsRawHandle as PipeHandle;
 use studio_video::tools::resolve_safe_workspace_path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
-use crate::{RenderJobRecord, RenderJobSpec, RenderJobStatus, VideoWorkerConfig};
+use crate::{
+    RenderJobRecord, RenderJobSpec, RenderJobStatus, VideoWorkerConfig,
+    protocol::RENDER_PROTOCOL_VERSION,
+};
+
+const MAX_RUNNER_PIPE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Injectable execution seam: production uses [`ProcessRenderRunner`], tests
+/// can supply a deterministic runner without spawning Node.
+#[async_trait]
+pub trait RenderRunner: Send + Sync {
+    /// Renders one job and returns the published absolute output path.
+    async fn run(
+        &self,
+        spec: &RenderJobSpec,
+        cancel: &CancellationToken,
+    ) -> Result<String, String>;
+}
+
+/// Production runner: one `node remotion-runner.ts` process per job.
+pub struct ProcessRenderRunner {
+    config: VideoWorkerConfig,
+}
+
+impl ProcessRenderRunner {
+    pub fn new(config: VideoWorkerConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl RenderRunner for ProcessRenderRunner {
+    async fn run(
+        &self,
+        spec: &RenderJobSpec,
+        cancel: &CancellationToken,
+    ) -> Result<String, String> {
+        run_process(&self.config, spec, cancel).await
+    }
+}
 
 #[derive(Deserialize)]
 struct Reply {
+    #[serde(default)]
+    protocol_version: u32,
     ok: bool,
     job: Option<RenderJobRecord>,
     error: Option<String>,
@@ -28,75 +72,21 @@ struct Reply {
 
 /// Owns the runner until it has been reaped, including when its future is dropped.
 struct RunnerChild {
-    child: Child,
-    #[cfg(unix)]
-    pgid: Option<libc::pid_t>,
-    #[cfg(windows)]
-    job: Option<windows::Job>,
+    tree: AsyncProcessTree,
 }
 
 impl RunnerChild {
     async fn spawn(command: &mut Command) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.as_std_mut().process_group(0);
-        }
-        #[cfg(windows)]
-        let job = windows::Job::prepare(command)?;
-        let child = command.kill_on_drop(true).spawn()?;
-        let runner = Self {
-            #[cfg(unix)]
-            pgid: Some(child.id().expect("freshly spawned child") as libc::pid_t),
-            child,
-            #[cfg(windows)]
-            job: Some(job),
-        };
-        #[cfg(windows)]
-        if let Err(error) = runner
-            .job
-            .as_ref()
-            .unwrap()
-            .attach_and_resume(&runner.child)
-        {
-            let mut runner = runner;
-            runner.kill_and_wait().await?;
-            return Err(error);
-        }
-        Ok(runner)
+        let tree = AsyncProcessTree::spawn(command).await?;
+        Ok(Self { tree })
     }
 
-    fn finish_tree(&mut self) -> io::Result<()> {
-        #[cfg(windows)]
-        if let Some(job) = self.job.take() {
-            job.terminate_and_wait(self.child.id())?;
-        }
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
-            // The child established this group before exec. Its descendants
-            // retain the PGID even if the launcher has already been reaped.
-            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == -1 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn start_kill(&mut self) -> io::Result<()> {
-        let tree = self.finish_tree();
-        if self.child.id().is_some() {
-            let _ = self.child.start_kill();
-        }
-        tree
+    async fn finish_tree(&mut self) -> io::Result<()> {
+        self.tree.finish_tree().await
     }
 
     async fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
-        let tree = self.start_kill();
-        let exit = self.child.wait().await?;
-        tree.map(|()| exit)
+        self.tree.kill_and_wait().await
     }
 
     async fn terminal_status(
@@ -104,7 +94,7 @@ impl RunnerChild {
         line: impl Future<Output = io::Result<usize>>,
     ) -> io::Result<ExitStatus> {
         #[cfg(windows)]
-        let launcher = self.child.id().expect("running launcher");
+        let launcher = self.tree.child().id().expect("running launcher");
         tokio::pin!(line);
         let missing = || {
             io::Error::new(
@@ -116,19 +106,17 @@ impl RunnerChild {
             biased;
             count = &mut line => {
                 if count? == 0 { return Err(missing()); }
-                return self.child.wait().await;
+                return self.tree.child_mut().wait().await;
             }
-            exit = self.child.wait() => exit?,
+            exit = self.tree.child_mut().wait() => exit?,
         };
         let writer_exited = async {
             #[cfg(windows)]
             if status.success() {
-                // A forwarding launcher can finish before a long export starts.
-                // Bound even an unresponsive child that still looks like a writer.
                 const MAX_FORWARDED_RENDER: Duration = Duration::from_secs(24 * 60 * 60);
                 tokio::time::timeout(
                     MAX_FORWARDED_RENDER,
-                    self.job.as_ref().unwrap().wait_for_writers(launcher),
+                    self.tree.wait_for_writers(launcher),
                 )
                 .await
                 .map_err(|_| {
@@ -138,7 +126,6 @@ impl RunnerChild {
                     )
                 })??;
             }
-            // Allow an already-written final line to reach the async reader.
             tokio::time::sleep(PIPE_GRACE).await;
             Ok::<(), io::Error>(())
         };
@@ -183,11 +170,9 @@ async fn read_pipe(
     let mut buffer = [0; 8192];
     loop {
         #[cfg(windows)]
-        let len = match windows::available_bytes(pipe)? {
+        let len = match os_core::process::windows_async::available_bytes(pipe)? {
             None => break,
             Some(0) => {
-                // Tokio reads Windows child pipes on a blocking thread. Only
-                // issue reads for available bytes so cancellation can release it.
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
@@ -199,24 +184,18 @@ async fn read_pipe(
         if n == 0 {
             break;
         }
+        if output.len() + n > MAX_RUNNER_PIPE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Remotion runner output exceeded 4 MiB limit",
+            ));
+        }
         output.extend_from_slice(&buffer[..n]);
         if first_line && buffer[..n].contains(&b'\n') {
             break;
         }
     }
     Ok(output.len() - start)
-}
-
-impl Drop for RunnerChild {
-    fn drop(&mut self) {
-        let _ = self.start_kill();
-        #[cfg(unix)]
-        while matches!(self.child.try_wait(), Ok(None)) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        #[cfg(not(unix))]
-        let _ = self.child.try_wait();
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -232,8 +211,8 @@ mod tests {
                 .args(["-c", "sleep 8 & echo $!; wait"])
                 .stdout(Stdio::piped());
             let mut runner = RunnerChild::spawn(&mut command).await.unwrap();
-            let leader = runner.child.id().unwrap() as libc::pid_t;
-            let mut pipe = BufReader::new(runner.child.stdout.take().unwrap());
+            let leader = runner.tree.child().id().unwrap() as libc::pid_t;
+            let mut pipe = BufReader::new(runner.tree.child_mut().stdout.take().unwrap());
             let mut line = String::new();
             pipe.read_line(&mut line).await.unwrap();
             let descendant: libc::pid_t = line.trim().parse().unwrap();
@@ -242,8 +221,6 @@ mod tests {
                 runner.kill_and_wait().await.unwrap();
             }
             drop(runner);
-            // EOF proves the descendant closed its handle even on hosts whose
-            // init process delays reaping orphans.
             let bytes = tokio::time::timeout(Duration::from_secs(2), pipe.read_line(&mut line))
                 .await
                 .unwrap()
@@ -253,16 +230,89 @@ mod tests {
     }
 }
 
-pub(super) async fn run(
+/// Resolves the one-shot runner next to `index.ts`, or reuses an explicit
+/// `remotion-runner.ts` entry.
+pub(crate) fn runner_script(worker_entry: &str) -> PathBuf {
+    let entry = Path::new(worker_entry);
+    match entry.file_name().and_then(|name| name.to_str()) {
+        Some("remotion-runner.ts") => entry.to_path_buf(),
+        _ => entry.with_file_name("remotion-runner.ts"),
+    }
+}
+
+/// Removes the host-owned staging file when the job fails or is cancelled.
+struct StagingFile(Option<PathBuf>);
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn validate_staging(path: &Path, rel: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("staging output missing for {rel}: {e}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("staging output is not a regular file: {}", path.display()));
+    }
+    if metadata.len() == 0 {
+        return Err(format!("staging output is empty: {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Publishes a verified staging file to the workspace target. Renames when the
+/// filesystem allows it; otherwise copies beside the target and replaces it.
+fn publish_staging(root: &Path, staging: &Path, rel: &str) -> Result<String, String> {
+    validate_staging(staging, rel)?;
+    let fresh = resolve_safe_workspace_path(root, rel).map_err(|e| e.to_string())?;
+    let target = fresh.abs_path;
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("render output has no parent: {}", target.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create render output directory: {e}"))?;
+    let target = os_core::path_guard::assert_within_root(root, rel)
+        .map_err(|e| format!("render output escaped workspace root: {e}"))?;
+
+    if fs::rename(staging, &target).is_ok() {
+        return Ok(target.to_string_lossy().into_owned());
+    }
+
+    // Windows refuses to rename over an existing file, and a staging directory
+    // may live on another volume. Copy beside the target first so the existing
+    // artifact survives a failed copy, then replace it atomically.
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "render.mp4".into());
+    let temp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&temp);
+    let copied = fs::copy(staging, &temp).and_then(|_| {
+        fs::File::open(&temp)?.sync_all()?;
+        if target.exists() {
+            fs::remove_file(&target)?;
+        }
+        fs::rename(&temp, &target)
+    });
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot publish render output: {error}"));
+    }
+    let _ = fs::remove_file(staging);
+    Ok(target.to_string_lossy().into_owned())
+}
+
+async fn run_process(
     config: &VideoWorkerConfig,
     spec: &RenderJobSpec,
-    stop: &mut watch::Receiver<bool>,
+    cancel: &CancellationToken,
 ) -> Result<String, String> {
-    if *stop.borrow() || stop.has_changed().is_err() {
+    if cancel.is_cancelled() {
         return Err("render cancelled on shutdown".into());
     }
-    // The output was reserved before waiting for the gate. An intervening
-    // directory rename or link must not redirect the runner to another job's file.
     let expected = Path::new(&spec.root_path).join(&spec.output_rel_path);
     let resolved = resolve_safe_workspace_path(&spec.root_path, &spec.output_rel_path)
         .map_err(|e| e.to_string())?;
@@ -272,52 +322,99 @@ pub(super) async fn run(
             spec.output_rel_path
         ));
     }
-    let entry = Path::new(&config.worker_entry).with_file_name("remotion-runner.ts");
+
+    let staging = spec.staging_output_path.as_deref().map(PathBuf::from);
+    let render_path = staging.clone().unwrap_or_else(|| expected.clone());
+    let staging_guard = StagingFile(staging.clone());
+    if staging.is_some()
+        && let Some(parent) = render_path.parent()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create render staging directory: {e}"))?;
+        let _ = fs::remove_file(&render_path);
+    }
+
+    let script = runner_script(&config.worker_entry);
     let mut request = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
     request.push(b'\n');
     let mut command = Command::new(&config.node_bin);
     command
-        .arg(&entry)
+        .arg(&script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut runner = RunnerChild::spawn(&mut command)
         .await
-        .map_err(|e| format!("cannot start {}: {e}", entry.display()))?;
-    let mut stdin = runner.child.stdin.take().expect("piped stdin");
-    let mut stdout = runner.child.stdout.take().expect("piped stdout");
-    let mut stderr = runner.child.stderr.take().expect("piped stderr");
+        .map_err(|e| format!("cannot start {}: {e}", script.display()))?;
+    let mut stdin = runner
+        .tree
+        .child_mut()
+        .stdin
+        .take()
+        .ok_or("Remotion runner stdin pipe unavailable")?;
+    let mut stdout = runner
+        .tree
+        .child_mut()
+        .stdout
+        .take()
+        .ok_or("Remotion runner stdout pipe unavailable")?;
+    let mut stderr = runner
+        .tree
+        .child_mut()
+        .stderr
+        .take()
+        .ok_or("Remotion runner stderr pipe unavailable")?;
     let mut response = Vec::new();
     let mut diagnostics = Vec::new();
     let send = async move { stdin.write_all(&request).await };
-    let exit = tokio::select! {
-        biased;
-        _ = stop.changed() => Err("render cancelled on shutdown".to_string()),
-        result = async {
-            let terminal = async {
-                let exit = runner.terminal_status(read_pipe(&mut stdout, &mut response, true)).await?;
-                runner.finish_tree()?;
-                if let Ok(result) = tokio::time::timeout(PIPE_GRACE, read_pipe(&mut stdout, &mut response, false)).await {
-                    result?;
-                }
-                Ok::<_, io::Error>(exit)
-            };
-            let pipes = async {
-                tokio::try_join!(send, read_pipe(&mut stderr, &mut diagnostics, false))?;
-                Ok::<(), io::Error>(())
-            };
-            tokio::pin!(terminal, pipes);
-            tokio::select! {
-                result = &mut pipes => { result?; terminal.await }
-                result = &mut terminal => {
-                    let status = result?;
-                    if let Ok(result) = tokio::time::timeout(PIPE_GRACE, pipes).await { result?; }
-                    Ok(status)
-                }
+    let io = async {
+        let terminal = async {
+            let exit = runner
+                .terminal_status(read_pipe(&mut stdout, &mut response, true))
+                .await?;
+            runner.finish_tree().await?;
+            if let Ok(result) = tokio::time::timeout(
+                PIPE_GRACE,
+                read_pipe(&mut stdout, &mut response, false),
+            )
+            .await
+            {
+                result?;
             }
-        } => result.map_err(|e| format!("Remotion runner I/O: {e}")),
+            Ok::<_, io::Error>(exit)
+        };
+        let pipes = async {
+            tokio::try_join!(send, read_pipe(&mut stderr, &mut diagnostics, false))?;
+            Ok::<(), io::Error>(())
+        };
+        tokio::pin!(terminal, pipes);
+        tokio::select! {
+            result = &mut pipes => { result?; terminal.await }
+            result = &mut terminal => {
+                let status = result?;
+                if let Ok(result) = tokio::time::timeout(PIPE_GRACE, pipes).await { result?; }
+                Ok(status)
+            }
+        }
     };
-    let exit = match exit {
+
+    // Fire just before the RenderJobs safety timeout so this task can reap the
+    // whole process tree with `kill_and_wait` instead of being dropped.
+    let runner_timeout = config
+        .render_timeout
+        .saturating_sub(Duration::from_millis(100));
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("render cancelled".to_string()),
+        result = tokio::time::timeout(runner_timeout, io) => match result {
+            Ok(result) => result.map_err(|e| format!("Remotion runner I/O: {e}")),
+            Err(_) => Err(format!(
+                "render timed out after {}",
+                format_duration(config.render_timeout)
+            )),
+        },
+    };
+    let exit = match outcome {
         Ok(status) => status,
         Err(error) => {
             runner
@@ -333,6 +430,12 @@ pub(super) async fn run(
             String::from_utf8_lossy(&diagnostics).trim()
         )
     })?;
+    if reply.protocol_version != RENDER_PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported Remotion runner protocol_version {} (expected {RENDER_PROTOCOL_VERSION})",
+            reply.protocol_version
+        ));
+    }
     if !exit.success() || !reply.ok {
         return Err(reply
             .error
@@ -350,293 +453,36 @@ pub(super) async fn run(
     let output = job
         .output_path
         .ok_or("completed Remotion job missing output_path")?;
-    if Path::new(&output) != expected || !expected.is_file() {
+    if Path::new(&output) != render_path {
         return Err(format!(
-            "completed Remotion job missing reserved output: {}",
+            "completed Remotion job wrote outside its staging output: {}",
             spec.output_rel_path
         ));
     }
-    Ok(output)
+
+    if cancel.is_cancelled() {
+        return Err("render cancelled".into());
+    }
+    if spec.staging_output_path.is_some() {
+        let published =
+            publish_staging(Path::new(&spec.root_path), &render_path, &spec.output_rel_path)?;
+        drop(staging_guard);
+        Ok(published)
+    } else if !expected.is_file() {
+        Err(format!(
+            "completed Remotion job missing reserved output: {}",
+            spec.output_rel_path
+        ))
+    } else {
+        drop(staging_guard);
+        Ok(output)
+    }
 }
 
-#[cfg(windows)]
-mod windows {
-    use std::io;
-    use std::mem::offset_of;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
-    use std::process::Stdio;
-    use std::ptr::{null, null_mut};
-    use tokio::process::{Child, Command};
-    use windows_sys::Win32::{
-        Foundation::{
-            ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_DATA,
-            ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        },
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-                TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-            },
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-                JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-            },
-            Pipes::PeekNamedPipe,
-            Threading::{
-                CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenProcess, OpenThread, PROCESS_SYNCHRONIZE,
-                ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
-            },
-        },
-    };
-
-    pub(super) fn available_bytes(pipe: &impl AsRawHandle) -> io::Result<Option<usize>> {
-        let mut available = 0;
-        // The only reader owns the pipe, so available bytes cannot be consumed
-        // by another reader between this probe and the read.
-        if unsafe {
-            PeekNamedPipe(
-                pipe.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                &mut available,
-                null_mut(),
-            )
-        } != 0
-        {
-            return Ok(Some(available as usize));
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA) => Ok(None),
-            _ => Err(error),
-        }
-    }
-
-    // Each handle-creating API used here transfers ownership on success.
-    fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-        }
-    }
-
-    pub(super) struct Job(OwnedHandle);
-
-    impl Job {
-        pub(super) fn prepare(command: &mut Command) -> io::Result<Self> {
-            // An unnamed, non-inheritable job belongs exclusively to this export.
-            let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if unsafe {
-                SetInformationJobObject(
-                    job.as_raw_handle(),
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of_val(&limits) as u32,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-            Ok(Self(job))
-        }
-
-        pub(super) fn attach_and_resume(&self, child: &Child) -> io::Result<()> {
-            let pid = child.id().expect("freshly spawned child");
-            let process = child.raw_handle().expect("freshly spawned child");
-            // The shim cannot launch Node before assignment. Its sole thread is
-            // still suspended and both handles remain valid throughout these calls.
-            if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
-            let mut thread = THREADENTRY32 {
-                dwSize: size_of::<THREADENTRY32>() as u32,
-                ..Default::default()
-            };
-            let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut thread) };
-            while found != 0 {
-                if thread.th32OwnerProcessID == pid {
-                    let handle = owned(unsafe {
-                        OpenThread(THREAD_SUSPEND_RESUME, 0, thread.th32ThreadID)
-                    })?;
-                    if unsafe { ResumeThread(handle.as_raw_handle()) } == u32::MAX {
-                        return Err(io::Error::last_os_error());
-                    }
-                    return Ok(());
-                }
-                found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut thread) };
-            }
-            Err(io::Error::other(
-                "suspended Remotion launcher thread not found",
-            ))
-        }
-
-        fn member_handles(&self) -> io::Result<Vec<(u32, OwnedHandle)>> {
-            // Word storage aligns the header and its variable-length array of process IDs.
-            const HEADER_WORDS: usize =
-                offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
-            let mut buffer = vec![0usize; HEADER_WORDS + 16];
-            let count = loop {
-                let ok = unsafe {
-                    QueryInformationJobObject(
-                        self.0.as_raw_handle(),
-                        JobObjectBasicProcessIdList,
-                        buffer.as_mut_ptr().cast(),
-                        size_of_val(buffer.as_slice()) as u32,
-                        null_mut(),
-                    )
-                };
-                if ok == 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
-                        return Err(error);
-                    }
-                } else {
-                    let header =
-                        unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
-                    if header.NumberOfAssignedProcesses as usize <= buffer.len() - HEADER_WORDS {
-                        break header.NumberOfProcessIdsInList as usize;
-                    }
-                }
-                buffer.resize(buffer.len() * 2, 0);
-            };
-            let mut members = Vec::with_capacity(count);
-            for &pid in &buffer[HEADER_WORDS..][..count] {
-                match owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32) }) {
-                    Ok(process) => members.push((pid as u32, process)),
-                    Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => (),
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(members)
-        }
-
-        fn active_processes(&self) -> io::Result<u32> {
-            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            if unsafe {
-                QueryInformationJobObject(
-                    self.0.as_raw_handle(),
-                    JobObjectBasicAccountingInformation,
-                    (&raw mut info).cast(),
-                    size_of_val(&info) as u32,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(info.ActiveProcesses)
-        }
-
-        pub(super) async fn wait_for_writers(&self, launcher: u32) -> io::Result<()> {
-            if self.active_processes()? == 0 {
-                return Ok(());
-            }
-            // The launcher has exited, so its direct children are already known.
-            // Pin their handles: a live Node may render for minutes, whereas an
-            // orphaned browser holding its stdout is no longer a reply writer.
-            let mut members = self.member_handles()?;
-            let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
-            let mut entry = PROCESSENTRY32W {
-                dwSize: size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
-            let mut writers = Vec::new();
-            while found != 0 {
-                if entry.th32ParentProcessID == launcher
-                    && let Some(i) = members
-                        .iter()
-                        .position(|(id, _)| *id == entry.th32ProcessID)
-                {
-                    writers.push(members.swap_remove(i).1);
-                }
-                found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
-                return Err(error);
-            }
-            loop {
-                let mut running = false;
-                for writer in &writers {
-                    match unsafe { WaitForSingleObject(writer.as_raw_handle(), 0) } {
-                        WAIT_OBJECT_0 => (),
-                        WAIT_TIMEOUT => running = true,
-                        _ => return Err(io::Error::last_os_error()),
-                    }
-                }
-                if !running || self.active_processes()? == 0 {
-                    return Ok(());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-
-        pub(super) fn terminate_and_wait(self, launcher: Option<u32>) -> io::Result<()> {
-            use std::time::{Duration, Instant};
-            // Windows can remove a terminating process from job accounting
-            // before its handle signals. Pin members before issuing either kill.
-            let members = self.member_handles();
-            let _taskkill = launcher.and_then(Taskkill::start);
-            if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let deadline = Instant::now() + Duration::from_secs(2);
-            for (_, member) in members? {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match unsafe {
-                    WaitForSingleObject(member.as_raw_handle(), remaining.as_millis() as u32)
-                } {
-                    WAIT_OBJECT_0 => (),
-                    WAIT_TIMEOUT => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "waiting for Remotion process tree to exit",
-                        ));
-                    }
-                    _ => return Err(io::Error::last_os_error()),
-                }
-            }
-            Ok(())
-        }
-    }
-
-    struct Taskkill(std::process::Child);
-
-    impl Taskkill {
-        fn start(pid: u32) -> Option<Self> {
-            let root = std::env::var_os("SystemRoot")?;
-            std::process::Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()
-                .map(Self)
-        }
-    }
-
-    impl Drop for Taskkill {
-        fn drop(&mut self) {
-            // Enumeration can stall. The job has already been terminated, and
-            // the helper must exit before the launcher's PID can be recycled.
-            if unsafe { WaitForSingleObject(self.0.as_raw_handle(), 200) } != WAIT_OBJECT_0 {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
+fn format_duration(duration: Duration) -> String {
+    if duration.as_secs() % 60 == 0 {
+        format!("{} minutes", duration.as_secs() / 60)
+    } else {
+        format!("{duration:?}")
     }
 }

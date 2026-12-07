@@ -4,16 +4,13 @@ mod golden;
 mod one_shot;
 mod zero_node;
 
-use crate::{ExecutionMode, VideoStudioBridge, VideoWorkerConfig};
+use crate::{VideoStudioBridge, VideoWorkerConfig};
 use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolResult};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 struct Fixture(PathBuf);
@@ -88,24 +85,10 @@ impl Fixture {
     }
 
     fn native(&self) -> VideoStudioBridge {
-        let b = VideoStudioBridge::new(VideoWorkerConfig {
+        VideoStudioBridge::new(VideoWorkerConfig {
             node_bin: "__nonexistent_node_binary__".into(),
             ..self.config()
-        });
-        assert_eq!(b.execution_mode(), ExecutionMode::Native);
-        b
-    }
-
-    fn worker(&self) -> VideoStudioBridge {
-        use crate::transport::{NodeWorkerConfig, NodeWorkerTransport};
-        let cfg = self.config();
-        let transport = NodeWorkerTransport::new(
-            NodeWorkerConfig::new("node", &cfg.worker_entry, &self.0)
-                .with_env("MERIDIAN_DATA_DIR", cfg.data_dir.to_str().unwrap()),
-        );
-        let b = VideoStudioBridge::new(cfg).with_transport(Arc::new(transport));
-        assert_eq!(b.execution_mode(), ExecutionMode::Transport);
-        b
+        })
     }
 }
 

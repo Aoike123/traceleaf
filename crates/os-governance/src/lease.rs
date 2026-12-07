@@ -1,12 +1,15 @@
 //! SQLite-backed concurrency leases.
 //!
 //! The default heartbeat cadence is 10 seconds and the default lease TTL is
-//! 30 seconds, matching the migration comment in `0001_init.sql`. A lease can
-//! be taken over by another thread only after `expires_at_ms` has elapsed.
+//! 30 seconds. A lease can be taken over by another thread only after
+//! `expires_at_ms` has elapsed.
 
 use async_trait::async_trait;
 use os_core::OsError;
-use os_db::OsDb;
+use os_db::{
+    OsDb,
+    rusqlite::{self, Connection, OptionalExtension},
+};
 
 use crate::util::{normalize_ttl, now_ms};
 use crate::{LeaseManager, ResourceLease};
@@ -15,6 +18,16 @@ pub const DEFAULT_LEASE_HEARTBEAT_MS: i64 = 10_000;
 pub const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
 pub const LEASE_HEARTBEAT_INTERVAL_MS: i64 = DEFAULT_LEASE_HEARTBEAT_MS;
 pub const LEASE_DEFAULT_TTL_MS: i64 = DEFAULT_LEASE_TTL_MS;
+
+/// Use the same scoped key when acquiring, renewing, and releasing a lease.
+pub fn scoped_lease_key(studio_id: &str, workspace_id: &str, raw_key: &str) -> String {
+    let prefix = format!("{studio_id}:{workspace_id}:");
+    if raw_key.starts_with(&prefix) {
+        raw_key.to_owned()
+    } else {
+        prefix + raw_key
+    }
+}
 
 const SELECT_LEASE_SQL: &str = r#"
 SELECT lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
@@ -62,6 +75,20 @@ const RELEASE_ALL_SQL: &str = r#"
 DELETE FROM resource_leases
  WHERE holder_thread = ?1
 "#;
+
+fn load_lease(conn: &Connection, lease_key: &str) -> rusqlite::Result<Option<ResourceLease>> {
+    conn.query_row(SELECT_LEASE_SQL, (lease_key,), |row| {
+        Ok(ResourceLease {
+            lease_key: row.get(0)?,
+            holder_thread: row.get(1)?,
+            studio_id: row.get(2)?,
+            acquired_at_ms: row.get(3)?,
+            heartbeat_at_ms: row.get(4)?,
+            expires_at_ms: row.get(5)?,
+        })
+    })
+    .optional()
+}
 
 #[derive(Clone)]
 pub struct SqliteLeaseManager {
@@ -123,24 +150,7 @@ impl SqliteLeaseManager {
             ));
         }
 
-        self.db
-            .with_conn(|conn| {
-                let mut statement = conn.prepare(SELECT_LEASE_SQL)?;
-                let mut rows = statement.query((lease_key,))?;
-                if let Some(row) = rows.next()? {
-                    Ok(Some(ResourceLease {
-                        lease_key: row.get(0)?,
-                        holder_thread: row.get(1)?,
-                        studio_id: row.get(2)?,
-                        acquired_at_ms: row.get(3)?,
-                        heartbeat_at_ms: row.get(4)?,
-                        expires_at_ms: row.get(5)?,
-                    }))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(OsError::from)
+        Ok(self.db.with_conn(|conn| Ok(load_lease(conn, lease_key)?))?)
     }
 
     fn effective_ttl(&self, ttl_ms: i64) -> i64 {
@@ -167,22 +177,25 @@ impl LeaseManager for SqliteLeaseManager {
         }
 
         let ttl_ms = self.effective_ttl(ttl_ms);
-        let now = now_ms();
-        let expires_at_ms = now.saturating_add(ttl_ms);
+        let key = lease_key.to_owned();
+        let holder = holder_thread.to_owned();
+        let studio = studio_id.to_owned();
 
-        let changed = self
+        let (changed, lease) = self
             .db
-            .with_conn(|conn| {
-                let changed = conn.execute(
+            .write_async(move |tx| {
+                let now = now_ms();
+                let expires_at_ms = now.saturating_add(ttl_ms);
+                let changed = tx.execute(
                     ACQUIRE_LEASE_SQL,
-                    (lease_key, holder_thread, studio_id, now, expires_at_ms),
+                    (&key, &holder, &studio, now, expires_at_ms),
                 )?;
-                Ok(changed)
+                Ok((changed, load_lease(tx, &key)?))
             })
-            .map_err(OsError::from)?;
+            .await?;
 
         if changed == 0 {
-            let detail = match self.get(lease_key)? {
+            let detail = match lease {
                 Some(existing) => format!(
                     "lease `{lease_key}` is held by thread `{}` until {}",
                     existing.holder_thread, existing.expires_at_ms
@@ -192,7 +205,7 @@ impl LeaseManager for SqliteLeaseManager {
             return Err(OsError::Conflict(format!("LEASE_CONFLICT: {detail}")));
         }
 
-        self.get(lease_key)?.ok_or_else(|| {
+        lease.ok_or_else(|| {
             OsError::Storage(format!(
                 "LEASE_STORAGE_CORRUPT: lease `{lease_key}` disappeared after acquire"
             ))
@@ -212,39 +225,36 @@ impl LeaseManager for SqliteLeaseManager {
         }
 
         let ttl_ms = self.effective_ttl(ttl_ms);
-        let now = now_ms();
-        let expires_at_ms = now.saturating_add(ttl_ms);
+        let key = lease_key.to_owned();
+        let holder = holder_thread.to_owned();
 
-        let changed = self
-            .db
-            .with_conn(|conn| {
-                let changed = conn.execute(
+        self.db
+            .write_async(move |tx| {
+                let now = now_ms();
+                let expires_at_ms = now.saturating_add(ttl_ms);
+                let changed = tx.execute(
                     HEARTBEAT_LEASE_SQL,
-                    (now, expires_at_ms, lease_key, holder_thread, now),
+                    (now, expires_at_ms, &key, &holder, now),
                 )?;
-                Ok(changed)
+                if changed > 0 {
+                    return Ok(Ok(()));
+                }
+                let error = match load_lease(tx, &key)? {
+                    None => OsError::NotFound(format!("LEASE_NOT_FOUND: lease `{key}`")),
+                    Some(existing) if existing.holder_thread != holder => {
+                        OsError::Conflict(format!(
+                            "LEASE_CONFLICT: lease `{key}` is held by thread `{}`",
+                            existing.holder_thread
+                        ))
+                    }
+                    Some(existing) => OsError::Conflict(format!(
+                        "LEASE_CONFLICT: lease `{key}` expired at {} and must be reacquired",
+                        existing.expires_at_ms
+                    )),
+                };
+                Ok(Err(error))
             })
-            .map_err(OsError::from)?;
-
-        if changed > 0 {
-            return Ok(());
-        }
-
-        match self.get(lease_key)? {
-            None => Err(OsError::NotFound(format!(
-                "LEASE_NOT_FOUND: lease `{lease_key}`"
-            ))),
-            Some(existing) if existing.holder_thread != holder_thread => {
-                Err(OsError::Conflict(format!(
-                    "LEASE_CONFLICT: lease `{lease_key}` is held by thread `{}`",
-                    existing.holder_thread
-                )))
-            }
-            Some(existing) => Err(OsError::Conflict(format!(
-                "LEASE_CONFLICT: lease `{lease_key}` expired at {} and must be reacquired",
-                existing.expires_at_ms
-            ))),
-        }
+            .await?
     }
 
     async fn release(&self, lease_key: &str, holder_thread: &str) -> Result<(), OsError> {
@@ -254,27 +264,23 @@ impl LeaseManager for SqliteLeaseManager {
             ));
         }
 
-        let changed = self
-            .db
-            .with_conn(|conn| {
-                let changed = conn.execute(RELEASE_LEASE_SQL, (lease_key, holder_thread))?;
-                Ok(changed)
+        let key = lease_key.to_owned();
+        let holder = holder_thread.to_owned();
+        self.db
+            .write_async(move |tx| {
+                if tx.execute(RELEASE_LEASE_SQL, (&key, &holder))? > 0 {
+                    return Ok(Ok(()));
+                }
+                let error = match load_lease(tx, &key)? {
+                    None => OsError::NotFound(format!("LEASE_NOT_FOUND: lease `{key}`")),
+                    Some(existing) => OsError::Conflict(format!(
+                        "LEASE_CONFLICT: lease `{key}` is held by thread `{}`",
+                        existing.holder_thread
+                    )),
+                };
+                Ok(Err(error))
             })
-            .map_err(OsError::from)?;
-
-        if changed > 0 {
-            return Ok(());
-        }
-
-        match self.get(lease_key)? {
-            None => Err(OsError::NotFound(format!(
-                "LEASE_NOT_FOUND: lease `{lease_key}`"
-            ))),
-            Some(existing) => Err(OsError::Conflict(format!(
-                "LEASE_CONFLICT: lease `{lease_key}` is held by thread `{}`",
-                existing.holder_thread
-            ))),
-        }
+            .await?
     }
 
     async fn release_all_for_thread(&self, holder_thread: &str) -> Result<usize, OsError> {
@@ -284,11 +290,10 @@ impl LeaseManager for SqliteLeaseManager {
             ));
         }
 
-        self.db
-            .with_conn(|conn| {
-                let changed = conn.execute(RELEASE_ALL_SQL, (holder_thread,))?;
-                Ok(changed)
-            })
-            .map_err(OsError::from)
+        let holder = holder_thread.to_owned();
+        Ok(self
+            .db
+            .write_async(move |tx| Ok(tx.execute(RELEASE_ALL_SQL, (holder,))?))
+            .await?)
     }
 }

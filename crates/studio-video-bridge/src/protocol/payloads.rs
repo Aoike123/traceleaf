@@ -3,6 +3,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Version of the Rust bridge <-> one-shot Remotion runner contract.
+pub const RENDER_PROTOCOL_VERSION: u32 = 1;
+
+fn default_protocol_version() -> u32 {
+    RENDER_PROTOCOL_VERSION
+}
+
 /// `StudioManifest` as emitted by the Node worker.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerManifest {
@@ -143,6 +150,8 @@ pub enum RenderJobStatus {
     Completed,
     /// Finished with an error.
     Failed,
+    /// Cancelled by the host or by shutdown.
+    Cancelled,
 }
 
 impl RenderJobStatus {
@@ -153,13 +162,22 @@ impl RenderJobStatus {
             Self::Running => "running",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
+    }
+
+    /// True when no further transition is possible.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
 
 /// `RenderJobSpec` — enqueue payload.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RenderJobSpec {
+    /// Contract version sent to `remotion-runner.ts`.
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     /// Optional caller-supplied job id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
@@ -175,6 +193,9 @@ pub struct RenderJobSpec {
     /// Optional deliverable id for cost attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliverable_id: Option<String>,
+    /// Host-owned staging file (`data_dir/render-staging/{job_id}.mp4.tmp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_output_path: Option<String>,
 }
 
 /// `RenderJobRecord`.

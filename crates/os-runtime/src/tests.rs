@@ -45,6 +45,7 @@ fn result() -> ToolResult {
         ok: true,
         content: vec![json!({"type":"text","text":"done"})],
         wrote_targets: vec!["a".into()],
+        workspace_released: false,
     }
 }
 fn ctx() -> StudioSessionCtx {
@@ -103,6 +104,11 @@ struct Studio {
     targets: Mutex<Vec<Vec<String>>>,
     partial_write: Mutex<Option<std::path::PathBuf>>,
     tool_content: Mutex<Option<Value>>,
+    panic_next_render: std::sync::atomic::AtomicBool,
+    panic_next_tool: std::sync::atomic::AtomicBool,
+    block_tool: std::sync::atomic::AtomicBool,
+    worktree: Option<std::path::PathBuf>,
+    preparations: AtomicUsize,
 }
 #[async_trait]
 impl StudioPlugin for Studio {
@@ -111,7 +117,11 @@ impl StudioPlugin for Studio {
             id: "studio".into(),
             label: String::new(),
             icon: String::new(),
-            concurrency_mode: ConcurrencyMode::ResourceLease,
+            concurrency_mode: if self.worktree.is_some() {
+                ConcurrencyMode::GitWorktree
+            } else {
+                ConcurrencyMode::ResourceLease
+            },
             cost_unit_label: None,
         }
     }
@@ -124,7 +134,14 @@ impl StudioPlugin for Studio {
         call: ToolCall,
     ) -> Result<ToolResult, StudioError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.panic_next_tool.swap(false, Ordering::SeqCst) {
+            panic!("test tool panic");
+        }
+        if self.block_tool.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let mut r = result();
+        r.workspace_released = call.arguments["release"] == true;
         if let Some(file) = self.partial_write.lock().unwrap().as_ref() {
             std::fs::write(file, b"partial").unwrap();
             r.ok = false;
@@ -142,6 +159,9 @@ impl StudioPlugin for Studio {
         &self,
         _: &StudioSessionCtx,
     ) -> Result<StudioContextBlock, StudioError> {
+        if self.panic_next_render.swap(false, Ordering::SeqCst) {
+            panic!("test studio panic");
+        }
         Ok(StudioContextBlock {
             guide: "guide".into(),
             state: "state".into(),
@@ -168,7 +188,13 @@ impl StudioPlugin for Studio {
         &self,
         _: PrepareWorkspaceReq,
     ) -> Result<WorkspaceHandle, StudioError> {
-        unreachable!()
+        let cwd = self.worktree.as_ref().expect("worktree manifest");
+        self.preparations.fetch_add(1, Ordering::SeqCst);
+        Ok(WorkspaceHandle {
+            effective_cwd: cwd.clone(),
+            handle_id: id("handle"),
+            isolation_ref: "test".into(),
+        })
     }
     async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
         unreachable!()
@@ -247,6 +273,7 @@ struct Router {
     home_override: Mutex<Option<std::path::PathBuf>>,
     protocol: Mutex<Option<LlmProtocol>>,
     requests: Mutex<Vec<PoolAcquireRequest>>,
+    routes: Mutex<VecDeque<&'static str>>,
     reports: Mutex<Vec<(String, EndpointOutcome)>>,
 }
 #[async_trait]
@@ -256,9 +283,16 @@ impl PoolRouter for Router {
         r: PoolAcquireRequest,
         _: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
-        let id = ["a", "b"]
-            .into_iter()
-            .find(|id| !r.exclude_endpoint_ids.contains(*id))
+        let id = self
+            .routes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .or_else(|| {
+                ["a", "b"]
+                    .into_iter()
+                    .find(|id| !r.exclude_endpoint_ids.contains(*id))
+            })
             .ok_or_else(|| PoolError::NoHealthyEndpoint(r.pool_id.clone()))?;
         let kind = if r.pool_id != "api" {
             EndpointKind::CliOAuth {
@@ -466,9 +500,18 @@ impl Fixture {
         cli_write: bool,
         configure: impl FnOnce(&mut RuntimeConfig, &mut CliOrchestrator, &os_db::OsDb),
     ) -> Self {
+        Self::with_db(None, responses, cli_write, configure)
+    }
+    fn with_db(
+        db: Option<os_db::OsDb>,
+        responses: Vec<Result<String, u16>>,
+        cli_write: bool,
+        configure: impl FnOnce(&mut RuntimeConfig, &mut CliOrchestrator, &os_db::OsDb),
+    ) -> Self {
         let router = Arc::new(Router::default());
-        let db =
-            os_db::OsDb::open(&os_db::DbConfig::file(router.homes.0.join("os.sqlite"))).unwrap();
+        let db = db.unwrap_or_else(|| {
+            os_db::OsDb::open(&os_db::DbConfig::file(router.homes.0.join("os.sqlite"))).unwrap()
+        });
         let accounts = os_pool::CodexAccountRegistry::new();
         for id in ["a", "b"] {
             accounts
@@ -502,7 +545,7 @@ impl Fixture {
         let rt = AgentRuntimeImpl::new(
             config,
             NativeLoopDriver {
-                pool: router.clone(),
+                pool: orchestrator.pool.clone(),
                 transport: transport.clone(),
                 telemetry: store.clone(),
                 estimator: Arc::new(ByteEstimator {
@@ -578,4 +621,5 @@ async fn finish(
 mod cli_sessions;
 mod delegation;
 mod native_turns;
+mod persistence;
 mod wire_protocol;

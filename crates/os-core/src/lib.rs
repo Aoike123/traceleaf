@@ -40,8 +40,11 @@ pub trait CredentialVault: Send + Sync {
     async fn unset(&self, key_ref: &str) -> Result<bool, OsError>;
 }
 
+pub mod id;
 pub mod path_guard;
+pub mod process;
 mod redaction;
+pub mod time;
 pub mod vault;
 pub use redaction::RedactionDfa;
 

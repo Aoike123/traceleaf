@@ -1,5 +1,5 @@
-use crate::{AttentionItem, DbError, OsDb, ResourceLease};
-use rusqlite::params;
+use crate::{AttentionItem, DbError, OsDb, ResourceLease, select_rows};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use std::io::{Error, ErrorKind};
 
 impl OsDb {
@@ -53,8 +53,32 @@ impl OsDb {
         })
     }
 
-    insert!(insert_attention, AttentionItem);
+    pub fn insert_attention(&self, item: &AttentionItem) -> Result<(), DbError> {
+        self.write_transaction(|tx| {
+            item.write(tx, "")?;
+            Ok(())
+        })
+    }
+
     lookup!(attention_item, AttentionItem, id: &str);
+
+    /// Drain changes in sequence order, returning the current row for each event.
+    pub fn drain_attention_outbox(&self) -> Result<Vec<AttentionItem>, DbError> {
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let items = select_rows(
+                &tx,
+                "SELECT a.* FROM attention_outbox o
+                 JOIN attention_queue a ON a.id=o.attention_id ORDER BY o.seq",
+                [],
+                AttentionItem::read,
+            )?;
+            // The write lock excludes new events until commit. Discard entries for deleted rows too.
+            tx.execute("DELETE FROM attention_outbox", [])?;
+            tx.commit()?;
+            Ok(items)
+        })
+    }
 
     pub fn pending_attention(&self, studio_id: &str) -> Result<Vec<AttentionItem>, DbError> {
         self.with_conn(|conn| {
@@ -69,12 +93,16 @@ impl OsDb {
     }
 
     pub fn resolve_attention(&self, id: &str, resolved_at_ms: i64) -> Result<bool, DbError> {
-        self.with_conn(|conn| {
+        let resolved = self.with_conn(|conn| {
             Ok(conn.execute(
                 "UPDATE attention_queue SET status='resolved', resolved_at_ms=?2
             WHERE id=?1 AND status='pending'",
                 params![id, resolved_at_ms],
             )? == 1)
-        })
+        })?;
+        if resolved {
+            self.notify_attention_wakeup();
+        }
+        Ok(resolved)
     }
 }

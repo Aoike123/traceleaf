@@ -62,28 +62,63 @@ pub trait MediaDriver: Send + Sync {
     }
 }
 
+/// The registered default driver instances. Each driver owns its descriptor.
+static BUILTIN_DRIVERS: [&'static dyn MediaDriver; 8] = [
+    &custom::GATEWAY,
+    &openai_compat::OpenAiCompatible,
+    &openrouter::OpenRouter,
+    &fal::Fal,
+    &replicate::Replicate,
+    &dashscope::DashScope,
+    &ark::Ark,
+    &minimax::MiniMax,
+];
+
+/// Read-only registry over the built-in drivers.
+pub struct MediaDriverRegistry {
+    drivers: &'static [&'static dyn MediaDriver; 8],
+}
+
+impl MediaDriverRegistry {
+    pub const fn new(drivers: &'static [&'static dyn MediaDriver; 8]) -> Self {
+        Self { drivers }
+    }
+
+    pub fn drivers(&self) -> &'static [&'static dyn MediaDriver] {
+        self.drivers
+    }
+
+    pub fn get(&self, id: &str) -> Option<&'static dyn MediaDriver> {
+        self.drivers
+            .iter()
+            .copied()
+            .find(|driver| driver.descriptor().id == id)
+    }
+
+    pub fn descriptors(&self) -> Vec<DriverDescriptor> {
+        self.drivers
+            .iter()
+            .map(|driver| driver.descriptor().clone())
+            .collect()
+    }
+}
+
+static REGISTRY: MediaDriverRegistry = MediaDriverRegistry::new(&BUILTIN_DRIVERS);
+
+/// The process-wide registry of built-in media protocol drivers.
+pub fn registry() -> &'static MediaDriverRegistry {
+    &REGISTRY
+}
+
+/// The registered default drivers.
 pub fn builtin_drivers() -> [&'static dyn MediaDriver; 8] {
-    [
-        &custom::GATEWAY,
-        &openai_compat::OpenAiCompatible,
-        &openrouter::OpenRouter,
-        &fal::Fal,
-        &replicate::Replicate,
-        &dashscope::DashScope,
-        &ark::Ark,
-        &minimax::MiniMax,
-    ]
+    BUILTIN_DRIVERS
 }
 
 pub fn driver_by_id(id: &str) -> Option<&'static dyn MediaDriver> {
-    builtin_drivers()
-        .into_iter()
-        .find(|driver| driver.descriptor().id == id)
+    registry().get(id)
 }
 
 pub fn list_driver_descriptors() -> Vec<DriverDescriptor> {
-    builtin_drivers()
-        .into_iter()
-        .map(|d| d.descriptor().clone())
-        .collect()
+    registry().descriptors()
 }

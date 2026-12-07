@@ -16,42 +16,7 @@ pub(crate) fn validate_arguments(
     def: &ToolDef,
     args: &serde_json::Value,
 ) -> Result<(), RuntimeError> {
-    let args = args
-        .as_object()
-        .ok_or_else(|| error("expected tool arguments object"))?;
-    let schema = &def.parameters_schema;
-    for key in schema["required"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|k| k.as_str())
-    {
-        if !args.contains_key(key) {
-            return Err(error(format!("missing tool argument {key}")));
-        }
-    }
-    for (key, value) in args {
-        let Some(rule) = schema["properties"].get(key) else {
-            if schema["additionalProperties"] == false {
-                return Err(error(format!("unknown tool argument {key}")));
-            }
-            continue;
-        };
-        let valid = match rule["type"].as_str() {
-            Some("string") => value.is_string(),
-            Some("boolean") => value.is_boolean(),
-            Some("integer") => value.is_i64() || value.is_u64(),
-            Some("number") => value.is_number(),
-            Some("object") => value.is_object(),
-            Some("array") => value.is_array(),
-            Some("null") => value.is_null(),
-            _ => true,
-        };
-        if !valid || rule["enum"].as_array().is_some_and(|e| !e.contains(value)) {
-            return Err(error(format!("invalid tool argument {key}")));
-        }
-    }
-    Ok(())
+    os_studio_sdk::validate_tool_arguments(def, args).map_err(error)
 }
 
 pub struct LoopGuard {
@@ -340,17 +305,20 @@ impl ScopedMcpGate {
             args_preview: safe_call.arguments.to_string().chars().take(256).collect(),
         });
         // The plugin can touch disk on its first poll, even if its result is lost.
-        self.side_effect_committed |= def.is_write;
+        // Delegation spawns a durable child turn that must not be re-dispatched after failure.
+        self.side_effect_committed |=
+            def.is_write || matches!(call.name.as_str(), "os_delegate" | "os_delegate_start");
         let result = self.studio.call_tool(&self.ctx, call.clone()).await;
-        if def.is_write
-            && let Some(binding) = &self.workspace
+        if let Some(binding) = &self.workspace
+            && result.as_ref().is_ok_and(|r| r.workspace_released)
         {
-            binding.tool_returned(&call).await;
+            binding.tool_returned().await;
         }
         let mut r = result.unwrap_or_else(|e| ToolResult {
             ok: false,
             content: vec![json!({"type":"text","text":e.to_string()})],
             wrote_targets: vec![],
+            workspace_released: false,
         });
         self.side_effect_committed |= !r.wrote_targets.is_empty();
         self.uncertain_write |= def.is_write && !r.ok && r.wrote_targets.is_empty();

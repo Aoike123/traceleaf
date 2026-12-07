@@ -29,6 +29,70 @@ struct StaticResolver {
     by_pool: HashMap<String, ExecutionTrack>,
 }
 
+#[tokio::test]
+async fn sync_delegate_completes_on_one_endpoint_with_one_permit() {
+    let delegate = ev(json!({"choices":[{
+        "delta":{"tool_calls":[{"index":0,"id":"delegate","function":{
+            "name":"os_delegate","arguments":json!({"role_id":"worker","prompt":"child"}).to_string()
+        }}]},
+        "finish_reason":"tool_calls"
+    }]}))
+        + "data: [DONE]\n\n";
+    let f = Fixture::configured(
+        vec![
+            Ok(delegate),
+            Ok(chat("child finished")),
+            Ok(chat("parent finished")),
+        ],
+        false,
+        |cfg, cli, _| {
+            cfg.delegation_resolver = Some(Arc::new(StaticResolver {
+                default_track: native(),
+                by_pool: HashMap::new(),
+            }));
+            cli.pool = Arc::new(os_pool::ManagedPoolRouter::new([PoolEndpoint {
+                id: "only".into(),
+                pool_id: "api".into(),
+                endpoint_kind: EndpointKind::LlmApi {
+                    protocol: LlmProtocol::OpenaiCompletions,
+                    base_url: "https://only.example".into(),
+                },
+                credential_ref: String::new(),
+                models: vec!["m".into()],
+                weight: 1,
+                max_concurrency: 1,
+                enabled: true,
+            }]));
+        },
+    );
+    let parent =
+        f.rt.create_thread(CreateThreadSpec {
+            workspace_id: "ws".into(),
+            studio_id: "studio".into(),
+            role_id: "orchestrator".into(),
+            title: "single endpoint".into(),
+            track: native(),
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+    let mut events = f.rt.subscribe();
+    let turn =
+        f.rt.send_turn(&parent.thread_id, input("delegate"))
+            .await
+            .unwrap();
+    let (_, status) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        finish_turn(&mut events, &turn),
+    )
+    .await
+    .expect("synchronous delegation held the only endpoint permit");
+    assert_eq!(status, TurnFinishStatus::Completed);
+    assert!(f.rt.transcript(&parent.thread_id).unwrap().messages.iter().any(|m|
+        matches!(m, CanonicalMessage::Tool { result, .. } if result.ok && result.content[0]["text"] == "child finished")
+    ));
+}
+
 #[async_trait]
 impl DelegationResolver for StaticResolver {
     async fn resolve(&self, req: &DelegationResolveReq) -> Result<DelegationTarget, RuntimeError> {

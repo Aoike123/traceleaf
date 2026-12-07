@@ -80,6 +80,8 @@ pub struct WorkflowRecord {
     pub studio_id: String,
     #[serde(default)]
     pub method_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
     #[serde(default)]
     pub active_phase: String,
     #[serde(default)]
@@ -196,19 +198,20 @@ pub fn validate_workflow_record(record: &WorkflowRecord) -> Result<(), OsError> 
 }
 
 const SELECT_WORKFLOW_SQL: &str = r#"
-SELECT studio_id, method_id, active_phase, high_water_phase, state_json
+SELECT studio_id, method_id, method_version, active_phase, high_water_phase, state_json
   FROM workflows
  WHERE workspace_id = ?1
 "#;
 
 const UPSERT_WORKFLOW_SQL: &str = r#"
 INSERT INTO workflows
-    (workspace_id, studio_id, method_id, active_phase, high_water_phase, state_json, updated_at_ms)
+    (workspace_id, studio_id, method_id, method_version, active_phase, high_water_phase, state_json, updated_at_ms)
 VALUES
-    (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
 ON CONFLICT(workspace_id) DO UPDATE SET
     studio_id = excluded.studio_id,
     method_id = excluded.method_id,
+    method_version = excluded.method_version,
     active_phase = excluded.active_phase,
     high_water_phase = excluded.high_water_phase,
     state_json = excluded.state_json,
@@ -282,6 +285,7 @@ impl WorkflowEngine {
                 record.workspace_id.as_str(),
                 record.studio_id.as_str(),
                 record.method_id.as_deref(),
+                record.version,
                 active_phase,
                 high_water_phase,
                 state_json.as_str(),
@@ -332,15 +336,23 @@ impl WorkflowEngine {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(2)?,
                     row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })
             .optional()
             .map_err(DbError::from)?;
 
-        let Some((studio_id, method_id, active_phase, high_water_phase, state_json)) = stored
+        let Some((
+            studio_id,
+            method_id,
+            method_version,
+            active_phase,
+            high_water_phase,
+            state_json,
+        )) = stored
         else {
             return Ok(None);
         };
@@ -353,6 +365,7 @@ impl WorkflowEngine {
         record.workspace_id = workspace_id.to_string();
         record.studio_id = studio_id;
         record.method_id = method_id;
+        record.version = method_version.or(record.version);
         if let Some(active_phase) = active_phase {
             record.active_phase = active_phase;
         }

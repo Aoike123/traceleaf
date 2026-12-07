@@ -1,0 +1,393 @@
+use os_governance::{AttentionItem, RoleBindingLevel, RoleRoute};
+use os_pool::{
+    CliDriverSpec, EndpointKind, PoolEndpoint,
+};
+use os_runtime::{ExecutionTrack, RuntimeEvent};
+use os_scheduler::{
+    AttentionSummary, Department, DepartmentStats, QaGateReport, TicketPriority, TicketState,
+    VideoQaMetrics,
+};
+use os_studio_sdk::StudioManifest;
+use os_telemetry::QuotaCycleSnapshot;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const EVENT_ATTENTION_UPDATED: &str = "os://attention-updated";
+pub const EVENT_RUNTIME_EVENT: &str = "os://runtime-event";
+pub const EVENT_TELEMETRY_UPDATED: &str = "os://telemetry-updated";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    pub id: String,
+    pub studio_id: String,
+    pub root_path: String,
+    pub display_name: String,
+    pub fingerprint: Option<String>,
+    pub created_at_ms: i64,
+    pub last_opened_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: String,
+    pub workspace_id: String,
+    pub studio_id: String,
+    pub parent_thread_id: Option<String>,
+    pub role_id: String,
+    pub title: String,
+    pub active_leaf_id: Option<String>,
+    pub track: ExecutionTrack,
+    pub ext_session_id: Option<String>,
+    pub isolation_ref: Option<String>,
+    pub status: String,
+    pub archived: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolEndpointView {
+    #[serde(flatten)]
+    pub endpoint: PoolEndpoint,
+    pub cooldown_until_ms: Option<i64>,
+    pub cooldown_reason: Option<String>,
+    pub auth_invalid_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CliDriverPresetView {
+    #[serde(flatten)]
+    pub spec: CliDriverSpec,
+    pub detected_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpsertPoolEndpointRequest {
+    pub id: String,
+    pub pool_id: String,
+    pub endpoint_kind: EndpointKind,
+    #[serde(default)]
+    pub credential_ref: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub weight: Option<u32>,
+    pub max_concurrency: Option<u32>,
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub secret: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoleRouteView {
+    #[serde(flatten)]
+    pub route: RoleRoute,
+    pub primary_track: Option<ExecutionTrack>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetRoleRouteRequest {
+    pub role_id: String,
+    pub studio_id: String,
+    pub primary_pool_id: String,
+    #[serde(default)]
+    pub fallback_pool_ids: Vec<String>,
+    #[serde(default)]
+    pub primary_track: Option<ExecutionTrack>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionTelemetry {
+    pub session_llm_call_count: u64,
+    pub session_media_job_count: u64,
+    pub session_input_tokens: u64,
+    pub session_cache_read_tokens: u64,
+    pub session_cache_write_tokens: u64,
+    pub session_output_tokens: u64,
+    pub session_reasoning_tokens: u64,
+    pub session_llm_cost_usd: f64,
+    pub session_media_cost_usd: f64,
+    pub session_cost_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TelemetryOverview {
+    pub llm_call_count: u64,
+    pub media_job_count: u64,
+    pub total_input_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
+    pub total_output_tokens: u64,
+    /// Tracked separately from `total_output_tokens` (never double-counted).
+    pub total_reasoning_tokens: u64,
+    pub total_llm_cost_usd: f64,
+    pub total_media_cost_usd: f64,
+    pub total_cost_usd: f64,
+    pub ambiguous_media_jobs: u64,
+    pub quota_cycles: Vec<QuotaCycleSnapshot>,
+    pub session_thread_id: Option<String>,
+    #[serde(flatten)]
+    pub session: Option<SessionTelemetry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BootstrapState {
+    pub app_version: String,
+    pub db_path: String,
+    pub studios: Vec<StudioManifest>,
+    pub workspaces: Vec<WorkspaceSummary>,
+    pub threads: Vec<ThreadSummary>,
+    pub attention_pending_count: usize,
+    pub pool_endpoints: Vec<PoolEndpointView>,
+    pub role_routes: Vec<RoleRouteView>,
+    pub telemetry: TelemetryOverview,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendTurnResult {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub user_node_id: String,
+    pub turn_seq: i64,
+    pub event: RuntimeEvent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenderJobView {
+    pub id: String,
+    pub project_id: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileBinding {
+    #[serde(flatten)]
+    pub profile: os_db::RoleProfile,
+    pub responsibility: String,
+    pub sandbox: String,
+    pub primary_pool_id: String,
+    pub fallback_pool_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileTier {
+    pub id: String,
+    pub display_name: String,
+    pub bindings: Vec<ProfileBinding>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UnifiedMethod {
+    pub id: String,
+    pub scope: String,
+    pub title: String,
+    pub active_version: i64,
+    pub versions: Vec<Value>,
+    pub canary: Option<CanaryView>,
+    pub pending_change: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CanaryView {
+    pub version: i64,
+    pub remaining: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PlaybookLaunchRequest {
+    #[serde(alias = "workspaceId")]
+    pub workspace_id: String,
+    #[serde(alias = "worktreeId")]
+    pub worktree_id: String,
+    #[serde(alias = "methodId")]
+    pub method_id: String,
+    pub version: i64,
+    pub instruction: String,
+    pub scope: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlaybookRun {
+    pub id: String,
+    pub workspace_id: String,
+    pub method_id: String,
+    pub version: i64,
+    pub step_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_override: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutAction {
+    Canary,
+    Rollback,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKind {
+    Workspace,
+    Account,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScopeRef {
+    pub kind: ScopeKind,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MethodRef {
+    pub id: String,
+    pub version: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Override {
+    #[serde(alias = "roleId")]
+    pub role_id: Option<String>,
+    #[serde(alias = "profileId")]
+    pub profile_id: Option<String>,
+    #[serde(alias = "tier_id", alias = "tierId")]
+    pub tier: Option<String>,
+    #[serde(alias = "pool_id", alias = "poolId", alias = "poolEndpointId")]
+    pub pool_endpoint_id: Option<String>,
+    pub model: Option<String>,
+    #[serde(alias = "reasoningEffort")]
+    pub reasoning_effort: Option<String>,
+    #[serde(alias = "dailyTokenCap")]
+    pub daily_token_cap: Option<i64>,
+    pub sandbox: Option<String>,
+    #[serde(alias = "requireHumanConfirm")]
+    pub require_human_confirm: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ResolveRoleRequest {
+    #[serde(alias = "roleId")]
+    pub role_id: String,
+    #[serde(alias = "workspaceId")]
+    pub workspace_id: Option<String>,
+    #[serde(alias = "accountId")]
+    pub account_id: Option<String>,
+    #[serde(alias = "methodId")]
+    pub method_id: Option<String>,
+    pub method: Option<MethodRef>,
+    #[serde(default)]
+    pub scopes: Vec<ScopeRef>,
+    #[serde(alias = "runOverride")]
+    pub run_override: Option<Override>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResolvedBinding {
+    #[serde(flatten)]
+    pub binding: ProfileBinding,
+    pub tier_id: String,
+    pub source: RoleBindingLevel,
+    pub require_human_confirm: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CalendarSlot {
+    pub project_id: String,
+    pub title: String,
+    pub scheduled_at_ms: i64,
+    pub status: String,
+    pub method_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub run: Option<PlaybookRun>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountView {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub workspace_id: Option<String>,
+    pub tier_id: String,
+    pub daily_spend_usd: f64,
+    pub daily_cap_usd: f64,
+    pub monthly_spend_usd: f64,
+    pub monthly_cap_usd: f64,
+    pub frozen: bool,
+    pub circuit_reason: Option<String>,
+    pub calendar: Vec<CalendarSlot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TicketView {
+    pub id: String,
+    pub from_dept: Department,
+    pub to_dept: Department,
+    pub account_id: Option<String>,
+    pub title: String,
+    pub state: &'static str,
+    pub status: TicketState,
+    pub priority: TicketPriority,
+    pub assigned_thread_id: Option<String>,
+    pub payload_json: Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DepartmentDigest {
+    #[serde(flatten)]
+    pub stats: DepartmentStats,
+    pub completed: usize,
+    pub blocked: usize,
+    pub pending: usize,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub generated_at_ms: i64,
+    pub attention_items: Vec<AttentionSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct EvaluateQaRequest {
+    #[serde(alias = "projectId")]
+    pub project_id: String,
+    #[serde(alias = "methodId")]
+    pub method_id: String,
+    pub version: i64,
+    pub metrics: Option<VideoQaMetrics>,
+    #[serde(alias = "accountId")]
+    pub account_id: Option<String>,
+    #[serde(alias = "reportId")]
+    pub report_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QaArtifact {
+    pub workspace_id: String,
+    pub relative_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RubricItem {
+    pub label: &'static str,
+    pub detail: String,
+    pub score: f64,
+    pub maximum: u8,
+    pub passed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QaReportView {
+    #[serde(flatten)]
+    pub report: QaGateReport,
+    pub threshold: u8,
+    pub decision: &'static str,
+    pub rubric: Vec<RubricItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<QaArtifact>,
+}
+
+pub fn _assert_attention_item_used(_: Option<AttentionItem>) {}

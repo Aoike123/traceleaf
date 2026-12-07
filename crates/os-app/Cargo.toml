@@ -1,0 +1,28 @@
+[package]
+name = "os-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+os-core = { path = "../os-core" }
+os-db = { path = "../os-db" }
+os-governance = { path = "../os-governance" }
+os-pool = { path = "../os-pool" }
+os-runtime = { path = "../os-runtime" }
+os-scheduler = { path = "../os-scheduler" }
+os-studio-sdk = { path = "../os-studio-sdk" }
+os-telemetry = { path = "../os-telemetry" }
+serde.workspace = true
+serde_json.workspace = true
+studio-code = { path = "../studio-code" }
+studio-video = { path = "../studio-video" }
+studio-video-bridge = { path = "../studio-video-bridge" }
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio-util.workspace = true

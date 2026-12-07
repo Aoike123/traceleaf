@@ -1,6 +1,65 @@
 use super::*;
 
 #[tokio::test]
+async fn git_worktree_manifest_and_release_flag_control_rebinding() {
+    let project = TestDir::default();
+    let worktree = TestDir::default();
+    let studio = Arc::new(Studio {
+        worktree: Some(worktree.0.clone()),
+        ..Default::default()
+    });
+    let release = ev(json!({"choices":[{
+        "delta":{"tool_calls":[{"index":0,"id":"release","function":{
+            "name":"write","arguments":json!({"release":true}).to_string()
+        }}]},"finish_reason":"tool_calls"
+    }]}))
+        + "data: [DONE]\n\n";
+    let f = Fixture::configured(
+        vec![Ok(release), Ok(tool_stream()), Ok(chat("ok"))],
+        false,
+        |cfg, _, _| {
+            cfg.workspaces.insert("ws".into(), project.0.clone());
+            cfg.studios.insert("studio".into(), studio.clone());
+        },
+    );
+    let tid = f.thread(native()).await;
+    let mut rx = f.rt.subscribe();
+    let turn =
+        f.rt.send_turn(&tid, input("release and write"))
+            .await
+            .unwrap();
+    assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Completed);
+    assert_eq!(studio.preparations.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn panicking_write_releases_leases_and_preserves_the_tool_reply() {
+    let leases = Arc::new(Leases::default());
+    let f = Fixture::configured(
+        vec![Ok(tool_stream()), Ok(chat("next"))],
+        false,
+        |_, cli, _| {
+            cli.leases = leases.clone();
+        },
+    );
+    f.studio.panic_next_tool.store(true, Ordering::SeqCst);
+    let tid = f.thread(native()).await;
+    let mut rx = f.rt.subscribe();
+    let failed = f.rt.send_turn(&tid, input("write")).await.unwrap();
+    let queued = f.rt.send_turn(&tid, input("next")).await.unwrap();
+    assert_eq!(finish(&mut rx, &failed).await.1, TurnFinishStatus::Failed);
+    assert!(leases.held.lock().unwrap().is_empty());
+    assert_eq!(
+        finish(&mut rx, &queued).await.1,
+        TurnFinishStatus::Completed
+    );
+    assert!(matches!(
+        &f.rt.transcript(&tid).unwrap().messages[2],
+        CanonicalMessage::Tool { result, .. } if !result.ok
+    ));
+}
+
+#[tokio::test]
 async fn image_attachments_are_opened_only_under_the_workspace() {
     let project = TestDir::default();
     let outside = TestDir::default();
@@ -178,14 +237,14 @@ async fn telemetry_measures_first_token_and_generation_interval() {
 }
 
 #[tokio::test]
-async fn native_write_pins_permit_and_forbids_retry() {
+async fn native_write_pins_endpoint_and_forbids_retry() {
     let f = Fixture::new(vec![Ok(tool_stream()), Err(503), Ok(chat("wrong"))], false);
     let thread = f.thread(native()).await;
     let mut rx = f.rt.subscribe();
     let turn = f.rt.send_turn(&thread, input("write")).await.unwrap();
     assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Failed);
     assert_eq!(f.studio.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.router.requests.lock().unwrap().len(), 1);
+    assert_eq!(f.router.requests.lock().unwrap().len(), 2);
     let sent = f.transport.requests.lock().unwrap();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].0, sent[1].0);
@@ -194,7 +253,19 @@ async fn native_write_pins_permit_and_forbids_retry() {
 }
 
 #[tokio::test]
-async fn later_read_only_step_can_fail_over_without_replaying_a_committed_write() {
+async fn reacquired_lease_on_another_endpoint_cannot_send_after_a_write() {
+    let f = Fixture::new(vec![Ok(tool_stream()), Ok(chat("wrong endpoint"))], false);
+    f.router.routes.lock().unwrap().extend(["a", "b"]);
+    let tid = f.thread(native()).await;
+    let mut rx = f.rt.subscribe();
+    let turn = f.rt.send_turn(&tid, input("write")).await.unwrap();
+    assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Failed);
+    assert_eq!(f.router.requests.lock().unwrap().len(), 2);
+    assert_eq!(f.transport.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_read_after_a_write_keeps_the_endpoint_pinned() {
     let read = tool_stream()
         .replace("\"write\"", "\"read\"")
         .replace("\"id\":\"c\"", "\"id\":\"r\"");
@@ -208,13 +279,12 @@ async fn later_read_only_step_can_fail_over_without_replaying_a_committed_write(
         f.rt.send_turn(&thread, input("write then inspect"))
             .await
             .unwrap();
-    assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Completed);
+    assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Failed);
     let requests = f.transport.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
-    assert_eq!(requests[2].1, requests[3].1);
-    assert_ne!(requests[2].0, requests[3].0);
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|r| r.0 == requests[0].0));
     assert_eq!(f.studio.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(f.store.0.lock().unwrap().len(), 3);
+    assert_eq!(f.store.0.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

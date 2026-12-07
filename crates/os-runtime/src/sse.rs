@@ -4,6 +4,8 @@ use os_studio_sdk::ToolCall;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+const MAX_SSE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default, Clone)]
 pub struct Usage {
     pub input: u64,
@@ -113,6 +115,9 @@ impl SseParser {
             if self.cr || b == b'\n' {
                 self.end_line(&mut emit)?;
             } else {
+                if self.line.len() == MAX_SSE_BYTES {
+                    return Err(bad("SSE line exceeds 4 MiB"));
+                }
                 self.line.push(b);
             }
         }
@@ -130,6 +135,9 @@ impl SseParser {
         let val = val.strip_prefix(' ').unwrap_or(val);
         match field {
             "data" => {
+                if self.data.len() + val.len() + 1 > MAX_SSE_BYTES {
+                    return Err(bad("SSE data exceeds 4 MiB"));
+                }
                 self.data.push_str(val);
                 self.data.push('\n');
             }

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::protocol::{METHOD_STUDIO_CALL_TOOL, WorkerSessionCtx, WorkerToolCall};
 
 /// Tool names in the worker's disclosure order.
-pub const TOOL_NAMES: [&str; 12] = [
+pub const TOOL_NAMES: [&str; 13] = [
     "vw_drivers_list",
     "vw_workspace_scan",
     "vw_canvas_read",
@@ -16,15 +16,17 @@ pub const TOOL_NAMES: [&str; 12] = [
     "vw_node_write",
     "vw_voice_update",
     "vw_export_render",
+    "vw_export_cancel",
     "vw_scan_legacy_library",
     "vw_import_legacy_item",
     "vw_probe_qa_metrics",
 ];
 
-pub const WRITE_TOOLS: [&str; 4] = [
+pub const WRITE_TOOLS: [&str; 5] = [
     "vw_node_write",
     "vw_voice_update",
     "vw_export_render",
+    "vw_export_cancel",
     "vw_import_legacy_item",
 ];
 pub const RENDER_TOOLS: [&str; 1] = ["vw_export_render"];
@@ -131,6 +133,12 @@ pub fn tool_defs() -> Vec<ToolDef> {
             &["output_rel_path"],
         ),
         definition(
+            "vw_export_cancel",
+            "Cancel a queued or running render job in this workspace.",
+            json!({"job_id": string}),
+            &["job_id"],
+        ),
+        definition(
             "vw_scan_legacy_library",
             "Strictly read-only scan of ~/.video-workbench/assets and methods with SHA-256 deduplication and DSH metadata stripping.",
             json!({
@@ -231,7 +239,7 @@ pub fn arg_object(args: &Value, key: &str) -> Result<Value, String> {
 
 /// Lease keys for a tool call.
 ///
-/// Mirrors `resolveVideoLeaseKeys` in `workers/video-node/src/rpc.ts`:
+/// Lease keys owned by the native bridge:
 /// - any call carrying a `node` argument locks that node (`video:node:<id>`);
 /// - `vw_node_write` / `vw_voice_update` without a node lock the file they write
 ///   (`video:file:<path>`);
@@ -248,6 +256,10 @@ pub fn lease_keys(tool: &str, args: &Value) -> Vec<String> {
         },
         "vw_export_render" => match arg_str_opt(args, "output_rel_path") {
             Some(path) => vec![format!("video:export:{path}")],
+            None => Vec::new(),
+        },
+        "vw_export_cancel" => match arg_str_opt(args, "job_id") {
+            Some(job_id) => vec![format!("video:export-cancel:{job_id}")],
             None => Vec::new(),
         },
         _ => Vec::new(),
@@ -294,6 +306,9 @@ pub(crate) fn validate_call(tool: &str, args: &Value) -> Result<(), String> {
         }
         "vw_export_render" => {
             arg_str(args, "output_rel_path")?;
+        }
+        "vw_export_cancel" => {
+            arg_str(args, "job_id")?;
         }
         _ => {}
     }

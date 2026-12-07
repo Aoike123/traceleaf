@@ -12,6 +12,7 @@
 mod payloads;
 pub use payloads::{
     DriverField, DriverSummary, NodeReadParams, NodeWriteParams, QueueStatusParams,
+    RENDER_PROTOCOL_VERSION,
     RenderExportParams, RenderJobRecord, RenderJobSpec, RenderJobStatus, RenderQueueStats,
     RenderStatusEnvelope, VoiceUpdateParams, WorkerContextBlock, WorkerHealth, WorkerManifest,
     WorkerSessionCtx, WorkerToolCall, WorkerToolDef, WorkerToolResult, WorkspaceScanSummary,

@@ -18,14 +18,19 @@ pub use records::*;
 mod tests;
 
 use os_core::OsError;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use tokio::sync::Notify;
 
-pub const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
-pub const PLAYBOOKS_AND_MCN_SQL: &str = include_str!("../migrations/0002_playbooks_and_mcn.sql");
-const PLAYBOOK_DEFAULTS_SQL: &str = include_str!("playbook_defaults.sql");
+pub const SCHEMA_SQL: &str = include_str!("../migrations/0001_schema.sql");
+pub const SEED_DEFAULTS_SQL: &str = include_str!("../migrations/0002_seed_defaults.sql");
+
+const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (1, "0001_schema.sql", SCHEMA_SQL),
+    (2, "0002_seed_defaults.sql", SEED_DEFAULTS_SQL),
+];
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -66,6 +71,7 @@ impl DbConfig {
 #[derive(Clone)]
 pub struct OsDb {
     conn: Arc<Mutex<Connection>>,
+    attention_wakeup: Arc<Notify>,
 }
 
 fn select_rows<T>(
@@ -107,6 +113,7 @@ impl OsDb {
         conn.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            attention_wakeup: Arc::new(Notify::new()),
         };
         db.migrate_idempotent()?;
         Ok(db)
@@ -114,27 +121,57 @@ impl OsDb {
 
     pub fn migrate_idempotent(&self) -> Result<(), DbError> {
         self.write_transaction(|tx| {
-            tx.execute_batch(INIT_SQL)?;
-            tx.execute_batch(PLAYBOOKS_AND_MCN_SQL)?;
-            tx.execute_batch(include_str!("playbook_schema.sql"))?;
-            tx.execute_batch(PLAYBOOK_DEFAULTS_SQL)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at_ms INTEGER NOT NULL
+                );",
+            )?;
+            for &(version, name, sql) in MIGRATIONS {
+                let applied: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+                    [version],
+                    |row| row.get(0),
+                )?;
+                if !applied {
+                    tx.execute_batch(sql)?;
+                    tx.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at_ms)
+                         VALUES (?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+                        params![version, name],
+                    )?;
+                }
+            }
             Ok(())
         })
     }
 
     pub fn seed_playbook_defaults(&self) -> Result<(), DbError> {
-        self.write_transaction(|tx| Ok(tx.execute_batch(PLAYBOOK_DEFAULTS_SQL)?))
+        self.write_transaction(|tx| Ok(tx.execute_batch(SEED_DEFAULTS_SQL)?))
     }
 
     fn write_transaction<T>(
         &self,
-        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, DbError>,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
         let mut guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
         tx.commit()?;
+        drop(guard);
+        self.notify_attention_wakeup();
         Ok(value)
+    }
+
+    /// Share a wakeup signal with the outbox consumer. Drain the outbox on startup.
+    pub fn subscribe_attention_wakeup(&self) -> Arc<Notify> {
+        Arc::clone(&self.attention_wakeup)
+    }
+
+    /// Signal the outbox consumer after committing writes through a raw connection.
+    pub fn notify_attention_wakeup(&self) {
+        self.attention_wakeup.notify_one();
     }
 
     /// Hold the shared connection mutex for the closure. Use the supplied connection
@@ -145,5 +182,29 @@ impl OsDb {
     ) -> Result<T, DbError> {
         let guard = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         f(&guard)
+    }
+
+    /// Run a connection operation on the blocking thread pool.
+    pub async fn run<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.with_conn(f))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    /// Run and commit a write transaction on the blocking thread pool.
+    pub async fn write_async<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, DbError> + Send + 'static,
+    {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.write_transaction(f))
+            .await
+            .map_err(std::io::Error::other)?
     }
 }

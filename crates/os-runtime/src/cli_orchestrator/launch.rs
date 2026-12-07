@@ -2,6 +2,11 @@
 
 use crate::{RuntimeError, error, id};
 use async_trait::async_trait;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use os_core::path_guard::{
+    assert_within_root, create_workspace_file, is_within, resolve_real_root,
+};
+use os_core::process::{AsyncProcessTree, DEFAULT_MAX_LINE_BYTES, read_bounded_line};
 use os_pool::{
     CliAuthMode, CliBackend, CliProtocol, CodexAccountRegistry, LlmProtocol, ResolvedCliDriver,
 };
@@ -14,8 +19,8 @@ use std::{
     sync::Arc,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
 };
 use zeroize::Zeroizing;
 
@@ -52,14 +57,12 @@ impl CliLaunch {
                     ));
                 }
                 std::fs::create_dir_all(&self.home).map_err(error)?;
-                let home = studio_code::path_guard::resolve_real_root(&self.home).map_err(error)?;
+                let home = resolve_real_root(&self.home).map_err(error)?;
                 if home.parent().is_none()
                     || ["HOME", "USERPROFILE"]
                         .iter()
                         .filter_map(std::env::var_os)
-                        .filter_map(|p| {
-                            studio_code::path_guard::resolve_real_root(Path::new(&p)).ok()
-                        })
+                        .filter_map(|p| resolve_real_root(Path::new(&p)).ok())
                         .any(|p| p == home)
                 {
                     return Err(error("CLI API-key home cannot be the host HOME"));
@@ -81,26 +84,21 @@ impl CliLaunch {
                     .accounts
                     .verify_isolated_home_unique(&self.account_id)
                     .map_err(error)?;
-                let home = studio_code::path_guard::resolve_real_root(&self.home).map_err(error)?;
+                let home = resolve_real_root(&self.home).map_err(error)?;
                 let overlaps_account = self
                     .accounts
                     .accounts()
                     .into_iter()
                     .filter(|a| a.enabled && a.account_id != self.account_id)
                     .filter_map(|a| a.isolated_home.canonicalize().ok())
-                    .any(|other| {
-                        studio_code::path_guard::is_within(&other, &home)
-                            || studio_code::path_guard::is_within(&home, &other)
-                    });
+                    .any(|other| is_within(&other, &home) || is_within(&home, &other));
                 if home != registered
                     || overlaps_account
                     || home.parent().is_none()
                     || ["HOME", "USERPROFILE"]
                         .iter()
                         .filter_map(std::env::var_os)
-                        .filter_map(|p| {
-                            studio_code::path_guard::resolve_real_root(Path::new(&p)).ok()
-                        })
+                        .filter_map(|p| resolve_real_root(Path::new(&p)).ok())
                         .any(|p| p == home)
                 {
                     return Err(error("CLI account home is not isolated"));
@@ -202,7 +200,7 @@ impl Drop for PolicyFile {
     fn drop(&mut self) {
         if let (Some(parent), Some(name)) =
             (self.0.parent(), self.0.file_name().and_then(|n| n.to_str()))
-            && let Ok(path) = studio_code::path_guard::assert_within_root(parent, name)
+            && let Ok(path) = assert_within_root(parent, name)
         {
             let _ = std::fs::remove_file(path);
         }
@@ -210,17 +208,23 @@ impl Drop for PolicyFile {
 }
 
 struct ProcessIo {
-    _child: Child,
+    _child: AsyncProcessTree,
     stdin: Option<ChildStdin>,
-    stdout: Lines<BufReader<ChildStdout>>,
+    stdout: stream::BoxStream<'static, std::io::Result<String>>,
     _policy: Option<PolicyFile>,
     close_stdin_after_send: bool,
 }
 
-impl Drop for ProcessIo {
-    fn drop(&mut self) {
-        let _ = self._child.start_kill();
-    }
+// Keep a partially consumed bounded read alive when a steer interrupts recv().
+fn stdout_lines(
+    reader: impl tokio::io::AsyncBufRead + Send + Unpin + 'static,
+) -> stream::BoxStream<'static, std::io::Result<String>> {
+    stream::try_unfold(reader, |mut stdout| async move {
+        Ok(read_bounded_line(&mut stdout, DEFAULT_MAX_LINE_BYTES)
+            .await?
+            .map(|line| (line, stdout)))
+    })
+    .boxed()
 }
 
 #[async_trait]
@@ -246,7 +250,7 @@ impl CliIo for ProcessIo {
     async fn recv(&mut self) -> Result<Value, RuntimeError> {
         let line = self
             .stdout
-            .next_line()
+            .try_next()
             .await
             .map_err(error)?
             .ok_or_else(|| error("CLI closed stdout"))?;
@@ -390,8 +394,7 @@ mcpName = "studio"
 decision = "allow"
 priority = 999
 "#;
-                    let mut policy_file = studio_code::path_guard::create_workspace_file(dir, &name)
-                        .map_err(error)?;
+                    let mut policy_file = create_workspace_file(dir, &name).map_err(error)?;
                     policy = Some(PolicyFile(path.clone()));
                     std::io::Write::write_all(&mut policy_file, rules.as_bytes()).map_err(error)?;
                     cmd.args(["--allowed-mcp-server-names", "studio", "--admin-policy"])
@@ -425,8 +428,7 @@ priority = 999
                         .as_ref()
                         .and_then(|_| driver.api_key_env.as_deref()),
                 );
-                let mut patch_file =
-                    studio_code::path_guard::create_workspace_file(dir, &name).map_err(error)?;
+                let mut patch_file = create_workspace_file(dir, &name).map_err(error)?;
                 policy = Some(PolicyFile(path.clone()));
                 std::io::Write::write_all(&mut patch_file, yaml.as_bytes()).map_err(error)?;
                 env.insert("DSH_PERMISSION_MODE".into(), "read-only".into());
@@ -452,15 +454,34 @@ priority = 999
             .current_dir(&c.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(error)?;
+            .stderr(Stdio::null());
+        let mut child = AsyncProcessTree::spawn(&mut cmd).await.map_err(error)?;
+        let stdout = child.child_mut().stdout.take().ok_or_else(|| error("CLI stdout unavailable"))?;
         Ok(Box::new(ProcessIo {
-            stdin: child.stdin.take(),
-            stdout: BufReader::new(child.stdout.take().unwrap()).lines(),
+            stdin: child.child_mut().stdin.take(),
+            stdout: stdout_lines(BufReader::new(stdout)),
             _child: child,
             _policy: policy,
             close_stdin_after_send,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn interrupted_recv_resumes_a_partial_cli_line() {
+        let (read, mut write) = tokio::io::duplex(128);
+        let mut lines = stdout_lines(BufReader::new(read));
+        write.write_all(b"first ").await.unwrap();
+        assert!(lines.try_next().now_or_never().is_none());
+        write.write_all(b"frame\n").await.unwrap();
+        assert_eq!(
+            lines.try_next().await.unwrap().as_deref(),
+            Some("first frame")
+        );
     }
 }

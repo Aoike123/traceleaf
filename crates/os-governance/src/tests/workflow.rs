@@ -77,6 +77,7 @@ fn workflow_engine_persists_and_enforces_cross_turn_gate() {
         workspace_id: "ws-workflow".to_string(),
         studio_id: "video".to_string(),
         method_id: Some("sop-video".to_string()),
+        version: None,
         active_phase: "draft".to_string(),
         high_water_phase: "draft".to_string(),
         ready_turn_seq: 4,
@@ -107,6 +108,12 @@ fn workflow_engine_persists_and_enforces_cross_turn_gate() {
         .expect("read workflow state");
     assert!(state_json.contains("ready_turn_seq"));
     assert!(state_json.contains("\"gates\""));
+    assert!(
+        serde_json::from_str::<Value>(&state_json)
+            .unwrap()
+            .get("version")
+            .is_none()
+    );
 
     let packs = vec!["compose".to_string(), "render".to_string()];
     let same_turn = engine
@@ -139,6 +146,51 @@ fn workflow_engine_persists_and_enforces_cross_turn_gate() {
         .expect("gate evaluator")
         .expect("workflow exists");
     assert!(evaluator.get("final").is_some());
+}
+
+#[test]
+fn workflow_updates_preserve_and_sync_method_version() {
+    let db = test_db();
+    let engine = WorkflowEngine::new(db.clone());
+
+    for (workspace, column, json_version) in [
+        ("column-only", Some(7), None),
+        ("json-only", None, Some(7)),
+        ("column-and-json", Some(7), Some(6)),
+    ] {
+        seed_workspace(&db, workspace, "video");
+        let record = WorkflowRecord {
+            workspace_id: workspace.into(),
+            studio_id: "video".into(),
+            method_id: Some("sop-video".into()),
+            version: json_version,
+            steps: make_steps(2),
+            ..Default::default()
+        };
+        db.save_workflow(&os_db::Workflow {
+            workspace_id: record.workspace_id.clone(),
+            studio_id: record.studio_id.clone(),
+            method_id: record.method_id.clone(),
+            method_version: column,
+            active_phase: None,
+            high_water_phase: None,
+            state_json: serde_json::to_string(&record).unwrap(),
+            updated_at_ms: 1,
+        })
+        .unwrap();
+
+        let check_saved = |record: WorkflowRecord| {
+            let saved = db.workflow(workspace).unwrap().unwrap();
+            let state: Value = serde_json::from_str(&saved.state_json).unwrap();
+            assert_eq!(record.version, Some(7), "{workspace}");
+            assert_eq!(saved.method_version, Some(7), "{workspace}");
+            assert_eq!(state["version"], 7, "{workspace}");
+        };
+        assert_eq!(engine.load(workspace).unwrap().unwrap().version, Some(7));
+        check_saved(engine.advance_turn(workspace).unwrap());
+        check_saved(engine.roll_live_plan(workspace, make_steps(3)).unwrap());
+        check_saved(engine.mark_gate_ready(workspace, 1).unwrap());
+    }
 }
 
 #[test]
