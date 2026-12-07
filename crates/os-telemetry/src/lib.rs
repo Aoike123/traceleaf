@@ -51,6 +51,33 @@ pub struct ContextBreakdown {
     pub tool_results: u64,
 }
 
+impl ContextBreakdown {
+    /// Saturating sum of all eight mutually exclusive context buckets.
+    pub fn used_tokens(&self) -> u64 {
+        u64::try_from(
+            u128::from(self.static_tokens()).saturating_add(u128::from(self.dynamic_tokens())),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Saturating sum of the six static system/studio/SOP buckets.
+    pub fn static_tokens(&self) -> u64 {
+        let sum = u128::from(self.system_prompt)
+            + u128::from(self.studio_guide)
+            + u128::from(self.studio_state)
+            + u128::from(self.tools_schema)
+            + u128::from(self.skills_sop)
+            + u128::from(self.subagents);
+        u64::try_from(sum).unwrap_or(u64::MAX)
+    }
+
+    /// Saturating sum of conversation history and tool results.
+    pub fn dynamic_tokens(&self) -> u64 {
+        let sum = u128::from(self.chat_history) + u128::from(self.tool_results);
+        u64::try_from(sum).unwrap_or(u64::MAX)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostSource {
@@ -161,4 +188,28 @@ pub trait TelemetryStore: Send + Sync {
         window: QuotaWindow,
         observed_at_ms: i64,
     ) -> Result<(), OsError>;
+}
+
+pub(crate) fn finite_non_negative(value: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn clamp_unit_fraction(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn round_n(value: f64, digits: i32) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let factor = 10f64.powi(digits);
+    (value * factor).round() / factor
 }

@@ -20,7 +20,7 @@ pub use segments::{
     classify_segment, freeze_quota_cycle, segment_observations,
 };
 
-use crate::{QuotaCycleSnapshot, QuotaWindow};
+use crate::{QuotaCycleSnapshot, QuotaWindow, clamp_unit_fraction, finite_non_negative, round_n};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -51,10 +51,11 @@ pub struct QuotaObservation {
 
 impl QuotaObservation {
     pub fn new(observed_at_ms: i64, used_fraction: f64) -> Self {
+        let used = clamp_unit_fraction(used_fraction);
         Self {
             observed_at_ms,
-            used_fraction: used_fraction.clamp(0.0, 1.0),
-            is_saturated: used_fraction >= 1.0,
+            used_fraction: used,
+            is_saturated: used >= 1.0,
             calls: 0,
             cost_usd: 0.0,
             calibrated_cost_usd: 0.0,
@@ -66,10 +67,12 @@ impl QuotaObservation {
         remaining_fraction: f64,
         is_saturated: bool,
     ) -> Self {
+        let used = clamp_unit_fraction(1.0 - remaining_fraction);
         Self {
             observed_at_ms,
-            used_fraction: (1.0 - remaining_fraction).clamp(0.0, 1.0),
-            is_saturated: is_saturated || remaining_fraction <= 0.0,
+            used_fraction: used,
+            is_saturated: is_saturated
+                || (remaining_fraction.is_finite() && remaining_fraction <= 0.0),
             calls: 0,
             cost_usd: 0.0,
             calibrated_cost_usd: 0.0,
@@ -83,8 +86,8 @@ impl QuotaObservation {
         calibrated_cost_usd: f64,
     ) -> Self {
         self.calls = calls;
-        self.cost_usd = cost_usd;
-        self.calibrated_cost_usd = calibrated_cost_usd;
+        self.cost_usd = finite_non_negative(cost_usd);
+        self.calibrated_cost_usd = finite_non_negative(calibrated_cost_usd);
         self
     }
 }
@@ -136,12 +139,10 @@ impl QuotaCycle {
     }
 
     fn insert_observation(&mut self, mut observation: QuotaObservation, ordered: bool) -> bool {
-        observation.used_fraction = observation.used_fraction.clamp(0.0, 1.0);
+        observation.used_fraction = clamp_unit_fraction(observation.used_fraction);
         observation.is_saturated |= observation.used_fraction >= 1.0;
-        self.peak_used_fraction = self
-            .peak_used_fraction
-            .max(observation.used_fraction)
-            .clamp(0.0, 1.0);
+        self.peak_used_fraction =
+            clamp_unit_fraction(self.peak_used_fraction).max(observation.used_fraction);
         let at = observation.observed_at_ms;
         let slot = if ordered {
             // Only the freezer owns this vector. Monotonic arrivals append in amortized O(1).
@@ -195,7 +196,8 @@ impl QuotaCycle {
 
     pub fn add_external_fraction(&mut self, delta: f64) {
         if delta.is_finite() && delta > 0.0 {
-            self.external_used_fraction = (self.external_used_fraction + delta).clamp(0.0, 1.0);
+            self.external_used_fraction =
+                clamp_unit_fraction(clamp_unit_fraction(self.external_used_fraction) + delta);
         }
     }
 
@@ -208,8 +210,8 @@ impl QuotaCycle {
             cycle_start_ms: self.cycle_start_ms,
             resets_at_ms: self.resets_at_ms,
             ended_at_ms: self.ended_at_ms,
-            peak_used_fraction: round_n(self.peak_used_fraction, 8),
-            external_used_fraction: round_n(self.external_used_fraction, 8),
+            peak_used_fraction: round_n(clamp_unit_fraction(self.peak_used_fraction), 8),
+            external_used_fraction: round_n(clamp_unit_fraction(self.external_used_fraction), 8),
             implied_value_usd: self.implied_value_usd,
             frozen: self.frozen,
         }
@@ -224,8 +226,8 @@ impl QuotaCycle {
             cycle_start_ms: snapshot.cycle_start_ms,
             resets_at_ms: snapshot.resets_at_ms,
             ended_at_ms: snapshot.ended_at_ms,
-            peak_used_fraction: snapshot.peak_used_fraction.clamp(0.0, 1.0),
-            external_used_fraction: snapshot.external_used_fraction.clamp(0.0, 1.0),
+            peak_used_fraction: clamp_unit_fraction(snapshot.peak_used_fraction),
+            external_used_fraction: clamp_unit_fraction(snapshot.external_used_fraction),
             implied_value_usd: snapshot.implied_value_usd,
             frozen: snapshot.frozen,
             observations: Vec::new(),
@@ -242,7 +244,7 @@ impl QuotaCycle {
 /// `(pool, endpoint, window_kind)` key and rolls/freeze it on reset changes.
 #[derive(Clone, Debug, Default)]
 pub struct QuotaCycleFreezer {
-    cycles: BTreeMap<(String, String, String), Vec<QuotaCycle>>,
+    cycles: BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<QuotaCycle>>>>,
 }
 
 impl QuotaCycleFreezer {
@@ -262,40 +264,37 @@ impl QuotaCycleFreezer {
         observed_at_ms: i64,
         external_delta: f64,
     ) -> QuotaCycle {
-        let key = (
-            window.pool_id.clone(),
-            window.endpoint_id.clone(),
-            window.window_kind.clone(),
-        );
         let requested_reset = window.resets_at_ms;
+        let observation = QuotaObservation::from_remaining(
+            observed_at_ms,
+            window.remaining_fraction,
+            window.remaining_fraction.is_finite() && window.remaining_fraction <= 0.0,
+        );
 
-        if let Some(list) = self.cycles.get_mut(&key) {
-            let transition = if let Some(current) = list.last() {
-                let reset_changed = requested_reset.is_some_and(|reset| {
-                    reset
-                        > current
-                            .resets_at_ms
-                            .saturating_add(RESET_MATCH_TOLERANCE_MS)
-                });
-                let reset_passed = requested_reset
-                    .map(|_| observed_at_ms >= current.resets_at_ms)
-                    .unwrap_or(false);
-                if reset_changed || (reset_passed && !current.frozen) {
-                    let old_reset = current.resets_at_ms;
-                    let next_reset = requested_reset
-                        .filter(|reset| *reset > old_reset)
-                        .unwrap_or_else(|| {
-                            observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
-                        });
-                    Some((old_reset, next_reset))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+        let list = self
+            .cycles
+            .entry(window.pool_id.clone())
+            .or_default()
+            .entry(window.endpoint_id.clone())
+            .or_default()
+            .entry(window.window_kind.clone())
+            .or_default();
 
-            if let Some((old_reset, next_reset)) = transition {
+        if let Some(current) = list.last() {
+            let reset_changed = requested_reset.is_some_and(|reset| {
+                reset
+                    > current
+                        .resets_at_ms
+                        .saturating_add(RESET_MATCH_TOLERANCE_MS)
+            });
+            let reset_passed = requested_reset.is_some() && observed_at_ms >= current.resets_at_ms;
+            if reset_changed || (reset_passed && !current.frozen) {
+                let old_reset = current.resets_at_ms;
+                let next_reset = requested_reset
+                    .filter(|reset| *reset > old_reset)
+                    .unwrap_or_else(|| {
+                        observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
+                    });
                 if let Some(previous) = list.last_mut() {
                     previous.freeze(old_reset);
                 }
@@ -307,16 +306,11 @@ impl QuotaCycleFreezer {
                 );
                 let mut next = QuotaCycle::new(
                     id,
-                    window.pool_id.clone(),
-                    window.endpoint_id.clone(),
-                    window.window_kind.clone(),
+                    window.pool_id.as_str(),
+                    window.endpoint_id.as_str(),
+                    window.window_kind.as_str(),
                     Some(old_reset),
                     next_reset,
-                );
-                let observation = QuotaObservation::from_remaining(
-                    observed_at_ms,
-                    window.remaining_fraction,
-                    window.remaining_fraction <= 0.0,
                 );
                 next.insert_observation(observation, true);
                 next.add_external_fraction(external_delta);
@@ -325,11 +319,6 @@ impl QuotaCycleFreezer {
             }
 
             if let Some(current) = list.last_mut() {
-                let observation = QuotaObservation::from_remaining(
-                    observed_at_ms,
-                    window.remaining_fraction,
-                    window.remaining_fraction <= 0.0,
-                );
                 let changed = current.insert_observation(observation, true);
                 if changed {
                     current.add_external_fraction(external_delta);
@@ -350,20 +339,15 @@ impl QuotaCycleFreezer {
         );
         let mut cycle = QuotaCycle::new(
             id,
-            window.pool_id.clone(),
-            window.endpoint_id.clone(),
-            window.window_kind.clone(),
+            window.pool_id.as_str(),
+            window.endpoint_id.as_str(),
+            window.window_kind.as_str(),
             cycle_start,
             reset,
         );
-        let observation = QuotaObservation::from_remaining(
-            observed_at_ms,
-            window.remaining_fraction,
-            window.remaining_fraction <= 0.0,
-        );
         cycle.insert_observation(observation, true);
         cycle.add_external_fraction(external_delta);
-        self.cycles.entry(key).or_default().push(cycle.clone());
+        list.push(cycle.clone());
         cycle
     }
 
@@ -374,12 +358,10 @@ impl QuotaCycleFreezer {
         window_kind: &str,
     ) -> Option<&QuotaCycle> {
         self.cycles
-            .get(&(
-                pool_id.to_string(),
-                endpoint_id.to_string(),
-                window_kind.to_string(),
-            ))
-            .and_then(|list| list.last())
+            .get(pool_id)?
+            .get(endpoint_id)?
+            .get(window_kind)?
+            .last()
     }
 
     /// Alias for the currently active cycle of one endpoint/window key.
@@ -392,21 +374,23 @@ impl QuotaCycleFreezer {
         self.cycle(pool_id, endpoint_id, window_kind)
     }
 
-    pub fn all_cycles(&self) -> Vec<QuotaCycle> {
-        let mut out: Vec<QuotaCycle> = self
-            .cycles
+    fn iter_cycles(&self) -> impl Iterator<Item = &QuotaCycle> {
+        self.cycles
             .values()
-            .flat_map(|list| list.iter().cloned())
-            .collect();
+            .flat_map(|endpoints| endpoints.values())
+            .flat_map(|kinds| kinds.values())
+            .flat_map(|list| list.iter())
+    }
+
+    pub fn all_cycles(&self) -> Vec<QuotaCycle> {
+        let mut out: Vec<QuotaCycle> = self.iter_cycles().cloned().collect();
         out.sort_by_key(|a| std::cmp::Reverse(a.resets_at_ms));
         out
     }
 
     pub fn active_cycles(&self) -> Vec<QuotaCycle> {
         let mut out: Vec<QuotaCycle> = self
-            .cycles
-            .values()
-            .flat_map(|list| list.iter())
+            .iter_cycles()
             .filter(|cycle| !cycle.frozen)
             .cloned()
             .collect();
@@ -416,9 +400,7 @@ impl QuotaCycleFreezer {
 
     pub fn frozen_cycles(&self) -> Vec<QuotaCycle> {
         let mut out: Vec<QuotaCycle> = self
-            .cycles
-            .values()
-            .flat_map(|list| list.iter())
+            .iter_cycles()
             .filter(|cycle| cycle.frozen)
             .cloned()
             .collect();
@@ -427,7 +409,12 @@ impl QuotaCycleFreezer {
     }
 
     pub fn len(&self) -> usize {
-        self.cycles.values().map(|list| list.len()).sum()
+        self.cycles
+            .values()
+            .flat_map(|endpoints| endpoints.values())
+            .flat_map(|kinds| kinds.values())
+            .map(Vec::len)
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -435,11 +422,11 @@ impl QuotaCycleFreezer {
     }
 }
 
-fn cycle_id(pool: &str, endpoint: &str, kind: &str, reset: i64) -> String {
+pub(crate) fn cycle_id(pool: &str, endpoint: &str, kind: &str, reset: i64) -> String {
     format!("cycle:{pool}:{endpoint}:{kind}:{reset}")
 }
 
-fn default_cycle_start(window_kind: &str, resets_at_ms: i64) -> Option<i64> {
+pub(crate) fn default_cycle_start(window_kind: &str, resets_at_ms: i64) -> Option<i64> {
     match window_kind {
         "weekly" => Some(resets_at_ms.saturating_sub(WEEK_MS)),
         "five_hour" | "5h" => Some(resets_at_ms.saturating_sub(FIVE_HOUR_MS)),
@@ -447,19 +434,11 @@ fn default_cycle_start(window_kind: &str, resets_at_ms: i64) -> Option<i64> {
     }
 }
 
-fn window_length_ms(window_kind: &str) -> i64 {
+pub(crate) fn window_length_ms(window_kind: &str) -> i64 {
     match window_kind {
         "five_hour" | "5h" => FIVE_HOUR_MS,
         _ => WEEK_MS,
     }
-}
-
-fn round_n(value: f64, digits: i32) -> f64 {
-    if !value.is_finite() {
-        return 0.0;
-    }
-    let factor = 10f64.powi(digits);
-    (value * factor).round() / factor
 }
 
 #[cfg(test)]

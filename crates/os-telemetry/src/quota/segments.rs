@@ -2,7 +2,7 @@
 
 use super::{
     ActivityRange, BURN_SLOW_RATIO, BURN_SURGE_RATIO, LOW_CONFIDENCE_DELTA, MIN_EXTERNAL_DELTA,
-    QuotaCycle, QuotaObservation, round_n,
+    QuotaCycle, QuotaObservation, clamp_unit_fraction, finite_non_negative, round_n,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,13 +56,16 @@ pub fn segment_observations(
         if end.observed_at_ms <= start.observed_at_ms {
             return None;
         }
-        let used_delta = (end.used_fraction - start.used_fraction).max(0.0);
+        if !start.used_fraction.is_finite() || !end.used_fraction.is_finite() {
+            return None;
+        }
+        let used_delta = finite_non_negative(end.used_fraction - start.used_fraction);
         if used_delta <= 1e-9 {
             return None;
         }
         let calls = end.calls.saturating_sub(start.calls);
-        let cost = (end.cost_usd - start.cost_usd).max(0.0);
-        let calibrated = (end.calibrated_cost_usd - start.calibrated_cost_usd).max(0.0);
+        let cost = finite_non_negative(end.cost_usd - start.cost_usd);
+        let calibrated = finite_non_negative(end.calibrated_cost_usd - start.calibrated_cost_usd);
         let external_delta = if calls == 0 && used_delta >= MIN_EXTERNAL_DELTA {
             used_delta
         } else {
@@ -113,7 +116,7 @@ impl QuotaObservationSegment {
         Self {
             start_at_ms,
             end_at_ms,
-            used_delta: used_delta.max(0.0),
+            used_delta: finite_non_negative(used_delta),
             external_delta: 0.0,
             calls: 0,
             cost_usd: 0.0,
@@ -130,13 +133,13 @@ impl QuotaObservationSegment {
 
     pub fn with_costs(mut self, calls: u64, cost_usd: f64, calibrated_cost_usd: f64) -> Self {
         self.calls = calls;
-        self.cost_usd = cost_usd.max(0.0);
-        self.calibrated_cost_usd = calibrated_cost_usd.max(0.0);
+        self.cost_usd = finite_non_negative(cost_usd);
+        self.calibrated_cost_usd = finite_non_negative(calibrated_cost_usd);
         self
     }
 
     pub fn local_used_delta(&self) -> f64 {
-        (self.used_delta - self.external_delta).max(0.0)
+        finite_non_negative(self.used_delta - self.external_delta)
     }
 
     pub fn is_surge(&self) -> bool {
@@ -153,10 +156,17 @@ pub fn classify_observation_segment(
     segment: &mut QuotaObservationSegment,
     baseline_usd: f64,
 ) -> QuotaSegmentKind {
-    segment.used_delta = segment.used_delta.max(0.0);
-    segment.external_delta = segment.external_delta.clamp(0.0, segment.used_delta);
+    segment.used_delta = finite_non_negative(segment.used_delta);
+    segment.external_delta = if segment.external_delta.is_finite() {
+        segment.external_delta.clamp(0.0, segment.used_delta)
+    } else {
+        0.0
+    };
     let local = segment.local_used_delta();
-    segment.implied_weekly_usd = if local > 1e-8 && segment.calibrated_cost_usd > 0.0 {
+    segment.implied_weekly_usd = if local > 1e-8
+        && segment.calibrated_cost_usd.is_finite()
+        && segment.calibrated_cost_usd > 0.0
+    {
         Some(round_n(segment.calibrated_cost_usd / local, 2))
     } else {
         None
@@ -174,7 +184,7 @@ pub fn classify_observation_segment(
     };
     segment.kind = initial;
     segment.burn_ratio = match (segment.implied_weekly_usd, baseline_usd) {
-        (Some(value), baseline) if value > 0.0 && baseline > 0.0 => {
+        (Some(value), baseline) if value > 0.0 && baseline.is_finite() && baseline > 0.0 => {
             Some(round_n(baseline / value, 2))
         }
         _ => None,
@@ -255,7 +265,9 @@ impl CycleDrill {
             .enumerate()
             .map(|(idx, segment)| {
                 let height = match segment.implied_weekly_usd {
-                    Some(value) if max_implied > 0.0 => {
+                    Some(value)
+                        if value.is_finite() && max_implied.is_finite() && max_implied > 0.0 =>
+                    {
                         ((value / max_implied) * 64.0).round().clamp(8.0, 64.0) as u32
                     }
                     _ => 8,
@@ -294,11 +306,14 @@ impl CycleDrill {
             .fold(0.0f64, f64::max);
         let surge_factor = if max_ratio >= 1.0 { max_ratio } else { 1.0 };
         let spent_usd = round_n(segments.iter().map(|segment| segment.cost_usd).sum(), 4);
-        let burn_ratio = if baseline_usd > 0.0 && mean_usd > 0.0 {
-            Some(round_n(baseline_usd / mean_usd, 2))
+        let safe_baseline = finite_non_negative(baseline_usd);
+        let burn_ratio = if safe_baseline > 0.0 && mean_usd > 0.0 {
+            Some(round_n(safe_baseline / mean_usd, 2))
         } else {
             None
         };
+        let peak_used = clamp_unit_fraction(cycle.peak_used_fraction);
+        let external_used = clamp_unit_fraction(cycle.external_used_fraction);
 
         Self {
             cycle_id: cycle.id.clone(),
@@ -309,12 +324,12 @@ impl CycleDrill {
             resets_at_ms: cycle.resets_at_ms,
             ended_at_ms: cycle.ended_at_ms,
             frozen: cycle.frozen,
-            peak_used_fraction: cycle.peak_used_fraction,
-            external_used_fraction: cycle.external_used_fraction,
+            peak_used_fraction: peak_used,
+            external_used_fraction: external_used,
             spent_usd,
-            usage_fraction: cycle.peak_used_fraction,
+            usage_fraction: peak_used,
             mean_usd,
-            baseline_usd,
+            baseline_usd: safe_baseline,
             surge_factor,
             burn_ratio,
             segments: drill_segments,
