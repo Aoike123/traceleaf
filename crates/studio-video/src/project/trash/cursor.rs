@@ -10,7 +10,16 @@ use std::collections::HashSet;
 impl ManagedTrashStore {
     /// Reads the current monotonic deletion cursor (`deletions.json`).
     pub fn read_deletion_cursor(&self) -> Result<DeletionCursor, TrashError> {
-        let _guard = self.locks.lock(&self.deletion_cursor_path())?;
+        if self.journal_path().exists() {
+            self.recover_pending_journal()?;
+        }
+        let guard = self.locks.lock_shared(&self.deletion_cursor_path())?;
+        if self.journal_path().exists() {
+            drop(guard);
+            self.recover_pending_journal()?;
+            let _guard = self.locks.lock_shared(&self.deletion_cursor_path())?;
+            return self.read_deletion_cursor_unlocked();
+        }
         self.read_deletion_cursor_unlocked()
     }
 

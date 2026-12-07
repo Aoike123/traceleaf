@@ -55,7 +55,8 @@ pub use trace::{
 };
 pub use trash::{
     DELETION_CURSOR_FILE, DeletionCursor, DeletionCursorSince, DeletionRecord, ManagedTrashStore,
-    TRASH_META_FILE, TRASH_PAYLOAD_DIR, TrashEntry, TrashError, TrashLedger, is_valid_trash_id,
+    TRASH_JOURNAL_FILE, TRASH_META_FILE, TRASH_PAYLOAD_DIR, TrashEntry, TrashError, TrashJournal,
+    TrashJournalState, TrashLedger, is_valid_trash_id,
 };
 
 #[cfg(test)]

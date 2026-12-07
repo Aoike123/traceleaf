@@ -433,6 +433,109 @@ fn store_target_locks_and_atomic_io() {
 }
 
 #[test]
+fn store_mixed_separator_stress_across_threads() {
+    let dir = TempDir::new("store-mixed-sep");
+    let locks = TargetLockMap::new();
+    let slash_path = dir.path().join("state/counter.json");
+    let backslash_path = dir.path().join("state\\counter.json");
+
+    std::thread::scope(|s| {
+        for tid in 0..8usize {
+            let p_slash = &slash_path;
+            let p_back = &backslash_path;
+            let locks = &locks;
+            s.spawn(move || {
+                for iter in 0..100usize {
+                    let target = if (tid + iter).is_multiple_of(2) {
+                        p_slash
+                    } else {
+                        p_back
+                    };
+                    locked_update_json(
+                        locks,
+                        target,
+                        || 0u64,
+                        |count| {
+                            *count += 1;
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+
+    let final_count: u64 = read_json(&slash_path).unwrap();
+    assert_eq!(final_count, 800);
+}
+
+#[test]
+fn store_cross_process_lock_child_worker() {
+    let Ok(target_str) = std::env::var("MERIDIAN_LOCK_CHILD_TARGET") else {
+        return;
+    };
+    let iters: usize = std::env::var("MERIDIAN_LOCK_CHILD_ITERS")
+        .expect("MERIDIAN_LOCK_CHILD_ITERS must be set for child worker")
+        .parse()
+        .expect("MERIDIAN_LOCK_CHILD_ITERS must be a valid usize");
+    let target = PathBuf::from(target_str);
+    let locks = TargetLockMap::new();
+    for _ in 0..iters {
+        locked_update_json(
+            &locks,
+            &target,
+            || 0u64,
+            |count| {
+                *count += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn store_cross_process_exclusion_across_spawned_processes() {
+    let dir = TempDir::new("store-cross-proc");
+    let target_slash = dir.path().join("state/counter.json");
+    let target_backslash = dir.path().join("state\\counter.json");
+    let exe = std::env::current_exe().expect("locate current test binary");
+
+    let mut children = Vec::new();
+    for target in [&target_slash, &target_backslash] {
+        let child = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("project::tests::store_cross_process_lock_child_worker")
+            .arg("--nocapture")
+            .env("MERIDIAN_LOCK_CHILD_TARGET", target)
+            .env("MERIDIAN_LOCK_CHILD_ITERS", "100")
+            .spawn()
+            .expect("spawn child worker process");
+        children.push(child);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for mut child in children {
+        loop {
+            if let Some(status) = child.try_wait().expect("poll child status") {
+                assert!(status.success(), "child worker exited with {status}");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out waiting for cross-process lock child worker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    let final_count: u64 = read_json(&target_slash).unwrap();
+    assert_eq!(final_count, 200);
+}
+
+#[test]
 fn trash_store_enforces_external_data_dir_and_lifecycle() {
     let root = TempDir::new("trash");
     let project_root = root.path().join("my-video-project");
