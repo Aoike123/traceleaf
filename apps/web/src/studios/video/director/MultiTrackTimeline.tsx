@@ -24,14 +24,30 @@ import type {
   VideoNodeKind,
 } from '../../../contracts/video-studio.ts';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
+import {
+  clampTimelineHeight,
+  computeClipDragPreview,
+  computeClipTrimPreview,
+  computePlayheadTransform,
+  formatClipPreviewTransform,
+  RULER_LEAD_IN,
+  TIMELINE_MAX_HEIGHT_PX,
+  TIMELINE_MIN_HEIGHT_PX,
+  type ClipTimeValues,
+  type ClipTransformPreview,
+} from './timelinePreview.ts';
 
-const RULER_LEAD_IN = 12;
-export const TIMELINE_MIN_HEIGHT_PX = 150;
-export const TIMELINE_MAX_HEIGHT_PX = 640;
-
-export function clampTimelineHeight(heightPx: number): number {
-  return Math.max(TIMELINE_MIN_HEIGHT_PX, Math.min(TIMELINE_MAX_HEIGHT_PX, Math.round(heightPx)));
-}
+export {
+  clampTimelineHeight,
+  computeClipDragPreview,
+  computeClipTrimPreview,
+  computePlayheadTransform,
+  formatClipPreviewTransform,
+  TIMELINE_MAX_HEIGHT_PX,
+  TIMELINE_MIN_HEIGHT_PX,
+  type ClipTimeValues,
+  type ClipTransformPreview,
+};
 
 export interface MultiTrackTimelineProps {
   doc: CompositionDocument;
@@ -81,6 +97,8 @@ export function MultiTrackTimeline({
   const pendingSeekRef = useRef<number | null>(null);
   const dragRafRef = useRef<number | null>(null);
   const pendingDragRef = useRef<(() => void) | null>(null);
+  const clipRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
 
   useEscapeLayer(2, Boolean(tlMenu), () => {
     setTlMenu(null);
@@ -89,6 +107,7 @@ export function MultiTrackTimeline({
 
   useEffect(() => {
     return () => {
+      activeGestureCleanupRef.current?.();
       if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
       if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
     };
@@ -135,6 +154,7 @@ export function MultiTrackTimeline({
   /* Split divider resize (150px - 640px) */
   const handleSplitDown = (e: PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    activeGestureCleanupRef.current?.();
     const pointerId = e.pointerId;
     const startY = e.clientY;
     const origH = heightPx;
@@ -150,29 +170,38 @@ export function MultiTrackTimeline({
         });
       }
     };
-    const cleanup = () => {
+    const teardown = (flushPending: boolean) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       if (dragRafRef.current !== null) {
         cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = null;
       }
-      pendingDragRef.current?.();
+      if (flushPending) {
+        pendingDragRef.current?.();
+      }
       pendingDragRef.current = null;
+      if (activeGestureCleanupRef.current === onCancel) {
+        activeGestureCleanupRef.current = null;
+      }
     };
     const onUp = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
-      cleanup();
+      teardown(true);
     };
-    const onCancel = () => cleanup();
+    const onCancel = () => teardown(false);
+    activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   /* Ruler click/drag scrub (rAF-batched) */
   const handleRulerDown = (e: PointerEvent<HTMLDivElement>) => {
+    activeGestureCleanupRef.current?.();
     const pointerId = e.pointerId;
     const computeSec = (clientX: number) => {
       const el = tracksScrollRef.current;
@@ -198,31 +227,39 @@ export function MultiTrackTimeline({
         });
       }
     };
-    const cleanup = () => {
+    const teardown = (flushPending: boolean) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       if (scrubRafRef.current !== null) {
         cancelAnimationFrame(scrubRafRef.current);
         scrubRafRef.current = null;
       }
-      if (pendingSeekRef.current !== null) {
+      if (flushPending && pendingSeekRef.current !== null) {
         const queued = pendingSeekRef.current;
         pendingSeekRef.current = null;
         onSeek(queued);
+      } else {
+        pendingSeekRef.current = null;
+      }
+      if (activeGestureCleanupRef.current === onCancel) {
+        activeGestureCleanupRef.current = null;
       }
     };
     const onUp = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
-      cleanup();
+      teardown(true);
     };
-    const onCancel = () => cleanup();
+    const onCancel = () => teardown(false);
+    activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
-  /* Clip drag move with rAF coalescing & snap to playhead & neighboring edges */
+  /* Clip drag move: GPU transform preview per frame, commit persistent state once on pointerup */
   const handleClipPointerDown = (
     e: PointerEvent<HTMLDivElement>,
     layer: CompositionLayer,
@@ -233,9 +270,11 @@ export function MultiTrackTimeline({
     onSelectLayer(layer);
     if (track?.locked || layer.locked) return;
 
+    activeGestureCleanupRef.current?.();
     const pointerId = e.pointerId;
     const startX = e.clientX;
     const origStart = layer.time.start;
+    const clipEl = e.currentTarget;
     const snapTargets = [0, t];
     for (const other of doc.layers) {
       if (other.id !== layer.id) {
@@ -243,34 +282,36 @@ export function MultiTrackTimeline({
       }
     }
 
-    const applyMove = (clientX: number) => {
-      let nextStart = Math.max(0, origStart + (clientX - startX) / pxPerSec);
-      let snapped: number | null = null;
-      const thresholdSec = 8 / pxPerSec;
-      for (const target of snapTargets) {
-        if (Math.abs(nextStart - target) < thresholdSec) {
-          nextStart = target;
-          snapped = target;
-          break;
-        }
-        if (Math.abs(nextStart + layer.time.duration - target) < thresholdSec) {
-          nextStart = Math.max(0, target - layer.time.duration);
-          snapped = target;
-          break;
-        }
-      }
-      setSnapSec(snapped);
-      onUpdateLayerTime(layer.id, {
-        start: Number(nextStart.toFixed(2)),
+    let latestPreview: ClipTransformPreview | null = null;
+    let lastSnap: number | null = null;
+    let hasMoved = false;
+    let lastClientX = e.clientX;
+
+    const applyMovePreview = (clientX: number) => {
+      if (!hasMoved && Math.abs(clientX - startX) < 1) return;
+      hasMoved = true;
+      const preview = computeClipDragPreview({
+        origStart,
         duration: layer.time.duration,
-        in: layer.time.in,
+        inTime: layer.time.in,
+        deltaX: clientX - startX,
+        pxPerSec,
+        snapTargets,
       });
+      latestPreview = preview;
+      clipEl.style.transformOrigin = 'left center';
+      clipEl.style.transform = formatClipPreviewTransform(preview.dxPx, preview.scaleX);
+      clipEl.classList.add('is-dragging');
+      if (preview.snapSec !== lastSnap) {
+        lastSnap = preview.snapSec;
+        setSnapSec(preview.snapSec);
+      }
     };
 
     const onMove = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
-      const clientX = ev.clientX;
-      pendingDragRef.current = () => applyMove(clientX);
+      lastClientX = ev.clientX;
+      pendingDragRef.current = () => applyMovePreview(lastClientX);
       if (dragRafRef.current === null) {
         dragRafRef.current = requestAnimationFrame(() => {
           dragRafRef.current = null;
@@ -279,29 +320,47 @@ export function MultiTrackTimeline({
         });
       }
     };
-    const cleanup = () => {
+
+    const teardown = (commit: boolean) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       if (dragRafRef.current !== null) {
         cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = null;
       }
-      pendingDragRef.current?.();
       pendingDragRef.current = null;
+      if (commit) {
+        applyMovePreview(lastClientX);
+      }
+      clipEl.style.transform = '';
+      clipEl.style.transformOrigin = '';
+      clipEl.classList.remove('is-dragging');
       setSnapSec(null);
+      if (commit && hasMoved && latestPreview) {
+        onUpdateLayerTime(layer.id, latestPreview.committedTime);
+      }
+      if (activeGestureCleanupRef.current === onCancel) {
+        activeGestureCleanupRef.current = null;
+      }
     };
+
     const onUp = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
-      cleanup();
+      lastClientX = ev.clientX;
+      teardown(true);
     };
-    const onCancel = () => cleanup();
+    const onCancel = () => teardown(false);
+
+    activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
-  /* Trim left or right edge (rAF-coalesced) */
+  /* Trim left or right edge: GPU transform preview per frame, commit persistent state once on pointerup */
   const handleTrimDown = (
     e: PointerEvent<HTMLDivElement>,
     layer: CompositionLayer,
@@ -311,34 +370,42 @@ export function MultiTrackTimeline({
     e.stopPropagation();
     e.preventDefault();
     if (track?.locked || layer.locked) return;
+
+    activeGestureCleanupRef.current?.();
     const pointerId = e.pointerId;
     const startX = e.clientX;
     const origStart = layer.time.start;
     const origDur = layer.time.duration;
     const origIn = layer.time.in ?? 0;
+    const clipEl = clipRefs.current.get(layer.id) ?? (e.currentTarget.parentElement as HTMLDivElement | null);
 
-    const applyTrim = (clientX: number) => {
-      const dt = (clientX - startX) / pxPerSec;
-      if (side === 'right') {
-        onUpdateLayerTime(layer.id, {
-          start: origStart,
-          duration: Number(Math.max(0.3, origDur + dt).toFixed(2)),
-          in: origIn,
-        });
-      } else {
-        const clampedDt = Math.max(-origStart, Math.min(origDur - 0.3, dt));
-        onUpdateLayerTime(layer.id, {
-          start: Number((origStart + clampedDt).toFixed(2)),
-          duration: Number((origDur - clampedDt).toFixed(2)),
-          in: Number(Math.max(0, origIn + clampedDt).toFixed(2)),
-        });
+    let latestPreview: ClipTransformPreview | null = null;
+    let hasMoved = false;
+    let lastClientX = e.clientX;
+
+    const applyTrimPreview = (clientX: number) => {
+      if (!hasMoved && Math.abs(clientX - startX) < 1) return;
+      hasMoved = true;
+      const preview = computeClipTrimPreview({
+        side,
+        origStart,
+        origDuration: origDur,
+        origIn,
+        deltaX: clientX - startX,
+        pxPerSec,
+      });
+      latestPreview = preview;
+      if (clipEl) {
+        clipEl.style.transformOrigin = 'left center';
+        clipEl.style.transform = formatClipPreviewTransform(preview.dxPx, preview.scaleX);
+        clipEl.classList.add('is-dragging');
       }
     };
 
     const onMove = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
-      const clientX = ev.clientX;
-      pendingDragRef.current = () => applyTrim(clientX);
+      lastClientX = ev.clientX;
+      pendingDragRef.current = () => applyTrimPreview(lastClientX);
       if (dragRafRef.current === null) {
         dragRafRef.current = requestAnimationFrame(() => {
           dragRafRef.current = null;
@@ -347,25 +414,45 @@ export function MultiTrackTimeline({
         });
       }
     };
-    const cleanup = () => {
+
+    const teardown = (commit: boolean) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
       if (dragRafRef.current !== null) {
         cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = null;
       }
-      pendingDragRef.current?.();
       pendingDragRef.current = null;
+      if (commit) {
+        applyTrimPreview(lastClientX);
+      }
+      if (clipEl) {
+        clipEl.style.transform = '';
+        clipEl.style.transformOrigin = '';
+        clipEl.classList.remove('is-dragging');
+      }
+      if (commit && hasMoved && latestPreview) {
+        onUpdateLayerTime(layer.id, latestPreview.committedTime);
+      }
+      if (activeGestureCleanupRef.current === onCancel) {
+        activeGestureCleanupRef.current = null;
+      }
     };
+
     const onUp = (ev: globalThis.PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
-      cleanup();
+      lastClientX = ev.clientX;
+      teardown(true);
     };
-    const onCancel = () => cleanup();
+    const onCancel = () => teardown(false);
+
+    activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handleTrackDrop = (e: DragEvent<HTMLDivElement>, trackId: string) => {
@@ -599,6 +686,10 @@ export function MultiTrackTimeline({
                     return (
                       <div
                         key={layer.id}
+                        ref={(el) => {
+                          if (el) clipRefs.current.set(layer.id, el);
+                          else clipRefs.current.delete(layer.id);
+                        }}
                         className={`vw-dir-clip${kindClass}${isSel ? ' is-sel' : ''}`}
                         style={{ left, width }}
                         title={`${layer.name} (${layer.time.start.toFixed(1)}s - ${(layer.time.start + layer.time.duration).toFixed(1)}s)`}
@@ -705,11 +796,17 @@ export function MultiTrackTimeline({
 
             {/* Snap Alignment Guide */}
             {snapSec !== null && (
-              <div className="vw-dir-snap" style={{ left: snapSec * pxPerSec + RULER_LEAD_IN }} />
+              <div
+                className="vw-dir-snap"
+                style={{ transform: computePlayheadTransform(snapSec, pxPerSec, RULER_LEAD_IN) }}
+              />
             )}
 
             {/* Signal Vermilion Playhead Needle */}
-            <div className="vw-dir-ph" style={{ left: t * pxPerSec + RULER_LEAD_IN }} />
+            <div
+              className="vw-dir-ph"
+              style={{ transform: computePlayheadTransform(t, pxPerSec, RULER_LEAD_IN) }}
+            />
           </div>
         </div>
       </div>

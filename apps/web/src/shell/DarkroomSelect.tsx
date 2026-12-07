@@ -7,7 +7,14 @@ import {
   useEscapeLayer,
   useOptionalShellNavigation,
 } from '../app/contexts/ShellNavigationContext.tsx';
+import {
+  resolveHighlightedOptionIndex,
+  type ResolveHighlightedOptionParams,
+} from './darkroomSelectHighlight.ts';
 import { ChevronIcon } from './Icons.tsx';
+import { restoreFocusIfScoped } from './popoverFocus.ts';
+
+export { resolveHighlightedOptionIndex, type ResolveHighlightedOptionParams };
 
 export interface DarkroomSelectOption {
   value: string;
@@ -36,26 +43,81 @@ export function DarkroomSelect({
 }: DarkroomSelectProps) {
   const [open, setOpen] = useState(false);
   const [focusIdx, setFocusIdx] = useState(0);
+  const wasOpenRef = useRef(false);
+  const focusIdxRef = useRef(0);
+  const highlightedValueRef = useRef<string | null>(null);
+  const optionsRef = useRef(options);
+  const valueRef = useRef(value);
+  optionsRef.current = options;
+  valueRef.current = value;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listId = useId();
   const active = options.find((opt) => opt.value === value);
   const hasShellNav = Boolean(useOptionalShellNavigation());
 
-  useEscapeLayer(2, open, () => {
+  optionRefs.current.length = options.length;
+
+  const closeAndRestoreFocus = () => {
+    restoreFocusIfScoped({
+      trigger: btnRef.current,
+      popover: menuRef.current,
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+    });
     setOpen(false);
-    btnRef.current?.focus();
+  };
+
+  useEscapeLayer(2, open, () => {
+    closeAndRestoreFocus();
     return true;
   });
 
   useEffect(() => {
-    if (!open) return;
-    const selectedIdx = Math.max(0, options.findIndex((opt) => opt.value === value));
-    setFocusIdx(selectedIdx);
-    const raf = requestAnimationFrame(() => {
-      optionRefs.current[selectedIdx]?.focus();
+    if (!open) {
+      wasOpenRef.current = false;
+      highlightedValueRef.current = null;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    const next = resolveHighlightedOptionIndex({
+      wasOpen: false,
+      isOpen: true,
+      options: optionsRef.current,
+      selectedValue: valueRef.current,
+      highlightedValue: null,
+      prevIndex: focusIdxRef.current,
     });
+    highlightedValueRef.current = next.highlightedValue;
+    focusIdxRef.current = next.index;
+    setFocusIdx(next.index);
+    const raf = requestAnimationFrame(() => {
+      optionRefs.current[next.index]?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !wasOpenRef.current) return;
+    const next = resolveHighlightedOptionIndex({
+      wasOpen: true,
+      isOpen: true,
+      options,
+      selectedValue: valueRef.current,
+      highlightedValue: highlightedValueRef.current,
+      prevIndex: focusIdxRef.current,
+    });
+    highlightedValueRef.current = next.highlightedValue;
+    if (next.index !== focusIdxRef.current) {
+      focusIdxRef.current = next.index;
+      setFocusIdx(next.index);
+    }
+  }, [open, options]);
+
+  useEffect(() => {
+    if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -65,22 +127,22 @@ export function DarkroomSelect({
       if (!hasShellNav && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setOpen(false);
-        btnRef.current?.focus();
+        closeAndRestoreFocus();
       }
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     return () => {
-      cancelAnimationFrame(raf);
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [hasShellNav, open, options, value]);
+  }, [hasShellNav, open]);
 
   const moveFocus = (nextIdx: number) => {
     if (options.length === 0) return;
     const clamped = (nextIdx + options.length) % options.length;
+    highlightedValueRef.current = options[clamped]?.value ?? null;
+    focusIdxRef.current = clamped;
     setFocusIdx(clamped);
     optionRefs.current[clamped]?.focus();
   };
@@ -88,8 +150,7 @@ export function DarkroomSelect({
   const commitOption = (opt: DarkroomSelectOption | undefined) => {
     if (!opt) return;
     onChange(opt.value);
-    setOpen(false);
-    btnRef.current?.focus();
+    closeAndRestoreFocus();
   };
 
   return (
@@ -116,6 +177,7 @@ export function DarkroomSelect({
       </button>
       {open && (
         <div
+          ref={menuRef}
           className="dk-select-menu"
           id={listId}
           role="listbox"
@@ -139,8 +201,7 @@ export function DarkroomSelect({
             } else if (e.key === 'Escape') {
               e.preventDefault();
               e.stopPropagation();
-              setOpen(false);
-              btnRef.current?.focus();
+              closeAndRestoreFocus();
             } else if (e.key === 'Tab') {
               setOpen(false);
             }

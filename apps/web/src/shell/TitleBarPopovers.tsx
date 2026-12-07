@@ -5,7 +5,7 @@
  * 2. `AgyLensTitleCapsule`: Top-right floating `agy-lens` micro-capsule (`tok/s · ctx% · $`)
  *    expanding downward into the 4-tab floating popover (`实时 | 成本与额度 | 额度 | 历史与清理`).
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import type {
   WorkspaceOverviewSummary,
@@ -14,6 +14,7 @@ import { useWorkbench } from '../app/WorkbenchContext.tsx';
 import type { RightTabId } from '../contracts/os.ts';
 import { t } from '../lib/i18n.ts';
 import { ChevronIcon, CloseIcon, RefreshIcon, TelemetryIcon } from './Icons.tsx';
+import { restoreFocusIfScoped, syncInertState } from './popoverFocus.ts';
 import { HistoryPane } from './right-rail/history/HistoryPane.tsx';
 import { LivePane } from './right-rail/LivePane.tsx';
 import { OverviewPane } from './right-rail/OverviewPane.tsx';
@@ -87,6 +88,7 @@ export function OverviewTitleTrigger({
   const wb = useWorkbench();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const dialogId = useId();
   const presence = usePopoverPresence(wb.overviewPopoverOpen, 150);
 
@@ -101,9 +103,18 @@ export function OverviewTitleTrigger({
   );
   const activeCount = activity.taskCount + activity.subagentsCount;
 
+  useLayoutEffect(() => {
+    syncInertState(popoverRef.current, presence.rendered && presence.state === 'closing');
+  }, [presence.rendered, presence.state]);
+
   const closeAndRestoreFocus = useCallback(() => {
+    restoreFocusIfScoped({
+      trigger: triggerRef.current,
+      popover: popoverRef.current,
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+      competingUiOpen: wb.paletteOpen || wb.lensPopoverOpen,
+    });
     wb.setOverviewPopoverOpen(false);
-    requestAnimationFrame(() => triggerRef.current?.focus());
   }, [wb]);
 
   useEscapeLayer(2, wb.overviewPopoverOpen, () => {
@@ -122,7 +133,7 @@ export function OverviewTitleTrigger({
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [wb, wb.overviewPopoverOpen]);
 
-  if (!activity.hasContent && !wb.overviewPopoverOpen) return null;
+  if (!activity.hasContent && !wb.overviewPopoverOpen && !presence.rendered) return null;
 
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
@@ -153,6 +164,7 @@ export function OverviewTitleTrigger({
 
       {presence.rendered && (
         <div
+          ref={popoverRef}
           id={dialogId}
           className="tb-popover-card is-overview"
           data-state={presence.state}
@@ -267,9 +279,14 @@ export function AgyLensTitleCapsule() {
   const wb = useWorkbench();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const lensDialogId = useId();
   const isTauriMode = wb.bridge.mode === 'tauri';
   const presence = usePopoverPresence(wb.lensPopoverOpen, 150);
+
+  useLayoutEffect(() => {
+    syncInertState(popoverRef.current, presence.rendered && presence.state === 'closing');
+  }, [presence.rendered, presence.state]);
 
   const ov = wb.derived.overviewMetrics;
   const ctxPct =
@@ -281,9 +298,18 @@ export function AgyLensTitleCapsule() {
       ? wb.rtab
       : 'overview';
 
-  useEscapeLayer(2, wb.lensPopoverOpen, () => {
+  const closeAndRestoreFocus = useCallback(() => {
+    restoreFocusIfScoped({
+      trigger: triggerRef.current,
+      popover: popoverRef.current,
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+      competingUiOpen: wb.paletteOpen || wb.overviewPopoverOpen,
+    });
     wb.setLensPopoverOpen(false);
-    requestAnimationFrame(() => triggerRef.current?.focus());
+  }, [wb]);
+
+  useEscapeLayer(2, wb.lensPopoverOpen, () => {
+    closeAndRestoreFocus();
     return true;
   });
 
@@ -323,6 +349,7 @@ export function AgyLensTitleCapsule() {
 
       {presence.rendered && (
         <div
+          ref={popoverRef}
           id={lensDialogId}
           className="tb-popover-card is-lens"
           data-state={presence.state}

@@ -24,13 +24,7 @@ export function ActivityLogBar({ lines, onClear }: ActivityLogBarProps) {
           aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
         >
-          <span
-            style={{
-              display: 'inline-flex',
-              transform: expanded ? 'rotate(90deg)' : 'none',
-              transition: 'transform .15s var(--ease)',
-            }}
-          >
+          <span className={`activity-bar-chev${expanded ? ' is-expanded' : ''}`}>
             <ChevronIcon className="chev" size={11} />
           </span>
           <span style={{ flex: 'none' }}>事件流 · {lines.length}</span>

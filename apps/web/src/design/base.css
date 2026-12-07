@@ -32,11 +32,6 @@ button {
   background: transparent;
   border: 0;
   padding: 0;
-  transition:
-    color var(--dur-fast) var(--ease),
-    background-color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease),
-    transform var(--dur-fast) var(--ease);
 }
 svg {
   flex: none;
@@ -173,6 +168,20 @@ h3 {
 }
 .btn-cta-final:hover:not(:disabled) {
   background: var(--cta-final-bg-h);
+}
+.btn-cta-final,
+.btn-ink,
+.btn-accent-xs,
+.btn-inst,
+.btn-xs,
+.btn-ghost,
+.quiet-btn,
+.btn-danger,
+.pill,
+.seg-btn,
+.icon-btn,
+.hit-24 {
+  transition: transform var(--dur-fast) var(--ease);
 }
 .btn-cta-final:active:not(:disabled),
 .btn-ink:active:not(:disabled),
@@ -541,13 +550,35 @@ details.worked-block[open]::details-content {
   body {
     scroll-behavior: auto;
   }
-  button {
-    transition:
-      color var(--dur-fast) linear,
-      background-color var(--dur-fast) linear,
-      border-color var(--dur-fast) linear;
+  .btn-cta-final,
+  .btn-ink,
+  .btn-accent-xs,
+  .btn-inst,
+  .btn-xs,
+  .btn-ghost,
+  .quiet-btn,
+  .btn-danger,
+  .pill,
+  .seg-btn,
+  .icon-btn,
+  .hit-24 {
+    transition: none;
   }
-  .btn-cta-final:active:not(:disabled),
+  .btn-cta-final,
+.btn-ink,
+.btn-accent-xs,
+.btn-inst,
+.btn-xs,
+.btn-ghost,
+.quiet-btn,
+.btn-danger,
+.pill,
+.seg-btn,
+.icon-btn,
+.hit-24 {
+  transition: transform var(--dur-fast) var(--ease);
+}
+.btn-cta-final:active:not(:disabled),
   .btn-ink:active:not(:disabled),
   .btn-accent-xs:active:not(:disabled),
   .btn-inst:active:not(:disabled),

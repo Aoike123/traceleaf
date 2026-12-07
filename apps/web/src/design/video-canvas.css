@@ -269,11 +269,7 @@
   font-weight: var(--vw-fw-strong);
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background-color var(--vw-dur-fast) var(--vw-ease),
-    border-color var(--vw-dur-fast) var(--vw-ease),
-    color var(--vw-dur-fast) var(--vw-ease),
-    transform var(--vw-dur-fast) var(--vw-ease);
+  transition: transform var(--vw-dur-fast) var(--vw-ease);
 }
 
 .vw-btn:hover:not(:disabled) {
@@ -540,7 +536,17 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 4px 6px 12px;
+}
+
+.vw-tree-chev {
+  display: inline-flex;
+  transition: transform var(--vw-dur-fast) var(--vw-ease);
+}
+
+.vw-tree-chev.is-open {
+  transform: rotate(90deg);
 }
 
 .vw-tree-group-head {
@@ -736,7 +742,6 @@
   stroke: var(--vw-text-3);
   stroke-width: 1.5;
   pointer-events: none;
-  transition: stroke var(--vw-dur-fast) var(--vw-ease);
 }
 
 .vw-edge[data-kind='derive'] {
@@ -962,9 +967,7 @@
   background: var(--vw-panel);
   border: 1.5px solid var(--vw-line);
   z-index: -1;
-  transition:
-    background-color var(--vw-dur-fast) var(--vw-ease),
-    border-color var(--vw-dur-fast) var(--vw-ease);
+  transition: border-color var(--vw-dur-fast) var(--vw-ease);
 }
 
 .vw-port:hover,
@@ -1215,6 +1218,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .vw-btn,
+  .vw-tree-chev,
+  .vw-node,
+  .vw-port::after,
+  .vw-input {
+    transition: none;
+  }
   .vw-btn:active:not(:disabled),
   .vw-iconbtn:active:not(:disabled),
   .vw-glabel:active {

@@ -60,6 +60,7 @@ import {
   PlusIcon,
   SendArrowIcon,
 } from './Icons.tsx';
+import { restoreFocusIfScoped, syncInertState } from './popoverFocus.ts';
 
 export interface ComposerQueueItem {
   id: string;
@@ -287,14 +288,27 @@ export function Composer({
     return () => window.clearTimeout(timer);
   }, [openPopover, renderedPopover]);
 
+  useLayoutEffect(() => {
+    syncInertState(popoverRef.current, renderedPopover !== null && closingPopover !== null);
+  }, [closingPopover, renderedPopover]);
+
+  const closePopoverScoped = useCallback(
+    (closingId: QuickPopoverId) => {
+      if (closingId !== null) {
+        restoreFocusIfScoped({
+          trigger: getAnchorButton(closingId),
+          popover: popoverRef.current,
+          activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+          competingUiOpen: Boolean(wb?.paletteOpen || wb?.overviewPopoverOpen || wb?.lensPopoverOpen),
+        });
+      }
+      setOpenPopover(null);
+    },
+    [getAnchorButton, wb?.lensPopoverOpen, wb?.overviewPopoverOpen, wb?.paletteOpen],
+  );
+
   useEscapeLayer(2, openPopover !== null, () => {
-    const active = openPopover;
-    setOpenPopover(null);
-    requestAnimationFrame(() => {
-      if (active === 'hub') hubBtnRef.current?.focus();
-      else if (active === 'track') trackBtnRef.current?.focus();
-      else if (active === 'effort') effortBtnRef.current?.focus();
-    });
+    closePopoverScoped(openPopover);
     return true;
   });
 
@@ -670,6 +684,7 @@ export function Composer({
           ref={popoverRef}
           id={hubPopoverId}
           className="composer-popover is-portaled"
+          data-placement={popoverPos?.placement ?? 'above'}
           data-state={closingPopover === 'hub' ? 'closing' : 'open'}
           aria-hidden={closingPopover === 'hub' ? true : undefined}
           role="dialog"
@@ -703,7 +718,7 @@ export function Composer({
                   className="btn-ghost is-compact composer-revert-btn"
                   onClick={() => {
                     void handleRevertComboHub().then((ok) => {
-                      if (ok) setOpenPopover(null);
+                      if (ok) closePopoverScoped('hub');
                     });
                   }}
                 >
@@ -749,7 +764,7 @@ export function Composer({
                     className={`composer-popover-item ${selected ? 'is-active' : ''}`}
                     onClick={() => {
                       void handleSelectComboHub(hub.id).then((ok) => {
-                        if (ok) setOpenPopover(null);
+                        if (ok) closePopoverScoped('hub');
                       });
                     }}
                   >
@@ -826,6 +841,7 @@ export function Composer({
           ref={popoverRef}
           id={trackPopoverId}
           className="composer-popover is-portaled"
+          data-placement={popoverPos?.placement ?? 'above'}
           data-state={closingPopover === 'track' ? 'closing' : 'open'}
           aria-hidden={closingPopover === 'track' ? true : undefined}
           role="dialog"
@@ -862,7 +878,7 @@ export function Composer({
                   className="btn-ghost is-compact composer-revert-btn"
                   onClick={() => {
                     void handleRevertTrackMode().then((ok) => {
-                      if (ok) setOpenPopover(null);
+                      if (ok) closePopoverScoped('track');
                     });
                   }}
                 >
@@ -909,7 +925,7 @@ export function Composer({
                   className={`composer-popover-item ${effectiveModelLabel === m ? 'is-active' : ''}`}
                   onClick={() => {
                     void handleSwitchTrackMode(activeMode, m).then((ok) => {
-                      if (ok) setOpenPopover(null);
+                      if (ok) closePopoverScoped('track');
                     });
                   }}
                 >
@@ -929,6 +945,7 @@ export function Composer({
           ref={popoverRef}
           id={effortPopoverId}
           className="composer-popover is-portaled"
+          data-placement={popoverPos?.placement ?? 'above'}
           data-state={closingPopover === 'effort' ? 'closing' : 'open'}
           aria-hidden={closingPopover === 'effort' ? true : undefined}
           role="dialog"
@@ -965,7 +982,7 @@ export function Composer({
                   className="btn-ghost is-compact composer-revert-btn"
                   onClick={() => {
                     void handleRevertEffort().then((ok) => {
-                      if (ok) setOpenPopover(null);
+                      if (ok) closePopoverScoped('effort');
                     });
                   }}
                 >

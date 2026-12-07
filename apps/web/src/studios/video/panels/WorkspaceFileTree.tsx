@@ -447,13 +447,7 @@ export function WorkspaceFileTree({
                 >
                   {entry.dir ? (
                     <>
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          transform: dirClosed ? 'none' : 'rotate(90deg)',
-                          transition: 'transform 130ms var(--vw-ease)',
-                        }}
-                      >
+                      <span className={`vw-tree-chev${dirClosed ? '' : ' is-open'}`}>
                         <ChevronIcon size={10} />
                       </span>
                       <FolderIcon size={12} />

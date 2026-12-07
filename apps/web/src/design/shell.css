@@ -197,9 +197,7 @@
   box-shadow: var(--rim-top);
   text-align: left;
   margin-bottom: 4px;
-  transition:
-    background-color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease);
+  transition: border-color var(--dur-fast) var(--ease);
 }
 .left-emp-card:hover {
   background: var(--surface-raise);
@@ -218,10 +216,7 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  transition:
-    background-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease);
+  transition: border-color var(--dur-fast) var(--ease);
 }
 .left-compact-tree-btn:hover {
   background: var(--surface-raise);
@@ -922,10 +917,7 @@ details[open] > summary .chev {
   font-size: 11px;
   color: var(--dim);
   flex: none;
-  transition:
-    background-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease);
+  transition: border-color var(--dur-fast) var(--ease);
 }
 .composer-revert-btn:hover:not(:disabled) {
   background: var(--raise);
@@ -999,6 +991,10 @@ details[open] > summary .chev {
     opacity: 0;
     transform: translateY(4px) scale(0.985);
   }
+  .composer-popover.is-portaled[data-placement='below'] {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
 }
 .composer-popover[data-state='closing'] {
   opacity: 0;
@@ -1007,6 +1003,9 @@ details[open] > summary .chev {
   transition:
     opacity var(--dur-fast) var(--ease),
     transform var(--dur-fast) var(--ease);
+}
+.composer-popover.is-portaled[data-placement='below'][data-state='closing'] {
+  transform: translateY(-4px) scale(0.985);
 }
 .composer-popover-head {
   display: flex;
@@ -1021,6 +1020,7 @@ details[open] > summary .chev {
   gap: 2px;
   max-height: 180px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 .composer-popover-item {
   display: flex;
@@ -1188,12 +1188,20 @@ details[open] > summary .chev {
 .activity-bar-toggle:hover {
   color: var(--fg);
 }
+.activity-bar-chev {
+  display: inline-flex;
+  transition: transform var(--dur-fast) var(--ease);
+}
+.activity-bar-chev.is-expanded {
+  transform: rotate(90deg);
+}
 .activity-bar-list {
   max-width: calc(var(--center-max) + 40px);
   margin: 0 auto;
   padding: 2px 20px 8px;
   max-height: 110px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1211,12 +1219,6 @@ details[open] > summary .chev {
   justify-content: center;
   padding-top: min(14vh, 110px);
   opacity: 1;
-  transition: opacity var(--dur-out) var(--ease);
-}
-@starting-style {
-  .cmd-palette-backdrop {
-    opacity: 0;
-  }
 }
 .cmd-palette {
   width: min(560px, calc(100vw - 32px));
@@ -1229,16 +1231,7 @@ details[open] > summary .chev {
   flex-direction: column;
   transform-origin: top center;
   opacity: 1;
-  transform: translateY(0) scale(1);
-  transition:
-    opacity var(--dur-out) var(--ease),
-    transform var(--dur-out) var(--ease);
-}
-@starting-style {
-  .cmd-palette {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.99);
-  }
+  transform: none;
 }
 .cmd-palette-search,
 .cmd-palette-head {
@@ -1270,6 +1263,7 @@ details[open] > summary .chev {
 .cmd-palette-list {
   max-height: 360px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -1352,10 +1346,17 @@ details[open] > summary .chev {
   .tb-popover-card[data-state='closing'],
   .composer-popover,
   .composer-popover[data-state='closing'],
-  .composer-queue-add,
-  .cmd-palette-backdrop,
-  .cmd-palette {
+  .composer-queue-add {
     transition: opacity 80ms linear;
+    transform: none;
+  }
+  .cmd-palette-backdrop,
+  .cmd-palette,
+  .activity-bar-chev,
+  .left-emp-card,
+  .left-compact-tree-btn,
+  .composer-revert-btn {
+    transition: none;
     transform: none;
   }
   .tb-chip.is-clickable:active:not(:disabled),

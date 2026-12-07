@@ -3,7 +3,7 @@
  * across top-left plugins, departments/employees, video projects, git worktrees,
  * and workbench actions.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import {
@@ -40,18 +40,25 @@ export function CommandPalette() {
     return true;
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (nav.paletteOpen) {
       wasOpenRef.current = true;
       prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery('');
       setCursor(0);
-      requestAnimationFrame(() => inputRef.current?.focus());
+      inputRef.current?.focus();
     } else if (wasOpenRef.current) {
       wasOpenRef.current = false;
       const target = prevFocusRef.current;
       prevFocusRef.current = null;
-      if (target && target.isConnected) target.focus();
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      const focusOwnedByPalette =
+        active === null ||
+        active.tagName === 'BODY' ||
+        Boolean(paletteRef.current && paletteRef.current.contains(active));
+      if (focusOwnedByPalette && target && target.isConnected) {
+        target.focus();
+      }
     }
   }, [nav.paletteOpen]);
 

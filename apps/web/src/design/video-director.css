@@ -198,9 +198,7 @@
   justify-content: center;
   transition:
     transform var(--vw-dur-fast) var(--vw-ease),
-    background-color var(--vw-dur-fast) var(--vw-ease),
-    border-color var(--vw-dur-fast) var(--vw-ease),
-    color var(--vw-dur-fast) var(--vw-ease);
+    border-color var(--vw-dur-fast) var(--vw-ease);
 }
 .vw-dir-tp-primary:active:not(:disabled) {
   transform: scale(0.985);
@@ -234,7 +232,6 @@
   height: 6px;
   cursor: ns-resize;
   z-index: var(--vw-z-canvas-ui);
-  transition: background-color var(--vw-dur-fast) var(--vw-ease);
 }
 .vw-dir-tlresize::before {
   content: '';
@@ -270,6 +267,7 @@
   background: var(--vw-panel);
   border-right: 1px solid var(--vw-line);
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .vw-dir-corner {
@@ -317,6 +315,7 @@
   flex: 1 1 auto;
   min-width: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   position: relative;
 }
 
@@ -388,9 +387,12 @@
   padding: 0 8px;
   cursor: grab;
   user-select: none;
-  transition:
-    border-color var(--vw-dur-fast) var(--vw-ease),
-    background-color var(--vw-dur-fast) var(--vw-ease);
+  transition: border-color var(--vw-dur-fast) var(--vw-ease);
+}
+.vw-dir-clip.is-dragging {
+  cursor: grabbing;
+  will-change: transform;
+  z-index: 4;
 }
 
 .vw-dir-clip.is-sel {
@@ -429,10 +431,12 @@
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 1.5px;
   background: var(--vw-guide);
   z-index: var(--vw-z-canvas-ui);
   pointer-events: none;
+  will-change: transform;
 }
 
 .vw-dir-ph::before {
@@ -452,15 +456,18 @@
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 1px;
   background: var(--vw-guide);
   z-index: var(--vw-z-canvas-ui);
   pointer-events: none;
+  will-change: transform;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .vw-dir-jog-head,
-  .vw-dir-tp-primary:active:not(:disabled) {
+  .vw-dir-tp-primary,
+  .vw-dir-clip {
     transition: none;
   }
   .vw-dir-jog:hover .vw-dir-jog-head {
