@@ -1,5 +1,6 @@
 use crate::{http::HttpClient, types::*};
 use async_trait::async_trait;
+use std::sync::{Arc, OnceLock};
 
 pub mod ark;
 pub mod custom;
@@ -16,8 +17,8 @@ use media::*;
 
 #[async_trait]
 pub trait MediaDriver: Send + Sync {
-    fn descriptor(&self) -> &'static DriverDescriptor;
-    fn default_base_url(&self, operation: Operation) -> &'static str;
+    fn descriptor(&self) -> &DriverDescriptor;
+    fn default_base_url(&self, operation: Operation) -> &str;
 
     /// Performs at most one generation submission. Queued results can be persisted.
     async fn submit(
@@ -74,25 +75,103 @@ static BUILTIN_DRIVERS: [&'static dyn MediaDriver; 8] = [
     &minimax::MiniMax,
 ];
 
-/// Read-only registry over the built-in drivers.
+struct BuiltinDriverRef(&'static dyn MediaDriver);
+
+#[async_trait]
+impl MediaDriver for BuiltinDriverRef {
+    fn descriptor(&self) -> &DriverDescriptor {
+        self.0.descriptor()
+    }
+
+    fn default_base_url(&self, operation: Operation) -> &str {
+        self.0.default_base_url(operation)
+    }
+
+    async fn submit(
+        &self,
+        http: &HttpClient,
+        request: &MediaDriverRequest,
+    ) -> Result<MediaDriverResult, DriverError> {
+        self.0.submit(http, request).await
+    }
+
+    async fn poll(
+        &self,
+        http: &HttpClient,
+        job: &RemoteJob,
+    ) -> Result<MediaDriverResult, DriverError> {
+        self.0.poll(http, job).await
+    }
+
+    async fn wait(
+        &self,
+        http: &HttpClient,
+        job: &RemoteJob,
+    ) -> Result<MediaDriverResult, DriverError> {
+        self.0.wait(http, job).await
+    }
+
+    async fn execute(
+        &self,
+        http: &HttpClient,
+        request: &MediaDriverRequest,
+    ) -> Result<MediaDriverResult, DriverError> {
+        self.0.execute(http, request).await
+    }
+}
+
+/// Extensible registry of media protocol drivers.
+#[derive(Clone, Default)]
 pub struct MediaDriverRegistry {
-    drivers: &'static [&'static dyn MediaDriver; 8],
+    drivers: Vec<Arc<dyn MediaDriver>>,
 }
 
 impl MediaDriverRegistry {
-    pub const fn new(drivers: &'static [&'static dyn MediaDriver; 8]) -> Self {
-        Self { drivers }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn drivers(&self) -> &'static [&'static dyn MediaDriver] {
-        self.drivers
+    pub fn with_builtins() -> Self {
+        let mut registry = Self::new();
+        for driver in BUILTIN_DRIVERS {
+            registry.register(Arc::new(BuiltinDriverRef(driver)));
+        }
+        registry
     }
 
-    pub fn get(&self, id: &str) -> Option<&'static dyn MediaDriver> {
+    pub fn from_drivers(drivers: impl IntoIterator<Item = Arc<dyn MediaDriver>>) -> Self {
+        let mut registry = Self::new();
+        for driver in drivers {
+            registry.register(driver);
+        }
+        registry
+    }
+
+    pub fn register(&mut self, driver: Arc<dyn MediaDriver>) {
+        let id = driver.descriptor().id.clone();
+        if let Some(existing) = self.drivers.iter_mut().find(|d| d.descriptor().id == id) {
+            *existing = driver;
+        } else {
+            self.drivers.push(driver);
+        }
+    }
+
+    pub fn drivers(&self) -> &[Arc<dyn MediaDriver>] {
+        &self.drivers
+    }
+
+    pub fn get(&self, id: &str) -> Option<&dyn MediaDriver> {
         self.drivers
             .iter()
-            .copied()
             .find(|driver| driver.descriptor().id == id)
+            .map(Arc::as_ref)
+    }
+
+    pub fn get_arc(&self, id: &str) -> Option<Arc<dyn MediaDriver>> {
+        self.drivers
+            .iter()
+            .find(|driver| driver.descriptor().id == id)
+            .cloned()
     }
 
     pub fn descriptors(&self) -> Vec<DriverDescriptor> {
@@ -103,11 +182,11 @@ impl MediaDriverRegistry {
     }
 }
 
-static REGISTRY: MediaDriverRegistry = MediaDriverRegistry::new(&BUILTIN_DRIVERS);
+static REGISTRY: OnceLock<MediaDriverRegistry> = OnceLock::new();
 
 /// The process-wide registry of built-in media protocol drivers.
 pub fn registry() -> &'static MediaDriverRegistry {
-    &REGISTRY
+    REGISTRY.get_or_init(MediaDriverRegistry::with_builtins)
 }
 
 /// The registered default drivers.
@@ -116,7 +195,10 @@ pub fn builtin_drivers() -> [&'static dyn MediaDriver; 8] {
 }
 
 pub fn driver_by_id(id: &str) -> Option<&'static dyn MediaDriver> {
-    registry().get(id)
+    BUILTIN_DRIVERS
+        .iter()
+        .copied()
+        .find(|driver| driver.descriptor().id == id)
 }
 
 pub fn list_driver_descriptors() -> Vec<DriverDescriptor> {

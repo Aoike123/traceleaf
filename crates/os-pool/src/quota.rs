@@ -329,6 +329,12 @@ impl QuotaGuardRegistry {
         self.get(primary_pool_id).map(|guard| guard.select())
     }
 
+    /// Returns whether `primary_pool_id` is currently marked exhausted at `now_ms`.
+    pub fn is_exhausted_at(&self, primary_pool_id: &str, now_ms: i64) -> bool {
+        self.get(primary_pool_id)
+            .is_some_and(|guard| guard.is_exhausted_at(now_ms))
+    }
+
     pub fn mark_exhausted(
         &self,
         primary_pool_id: &str,

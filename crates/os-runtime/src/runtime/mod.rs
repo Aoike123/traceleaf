@@ -260,6 +260,14 @@ impl AgentRuntime for AgentRuntimeImpl {
             .await
             .map_err(error)
     }
+
+    async fn sync_cached_track(&self, tid: &str, next: ExecutionTrack) -> Result<(), RuntimeError> {
+        if let Some(cached) = self.cached_thread(tid) {
+            let mut t = cached.lock().await;
+            t.spec.track = next;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +509,7 @@ mod tests {
                     reasoning_effort: None,
                 },
                 parent_thread_id: None,
+                employee_id: None,
             })
             .await
             .unwrap();

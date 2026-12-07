@@ -94,6 +94,7 @@ async fn attention_queue_list_and_resolve_roundtrip() {
                 model: "gpt-5.4".to_string(),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -190,6 +191,7 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
                 model: "gpt-5.4".to_string(),
                 reasoning_effort: Some("high".to_string()),
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -266,6 +268,7 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
                 model: "gpt-5.4".to_string(),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -367,6 +370,7 @@ fn spec(ws: &str, studio: &str) -> CreateThreadSpec {
         studio_id: studio.into(),
         role_id: "director".into(),
         title: "Review".into(),
+        employee_id: None,
         parent_thread_id: None,
         track: ExecutionTrack::Native {
             pool_id: "pool_api".into(),

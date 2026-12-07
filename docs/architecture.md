@@ -25,7 +25,7 @@
 ```mermaid
 flowchart TD
   CORE["os-core<br/>(ID / 错误 / FileCredentialVault / 脱敏 DFA / process 树)"]
-  DB["os-db<br/>(rusqlite WAL / 0001..0005 迁移 / DAO / org)"]
+  DB["os-db<br/>(rusqlite WAL / 0001..0006 迁移 / DAO / org)"]
   POOL["os-pool<br/>(router + pool_db / 5 策略 / QuotaGuard / ambiguous 闭锁)"]
   TEL["os-telemetry<br/>(context / pricing / LOOCV calibration / CycleDrill / store)"]
   GOV["os-governance<br/>(活计划 / gates / SOP diff / ResourceLease / attention)"]
@@ -45,13 +45,9 @@ flowchart TD
   DB --> TEL
   CORE --> GOV
   DB --> GOV
-  POOL --> GOV
   CORE --> SCHED
   DB --> SCHED
   GOV --> SCHED
-  TEL --> SCHED
-  CORE --> SDK
-  GOV --> SDK
   CORE --> RT
   DB --> RT
   POOL --> RT
@@ -62,9 +58,7 @@ flowchart TD
   GOV --> CODE
   CORE --> CODE
   CORE --> VIDEOCORE
-  POOL --> VIDEOCORE
   SDK --> VIDEO
-  GOV --> VIDEO
   POOL --> VIDEO
   TEL --> VIDEO
   CORE --> VIDEO

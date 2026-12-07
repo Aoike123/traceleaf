@@ -316,6 +316,7 @@ async fn adaptive_rotates_on_429_without_max_concurrency_1_deadlock_and_auto_rec
                 reasoning_effort: None,
                 preferred_cli_backend: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -477,6 +478,7 @@ async fn adaptive_rotates_on_cli_launch_fail_and_401_auth_invalid_to_healthy_api
                 reasoning_effort: None,
                 preferred_cli_backend: Some(CliBackend::Codex),
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -592,6 +594,7 @@ async fn adaptive_strictly_forbids_retry_after_studio_write() {
                 reasoning_effort: None,
                 preferred_cli_backend: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -737,6 +740,7 @@ async fn adaptive_rotates_llm_api_to_cli_on_403_and_protocol_error_with_handoff_
                 reasoning_effort: None,
                 preferred_cli_backend: Some(CliBackend::Codex),
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -875,6 +879,7 @@ async fn adaptive_quota_exhausted_resets_at_ms_auto_recovers_to_primary_pool() {
                 reasoning_effort: None,
                 preferred_cli_backend: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -1019,6 +1024,7 @@ async fn adaptive_cli_strictly_forbids_retry_after_mcp_write() {
                 reasoning_effort: None,
                 preferred_cli_backend: Some(CliBackend::Codex),
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -1059,6 +1065,7 @@ async fn adaptive_native_forbids_retry_after_os_delegate_start_and_passes_parent
                 studio_id: req.studio_id.clone(),
                 workspace_id: req.workspace_id.clone(),
                 role_id: req.role_id.clone(),
+                employee_id: req.employee_id.clone(),
                 track: ExecutionTrack::Native {
                     pool_id: "api-child".into(),
                     model: "m".into(),
@@ -1174,6 +1181,7 @@ async fn adaptive_native_forbids_retry_after_os_delegate_start_and_passes_parent
                 reasoning_effort: None,
                 preferred_cli_backend: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -1294,6 +1302,7 @@ async fn adaptive_run_self_registers_quota_guard_and_auto_recovers_without_manua
                 reasoning_effort: None,
                 preferred_cli_backend: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await

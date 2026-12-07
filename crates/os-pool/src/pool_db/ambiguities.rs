@@ -12,10 +12,8 @@ use crate::PoolError;
 use crate::router::AmbiguousAlert;
 
 // The report API carries no workspace or thread. Prefer the job's attribution.
-// Only untracked jobs use this workspace, and only threadless jobs need an inbox thread.
+// Threadless jobs store `thread_id = NULL` directly on `attention_queue`.
 const MEDIA_INBOX: &str = "os-pool:media-inbox";
-const MEDIA_INBOX_TRACK_JSON: &str =
-    r#"{"track":"native","pool_id":"pool_media_drivers","model":"system","reasoning_effort":null}"#;
 
 // Leave room for the timestamp even on SQLite builds with a 999-variable limit.
 pub(super) const ALERT_BATCH: usize = 500;
@@ -26,18 +24,6 @@ fn insert_alert(conn: &Connection, alert: &AmbiguousAlert) -> Result<(), DbError
         [&alert.job_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let thread = match thread {
-        Some(thread) => thread,
-        None => {
-            let thread = format!("os-pool:media-inbox:{workspace}");
-            conn.execute(
-                "INSERT INTO threads (id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, 'ceo', 'Media alerts', ?4, 'idle', ?5, ?5) ON CONFLICT(id) DO NOTHING",
-                params![thread, workspace, studio, MEDIA_INBOX_TRACK_JSON, alert.created_at_ms],
-            )?;
-            thread
-        }
-    };
     conn.execute(
         "INSERT INTO attention_queue (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, 'ambiguous_alert', 3, ?5,
@@ -115,22 +101,12 @@ pub(crate) fn initialize_ambiguities(db: &OsDb) -> Result<(), PoolError> {
                 SELECT json_extract(payload_json,'$.job_id') FROM attention_queue
                 WHERE kind='ambiguous_alert' AND status <> 'resolved'
                 AND json_extract(payload_json,'$.job_id') IS NOT NULL))";
-        tx.execute(
-            &format!(
-                "{ORPHANS}
-            INSERT INTO threads (id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
-            SELECT 'os-pool:media-inbox:' || workspace_id, workspace_id, studio_id, 'ceo', 'Media alerts',
-                ?1, 'idle', created_at_ms, created_at_ms FROM orphans WHERE thread_id IS NULL ORDER BY ledger_row
-            ON CONFLICT(id) DO NOTHING"
-            ),
-            [MEDIA_INBOX_TRACK_JSON],
-        )?;
         Ok(tx.execute(
             &format!(
                 "{ORPHANS}
             INSERT INTO attention_queue (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
             SELECT 'ambiguous-' || lower(hex(randomblob(16))), studio_id, workspace_id,
-                coalesce(thread_id, 'os-pool:media-inbox:' || workspace_id), 'ambiguous_alert', 3,
+                thread_id, 'ambiguous_alert', 3,
                 'Media job ' || job_id || ': Unresolved upstream media job',
                 json_object('job_id',job_id,'pool_id',pool_id,'endpoint_id',endpoint_id,'detail','Unresolved upstream media job'),
                 'pending', created_at_ms FROM orphans ORDER BY ledger_row"

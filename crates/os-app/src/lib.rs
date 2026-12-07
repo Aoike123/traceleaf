@@ -20,7 +20,7 @@ mod tool_service;
 mod turn_service;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
 };
@@ -177,6 +177,8 @@ pub struct AppOptions {
     pub browser_driver: Option<Arc<dyn BrowserDriver>>,
     /// Additional plugins registered after the built-in studios.
     pub extra_studios: Vec<Arc<dyn StudioPlugin>>,
+    /// Additional media drivers registered after the built-in media drivers.
+    pub extra_media_drivers: Vec<Arc<dyn studio_video_drivers::MediaDriver>>,
 }
 
 /// Core Meridian application state shared across UI/RPC hosts.
@@ -197,6 +199,8 @@ pub struct MeridianApp {
     pub(crate) scheduler: SqliteScheduler,
     pub(crate) studio_leases: Arc<StudioLeases>,
     pub(crate) studios: Arc<StudioRegistry>,
+    pub(crate) media_drivers: Arc<studio_video_drivers::MediaDriverRegistry>,
+    pub(crate) thread_config_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) video_studio: Arc<VideoStudioBridge>,
     pub(crate) code_studio: Arc<CodeStudio>,
     pub(crate) browser_driver: Arc<dyn BrowserDriver>,
@@ -401,6 +405,12 @@ impl MeridianApp {
             registry.register(plugin);
         }
         let studios = Arc::new(registry);
+        let mut media_registry = studio_video_drivers::MediaDriverRegistry::with_builtins();
+        for driver in options.extra_media_drivers {
+            media_registry.register(driver);
+        }
+        let media_drivers = Arc::new(media_registry);
+        let thread_config_locks = Arc::new(StdMutex::new(HashMap::new()));
         let studio_leases = Arc::new(StudioLeases::new(sqlite_leases, studios.clone()));
 
         let transport: Arc<dyn WireTransport> = match options.transport {
@@ -460,6 +470,8 @@ impl MeridianApp {
             scheduler,
             studio_leases,
             studios,
+            media_drivers,
+            thread_config_locks,
             video_studio,
             code_studio,
             browser_driver,
@@ -485,6 +497,26 @@ impl MeridianApp {
 
     pub fn studios(&self) -> &StudioRegistry {
         &self.studios
+    }
+
+    pub fn media_drivers(&self) -> &studio_video_drivers::MediaDriverRegistry {
+        &self.media_drivers
+    }
+
+    pub(crate) async fn lock_thread_config(
+        &self,
+        thread_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .thread_config_locks
+                .lock()
+                .expect("thread_config_locks poisoned");
+            map.entry(thread_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
     }
 
     pub fn studio(&self, studio_id: &str) -> Option<Arc<dyn StudioPlugin>> {

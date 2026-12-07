@@ -36,6 +36,8 @@ pub const POOL_STRATEGIES_AND_TURN_RECOVERY_SQL: &str =
     include_str!("../migrations/0004_pool_strategies_and_turn_recovery.sql");
 pub const DEPARTMENTS_AND_EMPLOYEES_SQL: &str =
     include_str!("../migrations/0005_departments_and_employees.sql");
+pub const EXTENSIBLE_STUDIOS_AND_INTEGRITY_SQL: &str =
+    include_str!("../migrations/0006_extensible_studios_and_integrity.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -54,6 +56,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         5,
         "0005_departments_and_employees.sql",
         DEPARTMENTS_AND_EMPLOYEES_SQL,
+    ),
+    (
+        6,
+        "0006_extensible_studios_and_integrity.sql",
+        EXTENSIBLE_STUDIOS_AND_INTEGRITY_SQL,
     ),
 ];
 

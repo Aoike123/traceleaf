@@ -125,3 +125,69 @@ fn request_and_result_serialization() {
         remote
     );
 }
+
+#[test]
+fn extensible_media_driver_registry_supports_ninth_custom_driver() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct CustomNinthDriver {
+        descriptor: DriverDescriptor,
+        base_url: String,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaDriver for CustomNinthDriver {
+        fn descriptor(&self) -> &DriverDescriptor {
+            &self.descriptor
+        }
+
+        fn default_base_url(&self, _operation: Operation) -> &str {
+            &self.base_url
+        }
+
+        async fn submit(
+            &self,
+            _http: &HttpClient,
+            _request: &MediaDriverRequest,
+        ) -> Result<MediaDriverResult, DriverError> {
+            Ok(MediaDriverResult::state(JobState::Succeeded))
+        }
+
+        async fn poll(
+            &self,
+            _http: &HttpClient,
+            _job: &RemoteJob,
+        ) -> Result<MediaDriverResult, DriverError> {
+            Ok(MediaDriverResult::state(JobState::Succeeded))
+        }
+    }
+
+    let mut reg = MediaDriverRegistry::with_builtins();
+    assert_eq!(reg.descriptors().len(), 8);
+
+    reg.register(Arc::new(CustomNinthDriver {
+        descriptor: DriverDescriptor {
+            id: "luma-custom".into(),
+            label: "Luma Custom".into(),
+            description: Some("Host-registered 9th driver".into()),
+            categories: vec!["video".into()],
+            supports: BTreeMap::new(),
+            fields: vec![],
+            default_models: BTreeMap::new(),
+            supports_managed_voice: false,
+            inline_assets: false,
+        },
+        base_url: "https://api.luma.invalid/v1".into(),
+    }));
+
+    assert_eq!(reg.descriptors().len(), 9);
+    let ninth = reg
+        .get("luma-custom")
+        .expect("9th driver must be registered");
+    assert_eq!(ninth.descriptor().label, "Luma Custom");
+    assert_eq!(
+        ninth.default_base_url(Operation::Video),
+        "https://api.luma.invalid/v1"
+    );
+}

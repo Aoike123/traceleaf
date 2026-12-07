@@ -433,10 +433,10 @@ fn content_url(v: &Value) -> Option<&str> {
 
 #[async_trait]
 impl MediaDriver for MiniMax {
-    fn descriptor(&self) -> &'static DriverDescriptor {
+    fn descriptor(&self) -> &DriverDescriptor {
         &metadata::MINIMAX
     }
-    fn default_base_url(&self, _: Operation) -> &'static str {
+    fn default_base_url(&self, _: Operation) -> &str {
         "https://api.minimax.cn"
     }
     async fn submit(

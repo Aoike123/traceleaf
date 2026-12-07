@@ -7,10 +7,10 @@ pub struct OpenRouter;
 
 #[async_trait]
 impl MediaDriver for OpenRouter {
-    fn descriptor(&self) -> &'static DriverDescriptor {
+    fn descriptor(&self) -> &DriverDescriptor {
         &metadata::OPENROUTER
     }
-    fn default_base_url(&self, _: Operation) -> &'static str {
+    fn default_base_url(&self, _: Operation) -> &str {
         "https://openrouter.ai/api/v1"
     }
     async fn submit(

@@ -166,7 +166,9 @@ fn register_workspace_and_thread(
             created_at_ms: 1,
             updated_at_ms: 1,
             combo_hub_id: None,
+            employee_id: None,
             usage_priority_json: r#"{"mode":"matrix"}"#.into(),
+            usage_priority_explicit: false,
             pinned_pool_id: None,
         })
         .unwrap();
@@ -369,6 +371,7 @@ async fn extra_studio_normalizes_leases_validates_assets_and_scopes_methods() {
             model: "test".into(),
             reasoning_effort: None,
         },
+        employee_id: None,
         parent_thread_id: None,
     };
     let a = app.create_thread(spec.clone()).await.unwrap().thread_id;
@@ -611,7 +614,7 @@ async fn resolve_attention_item_activates_sop_and_wakes_outbox() {
             id: "att_sop".into(),
             studio_id: "video".into(),
             workspace_id: "ws_sop".into(),
-            thread_id: "thr_sop".into(),
+            thread_id: Some("thr_sop".into()),
             kind: AttentionKind::Approval,
             priority: 10,
             summary: "Rollback SOP to v1".into(),
@@ -698,6 +701,7 @@ async fn send_turn_persists_single_thread_without_shadow_duplicates() {
                 model: "local".into(),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -1052,6 +1056,7 @@ async fn register_workspace_list_thread_nodes_and_switch_branch_roundtrip() {
                 model: "local".into(),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -2252,7 +2257,7 @@ async fn meridian_app_shutdown_and_media_inbox_thread_bootstrap_integration() {
     .await
     .unwrap();
 
-    // Trigger an untracked ambiguous media job alert so os-pool creates its synthetic media-inbox thread.
+    // Trigger an untracked ambiguous media job alert: os-pool records thread_id = NULL without synthesizing a 'ceo' thread.
     app.pool_router().report(
         "ep_media_int",
         EndpointOutcome::Ambiguous {
@@ -2262,12 +2267,19 @@ async fn meridian_app_shutdown_and_media_inbox_thread_bootstrap_integration() {
     );
 
     let boot = app.get_bootstrap_state().await.unwrap();
-    let inbox_thread = boot
-        .threads
+    assert!(
+        !boot
+            .threads
+            .iter()
+            .any(|t| t.id.starts_with("os-pool:media-inbox:") || t.role_id == "ceo"),
+        "threadless media alert must not synthesize any media-inbox or ceo thread"
+    );
+    let pending = app.list_attention_queue(Some(false)).await.unwrap();
+    let media_alert = pending
         .iter()
-        .find(|t| t.id.starts_with("os-pool:media-inbox:"))
-        .expect("synthetic media-inbox thread must deserialize via get_bootstrap_state");
-    assert_eq!(inbox_thread.role_id, "ceo");
+        .find(|item| item.kind == AttentionKind::AmbiguousAlert)
+        .expect("threadless ambiguous_alert must appear in attention queue");
+    assert_eq!(media_alert.thread_id, None);
 
     let errors = app.shutdown().await;
     assert!(
@@ -2444,6 +2456,7 @@ async fn cleanup_evicts_runtime_cache_sticky_routes_worktree_and_captures() {
                 model: "gpt-5".into(),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -3053,6 +3066,7 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
             studio_id: "video".into(),
             role_id: "director".into(),
             title: "Corrupt JSON check".into(),
+            employee_id: None,
             parent_thread_id: None,
             track: ExecutionTrack::Native {
                 pool_id: "api".into(),
@@ -3273,6 +3287,7 @@ async fn playbooks_seed_run_propagates_non_conflict_database_errors() {
             studio_id: "video".into(),
             role_id: "pb_test_role".into(),
             title: "Calendar seed".into(),
+            employee_id: None,
             parent_thread_id: None,
             track: ExecutionTrack::Native {
                 pool_id: "api".into(),
@@ -3623,7 +3638,7 @@ async fn config_resolver_handles_5_layer_cascade_read_only_dominance_clamp_and_s
             combo_hub_id: Some(hub.id.clone()),
             model_hub: None,
             workspace_id: Some("ws_cfg".into()),
-            view_kind: crate::dto::EmployeeViewKind::Video,
+            view_kind: crate::dto::EmployeeViewKind::from("video"),
             sort_order: Some(0),
         })
         .await
@@ -3643,6 +3658,7 @@ async fn config_resolver_handles_5_layer_cascade_read_only_dominance_clamp_and_s
             workspace_id: "ws_cfg".into(),
             parent_thread_id: Some("thr_cfg".into()),
             role_id: "auditor".into(),
+            employee_id: None,
             pool_id: None,
             model: Some("gpt-5.4-mini".into()),
             reasoning_effort: Some("low".into()),
@@ -3723,7 +3739,7 @@ async fn org_service_supports_custom_employee_role_and_thread_combo_hub_hot_swit
             combo_hub_id: None,
             model_hub: None,
             workspace_id: Some("ws_org".into()),
-            view_kind: crate::dto::EmployeeViewKind::Video,
+            view_kind: crate::dto::EmployeeViewKind::from("video"),
             sort_order: Some(1),
         })
         .await
@@ -4267,7 +4283,7 @@ async fn delete_pool_endpoint_cleans_role_routes_combo_hubs_and_employees_withou
                 },
             }),
             workspace_id: None,
-            view_kind: crate::dto::EmployeeViewKind::Code,
+            view_kind: crate::dto::EmployeeViewKind::from("code"),
             sort_order: Some(0),
         })
         .await
@@ -4536,7 +4552,7 @@ async fn config_resolver_handles_cascade_missing_hub_clamp_effort_budget_and_del
         combo_hub_id: Some(emp_hub.id.clone()),
         model_hub: None,
         workspace_id: None,
-        view_kind: crate::dto::EmployeeViewKind::Video,
+        view_kind: crate::dto::EmployeeViewKind::from("video"),
         sort_order: Some(0),
     })
     .await
@@ -4564,6 +4580,7 @@ async fn config_resolver_handles_cascade_missing_hub_clamp_effort_budget_and_del
             workspace_id: "ws_sync".into(),
             parent_thread_id: Some("thr_sync".into()),
             role_id: "coder".into(),
+            employee_id: None,
             pool_id: None,
             model: None,
             reasoning_effort: None,
@@ -4599,6 +4616,7 @@ async fn config_resolver_handles_cascade_missing_hub_clamp_effort_budget_and_del
             workspace_id: "ws_sync".into(),
             parent_thread_id: None,
             role_id: "director".into(),
+            employee_id: None,
             pool_id: Some("pool_cli_mix".into()),
             model: Some("gpt-5.4".into()),
             reasoning_effort: Some("high".into()),
@@ -4626,6 +4644,7 @@ async fn config_resolver_handles_cascade_missing_hub_clamp_effort_budget_and_del
                 workspace_id: "ws_sync".into(),
                 parent_thread_id: None,
                 role_id: "director".into(),
+                employee_id: None,
                 pool_id: None,
                 model: None,
                 reasoning_effort: None,
@@ -4643,6 +4662,7 @@ async fn config_resolver_handles_cascade_missing_hub_clamp_effort_budget_and_del
                 workspace_id: "ws_missing".into(),
                 parent_thread_id: None,
                 role_id: "director".into(),
+                employee_id: None,
                 pool_id: None,
                 model: None,
                 reasoning_effort: None,
@@ -4733,7 +4753,7 @@ async fn switch_track_switch_thread_combo_hub_and_employee_seeding_enforce_invar
             combo_hub_id: None,
             model_hub: None,
             workspace_id: Some("ws_sw".into()),
-            view_kind: crate::dto::EmployeeViewKind::Video,
+            view_kind: crate::dto::EmployeeViewKind::from("video"),
             sort_order: Some(0),
         })
         .await
@@ -5014,6 +5034,7 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
                 model: "gpt-5.4".into(),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -5136,3 +5157,6 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
     let _ = app.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[path = "tests_round1.rs"]
+mod tests_round1;

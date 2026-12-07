@@ -588,6 +588,7 @@ impl Fixture {
                 role_id: "editor".into(),
                 title: "test".into(),
                 track,
+                employee_id: None,
                 parent_thread_id: None,
             })
             .await
@@ -652,6 +653,58 @@ async fn disabling_auto_substitute_stops_both_tracks_at_the_first_rate_limit() {
     }
     assert_eq!(f.transport.requests.lock().unwrap().len(), 1);
     assert_eq!(f.cli.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn delegation_policy_excludes_ceo_and_sync_cached_track_updates_next_turn() {
+    let policy = DelegationPolicy::default();
+    assert!(
+        !policy.role_allowed("ceo"),
+        "DelegationPolicy::default must exclude retired ceo role"
+    );
+
+    let f = Fixture::new(vec![Ok(chat("ok"))], false);
+    let tid = f.thread(native()).await;
+    // Warm the in-memory thread cache via thread_snapshot before mutating DB + syncing cache.
+    let _ = f.rt.thread_snapshot(&tid).await.unwrap();
+    let updated = ExecutionTrack::Native {
+        pool_id: "api".into(),
+        model: "m2".into(),
+        reasoning_effort: Some("high".into()),
+    };
+    let updated_json = serde_json::to_string(&updated).unwrap();
+    f.db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE threads SET track_json = ?1 WHERE id = ?2",
+            (&updated_json, &tid),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    f.rt.sync_cached_track(&tid, updated.clone()).await.unwrap();
+    let mut events = f.rt.subscribe();
+    let turn =
+        f.rt.send_turn(&tid, input("check updated model"))
+            .await
+            .unwrap();
+    let mut started_track = None;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                RuntimeEvent::TurnStarted { turn_id, track, .. } if turn_id == turn => {
+                    started_track = Some(track);
+                }
+                RuntimeEvent::TurnCompleted {
+                    turn_id, status, ..
+                } if turn_id == turn => return status,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn completion");
+    assert_eq!(status, TurnFinishStatus::Completed);
+    assert_eq!(started_track, Some(updated));
 }
 
 mod adaptive_failover;

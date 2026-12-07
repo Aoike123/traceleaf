@@ -11,8 +11,8 @@ macro_rules! record {
             $(pub $field: $ty),+
         }
         impl $name {
-            pub(crate) const TABLE: &'static str = stringify!($table);
-            pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+            pub const TABLE: &'static str = stringify!($table);
+            pub fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
                 Ok(Self {
                     $key: row.get(stringify!($key))?,
                     $($field: row.get(stringify!($field))?),+
@@ -87,6 +87,8 @@ record! {
     combo_hub_id: Option<String>,
     usage_priority_json: String,
     pinned_pool_id: Option<String>,
+    employee_id: Option<String>,
+    usage_priority_explicit: bool,
 }
 
 record! {
@@ -219,7 +221,7 @@ record! {
     id: String,
     studio_id: String,
     workspace_id: String,
-    thread_id: String,
+    thread_id: Option<String>,
     kind: String,
     priority: i64,
     summary: String,
@@ -439,7 +441,7 @@ pub struct MethodComboBindingRow {
 }
 
 impl MethodComboBindingRow {
-    pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+    pub fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             method_id: row.get("method_id")?,
             combo_hub_id: row.get("combo_hub_id")?,

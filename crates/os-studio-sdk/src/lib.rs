@@ -17,6 +17,25 @@ pub enum ConcurrencyMode {
     ResourceLease,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StudioCapabilities {
+    pub supports_canvas: bool,
+    pub supports_timeline: bool,
+    pub supports_worktree: bool,
+    pub supports_media_drivers: bool,
+    pub supports_tts: bool,
+    pub supports_browser_session: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_role_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_zh: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crumb_root_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StudioManifest {
     pub id: String,
@@ -24,6 +43,14 @@ pub struct StudioManifest {
     pub icon: String,
     pub concurrency_mode: ConcurrencyMode,
     pub cost_unit_label: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StudioDescriptor {
+    #[serde(flatten)]
+    pub manifest: StudioManifest,
+    #[serde(default)]
+    pub capabilities: StudioCapabilities,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +125,10 @@ pub enum StudioError {
 #[async_trait]
 pub trait StudioPlugin: Send + Sync {
     fn manifest(&self) -> StudioManifest;
+
+    fn capabilities(&self) -> StudioCapabilities {
+        StudioCapabilities::default()
+    }
 
     async fn list_tools(&self, ctx: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError>;
     async fn call_tool(
@@ -174,6 +205,18 @@ impl StudioRegistry {
         self.order
             .iter()
             .filter_map(|id| self.plugins.get(id).map(|p| p.manifest()))
+            .collect()
+    }
+
+    pub fn descriptors(&self) -> Vec<StudioDescriptor> {
+        self.order
+            .iter()
+            .filter_map(|id| {
+                self.plugins.get(id).map(|p| StudioDescriptor {
+                    manifest: p.manifest(),
+                    capabilities: p.capabilities(),
+                })
+            })
             .collect()
     }
 

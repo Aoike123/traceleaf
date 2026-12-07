@@ -2,22 +2,27 @@
 
 //! 5-layer orthogonal routing & configuration resolver (`Thread > Employee > Method > Global`)
 //! with Model-First pool matching, Read-Only Dominance, `ParamPriority`, `clamp_effort`,
-//! `UsagePriority` (`Matrix | Pinned`), and `exclusive_group` `auto_substitute`.
+//! `UsagePriority` (`Matrix | Pinned`), `usage_priority_explicit`, and `exclusive_group` `auto_substitute`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use os_core::OsError;
-use os_db::{ComboHub, Employee, OsDb, Thread};
+use os_db::{
+    Account, ComboHub, Employee, MethodComboBindingRow, OsDb, Thread,
+    rusqlite::{Connection, OptionalExtension},
+};
 use os_governance::{RoleRoute, SqliteRoleRouteTable, check_account_budget};
 use os_pool::{
     CliBackend, EndpointKind, ManagedPoolRouter, PoolEndpoint, PoolSelection, QuotaGuardRegistry,
     ResolvedCliDriver,
 };
 use os_runtime::{DelegationResolveReq, ExecutionTrack, RuntimeError};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::dto::{
-    ModelCombinationHub, ParamPriority, ResolvedConfigContext, RoleCombinationSlot, UsagePriority,
+    MethodComboBinding, ModelCombinationHub, ParamPriority, ResolvedConfigContext,
+    RoleCombinationSlot, UsagePriority,
 };
 
 /// Canonical reasoning effort ladder from lowest to highest compute depth.
@@ -28,6 +33,70 @@ pub const EFFORT_LADDER: [&str; 6] = ["none", "minimal", "low", "medium", "high"
 pub struct ResolvedDelegationPlan {
     pub track: ExecutionTrack,
     pub context: ResolvedConfigContext,
+    pub employee_id: Option<String>,
+}
+
+/// Pure, DB-free thread inputs for [`resolve_config_from_inputs`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigThreadInput {
+    pub combo_hub_id: Option<String>,
+    pub usage_priority: UsagePriority,
+    pub usage_priority_explicit: bool,
+    pub pinned_pool_id: Option<String>,
+    pub missing_combo_hub: Option<String>,
+    pub existing_track: Option<ExecutionTrack>,
+}
+
+/// Pure, DB-free employee inputs for [`resolve_config_from_inputs`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigEmployeeInput {
+    pub id: Option<String>,
+    pub combo_hub_id: Option<String>,
+    pub method_id: Option<String>,
+    pub model_hub: ModelCombinationHub,
+    pub missing_combo_hub: Option<String>,
+}
+
+/// Pure, DB-free combo hub definition for [`resolve_config_from_inputs`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigComboHubInput {
+    pub id: String,
+    pub primary_track: Option<ExecutionTrack>,
+    pub step_assignments: Vec<RoleCombinationSlot>,
+    pub param_priority: ParamPriority,
+}
+
+/// Pure, DB-free request overrides for [`resolve_config_from_inputs`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigRequestInput {
+    pub role_id: String,
+    pub studio_id: String,
+    pub pool_id: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+/// Complete pure input bundle for canonical 5-layer configuration arbitration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigResolutionInput {
+    pub thread: Option<ConfigThreadInput>,
+    pub employee: Option<ConfigEmployeeInput>,
+    pub project_method_id: Option<String>,
+    pub method_bindings: Vec<MethodComboBinding>,
+    pub combo_hubs: Vec<ConfigComboHubInput>,
+    pub role_route: Option<RoleRoute>,
+    pub global_auto_substitute: bool,
+    pub request: ConfigRequestInput,
+    pub endpoints: Vec<PoolEndpoint>,
+    pub exhausted_pools: HashSet<String>,
+    pub blocked_accounts: HashSet<String>,
+    pub healthy_endpoints_by_pool: Option<HashMap<String, HashSet<String>>>,
+    pub allow_synthetic_track_without_endpoints: bool,
 }
 
 /// Clamps `requested` reasoning effort onto `EFFORT_LADDER` according to model capabilities.
@@ -123,6 +192,75 @@ fn wildcard_match(pattern: &str, candidate: &str) -> bool {
     true
 }
 
+fn is_endpoint_usable_from_inputs(
+    ep: &PoolEndpoint,
+    healthy_ids: Option<&HashSet<String>>,
+    blocked_accounts: &HashSet<String>,
+    model_hint: Option<&str>,
+) -> bool {
+    if !ep.enabled || !is_dialogue_endpoint(&ep.endpoint_kind) {
+        return false;
+    }
+    if let Some(healthy) = healthy_ids
+        && !healthy.contains(&ep.id)
+    {
+        return false;
+    }
+    if let Some(model) = model_hint
+        && !ep.models.is_empty()
+        && !ep.models.iter().any(|m| m == model)
+    {
+        return false;
+    }
+    if let Some(ResolvedCliDriver {
+        account_id: Some(account_id),
+        ..
+    }) = ep.endpoint_kind.resolve_cli_driver()
+        && blocked_accounts.contains(&account_id)
+    {
+        return false;
+    }
+    true
+}
+
+fn first_usable_endpoint_in_pool_from_inputs<'a>(
+    pool_id: &str,
+    endpoints: &'a [PoolEndpoint],
+    exhausted_pools: &HashSet<String>,
+    healthy_endpoints_by_pool: Option<&HashMap<String, HashSet<String>>>,
+    blocked_accounts: &HashSet<String>,
+    model_hint: Option<&str>,
+) -> Option<&'a PoolEndpoint> {
+    if exhausted_pools.contains(pool_id) {
+        return None;
+    }
+    let healthy_ids = healthy_endpoints_by_pool.and_then(|map| map.get(pool_id));
+    endpoints.iter().find(|ep| {
+        ep.pool_id == pool_id
+            && is_endpoint_usable_from_inputs(ep, healthy_ids, blocked_accounts, model_hint)
+    })
+}
+
+fn first_usable_endpoint_from_inputs<'a>(
+    pool_chain: &[String],
+    endpoints: &'a [PoolEndpoint],
+    exhausted_pools: &HashSet<String>,
+    healthy_endpoints_by_pool: Option<&HashMap<String, HashSet<String>>>,
+    blocked_accounts: &HashSet<String>,
+    model_hint: Option<&str>,
+) -> Option<&'a PoolEndpoint> {
+    pool_chain.iter().find_map(|pool_id| {
+        first_usable_endpoint_in_pool_from_inputs(
+            pool_id,
+            endpoints,
+            exhausted_pools,
+            healthy_endpoints_by_pool,
+            blocked_accounts,
+            model_hint,
+        )
+    })
+}
+
 fn is_endpoint_usable(
     db: &OsDb,
     ep: &PoolEndpoint,
@@ -201,26 +339,6 @@ fn is_pool_usable(
         model_hint,
     )
     .is_some()
-}
-
-fn first_usable_endpoint<'a>(
-    db: &OsDb,
-    pool_chain: &[String],
-    endpoints: &'a [PoolEndpoint],
-    pool_router: Option<&ManagedPoolRouter>,
-    quota_guards: Option<&QuotaGuardRegistry>,
-    model_hint: Option<&str>,
-) -> Option<&'a PoolEndpoint> {
-    pool_chain.iter().find_map(|pool_id| {
-        first_usable_endpoint_in_pool(
-            db,
-            pool_id,
-            endpoints,
-            pool_router,
-            quota_guards,
-            model_hint,
-        )
-    })
 }
 
 /// Model-First & protocol-compatible pool chain builder without hardcoded model or pool constants.
@@ -344,49 +462,254 @@ pub fn resolve_route(
     (ordered, substituted_from)
 }
 
-fn load_auto_substitute_flag(db: &OsDb) -> bool {
-    db.with_conn(|conn| {
-        let flag: Option<i64> = conn
-            .query_row(
-                "SELECT auto_substitute FROM execution_guardrails WHERE id = 1",
-                [],
-                |row| row.get(0),
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure mirror of resolve_route over preloaded snapshots"
+)]
+fn resolve_route_from_inputs(
+    preferred_pools: &[String],
+    fallback_pools: &[String],
+    target_model: Option<&str>,
+    endpoints: &[PoolEndpoint],
+    exhausted_pools: &HashSet<String>,
+    healthy_endpoints_by_pool: Option<&HashMap<String, HashSet<String>>>,
+    blocked_accounts: &HashSet<String>,
+    allow_substitute: bool,
+    locked_pinned: bool,
+) -> (Vec<String>, Option<String>) {
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut substituted_from = None;
+    let first_preferred = preferred_pools
+        .iter()
+        .map(|p| p.trim())
+        .find(|p| !p.is_empty());
+
+    let candidate_iter: Vec<String> = if locked_pinned {
+        preferred_pools.to_vec()
+    } else {
+        preferred_pools
+            .iter()
+            .chain(fallback_pools.iter())
+            .cloned()
+            .collect()
+    };
+
+    for pool in &candidate_iter {
+        let trimmed = pool.trim();
+        if trimmed.is_empty() || seen.contains(trimmed) {
+            continue;
+        }
+        if first_usable_endpoint_in_pool_from_inputs(
+            trimmed,
+            endpoints,
+            exhausted_pools,
+            healthy_endpoints_by_pool,
+            blocked_accounts,
+            target_model,
+        )
+        .is_some()
+        {
+            seen.insert(trimmed.to_string());
+            if let Some(orig) = first_preferred
+                && ordered.is_empty()
+                && !preferred_pools.iter().any(|p| p.trim() == trimmed)
+                && allow_substitute
+            {
+                substituted_from = Some(format!("↪ 替补 {orig} -> {trimmed}"));
+            }
+            ordered.push(trimmed.to_string());
+        }
+    }
+
+    if locked_pinned {
+        // Under Pinned(A), never allow fallback pools or cross-pool Model-First expansion.
+        if ordered.is_empty() {
+            for pool in preferred_pools {
+                let trimmed = pool.trim();
+                if trimmed.is_empty() || seen.contains(trimmed) {
+                    continue;
+                }
+                if first_usable_endpoint_in_pool_from_inputs(
+                    trimmed,
+                    endpoints,
+                    exhausted_pools,
+                    healthy_endpoints_by_pool,
+                    blocked_accounts,
+                    None,
+                )
+                .is_some()
+                {
+                    seen.insert(trimmed.to_string());
+                    ordered.push(trimmed.to_string());
+                }
+            }
+        }
+        return (ordered, None);
+    }
+
+    if ordered.is_empty() && allow_substitute {
+        for pool in fallback_pools {
+            let trimmed = pool.trim();
+            if trimmed.is_empty() || seen.contains(trimmed) {
+                continue;
+            }
+            if first_usable_endpoint_in_pool_from_inputs(
+                trimmed,
+                endpoints,
+                exhausted_pools,
+                healthy_endpoints_by_pool,
+                blocked_accounts,
+                None,
             )
-            .ok();
-        Ok(flag.unwrap_or(1) != 0)
-    })
-    .unwrap_or(true)
+            .is_some()
+            {
+                seen.insert(trimmed.to_string());
+                if let Some(orig) = first_preferred
+                    && substituted_from.is_none()
+                {
+                    substituted_from = Some(format!("↪ 替补 {orig} -> {trimmed}"));
+                }
+                ordered.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if ordered.is_empty()
+        && let Some(model) = target_model
+    {
+        for ep in endpoints {
+            if !ep.enabled || !is_dialogue_endpoint(&ep.endpoint_kind) || seen.contains(&ep.pool_id)
+            {
+                continue;
+            }
+            if !ep.models.is_empty()
+                && ep.models.iter().any(|m| m == model)
+                && first_usable_endpoint_in_pool_from_inputs(
+                    &ep.pool_id,
+                    endpoints,
+                    exhausted_pools,
+                    healthy_endpoints_by_pool,
+                    blocked_accounts,
+                    Some(model),
+                )
+                .is_some()
+            {
+                seen.insert(ep.pool_id.clone());
+                if let Some(orig) = first_preferred
+                    && allow_substitute
+                    && substituted_from.is_none()
+                {
+                    substituted_from = Some(format!("↪ 替补 {orig} -> {}", ep.pool_id));
+                }
+                ordered.push(ep.pool_id.clone());
+            }
+        }
+    }
+
+    if ordered.is_empty() && allow_substitute {
+        for ep in endpoints {
+            if ep.enabled
+                && is_dialogue_endpoint(&ep.endpoint_kind)
+                && !seen.contains(&ep.pool_id)
+                && first_usable_endpoint_in_pool_from_inputs(
+                    &ep.pool_id,
+                    endpoints,
+                    exhausted_pools,
+                    healthy_endpoints_by_pool,
+                    blocked_accounts,
+                    None,
+                )
+                .is_some()
+            {
+                seen.insert(ep.pool_id.clone());
+                if let Some(orig) = first_preferred
+                    && substituted_from.is_none()
+                {
+                    substituted_from = Some(format!("↪ 替补 {orig} -> {}", ep.pool_id));
+                }
+                ordered.push(ep.pool_id.clone());
+            }
+        }
+    }
+
+    (ordered, substituted_from)
 }
 
-fn find_employee_for_request(
-    db: &OsDb,
+fn load_auto_substitute_flag_conn(conn: &Connection) -> Result<bool, RuntimeError> {
+    let flag: Option<i64> = conn
+        .query_row(
+            "SELECT auto_substitute FROM execution_guardrails WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+    Ok(flag.unwrap_or(1) != 0)
+}
+
+/// Resolves an employee for a thread/delegation request cleanly without cross-workspace leakage:
+/// 1. Exact `employee_id` when supplied (must belong to `workspace_id` or be global `NULL`).
+/// 2. Workspace-scoped match `(role_id, workspace_id)`.
+/// 3. Explicit global match `(role_id, workspace_id IS NULL)` only.
+pub(crate) fn find_employee_for_request_conn(
+    conn: &Connection,
+    employee_id: Option<&str>,
     workspace_id: &str,
     role_id: &str,
 ) -> Result<Option<Employee>, RuntimeError> {
-    let employees = db
-        .list_employees(None)
+    if let Some(eid) = non_empty_trimmed(employee_id) {
+        let emp = conn
+            .query_row(
+                "SELECT * FROM employees WHERE id = ?1",
+                [&eid],
+                Employee::read,
+            )
+            .optional()
+            .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+        return Ok(emp.filter(|e| e.workspace_id.as_deref().is_none_or(|w| w == workspace_id)));
+    }
+
+    let scoped = conn
+        .query_row(
+            "SELECT * FROM employees
+             WHERE role_id = ?1 AND workspace_id = ?2
+             ORDER BY sort_order ASC, created_at_ms ASC, id ASC
+             LIMIT 1",
+            (role_id, workspace_id),
+            Employee::read,
+        )
+        .optional()
         .map_err(|e| RuntimeError::Internal(e.to_string()))?;
-    Ok(employees
-        .iter()
-        .find(|e| e.role_id == role_id && e.workspace_id.as_deref() == Some(workspace_id))
-        .or_else(|| employees.iter().find(|e| e.role_id == role_id))
-        .cloned())
+    if scoped.is_some() {
+        return Ok(scoped);
+    }
+
+    conn.query_row(
+        "SELECT * FROM employees
+         WHERE role_id = ?1 AND workspace_id IS NULL
+         ORDER BY sort_order ASC, created_at_ms ASC, id ASC
+         LIMIT 1",
+        [role_id],
+        Employee::read,
+    )
+    .optional()
+    .map_err(|e| RuntimeError::Internal(e.to_string()))
 }
 
-fn find_project_method_id(db: &OsDb, workspace_id: &str) -> Option<String> {
-    db.with_conn(|conn| {
-        let method_id: Option<String> = conn
-            .query_row(
-                "SELECT method_id FROM project_method_bindings WHERE workspace_id = ?1",
-                [workspace_id],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten();
-        Ok(method_id)
-    })
-    .ok()
-    .flatten()
+fn find_project_method_id_conn(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Option<String>, RuntimeError> {
+    let row: Option<Option<String>> = conn
+        .query_row(
+            "SELECT method_id FROM workflows WHERE workspace_id = ?1",
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+    Ok(row.flatten())
 }
 
 fn parse_hub_track(hub: &ComboHub) -> Option<ExecutionTrack> {
@@ -445,50 +768,144 @@ fn extract_track_model_effort(
     }
 }
 
-/// Resolves the active 5-layer configuration and pool chain for a delegation or thread turn.
-pub fn resolve_delegation_plan(
-    db: &OsDb,
-    pool_router: Option<&ManagedPoolRouter>,
-    quota_guards: Option<&QuotaGuardRegistry>,
-    req: &DelegationResolveReq,
-) -> Result<ResolvedDelegationPlan, RuntimeError> {
-    let global_auto_sub = load_auto_substitute_flag(db);
-    let parent_thread: Option<Thread> = match req.parent_thread_id.as_deref() {
-        Some(tid) if !tid.trim().is_empty() => db
-            .thread(tid)
-            .map_err(|e| RuntimeError::Internal(e.to_string()))?,
-        _ => None,
+fn apply_model_effort_to_track(
+    template: ExecutionTrack,
+    model: Option<String>,
+    effort: Option<String>,
+    forced_pool_id: Option<&str>,
+) -> ExecutionTrack {
+    match template {
+        ExecutionTrack::Native {
+            pool_id,
+            model: prev_model,
+            reasoning_effort: prev_effort,
+        } => ExecutionTrack::Native {
+            pool_id: forced_pool_id.map(ToString::to_string).unwrap_or(pool_id),
+            model: model.unwrap_or(prev_model),
+            reasoning_effort: effort.or(prev_effort),
+        },
+        ExecutionTrack::ExternalCli {
+            backend,
+            pool_id,
+            model: prev_model,
+            reasoning_effort: prev_effort,
+        } => ExecutionTrack::ExternalCli {
+            backend,
+            pool_id: forced_pool_id.map(ToString::to_string).unwrap_or(pool_id),
+            model: model.or(prev_model),
+            reasoning_effort: effort.or(prev_effort),
+        },
+        ExecutionTrack::Adaptive {
+            pool_chain,
+            model: prev_model,
+            reasoning_effort: prev_effort,
+            preferred_cli_backend,
+        } => {
+            if let Some(pid) = forced_pool_id {
+                if let Some(backend) = preferred_cli_backend {
+                    ExecutionTrack::ExternalCli {
+                        backend,
+                        pool_id: pid.to_string(),
+                        model: model.or(prev_model),
+                        reasoning_effort: effort.or(prev_effort),
+                    }
+                } else {
+                    ExecutionTrack::Native {
+                        pool_id: pid.to_string(),
+                        model: model.or(prev_model).unwrap_or_default(),
+                        reasoning_effort: effort.or(prev_effort),
+                    }
+                }
+            } else {
+                ExecutionTrack::Adaptive {
+                    pool_chain,
+                    model: model.or(prev_model),
+                    reasoning_effort: effort.or(prev_effort),
+                    preferred_cli_backend,
+                }
+            }
+        }
+    }
+}
+
+fn synthetic_pinned_track(
+    pinned_pool_id: &str,
+    existing_track: Option<&ExecutionTrack>,
+    selected_model: Option<String>,
+    raw_effort: Option<String>,
+) -> (ExecutionTrack, Option<String>) {
+    let existing_model = existing_track.and_then(|t| extract_track_model_effort(t).0);
+    let existing_effort = existing_track.and_then(|t| extract_track_model_effort(t).1);
+    let model = selected_model.or(existing_model);
+    let raw_eff = raw_effort.or(existing_effort);
+    let (eff, clamped) = match (raw_eff, model.as_deref()) {
+        (Some(e), Some(m)) => {
+            let (c, note) = clamp_effort(&e, m);
+            (Some(c), note)
+        }
+        (other, _) => (other, None),
     };
-    let employee = find_employee_for_request(db, &req.workspace_id, &req.role_id)?;
-    let employee_hub: ModelCombinationHub = employee
+    let track = match existing_track {
+        Some(ExecutionTrack::ExternalCli { backend, .. }) => ExecutionTrack::ExternalCli {
+            backend: backend.clone(),
+            pool_id: pinned_pool_id.to_string(),
+            model,
+            reasoning_effort: eff,
+        },
+        Some(ExecutionTrack::Adaptive {
+            preferred_cli_backend: Some(backend),
+            ..
+        }) => ExecutionTrack::ExternalCli {
+            backend: backend.clone(),
+            pool_id: pinned_pool_id.to_string(),
+            model,
+            reasoning_effort: eff,
+        },
+        _ => ExecutionTrack::Native {
+            pool_id: pinned_pool_id.to_string(),
+            model: model.unwrap_or_default(),
+            reasoning_effort: eff,
+        },
+    };
+    (track, clamped)
+}
+
+/// Pure 5-layer configuration & route arbitration (`Thread > Employee > Method > RoleRoute > Global`).
+pub fn resolve_config_from_inputs(
+    input: &ConfigResolutionInput,
+) -> Result<ResolvedDelegationPlan, RuntimeError> {
+    let employee_id = input.employee.as_ref().and_then(|e| e.id.clone());
+    let employee_hub = input
+        .employee
         .as_ref()
-        .and_then(|e| serde_json::from_str(&e.model_hub_json).ok())
+        .map(|e| e.model_hub.clone())
         .unwrap_or_default();
 
-    let method_id = employee
+    let method_id = input
+        .employee
         .as_ref()
         .and_then(|e| e.method_id.clone())
-        .or_else(|| find_project_method_id(db, &req.workspace_id));
-    let method_bindings = db
-        .list_method_combo_bindings()
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+        .or_else(|| input.project_method_id.clone());
     let method_hub_id = method_id.as_deref().and_then(|mid| {
-        method_bindings
+        input
+            .method_bindings
             .iter()
             .filter(|b| b.method_id == mid)
-            .min_by_key(|b| (!b.is_recommended, b.sort_order))
+            .min_by_key(|b| (!b.is_recommended, b.sort_order, &b.combo_hub_id))
             .map(|b| b.combo_hub_id.clone())
     });
 
     // Layer 1-4 independent resolution for `combo_hub_id`: Thread > Employee > Method > Global.
     let hub_candidates: Vec<(&str, String)> = [
-        parent_thread
+        input
+            .thread
             .as_ref()
-            .and_then(|t| t.combo_hub_id.clone())
+            .and_then(|t| non_empty_trimmed(t.combo_hub_id.as_deref()))
             .map(|id| ("thread", id)),
-        employee
+        input
+            .employee
             .as_ref()
-            .and_then(|e| e.combo_hub_id.clone())
+            .and_then(|e| non_empty_trimmed(e.combo_hub_id.as_deref()))
             .map(|id| ("employee", id)),
         method_hub_id.map(|id| ("method", id)),
     ]
@@ -496,77 +913,77 @@ pub fn resolve_delegation_plan(
     .flatten()
     .collect();
 
-    let mut active_hub: Option<ComboHub> = None;
+    let mut active_hub: Option<&ConfigComboHubInput> = None;
     let mut combo_hub_source = "global".to_string();
-    let mut missing_combo_hub = None;
+    let mut missing_combo_hub: Option<String> = None;
     for (source, cid) in &hub_candidates {
-        match db
-            .combo_hub(cid)
-            .map_err(|e| RuntimeError::Internal(e.to_string()))?
-        {
-            Some(hub) => {
-                active_hub = Some(hub);
-                combo_hub_source = (*source).to_string();
-                break;
-            }
-            None => {
-                if missing_combo_hub.is_none() {
-                    missing_combo_hub = Some(cid.clone());
-                }
-            }
+        if let Some(hub) = input.combo_hubs.iter().find(|h| h.id == *cid) {
+            active_hub = Some(hub);
+            combo_hub_source = (*source).to_string();
+            break;
+        } else if missing_combo_hub.is_none() {
+            missing_combo_hub = Some(cid.clone());
         }
+    }
+    if missing_combo_hub.is_none() {
+        missing_combo_hub = input
+            .thread
+            .as_ref()
+            .and_then(|t| non_empty_trimmed(t.missing_combo_hub.as_deref()))
+            .or_else(|| {
+                input
+                    .employee
+                    .as_ref()
+                    .and_then(|e| non_empty_trimmed(e.missing_combo_hub.as_deref()))
+            });
     }
 
     // Independent Layer 5 `usage_priority` & `pinned_pool_id`: Thread > Employee > Global.
-    let thread_usage: Option<UsagePriority> = parent_thread
+    let thread_pinned_col = input
+        .thread
         .as_ref()
-        .and_then(|t| serde_json::from_str(&t.usage_priority_json).ok());
-    let (usage_priority, usage_priority_source) = match thread_usage {
-        Some(UsagePriority::Pinned { ref pool_id }) if !pool_id.trim().is_empty() => (
-            UsagePriority::Pinned {
-                pool_id: pool_id.trim().to_string(),
-            },
-            "thread".to_string(),
-        ),
-        _ if parent_thread
-            .as_ref()
-            .and_then(|t| t.pinned_pool_id.as_deref())
-            .is_some_and(|p| !p.trim().is_empty()) =>
-        {
-            (
+        .and_then(|t| non_empty_trimmed(t.pinned_pool_id.as_deref()));
+    let (usage_priority, usage_priority_source) = match &input.thread {
+        Some(t) => match &t.usage_priority {
+            UsagePriority::Pinned { pool_id } if !pool_id.trim().is_empty() => (
                 UsagePriority::Pinned {
-                    pool_id: parent_thread
-                        .as_ref()
-                        .and_then(|t| t.pinned_pool_id.as_deref())
-                        .map(str::trim)
-                        .unwrap_or_default()
-                        .to_string(),
+                    pool_id: pool_id.trim().to_string(),
                 },
                 "thread".to_string(),
-            )
-        }
-        _ if matches!(
-            employee_hub.usage_priority,
-            UsagePriority::Pinned { ref pool_id } if !pool_id.trim().is_empty()
-        ) =>
-        {
-            let UsagePriority::Pinned { ref pool_id } = employee_hub.usage_priority else {
-                unreachable!("guarded by matches! above");
-            };
-            (
+            ),
+            _ if thread_pinned_col.is_some() => (
+                UsagePriority::Pinned {
+                    pool_id: thread_pinned_col.clone().unwrap_or_default(),
+                },
+                "thread".to_string(),
+            ),
+            UsagePriority::Matrix if t.usage_priority_explicit => {
+                (UsagePriority::Matrix, "thread".to_string())
+            }
+            UsagePriority::Matrix | UsagePriority::Pinned { .. } => {
+                match &employee_hub.usage_priority {
+                    UsagePriority::Pinned { pool_id } if !pool_id.trim().is_empty() => (
+                        UsagePriority::Pinned {
+                            pool_id: pool_id.trim().to_string(),
+                        },
+                        "employee".to_string(),
+                    ),
+                    _ => (UsagePriority::Matrix, "global".to_string()),
+                }
+            }
+        },
+        None => match &employee_hub.usage_priority {
+            UsagePriority::Pinned { pool_id } if !pool_id.trim().is_empty() => (
                 UsagePriority::Pinned {
                     pool_id: pool_id.trim().to_string(),
                 },
                 "employee".to_string(),
-            )
-        }
-        _ => (UsagePriority::Matrix, "global".to_string()),
+            ),
+            _ => (UsagePriority::Matrix, "global".to_string()),
+        },
     };
 
-    let (pinned_pool_id, pinned_account_source) = if let Some(pid) = parent_thread
-        .as_ref()
-        .and_then(|t| non_empty_trimmed(t.pinned_pool_id.as_deref()))
-    {
+    let (pinned_pool_id, pinned_account_source) = if let Some(pid) = thread_pinned_col {
         (Some(pid), "thread".to_string())
     } else if let UsagePriority::Pinned { ref pool_id } = usage_priority {
         (Some(pool_id.clone()), usage_priority_source.clone())
@@ -574,28 +991,27 @@ pub fn resolve_delegation_plan(
         (None, "global".to_string())
     };
 
-    // Locate slot matching `req.role_id`.
-    let hub_slots = active_hub.as_ref().map(parse_hub_slots).unwrap_or_default();
+    // Locate slot matching `request.role_id`.
     let emp_slots = &employee_hub.step_assignments;
-    let all_slots: Vec<&RoleCombinationSlot> = if !hub_slots.is_empty() {
-        hub_slots.iter().collect()
-    } else {
-        emp_slots.iter().collect()
+    let all_slots: Vec<&RoleCombinationSlot> = match active_hub {
+        Some(h) if !h.step_assignments.is_empty() => h.step_assignments.iter().collect(),
+        _ => emp_slots.iter().collect(),
     };
-    let slot = all_slots.iter().copied().find(|s| s.role_id == req.role_id);
+    let slot = all_slots
+        .iter()
+        .copied()
+        .find(|s| s.role_id == input.request.role_id);
 
     let hub_track = active_hub
-        .as_ref()
-        .and_then(parse_hub_track)
+        .and_then(|h| h.primary_track.clone())
         .or_else(|| employee_hub.primary_track.clone());
     let param_priority = active_hub
-        .as_ref()
-        .map(|h| ParamPriority::from_str_lossy(&h.param_priority))
+        .map(|h| h.param_priority)
         .unwrap_or(employee_hub.param_priority);
 
     let mut overrides_applied = Vec::new();
     let is_read_only = matches!(
-        req.role_id.as_str(),
+        input.request.role_id.as_str(),
         "auditor" | "reviewer" | "code_reviewer" | "researcher" | "qa" | "qa_auditor"
     ) || slot.is_some_and(|s| s.lock_model);
 
@@ -607,8 +1023,8 @@ pub fn resolve_delegation_plan(
     let panel_effort = non_empty_trimmed(panel_effort.as_deref());
     let slot_model = slot.and_then(|s| non_empty_trimmed(s.model.as_deref()));
     let slot_effort = slot.and_then(|s| non_empty_trimmed(s.reasoning_effort.as_deref()));
-    let call_model = non_empty_trimmed(req.model.as_deref());
-    let call_effort = non_empty_trimmed(req.reasoning_effort.as_deref());
+    let call_model = non_empty_trimmed(input.request.model.as_deref());
+    let call_effort = non_empty_trimmed(input.request.reasoning_effort.as_deref());
 
     let (selected_model, raw_effort) = if is_read_only {
         overrides_applied.push("read_only_dominance".to_string());
@@ -648,93 +1064,153 @@ pub fn resolve_delegation_plan(
         }
     };
 
-    // Assemble preferred and fallback pool chains cleanly.
-    let role_table = SqliteRoleRouteTable::new(db.clone());
-    let role_route: Option<RoleRoute> = role_table
-        .get(&req.role_id, &req.studio_id)
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
-
+    let locked_pinned = pinned_pool_id.is_some();
     let mut preferred_pools = Vec::new();
     let mut fallback_pools = Vec::new();
-    if let Some(pool) = non_empty_trimmed(req.pool_id.as_deref()) {
-        preferred_pools.push(pool);
-    }
+
     if let Some(ref pinned) = pinned_pool_id {
+        // A-P0-01: Pinned(A) strictly locks routing to pool `A` and forbids B / fallbacks.
         preferred_pools.push(pinned.clone());
-    }
-    if let Some(s) = slot {
-        if !s.primary_pool_id.trim().is_empty() {
-            preferred_pools.push(s.primary_pool_id.trim().to_string());
+    } else {
+        if let Some(pool) = non_empty_trimmed(input.request.pool_id.as_deref()) {
+            preferred_pools.push(pool);
         }
-        fallback_pools.extend(s.fallback_pool_ids.iter().cloned());
-        // Exclusive-group sibling slots sorted by descending priority (higher priority first).
-        if let Some(ref group) = s.exclusive_group {
-            let mut siblings: Vec<&RoleCombinationSlot> = all_slots
-                .iter()
-                .copied()
-                .filter(|other| {
-                    other.role_id != s.role_id && other.exclusive_group.as_deref() == Some(group)
-                })
-                .collect();
-            siblings.sort_by_key(|other| std::cmp::Reverse(other.priority));
-            for sib in siblings {
-                if !sib.primary_pool_id.trim().is_empty() {
-                    fallback_pools.push(sib.primary_pool_id.trim().to_string());
+        if let Some(s) = slot {
+            if !s.primary_pool_id.trim().is_empty() {
+                preferred_pools.push(s.primary_pool_id.trim().to_string());
+            }
+            fallback_pools.extend(s.fallback_pool_ids.iter().cloned());
+            if let Some(ref group) = s.exclusive_group {
+                let mut siblings: Vec<&RoleCombinationSlot> = all_slots
+                    .iter()
+                    .copied()
+                    .filter(|other| {
+                        other.role_id != s.role_id
+                            && other.exclusive_group.as_deref() == Some(group)
+                    })
+                    .collect();
+                siblings.sort_by_key(|other| std::cmp::Reverse(other.priority));
+                for sib in siblings {
+                    if !sib.primary_pool_id.trim().is_empty() {
+                        fallback_pools.push(sib.primary_pool_id.trim().to_string());
+                    }
+                    fallback_pools.extend(sib.fallback_pool_ids.iter().cloned());
                 }
-                fallback_pools.extend(sib.fallback_pool_ids.iter().cloned());
             }
         }
-    }
-    preferred_pools.extend(panel_pools);
-    if let Some(ref route) = role_route {
-        if !route.primary_pool_id.is_empty() {
-            preferred_pools.push(route.primary_pool_id.clone());
+        preferred_pools.extend(panel_pools);
+        if let Some(ref route) = input.role_route {
+            if !route.primary_pool_id.is_empty() {
+                preferred_pools.push(route.primary_pool_id.clone());
+            }
+            fallback_pools.extend(route.fallback_pool_ids.iter().cloned());
         }
-        fallback_pools.extend(route.fallback_pool_ids.iter().cloned());
     }
 
-    let endpoints: Vec<PoolEndpoint> = match pool_router {
-        Some(router) => router
-            .statuses()
-            .map_err(|e| RuntimeError::Internal(e.to_string()))?
-            .into_iter()
-            .map(|st| st.endpoint)
-            .collect(),
-        None => crate::catalog::load_pool_endpoints(db, std::path::Path::new("."))
-            .map_err(|e| RuntimeError::Internal(e.to_string()))?,
+    let allow_sub = if locked_pinned {
+        false
+    } else {
+        slot.map_or(input.global_auto_substitute, |s| {
+            s.auto_substitute || input.global_auto_substitute
+        })
     };
-    let allow_sub = slot.map_or(global_auto_sub, |s| s.auto_substitute || global_auto_sub);
 
-    let (pool_chain, substituted_from) = resolve_route(
-        db,
+    let (pool_chain, substituted_from) = resolve_route_from_inputs(
         &preferred_pools,
         &fallback_pools,
         selected_model.as_deref(),
-        &endpoints,
-        pool_router,
-        quota_guards,
+        &input.endpoints,
+        &input.exhausted_pools,
+        input.healthy_endpoints_by_pool.as_ref(),
+        &input.blocked_accounts,
         allow_sub,
+        locked_pinned,
     );
 
     if pool_chain.is_empty() {
+        if input.allow_synthetic_track_without_endpoints {
+            if let Some(ref pinned) = pinned_pool_id {
+                let existing = input
+                    .thread
+                    .as_ref()
+                    .and_then(|t| t.existing_track.as_ref());
+                let (track, clamped_effort) =
+                    synthetic_pinned_track(pinned, existing, selected_model, raw_effort);
+                return Ok(ResolvedDelegationPlan {
+                    track,
+                    context: ResolvedConfigContext {
+                        combo_hub_id: active_hub.map(|h| h.id.clone()),
+                        combo_hub_source,
+                        usage_priority_source,
+                        pinned_account_source,
+                        missing_combo_hub,
+                        overrides_applied,
+                        substituted_from: None,
+                        clamped_effort,
+                    },
+                    employee_id,
+                });
+            }
+            if let Some(template) =
+                hub_track.or_else(|| input.thread.as_ref().and_then(|t| t.existing_track.clone()))
+            {
+                let tmpl_model = extract_track_model_effort(&template).0;
+                let tmpl_effort = extract_track_model_effort(&template).1;
+                let final_model = selected_model.or(tmpl_model);
+                let final_raw_effort = raw_effort.or(tmpl_effort);
+                let (effective_effort, clamped_effort) =
+                    match (final_raw_effort, final_model.as_deref()) {
+                        (Some(eff), Some(m)) => {
+                            let (clamped, note) = clamp_effort(&eff, m);
+                            (Some(clamped), note)
+                        }
+                        (other, _) => (other, None),
+                    };
+                let track =
+                    apply_model_effort_to_track(template, final_model, effective_effort, None);
+                return Ok(ResolvedDelegationPlan {
+                    track,
+                    context: ResolvedConfigContext {
+                        combo_hub_id: active_hub.map(|h| h.id.clone()),
+                        combo_hub_source,
+                        usage_priority_source,
+                        pinned_account_source,
+                        missing_combo_hub,
+                        overrides_applied,
+                        substituted_from: None,
+                        clamped_effort,
+                    },
+                    employee_id,
+                });
+            }
+        }
         let missing_hint = preferred_pools
             .first()
             .cloned()
-            .unwrap_or_else(|| req.role_id.clone());
+            .unwrap_or_else(|| input.request.role_id.clone());
         return Err(RuntimeError::Internal(format!(
             "no healthy dialogue endpoint available for `{missing_hint}`"
         )));
     }
 
-    let first_ep = first_usable_endpoint(
-        db,
+    let first_ep = first_usable_endpoint_from_inputs(
         &pool_chain,
-        &endpoints,
-        pool_router,
-        quota_guards,
+        &input.endpoints,
+        &input.exhausted_pools,
+        input.healthy_endpoints_by_pool.as_ref(),
+        &input.blocked_accounts,
         selected_model.as_deref(),
     )
-    .or_else(|| first_usable_endpoint(db, &pool_chain, &endpoints, pool_router, quota_guards, None))
+    .or_else(|| {
+        first_usable_endpoint_from_inputs(
+            &pool_chain,
+            &input.endpoints,
+            &input.exhausted_pools,
+            input.healthy_endpoints_by_pool.as_ref(),
+            &input.blocked_accounts,
+            None,
+        )
+    })
     .ok_or_else(|| {
         RuntimeError::Internal(format!(
             "no enabled dialogue endpoint available in pools {:?}",
@@ -806,7 +1282,7 @@ pub fn resolve_delegation_plan(
     Ok(ResolvedDelegationPlan {
         track,
         context: ResolvedConfigContext {
-            combo_hub_id: active_hub.map(|h| h.id),
+            combo_hub_id: active_hub.map(|h| h.id.clone()),
             combo_hub_source,
             usage_priority_source,
             pinned_account_source,
@@ -815,5 +1291,306 @@ pub fn resolve_delegation_plan(
             substituted_from,
             clamped_effort,
         },
+        employee_id,
     })
+}
+
+fn is_account_blocked_conn(conn: &Connection, account_id: &str) -> Result<bool, RuntimeError> {
+    let row = conn
+        .query_row(
+            "SELECT * FROM accounts WHERE account_id = ?1",
+            [account_id],
+            Account::read,
+        )
+        .optional()
+        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+    let Some(account) = row else {
+        return Ok(false);
+    };
+    Ok(account.circuit_broken
+        || account
+            .budget_limit_reason(account.spent_today_usd, account.spent_month_usd)
+            .is_some())
+}
+
+pub(crate) fn preload_healthy_endpoints(
+    endpoints: &[PoolEndpoint],
+    pool_router: Option<&ManagedPoolRouter>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    let router = pool_router?;
+    let mut map = HashMap::new();
+    for ep in endpoints {
+        if !map.contains_key(&ep.pool_id)
+            && let Ok(ids) = router.available_endpoint_ids(&ep.pool_id)
+        {
+            map.insert(ep.pool_id.clone(), ids.into_iter().collect());
+        }
+    }
+    Some(map)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal snapshot assembler from an open SQLite connection/transaction"
+)]
+fn load_config_inputs_conn(
+    conn: &Connection,
+    endpoints: Vec<PoolEndpoint>,
+    healthy_endpoints_by_pool: Option<HashMap<String, HashSet<String>>>,
+    quota_guards: Option<&QuotaGuardRegistry>,
+    thread_row: Option<&Thread>,
+    employee_id: Option<&str>,
+    workspace_id: &str,
+    studio_id: &str,
+    role_id: &str,
+    pool_id: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    allow_synthetic_track_without_endpoints: bool,
+) -> Result<ConfigResolutionInput, RuntimeError> {
+    let global_auto_substitute = load_auto_substitute_flag_conn(conn)?;
+    let employee = find_employee_for_request_conn(conn, employee_id, workspace_id, role_id)?;
+    let employee_hub: ModelCombinationHub = employee
+        .as_ref()
+        .and_then(|e| serde_json::from_str(&e.model_hub_json).ok())
+        .unwrap_or_default();
+
+    let project_method_id = find_project_method_id_conn(conn, workspace_id)?;
+    let method_bindings: Vec<MethodComboBinding> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT method_id, combo_hub_id, is_recommended, sort_order
+                 FROM method_combo_bindings
+                 ORDER BY method_id ASC, sort_order ASC, combo_hub_id ASC",
+            )
+            .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+        let rows = stmt
+            .query_map([], MethodComboBindingRow::read)
+            .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+        let mut items = Vec::new();
+        for row in rows {
+            let r = row.map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            items.push(MethodComboBinding {
+                method_id: r.method_id,
+                combo_hub_id: r.combo_hub_id,
+                is_recommended: r.is_recommended,
+                sort_order: i32::try_from(r.sort_order).unwrap_or(0),
+            });
+        }
+        items
+    };
+
+    let combo_hubs: Vec<ConfigComboHubInput> = {
+        let mut stmt = conn
+            .prepare("SELECT * FROM combo_hubs ORDER BY is_builtin DESC, name ASC, id ASC")
+            .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+        let rows = stmt
+            .query_map([], ComboHub::read)
+            .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+        let mut hubs = Vec::new();
+        for row in rows {
+            let h = row.map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            let primary_track = parse_hub_track(&h);
+            let step_assignments = parse_hub_slots(&h);
+            let param_priority = ParamPriority::from_str_lossy(&h.param_priority);
+            hubs.push(ConfigComboHubInput {
+                id: h.id,
+                primary_track,
+                step_assignments,
+                param_priority,
+            });
+        }
+        hubs
+    };
+
+    let thread_input = match thread_row {
+        Some(t) => {
+            let usage_priority: UsagePriority =
+                serde_json::from_str(&t.usage_priority_json).unwrap_or_default();
+            let existing_track: Option<ExecutionTrack> = serde_json::from_str(&t.track_json).ok();
+            let missing_combo_hub = OsDb::get_config_notice_conn(conn, "thread", &t.id)
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            Some(ConfigThreadInput {
+                combo_hub_id: t.combo_hub_id.clone(),
+                usage_priority,
+                usage_priority_explicit: t.usage_priority_explicit,
+                pinned_pool_id: t.pinned_pool_id.clone(),
+                missing_combo_hub,
+                existing_track,
+            })
+        }
+        None => None,
+    };
+
+    let employee_input = match employee {
+        Some(e) => {
+            let missing_combo_hub = OsDb::get_config_notice_conn(conn, "employee", &e.id)
+                .map_err(|err| RuntimeError::Internal(err.to_string()))?;
+            Some(ConfigEmployeeInput {
+                id: Some(e.id),
+                combo_hub_id: e.combo_hub_id,
+                method_id: e.method_id,
+                model_hub: employee_hub,
+                missing_combo_hub,
+            })
+        }
+        None => None,
+    };
+
+    let role_route = SqliteRoleRouteTable::get_from_conn(conn, role_id, studio_id)
+        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+
+    let mut exhausted_pools = HashSet::new();
+    let mut blocked_accounts = HashSet::new();
+    for ep in &endpoints {
+        if let Some(guards) = quota_guards
+            && let Some(guard) = guards.get(&ep.pool_id)
+            && matches!(guard.current(), PoolSelection::FallbackApi { .. })
+        {
+            exhausted_pools.insert(ep.pool_id.clone());
+        }
+        if let Some(ResolvedCliDriver {
+            account_id: Some(account_id),
+            ..
+        }) = ep.endpoint_kind.resolve_cli_driver()
+            && !blocked_accounts.contains(&account_id)
+            && is_account_blocked_conn(conn, &account_id)?
+        {
+            blocked_accounts.insert(account_id);
+        }
+    }
+
+    Ok(ConfigResolutionInput {
+        thread: thread_input,
+        employee: employee_input,
+        project_method_id,
+        method_bindings,
+        combo_hubs,
+        role_route,
+        global_auto_substitute,
+        request: ConfigRequestInput {
+            role_id: role_id.to_string(),
+            studio_id: studio_id.to_string(),
+            pool_id,
+            model,
+            reasoning_effort,
+        },
+        endpoints,
+        exhausted_pools,
+        blocked_accounts,
+        healthy_endpoints_by_pool,
+        allow_synthetic_track_without_endpoints,
+    })
+}
+
+fn load_endpoints_best_effort(
+    db: &OsDb,
+    pool_router: Option<&ManagedPoolRouter>,
+) -> Result<Vec<PoolEndpoint>, RuntimeError> {
+    match pool_router {
+        Some(router) => router
+            .statuses()
+            .map_err(|e| RuntimeError::Internal(e.to_string()))
+            .map(|items| items.into_iter().map(|st| st.endpoint).collect()),
+        None => crate::catalog::load_pool_endpoints(db, std::path::Path::new("."))
+            .map_err(|e| RuntimeError::Internal(e.to_string())),
+    }
+}
+
+/// Resolves the active 5-layer configuration and pool chain for a delegation request.
+pub fn resolve_delegation_plan(
+    db: &OsDb,
+    pool_router: Option<&ManagedPoolRouter>,
+    quota_guards: Option<&QuotaGuardRegistry>,
+    req: &DelegationResolveReq,
+) -> Result<ResolvedDelegationPlan, RuntimeError> {
+    let endpoints = load_endpoints_best_effort(db, pool_router)?;
+    let healthy_endpoints_by_pool = preload_healthy_endpoints(&endpoints, pool_router);
+    let input = db
+        .with_conn(|conn| {
+            let parent_thread: Option<Thread> = match req.parent_thread_id.as_deref() {
+                Some(tid) if !tid.trim().is_empty() => conn
+                    .query_row("SELECT * FROM threads WHERE id = ?1", [tid], Thread::read)
+                    .optional()?,
+                _ => None,
+            };
+            let input = load_config_inputs_conn(
+                conn,
+                endpoints,
+                healthy_endpoints_by_pool,
+                quota_guards,
+                parent_thread.as_ref(),
+                req.employee_id.as_deref(),
+                &req.workspace_id,
+                &req.studio_id,
+                &req.role_id,
+                req.pool_id.clone(),
+                req.model.clone(),
+                req.reasoning_effort.clone(),
+                false,
+            )
+            .map_err(|e| os_db::DbError::InvalidData(e.to_string()))?;
+            Ok(input)
+        })
+        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+    resolve_config_from_inputs(&input)
+}
+
+/// Canonical thread track resolution using an already-open SQLite connection or transaction.
+/// Used by atomic mutations like `switch_thread_combo_hub` inside a single `write_transaction`.
+pub fn resolve_thread_effective_track_tx(
+    conn: &Connection,
+    endpoints: &[PoolEndpoint],
+    healthy_endpoints_by_pool: Option<HashMap<String, HashSet<String>>>,
+    quota_guards: Option<&QuotaGuardRegistry>,
+    thread_id: &str,
+) -> Result<ResolvedDelegationPlan, RuntimeError> {
+    let thread = conn
+        .query_row(
+            "SELECT * FROM threads WHERE id = ?1",
+            [thread_id],
+            Thread::read,
+        )
+        .optional()
+        .map_err(|e| RuntimeError::Internal(e.to_string()))?
+        .ok_or_else(|| RuntimeError::Internal(format!("thread `{thread_id}` not found")))?;
+
+    let input = load_config_inputs_conn(
+        conn,
+        endpoints.to_vec(),
+        healthy_endpoints_by_pool,
+        quota_guards,
+        Some(&thread),
+        thread.employee_id.as_deref(),
+        &thread.workspace_id,
+        &thread.studio_id,
+        &thread.role_id,
+        None,
+        None,
+        None,
+        true,
+    )?;
+    resolve_config_from_inputs(&input)
+}
+
+/// Resolves the canonical effective execution track for an existing thread (`Thread > Employee > Method > Global`).
+pub fn resolve_thread_effective_track(
+    db: &OsDb,
+    pool_router: Option<&ManagedPoolRouter>,
+    quota_guards: Option<&QuotaGuardRegistry>,
+    thread_id: &str,
+) -> Result<ResolvedDelegationPlan, RuntimeError> {
+    let endpoints = load_endpoints_best_effort(db, pool_router)?;
+    let healthy_endpoints_by_pool = preload_healthy_endpoints(&endpoints, pool_router);
+    db.with_conn(|conn| {
+        resolve_thread_effective_track_tx(
+            conn,
+            &endpoints,
+            healthy_endpoints_by_pool,
+            quota_guards,
+            thread_id,
+        )
+        .map_err(|e| os_db::DbError::InvalidData(e.to_string()))
+    })
+    .map_err(|e| RuntimeError::Internal(e.to_string()))
 }

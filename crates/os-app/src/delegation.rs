@@ -136,6 +136,7 @@ impl AppDelegationResolver {
             studio_id: req.studio_id.clone(),
             workspace_id: req.workspace_id.clone(),
             role_id: req.role_id.clone(),
+            employee_id: plan.employee_id,
             track: plan.track,
         })
     }

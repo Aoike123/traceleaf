@@ -485,8 +485,8 @@ pub fn evaluate_qa_gate_with_config(
             severity: QaSeverity::HardBlock,
             field: "is_new_method_trial".to_string(),
             actual: "true".to_string(),
-            expected: "CEO approval for new SOP trial".to_string(),
-            message: "First-run or canary SOP trial requires CEO inbox approval".to_string(),
+            expected: "Human review approval for new SOP trial".to_string(),
+            message: "First-run or canary SOP trial requires human approval".to_string(),
         });
     }
 

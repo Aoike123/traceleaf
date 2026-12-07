@@ -63,10 +63,10 @@ fn prediction(
 
 #[async_trait]
 impl MediaDriver for Replicate {
-    fn descriptor(&self) -> &'static DriverDescriptor {
+    fn descriptor(&self) -> &DriverDescriptor {
         &metadata::REPLICATE
     }
-    fn default_base_url(&self, _: Operation) -> &'static str {
+    fn default_base_url(&self, _: Operation) -> &str {
         "https://api.replicate.com/v1"
     }
     async fn submit(

@@ -290,10 +290,10 @@ pub(super) async fn poll_video(
 
 #[async_trait]
 impl MediaDriver for OpenAiCompatible {
-    fn descriptor(&self) -> &'static DriverDescriptor {
+    fn descriptor(&self) -> &DriverDescriptor {
         &metadata::OPENAI_COMPATIBLE
     }
-    fn default_base_url(&self, _: Operation) -> &'static str {
+    fn default_base_url(&self, _: Operation) -> &str {
         "https://api.openai.com/v1"
     }
     async fn submit(

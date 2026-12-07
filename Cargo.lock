@@ -2400,6 +2400,7 @@ dependencies = [
  "studio-code",
  "studio-video",
  "studio-video-bridge",
+ "studio-video-drivers",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

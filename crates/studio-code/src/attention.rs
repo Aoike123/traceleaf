@@ -99,7 +99,7 @@ impl MergeConflictReport {
             id: self.id.clone(),
             studio_id: self.studio_id.clone(),
             workspace_id: self.workspace_id.clone(),
-            thread_id: self.thread_id.clone(),
+            thread_id: Some(self.thread_id.clone()),
             kind: AttentionKind::MergeConflict,
             priority: 80,
             summary: format!(
@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(item.kind, AttentionKind::MergeConflict);
         assert_eq!(item.priority, 80);
         assert_eq!(item.status, "pending");
-        assert_eq!(item.thread_id, "thr-1");
+        assert_eq!(item.thread_id.as_deref(), Some("thr-1"));
         assert_eq!(item.payload_json["conflicts"][0], "src/a.rs");
         assert!(item.summary.contains("meridian/wt/thr-1"));
     }

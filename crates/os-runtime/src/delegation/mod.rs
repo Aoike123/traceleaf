@@ -32,6 +32,7 @@ pub struct DelegationResolveReq {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub parent_thread_id: Option<String>,
+    pub employee_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +41,7 @@ pub struct DelegationTarget {
     pub workspace_id: String,
     pub role_id: String,
     pub track: ExecutionTrack,
+    pub employee_id: Option<String>,
 }
 
 #[async_trait]
@@ -59,7 +61,6 @@ impl Default for DelegationPolicy {
             max_depth: 1,
             enabled_roles: [
                 "orchestrator",
-                "ceo",
                 "director",
                 "lead",
                 "dept_head",
@@ -125,6 +126,10 @@ impl OrchestratedStudioPlugin {
 impl StudioPlugin for OrchestratedStudioPlugin {
     fn manifest(&self) -> StudioManifest {
         self.inner.manifest()
+    }
+
+    fn capabilities(&self) -> os_studio_sdk::StudioCapabilities {
+        self.inner.capabilities()
     }
 
     async fn list_tools(&self, ctx: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
@@ -242,6 +247,10 @@ fn delegation_tool_defs() -> Vec<ToolDef> {
             "title": {
                 "type": "string",
                 "description": "Optional title for the child thread."
+            },
+            "employee_id": {
+                "type": "string",
+                "description": "Optional target employee ID for scoped configuration resolution."
             }
         })
     };

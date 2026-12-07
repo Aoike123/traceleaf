@@ -23,6 +23,7 @@ impl ManagedPoolRouter {
         &self,
         req: &PoolAcquireRequest,
         preferred_endpoint_id: Option<&str>,
+        circuit_broken_accounts: &HashSet<String>,
     ) -> Option<(String, Arc<Semaphore>, watch::Receiver<u32>)> {
         let now = now_ms();
         let mut endpoints = lock(&self.inner.endpoints);
@@ -33,7 +34,10 @@ impl ManagedPoolRouter {
         let candidates = endpoints
             .iter()
             .enumerate()
-            .filter(|(_, state)| state.is_available(req, now))
+            .filter(|(_, state)| {
+                state.is_available(req, now)
+                    && !endpoint_is_circuit_broken(&state.endpoint, circuit_broken_accounts)
+            })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         if candidates.is_empty() {
@@ -237,8 +241,9 @@ impl ManagedPoolRouter {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id));
             }
 
+            let circuit_broken = self.circuit_broken_accounts()?;
             let Some((endpoint_id, semaphore, mut permits_per_acquire)) =
-                self.select_endpoint(&req, preferred_endpoint_id)
+                self.select_endpoint(&req, preferred_endpoint_id, &circuit_broken)
             else {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id));
             };
@@ -294,8 +299,14 @@ impl ManagedPoolRouter {
                 continue;
             };
 
-            // An ambiguous outcome may have arrived while this task waited.
+            // An ambiguous outcome or circuit-broken account may have arrived while this task waited.
             self.check_pool_breaker(&req.pool_id, job_id)?;
+            let circuit_broken_after_wait = self.circuit_broken_accounts()?;
+            if endpoint_is_circuit_broken(&endpoint, &circuit_broken_after_wait) {
+                drop(permit);
+                attempts = attempts.saturating_add(1);
+                continue;
+            }
 
             let uses_host_auth = matches!(
                 &endpoint.endpoint_kind,
@@ -312,6 +323,12 @@ impl ManagedPoolRouter {
                         .await
                         .map_err(|error| PoolError::Credential(error.to_string()))?;
                     self.check_pool_breaker(&req.pool_id, job_id)?;
+                    let circuit_broken_after_vault = self.circuit_broken_accounts()?;
+                    if endpoint_is_circuit_broken(&endpoint, &circuit_broken_after_vault) {
+                        drop(permit);
+                        attempts = attempts.saturating_add(1);
+                        continue;
+                    }
                     secret
                 }
                 None => None,
@@ -460,7 +477,7 @@ impl ManagedPoolRouter {
         }
 
         let ambiguous_pools = self.open_ambiguous_pools()?;
-        let circuit_broken_accounts = self.circuit_broken_accounts();
+        let circuit_broken_accounts = self.circuit_broken_accounts()?;
         // Evaluate user-supplied budget closures outside `self.inner.endpoints` to prevent lock inversion.
         let budget_denied = if let Some(check) = budget_check {
             let account_ids: Vec<String> = {
@@ -483,71 +500,83 @@ impl ManagedPoolRouter {
             HashSet::new()
         };
 
-        // Two passes: prefer pools with free semaphore permits first, then saturated healthy pools.
-        for require_free_permit in [true, false] {
-            for pool_id in &effective_pools {
-                if ambiguous_pools.contains(pool_id) {
-                    continue;
-                }
-                let strategy = self.effective_strategy(pool_id);
-                let req = PoolAcquireRequest {
-                    pool_id: pool_id.clone(),
-                    required_kind: Some(EndpointKindFilter::Dialogue),
-                    model: model.map(str::to_owned),
-                    thread_id: thread_id.map(str::to_owned),
-                    require_vision,
-                    strategy,
-                    exclude_endpoint_ids: exclude_endpoint_ids.clone(),
-                };
-                let mut endpoints = lock(&self.inner.endpoints);
-                for state in endpoints.iter_mut() {
-                    state.refresh(now);
-                }
-                let mut candidates = endpoints
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, state)| {
-                        state.is_available(&req, now)
-                            && account_budget_ok(
-                                &state.endpoint,
-                                &circuit_broken_accounts,
-                                &budget_denied,
-                            )
-                            && (!require_free_permit || state.has_free_permit())
-                    })
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>();
-                if candidates.is_empty() {
-                    continue;
-                }
-                if let Some(preferred) = preferred_cli_backend {
-                    let matching: Vec<usize> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|idx| {
-                            endpoints[*idx]
-                                .endpoint
-                                .endpoint_kind
-                                .resolve_cli_driver()
-                                .is_some_and(|d| d.driver_id == preferred.driver_id())
-                        })
-                        .collect();
-                    if !matching.is_empty() {
-                        candidates = matching;
+        // Partition non-exhausted pools ahead of quota-exhausted pools so saturated healthy
+        // pools in-chain still win pass 2 before any exhausted pool is considered.
+        let (non_exhausted_pools, exhausted_pools): (Vec<&String>, Vec<&String>) =
+            effective_pools.iter().partition(|pool_id| {
+                !quota_guards.is_some_and(|guards| guards.is_exhausted_at(pool_id, now))
+            });
+
+        // Two passes per group: prefer pools with free semaphore permits first, then saturated healthy pools.
+        for pool_group in [&non_exhausted_pools, &exhausted_pools] {
+            if pool_group.is_empty() {
+                continue;
+            }
+            for require_free_permit in [true, false] {
+                for pool_id in pool_group.iter().copied() {
+                    if ambiguous_pools.contains(pool_id) {
+                        continue;
                     }
+                    let strategy = self.effective_strategy(pool_id);
+                    let req = PoolAcquireRequest {
+                        pool_id: pool_id.clone(),
+                        required_kind: Some(EndpointKindFilter::Dialogue),
+                        model: model.map(str::to_owned),
+                        thread_id: thread_id.map(str::to_owned),
+                        require_vision,
+                        strategy,
+                        exclude_endpoint_ids: exclude_endpoint_ids.clone(),
+                    };
+                    let mut endpoints = lock(&self.inner.endpoints);
+                    for state in endpoints.iter_mut() {
+                        state.refresh(now);
+                    }
+                    let mut candidates = endpoints
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, state)| {
+                            state.is_available(&req, now)
+                                && account_budget_ok(
+                                    &state.endpoint,
+                                    &circuit_broken_accounts,
+                                    &budget_denied,
+                                )
+                                && (!require_free_permit || state.has_free_permit())
+                        })
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>();
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    if let Some(preferred) = preferred_cli_backend {
+                        let matching: Vec<usize> = candidates
+                            .iter()
+                            .copied()
+                            .filter(|idx| {
+                                endpoints[*idx]
+                                    .endpoint
+                                    .endpoint_kind
+                                    .resolve_cli_driver()
+                                    .is_some_and(|d| d.driver_id == preferred.driver_id())
+                            })
+                            .collect();
+                        if !matching.is_empty() {
+                            candidates = matching;
+                        }
+                    }
+                    let chosen = self.choose_candidate_index(
+                        &req,
+                        endpoints.as_slice(),
+                        candidates.as_slice(),
+                        now,
+                    );
+                    let chosen_ep = &endpoints[chosen].endpoint;
+                    return Ok(AdaptiveCandidate {
+                        pool_id: chosen_ep.pool_id.clone(),
+                        endpoint_id: chosen_ep.id.clone(),
+                        endpoint_kind: chosen_ep.endpoint_kind.clone(),
+                    });
                 }
-                let chosen = self.choose_candidate_index(
-                    &req,
-                    endpoints.as_slice(),
-                    candidates.as_slice(),
-                    now,
-                );
-                let chosen_ep = &endpoints[chosen].endpoint;
-                return Ok(AdaptiveCandidate {
-                    pool_id: chosen_ep.pool_id.clone(),
-                    endpoint_id: chosen_ep.id.clone(),
-                    endpoint_kind: chosen_ep.endpoint_kind.clone(),
-                });
             }
         }
 
@@ -580,21 +609,18 @@ impl ManagedPoolRouter {
         }
     }
 
-    fn circuit_broken_accounts(&self) -> HashSet<String> {
+    fn circuit_broken_accounts(&self) -> Result<HashSet<String>, PoolError> {
         let db = lock(&self.inner.strategies).db.clone();
         let Some(db) = db else {
-            return HashSet::new();
+            return Ok(HashSet::new());
         };
         db.with_conn(|conn| {
             let mut stmt =
-                match conn.prepare("SELECT account_id FROM accounts WHERE circuit_broken = 1") {
-                    Ok(stmt) => stmt,
-                    Err(_) => return Ok(HashSet::new()),
-                };
+                conn.prepare("SELECT account_id FROM accounts WHERE circuit_broken = 1")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             Ok(rows.collect::<Result<HashSet<_>, _>>()?)
         })
-        .unwrap_or_default()
+        .map_err(crate::pool_db::storage)
     }
 }
 
@@ -603,27 +629,33 @@ fn expand_pool_chain_at(
     quota_guards: Option<&QuotaGuardRegistry>,
     now_ms: i64,
 ) -> Vec<String> {
-    let mut ordered = Vec::with_capacity(pool_chain.len());
+    let mut non_exhausted = Vec::with_capacity(pool_chain.len());
+    let mut exhausted = Vec::new();
     let mut seen = HashSet::new();
     for pool_id in pool_chain {
-        if pool_id.trim().is_empty() {
+        let trimmed = pool_id.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
             continue;
         }
-        if let Some(guards) = quota_guards
-            && let Some(guard) = guards.get(pool_id)
-            && let crate::PoolSelection::FallbackApi { pool_id: fb } = guard.select_at(now_ms)
-            && fb != *pool_id
-        {
-            if !fb.trim().is_empty() && seen.insert(fb.clone()) {
-                ordered.push(fb);
-            }
-            continue;
-        }
-        if seen.insert(pool_id.clone()) {
-            ordered.push(pool_id.clone());
+        if quota_guards.is_some_and(|guards| guards.is_exhausted_at(trimmed, now_ms)) {
+            exhausted.push(trimmed.to_owned());
+        } else {
+            non_exhausted.push(trimmed.to_owned());
         }
     }
-    ordered
+    non_exhausted.extend(exhausted);
+    non_exhausted
+}
+
+fn endpoint_is_circuit_broken(
+    endpoint: &crate::PoolEndpoint,
+    circuit_broken_accounts: &HashSet<String>,
+) -> bool {
+    endpoint
+        .endpoint_kind
+        .resolve_cli_driver()
+        .and_then(|resolved| resolved.account_id)
+        .is_some_and(|account_id| circuit_broken_accounts.contains(&account_id))
 }
 
 fn account_budget_ok(

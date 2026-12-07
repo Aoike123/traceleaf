@@ -1360,7 +1360,23 @@ async fn ipc_54_through_69_org_combo_hub_track_and_media_jobs_roundtrip() {
         )
         .unwrap();
     assert_eq!(switched["combo_hub_id"], hub_id);
-    assert_eq!(switched["track"]["track"], "adaptive");
+    // Pinned("api") strictly dominates hub.primary_track ("adaptive").
+    assert_eq!(switched["track"]["track"], "native");
+    assert_eq!(switched["track"]["pool_id"], "api");
+
+    // Switching explicitly to Matrix resolves the hub's adaptive primary_track.
+    let switched_matrix = ipc
+        .call(
+            "switch_thread_combo_hub",
+            json!({
+                "threadId": tid,
+                "comboHubId": hub_id,
+                "persistForEmployeeId": emp_id,
+                "usagePriority": { "mode": "matrix" }
+            }),
+        )
+        .unwrap();
+    assert_eq!(switched_matrix["track"]["track"], "adaptive");
 
     let switched_track = ipc
         .call(

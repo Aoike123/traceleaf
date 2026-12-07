@@ -6,11 +6,12 @@ use os_scheduler::{
     AttentionSummary, Department, DepartmentStats, QaGateReport, TicketPriority, TicketState,
     VideoQaMetrics,
 };
-use os_studio_sdk::StudioManifest;
+use os_studio_sdk::{StudioDescriptor, StudioManifest};
 pub use os_telemetry::MediaJobTelemetry;
 use os_telemetry::{CycleDrill, QuotaCycleSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use studio_video_drivers::DriverDescriptor;
 
 pub const EVENT_ATTENTION_UPDATED: &str = "os://attention-updated";
 pub const EVENT_RUNTIME_EVENT: &str = "os://runtime-event";
@@ -47,9 +48,15 @@ pub struct ThreadSummary {
     #[serde(default)]
     pub combo_hub_id: Option<String>,
     #[serde(default)]
+    pub employee_id: Option<String>,
+    #[serde(default)]
     pub usage_priority: UsagePriority,
     #[serde(default)]
+    pub usage_priority_explicit: bool,
+    #[serde(default)]
     pub pinned_pool_id: Option<String>,
+    #[serde(default)]
+    pub missing_combo_hub: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -193,6 +200,12 @@ pub struct BootstrapState {
     pub method_combo_bindings: Vec<MethodComboBinding>,
     #[serde(default)]
     pub recent_media_jobs: Vec<MediaJobTelemetry>,
+    #[serde(default)]
+    pub studio_descriptors: Vec<StudioDescriptor>,
+    #[serde(default)]
+    pub media_driver_descriptors: Vec<DriverDescriptor>,
+    #[serde(default)]
+    pub cli_presets: Vec<CliDriverPresetView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -684,11 +697,35 @@ fn default_avatar_kind() -> String {
     "orb".to_string()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EmployeeViewKind {
-    Code,
-    Video,
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EmployeeViewKind(pub String);
+
+impl EmployeeViewKind {
+    pub fn new(raw: impl Into<String>) -> Result<Self, String> {
+        let trimmed = raw.into();
+        let trimmed = trimmed.trim();
+        if trimmed.is_empty() {
+            return Err("view_kind must not be empty".into());
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for EmployeeViewKind {
+    fn from(value: &str) -> Self {
+        Self(value.trim().to_owned())
+    }
+}
+
+impl From<String> for EmployeeViewKind {
+    fn from(value: String) -> Self {
+        Self(value.trim().to_owned())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -836,6 +873,8 @@ pub struct EmployeeRecord {
     pub view_kind: EmployeeViewKind,
     pub status: String,
     pub sort_order: i32,
+    #[serde(default)]
+    pub missing_combo_hub: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

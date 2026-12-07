@@ -77,6 +77,7 @@ async fn video_studio_keeps_trash_under_data_dir_and_projects_pure() {
                 model: "gpt-5.4".into(),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await

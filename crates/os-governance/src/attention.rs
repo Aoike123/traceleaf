@@ -99,7 +99,7 @@ struct StoredAttentionItem {
     id: String,
     studio_id: String,
     workspace_id: String,
-    thread_id: String,
+    thread_id: Option<String>,
     kind: String,
     priority: i32,
     summary: String,
@@ -209,13 +209,17 @@ fn apply_resolution(
         .ok_or_else(|| OsError::NotFound(format!("ATTENTION_ITEM_NOT_FOUND: `{id}`")))?;
     let mut item = stored.into_item(true)?;
     let ambiguous = item.kind == AttentionKind::AmbiguousAlert;
-    if ambiguous
-        && !resolution["approved"].is_boolean()
-        && !matches!(
+    let has_valid_decision = resolution["approved"].is_boolean()
+        || resolution["verified"].is_boolean()
+        || matches!(
+            resolution["outcome"].as_str(),
+            Some("billed" | "not_billed" | "succeeded" | "failed")
+        )
+        || matches!(
             resolution["decision"].as_str(),
             Some("confirmed_succeeded" | "confirmed_failed" | "confirmed_not_billed")
-        )
-    {
+        );
+    if ambiguous && !has_valid_decision {
         return Err(OsError::InvalidArgument(
             "ambiguous alert requires a human decision".into(),
         ));
@@ -275,9 +279,11 @@ fn apply_sop_approval(tx: &Transaction<'_>, payload: &Value) -> Result<(), OsErr
             OsError::InvalidArgument("SOP approval requires a positive version".into())
         })?;
     match payload["action"].as_str() {
-        Some("rollback") => rollback_method_version_on(tx, method_id, version, "ceo").map(|_| ()),
-        Some("publish") => activate_method_version_on(tx, method_id, version, "ceo"),
-        Some("canary") => start_canary_version_on(tx, method_id, version, "ceo"),
+        Some("rollback") => {
+            rollback_method_version_on(tx, method_id, version, "human_reviewer").map(|_| ())
+        }
+        Some("publish") => activate_method_version_on(tx, method_id, version, "human_reviewer"),
+        Some("canary") => start_canary_version_on(tx, method_id, version, "human_reviewer"),
         _ => Err(OsError::InvalidArgument(
             "SOP approval requires a canary, rollback or publish action".into(),
         )),
@@ -290,13 +296,25 @@ impl AttentionQueue for SqliteAttentionQueue {
         if item.id.trim().is_empty()
             || item.studio_id.trim().is_empty()
             || item.workspace_id.trim().is_empty()
-            || item.thread_id.trim().is_empty()
         {
             return Err(OsError::InvalidArgument(
-                "attention item id, studio_id, workspace_id and thread_id must not be empty"
-                    .to_string(),
+                "attention item id, studio_id, and workspace_id must not be empty".to_string(),
             ));
         }
+        let normalized_thread_id = match item.thread_id.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(OsError::InvalidArgument(
+                    "attention item thread_id must not be empty when present".to_string(),
+                ));
+            }
+            Some(tid) => Some(tid.to_owned()),
+            None if item.kind == AttentionKind::AmbiguousAlert => None,
+            None => {
+                return Err(OsError::InvalidArgument(
+                    "non-ambiguous attention item requires a non-empty thread_id".to_string(),
+                ));
+            }
+        };
 
         let status = if item.status.trim().is_empty() {
             ATTENTION_STATUS_PENDING.to_string()
@@ -324,7 +342,7 @@ impl AttentionQueue for SqliteAttentionQueue {
                         item.id.as_str(),
                         item.studio_id.as_str(),
                         item.workspace_id.as_str(),
-                        item.thread_id.as_str(),
+                        normalized_thread_id.as_deref(),
                         kind,
                         item.priority,
                         item.summary.as_str(),

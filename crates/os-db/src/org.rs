@@ -139,7 +139,13 @@ impl OsDb {
     /// # Errors
     /// Returns [`DbError::LockPoisoned`] or [`DbError::Sqlite`] if the delete fails.
     pub fn delete_employee(&self, id: &str) -> Result<bool, DbError> {
-        self.with_conn(|conn| Ok(conn.execute("DELETE FROM employees WHERE id = ?1", [id])? == 1))
+        self.write_transaction(|tx| {
+            tx.execute(
+                "DELETE FROM config_notices WHERE scope_kind = 'employee' AND scope_id = ?1",
+                [id],
+            )?;
+            Ok(tx.execute("DELETE FROM employees WHERE id = ?1", [id])? == 1)
+        })
     }
 
     /// Lists all combo hubs ordered with built-in hubs first, then creation time.
@@ -203,6 +209,27 @@ impl OsDb {
                     "built-in combo hub `{id}` cannot be deleted"
                 ))),
                 Some(false) => {
+                    let now_ms: i64 = tx.query_row(
+                        "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
+                         SELECT 'thread', id, ?1, ?2 FROM threads WHERE combo_hub_id = ?1
+                         ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+                             missing_combo_hub_id = excluded.missing_combo_hub_id,
+                             updated_at_ms = excluded.updated_at_ms",
+                        params![id, now_ms],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
+                         SELECT 'employee', id, ?1, ?2 FROM employees WHERE combo_hub_id = ?1
+                         ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+                             missing_combo_hub_id = excluded.missing_combo_hub_id,
+                             updated_at_ms = excluded.updated_at_ms",
+                        params![id, now_ms],
+                    )?;
                     tx.execute("DELETE FROM combo_hubs WHERE id = ?1", [id])?;
                     Ok(true)
                 }
@@ -256,6 +283,63 @@ impl OsDb {
                 [],
                 MethodComboBindingRow::read,
             )?)
+        })
+    }
+
+    /// Reads a persisted `missing_combo_hub_id` notice for `(scope_kind, scope_id)`.
+    pub fn get_config_notice(
+        &self,
+        scope_kind: &str,
+        scope_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| Self::get_config_notice_conn(conn, scope_kind, scope_id))
+    }
+
+    /// Reads a persisted `missing_combo_hub_id` notice using an existing SQLite connection/transaction.
+    pub fn get_config_notice_conn(
+        conn: &rusqlite::Connection,
+        scope_kind: &str,
+        scope_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        Ok(conn
+            .query_row(
+                "SELECT missing_combo_hub_id FROM config_notices WHERE scope_kind = ?1 AND scope_id = ?2",
+                params![scope_kind, scope_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Lists all persisted `config_notices` keyed by `(scope_kind, scope_id)`.
+    pub fn list_config_notices(
+        &self,
+    ) -> Result<std::collections::HashMap<(String, String), String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT scope_kind, scope_id, missing_combo_hub_id FROM config_notices")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut map = std::collections::HashMap::new();
+            for row in rows {
+                let (k, v) = row?;
+                map.insert(k, v);
+            }
+            Ok(map)
+        })
+    }
+
+    /// Clears a persisted `config_notices` entry for `(scope_kind, scope_id)`.
+    pub fn clear_config_notice(&self, scope_kind: &str, scope_id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM config_notices WHERE scope_kind = ?1 AND scope_id = ?2",
+                params![scope_kind, scope_id],
+            )?;
+            Ok(())
         })
     }
 

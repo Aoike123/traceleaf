@@ -34,6 +34,8 @@ fn seed(db: &OsDb) -> Result<(), DbError> {
             combo_hub_id: None,
             usage_priority_json: r#"{"mode":"matrix"}"#.into(),
             pinned_pool_id: None,
+            employee_id: None,
+            usage_priority_explicit: false,
         })?;
     }
     Ok(())
@@ -92,7 +94,7 @@ fn attention(id: &str, priority: i64, created_at_ms: i64) -> AttentionItem {
         id: id.into(),
         studio_id: "s".into(),
         workspace_id: "w".into(),
-        thread_id: "a".into(),
+        thread_id: Some("a".into()),
         kind: "approval".into(),
         priority,
         summary: "Approve".into(),
@@ -137,7 +139,7 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 34);
+    assert_eq!(table_count, 35);
     Ok(())
 }
 
@@ -155,7 +157,7 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     let config = DbConfig::file(temp.0.join("db.sqlite"));
     let db = OsDb::open(&config)?;
     let applied = migrations(&db)?;
-    assert_eq!(applied.len(), 5);
+    assert_eq!(applied.len(), 6);
     assert_eq!(
         (applied[0].0, applied[0].1.as_str()),
         (1, "0001_schema.sql")
@@ -175,6 +177,10 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     assert_eq!(
         (applied[4].0, applied[4].1.as_str()),
         (5, "0005_departments_and_employees.sql")
+    );
+    assert_eq!(
+        (applied[5].0, applied[5].1.as_str()),
+        (6, "0006_extensible_studios_and_integrity.sql")
     );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
     assert!(db.role_profile("writer:budget")?.is_some());

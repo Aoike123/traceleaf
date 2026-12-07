@@ -107,11 +107,12 @@ impl MeridianApp {
                 })?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })?;
+            let notices = db.list_config_notices()?;
             let threads = db.with_conn(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, workspace_id, studio_id, parent_thread_id, role_id, title, active_leaf_id,
                             track_json, ext_session_id, isolation_ref, status, archived, created_at_ms, updated_at_ms,
-                            combo_hub_id, usage_priority_json, pinned_pool_id
+                            combo_hub_id, employee_id, usage_priority_json, usage_priority_explicit, pinned_pool_id
                      FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC",
                 )?;
                 let rows = stmt.query_map([], |row| {
@@ -131,15 +132,20 @@ impl MeridianApp {
                         created_at_ms: row.get(12)?,
                         updated_at_ms: row.get(13)?,
                         combo_hub_id: row.get(14)?,
-                        usage_priority_json: row.get(15)?,
-                        pinned_pool_id: row.get(16)?,
+                        employee_id: row.get(15)?,
+                        usage_priority_json: row.get(16)?,
+                        usage_priority_explicit: row.get(17)?,
+                        pinned_pool_id: row.get(18)?,
                     })
                 })?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })?;
             let threads = threads
                 .into_iter()
-                .map(thread_summary_from_db)
+                .map(|row| {
+                    let missing = notices.get(&("thread".to_string(), row.id.clone())).cloned();
+                    thread_summary_from_db(row, missing)
+                })
                 .collect::<Result<_, _>>()?;
             Ok::<_, AppError>((workspaces, threads))
         })
@@ -181,6 +187,9 @@ impl MeridianApp {
             combo_hubs,
             method_combo_bindings,
             recent_media_jobs,
+            studio_descriptors: self.studios.descriptors(),
+            media_driver_descriptors: self.media_drivers.descriptors(),
+            cli_presets: self.list_cli_driver_presets(),
         })
     }
 

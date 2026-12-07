@@ -140,6 +140,28 @@ async fn bulk_resolution_requires_an_explicit_inbox_row_even_across_batches() {
         resolution_times(&db, &ids.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
     assert_eq!(stamps.len(), ALERT_BATCH + 1);
     assert!(stamps.values().all(|stamp| *stamp == Some(42)));
+
+    // Threadless ambiguity alerts must store thread_id = NULL without creating any 'ceo' inbox threads.
+    let null_threads: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM attention_queue WHERE kind = 'ambiguous_alert' AND thread_id IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(null_threads, ALERT_BATCH as i64 + 1);
+    let ceo_threads: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM threads WHERE role_id = 'ceo' OR id LIKE 'os-pool:media-inbox:%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ceo_threads, 0);
 }
 
 #[tokio::test]

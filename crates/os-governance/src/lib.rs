@@ -58,7 +58,7 @@ pub struct AttentionItem {
     pub id: String,
     pub studio_id: String,
     pub workspace_id: String,
-    pub thread_id: String,
+    pub thread_id: Option<String>,
     pub kind: AttentionKind,
     pub priority: i32,
     pub summary: String,

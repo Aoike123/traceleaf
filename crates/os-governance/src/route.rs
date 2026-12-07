@@ -131,22 +131,43 @@ impl SqliteRoleRouteTable {
                 "role_id and studio_id must not be empty".to_string(),
             ));
         }
-
-        let stored = self
-            .db
+        self.db
             .with_conn(|conn| {
-                let mut statement = conn.prepare(
-                    "SELECT primary_track_json, fallback_chain_json \
-                     FROM role_routes WHERE role_id = ?1 AND studio_id = ?2",
-                )?;
-                let mut rows = statement.query((role_id, studio_id))?;
-                if let Some(row) = rows.next()? {
-                    Ok(Some((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-                } else {
-                    Ok(None)
-                }
+                Self::get_from_conn(conn, role_id, studio_id)
+                    .map_err(|e| os_db::DbError::InvalidData(e.to_string()))
             })
-            .map_err(OsError::from)?;
+            .map_err(OsError::from)
+    }
+
+    /// Loads a route for `(role_id, studio_id)` using an existing SQLite connection/transaction.
+    pub fn get_from_conn(
+        conn: &os_db::rusqlite::Connection,
+        role_id: &str,
+        studio_id: &str,
+    ) -> Result<Option<RoleRoute>, OsError> {
+        if role_id.trim().is_empty() || studio_id.trim().is_empty() {
+            return Err(OsError::InvalidArgument(
+                "role_id and studio_id must not be empty".to_string(),
+            ));
+        }
+
+        let mut statement = conn
+            .prepare(
+                "SELECT primary_track_json, fallback_chain_json \
+                 FROM role_routes WHERE role_id = ?1 AND studio_id = ?2",
+            )
+            .map_err(os_db::DbError::from)?;
+        let mut rows = statement
+            .query((role_id, studio_id))
+            .map_err(os_db::DbError::from)?;
+        let stored = if let Some(row) = rows.next().map_err(os_db::DbError::from)? {
+            Some((
+                row.get::<_, String>(0).map_err(os_db::DbError::from)?,
+                row.get::<_, String>(1).map_err(os_db::DbError::from)?,
+            ))
+        } else {
+            None
+        };
 
         stored
             .map(|(primary, fallback)| {

@@ -28,6 +28,7 @@ impl OrchestratedStudioPlugin {
         let model = optional_trimmed_str(args, "model")?;
         let reasoning_effort = optional_trimmed_str(args, "reasoning_effort")?;
         let title = optional_trimmed_str(args, "title")?;
+        let employee_id = optional_trimmed_str(args, "employee_id")?;
 
         let req = DelegationResolveReq {
             role_id,
@@ -37,6 +38,7 @@ impl OrchestratedStudioPlugin {
             model,
             reasoning_effort,
             parent_thread_id: (!ctx.thread_id.trim().is_empty()).then(|| ctx.thread_id.clone()),
+            employee_id,
         };
         let target = crate::native_loop::interruptible(&self.cancel, self.resolver.resolve(&req))
             .await
@@ -50,6 +52,7 @@ impl OrchestratedStudioPlugin {
                 title: title.unwrap_or_else(|| format!("Delegate: {}", target.role_id)),
                 track: target.track,
                 parent_thread_id: Some(ctx.thread_id.clone()),
+                employee_id: target.employee_id,
             })
             .await
             .map_err(|e| StudioError::Message(e.to_string()))?;

@@ -193,6 +193,7 @@ async fn sync_delegate_completes_on_one_endpoint_with_one_permit() {
             role_id: "orchestrator".into(),
             title: "single endpoint".into(),
             track: native(),
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -227,6 +228,7 @@ impl DelegationResolver for StaticResolver {
             studio_id: req.studio_id.clone(),
             workspace_id: req.workspace_id.clone(),
             role_id: req.role_id.clone(),
+            employee_id: req.employee_id.clone(),
             track,
         })
     }
@@ -549,6 +551,7 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
                 model: None,
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -674,6 +677,7 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
             role_id: "orchestrator".into(),
             title: "depth-0".into(),
             track: native(),
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -687,6 +691,7 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
             role_id: "orchestrator".into(),
             title: "depth-1-cli".into(),
             track: cli(),
+            employee_id: None,
             parent_thread_id: Some(parent.thread_id.clone()),
         })
         .await
@@ -732,6 +737,7 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
             role_id: "orchestrator".into(),
             title: "depth-1-native".into(),
             track: native(),
+            employee_id: None,
             parent_thread_id: Some(parent.thread_id.clone()),
         })
         .await
@@ -856,6 +862,7 @@ async fn peer_symmetry_native_orchestrator_delegates_to_cli_worker() {
             role_id: "orchestrator".into(),
             title: "native-orchestrator".into(),
             track: native(),
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -949,6 +956,7 @@ async fn non_orchestrator_role_does_not_receive_delegation_tools() {
             role_id: "editor".into(),
             title: "native-editor".into(),
             track: native(),
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -984,6 +992,7 @@ async fn non_orchestrator_role_does_not_receive_delegation_tools() {
             role_id: "editor".into(),
             title: "cli-editor".into(),
             track: cli(),
+            employee_id: None,
             parent_thread_id: None,
         })
         .await

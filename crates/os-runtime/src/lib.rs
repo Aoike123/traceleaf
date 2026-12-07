@@ -133,6 +133,8 @@ pub struct CreateThreadSpec {
     pub title: String,
     pub track: ExecutionTrack,
     pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub employee_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,6 +200,11 @@ pub trait AgentRuntime: Send + Sync {
     async fn cancel(&self, thread_id: &str) -> Result<(), RuntimeError>;
     async fn switch_track(&self, thread_id: &str, next: ExecutionTrack)
     -> Result<(), RuntimeError>;
+    async fn sync_cached_track(
+        &self,
+        thread_id: &str,
+        next: ExecutionTrack,
+    ) -> Result<(), RuntimeError>;
 }
 
 pub mod cli_orchestrator;

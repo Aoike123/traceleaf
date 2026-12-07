@@ -480,6 +480,7 @@ async fn sqlite_threads_and_forks_can_write_through_cli_in_their_own_worktrees()
             role_id: "editor".into(),
             title: "parent".into(),
             track: cli(),
+            employee_id: None,
             parent_thread_id: None,
         })
         .await
@@ -914,6 +915,7 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
                     model: None,
                     reasoning_effort: None,
                 },
+                employee_id: None,
                 parent_thread_id: None,
             })
             .await
@@ -1061,6 +1063,7 @@ async fn dsh_headless_json_driver_isolates_and_redacts_api_secret() {
                 model: Some("deepseek-chat".into()),
                 reasoning_effort: None,
             },
+            employee_id: None,
             parent_thread_id: None,
         })
         .await

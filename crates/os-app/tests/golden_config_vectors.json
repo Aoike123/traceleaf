@@ -1,0 +1,867 @@
+{
+  "version": 1,
+  "effort_ladder": ["none", "minimal", "low", "medium", "high", "xhigh"],
+  "vectors": [
+    {
+      "id": "01_global_default_matrix",
+      "description": "No thread, employee, or method hub falls back to role_route under global Matrix mode",
+      "input": {
+        "role_route": {
+          "role_id": "director",
+          "studio_id": "video",
+          "primary_pool_id": "pool-a",
+          "fallback_pool_ids": ["pool-b"],
+          "pinned_account_id": null
+        },
+        "global_auto_substitute": true,
+        "request": {
+          "role_id": "director",
+          "studio_id": "video"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": null,
+        "combo_hub_source": "global",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "adaptive",
+          "pool_chain": ["pool-a", "pool-b"],
+          "model": "gpt-5.4",
+          "reasoning_effort": null
+        }
+      }
+    },
+    {
+      "id": "02_project_workflow_method_binding",
+      "description": "Project workflow method binding picks recommended method combo hub when thread and employee have no hub",
+      "input": {
+        "project_method_id": "method-1",
+        "method_bindings": [
+          { "method_id": "method-1", "combo_hub_id": "hub-alt", "is_recommended": false, "sort_order": 0 },
+          { "method_id": "method-1", "combo_hub_id": "hub-rec", "is_recommended": true, "sort_order": 1 }
+        ],
+        "combo_hubs": [
+          {
+            "id": "hub-alt",
+            "primary_track": { "track": "native", "pool_id": "pool-b", "model": "gpt-5.4-mini", "reasoning_effort": "low" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          },
+          {
+            "id": "hub-rec",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "high" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          }
+        ],
+        "global_auto_substitute": false,
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4-mini"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-rec",
+        "combo_hub_source": "method",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "high"
+        }
+      }
+    },
+    {
+      "id": "03_employee_overrides_method_hub",
+      "description": "Employee combo_hub_id takes precedence over Method binding",
+      "input": {
+        "employee": {
+          "id": "emp-1",
+          "combo_hub_id": "hub-emp",
+          "method_id": "method-1"
+        },
+        "method_bindings": [
+          { "method_id": "method-1", "combo_hub_id": "hub-method", "is_recommended": true, "sort_order": 0 }
+        ],
+        "combo_hubs": [
+          {
+            "id": "hub-method",
+            "primary_track": { "track": "native", "pool_id": "pool-b", "model": "gpt-5.4-mini", "reasoning_effort": "low" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          },
+          {
+            "id": "hub-emp",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "medium" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          }
+        ],
+        "global_auto_substitute": false,
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4-mini"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-emp",
+        "combo_hub_source": "employee",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "medium"
+        }
+      }
+    },
+    {
+      "id": "04_thread_overrides_employee_hub",
+      "description": "Thread combo_hub_id takes precedence over Employee combo_hub_id",
+      "input": {
+        "thread": {
+          "combo_hub_id": "hub-thread"
+        },
+        "employee": {
+          "id": "emp-1",
+          "combo_hub_id": "hub-emp"
+        },
+        "combo_hubs": [
+          {
+            "id": "hub-emp",
+            "primary_track": { "track": "native", "pool_id": "pool-b", "model": "gpt-5.4", "reasoning_effort": "low" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          },
+          {
+            "id": "hub-thread",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "xhigh" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          }
+        ],
+        "global_auto_substitute": false,
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-thread",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "xhigh"
+        }
+      }
+    },
+    {
+      "id": "05_missing_hub_falls_back_with_notice",
+      "description": "Deleted thread combo hub recorded in config_notices falls back to employee hub while preserving missing_combo_hub notice",
+      "input": {
+        "thread": {
+          "combo_hub_id": null,
+          "missing_combo_hub": "hub-deleted"
+        },
+        "employee": {
+          "id": "emp-1",
+          "combo_hub_id": "hub-emp"
+        },
+        "combo_hubs": [
+          {
+            "id": "hub-emp",
+            "primary_track": { "track": "native", "pool_id": "pool-b", "model": "gpt-5.4", "reasoning_effort": "medium" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          }
+        ],
+        "global_auto_substitute": false,
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-emp",
+        "combo_hub_source": "employee",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": "hub-deleted",
+        "track": {
+          "track": "native",
+          "pool_id": "pool-b",
+          "model": "gpt-5.4",
+          "reasoning_effort": "medium"
+        }
+      }
+    },
+    {
+      "id": "06_thread_non_explicit_inherits_employee_pinned",
+      "description": "Thread with usage_priority_explicit=false and Matrix default inherits Employee Pinned",
+      "input": {
+        "thread": {
+          "combo_hub_id": "hub-b",
+          "usage_priority": { "mode": "matrix" },
+          "usage_priority_explicit": false,
+          "pinned_pool_id": null
+        },
+        "employee": {
+          "id": "emp-1",
+          "model_hub": {
+            "usage_priority": { "mode": "pinned", "pool_id": "pool-a" }
+          }
+        },
+        "combo_hubs": [
+          {
+            "id": "hub-b",
+            "primary_track": { "track": "native", "pool_id": "pool-b", "model": "gpt-5.4", "reasoning_effort": "high" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          }
+        ],
+        "global_auto_substitute": true,
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-b",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "employee",
+        "pinned_account_source": "employee",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "high"
+        }
+      }
+    },
+    {
+      "id": "07_thread_explicit_matrix_overrides_employee_pinned",
+      "description": "Thread with usage_priority_explicit=true and Matrix explicitly overrides Employee Pinned",
+      "input": {
+        "thread": {
+          "combo_hub_id": "hub-b",
+          "usage_priority": { "mode": "matrix" },
+          "usage_priority_explicit": true,
+          "pinned_pool_id": null
+        },
+        "employee": {
+          "id": "emp-1",
+          "model_hub": {
+            "usage_priority": { "mode": "pinned", "pool_id": "pool-a" }
+          }
+        },
+        "combo_hubs": [
+          {
+            "id": "hub-b",
+            "primary_track": { "track": "native", "pool_id": "pool-b", "model": "gpt-5.4", "reasoning_effort": "high" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          }
+        ],
+        "global_auto_substitute": false,
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-b",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "thread",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-b",
+          "model": "gpt-5.4",
+          "reasoning_effort": "high"
+        }
+      }
+    },
+    {
+      "id": "08_pinned_a_strictly_beats_hub_primary_track_b",
+      "description": "Pinned(pool-a) locks single-pool Native track strictly to pool-a even when hub primary_track and slot point to pool-b",
+      "input": {
+        "thread": {
+          "combo_hub_id": "hub-b",
+          "usage_priority": { "mode": "pinned", "pool_id": "pool-a" },
+          "usage_priority_explicit": true,
+          "pinned_pool_id": "pool-a"
+        },
+        "combo_hubs": [
+          {
+            "id": "hub-b",
+            "primary_track": { "track": "native", "pool_id": "pool-b", "model": "gpt-5.4", "reasoning_effort": "medium" },
+            "step_assignments": [
+              {
+                "role_id": "editor",
+                "primary_pool_id": "pool-b",
+                "fallback_pool_ids": ["pool-c"],
+                "auto_substitute": true,
+                "priority": 100
+              }
+            ],
+            "param_priority": "panel"
+          }
+        ],
+        "global_auto_substitute": true,
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_b",
+            "pool_id": "pool-b",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://b.invalid" },
+            "credential_ref": "c_b",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-b",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "thread",
+        "pinned_account_source": "thread",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "medium"
+        }
+      }
+    },
+    {
+      "id": "09_param_priority_panel",
+      "description": "ParamPriority::Panel lets hub primary_track model and effort win over slot and call",
+      "input": {
+        "thread": { "combo_hub_id": "hub-panel" },
+        "combo_hubs": [
+          {
+            "id": "hub-panel",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "low" },
+            "step_assignments": [
+              { "role_id": "editor", "primary_pool_id": "pool-a", "model": "gpt-5.4-mini", "reasoning_effort": "medium" }
+            ],
+            "param_priority": "panel"
+          }
+        ],
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code",
+          "model": "o3",
+          "reasoning_effort": "xhigh"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4", "gpt-5.4-mini", "o3"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-panel",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "low"
+        }
+      }
+    },
+    {
+      "id": "10_param_priority_role",
+      "description": "ParamPriority::Role lets role slot model and effort win over call and panel",
+      "input": {
+        "thread": { "combo_hub_id": "hub-role" },
+        "combo_hubs": [
+          {
+            "id": "hub-role",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "xhigh" },
+            "step_assignments": [
+              { "role_id": "editor", "primary_pool_id": "pool-a", "model": "gpt-5.4-mini", "reasoning_effort": "medium" }
+            ],
+            "param_priority": "role"
+          }
+        ],
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code",
+          "model": "o3",
+          "reasoning_effort": "low"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4", "gpt-5.4-mini", "o3"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-role",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4-mini",
+          "reasoning_effort": "medium"
+        }
+      }
+    },
+    {
+      "id": "11_param_priority_call",
+      "description": "ParamPriority::Call lets per-call model and effort win over role slot and panel",
+      "input": {
+        "thread": { "combo_hub_id": "hub-call" },
+        "combo_hubs": [
+          {
+            "id": "hub-call",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "low" },
+            "step_assignments": [
+              { "role_id": "editor", "primary_pool_id": "pool-a", "model": "gpt-5.4-mini", "reasoning_effort": "medium" }
+            ],
+            "param_priority": "call"
+          }
+        ],
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code",
+          "model": "o3",
+          "reasoning_effort": "xhigh"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4", "gpt-5.4-mini", "o3"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-call",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "o3",
+          "reasoning_effort": "xhigh"
+        }
+      }
+    },
+    {
+      "id": "12_read_only_role_dominance",
+      "description": "Read-only role forces slot model and effort even when hub sets ParamPriority::Call",
+      "input": {
+        "thread": { "combo_hub_id": "hub-ro" },
+        "combo_hubs": [
+          {
+            "id": "hub-ro",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4-mini", "reasoning_effort": "low" },
+            "step_assignments": [
+              { "role_id": "reviewer", "primary_pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "high" }
+            ],
+            "param_priority": "call"
+          }
+        ],
+        "request": {
+          "role_id": "reviewer",
+          "studio_id": "code",
+          "model": "gpt-5.4-mini",
+          "reasoning_effort": "none"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4", "gpt-5.4-mini"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-ro",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "overrides_applied": ["read_only_dominance"],
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "high"
+        }
+      }
+    },
+    {
+      "id": "13_lock_model_dominance_non_readonly_role",
+      "description": "Slot with lock_model=true forces slot model and effort on a non-readonly role under ParamPriority::Call",
+      "input": {
+        "thread": { "combo_hub_id": "hub-lock" },
+        "combo_hubs": [
+          {
+            "id": "hub-lock",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4-mini", "reasoning_effort": "low" },
+            "step_assignments": [
+              { "role_id": "editor", "primary_pool_id": "pool-a", "model": "gpt-5.4", "reasoning_effort": "xhigh", "lock_model": true }
+            ],
+            "param_priority": "call"
+          }
+        ],
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code",
+          "model": "gpt-5.4-mini",
+          "reasoning_effort": "low"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4", "gpt-5.4-mini"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-lock",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "overrides_applied": ["read_only_dominance"],
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4",
+          "reasoning_effort": "xhigh"
+        }
+      }
+    },
+    {
+      "id": "14_effort_clamping_ladder",
+      "description": "Mini model clamps xhigh down to medium on EFFORT_LADDER",
+      "input": {
+        "thread": { "combo_hub_id": "hub-mini" },
+        "combo_hubs": [
+          {
+            "id": "hub-mini",
+            "primary_track": { "track": "native", "pool_id": "pool-a", "model": "gpt-5.4-mini", "reasoning_effort": "xhigh" },
+            "step_assignments": [],
+            "param_priority": "panel"
+          }
+        ],
+        "request": {
+          "role_id": "editor",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_a",
+            "pool_id": "pool-a",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://a.invalid" },
+            "credential_ref": "c_a",
+            "models": ["gpt-5.4-mini"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-mini",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "clamped_effort": "clamped reasoning_effort `xhigh` -> `medium` for model `gpt-5.4-mini`",
+        "track": {
+          "track": "native",
+          "pool_id": "pool-a",
+          "model": "gpt-5.4-mini",
+          "reasoning_effort": "medium"
+        }
+      }
+    },
+    {
+      "id": "15_exclusive_group_auto_substitute",
+      "description": "Exhausted primary pool substitutes highest-priority sibling in the same exclusive_group",
+      "input": {
+        "thread": { "combo_hub_id": "hub-ex" },
+        "combo_hubs": [
+          {
+            "id": "hub-ex",
+            "step_assignments": [
+              { "role_id": "coder", "primary_pool_id": "pool-dead", "exclusive_group": "g1", "priority": 100, "auto_substitute": true },
+              { "role_id": "sib_low", "primary_pool_id": "pool-low", "exclusive_group": "g1", "priority": 50 },
+              { "role_id": "sib_high", "primary_pool_id": "pool-high", "exclusive_group": "g1", "priority": 90 }
+            ],
+            "param_priority": "role"
+          }
+        ],
+        "exhausted_pools": ["pool-dead"],
+        "request": {
+          "role_id": "coder",
+          "studio_id": "code"
+        },
+        "endpoints": [
+          {
+            "id": "ep_dead",
+            "pool_id": "pool-dead",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://dead.invalid" },
+            "credential_ref": "c_dead",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_low",
+            "pool_id": "pool-low",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://low.invalid" },
+            "credential_ref": "c_low",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          },
+          {
+            "id": "ep_high",
+            "pool_id": "pool-high",
+            "endpoint_kind": { "kind": "llm_api", "protocol": "openai_completions", "base_url": "https://high.invalid" },
+            "credential_ref": "c_high",
+            "models": ["gpt-5.4"],
+            "weight": 1,
+            "max_concurrency": 4,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "combo_hub_id": "hub-ex",
+        "combo_hub_source": "thread",
+        "usage_priority_source": "global",
+        "pinned_account_source": "global",
+        "missing_combo_hub": null,
+        "substituted_from": "↪ 替补 pool-dead -> pool-high",
+        "track": {
+          "track": "adaptive",
+          "pool_chain": ["pool-high", "pool-low"],
+          "model": "gpt-5.4",
+          "reasoning_effort": null
+        }
+      }
+    }
+  ]
+}

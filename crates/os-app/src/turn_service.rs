@@ -12,7 +12,10 @@ use crate::{
     error::AppError,
 };
 
-pub(super) fn thread_summary_from_db(row: os_db::Thread) -> Result<ThreadSummary, AppError> {
+pub(super) fn thread_summary_from_db(
+    row: os_db::Thread,
+    missing_combo_hub: Option<String>,
+) -> Result<ThreadSummary, AppError> {
     let track: ExecutionTrack = serde_json::from_str(&row.track_json)
         .map_err(|e| AppError::Runtime(format!("corrupt thread track_json: {e}")))?;
     let usage_priority: UsagePriority =
@@ -33,8 +36,11 @@ pub(super) fn thread_summary_from_db(row: os_db::Thread) -> Result<ThreadSummary
         created_at_ms: row.created_at_ms,
         updated_at_ms: row.updated_at_ms,
         combo_hub_id: row.combo_hub_id,
+        employee_id: row.employee_id,
         usage_priority,
+        usage_priority_explicit: row.usage_priority_explicit,
         pinned_pool_id: row.pinned_pool_id,
+        missing_combo_hub,
     })
 }
 
@@ -99,13 +105,47 @@ pub(crate) fn validate_execution_track(track: &ExecutionTrack) -> Result<(), App
 }
 
 impl MeridianApp {
-    pub async fn create_thread(&self, spec: CreateThreadSpec) -> Result<ThreadHandle, AppError> {
+    pub async fn create_thread(
+        &self,
+        mut spec: CreateThreadSpec,
+    ) -> Result<ThreadHandle, AppError> {
         if spec.workspace_id.trim().is_empty() || spec.studio_id.trim().is_empty() {
             return Err(AppError::InvalidArgument(
                 "workspace_id and studio_id must not be empty".into(),
             ));
         }
         registered_root(&self.db, &spec.workspace_id, &spec.studio_id).await?;
+        if let Some(ref raw_emp_id) = spec.employee_id {
+            let trimmed = raw_emp_id.trim().to_string();
+            if trimmed.is_empty() {
+                spec.employee_id = None;
+            } else {
+                let db = self.db.clone();
+                let eid = trimmed.clone();
+                let studio_id = spec.studio_id.clone();
+                let workspace_id = spec.workspace_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let emp = db
+                        .employee(&eid)?
+                        .ok_or_else(|| AppError::NotFound(format!("employee `{eid}` not found")))?;
+                    if emp.view_kind != studio_id {
+                        return Err(AppError::InvalidArgument(format!(
+                            "employee `{eid}` studio `{}` does not match thread studio `{studio_id}`",
+                            emp.view_kind
+                        )));
+                    }
+                    if emp.workspace_id.as_deref().is_some_and(|w| w != workspace_id) {
+                        return Err(AppError::InvalidArgument(format!(
+                            "employee `{eid}` belongs to a different workspace than thread"
+                        )));
+                    }
+                    Ok::<_, AppError>(())
+                })
+                .await
+                .map_err(|e| AppError::Runtime(format!("validate employee_id failed: {e}")))??;
+                spec.employee_id = Some(trimmed);
+            }
+        }
         crate::sync_track_quota_guard(&self.quota_guards, &spec.track);
         Ok(self.runtime.create_thread(spec).await?)
     }
@@ -277,17 +317,21 @@ impl MeridianApp {
             ));
         }
         validate_execution_track(&track)?;
+        let _thread_lock = self.lock_thread_config(thread_id.trim()).await;
         crate::sync_track_quota_guard(&self.quota_guards, &track);
         self.runtime.switch_track(thread_id, track).await?;
         let tid = thread_id.to_owned();
         let db = self.db.clone();
-        let row = tokio::task::spawn_blocking(move || {
-            db.thread(&tid)?
-                .ok_or_else(|| AppError::NotFound(format!("thread `{tid}` not found")))
+        let (row, missing) = tokio::task::spawn_blocking(move || {
+            let row = db
+                .thread(&tid)?
+                .ok_or_else(|| AppError::NotFound(format!("thread `{tid}` not found")))?;
+            let missing = db.get_config_notice("thread", &tid)?;
+            Ok::<_, AppError>((row, missing))
         })
         .await
         .map_err(|e| AppError::Runtime(format!("reload thread failed: {e}")))??;
-        thread_summary_from_db(row)
+        thread_summary_from_db(row, missing)
     }
 
     pub async fn list_thread_nodes(&self, thread_id: &str) -> Result<ThreadHistoryView, AppError> {
@@ -298,11 +342,12 @@ impl MeridianApp {
         }
         let tid = thread_id.to_owned();
         let db = self.db.clone();
-        let (thread_row, nodes, leaves) = tokio::task::spawn_blocking(move || {
+        let (thread_row, nodes, leaves, missing) = tokio::task::spawn_blocking(move || {
             let thread = db.thread(&tid)?;
             let nodes = db.list_thread_nodes(&tid)?;
             let leaves = db.list_branch_leaves(&tid)?;
-            Ok::<_, os_db::DbError>((thread, nodes, leaves))
+            let missing = db.get_config_notice("thread", &tid)?;
+            Ok::<_, os_db::DbError>((thread, nodes, leaves, missing))
         })
         .await
         .map_err(|e| AppError::Runtime(format!("list thread nodes failed: {e}")))??;
@@ -310,7 +355,7 @@ impl MeridianApp {
         let thread = thread_row
             .ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))?;
         Ok(ThreadHistoryView {
-            thread: thread_summary_from_db(thread)?,
+            thread: thread_summary_from_db(thread, missing)?,
             nodes: nodes
                 .into_iter()
                 .map(|n| ThreadNodeView {
@@ -377,10 +422,15 @@ impl MeridianApp {
         self.runtime.switch_branch(thread_id, leaf_node_id).await?;
         let tid = thread_id.to_owned();
         let db = self.db.clone();
-        let updated = tokio::task::spawn_blocking(move || db.thread(&tid))
-            .await
-            .map_err(|e| AppError::Runtime(format!("load thread failed: {e}")))??
-            .ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))?;
-        thread_summary_from_db(updated)
+        let (updated, missing) = tokio::task::spawn_blocking(move || {
+            let row = db.thread(&tid)?;
+            let missing = db.get_config_notice("thread", &tid)?;
+            Ok::<_, os_db::DbError>((row, missing))
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("load thread failed: {e}")))??;
+        let updated =
+            updated.ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))?;
+        thread_summary_from_db(updated, missing)
     }
 }

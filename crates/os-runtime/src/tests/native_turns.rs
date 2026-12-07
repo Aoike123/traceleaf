@@ -201,6 +201,7 @@ async fn code_shell_deadline_reaps_the_child_before_releasing_its_write_lease() 
             role_id: "editor".into(),
             title: "shell timeout".into(),
             track: native(),
+            employee_id: None,
             parent_thread_id: None,
         })
         .await

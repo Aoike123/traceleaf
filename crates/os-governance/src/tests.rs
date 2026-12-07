@@ -194,7 +194,7 @@ fn attention_item(
         id: id.to_string(),
         studio_id: "studio-attention".to_string(),
         workspace_id: "ws-attention".to_string(),
-        thread_id: "thread-attention".to_string(),
+        thread_id: Some("thread-attention".to_string()),
         kind,
         priority,
         summary: format!("attention item {id}"),
@@ -305,6 +305,30 @@ fn attention_queue_priority_order_all_kinds_and_atomic_resolution() {
     assert_eq!(job.as_deref(), Some("job-1"));
     let (_, retry_job) = resolve_attention_and_apply(&db, "job-alert", resolution).unwrap();
     assert_eq!(retry_job, None);
+
+    // Threadless AmbiguousAlert is allowed and resolves with `{ verified, outcome }`.
+    let mut threadless_alert =
+        attention_item("job-alert-null", AttentionKind::AmbiguousAlert, 1, 501);
+    threadless_alert.thread_id = None;
+    threadless_alert.payload_json = json!({"job_id":"job-null-1"});
+    block_on(queue.enqueue(threadless_alert)).unwrap();
+    let (resolved_null, job_null) = resolve_attention_and_apply(
+        &db,
+        "job-alert-null",
+        json!({"verified": true, "outcome": "not_billed"}),
+    )
+    .unwrap();
+    assert_eq!(resolved_null.thread_id, None);
+    assert_eq!(resolved_null.status, ATTENTION_STATUS_RESOLVED);
+    assert_eq!(job_null.as_deref(), Some("job-null-1"));
+
+    // Threadless non-ambiguous attention items are rejected.
+    let mut threadless_approval = attention_item("bad-null", AttentionKind::Approval, 1, 502);
+    threadless_approval.thread_id = None;
+    assert!(matches!(
+        block_on(queue.enqueue(threadless_approval)),
+        Err(OsError::InvalidArgument(_))
+    ));
 }
 
 fn make_steps(count: usize) -> Vec<WorkflowStep> {

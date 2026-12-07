@@ -102,6 +102,10 @@ impl MeridianApp {
                             params![tid, now],
                         )?;
                     } else {
+                        tx.execute(
+                            "DELETE FROM config_notices WHERE scope_kind = 'thread' AND scope_id = ?1",
+                            [&tid],
+                        )?;
                         tx.execute("DELETE FROM telemetry_media_jobs WHERE thread_id = ?1", [&tid])?;
                         tx.execute("DELETE FROM threads WHERE id = ?1", [&tid])?;
                     }

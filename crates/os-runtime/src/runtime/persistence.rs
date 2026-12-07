@@ -71,30 +71,33 @@ pub(super) fn hydrate(conn: &Connection, tid: &str) -> Result<Thread, RuntimeErr
 
 pub(super) fn read_thread(conn: &Connection, tid: &str) -> Result<Thread, RuntimeError> {
     let mut select = conn.prepare_cached(
-        "SELECT workspace_id, studio_id, role_id, title, parent_thread_id, track_json, active_leaf_id
+        "SELECT workspace_id, studio_id, role_id, title, parent_thread_id, employee_id, track_json, active_leaf_id
          FROM threads WHERE id=?1"
     ).map_err(error)?;
-    let (workspace_id, studio_id, role_id, title, parent_thread_id, track, mut leaf) = select
-        .query_row([tid], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })
-        .optional()
-        .map_err(error)?
-        .ok_or_else(|| RuntimeError::ThreadNotFound(tid.into()))?;
+    let (workspace_id, studio_id, role_id, title, parent_thread_id, employee_id, track, mut leaf) =
+        select
+            .query_row([tid], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })
+            .optional()
+            .map_err(error)?
+            .ok_or_else(|| RuntimeError::ThreadNotFound(tid.into()))?;
     let spec = CreateThreadSpec {
         workspace_id,
         studio_id,
         role_id,
         title,
         parent_thread_id,
+        employee_id,
         track: serde_json::from_str(&track).map_err(error)?,
     };
     let mut parent = spec.parent_thread_id.clone();

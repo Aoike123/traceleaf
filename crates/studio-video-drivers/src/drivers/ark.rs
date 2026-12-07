@@ -285,10 +285,10 @@ async fn speech(http: &HttpClient, input: &Input<'_>) -> Result<MediaDriverResul
 
 #[async_trait]
 impl MediaDriver for Ark {
-    fn descriptor(&self) -> &'static DriverDescriptor {
+    fn descriptor(&self) -> &DriverDescriptor {
         &metadata::ARK
     }
-    fn default_base_url(&self, operation: Operation) -> &'static str {
+    fn default_base_url(&self, operation: Operation) -> &str {
         if operation == Operation::Speech {
             "https://openspeech.bytedance.com/api/v3"
         } else {

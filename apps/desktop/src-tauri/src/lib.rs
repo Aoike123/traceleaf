@@ -376,6 +376,7 @@ mod tests {
                 studio_id: "video".into(),
                 role_id: "director".into(),
                 title: "Local provider".into(),
+                employee_id: None,
                 parent_thread_id: None,
                 track: ExecutionTrack::Native {
                     pool_id: "api".into(),
@@ -419,7 +420,7 @@ mod tests {
                 id: "approval".into(),
                 studio_id: "video".into(),
                 workspace_id: "ws".into(),
-                thread_id: thread.thread_id.clone(),
+                thread_id: Some(thread.thread_id.clone()),
                 kind: AttentionKind::Approval,
                 priority: 1,
                 summary: "Approve".into(),

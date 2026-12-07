@@ -383,8 +383,8 @@ async fn durable_ambiguity_survives_restart_until_ceo_resolution() {
     assert_eq!(inbox.len(), 1);
     let item = &inbox[0];
     assert_eq!(
-        (&*item.kind, &*item.workspace_id, &*item.thread_id),
-        ("ambiguous_alert", "project", "film")
+        (&*item.kind, &*item.workspace_id, item.thread_id.as_deref()),
+        ("ambiguous_alert", "project", Some("film"))
     );
     assert!(item.payload_json.contains("lost upstream acknowledgement"));
     assert_eq!(db.media_job("job").unwrap().unwrap().status, "ambiguous");
@@ -1524,4 +1524,248 @@ async fn resolve_adaptive_candidate_matrix_vs_pinned_and_reentrant_budget_check(
             .is_err()
     );
     assert!(router.resolve_ambiguous("adaptive-ambig"));
+}
+
+#[tokio::test]
+async fn shared_primary_quota_guard_isolates_hub_chains_and_recovers_on_reset() {
+    let ep_s = PoolEndpoint {
+        id: "ep_s".into(),
+        pool_id: "pool_shared_s".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiResponses,
+            base_url: "https://s.invalid/v1".into(),
+        },
+        credential_ref: "vault:s".into(),
+        models: vec!["gpt-5.4".into()],
+        weight: 100,
+        max_concurrency: 2,
+        enabled: true,
+    };
+    let ep_a = PoolEndpoint {
+        id: "ep_a".into(),
+        pool_id: "pool_hub_a".into(),
+        ..ep_s.clone()
+    };
+    let ep_b = PoolEndpoint {
+        id: "ep_b".into(),
+        pool_id: "pool_hub_b".into(),
+        max_concurrency: 1,
+        ..ep_s.clone()
+    };
+
+    let router = ManagedPoolRouter::new(vec![ep_s, ep_a, ep_b]);
+    let guards = Arc::new(crate::QuotaGuardRegistry::new());
+    guards.sync_pool_chain(&["pool_shared_s".into(), "pool_hub_a".into()]);
+    guards.sync_pool_chain(&["pool_shared_s".into(), "pool_hub_b".into()]);
+
+    let t0 = 5_000_000i64;
+    let reset_at = t0 + 10_000;
+    guards.get("pool_shared_s").unwrap().mark_exhausted_at(
+        t0,
+        Some(reset_at),
+        QuotaWindowKind::FiveHour,
+    );
+
+    let chain_1 = vec!["pool_shared_s".to_string(), "pool_hub_a".to_string()];
+    let chain_2 = vec!["pool_shared_s".to_string(), "pool_hub_b".to_string()];
+    let empty_excl = HashSet::new();
+
+    // Even when `pool_hub_b` is saturated, Hub 2 must still choose `pool_hub_b` (never `pool_hub_a` or exhausted `pool_shared_s`).
+    let held_b = router
+        .acquire(
+            request("pool_hub_b", RoutingStrategy::StickyPriority),
+            token(),
+        )
+        .await
+        .unwrap();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let r = router.clone();
+        let g = guards.clone();
+        let c1 = chain_1.clone();
+        let c2 = chain_2.clone();
+        let excl = empty_excl.clone();
+        tasks.spawn(async move {
+            if i % 2 == 0 {
+                let pick = r
+                    .resolve_adaptive_candidate_at(
+                        &c1,
+                        Some(&g),
+                        Some("gpt-5.4"),
+                        &excl,
+                        None,
+                        None,
+                        None,
+                        false,
+                        reset_at - 1,
+                    )
+                    .unwrap();
+                assert_eq!(pick.pool_id, "pool_hub_a");
+            } else {
+                let pick = r
+                    .resolve_adaptive_candidate_at(
+                        &c2,
+                        Some(&g),
+                        Some("gpt-5.4"),
+                        &excl,
+                        None,
+                        None,
+                        None,
+                        false,
+                        reset_at - 1,
+                    )
+                    .unwrap();
+                assert_eq!(pick.pool_id, "pool_hub_b");
+            }
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res.unwrap();
+    }
+    drop(held_b);
+
+    // At `resets_at_ms`, both Hub 1 and Hub 2 auto-recover back to `pool_shared_s`.
+    for chain in [&chain_1, &chain_2] {
+        let recovered = router
+            .resolve_adaptive_candidate_at(
+                chain,
+                Some(&guards),
+                Some("gpt-5.4"),
+                &empty_excl,
+                None,
+                None,
+                None,
+                false,
+                reset_at,
+            )
+            .unwrap();
+        assert_eq!(recovered.pool_id, "pool_shared_s");
+    }
+}
+
+#[tokio::test]
+async fn circuit_broken_account_fails_closed_at_acquire_and_on_storage_error() {
+    let db = OsDb::open_in_memory().unwrap();
+    db.insert_account(&os_db::Account {
+        account_id: "acct_broken".into(),
+        name: "Broken".into(),
+        platform: "code".into(),
+        workspace_id: None,
+        profile_tier: None,
+        daily_budget_usd: 10.0,
+        monthly_budget_usd: 100.0,
+        spent_today_usd: 10.0,
+        spent_month_usd: 10.0,
+        circuit_broken: true,
+        circuit_reason: Some("budget".into()),
+        status: "frozen".into(),
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+    db.insert_account(&os_db::Account {
+        account_id: "acct_ok".into(),
+        name: "Healthy".into(),
+        platform: "code".into(),
+        workspace_id: None,
+        profile_tier: None,
+        daily_budget_usd: 10.0,
+        monthly_budget_usd: 100.0,
+        spent_today_usd: 0.0,
+        spent_month_usd: 0.0,
+        circuit_broken: false,
+        circuit_reason: None,
+        status: "active".into(),
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+
+    let broken_cli = PoolEndpoint {
+        id: "ep_cli_broken".into(),
+        pool_id: "pool_fixed_cli".into(),
+        endpoint_kind: EndpointKind::CliOAuth {
+            backend: CliBackend::Codex,
+            isolated_home: std::path::PathBuf::from("/tmp/broken"),
+            account_id: "acct_broken".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: 100,
+        max_concurrency: 1,
+        enabled: true,
+    };
+    let ok_cli = PoolEndpoint {
+        id: "ep_cli_ok".into(),
+        pool_id: "pool_mixed_cli".into(),
+        endpoint_kind: EndpointKind::CliDriver {
+            driver_id: "dsh".into(),
+            protocol: CliProtocol::DshHeadlessJson,
+            command: "dsh".into(),
+            args: Vec::new(),
+            auth_mode: CliAuthMode::HostAuth,
+            isolated_home: None,
+            account_id: Some("acct_ok".into()),
+            api_key_env: None,
+            base_url: None,
+            api_protocol: None,
+            extra_env: Default::default(),
+            sandbox_args: Vec::new(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: 100,
+        max_concurrency: 1,
+        enabled: true,
+    };
+    let broken_driver_same_pool = PoolEndpoint {
+        id: "ep_cli_broken_mix".into(),
+        pool_id: "pool_mixed_cli".into(),
+        weight: 500,
+        ..broken_cli.clone()
+    };
+
+    let router = ManagedPoolRouter::with_db(
+        vec![broken_cli, broken_driver_same_pool, ok_cli],
+        db.clone(),
+    )
+    .unwrap();
+
+    // Fixed ExternalCli pool with only circuit_broken account is rejected.
+    let err = router
+        .acquire(
+            request("pool_fixed_cli", RoutingStrategy::StickyPriority),
+            token(),
+        )
+        .await
+        .expect_err("circuit_broken account must fail-closed on acquire");
+    assert!(matches!(err, PoolError::NoHealthyEndpoint(_)));
+
+    // Mixed pool skips circuit_broken endpoint and admits healthy sibling.
+    let lease = router
+        .acquire(
+            request("pool_mixed_cli", RoutingStrategy::StickyPriority),
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lease.endpoint.id, "ep_cli_ok");
+    drop(lease);
+
+    // Storage failure reading `accounts` must fail-closed with `PoolError::Storage`, never empty set.
+    db.with_conn(|conn| {
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        conn.execute("DROP TABLE accounts", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let db_err = router
+        .acquire(
+            request("pool_mixed_cli", RoutingStrategy::StickyPriority),
+            token(),
+        )
+        .await
+        .expect_err("DB failure reading accounts must fail closed");
+    assert!(matches!(db_err, PoolError::Storage(_)));
 }

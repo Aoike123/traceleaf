@@ -264,8 +264,8 @@ impl AgentRuntimeImpl {
                     (&spec.workspace_id, &spec.studio_id, root.to_string_lossy().as_ref(), at),
                 )?;
                 tx.execute(
-                    "INSERT INTO threads(id,workspace_id,studio_id,parent_thread_id,role_id,title,track_json,status,created_at_ms,updated_at_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'idle',?8,?8)",
+                    "INSERT INTO threads(id,workspace_id,studio_id,parent_thread_id,role_id,title,track_json,employee_id,status,created_at_ms,updated_at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'idle',?9,?9)",
                     (
                         &tid,
                         &spec.workspace_id,
@@ -274,6 +274,7 @@ impl AgentRuntimeImpl {
                         &spec.role_id,
                         &spec.title,
                         &track_json,
+                        &spec.employee_id,
                         at,
                     ),
                 )?;

@@ -8,7 +8,7 @@ use os_db::{
     ComboHub, Department, Employee, MethodComboBindingRow, rusqlite::OptionalExtension,
     rusqlite::params,
 };
-use os_runtime::ExecutionTrack;
+use os_runtime::{AgentRuntime, ExecutionTrack};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -24,18 +24,8 @@ use crate::{
 };
 
 fn parse_view_kind(raw: &str) -> Result<EmployeeViewKind, AppError> {
-    match raw {
-        "code" => Ok(EmployeeViewKind::Code),
-        "video" => Ok(EmployeeViewKind::Video),
-        other => Err(AppError::Database(format!("invalid view_kind `{other}`"))),
-    }
-}
-
-fn view_kind_str(kind: EmployeeViewKind) -> &'static str {
-    match kind {
-        EmployeeViewKind::Code => "code",
-        EmployeeViewKind::Video => "video",
-    }
+    EmployeeViewKind::new(raw)
+        .map_err(|msg| AppError::Database(format!("invalid view_kind: {msg}")))
 }
 
 pub(crate) fn department_to_record(row: Department) -> DepartmentRecord {
@@ -49,7 +39,10 @@ pub(crate) fn department_to_record(row: Department) -> DepartmentRecord {
     }
 }
 
-pub(crate) fn employee_to_record(row: Employee) -> Result<EmployeeRecord, AppError> {
+pub(crate) fn employee_to_record(
+    row: Employee,
+    missing_combo_hub: Option<String>,
+) -> Result<EmployeeRecord, AppError> {
     let view_kind = parse_view_kind(&row.view_kind)?;
     let model_hub: ModelCombinationHub = serde_json::from_str(&row.model_hub_json)
         .map_err(|e| AppError::Database(format!("corrupt employee model_hub_json: {e}")))?;
@@ -67,6 +60,7 @@ pub(crate) fn employee_to_record(row: Employee) -> Result<EmployeeRecord, AppErr
         view_kind,
         status: row.status,
         sort_order: i32::try_from(row.sort_order).unwrap_or(0),
+        missing_combo_hub,
         created_at_ms: row.created_at_ms,
         updated_at_ms: row.updated_at_ms,
     })
@@ -196,9 +190,15 @@ impl MeridianApp {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
+            let notices = db.list_config_notices()?;
             db.list_employees(dept.as_deref())?
                 .into_iter()
-                .map(employee_to_record)
+                .map(|row| {
+                    let missing = notices
+                        .get(&("employee".to_string(), row.id.clone()))
+                        .cloned();
+                    employee_to_record(row, missing)
+                })
                 .collect::<Result<Vec<_>, _>>()
         })
         .await
@@ -213,10 +213,16 @@ impl MeridianApp {
         let dept_id = request.department_id.trim().to_string();
         let name = request.name.trim().to_string();
         let role_id = request.role_id.trim().to_string();
-        if dept_id.is_empty() || name.is_empty() || role_id.is_empty() {
+        let view_kind = request.view_kind.as_str().trim().to_string();
+        if dept_id.is_empty() || name.is_empty() || role_id.is_empty() || view_kind.is_empty() {
             return Err(AppError::InvalidArgument(
-                "employee department_id, name, and role_id must not be empty".into(),
+                "employee department_id, name, role_id, and view_kind must not be empty".into(),
             ));
+        }
+        if self.studios.get(&view_kind).is_none() {
+            return Err(AppError::InvalidArgument(format!(
+                "unknown studio `{view_kind}` for employee view_kind"
+            )));
         }
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
@@ -255,10 +261,9 @@ impl MeridianApp {
                 let ws = db
                     .workspace(wid)?
                     .ok_or_else(|| AppError::NotFound(format!("workspace `{wid}` not found")))?;
-                let expected_studio = view_kind_str(request.view_kind);
-                if ws.studio_id != expected_studio {
+                if ws.studio_id != view_kind {
                     return Err(AppError::InvalidArgument(format!(
-                        "workspace `{wid}` studio `{}` does not match employee view_kind `{expected_studio}`",
+                        "workspace `{wid}` studio `{}` does not match employee view_kind `{view_kind}`",
                         ws.studio_id
                     )));
                 }
@@ -298,7 +303,7 @@ impl MeridianApp {
                 combo_hub_id,
                 model_hub_json,
                 workspace_id,
-                view_kind: view_kind_str(request.view_kind).to_string(),
+                view_kind,
                 status: existing
                     .as_ref()
                     .map(|e| e.status.clone())
@@ -311,7 +316,11 @@ impl MeridianApp {
                 updated_at_ms: now,
             };
             db.save_employee(&row)?;
-            employee_to_record(row)
+            if row.combo_hub_id.is_some() {
+                db.clear_config_notice("employee", &row.id)?;
+            }
+            let missing = db.get_config_notice("employee", &row.id)?;
+            employee_to_record(row, missing)
         })
         .await
         .map_err(|e| AppError::Runtime(format!("upsert employee failed: {e}")))?
@@ -381,7 +390,8 @@ impl MeridianApp {
             }
             row.updated_at_ms = now_ms();
             db.save_employee(&row)?;
-            employee_to_record(row)
+            db.clear_config_notice("employee", &emp_id)?;
+            employee_to_record(row, None)
         })
         .await
         .map_err(|e| AppError::Runtime(format!("set employee method hub failed: {e}")))?
@@ -565,76 +575,160 @@ impl MeridianApp {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
+        // Serialize per-thread config mutations across SQLite transaction + runtime cache sync.
+        let _thread_lock = self.lock_thread_config(&tid).await;
+        let endpoints: Vec<os_pool::PoolEndpoint> = self
+            .pool_router
+            .statuses()
+            .map_err(|e| AppError::Runtime(e.to_string()))?
+            .into_iter()
+            .map(|st| st.endpoint)
+            .collect();
+        let healthy_endpoints =
+            crate::config_resolver::preload_healthy_endpoints(&endpoints, Some(&self.pool_router));
+
         let db = self.db.clone();
+        let quota_guards = self.quota_guards.clone();
         let hub_id_q = hub_id.clone();
         let tid_q = tid.clone();
         let usage_clone = usage_priority.clone();
         let pinned_clone = explicit_pinned.clone();
         let emp_clone = emp_id.clone();
 
-        let hub_record = tokio::task::spawn_blocking(move || {
-            if db.thread(&tid_q)?.is_none() {
-                return Err(AppError::NotFound(format!("thread `{tid_q}` not found")));
-            }
-            let hub_record = match &hub_id_q {
-                Some(cid) => {
-                    let row = db
-                        .combo_hub(cid)?
-                        .ok_or_else(|| AppError::NotFound(format!("combo_hub `{cid}` not found")))?;
-                    let record = combo_hub_to_record(row)?;
-                    if let Some(ref track) = record.primary_track {
-                        validate_execution_track(track)?;
-                    }
-                    Some(record)
-                }
-                None => None,
-            };
+        let (updated_row, hub_record, effective_track, missing_notice) =
+            tokio::task::spawn_blocking(move || {
+                let mut tx_app_err: Option<AppError> = None;
+                let tx_res = db.write_transaction(|tx| {
+                    let Some(thread) = tx
+                        .query_row("SELECT * FROM threads WHERE id = ?1", [&tid_q], os_db::Thread::read)
+                        .optional()?
+                    else {
+                        tx_app_err = Some(AppError::NotFound(format!("thread `{tid_q}` not found")));
+                        return Err(os_db::DbError::InvalidData("not found".into()));
+                    };
 
-            let now = now_ms();
-            db.write_transaction(|tx| {
-                tx.execute(
-                    "UPDATE threads SET combo_hub_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![hub_id_q.as_deref(), now, &tid_q],
-                )?;
-
-                if let Some(ref usage) = usage_clone {
-                    let usage_json = serde_json::to_string(usage).map_err(|e| {
-                        os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
-                            Box::new(e),
-                        ))
-                    })?;
-                    tx.execute(
-                        "UPDATE threads SET usage_priority_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                        params![usage_json, now, &tid_q],
-                    )?;
-                    if pinned_clone.is_none() {
-                        let derived_pinned = match usage {
-                            UsagePriority::Pinned { pool_id } => Some(pool_id.as_str()),
-                            UsagePriority::Matrix => None,
+                    if let Some(ref employee_id) = emp_clone {
+                        let Some(emp) = tx
+                            .query_row(
+                                "SELECT * FROM employees WHERE id = ?1",
+                                [employee_id],
+                                Employee::read,
+                            )
+                            .optional()?
+                        else {
+                            tx_app_err =
+                                Some(AppError::NotFound(format!("employee `{employee_id}` not found")));
+                            return Err(os_db::DbError::InvalidData("not found".into()));
                         };
+                        if emp.view_kind != thread.studio_id {
+                            tx_app_err = Some(AppError::InvalidArgument(format!(
+                                "employee `{employee_id}` studio `{}` does not match thread studio `{}`",
+                                emp.view_kind, thread.studio_id
+                            )));
+                            return Err(os_db::DbError::InvalidData("studio mismatch".into()));
+                        }
+                        if emp
+                            .workspace_id
+                            .as_deref()
+                            .is_some_and(|wid| wid != thread.workspace_id)
+                        {
+                            tx_app_err = Some(AppError::InvalidArgument(format!(
+                                "employee `{employee_id}` belongs to a different workspace than thread `{tid_q}`"
+                            )));
+                            return Err(os_db::DbError::InvalidData("workspace mismatch".into()));
+                        }
+                        if thread
+                            .employee_id
+                            .as_deref()
+                            .is_some_and(|owner| owner != employee_id)
+                        {
+                            tx_app_err = Some(AppError::InvalidArgument(format!(
+                                "thread `{tid_q}` is owned by a different employee"
+                            )));
+                            return Err(os_db::DbError::InvalidData("employee ownership mismatch".into()));
+                        }
+                    }
+
+                    let hub_record = match &hub_id_q {
+                        Some(cid) => {
+                            let Some(row) = tx
+                                .query_row(
+                                    "SELECT * FROM combo_hubs WHERE id = ?1",
+                                    [cid],
+                                    ComboHub::read,
+                                )
+                                .optional()?
+                            else {
+                                tx_app_err =
+                                    Some(AppError::NotFound(format!("combo_hub `{cid}` not found")));
+                                return Err(os_db::DbError::InvalidData("not found".into()));
+                            };
+                            match combo_hub_to_record(row) {
+                                Ok(record) => {
+                                    if let Some(ref track) = record.primary_track
+                                        && let Err(err) = validate_execution_track(track)
+                                    {
+                                        tx_app_err = Some(err);
+                                        return Err(os_db::DbError::InvalidData("invalid track".into()));
+                                    }
+                                    Some(record)
+                                }
+                                Err(err) => {
+                                    tx_app_err = Some(err);
+                                    return Err(os_db::DbError::InvalidData("corrupt combo hub".into()));
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+
+                    let now = now_ms();
+                    tx.execute(
+                        "UPDATE threads SET combo_hub_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![hub_id_q.as_deref(), now, &tid_q],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM config_notices WHERE scope_kind = 'thread' AND scope_id = ?1",
+                        [&tid_q],
+                    )?;
+
+                    if let Some(ref usage) = usage_clone {
+                        let usage_json = serde_json::to_string(usage).map_err(|e| {
+                            os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
+                                Box::new(e),
+                            ))
+                        })?;
+                        tx.execute(
+                            "UPDATE threads
+                             SET usage_priority_json = ?1, usage_priority_explicit = 1, updated_at_ms = ?2
+                             WHERE id = ?3",
+                            params![usage_json, now, &tid_q],
+                        )?;
+                        if pinned_clone.is_none() {
+                            let derived_pinned = match usage {
+                                UsagePriority::Pinned { pool_id } => Some(pool_id.as_str()),
+                                UsagePriority::Matrix => None,
+                            };
+                            tx.execute(
+                                "UPDATE threads SET pinned_pool_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                                params![derived_pinned, now, &tid_q],
+                            )?;
+                        }
+                    }
+
+                    if let Some(ref pid) = pinned_clone {
                         tx.execute(
                             "UPDATE threads SET pinned_pool_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                            params![derived_pinned, now, &tid_q],
+                            params![pid, now, &tid_q],
                         )?;
                     }
-                }
 
-                if let Some(ref pid) = pinned_clone {
-                    tx.execute(
-                        "UPDATE threads SET pinned_pool_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                        params![pid, now, &tid_q],
-                    )?;
-                }
-
-                if let Some(ref employee_id) = emp_clone {
-                    let existing_model_hub: Option<String> = tx
-                        .query_row(
+                    if let Some(ref employee_id) = emp_clone {
+                        let raw_hub: String = tx.query_row(
                             "SELECT model_hub_json FROM employees WHERE id = ?1",
                             [employee_id],
                             |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(raw_hub) = existing_model_hub {
+                        )?;
                         let next_model_hub_json = if let Some(ref usage) = usage_clone {
                             let mut hub_cfg: ModelCombinationHub =
                                 serde_json::from_str(&raw_hub).unwrap_or_default();
@@ -651,18 +745,52 @@ impl MeridianApp {
                             "UPDATE employees SET combo_hub_id = ?1, model_hub_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
                             params![hub_id_q.as_deref(), next_model_hub_json, now, employee_id],
                         )?;
+                        tx.execute(
+                            "DELETE FROM config_notices WHERE scope_kind = 'employee' AND scope_id = ?1",
+                            [employee_id],
+                        )?;
                     }
+
+                    let plan = crate::config_resolver::resolve_thread_effective_track_tx(
+                        tx,
+                        &endpoints,
+                        healthy_endpoints.clone(),
+                        Some(&quota_guards),
+                        &tid_q,
+                    )
+                    .map_err(|e| {
+                        let err = AppError::Runtime(e.to_string());
+                        tx_app_err = Some(err);
+                        os_db::DbError::InvalidData("resolve track failed".into())
+                    })?;
+
+                    let encoded_track = serde_json::to_string(&plan.track).map_err(|e| {
+                        os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
+                            Box::new(e),
+                        ))
+                    })?;
+                    tx.execute(
+                        "UPDATE threads SET track_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![encoded_track, now, &tid_q],
+                    )?;
+                    let updated_row = tx.query_row(
+                        "SELECT * FROM threads WHERE id = ?1",
+                        [&tid_q],
+                        os_db::Thread::read,
+                    )?;
+                    let missing_notice =
+                        os_db::OsDb::get_config_notice_conn(tx, "thread", &tid_q)?;
+                    Ok((updated_row, hub_record, plan.track, missing_notice))
+                });
+                match tx_res {
+                    Ok(ok) => Ok::<_, AppError>(ok),
+                    Err(err) => Err(tx_app_err.unwrap_or_else(|| AppError::from(err))),
                 }
+            })
+            .await
+            .map_err(|e| AppError::Runtime(format!("switch thread combo hub failed: {e}")))??;
 
-                Ok(())
-            })?;
-
-            Ok::<_, AppError>(hub_record)
-        })
-        .await
-        .map_err(|e| AppError::Runtime(format!("switch thread combo hub failed: {e}")))??;
-
-        let primary_track = if let Some(hub) = hub_record {
+        if let Some(ref hub) = hub_record {
             for slot in &hub.step_assignments {
                 crate::register_fallback_guard(
                     &self.quota_guards,
@@ -670,23 +798,12 @@ impl MeridianApp {
                     &slot.fallback_pool_ids,
                 );
             }
-            hub.primary_track
-        } else {
-            None
-        };
-
-        if let Some(track) = primary_track {
-            return self.switch_track(&tid, track).await;
         }
+        crate::sync_track_quota_guard(&self.quota_guards, &effective_track);
+        self.runtime
+            .sync_cached_track(&tid, effective_track)
+            .await?;
 
-        let db = self.db.clone();
-        let tid_fetch = tid.clone();
-        let row = tokio::task::spawn_blocking(move || {
-            db.thread(&tid_fetch)?
-                .ok_or_else(|| AppError::NotFound(format!("thread `{tid_fetch}` not found")))
-        })
-        .await
-        .map_err(|e| AppError::Runtime(format!("reload thread failed: {e}")))??;
-        thread_summary_from_db(row)
+        thread_summary_from_db(updated_row, missing_notice)
     }
 }

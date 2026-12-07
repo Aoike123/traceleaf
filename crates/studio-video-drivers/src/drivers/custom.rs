@@ -99,10 +99,10 @@ impl CustomDriver {
 
 #[async_trait]
 impl MediaDriver for CustomDriver {
-    fn descriptor(&self) -> &'static DriverDescriptor {
+    fn descriptor(&self) -> &DriverDescriptor {
         &metadata::CUSTOM
     }
-    fn default_base_url(&self, _: Operation) -> &'static str {
+    fn default_base_url(&self, _: Operation) -> &str {
         "http://127.0.0.1:18982"
     }
 

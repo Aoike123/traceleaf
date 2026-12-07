@@ -167,7 +167,7 @@ fn migration_0005_upgrades_preexisting_0004_db_and_preserves_data() -> Result<()
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(versions, [1, 2, 3, 4, 5]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
 
     // Pre-existing thread received 0005 column defaults and decodes cleanly.
     let legacy_thread = db.thread("thr-old")?.expect("legacy thread survives 0005");
@@ -317,12 +317,24 @@ fn departments_employees_combo_hubs_and_bindings_crud_and_fk_cascades() -> Resul
     );
     assert_eq!(forked.pinned_pool_id.as_deref(), Some("pool-a"));
 
-    // Deleting custom combo hub sets NULL on employees & threads and cascades bindings.
+    // Deleting custom combo hub sets NULL on employees & threads, persists config_notices, and cascades bindings.
     assert!(db.delete_custom_combo_hub("hub-custom")?);
     assert!(db.combo_hub("hub-custom")?.is_none());
     assert_eq!(db.employee("emp-custom")?.unwrap().combo_hub_id, None);
     assert_eq!(db.thread("a")?.unwrap().combo_hub_id, None);
     assert_eq!(db.thread("a-fork")?.unwrap().combo_hub_id, None);
+    assert_eq!(
+        db.get_config_notice("thread", "a")?.as_deref(),
+        Some("hub-custom")
+    );
+    assert_eq!(
+        db.get_config_notice("thread", "a-fork")?.as_deref(),
+        Some("hub-custom")
+    );
+    assert_eq!(
+        db.get_config_notice("employee", "emp-custom")?.as_deref(),
+        Some("hub-custom")
+    );
     assert!(
         !db.list_method_combo_bindings()?
             .iter()
@@ -360,5 +372,144 @@ fn departments_employees_combo_hubs_and_bindings_crud_and_fk_cascades() -> Resul
     db.ensure_role_profiles("new_dynamic_role", 50)?;
     db.ensure_role_profiles("new_dynamic_role", 99)?;
     assert_eq!(db.list_role_profiles("new_dynamic_role")?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn migration_0006_upgrades_0005_backfills_employees_purges_ceo_inbox_and_relaxes_view_kind()
+-> Result<(), DbError> {
+    let temp = TempDb::new()?;
+    let db_path = temp.0.join("legacy_0005.sqlite");
+
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )?;
+        for (version, name, sql) in [
+            (1_i64, "0001_schema.sql", SCHEMA_SQL),
+            (2_i64, "0002_seed_defaults.sql", SEED_DEFAULTS_SQL),
+            (
+                3_i64,
+                "0003_assets_browser_guardrails.sql",
+                ASSETS_BROWSER_GUARDRAILS_SQL,
+            ),
+            (
+                4_i64,
+                "0004_pool_strategies_and_turn_recovery.sql",
+                POOL_STRATEGIES_AND_TURN_RECOVERY_SQL,
+            ),
+            (
+                5_i64,
+                "0005_departments_and_employees.sql",
+                DEPARTMENTS_AND_EMPLOYEES_SQL,
+            ),
+        ] {
+            conn.execute_batch(sql)?;
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at_ms) VALUES (?1, ?2, 1000)",
+                params![version, name],
+            )?;
+        }
+
+        // Seed workspaces, employees (including ambiguous duplicate pair), threads, and synthetic ceo inbox alert.
+        conn.execute(
+            "INSERT INTO workspaces (id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+             VALUES ('ws-code', 'code', '/ws-code', 'Code', 10, 10),
+                    ('ws-video', 'video', '/ws-video', 'Video', 10, 10)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO employees (id, department_id, name, persona_prompt, avatar_kind, role_id, workspace_id, view_kind, status, sort_order, created_at_ms, updated_at_ms)
+             VALUES ('emp-ws-unique', 'dept_engineering', 'WS Coder', '', 'bot', 'coder', 'ws-code', 'code', 'idle', 0, 10, 10),
+                    ('emp-dup-1', 'dept_media', 'Dup 1', '', 'bot', 'dup_role', 'ws-video', 'video', 'idle', 0, 10, 10),
+                    ('emp-dup-2', 'dept_media', 'Dup 2', '', 'bot', 'dup_role', 'ws-video', 'video', 'idle', 1, 10, 10)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO threads (id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms, usage_priority_json, pinned_pool_id)
+             VALUES ('thr-ws-match', 'ws-code', 'code', 'coder', 'WS Match', '{}', 'idle', 10, 10, '{\"mode\":\"matrix\"}', NULL),
+                    ('thr-global-match', 'ws-code', 'code', 'rust_architect', 'Global Match', '{}', 'idle', 10, 10, '{\"mode\":\"pinned\",\"pool_id\":\"pool_a\"}', 'pool_a'),
+                    ('thr-ambig', 'ws-video', 'video', 'dup_role', 'Ambiguous', '{}', 'idle', 10, 10, '{\"mode\":\"matrix\"}', NULL),
+                    ('os-pool:media-inbox:ws-video', 'ws-video', 'video', 'ceo', 'Media alerts', '{}', 'idle', 10, 10, '{\"mode\":\"matrix\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO attention_queue (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+             VALUES ('att-inbox', 'video', 'ws-video', 'os-pool:media-inbox:ws-video', 'ambiguous_alert', 3, 'Media job m1', '{\"job_id\":\"m1\"}', 'pending', 10),
+                    ('att-normal', 'code', 'ws-code', 'thr-ws-match', 'approval', 1, 'Normal', '{}', 'pending', 10)",
+            [],
+        )?;
+    }
+
+    let db = OsDb::open(&DbConfig::file(&db_path))?;
+
+    // PRAGMA foreign_key_check must be completely clean.
+    let fk_violations: i64 = db.with_conn(|conn| {
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let count = stmt.query_map([], |_| Ok(()))?.count();
+        Ok(count as i64)
+    })?;
+    assert_eq!(fk_violations, 0);
+
+    // Unambiguous backfill matched ws-scoped & global employees; ambiguous stayed NULL.
+    let thr_ws = db.thread("thr-ws-match")?.unwrap();
+    assert_eq!(thr_ws.employee_id.as_deref(), Some("emp-ws-unique"));
+    assert!(!thr_ws.usage_priority_explicit);
+
+    let thr_global = db.thread("thr-global-match")?.unwrap();
+    assert_eq!(
+        thr_global.employee_id.as_deref(),
+        Some("emp_rust_architect")
+    );
+    assert!(thr_global.usage_priority_explicit);
+
+    let thr_ambig = db.thread("thr-ambig")?.unwrap();
+    assert_eq!(thr_ambig.employee_id, None);
+
+    // Synthetic ceo media-inbox thread purged and its attention item converted to thread_id = NULL.
+    assert!(db.thread("os-pool:media-inbox:ws-video")?.is_none());
+    let migrated_alert = db.attention_item("att-inbox")?.unwrap();
+    assert_eq!(migrated_alert.thread_id, None);
+    let normal_item = db.attention_item("att-normal")?.unwrap();
+    assert_eq!(normal_item.thread_id.as_deref(), Some("thr-ws-match"));
+
+    // Relaxed employees.view_kind accepts 3rd studio IDs like 'research' and rejects blank strings.
+    let mut research_emp = sample_employee("emp-research", "dept_engineering", "researcher_custom");
+    research_emp.view_kind = "research".into();
+    db.save_employee(&research_emp)?;
+    assert_eq!(db.employee("emp-research")?.unwrap().view_kind, "research");
+
+    let mut blank_emp = sample_employee("emp-blank", "dept_engineering", "researcher_custom");
+    blank_emp.view_kind = "   ".into();
+    assert!(db.save_employee(&blank_emp).is_err());
+
+    // Triggers recreated: resolving migrated NULL-thread ambiguous alert resolves telemetry_media_jobs.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO telemetry_media_jobs (job_id, workspace_id, studio_id, pack, operation, pool_id, endpoint_id, driver_id, status, created_at_ms)
+             VALUES ('m1', 'ws-video', 'video', 'gen', 'op', 'pool', 'ep', 'ark', 'ambiguous', 1)",
+            [],
+        )?;
+        Ok(())
+    })?;
+    assert!(db.resolve_attention("att-inbox", 99)?);
+    let job_status: String = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT status FROM telemetry_media_jobs WHERE job_id = 'm1'",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(job_status, "resolved");
+    assert!(!db.drain_attention_outbox()?.is_empty());
+
+    // Re-running migration is idempotent.
+    db.migrate_idempotent()?;
     Ok(())
 }
