@@ -56,6 +56,18 @@ struct GuardState {
     window: Option<QuotaWindowKind>,
 }
 
+fn recover_if_expired(state: &mut GuardState, now_ms: i64) {
+    if state.exhausted
+        && state
+            .resets_at_ms
+            .is_some_and(|resets_at_ms| now_ms >= resets_at_ms)
+    {
+        state.exhausted = false;
+        state.resets_at_ms = None;
+        state.window = None;
+    }
+}
+
 struct GuardInner {
     primary_pool_id: String,
     fallback_pool_id: String,
@@ -112,17 +124,7 @@ impl QuotaGuard {
     /// Deterministic selection used by tests and schedulers.
     pub fn select_at(&self, now_ms: i64) -> PoolSelection {
         let mut state = lock(&self.inner.state);
-        if state.exhausted {
-            let still_exhausted = state
-                .resets_at_ms
-                .map(|resets_at_ms| now_ms < resets_at_ms)
-                .unwrap_or(true);
-            if !still_exhausted {
-                state.exhausted = false;
-                state.resets_at_ms = None;
-                state.window = None;
-            }
-        }
+        recover_if_expired(&mut state, now_ms);
 
         if state.exhausted {
             PoolSelection::FallbackApi {
@@ -212,9 +214,10 @@ impl QuotaGuard {
     }
 
     pub fn snapshot(&self) -> QuotaGuardSnapshot {
+        let now = now_ms();
+        let mut state = lock(&self.inner.state);
         // Lazily apply auto-recovery before exposing the snapshot.
-        let _ = self.select_at(now_ms());
-        let state = lock(&self.inner.state);
+        recover_if_expired(&mut state, now);
         QuotaGuardSnapshot {
             primary_pool_id: self.inner.primary_pool_id.clone(),
             fallback_pool_id: self.inner.fallback_pool_id.clone(),
@@ -307,10 +310,22 @@ impl QuotaGuardRegistry {
     }
 
     pub fn snapshots(&self) -> Vec<QuotaGuardSnapshot> {
-        let guards = lock(&self.guards);
-        guards.values().map(QuotaGuard::snapshot).collect()
+        let guards: Vec<QuotaGuard> = {
+            let guards = lock(&self.guards);
+            guards.values().cloned().collect()
+        };
+        let mut snapshots: Vec<QuotaGuardSnapshot> =
+            guards.iter().map(QuotaGuard::snapshot).collect();
+        snapshots.sort_by(|a, b| a.primary_pool_id.cmp(&b.primary_pool_id));
+        snapshots
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<QuotaGuard>();
+    assert_send_sync::<QuotaGuardRegistry>();
+};
 
 #[cfg(test)]
 mod tests {
@@ -374,5 +389,80 @@ mod tests {
         });
         assert!(selected.is_fallback());
         assert_eq!(selected.pool_id(), "api");
+
+        // Non-quota outcomes while exhausted keep the fallback until reset.
+        let still_fallback = guard.observe_outcome(&EndpointOutcome::Ok { latency_ms: 12 });
+        assert!(still_fallback.is_fallback());
+
+        guard.clear();
+        assert!(!guard.is_exhausted());
+        let recovered = guard.observe_outcome(&EndpointOutcome::Ok { latency_ms: 12 });
+        assert!(!recovered.is_fallback());
+        assert_eq!(recovered.pool_id(), "sub");
+    }
+
+    #[test]
+    fn registry_snapshots_are_sorted_and_auto_recover_past_reset() {
+        let registry = QuotaGuardRegistry::new();
+        assert!(registry.get_or_register("ignored", None).is_none());
+        assert!(registry.get_or_register("ignored", Some("   ")).is_none());
+
+        let g_b = registry
+            .get_or_register("pool-b", Some("api-b"))
+            .expect("valid fallback registers guard");
+        let g_a = registry.register("pool-a", "api-a");
+
+        g_a.mark_exhausted_at(1_000, Some(2_000), QuotaWindowKind::FiveHour);
+        g_b.mark_exhausted_at(now_ms(), Some(now_ms() + 60_000), QuotaWindowKind::Weekly);
+
+        let snapshots = registry.snapshots();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].primary_pool_id, "pool-a");
+        assert!(
+            !snapshots[0].exhausted,
+            "expired guard must auto-recover in snapshot"
+        );
+        assert_eq!(snapshots[0].exhaustions, 1);
+        assert_eq!(snapshots[0].resets_at_ms, None);
+
+        assert_eq!(snapshots[1].primary_pool_id, "pool-b");
+        assert!(snapshots[1].exhausted);
+        assert_eq!(snapshots[1].window, Some(QuotaWindowKind::Weekly));
+    }
+
+    #[tokio::test]
+    async fn registry_handles_concurrent_updates_and_snapshots_without_deadlock() {
+        let registry = QuotaGuardRegistry::new();
+        let future_reset = now_ms() + 60_000;
+        let mut tasks = tokio::task::JoinSet::new();
+        for worker in 0..8 {
+            let reg = registry.clone();
+            tasks.spawn(async move {
+                let primary = format!("sub-{}", worker % 3);
+                let fallback = format!("api-{}", worker % 3);
+                let guard = reg.register(primary.clone(), fallback);
+                for iter in 0..25 {
+                    if iter % 5 == 0 {
+                        let _ = reg.mark_exhausted(
+                            &primary,
+                            Some(future_reset),
+                            QuotaWindowKind::FiveHour,
+                        );
+                    } else {
+                        let _ = reg.select_pool(&primary);
+                    }
+                    if iter % 7 == 0 {
+                        let _ = reg.snapshots();
+                    }
+                    let _ = guard.is_exhausted();
+                }
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.expect("concurrent worker must not panic");
+        }
+        let snaps = registry.snapshots();
+        assert_eq!(snaps.len(), 3);
+        assert!(snaps.iter().all(|s| s.exhaustions > 0));
     }
 }

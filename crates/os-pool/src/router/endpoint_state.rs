@@ -110,6 +110,11 @@ impl EndpointState {
         }
     }
 
+    pub(super) fn has_free_permit(&self) -> bool {
+        self.semaphore.available_permits()
+            >= usize::try_from(*self.permits_per_acquire.borrow()).unwrap_or(usize::MAX)
+    }
+
     pub(super) fn is_pool_available(&self, pool_id: &str, now_ms: i64) -> bool {
         self.endpoint.enabled
             && self.endpoint.pool_id == pool_id
