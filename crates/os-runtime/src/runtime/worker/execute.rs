@@ -267,6 +267,9 @@ impl AgentRuntimeImpl {
                 .map_err(error)?;
 
             if let Some((from_ep, reason)) = prev_endpoint.take() {
+                if from_ep != candidate.endpoint_id {
+                    history.strip_native_blocks();
+                }
                 turn.failover(from_ep, candidate.endpoint_id.clone(), reason);
             }
 
@@ -332,7 +335,12 @@ impl AgentRuntimeImpl {
                     {
                         return Err(err);
                     }
-                    history.messages.truncate(transcript_checkpoint);
+                    let preserved_steers: Vec<CanonicalMessage> = history
+                        .messages
+                        .drain(transcript_checkpoint..)
+                        .filter(|msg| matches!(msg, CanonicalMessage::User { .. }))
+                        .collect();
+                    history.messages.extend(preserved_steers);
                     excluded.insert(candidate.endpoint_id.clone());
                     prev_endpoint = Some((candidate.endpoint_id, reason));
                 }

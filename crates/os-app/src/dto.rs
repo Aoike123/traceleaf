@@ -157,6 +157,10 @@ pub struct SessionTelemetry {
     pub session_llm_cost_usd: f64,
     pub session_media_cost_usd: f64,
     pub session_cost_usd: f64,
+    #[serde(default)]
+    pub cost_known: bool,
+    #[serde(default)]
+    pub unknown_cost_calls: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +176,10 @@ pub struct TelemetryOverview {
     pub total_llm_cost_usd: f64,
     pub total_media_cost_usd: f64,
     pub total_cost_usd: f64,
+    #[serde(default)]
+    pub cost_known: bool,
+    #[serde(default)]
+    pub unknown_cost_calls: u64,
     pub ambiguous_media_jobs: u64,
     pub quota_cycles: Vec<QuotaCycleSnapshot>,
     pub session_thread_id: Option<String>,
@@ -677,6 +685,10 @@ pub struct CleanupCandidateView {
     pub updated_at_ms: i64,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub cost_known: bool,
+    #[serde(default)]
+    pub unknown_cost_calls: u64,
     pub is_active: bool,
 }
 
@@ -738,11 +750,12 @@ pub enum ParamPriority {
 }
 
 impl ParamPriority {
-    pub(crate) fn from_str_lossy(raw: &str) -> Self {
+    pub(crate) fn from_str_checked(raw: &str) -> Result<Self, String> {
         match raw {
-            "panel" => Self::Panel,
-            "call" => Self::Call,
-            _ => Self::Role,
+            "panel" => Ok(Self::Panel),
+            "role" => Ok(Self::Role),
+            "call" => Ok(Self::Call),
+            other => Err(format!("unknown param_priority `{other}`")),
         }
     }
 

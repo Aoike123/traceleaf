@@ -93,6 +93,7 @@ impl AgentRuntimeImpl {
             deadline_expired,
             steers: rx,
             allowlist,
+            last_endpoint_id: t.last_endpoint_id.clone(),
             system_prompt: cfg.system_prompt.clone(),
             skills_sop: cfg.skills_sop.clone(),
             subagents: cfg.subagents.clone(),

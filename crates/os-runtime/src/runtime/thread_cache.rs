@@ -35,6 +35,7 @@ pub(super) struct Thread {
     pub(super) last_turn: Option<(String, TurnFinishStatus)>,
     pub(super) turn_statuses: HashMap<String, TurnFinishStatus>,
     pub(super) turn_order: VecDeque<String>,
+    pub(super) last_endpoint_id: Option<String>,
 }
 
 impl Thread {

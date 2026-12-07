@@ -678,11 +678,12 @@ impl PoolRouter for DriverPoolRouter {
         _req: PoolAcquireRequest,
         _cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
-        Ok(PoolLease {
-            endpoint: self.endpoint.clone(),
-            secret: self.secret.clone().map(Into::into),
-            permit: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
-        })
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        Ok(PoolLease::new(
+            self.endpoint.clone(),
+            self.secret.clone().map(Into::into),
+            permit,
+        ))
     }
 
     fn report(&self, _endpoint_id: &str, _outcome: EndpointOutcome) {}

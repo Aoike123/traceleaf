@@ -75,11 +75,7 @@ impl McpServer {
         #[cfg(test)]
         let test_client = TestClient {
             addr,
-            session: session.clone(),
             token: token.clone(),
-            gate: gate.clone(),
-            cancel: stop.clone(),
-            tools_cancel: tools_cancel.clone(),
         };
         let calls = tools_cancel.clone();
         let task = tokio::spawn(async move {
@@ -369,15 +365,17 @@ async fn serve(
 #[derive(Clone)]
 pub(crate) struct TestClient {
     addr: SocketAddr,
-    session: String,
     token: String,
-    gate: Arc<Mutex<ScopedMcpGate>>,
-    cancel: CancellationToken,
-    tools_cancel: CancellationToken,
 }
 
 #[cfg(test)]
 impl TestClient {
+    pub(crate) fn dummy() -> Self {
+        Self {
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            token: String::new(),
+        }
+    }
     pub async fn post(
         &self,
         frame: Value,
@@ -401,27 +399,10 @@ impl TestClient {
             socket.write_all(request.as_bytes()).await.map_err(error)?;
             read_request(&mut socket).await
         }
-        let reply = match tokio::net::TcpStream::connect(self.addr).await {
-            Ok(socket) => exchange(socket, request).await?,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                // Sandboxed Windows hosts can bind a listener but deny loopback connects.
-                let (client, server) = tokio::io::duplex(64 * 1024);
-                let (reply, ()) = tokio::try_join!(
-                    exchange(client, request),
-                    serve(
-                        server,
-                        self.addr,
-                        &self.token,
-                        &self.session,
-                        &self.gate,
-                        &self.cancel,
-                        &self.tools_cancel
-                    )
-                )?;
-                reply
-            }
-            Err(e) => return Err(error(e)),
-        };
+        let socket = tokio::net::TcpStream::connect(self.addr)
+            .await
+            .map_err(error)?;
+        let reply = exchange(socket, request).await?;
         if !reply.line.starts_with("HTTP/1.1 200 ") {
             return Err(error(reply.line));
         }
@@ -581,14 +562,9 @@ mod tests {
             .unwrap();
         let addr = server.test_client.addr;
 
-        let stalled = match tokio::net::TcpStream::connect(addr).await {
-            Ok(sock) => sock,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                server.close().await.unwrap();
-                return;
-            }
-            Err(e) => panic!("unexpected connect error: {e}"),
-        };
+        let stalled = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to local MCP test listener");
 
         let (reply, session) = tokio::time::timeout(
             std::time::Duration::from_secs(1),

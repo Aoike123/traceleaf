@@ -102,6 +102,7 @@ impl AgentRuntimeImpl {
 
             let next = {
                 t.active = None;
+                t.last_endpoint_id = turn.last_endpoint_id.clone();
                 let shutting_down = self.inner.shutdown.is_cancelled();
                 let status = if shutting_down {
                     TurnFinishStatus::Interrupted

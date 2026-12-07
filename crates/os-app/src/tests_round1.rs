@@ -1311,3 +1311,400 @@ async fn delete_combo_hub_records_missing_notice_on_thread_and_threadless_employ
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&ws_root);
 }
+
+#[tokio::test]
+async fn cleanup_skips_active_resource_lease_during_write_tool() {
+    let data = temp_dir("cleanup-lease-guard-data");
+    let ws_root = temp_dir("cleanup-lease-guard-ws");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ws = app
+        .register_workspace(
+            "code",
+            &ws_root.to_string_lossy(),
+            Some("Cleanup Guard".to_string()),
+        )
+        .await
+        .unwrap();
+    let thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws.id.clone(),
+            studio_id: "code".into(),
+            role_id: "coder".into(),
+            title: "Busy Lease Thread".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "default".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+            employee_id: None,
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+
+    // Hold a live DB resource lease on the thread (even if `threads.status` is idle).
+    let lease = app
+        .studio_leases
+        .acquire("write:target", &thr.thread_id, "code", 30_000)
+        .await
+        .unwrap();
+
+    let cleanup = app
+        .execute_session_cleanup(crate::dto::ExecuteCleanupRequest {
+            thread_ids: vec![thr.thread_id.clone()],
+            preserve_ledger: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleanup.deleted_threads, 0);
+    assert_eq!(cleanup.skipped_active_ids, vec![thr.thread_id.clone()]);
+
+    let remaining: i64 = app
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM resource_leases WHERE holder_thread = ?1 AND lease_key = ?2",
+                [&thr.thread_id, &lease.lease_key],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(remaining, 1, "active resource_leases row must stay intact");
+
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
+async fn probe_pool_endpoint_enforces_ssrf_body_cap_redaction_and_json_distinction() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Default app rejects unflagged loopback/private targets before connecting.
+    let prod_app = MeridianApp::in_memory().unwrap();
+    prod_app
+        .upsert_pool_endpoint(UpsertPoolEndpointRequest {
+            id: "ep_ssrf".into(),
+            pool_id: "pool_ssrf".into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiCompletions,
+                base_url: "http://127.0.0.1:9".into(),
+            },
+            credential_ref: "cred_ssrf".into(),
+            models: vec![],
+            weight: Some(1),
+            max_concurrency: Some(1),
+            enabled: Some(true),
+            secret: Some("sk-prod-secret".into()),
+        })
+        .await
+        .unwrap();
+    let ssrf_err = prod_app.probe_pool_endpoint("ep_ssrf").await.unwrap_err();
+    assert!(
+        matches!(ssrf_err, AppError::Unauthorized(_)),
+        "expected outbound SSRF validation error, got: {ssrf_err:?}"
+    );
+    let _ = prod_app.shutdown().await;
+
+    // 2. Test server validating oversized (>1 MiB) body cap, invalid JSON on 2xx, and secret/control-char redaction.
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mode_srv = mode.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode_req = mode_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let (status, body) = match mode_req.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => {
+                        // Oversized > 1 MiB response
+                        ("200 OK", "a".repeat((1024 * 1024) + 128))
+                    }
+                    1 => {
+                        // HTTP 200 but malformed JSON
+                        ("200 OK", "<html>not json</html>".to_string())
+                    }
+                    _ => {
+                        // Model IDs containing secret + control characters + 600 entries (>512 cap)
+                        let mut models = Vec::with_capacity(600);
+                        models.push(serde_json::json!({
+                            "id": "gpt-5\u{0007}-leak-sk-probe-secret-xyz987654\u{001b}[31m"
+                        }));
+                        for i in 1..600 {
+                            models.push(serde_json::json!({"id": format!("model-{i}")}));
+                        }
+                        ("200 OK", serde_json::json!({ "data": models }).to_string())
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let test_app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let secret_val = "sk-probe-secret-xyz987654";
+    test_app
+        .upsert_pool_endpoint(UpsertPoolEndpointRequest {
+            id: "ep_local".into(),
+            pool_id: "pool_local".into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiCompletions,
+                base_url: format!("http://127.0.0.1:{port}"),
+            },
+            credential_ref: "cred_local".into(),
+            models: vec![],
+            weight: Some(1),
+            max_concurrency: Some(1),
+            enabled: Some(true),
+            secret: Some(secret_val.into()),
+        })
+        .await
+        .unwrap();
+
+    // Case A: > 1 MiB response rejected cleanly.
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
+    let big = test_app.probe_pool_endpoint("ep_local").await.unwrap();
+    assert!(!big.ok);
+    assert!(
+        big.message.contains("byte limit"),
+        "expected oversized cap message, got: {}",
+        big.message
+    );
+
+    // Case B: HTTP 200 + invalid JSON must NOT succeed (`ok: false`).
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let bad_json = test_app.probe_pool_endpoint("ep_local").await.unwrap();
+    assert!(!bad_json.ok);
+    assert_eq!(bad_json.http_status, Some(200));
+    assert!(
+        bad_json.message.contains("failed to parse"),
+        "unexpected parse error message: {}",
+        bad_json.message
+    );
+
+    // Case C: redaction + control char strip + 512 model cap.
+    mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let redacted = test_app.probe_pool_endpoint("ep_local").await.unwrap();
+    assert!(redacted.ok);
+    assert_eq!(redacted.detected_models.len(), 512);
+    assert!(!redacted.detected_models[0].contains(secret_val));
+    assert!(!redacted.detected_models[0].chars().any(|c| c.is_control()));
+
+    server.abort();
+    let _ = test_app.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_protocol_corrupt_json_and_unknown_cost_telemetry_surface_errors_honestly() {
+    let data = temp_dir("honest-errors-data");
+    let ws_root = temp_dir("honest-errors-ws");
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ws = app
+        .register_workspace(
+            "video",
+            &ws_root.to_string_lossy(),
+            Some("Honest".to_string()),
+        )
+        .await
+        .unwrap();
+
+    // 1. Corrupt endpoint protocol & unknown kind in DB must error instead of defaulting to LlmApi.
+    let now = os_core::time::now_ms();
+    app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
+        id: "ep_bad".into(),
+        pool_id: "p_bad".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: "https://x.invalid".into(),
+        },
+        credential_ref: "cred_bad".into(),
+        models: vec![],
+        weight: Some(1),
+        max_concurrency: Some(1),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "UPDATE pool_endpoints SET protocol = 'not_a_real_protocol' WHERE id = 'ep_bad'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(app.list_pool_endpoints().await.is_err());
+
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "UPDATE pool_endpoints SET kind = 'unknown_kind', protocol = 'openai_completions' WHERE id = 'ep_bad'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(app.list_pool_endpoints().await.is_err());
+
+    // Delete corrupt row before continuing.
+    app.db()
+        .write_async(|tx| {
+            tx.execute("DELETE FROM pool_endpoints WHERE id = 'ep_bad'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 2. Corrupt `employees.model_hub_json` must error cleanly instead of overwriting with defaults.
+    let dept = app
+        .upsert_department(crate::dto::UpsertDepartmentRequest {
+            id: None,
+            name: "Audit".into(),
+            description: "".into(),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    app.upsert_employee(crate::dto::UpsertEmployeeRequest {
+        id: Some("emp_corrupt".into()),
+        department_id: dept.id,
+        name: "Corrupt".into(),
+        persona_prompt: "".into(),
+        avatar_kind: "orb".into(),
+        role_id: "director".into(),
+        method_id: None,
+        combo_hub_id: None,
+        model_hub: None,
+        workspace_id: Some(ws.id.clone()),
+        view_kind: crate::dto::EmployeeViewKind::from("video"),
+        sort_order: Some(0),
+    })
+    .await
+    .unwrap();
+    app.db()
+        .write_async(|tx| {
+            tx.execute(
+                "UPDATE employees SET model_hub_json = '{bad-json' WHERE id = 'emp_corrupt'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(app.list_employees(None).await.is_err());
+    let preserved_raw: String = app
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT model_hub_json FROM employees WHERE id = 'emp_corrupt'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(preserved_raw, "{bad-json");
+
+    // 3. Unknown-cost telemetry rows must report `cost_known = false` and exact `unknown_cost_calls`.
+    let thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws.id.clone(),
+            studio_id: "video".into(),
+            role_id: "director".into(),
+            title: "Telemetry Honesty".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "default".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+            employee_id: Some("emp_corrupt".into()),
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        crate::config_resolver::resolve_thread_effective_track(
+            app.db(),
+            None,
+            None,
+            &thr.thread_id,
+        )
+        .is_err()
+    );
+    os_telemetry::SqliteTelemetryStore::new(app.db().clone())
+        .record_llm_call_sync(&os_telemetry::LlmCallTelemetry {
+            id: "call_unknown".into(),
+            dedupe_key: "dedupe_unknown".into(),
+            workspace_id: ws.id.clone(),
+            studio_id: "video".into(),
+            thread_id: thr.thread_id.clone(),
+            parent_thread_id: None,
+            deliverable_id: None,
+            workflow_phase: None,
+            purpose: os_telemetry::CallPurpose::Main,
+            track_kind: "native".into(),
+            pool_id: "p1".into(),
+            endpoint_id: "ep1".into(),
+            model: "custom-model".into(),
+            input_tokens: 100,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 50,
+            reasoning_tokens: 0,
+            ttft_ms: None,
+            stream_duration_ms: None,
+            stream_tok_per_sec: None,
+            context: None,
+            cost_usd: None,
+            cost_source: os_telemetry::CostSource::Unknown,
+            created_at_ms: now,
+        })
+        .unwrap();
+    let overview = app
+        .get_telemetry_overview(Some(&thr.thread_id))
+        .await
+        .unwrap();
+    assert!(!overview.cost_known);
+    assert_eq!(overview.unknown_cost_calls, 1);
+    let session = overview.session.unwrap();
+    assert!(!session.cost_known);
+    assert_eq!(session.unknown_cost_calls, 1);
+    assert_eq!(session.session_llm_cost_usd, 0.0);
+
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}

@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, MutexGuard},
+    sync::{
+        Arc, Mutex as StdMutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -11,26 +14,30 @@ use os_governance::{LeaseManager, ResourceLease, SqliteLeaseManager, scoped_leas
 use os_studio_sdk::{
     StudioError, StudioPlugin, StudioRegistry, StudioSessionCtx, ToolCall, ToolResult,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, watch};
 
 use crate::error::AppError;
+
+#[derive(Clone, Debug)]
+struct TrackedLease {
+    lease: os_db::ResourceLease,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveCallLease {
+    count: usize,
+    generation: u64,
+}
+
+pub(crate) type ActiveCallLeaseMap = Arc<StdMutex<HashMap<(String, String), ActiveCallLease>>>;
 
 pub(crate) struct StudioLeases {
     sqlite: Arc<SqliteLeaseManager>,
     studios: Arc<StudioRegistry>,
-    runtime_leases: Mutex<HashMap<(String, String), os_db::ResourceLease>>,
-    active_call_leases: Arc<StdMutex<HashMap<(String, String), usize>>>,
-}
-
-fn stored_lease(lease: &ResourceLease) -> os_db::ResourceLease {
-    os_db::ResourceLease {
-        lease_key: lease.lease_key.clone(),
-        holder_thread: lease.holder_thread.clone(),
-        studio_id: lease.studio_id.clone(),
-        acquired_at_ms: lease.acquired_at_ms,
-        heartbeat_at_ms: lease.heartbeat_at_ms,
-        expires_at_ms: lease.expires_at_ms,
-    }
+    runtime_leases: Arc<StdMutex<HashMap<(String, String), TrackedLease>>>,
+    active_call_leases: ActiveCallLeaseMap,
+    next_generation: Arc<AtomicU64>,
 }
 
 fn domain_lease(lease: os_db::ResourceLease) -> ResourceLease {
@@ -46,13 +53,19 @@ fn domain_lease(lease: os_db::ResourceLease) -> ResourceLease {
 
 /// Recover a short-lived synchronization mutex on plain lease tracking data.
 ///
-/// Entries are plain `(thread_id, lease_key) -> usize` reference counts or an
-/// optional error reason; recovering the guard ensures `Drop` and concurrent
-/// `release_all_for_thread` remain panic-free even after an unrelated panic.
+/// Entries are plain `(thread_id, lease_key)` tracking maps; recovering the
+/// guard ensures `Drop` and concurrent `release_all_for_thread` remain
+/// panic-free even after an unrelated panic.
 fn lock_state<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn has_active_call_for_thread(active: &ActiveCallLeaseMap, thread_id: &str) -> bool {
+    let map = lock_state(active);
+    map.iter()
+        .any(|((owner, _), state)| owner == thread_id && state.count > 0)
 }
 
 impl StudioLeases {
@@ -60,13 +73,45 @@ impl StudioLeases {
         Self {
             sqlite,
             studios,
-            runtime_leases: Mutex::new(HashMap::new()),
+            runtime_leases: Arc::new(StdMutex::new(HashMap::new())),
             active_call_leases: Arc::new(StdMutex::new(HashMap::new())),
+            next_generation: Arc::new(AtomicU64::new(1)),
         }
     }
 
     pub(crate) fn db(&self) -> &OsDb {
         self.sqlite.db()
+    }
+
+    pub(crate) fn active_call_leases(&self) -> ActiveCallLeaseMap {
+        self.active_call_leases.clone()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn active_generation(&self, holder: &str, key: &str) -> Option<u64> {
+        lock_state(&self.runtime_leases)
+            .get(&(holder.to_owned(), key.to_owned()))
+            .map(|entry| entry.generation)
+    }
+
+    fn verify_active_generations(
+        &self,
+        holder: &str,
+        expected: &[(String, u64)],
+    ) -> Result<(), AppError> {
+        let active = lock_state(&self.active_call_leases);
+        for (scoped_key, expected_gen) in expected {
+            let current = active.get(&(holder.to_owned(), scoped_key.clone()));
+            match current {
+                Some(state) if state.count > 0 && state.generation == *expected_gen => {}
+                _ => {
+                    return Err(AppError::Conflict(format!(
+                        "stale lease generation for `{scoped_key}` (expected {expected_gen})"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_resource_key(
@@ -80,7 +125,7 @@ impl StudioLeases {
             .db()
             .run(move |conn| {
                 conn.query_row(
-                    "SELECT w.id, w.studio_id, w.root_path
+                    "SELECT w.id, w.studio_id, w.root_path, t.archived
                      FROM workspaces w
                      JOIN threads t ON w.id = t.workspace_id
                      WHERE t.id = ?1",
@@ -90,6 +135,7 @@ impl StudioLeases {
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, bool>(3)?,
                         ))
                     },
                 )
@@ -98,11 +144,14 @@ impl StudioLeases {
             })
             .await?;
 
-        let Some((workspace_id, studio_id, root_path)) = row else {
+        let Some((workspace_id, studio_id, root_path, archived)) = row else {
             return Err(OsError::NotFound(format!(
                 "thread `{holder}` workspace not found"
             )));
         };
+        if archived {
+            return Err(OsError::Conflict(format!("thread `{holder}` is archived")));
+        }
         if studio != studio_id {
             return Err(OsError::InvalidArgument(format!(
                 "thread `{holder}` belongs to studio `{studio_id}`"
@@ -124,70 +173,6 @@ impl StudioLeases {
         match normalized.strip_prefix("global:") {
             Some(resource) => Ok(format!("{studio_id}:{resource}")),
             None => Ok(scoped_lease_key(&studio_id, &workspace_id, &normalized)),
-        }
-    }
-
-    async fn claim(
-        &self,
-        scoped_key: String,
-        holder: &str,
-        studio: &str,
-        ttl: i64,
-    ) -> Result<ResourceLease, OsError> {
-        let now = os_governance::now_ms();
-        let ttl = if ttl > 0 {
-            ttl
-        } else {
-            self.sqlite.default_ttl_ms()
-        };
-        let lookup_key = scoped_key.clone();
-        let existing = self
-            .db()
-            .run(move |conn| {
-                conn.query_row(
-                    "SELECT lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
-                     FROM resource_leases WHERE lease_key = ?1",
-                    [&lookup_key],
-                    |row| {
-                        Ok(os_db::ResourceLease {
-                            lease_key: row.get(0)?,
-                            holder_thread: row.get(1)?,
-                            studio_id: row.get(2)?,
-                            acquired_at_ms: row.get(3)?,
-                            heartbeat_at_ms: row.get(4)?,
-                            expires_at_ms: row.get(5)?,
-                        })
-                    },
-                )
-                .optional()
-                .map_err(os_db::DbError::from)
-            })
-            .await?;
-        if existing.is_some_and(|l| l.holder_thread == holder && l.expires_at_ms > now) {
-            return Err(OsError::Conflict(format!(
-                "LEASE_CONFLICT: {scoped_key} is already in use by {holder}"
-            )));
-        }
-
-        let lease = os_db::ResourceLease {
-            lease_key: scoped_key.clone(),
-            holder_thread: holder.to_owned(),
-            studio_id: studio.to_owned(),
-            acquired_at_ms: now,
-            heartbeat_at_ms: now,
-            expires_at_ms: now.saturating_add(ttl),
-        };
-        let attempt = lease.clone();
-        let acquired = self
-            .db()
-            .run(move |conn| conn.try_acquire_conn(&attempt))
-            .await?;
-        if acquired {
-            Ok(domain_lease(lease))
-        } else {
-            Err(OsError::Conflict(format!(
-                "LEASE_CONFLICT: resource `{scoped_key}` is locked by another thread"
-            )))
         }
     }
 }
@@ -222,6 +207,74 @@ impl ConnLeaseExt for os_db::rusqlite::Connection {
     }
 }
 
+fn claim_single_lease_sync(
+    db: &OsDb,
+    scoped_key: &str,
+    holder: &str,
+    studio: &str,
+    now: i64,
+    ttl: i64,
+    require_unarchived_thread: bool,
+) -> Result<os_db::ResourceLease, OsError> {
+    let lease = os_db::ResourceLease {
+        lease_key: scoped_key.to_owned(),
+        holder_thread: holder.to_owned(),
+        studio_id: studio.to_owned(),
+        acquired_at_ms: now,
+        heartbeat_at_ms: now,
+        expires_at_ms: now.saturating_add(ttl),
+    };
+    let scoped_owned = scoped_key.to_owned();
+    let holder_owned = holder.to_owned();
+    let attempt = lease.clone();
+    db.write_transaction(move |tx| {
+        if require_unarchived_thread {
+            let archived: Option<bool> = tx
+                .query_row(
+                    "SELECT archived FROM threads WHERE id = ?1",
+                    [&holder_owned],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match archived {
+                None => {
+                    return Ok(Err(OsError::NotFound(format!(
+                        "thread `{holder_owned}` not found"
+                    ))));
+                }
+                Some(true) => {
+                    return Ok(Err(OsError::Conflict(format!(
+                        "thread `{holder_owned}` is archived"
+                    ))));
+                }
+                Some(false) => {}
+            }
+        }
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT holder_thread, expires_at_ms FROM resource_leases WHERE lease_key = ?1",
+                [&scoped_owned],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if existing
+            .as_ref()
+            .is_some_and(|(owner, exp)| owner == &holder_owned && *exp > now)
+        {
+            return Ok(Err(OsError::Conflict(format!(
+                "LEASE_CONFLICT: {scoped_owned} is already in use by {holder_owned}"
+            ))));
+        }
+        if tx.try_acquire_conn(&attempt)? {
+            Ok(Ok(attempt))
+        } else {
+            Ok(Err(OsError::Conflict(format!(
+                "LEASE_CONFLICT: resource `{scoped_owned}` is locked by another thread"
+            ))))
+        }
+    })?
+}
+
 #[async_trait::async_trait]
 impl LeaseManager for StudioLeases {
     async fn acquire(
@@ -231,16 +284,84 @@ impl LeaseManager for StudioLeases {
         studio: &str,
         ttl: i64,
     ) -> Result<ResourceLease, OsError> {
-        let mut held = self.runtime_leases.lock().await;
         let scoped_key = self.resolve_resource_key(key, holder, studio).await?;
-        let lease = self.claim(scoped_key, holder, studio, ttl).await?;
-        held.insert((holder.into(), key.into()), stored_lease(&lease));
-        Ok(lease)
+        let db = self.db().clone();
+        let runtime_leases = self.runtime_leases.clone();
+        let next_generation = self.next_generation.clone();
+        let ttl = if ttl > 0 {
+            ttl
+        } else {
+            self.sqlite.default_ttl_ms()
+        };
+        let key_owned = key.to_owned();
+        let holder_owned = holder.to_owned();
+        let studio_owned = studio.to_owned();
+
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let now = os_governance::now_ms();
+            let db_for_claim = db.clone();
+            let scoped_for_claim = scoped_key.clone();
+            let holder_for_claim = holder_owned.clone();
+            let studio_for_claim = studio_owned.clone();
+            let claimed = tokio::task::spawn_blocking(move || {
+                claim_single_lease_sync(
+                    &db_for_claim,
+                    &scoped_for_claim,
+                    &holder_for_claim,
+                    &studio_for_claim,
+                    now,
+                    ttl,
+                    true,
+                )
+            })
+            .await
+            .map_err(|e| OsError::Internal(format!("lease acquire task failed: {e}")))
+            .and_then(|res| res);
+
+            let lease = match claimed {
+                Ok(lease) => lease,
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let generation = next_generation.fetch_add(1, Ordering::AcqRel);
+            let runtime_key = (holder_owned.clone(), key_owned.clone());
+            {
+                let mut held = lock_state(&runtime_leases);
+                held.insert(
+                    runtime_key.clone(),
+                    TrackedLease {
+                        lease: lease.clone(),
+                        generation,
+                    },
+                );
+            }
+
+            if tx.send(Ok(domain_lease(lease.clone()))).is_err() {
+                // Caller cancelled before receiving the lease: roll back runtime & DB atomically.
+                {
+                    let mut held = lock_state(&runtime_leases);
+                    if held
+                        .get(&runtime_key)
+                        .is_some_and(|cur| cur.generation == generation)
+                    {
+                        held.remove(&runtime_key);
+                    }
+                }
+                let _ = tokio::task::spawn_blocking(move || db.release_lease(&lease)).await;
+            }
+        });
+
+        rx.await
+            .map_err(|_| OsError::Internal("supervised lease acquisition aborted".into()))?
     }
 
     async fn heartbeat(&self, key: &str, holder: &str, ttl: i64) -> Result<(), OsError> {
-        let lease = {
-            let held = self.runtime_leases.lock().await;
+        let tracked = {
+            let held = lock_state(&self.runtime_leases);
             held.get(&(holder.into(), key.into()))
                 .cloned()
                 .ok_or_else(|| OsError::NotFound(key.into()))?
@@ -252,38 +373,42 @@ impl LeaseManager for StudioLeases {
             self.sqlite.default_ttl_ms()
         };
         let expires = now.saturating_add(ttl);
-        let db = self.db().clone();
-        let ok = db
-            .run(move |conn| {
-                let changed = conn.execute(
-                    "UPDATE resource_leases SET heartbeat_at_ms=?4, expires_at_ms=?5
-                     WHERE lease_key=?1 AND holder_thread=?2 AND acquired_at_ms=?3
-                       AND heartbeat_at_ms<=?4 AND expires_at_ms>?4 AND ?5>?4 AND ?5>=expires_at_ms",
-                    os_db::rusqlite::params![
-                        lease.lease_key,
-                        lease.holder_thread,
-                        lease.acquired_at_ms,
-                        now,
-                        expires,
-                    ],
-                )?;
-                Ok(changed == 1)
-            })
+        let ok = self
+            .db()
+            .renew_lease_async(&tracked.lease, now, expires)
             .await?;
-        if ok {
-            Ok(())
-        } else {
-            Err(OsError::Conflict(format!("studio lease {key} expired")))
+        if !ok {
+            return Err(OsError::Conflict(format!("studio lease {key} expired")));
         }
+        let still_current = lock_state(&self.runtime_leases)
+            .get(&(holder.into(), key.into()))
+            .is_some_and(|cur| cur.generation == tracked.generation);
+        if !still_current {
+            return Err(OsError::Conflict(format!(
+                "studio lease {key} generation superseded"
+            )));
+        }
+        Ok(())
     }
 
     async fn release(&self, key: &str, holder: &str) -> Result<(), OsError> {
-        let lease = {
-            let mut held = self.runtime_leases.lock().await;
-            held.remove(&(holder.into(), key.into()))
+        let tracked = {
+            let held = lock_state(&self.runtime_leases);
+            held.get(&(holder.into(), key.into()))
+                .cloned()
                 .ok_or_else(|| OsError::NotFound(key.into()))?
         };
-        if self.db().release_lease_async(lease).await? {
+        let released = self.db().release_lease_async(tracked.lease).await?;
+        {
+            let mut held = lock_state(&self.runtime_leases);
+            if held
+                .get(&(holder.into(), key.into()))
+                .is_some_and(|cur| cur.generation == tracked.generation)
+            {
+                held.remove(&(holder.into(), key.into()));
+            }
+        }
+        if released {
             Ok(())
         } else {
             Err(OsError::Conflict(format!("studio lease {key} was lost")))
@@ -291,20 +416,28 @@ impl LeaseManager for StudioLeases {
     }
 
     async fn release_all_for_thread(&self, holder: &str) -> Result<usize, OsError> {
-        let mut held = self.runtime_leases.lock().await;
         let protected_keys: HashSet<String> = {
             let active = lock_state(&self.active_call_leases);
             active
                 .iter()
-                .filter(|((owner, _), count)| owner == holder && **count > 0)
+                .filter(|((owner, _), state)| owner == holder && state.count > 0)
                 .map(|((_, key), _)| key.clone())
                 .collect()
         };
+        let snapshot: Vec<((String, String), u64, String)> = {
+            let held = lock_state(&self.runtime_leases);
+            held.iter()
+                .filter(|((owner, _), _)| owner == holder)
+                .map(|(k, v)| (k.clone(), v.generation, v.lease.lease_key.clone()))
+                .collect()
+        };
+
         let holder_owned = holder.to_owned();
+        let protected_for_db = protected_keys.clone();
         let count = self
             .db()
             .run(move |conn| {
-                if protected_keys.is_empty() {
+                if protected_for_db.is_empty() {
                     let count = conn.execute(
                         "DELETE FROM resource_leases WHERE holder_thread = ?1",
                         [&holder_owned],
@@ -320,7 +453,7 @@ impl LeaseManager for StudioLeases {
                 drop(stmt);
                 let mut count = 0_usize;
                 for key in keys {
-                    if !protected_keys.contains(&key) {
+                    if !protected_for_db.contains(&key) {
                         count += conn.execute(
                             "DELETE FROM resource_leases WHERE holder_thread = ?1 AND lease_key = ?2",
                             [&holder_owned, &key],
@@ -330,7 +463,18 @@ impl LeaseManager for StudioLeases {
                 Ok(count)
             })
             .await?;
-        held.retain(|(owner, _), _| owner != holder);
+
+        // Retain entries that were protected or failed DB release (never drop before DB confirmation).
+        let mut held = lock_state(&self.runtime_leases);
+        for (map_key, gen_id, scoped_key) in snapshot {
+            if !protected_keys.contains(&scoped_key)
+                && held
+                    .get(&map_key)
+                    .is_some_and(|cur| cur.generation == gen_id)
+            {
+                held.remove(&map_key);
+            }
+        }
         Ok(count)
     }
 }
@@ -397,31 +541,34 @@ impl DbLeaseAsyncExt for OsDb {
 }
 
 fn increment_active_call_lease(
-    active: &StdMutex<HashMap<(String, String), usize>>,
+    active: &ActiveCallLeaseMap,
     key: (String, String),
+    generation: u64,
 ) {
     let mut map = lock_state(active);
-    *map.entry(key).or_insert(0) += 1;
+    let entry = map.entry(key).or_insert(ActiveCallLease {
+        count: 0,
+        generation,
+    });
+    entry.count = entry.count.saturating_add(1);
+    entry.generation = generation;
 }
 
-fn decrement_active_call_lease(
-    active: &StdMutex<HashMap<(String, String), usize>>,
-    key: &(String, String),
-) {
+fn decrement_active_call_lease(active: &ActiveCallLeaseMap, key: &(String, String)) {
     let mut map = lock_state(active);
-    if let Some(count) = map.get_mut(key) {
-        if *count <= 1 {
+    if let Some(entry) = map.get_mut(key) {
+        if entry.count <= 1 {
             map.remove(key);
         } else {
-            *count -= 1;
+            entry.count -= 1;
         }
     }
 }
 
 struct HeldWrites {
     db: OsDb,
-    leases: Vec<os_db::ResourceLease>,
-    active_call_leases: Arc<StdMutex<HashMap<(String, String), usize>>>,
+    leases: Vec<(os_db::ResourceLease, u64)>,
+    active_call_leases: ActiveCallLeaseMap,
     heartbeat: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -432,7 +579,7 @@ impl HeldWrites {
             let _ = task.await;
         }
         let mut failure = None;
-        for lease in self.leases.drain(..) {
+        for (lease, _gen) in self.leases.drain(..) {
             let active_key = (lease.holder_thread.clone(), lease.lease_key.clone());
             let key = lease.lease_key.clone();
             let res = self.db.release_lease_async(lease).await;
@@ -462,14 +609,14 @@ impl Drop for HeldWrites {
         let active_call_leases = self.active_call_leases.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             std::mem::drop(handle.spawn_blocking(move || {
-                for lease in remaining {
+                for (lease, _gen) in remaining {
                     let active_key = (lease.holder_thread.clone(), lease.lease_key.clone());
                     let _ = db.release_lease(&lease);
                     decrement_active_call_lease(&active_call_leases, &active_key);
                 }
             }));
         } else {
-            for lease in remaining {
+            for (lease, _gen) in remaining {
                 let active_key = (lease.holder_thread.clone(), lease.lease_key.clone());
                 let _ = db.release_lease(&lease);
                 decrement_active_call_lease(&active_call_leases, &active_key);
@@ -499,26 +646,143 @@ impl StudioLeases {
         }
 
         let ttl = self.sqlite.default_ttl_ms();
-        let mut held = HeldWrites {
-            db: self.db().clone(),
-            leases: Vec::new(),
-            active_call_leases: self.active_call_leases.clone(),
-            heartbeat: None,
-        };
-        let admission = self.runtime_leases.lock().await;
-        for key in keys {
-            let lease = self.claim(key, &ctx.thread_id, &ctx.studio_id, ttl).await?;
-            increment_active_call_lease(
-                &self.active_call_leases,
-                (lease.holder_thread.clone(), lease.lease_key.clone()),
-            );
-            held.leases.push(stored_lease(&lease));
-        }
-        drop(admission);
+        let db = self.db().clone();
+        let active_call_leases = self.active_call_leases.clone();
+        let next_generation = self.next_generation.clone();
+        let holder = ctx.thread_id.clone();
+        let studio_id = ctx.studio_id.clone();
 
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut held = HeldWrites {
+                db: db.clone(),
+                leases: Vec::new(),
+                active_call_leases: active_call_leases.clone(),
+                heartbeat: None,
+            };
+
+            let mut pre_registered = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let generation = next_generation.fetch_add(1, Ordering::AcqRel);
+                let active_key = (holder.clone(), key.clone());
+                increment_active_call_lease(&active_call_leases, active_key.clone(), generation);
+                pre_registered.push((key.clone(), active_key, generation));
+            }
+
+            let db_for_tx = db.clone();
+            let holder_for_tx = holder.clone();
+            let studio_for_tx = studio_id.clone();
+            let keys_for_tx: Vec<(String, u64)> = pre_registered
+                .iter()
+                .map(|(k, _, gen_id)| (k.clone(), *gen_id))
+                .collect();
+            let now = os_governance::now_ms();
+            let claimed = tokio::task::spawn_blocking(move || {
+                db_for_tx.write_transaction(move |tx| {
+                    let archived: Option<bool> = tx
+                        .query_row(
+                            "SELECT archived FROM threads WHERE id = ?1",
+                            [&holder_for_tx],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match archived {
+                        None => {
+                            return Ok(Err(AppError::NotFound(format!(
+                                "write requires registered thread {holder_for_tx}"
+                            ))));
+                        }
+                        Some(true) => {
+                            return Ok(Err(AppError::Conflict(format!(
+                                "thread `{holder_for_tx}` is archived"
+                            ))));
+                        }
+                        Some(false) => {}
+                    }
+
+                    let mut acquired = Vec::with_capacity(keys_for_tx.len());
+                    for (scoped_key, generation) in keys_for_tx {
+                        let existing: Option<(String, i64)> = tx
+                            .query_row(
+                                "SELECT holder_thread, expires_at_ms FROM resource_leases WHERE lease_key = ?1",
+                                [&scoped_key],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?;
+                        if existing
+                            .as_ref()
+                            .is_some_and(|(owner, exp)| owner == &holder_for_tx && *exp > now)
+                        {
+                            return Ok(Err(AppError::Conflict(format!(
+                                "LEASE_CONFLICT: {scoped_key} is already in use by {holder_for_tx}"
+                            ))));
+                        }
+                        let lease = os_db::ResourceLease {
+                            lease_key: scoped_key.clone(),
+                            holder_thread: holder_for_tx.clone(),
+                            studio_id: studio_for_tx.clone(),
+                            acquired_at_ms: now,
+                            heartbeat_at_ms: now,
+                            expires_at_ms: now.saturating_add(ttl),
+                        };
+                        if !tx.try_acquire_conn(&lease)? {
+                            return Ok(Err(AppError::Conflict(format!(
+                                "LEASE_CONFLICT: resource `{scoped_key}` is locked by another thread"
+                            ))));
+                        }
+                        acquired.push((lease, generation));
+                    }
+                    Ok(Ok(acquired))
+                })
+            })
+            .await
+            .map_err(|e| AppError::Runtime(format!("write lease acquire task failed: {e}")));
+
+            match claimed {
+                Ok(Ok(Ok(acquired))) => {
+                    held.leases = acquired;
+                    if let Err(returned_held) = tx.send(Ok(held)) {
+                        // Caller dropped before receiving HeldWrites; drop immediately to release DB & active map.
+                        drop(returned_held);
+                    }
+                }
+                Ok(Ok(Err(app_err))) => {
+                    for (_, active_key, _) in pre_registered {
+                        decrement_active_call_lease(&active_call_leases, &active_key);
+                    }
+                    let _ = tx.send(Err(app_err));
+                }
+                Ok(Err(db_err)) => {
+                    for (_, active_key, _) in pre_registered {
+                        decrement_active_call_lease(&active_call_leases, &active_key);
+                    }
+                    let _ = tx.send(Err(AppError::from(db_err)));
+                }
+                Err(join_err) => {
+                    for (_, active_key, _) in pre_registered {
+                        decrement_active_call_lease(&active_call_leases, &active_key);
+                    }
+                    let _ = tx.send(Err(join_err));
+                }
+            }
+        });
+
+        let mut held = rx
+            .await
+            .map_err(|_| AppError::Runtime("supervised write lease task aborted".into()))??;
+
+        let expected_generations: Vec<(String, u64)> = held
+            .leases
+            .iter()
+            .map(|(l, g)| (l.lease_key.clone(), *g))
+            .collect();
+        self.verify_active_generations(&ctx.thread_id, &expected_generations)?;
+
+        let (lost_lease_tx, mut lost_lease_rx) = watch::channel(false);
         let heartbeat_lost: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let lost_flag = heartbeat_lost.clone();
-        let leases = held.leases.clone();
+        let leases_for_hb = held.leases.clone();
+        let active_for_hb = self.active_call_leases.clone();
         let db = self.db().clone();
         let interval = Duration::from_millis(
             u64::try_from(self.sqlite.default_heartbeat_interval_ms().max(1)).unwrap_or(1_000),
@@ -528,16 +792,29 @@ impl StudioLeases {
                 tokio::time::sleep(interval).await;
                 let now = os_governance::now_ms();
                 let expires = now.saturating_add(ttl);
-                for lease in &leases {
+                for (lease, expected_gen) in &leases_for_hb {
+                    let gen_ok = lock_state(&active_for_hb)
+                        .get(&(lease.holder_thread.clone(), lease.lease_key.clone()))
+                        .is_some_and(|s| s.count > 0 && s.generation == *expected_gen);
+                    if !gen_ok {
+                        *lock_state(&lost_flag) = Some(format!(
+                            "stale studio lease generation for {}",
+                            lease.lease_key
+                        ));
+                        let _ = lost_lease_tx.send(true);
+                        return;
+                    }
                     match db.renew_lease_async(lease, now, expires).await {
                         Ok(true) => {}
                         Ok(false) => {
                             *lock_state(&lost_flag) =
                                 Some(format!("studio lease {} expired", lease.lease_key));
+                            let _ = lost_lease_tx.send(true);
                             return;
                         }
                         Err(e) => {
                             *lock_state(&lost_flag) = Some(e.to_string());
+                            let _ = lost_lease_tx.send(true);
                             return;
                         }
                     }
@@ -545,9 +822,31 @@ impl StudioLeases {
             }
         }));
 
-        // Await tool completion without aborting an in-flight write, then stop
-        // heartbeats and release leases before inspecting any heartbeat loss.
-        let call_result = studio.call_tool(ctx, call).await;
+        if *lost_lease_rx.borrow() {
+            let _ = held.release_async().await;
+            return Err(AppError::Conflict(
+                lock_state(&heartbeat_lost)
+                    .take()
+                    .unwrap_or_else(|| "studio lease expired".into()),
+            ));
+        }
+
+        let call_id = call.call_id.clone();
+        let wait_lost = async move {
+            let _ = lost_lease_rx.wait_for(|lost| *lost).await;
+        };
+        let call_result = tokio::select! {
+            biased;
+            () = wait_lost => {
+                let _ = studio.cancel_tool(ctx, &call_id).await;
+                Err(StudioError::LeaseConflict(
+                    lock_state(&heartbeat_lost)
+                        .clone()
+                        .unwrap_or_else(|| "studio lease expired".into()),
+                ))
+            }
+            res = studio.call_tool(ctx, call) => res,
+        };
         let release_result = held.release_async().await;
         if let Some(reason) = lock_state(&heartbeat_lost).take() {
             return Err(AppError::Conflict(reason));
@@ -672,20 +971,24 @@ mod tests {
         // must remain panic-free after poisoning.
         let mut held = HeldWrites {
             db: db.clone(),
-            leases: vec![os_db::ResourceLease {
-                lease_key: "block:ws_p:held".into(),
-                holder_thread: "thr_p".into(),
-                studio_id: "block".into(),
-                acquired_at_ms: now,
-                heartbeat_at_ms: now,
-                expires_at_ms: now + 30_000,
-            }],
+            leases: vec![(
+                os_db::ResourceLease {
+                    lease_key: "block:ws_p:held".into(),
+                    holder_thread: "thr_p".into(),
+                    studio_id: "block".into(),
+                    acquired_at_ms: now,
+                    heartbeat_at_ms: now,
+                    expires_at_ms: now + 30_000,
+                },
+                1,
+            )],
             active_call_leases: leases.active_call_leases.clone(),
             heartbeat: None,
         };
         increment_active_call_lease(
             &leases.active_call_leases,
             ("thr_p".into(), "block:ws_p:held".into()),
+            1,
         );
         drop(held.leases.pop());
         drop(held);
@@ -713,6 +1016,326 @@ mod tests {
             .await
             .unwrap();
         assert!(res.ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_acquire_rolls_back_without_leaking_db_or_runtime_leases() {
+        let db = OsDb::open_in_memory().unwrap();
+        let now = now_ms();
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-lease-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workspaces(id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+                 VALUES ('ws_c', 'block', ?1, 'c', ?2, ?2)",
+                [dir.to_string_lossy().as_ref(), &now.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO threads(id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
+                 VALUES ('thr_c', 'ws_c', 'block', 'editor', 't', '{}', 'idle', ?1, ?1)",
+                [&now.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let leases = Arc::new(StudioLeases::new(
+            Arc::new(SqliteLeaseManager::new(db.clone())),
+            Arc::new(StudioRegistry::new()),
+        ));
+
+        // Drop the caller future immediately via biased select! while the inner supervised task finishes.
+        let leases_bg = leases.clone();
+        tokio::select! {
+            biased;
+            () = std::future::ready(()) => {}
+            _ = leases_bg.acquire("k1", "thr_c", "block", 30_000) => {
+                panic!("ready branch should win first");
+            }
+        }
+
+        // Wait until background rollback runs and confirm zero leaked leases remain in DB or memory.
+        for _ in 0..50 {
+            let db_count: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM resource_leases WHERE holder_thread = 'thr_c'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            let runtime_empty = lock_state(&leases.runtime_leases).is_empty();
+            if db_count == 0 && runtime_empty {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let db_count: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM resource_leases WHERE holder_thread = 'thr_c'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(db_count, 0);
+        assert!(lock_state(&leases.runtime_leases).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn release_all_for_thread_retains_active_call_and_stale_entries() {
+        let db = OsDb::open_in_memory().unwrap();
+        let now = now_ms();
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-lease-retain-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workspaces(id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+                 VALUES ('ws_r', 'block', ?1, 'r', ?2, ?2)",
+                [dir.to_string_lossy().as_ref(), &now.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO threads(id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
+                 VALUES ('thr_r', 'ws_r', 'block', 'editor', 't', '{}', 'idle', ?1, ?1)",
+                [&now.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut registry = StudioRegistry::new();
+        registry.register(Arc::new(OkWriteStudio));
+        let leases = StudioLeases::new(
+            Arc::new(SqliteLeaseManager::new(db.clone())),
+            Arc::new(registry),
+        );
+        let busy_lease = leases
+            .acquire("busy", "thr_r", "block", 30_000)
+            .await
+            .unwrap();
+        let _idle_lease = leases
+            .acquire("idle", "thr_r", "block", 30_000)
+            .await
+            .unwrap();
+        let busy_gen = leases.active_generation("thr_r", "busy").unwrap();
+
+        // Mark `busy` as actively held by a write tool call, and check stale generation check.
+        increment_active_call_lease(
+            &leases.active_call_leases,
+            ("thr_r".into(), busy_lease.lease_key.clone()),
+            busy_gen,
+        );
+        assert!(
+            leases
+                .verify_active_generations(
+                    "thr_r",
+                    &[(busy_lease.lease_key.clone(), busy_gen + 99)]
+                )
+                .is_err(),
+            "stale generation must be rejected"
+        );
+        leases
+            .verify_active_generations("thr_r", &[(busy_lease.lease_key.clone(), busy_gen)])
+            .unwrap();
+
+        let removed = leases.release_all_for_thread("thr_r").await.unwrap();
+        assert_eq!(
+            removed, 1,
+            "only unprotected `idle` lease should be removed"
+        );
+        assert_eq!(leases.active_generation("thr_r", "busy"), Some(busy_gen));
+        assert_eq!(leases.active_generation("thr_r", "idle"), None);
+
+        let remaining_keys: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT lease_key FROM resource_leases WHERE holder_thread = 'thr_r'",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(remaining_keys, vec![busy_lease.lease_key.clone()]);
+
+        decrement_active_call_lease(
+            &leases.active_call_leases,
+            &("thr_r".into(), busy_lease.lease_key.clone()),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_renewal_failure_cancels_active_write_tool() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::sync::Notify;
+
+        struct BlockingCancelStudio {
+            started: Arc<Notify>,
+            cancelled: Arc<AtomicBool>,
+            cancel_notify: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl StudioPlugin for BlockingCancelStudio {
+            fn manifest(&self) -> StudioManifest {
+                StudioManifest {
+                    id: "block".into(),
+                    label: "Block".into(),
+                    icon: "code".into(),
+                    concurrency_mode: ConcurrencyMode::ResourceLease,
+                    cost_unit_label: None,
+                }
+            }
+            async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+                Ok(vec![])
+            }
+            fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+                vec!["hb:key".into()]
+            }
+            async fn call_tool(
+                &self,
+                _: &StudioSessionCtx,
+                _: ToolCall,
+            ) -> Result<ToolResult, StudioError> {
+                self.started.notify_waiters();
+                self.cancel_notify.notified().await;
+                Ok(ToolResult {
+                    ok: false,
+                    content: vec![],
+                    wrote_targets: vec![],
+                    workspace_released: false,
+                })
+            }
+            async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+                self.cancelled.store(true, AtomicOrdering::SeqCst);
+                self.cancel_notify.notify_waiters();
+                Ok(())
+            }
+            async fn render_context(
+                &self,
+                _: &StudioSessionCtx,
+            ) -> Result<StudioContextBlock, StudioError> {
+                unreachable!()
+            }
+            async fn verify_edits(
+                &self,
+                _: &StudioSessionCtx,
+                _: &[String],
+            ) -> Result<Vec<String>, StudioError> {
+                Ok(vec![])
+            }
+            async fn prepare_workspace(
+                &self,
+                _: PrepareWorkspaceReq,
+            ) -> Result<WorkspaceHandle, StudioError> {
+                unreachable!()
+            }
+            async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+                Ok(())
+            }
+        }
+
+        let db = OsDb::open_in_memory().unwrap();
+        let now = now_ms();
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-lease-hb-fail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workspaces(id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+                 VALUES ('ws_hb', 'block', ?1, 'hb', ?2, ?2)",
+                [dir.to_string_lossy().as_ref(), &now.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO threads(id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
+                 VALUES ('thr_hb', 'ws_hb', 'block', 'editor', 't', '{}', 'idle', ?1, ?1)",
+                [&now.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let plugin = Arc::new(BlockingCancelStudio {
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+            cancel_notify,
+        });
+        let mut registry = StudioRegistry::new();
+        registry.register(plugin.clone());
+
+        let sqlite = Arc::new(SqliteLeaseManager::new(db.clone()));
+        let hb_wait_ms =
+            u64::try_from(sqlite.default_heartbeat_interval_ms().max(1)).unwrap() + 100;
+        let leases = Arc::new(StudioLeases::new(sqlite, Arc::new(registry)));
+
+        let leases_task = leases.clone();
+        let plugin_task = plugin.clone();
+        let dir_task = dir.clone();
+        let handle = tokio::spawn(async move {
+            leases_task
+                .call_write(
+                    plugin_task.as_ref(),
+                    &StudioSessionCtx {
+                        studio_id: "block".into(),
+                        workspace_id: "ws_hb".into(),
+                        root_path: dir_task,
+                        thread_id: "thr_hb".into(),
+                        role_id: "editor".into(),
+                        focus_json: None,
+                    },
+                    ToolCall {
+                        call_id: "c_hb".into(),
+                        name: "write".into(),
+                        arguments: json!({}),
+                    },
+                )
+                .await
+        });
+
+        started.notified().await;
+        // Delete the lease row out from under the running write so heartbeat renewal fails.
+        db.write_async(|tx| {
+            tx.execute(
+                "DELETE FROM resource_leases WHERE holder_thread = 'thr_hb'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(hb_wait_ms)).await;
+        tokio::time::resume();
+
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, AppError::Conflict(_)),
+            "expected Conflict when lease heartbeat lost, got: {err:?}"
+        );
+        assert!(
+            cancelled.load(AtomicOrdering::SeqCst),
+            "lost lease must invoke studio.cancel_tool to fence active writer"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

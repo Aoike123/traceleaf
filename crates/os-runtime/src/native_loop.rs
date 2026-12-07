@@ -93,6 +93,14 @@ pub(crate) async fn call_tool_cancellable(
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedEndpointSnapshot {
+    endpoint_id: String,
+    generation: u64,
+    credential_digest: String,
+    origin: Option<String>,
+}
+
 pub struct NativeLoopDriver {
     pub pool: Arc<dyn PoolRouter>,
     pub transport: Arc<dyn WireTransport>,
@@ -194,7 +202,9 @@ impl NativeLoopDriver {
             quota_guards,
             adaptive_single_pool,
         } = req;
-        let mut pinned_endpoint_id: Option<String> = None;
+        let mut pinned_snapshot: Option<PinnedEndpointSnapshot> = None;
+        let mut uncertain_write = false;
+        let mut step_endpoint_id: Option<String> = None;
         // Tool results and text steers cannot introduce new user images during this turn.
         let vision = history
             .messages
@@ -211,13 +221,16 @@ impl NativeLoopDriver {
                 .collect();
             let mut excluded = initial_excluded.cloned().unwrap_or_default();
             let mut failed = None;
-            let (endpoint_id, output) = loop {
+            let (lease_snapshot, output) = loop {
                 let model_filter = (!model.trim().is_empty()).then_some(model);
-                let preferred = pinned_endpoint_id.as_deref().or(if first_attempt {
-                    preferred_endpoint_id
-                } else {
-                    None
-                });
+                let preferred = pinned_snapshot
+                    .as_ref()
+                    .map(|snap| snap.endpoint_id.as_str())
+                    .or(if first_attempt {
+                        preferred_endpoint_id
+                    } else {
+                        None
+                    });
                 first_attempt = false;
                 let acquire_res = tokio::select! {
                     biased;
@@ -241,7 +254,7 @@ impl NativeLoopDriver {
                         if adaptive_single_pool
                             && auto_substitute
                             && !has_written.load(Ordering::Acquire)
-                            && pinned_endpoint_id.is_none() =>
+                            && pinned_snapshot.is_none() =>
                     {
                         return Err(DriverFailure::Rotatable {
                             reason: format!("no healthy endpoint in `{msg}`"),
@@ -251,9 +264,14 @@ impl NativeLoopDriver {
                     Err(err) => return Err(DriverFailure::Terminal(error(err))),
                 };
                 let ep = &lease.endpoint;
-                if pinned_endpoint_id.as_ref().is_some_and(|id| id != &ep.id) {
+                if let Some(snap) = &pinned_snapshot
+                    && (ep.id != snap.endpoint_id
+                        || lease.generation != snap.generation
+                        || lease.credential_digest != snap.credential_digest
+                        || lease.origin != snap.origin)
+                {
                     return Err(DriverFailure::Terminal(error(
-                        "cannot change endpoint during a pinned turn",
+                        "endpoint binding mutated after studio write",
                     )));
                 }
                 if excluded.contains(&ep.id) {
@@ -266,6 +284,25 @@ impl NativeLoopDriver {
                         "native track requires an API endpoint",
                     )));
                 };
+                let current_snapshot = PinnedEndpointSnapshot {
+                    endpoint_id: ep.id.clone(),
+                    generation: lease.generation,
+                    credential_digest: lease.credential_digest.clone(),
+                    origin: lease.origin.clone(),
+                };
+                if failed.is_some()
+                    || step_endpoint_id
+                        .as_deref()
+                        .is_some_and(|prev| prev != ep.id.as_str())
+                    || turn
+                        .last_endpoint_id
+                        .as_deref()
+                        .is_some_and(|prev| prev != ep.id.as_str())
+                {
+                    history.strip_native_blocks();
+                }
+                step_endpoint_id = Some(ep.id.clone());
+                turn.last_endpoint_id = Some(ep.id.clone());
                 if let Some((from, reason)) = failed.take() {
                     turn.failover(from, ep.id.clone(), reason);
                 }
@@ -326,7 +363,7 @@ impl NativeLoopDriver {
                     .await?;
                 }
                 let wrote_already =
-                    has_written.load(Ordering::Acquire) || pinned_endpoint_id.is_some();
+                    has_written.load(Ordering::Acquire) || pinned_snapshot.is_some();
                 match stream.output {
                     Ok(output) => {
                         self.pool.report(
@@ -336,7 +373,7 @@ impl NativeLoopDriver {
                                     .unwrap_or(u64::MAX),
                             },
                         );
-                        break (endpoint_id, output);
+                        break (current_snapshot, output);
                     }
                     Err(WireError::QuotaExhausted {
                         resets_at_ms,
@@ -468,6 +505,7 @@ impl NativeLoopDriver {
                 &tools,
                 calls,
                 &has_written,
+                &mut uncertain_write,
             )
             .await;
             leases.release().await?;
@@ -482,7 +520,7 @@ impl NativeLoopDriver {
                 return Ok(());
             }
             if wrote || !auto_substitute {
-                pinned_endpoint_id = Some(endpoint_id);
+                pinned_snapshot.get_or_insert(lease_snapshot);
             }
         }
         Err(DriverFailure::Terminal(error("native step limit reached")))
@@ -523,6 +561,10 @@ impl NativeLoopDriver {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "executes tool batch with shared write and uncertainty flags"
+)]
 async fn run_tools(
     turn: &mut Turn,
     studio: &dyn StudioPlugin,
@@ -531,6 +573,7 @@ async fn run_tools(
     tools: &[ToolDef],
     calls: Vec<ToolCall>,
     has_written: &Arc<AtomicBool>,
+    uncertain_write: &mut bool,
 ) -> Result<bool, RuntimeError> {
     if calls.is_empty() {
         return Ok(false);
@@ -544,6 +587,7 @@ async fn run_tools(
     for call in calls {
         let begin = Instant::now();
         turn.tool_started(&call);
+        let def = definitions.get(call.name.as_str()).copied();
         let result = if panic_error.is_some() {
             Err(error("tool skipped after a studio panic"))
         } else {
@@ -551,10 +595,11 @@ async fn run_tools(
                 turn,
                 studio,
                 leases,
-                definitions.get(call.name.as_str()).copied(),
+                def,
                 &call,
                 &mut wrote,
                 has_written,
+                *uncertain_write,
             );
             std::panic::AssertUnwindSafe(invoke)
                 .catch_unwind()
@@ -581,6 +626,9 @@ async fn run_tools(
             wrote = true;
             has_written.store(true, Ordering::Release);
         }
+        if def.is_some_and(|d| d.is_write) && !r.ok && r.wrote_targets.is_empty() {
+            *uncertain_write = true;
+        }
         history.messages.push(CanonicalMessage::Tool {
             call: turn.redactor.call(&call),
             result: turn.redactor.result(r),
@@ -593,6 +641,10 @@ async fn run_tools(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "invokes one tool call with write-lease and uncertainty enforcement"
+)]
 async fn invoke_tool(
     turn: &mut Turn,
     studio: &dyn StudioPlugin,
@@ -601,6 +653,7 @@ async fn invoke_tool(
     call: &ToolCall,
     wrote: &mut bool,
     has_written: &Arc<AtomicBool>,
+    uncertain_write: bool,
 ) -> Result<ToolResult, RuntimeError> {
     if turn.cancel.is_cancelled() {
         return Err(error("turn cancelled"));
@@ -612,6 +665,9 @@ async fn invoke_tool(
             has_written.store(true, Ordering::Release);
         }
         return call_tool_cancellable(studio, &turn.ctx, call, &turn.cancel).await;
+    }
+    if uncertain_write {
+        return Err(error("write tools blocked after uncertain write failure"));
     }
     crate::scoped_mcp::validate_arguments(def, &call.arguments)?;
     if let Some(binding) = &turn.workspace {

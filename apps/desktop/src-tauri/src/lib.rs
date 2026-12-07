@@ -168,9 +168,12 @@ async fn forward_runtime_events<R: tauri::Runtime>(
     let _ = telemetry_task.await;
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    tauri::Builder::default()
+/// Builds and runs the Meridian Tauri desktop shell, returning any startup error.
+///
+/// # Errors
+/// Returns [`tauri::Error`] if Tauri context initialization or application setup fails.
+pub fn try_run() -> tauri::Result<()> {
+    let app = tauri::Builder::default()
         .setup(|app| {
             let fallback = app.path().app_data_dir().ok();
             let app_state = AppState::open_default(fallback, &app.path().resource_dir()?)
@@ -251,21 +254,30 @@ pub fn run() {
             commands::link_method_combo_hub,
             commands::switch_thread_combo_hub,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building Meridian desktop shell")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(state) = app.try_state::<AppState>()
-            {
-                let errors = tauri::async_runtime::block_on(state.app.shutdown());
-                for (studio_id, err) in errors {
-                    state.app.record_background_error(
-                        &format!("studio_shutdown:{studio_id}"),
-                        err.to_string(),
-                    );
-                }
+        .build(tauri::generate_context!())?;
+
+    app.run(|app, event| {
+        if let tauri::RunEvent::Exit = event
+            && let Some(state) = app.try_state::<AppState>()
+        {
+            let errors = tauri::async_runtime::block_on(state.app.shutdown());
+            for (studio_id, err) in errors {
+                state.app.record_background_error(
+                    &format!("studio_shutdown:{studio_id}"),
+                    err.to_string(),
+                );
             }
-        });
+        }
+    });
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    if let Err(err) = try_run() {
+        eprintln!("Meridian desktop shell failed to start: {err}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

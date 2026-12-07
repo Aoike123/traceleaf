@@ -129,6 +129,7 @@ pub(super) fn read_thread(conn: &Connection, tid: &str) -> Result<Thread, Runtim
         last_turn: None,
         turn_statuses: HashMap::new(),
         turn_order: VecDeque::new(),
+        last_endpoint_id: None,
     };
     let mut lookup = conn
         .prepare_cached(

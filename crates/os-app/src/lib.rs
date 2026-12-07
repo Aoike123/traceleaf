@@ -20,7 +20,7 @@ mod tool_service;
 mod turn_service;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
 };
@@ -36,7 +36,7 @@ use os_db::{DbConfig, OsDb};
 use os_governance::{SqliteAttentionQueue, SqliteLeaseManager};
 use os_pool::{CodexAccountRegistry, ManagedPoolRouter, QuotaGuardRegistry};
 use os_runtime::{
-    AgentRuntimeImpl, ExecutionTrack, RuntimeConfig,
+    AgentRuntimeImpl, DelegationPolicy, ExecutionTrack, RuntimeConfig,
     cli_orchestrator::{CliLauncher, CliOrchestrator, ProcessCliLauncher},
     native_loop::{ByteEstimator, NativeLoopDriver},
     wire::{ReqwestWireTransport, WireTransport},
@@ -175,10 +175,120 @@ pub struct AppOptions {
     pub render_runner: Option<Arc<dyn RenderRunner>>,
     pub cli_launcher: Option<Arc<dyn CliLauncher>>,
     pub browser_driver: Option<Arc<dyn BrowserDriver>>,
+    /// Allows loopback (`127.0.0.1` / `localhost` / `::1`) targets when probing endpoints in test harnesses.
+    pub allow_local_test_endpoint: bool,
     /// Additional plugins registered after the built-in studios.
     pub extra_studios: Vec<Arc<dyn StudioPlugin>>,
     /// Additional media drivers registered after the built-in media drivers.
     pub extra_media_drivers: Vec<Arc<dyn studio_video_drivers::MediaDriver>>,
+}
+
+pub(crate) fn default_role_tools() -> HashMap<(String, String), HashSet<String>> {
+    let mut map = HashMap::new();
+    let delegation = DelegationPolicy::default();
+
+    let code_read: HashSet<String> = ["code_read", "code_diff"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let code_all: HashSet<String> = studio_code::tools::TOOL_NAMES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let code_writer: HashSet<String> = ["code_read", "code_diff", "code_write", "code_edit"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    let video_read: HashSet<String> = [
+        "vw_drivers_list",
+        "vw_workspace_scan",
+        "vw_list_dir",
+        "vw_canvas_read",
+        "vw_legacy_scan",
+        "vw_export_status",
+        "vw_node_read",
+        "vw_scan_legacy_library",
+        "vw_probe_qa_metrics",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let video_all: HashSet<String> = studio_video_bridge::tools::TOOL_NAMES
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut video_writer = video_read.clone();
+    video_writer.extend(
+        [
+            "vw_node_write",
+            "vw_voice_update",
+            "vw_composition_write",
+            "vw_file_ops",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let mut video_voice_actor = video_read.clone();
+    video_voice_actor.extend(
+        ["vw_voice_update", "vw_synthesize_voice"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+
+    let read_only_roles = [
+        "researcher",
+        "reviewer",
+        "code_reviewer",
+        "auditor",
+        "qa",
+        "qa_auditor",
+    ];
+    for role in read_only_roles {
+        map.insert(("code".to_owned(), role.to_owned()), code_read.clone());
+        map.insert(("video".to_owned(), role.to_owned()), video_read.clone());
+    }
+
+    for role in [
+        "coder",
+        "director",
+        "rust_architect",
+        "dept_head",
+        "lead",
+        "orchestrator",
+    ] {
+        let mut tools = code_all.clone();
+        if delegation.role_allowed(role) {
+            tools.insert("os_delegate".to_owned());
+        }
+        map.insert(("code".to_owned(), role.to_owned()), tools);
+    }
+    map.insert(("code".to_owned(), "writer".to_owned()), code_writer);
+
+    for role in [
+        "director",
+        "video_director",
+        "media_producer",
+        "dept_head",
+        "lead",
+        "orchestrator",
+    ] {
+        let mut tools = video_all.clone();
+        if delegation.role_allowed(role) {
+            tools.insert("os_delegate".to_owned());
+        }
+        map.insert(("video".to_owned(), role.to_owned()), tools);
+    }
+    map.insert(("video".to_owned(), "writer".to_owned()), video_writer);
+    if delegation.role_allowed("voice_actor") {
+        video_voice_actor.insert("os_delegate".to_owned());
+    }
+    map.insert(
+        ("video".to_owned(), "voice_actor".to_owned()),
+        video_voice_actor,
+    );
+
+    map
 }
 
 /// Core Meridian application state shared across UI/RPC hosts.
@@ -193,6 +303,7 @@ pub struct MeridianApp {
     pub(crate) quota_guards: Arc<QuotaGuardRegistry>,
     pub(crate) accounts: Arc<CodexAccountRegistry>,
     pub(crate) endpoint_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) allow_local_test_endpoint: bool,
     pub(crate) pending_telemetry: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     background_errors: BackgroundErrorStore,
     pub(crate) attention_queue: Arc<SqliteAttentionQueue>,
@@ -441,8 +552,10 @@ impl MeridianApp {
         let browser_driver: Arc<dyn BrowserDriver> = options
             .browser_driver
             .unwrap_or_else(|| Arc::new(HostChromiumBrowserDriver::default()));
+        let allow_local_test_endpoint = options.allow_local_test_endpoint;
         let config = RuntimeConfig {
             studios: studios.as_map().clone(),
+            role_tools: default_role_tools(),
             delegation_resolver: Some(Arc::new(AppDelegationResolver {
                 db: db.clone(),
                 pool_router: pool_router.clone(),
@@ -464,6 +577,7 @@ impl MeridianApp {
             quota_guards,
             accounts,
             endpoint_lock: Arc::new(tokio::sync::Mutex::new(())),
+            allow_local_test_endpoint,
             pending_telemetry,
             background_errors,
             attention_queue,

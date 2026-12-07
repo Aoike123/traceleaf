@@ -18,10 +18,12 @@ fn ledger_totals(
         "SELECT * FROM
             (SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0),
                     COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(output_tokens),0),
-                    COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cost_usd),0.0)
+                    COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cost_usd),0.0),
+                    COUNT(*) FILTER (WHERE cost_usd IS NULL OR cost_source='unknown')
              FROM telemetry_llm_calls WHERE ?1 IS NULL OR thread_id=?1)
          CROSS JOIN
-            (SELECT COUNT(*), COALESCE(SUM(cost_usd),0.0), COUNT(*) FILTER (WHERE status='ambiguous')
+            (SELECT COUNT(*), COALESCE(SUM(cost_usd),0.0), COUNT(*) FILTER (WHERE status='ambiguous'),
+                    COUNT(*) FILTER (WHERE cost_usd IS NULL)
              FROM telemetry_media_jobs WHERE ?1 IS NULL OR thread_id=?1)",
         [thread_id],
         |row| {
@@ -30,11 +32,14 @@ fn ledger_totals(
                     .map(|n| u64::try_from(n.max(0)).unwrap_or(u64::MAX))
             };
             let llm_cost = row.get(6)?;
-            let media_cost = row.get(8)?;
+            let unknown_llm = count(7)?;
+            let media_cost = row.get(9)?;
+            let unknown_media = count(11)?;
+            let unknown_cost_calls = unknown_llm.saturating_add(unknown_media);
             Ok((
                 SessionTelemetry {
                     session_llm_call_count: count(0)?,
-                    session_media_job_count: count(7)?,
+                    session_media_job_count: count(8)?,
                     session_input_tokens: count(1)?,
                     session_cache_read_tokens: count(2)?,
                     session_cache_write_tokens: count(3)?,
@@ -43,8 +48,10 @@ fn ledger_totals(
                     session_llm_cost_usd: llm_cost,
                     session_media_cost_usd: media_cost,
                     session_cost_usd: llm_cost + media_cost,
+                    cost_known: unknown_cost_calls == 0,
+                    unknown_cost_calls,
                 },
-                count(9)?,
+                count(10)?,
             ))
         },
     )
@@ -97,6 +104,8 @@ fn telemetry_overview_sync(
             total_llm_cost_usd: company.session_llm_cost_usd,
             total_media_cost_usd: company.session_media_cost_usd,
             total_cost_usd: company.session_cost_usd,
+            cost_known: company.cost_known,
+            unknown_cost_calls: company.unknown_cost_calls,
             ambiguous_media_jobs,
             session_thread_id: thread_id.map(str::to_owned),
             session,

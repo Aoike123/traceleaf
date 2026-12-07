@@ -3457,7 +3457,14 @@ async fn probe_pool_endpoint_avoids_double_v1beta_redacts_secrets_and_delete_cle
         }
     });
 
-    let app = MeridianApp::in_memory().unwrap();
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let secret_val = "sk-secret1234567890abcdef";
     let ep = app
         .upsert_pool_endpoint(crate::dto::UpsertPoolEndpointRequest {
@@ -3897,6 +3904,7 @@ async fn probe_pool_endpoint_with_file_vault_checks_headers_url_guards_redaction
         AppOptions {
             data_dir: Some(data_dir.clone()),
             worktree_root: Some(base.join("worktrees")),
+            allow_local_test_endpoint: true,
             ..Default::default()
         },
     )

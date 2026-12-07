@@ -36,8 +36,18 @@ pub struct CanonicalTranscript {
     pub messages: Vec<CanonicalMessage>,
 }
 impl CanonicalTranscript {
+    /// Strips provider-native replay blocks (`native: None`) across all assistant messages.
+    pub fn strip_native_blocks(&mut self) {
+        for message in &mut self.messages {
+            if let CanonicalMessage::Assistant { native, .. } = message {
+                *native = None;
+            }
+        }
+    }
+
     pub(crate) fn handoff(&self) -> Result<Value, RuntimeError> {
         let mut safe = self.clone();
+        safe.strip_native_blocks();
         let redactor = crate::redaction::Redactor::default();
         for message in &mut safe.messages {
             redactor.message(message);

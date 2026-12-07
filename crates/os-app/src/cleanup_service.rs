@@ -10,6 +10,7 @@ use crate::{
     MeridianApp,
     dto::{CleanupCandidateView, ExecuteCleanupRequest, ExecuteCleanupResult},
     error::AppError,
+    leases::has_active_call_for_thread,
 };
 
 const ACTIVE_THREAD: &str = "t.status IN ('running', 'blocked')
@@ -18,9 +19,11 @@ const ACTIVE_THREAD: &str = "t.status IN ('running', 'blocked')
 
 impl MeridianApp {
     pub async fn list_cleanup_candidates(&self) -> Result<Vec<CleanupCandidateView>, AppError> {
+        let now = now_ms();
+        let active_calls = self.studio_leases.active_call_leases();
         let rows = self
             .db
-            .run(|conn| {
+            .run(move |conn| {
                 let mut stmt = conn.prepare(&format!(
                     "SELECT
                         t.id,
@@ -31,28 +34,44 @@ impl MeridianApp {
                         t.updated_at_ms,
                         COALESCE(SUM(c.input_tokens + c.output_tokens + c.cache_read_tokens), 0) AS total_tokens,
                         COALESCE(SUM(c.cost_usd), 0.0) + COALESCE(m.cost_usd, 0.0) AS cost_usd,
-                        ({ACTIVE_THREAD}) AS is_active
+                        COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND (c.cost_usd IS NULL OR c.cost_source = 'unknown') THEN 1 ELSE 0 END), 0)
+                            + COALESCE(m.unknown_cost_jobs, 0) AS unknown_cost_calls,
+                        (({ACTIVE_THREAD})
+                            OR EXISTS (SELECT 1 FROM resource_leases r WHERE r.holder_thread = t.id AND r.expires_at_ms > ?1)
+                        ) AS is_active
                      FROM threads t
                      LEFT JOIN telemetry_llm_calls c ON c.thread_id = t.id
-                     LEFT JOIN (SELECT thread_id, SUM(cost_usd) AS cost_usd
-                                FROM telemetry_media_jobs GROUP BY thread_id) m ON m.thread_id = t.id
+                     LEFT JOIN (
+                         SELECT thread_id,
+                                SUM(cost_usd) AS cost_usd,
+                                COUNT(*) FILTER (WHERE cost_usd IS NULL) AS unknown_cost_jobs
+                         FROM telemetry_media_jobs
+                         GROUP BY thread_id
+                     ) m ON m.thread_id = t.id
                      WHERE t.archived = 0
                      GROUP BY t.id
                      ORDER BY t.updated_at_ms DESC",
                 ))?;
                 let candidates = stmt
-                    .query_map([], |r| {
+                    .query_map([now], |r| {
+                        let thread_id: String = r.get(0)?;
                         let status: String = r.get(4)?;
+                        let unknown_cost_calls =
+                            u64::try_from(r.get::<_, i64>(8)?.max(0)).unwrap_or(u64::MAX);
+                        let sql_active: bool = r.get("is_active")?;
+                        let in_flight = has_active_call_for_thread(&active_calls, &thread_id);
                         Ok(CleanupCandidateView {
-                            thread_id: r.get(0)?,
+                            thread_id,
                             workspace_id: r.get(1)?,
                             studio_id: r.get(2)?,
                             title: r.get(3)?,
-                            is_active: r.get("is_active")?,
+                            is_active: sql_active || in_flight,
                             status,
                             updated_at_ms: r.get(5)?,
                             total_tokens: u64::try_from(r.get::<_, i64>(6)?.max(0)).unwrap_or(0),
                             cost_usd: r.get(7)?,
+                            cost_known: unknown_cost_calls == 0,
+                            unknown_cost_calls,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -69,6 +88,7 @@ impl MeridianApp {
         let now = now_ms();
         let preserve_ledger = request.preserve_ledger;
         let ids = request.thread_ids;
+        let active_call_leases = self.studio_leases.active_call_leases();
 
         let (result, cleaned_ids) = self
             .db
@@ -87,7 +107,9 @@ impl MeridianApp {
                     let Some(active) = eligibility.query_row([&tid], |r| r.get::<_, bool>(0)).optional()? else {
                         continue;
                     };
-                    if active {
+                    let has_db_lease = os_db::has_active_resource_lease(tx, &tid, now)?;
+                    let has_in_flight_call = has_active_call_for_thread(&active_call_leases, &tid);
+                    if active || has_db_lease || has_in_flight_call {
                         skipped_active_ids.push(tid);
                         continue;
                     }

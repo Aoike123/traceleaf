@@ -3,13 +3,44 @@ use std::{
     time::{Duration, Instant},
 };
 
-use os_core::{RedactionDfa, time::now_ms};
+use os_core::{
+    RedactionDfa,
+    net::{OutboundPolicy, validate_outbound_url},
+    process::run_command_in_job,
+    time::now_ms,
+};
 use os_db::rusqlite::{OptionalExtension, params};
 use os_pool::{CliAuthMode, EndpointKind, LlmProtocol};
 use os_runtime::cli_orchestrator::{host_auth_env, isolated_env, verify_probe_home};
 use serde_json::{Value, json};
 
 use crate::{MeridianApp, dto::ProbeEndpointResult, error::AppError};
+
+const MAX_PROBE_BODY_BYTES: usize = 1024 * 1024;
+const MAX_DETECTED_MODELS: usize = 512;
+const MAX_CLI_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn sanitize_probe_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control() || *ch == ' ')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_and_redact_models(models: Vec<String>, redact: &dyn Fn(&str) -> String) -> Vec<String> {
+    let mut out = Vec::new();
+    for model in models {
+        let clean = sanitize_probe_text(&redact(&model));
+        if !clean.is_empty() {
+            out.push(clean);
+            if out.len() >= MAX_DETECTED_MODELS {
+                break;
+            }
+        }
+    }
+    out
+}
 
 pub(super) fn detect_cli_binary(command: &str) -> Option<String> {
     let trimmed = command.trim();
@@ -69,10 +100,7 @@ fn build_models_probe_url(protocol: &LlmProtocol, base_url: &str) -> String {
     }
 }
 
-fn extract_models_from_json(body: &str) -> Vec<String> {
-    let Ok(val) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
-    };
+fn extract_models_from_value(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(arr) = val.get("data").and_then(Value::as_array) {
         for item in arr {
@@ -80,6 +108,9 @@ fn extract_models_from_json(body: &str) -> Vec<String> {
                 && !id.trim().is_empty()
             {
                 out.push(id.trim().to_string());
+                if out.len() >= MAX_DETECTED_MODELS {
+                    break;
+                }
             }
         }
     } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
@@ -93,11 +124,38 @@ fn extract_models_from_json(body: &str) -> Vec<String> {
                 let clean = trimmed.strip_prefix("models/").unwrap_or(trimmed);
                 if !clean.is_empty() {
                     out.push(clean.to_string());
+                    if out.len() >= MAX_DETECTED_MODELS {
+                        break;
+                    }
                 }
             }
         }
     }
     out
+}
+
+async fn read_bounded_probe_body(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > MAX_PROBE_BODY_BYTES as u64
+    {
+        return Err(format!(
+            "probe response exceeded {MAX_PROBE_BODY_BYTES} byte limit"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("body read failed: {}", err.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_PROBE_BODY_BYTES {
+            return Err(format!(
+                "probe response exceeded {MAX_PROBE_BODY_BYTES} byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 impl MeridianApp {
@@ -153,12 +211,19 @@ impl MeridianApp {
                     )
                 } else {
                     let url = build_models_probe_url(protocol, base_url);
+                    let policy = OutboundPolicy::TrustedProviderApi {
+                        allow_local_test_endpoint: self.allow_local_test_endpoint,
+                    };
+                    let validated = validate_outbound_url(&url, policy)
+                        .await
+                        .map_err(AppError::from)?;
                     let secret_val = secret.as_ref().map(|s| s.as_str()).unwrap_or_default();
                     let client = reqwest::Client::builder()
                         .no_proxy()
                         .connect_timeout(Duration::from_secs(5))
                         .timeout(Duration::from_secs(8))
                         .redirect(reqwest::redirect::Policy::none())
+                        .resolve_to_addrs(&validated.host, &validated.addrs)
                         .build()
                         .map_err(|e| AppError::Runtime(format!("http client init failed: {e}")))?;
 
@@ -180,22 +245,53 @@ impl MeridianApp {
                     match req.send().await {
                         Ok(resp) => {
                             let code = resp.status().as_u16();
-                            let body_text = resp.text().await.unwrap_or_default();
                             if (200..300).contains(&code) {
-                                let models = extract_models_from_json(&body_text);
-                                let msg = if models.is_empty() {
-                                    format!("HTTP {code} reachable")
-                                } else {
-                                    format!("HTTP {code} reachable ({} models)", models.len())
-                                };
-                                (
-                                    true,
-                                    "ok".to_string(),
-                                    Some(code),
-                                    models,
-                                    msg,
-                                    Some("native".to_string()),
-                                )
+                                match read_bounded_probe_body(resp).await {
+                                    Ok(body_bytes) => {
+                                        match serde_json::from_slice::<Value>(&body_bytes) {
+                                            Ok(parsed) => {
+                                                let models = sanitize_and_redact_models(
+                                                    extract_models_from_value(&parsed),
+                                                    &redact,
+                                                );
+                                                let msg = if models.is_empty() {
+                                                    format!("HTTP {code} reachable (0 models)")
+                                                } else {
+                                                    format!(
+                                                        "HTTP {code} reachable ({} models)",
+                                                        models.len()
+                                                    )
+                                                };
+                                                (
+                                                    true,
+                                                    "ok".to_string(),
+                                                    Some(code),
+                                                    models,
+                                                    msg,
+                                                    Some("native".to_string()),
+                                                )
+                                            }
+                                            Err(parse_err) => (
+                                                false,
+                                                "unreachable".to_string(),
+                                                Some(code),
+                                                Vec::new(),
+                                                format!(
+                                                    "HTTP {code} reachable, but model list JSON failed to parse: {parse_err}"
+                                                ),
+                                                None,
+                                            ),
+                                        }
+                                    }
+                                    Err(read_err) => (
+                                        false,
+                                        "unreachable".to_string(),
+                                        Some(code),
+                                        Vec::new(),
+                                        format!("HTTP {code} {read_err}"),
+                                        None,
+                                    ),
+                                }
                             } else if matches!(code, 401 | 403) {
                                 (
                                     false,
@@ -248,7 +344,7 @@ impl MeridianApp {
                 };
 
                 let mut cmd = tokio::process::Command::new(&bin);
-                cmd.arg("--version").kill_on_drop(true);
+                cmd.arg("--version");
                 match driver.auth_mode {
                     CliAuthMode::HostAuth => {
                         let env = host_auth_env(&driver.extra_env);
@@ -274,8 +370,14 @@ impl MeridianApp {
                     }
                 }
 
-                match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
-                    Ok(Ok(out)) if out.status.success() => {
+                match run_command_in_job(
+                    &mut cmd,
+                    Duration::from_secs(5),
+                    MAX_CLI_PROBE_OUTPUT_BYTES,
+                )
+                .await
+                {
+                    Ok(out) if out.status.success() => {
                         let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
                         let msg = if ver.is_empty() {
                             format!("CLI `{}` ready", driver.driver_id)
@@ -286,12 +388,12 @@ impl MeridianApp {
                             true,
                             "ok".to_string(),
                             None,
-                            view.endpoint.models.clone(),
+                            sanitize_and_redact_models(view.endpoint.models.clone(), &redact),
                             msg,
                             Some("cli".to_string()),
                         )
                     }
-                    Ok(Ok(out)) => {
+                    Ok(out) => {
                         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                         (
                             false,
@@ -302,20 +404,20 @@ impl MeridianApp {
                             None,
                         )
                     }
-                    Ok(Err(err)) => (
-                        false,
-                        "cli_missing".to_string(),
-                        None,
-                        Vec::new(),
-                        err.to_string(),
-                        None,
-                    ),
-                    Err(_) => (
+                    Err(err) if err.kind() == std::io::ErrorKind::TimedOut => (
                         false,
                         "unreachable".to_string(),
                         None,
                         Vec::new(),
                         "CLI version probe timed out".to_string(),
+                        None,
+                    ),
+                    Err(err) => (
+                        false,
+                        "cli_missing".to_string(),
+                        None,
+                        Vec::new(),
+                        err.to_string(),
                         None,
                     ),
                 }
@@ -342,7 +444,7 @@ impl MeridianApp {
                             ok,
                             status.to_string(),
                             Some(code),
-                            view.endpoint.models.clone(),
+                            sanitize_and_redact_models(view.endpoint.models.clone(), &redact),
                             msg,
                             Some("media".to_string()),
                         )
@@ -404,7 +506,7 @@ impl MeridianApp {
             latency_ms,
             http_status,
             detected_models,
-            message: redact(&raw_message),
+            message: sanitize_probe_text(&redact(&raw_message)),
         })
     }
 }

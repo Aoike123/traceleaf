@@ -1740,7 +1740,15 @@ fn ipc_probe_delete_pool_endpoint_and_org_list_commands_complete_69_command_cove
         }
     });
 
-    let state = AppState::open_at(data_dir.join("meridian.db"), data_dir.clone()).unwrap();
+    let state = AppState::open_at_with_options(
+        data_dir.join("meridian.db"),
+        data_dir.clone(),
+        os_app::AppOptions {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let ipc = Ipc::new(state.clone());
 
     ipc.call(
