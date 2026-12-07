@@ -391,3 +391,141 @@ fn ledger_rejects_empty_dedupe_key_negative_costs_and_nan_quota() {
     ));
     assert_eq!(count_calls(&store), 0);
 }
+
+#[test]
+fn unknown_cost_calls_set_cost_known_false_and_increment_unknown_count() {
+    let store = SqliteTelemetryStore::open_in_memory().unwrap();
+
+    // Record one known-cost call and one unknown-cost call (cost_usd: None, CostSource::Unknown).
+    store
+        .record_llm_call_sync(&call(TestCall {
+            id: "c_known",
+            dedupe: "resp_known",
+            workspace: "ws_1",
+            studio: "code",
+            deliverable: Some("deliv_1"),
+            output: 100,
+            reasoning: 0,
+            cost: 0.25,
+            created_at_ms: 1_000,
+        }))
+        .unwrap();
+
+    let mut unknown = call(TestCall {
+        id: "c_unknown",
+        dedupe: "resp_unknown",
+        workspace: "ws_1",
+        studio: "code",
+        deliverable: Some("deliv_1"),
+        output: 200,
+        reasoning: 50,
+        cost: 0.0,
+        created_at_ms: 1_100,
+    });
+    unknown.cost_usd = None;
+    unknown.cost_source = CostSource::Unknown;
+    store.record_llm_call_sync(&unknown).unwrap();
+
+    // Also test a studio/workspace with ONLY unknown cost (must NOT collapse to $0.00 known spend).
+    let mut only_unknown = call(TestCall {
+        id: "c_only_unknown",
+        dedupe: "resp_only_unknown",
+        workspace: "ws_2",
+        studio: "video",
+        deliverable: None,
+        output: 50,
+        reasoning: 0,
+        cost: 0.0,
+        created_at_ms: 1_200,
+    });
+    only_unknown.cost_usd = None;
+    only_unknown.cost_source = CostSource::Unknown;
+    store.record_llm_call_sync(&only_unknown).unwrap();
+
+    let summary = store.cost_attribution_all().unwrap();
+    assert!(!summary.cost_known);
+    assert_eq!(summary.unknown_cost_calls, 2);
+    assert!(!summary.company.cost_known);
+    assert_eq!(summary.company.unknown_cost_calls, 2);
+    assert!((summary.company.total_cost_usd - 0.25).abs() < 1e-12);
+
+    let video = summary.by_studio.iter().find(|b| b.id == "video").unwrap();
+    assert!(!video.cost_known);
+    assert_eq!(video.unknown_cost_calls, 1);
+    assert_eq!(video.total_cost_usd, 0.0);
+}
+
+#[test]
+fn media_job_backfills_ambiguous_inbox_placeholder_without_clearing_ambiguous_status() {
+    let store = SqliteTelemetryStore::open_in_memory().unwrap();
+
+    // Simulate an inbox ambiguous placeholder created before real media telemetry arrived.
+    store
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workspaces (id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+                 VALUES ('inbox', 'video', 'pool://media-inbox', 'Inbox', 100, 100)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO telemetry_media_jobs
+                 (job_id, workspace_id, studio_id, thread_id, deliverable_id, pack, operation, pool_id, endpoint_id, driver_id, model, status, created_at_ms)
+                 VALUES ('mjob_ambig_1', 'inbox', 'video', NULL, NULL, 'unknown', 'unknown', 'media', 'ep-1', 'unknown', NULL, 'ambiguous', 100)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO attention_queue
+                 (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+                 VALUES ('att-ambig-1', 'video', 'inbox', NULL, 'ambiguous_alert', 3, 'Ambiguous', json_object('job_id', 'mjob_ambig_1'), 'pending', 100)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Real media telemetry arrives later with workspace, thread, deliverable, driver, model, and completed status.
+    let real = MediaJobTelemetry {
+        job_id: "mjob_ambig_1".into(),
+        workspace_id: "ws_real_video".into(),
+        studio_id: "video".into(),
+        thread_id: Some("thr_director_1".into()),
+        deliverable_id: Some("shot_01".into()),
+        node_id: Some("node_1".into()),
+        pack: "generation".into(),
+        operation: "vw_generate_video".into(),
+        pool_id: "media".into(),
+        endpoint_id: "ep-1".into(),
+        driver_id: "fal".into(),
+        model: Some("kling-v2".into()),
+        status: "completed".into(),
+        duration_ms: Some(1_250),
+        cost_usd: Some(0.45),
+        output_rel_path: Some("renders/shot_01.mp4".into()),
+        created_at_ms: 100,
+        finished_at_ms: Some(1_350),
+    };
+    store.record_media_job_sync(&real).unwrap();
+
+    let persisted = store.db.media_job("mjob_ambig_1").unwrap().unwrap();
+    assert_eq!(persisted.status, "ambiguous");
+    assert_eq!(persisted.workspace_id, "ws_real_video");
+    assert_eq!(persisted.thread_id.as_deref(), Some("thr_director_1"));
+    assert_eq!(persisted.deliverable_id.as_deref(), Some("shot_01"));
+    assert_eq!(persisted.driver_id, "fal");
+    assert_eq!(persisted.model.as_deref(), Some("kling-v2"));
+    assert_eq!(persisted.pack, "generation");
+    assert_eq!(persisted.operation, "vw_generate_video");
+
+    let alert = store.db.attention_item("att-ambig-1").unwrap().unwrap();
+    assert_eq!(alert.workspace_id, "ws_real_video");
+    assert_eq!(alert.thread_id.as_deref(), Some("thr_director_1"));
+    assert_eq!(alert.status, "pending");
+
+    // Resolving the attention item transitions telemetry_media_jobs from 'ambiguous' to 'resolved'.
+    assert!(store.db.resolve_attention("att-ambig-1", 2_000).unwrap());
+    assert_eq!(
+        store.db.media_job("mjob_ambig_1").unwrap().unwrap().status,
+        "resolved"
+    );
+}

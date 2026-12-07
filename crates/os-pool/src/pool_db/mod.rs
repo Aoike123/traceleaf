@@ -2,6 +2,7 @@
 
 mod ambiguities;
 mod codec;
+mod dispatch;
 mod endpoints;
 mod strategies;
 
@@ -19,6 +20,11 @@ use crate::PoolError;
 use ambiguities::ALERT_BATCH;
 pub(crate) use ambiguities::{
     initialize_ambiguities, open_ambiguities, resolution_times, resolve_ambiguities, save_ambiguity,
+};
+pub(crate) use dispatch::{
+    is_job_latched_in_ledger, lookup_dispatch_by_job_id, lookup_dispatch_by_request_key,
+    mark_dispatch_ambiguous, mark_dispatch_failed_if_submitting, record_dispatch_accepted,
+    record_dispatch_completed, record_dispatch_intent,
 };
 pub use endpoints::PoolEndpointStore;
 

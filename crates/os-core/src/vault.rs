@@ -67,7 +67,7 @@ impl CredentialVault for MemoryCredentialVault {
 }
 
 /// One protected file per key in a caller-owned, private vault directory.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileCredentialVault {
     directory: PathBuf,
 }
@@ -93,6 +93,62 @@ impl FileCredentialVault {
         Self {
             directory: directory.as_ref().to_owned(),
         }
+    }
+
+    /// Describes credential status by offloading file metadata checks to `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OsError::InvalidArgument`] for an invalid `key_ref` or
+    /// [`OsError::Storage`] / [`OsError::Internal`] on filesystem or runtime errors.
+    pub async fn describe_async(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
+        let dir = self.directory.clone();
+        let key = key_ref.to_owned();
+        tokio::task::spawn_blocking(move || Self::new(dir).describe_sync(&key))
+            .await
+            .map_err(|err| OsError::Internal(format!("vault describe task failed: {err}")))?
+    }
+
+    /// Resolves and unseals a credential by offloading DPAPI/crypto and file I/O to `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OsError::InvalidArgument`] for an invalid `key_ref` or
+    /// [`OsError::Storage`] / [`OsError::Internal`] on decryption or filesystem errors.
+    pub async fn resolve_async(&self, key_ref: &str) -> Result<Option<Zeroizing<String>>, OsError> {
+        let dir = self.directory.clone();
+        let key = key_ref.to_owned();
+        tokio::task::spawn_blocking(move || Self::new(dir).resolve_sync(&key))
+            .await
+            .map_err(|err| OsError::Internal(format!("vault resolve task failed: {err}")))?
+    }
+
+    /// Seals and persists a credential by offloading DPAPI/crypto and file I/O to `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OsError::InvalidArgument`] for an invalid `key_ref` or
+    /// [`OsError::Storage`] / [`OsError::Internal`] on encryption or filesystem errors.
+    pub async fn set_async(&self, key_ref: &str, secret: Zeroizing<String>) -> Result<(), OsError> {
+        let dir = self.directory.clone();
+        let key = key_ref.to_owned();
+        tokio::task::spawn_blocking(move || Self::new(dir).set_sync(&key, secret))
+            .await
+            .map_err(|err| OsError::Internal(format!("vault set task failed: {err}")))?
+    }
+
+    /// Removes a stored credential by offloading file deletion to `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OsError::InvalidArgument`] for an invalid `key_ref` or
+    /// [`OsError::Storage`] / [`OsError::Internal`] on filesystem errors.
+    pub async fn unset_async(&self, key_ref: &str) -> Result<bool, OsError> {
+        let dir = self.directory.clone();
+        let key = key_ref.to_owned();
+        tokio::task::spawn_blocking(move || Self::new(dir).unset_sync(&key))
+            .await
+            .map_err(|err| OsError::Internal(format!("vault unset task failed: {err}")))?
     }
 }
 
@@ -333,9 +389,8 @@ mod posix {
         }
     }
 
-    #[async_trait]
-    impl CredentialVault for FileCredentialVault {
-        async fn describe(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
+    impl FileCredentialVault {
+        pub(super) fn describe_sync(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
             let path = self.file(key_ref)?;
             let configured = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta.is_file() && !is_reparse_or_symlink(&meta),
@@ -345,7 +400,10 @@ mod posix {
             Ok(status(key_ref, configured, "file-sealed"))
         }
 
-        async fn resolve(&self, key_ref: &str) -> Result<Option<Zeroizing<String>>, OsError> {
+        pub(super) fn resolve_sync(
+            &self,
+            key_ref: &str,
+        ) -> Result<Option<Zeroizing<String>>, OsError> {
             let path = self.file(key_ref)?;
             match fs::symlink_metadata(&path) {
                 Ok(meta) if !meta.is_file() || is_reparse_or_symlink(&meta) => {
@@ -363,18 +421,57 @@ mod posix {
             Ok(Some(Zeroizing::new(secret.to_owned())))
         }
 
-        async fn set(&self, key_ref: &str, secret: Zeroizing<String>) -> Result<(), OsError> {
+        pub(super) fn set_sync(
+            &self,
+            key_ref: &str,
+            secret: Zeroizing<String>,
+        ) -> Result<(), OsError> {
             let path = self.file(key_ref)?;
             let master_key = self.load_or_init_master_key()?;
             let ciphertext = seal(&master_key, key_ref, secret.as_bytes())?;
             self.store(&path, &ciphertext)
         }
 
-        async fn unset(&self, key_ref: &str) -> Result<bool, OsError> {
+        pub(super) fn unset_sync(&self, key_ref: &str) -> Result<bool, OsError> {
             match fs::remove_file(self.file(key_ref)?) {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(storage(e)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CredentialVault for FileCredentialVault {
+        async fn describe(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.describe_async(key_ref).await
+            } else {
+                self.describe_sync(key_ref)
+            }
+        }
+
+        async fn resolve(&self, key_ref: &str) -> Result<Option<Zeroizing<String>>, OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.resolve_async(key_ref).await
+            } else {
+                self.resolve_sync(key_ref)
+            }
+        }
+
+        async fn set(&self, key_ref: &str, secret: Zeroizing<String>) -> Result<(), OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.set_async(key_ref, secret).await
+            } else {
+                self.set_sync(key_ref, secret)
+            }
+        }
+
+        async fn unset(&self, key_ref: &str) -> Result<bool, OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.unset_async(key_ref).await
+            } else {
+                self.unset_sync(key_ref)
             }
         }
     }
@@ -514,14 +611,16 @@ mod windows {
         }
     }
 
-    #[async_trait]
-    impl CredentialVault for FileCredentialVault {
-        async fn describe(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
+    impl FileCredentialVault {
+        pub(super) fn describe_sync(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
             let configured = self.file(key_ref)?.try_exists().map_err(storage)?;
             Ok(status(key_ref, configured, "windows-dpapi"))
         }
 
-        async fn resolve(&self, key_ref: &str) -> Result<Option<Zeroizing<String>>, OsError> {
+        pub(super) fn resolve_sync(
+            &self,
+            key_ref: &str,
+        ) -> Result<Option<Zeroizing<String>>, OsError> {
             let ciphertext = match fs::read(self.file(key_ref)?) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -533,17 +632,56 @@ mod windows {
             Ok(Some(Zeroizing::new(secret.to_owned())))
         }
 
-        async fn set(&self, key_ref: &str, secret: Zeroizing<String>) -> Result<(), OsError> {
+        pub(super) fn set_sync(
+            &self,
+            key_ref: &str,
+            secret: Zeroizing<String>,
+        ) -> Result<(), OsError> {
             let path = self.file(key_ref)?;
             let ciphertext = crypt(secret.as_bytes(), key_ref, true)?;
             self.store(&path, &ciphertext)
         }
 
-        async fn unset(&self, key_ref: &str) -> Result<bool, OsError> {
+        pub(super) fn unset_sync(&self, key_ref: &str) -> Result<bool, OsError> {
             match fs::remove_file(self.file(key_ref)?) {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(storage(e)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CredentialVault for FileCredentialVault {
+        async fn describe(&self, key_ref: &str) -> Result<CredentialStatus, OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.describe_async(key_ref).await
+            } else {
+                self.describe_sync(key_ref)
+            }
+        }
+
+        async fn resolve(&self, key_ref: &str) -> Result<Option<Zeroizing<String>>, OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.resolve_async(key_ref).await
+            } else {
+                self.resolve_sync(key_ref)
+            }
+        }
+
+        async fn set(&self, key_ref: &str, secret: Zeroizing<String>) -> Result<(), OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.set_async(key_ref, secret).await
+            } else {
+                self.set_sync(key_ref, secret)
+            }
+        }
+
+        async fn unset(&self, key_ref: &str) -> Result<bool, OsError> {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.unset_async(key_ref).await
+            } else {
+                self.unset_sync(key_ref)
             }
         }
     }

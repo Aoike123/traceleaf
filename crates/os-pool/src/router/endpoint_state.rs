@@ -9,6 +9,7 @@ use crate::{EndpointKind, EndpointKindFilter, PoolAcquireRequest, PoolEndpoint, 
 
 pub(super) struct EndpointState {
     pub endpoint: PoolEndpoint,
+    pub generation: u64,
     pub semaphore: Arc<Semaphore>,
     pub semaphore_capacity: u32,
     pub permits_per_acquire: watch::Sender<u32>,
@@ -28,6 +29,7 @@ impl EndpointState {
         let permit_count = usize::try_from(permits).unwrap_or(usize::MAX);
         Self {
             endpoint,
+            generation: 1,
             semaphore: Arc::new(Semaphore::new(permit_count)),
             semaphore_capacity: permits,
             permits_per_acquire: watch::Sender::new(1),
@@ -53,6 +55,9 @@ impl EndpointState {
             let added = usize::try_from(limit - self.semaphore_capacity).unwrap_or(usize::MAX);
             self.semaphore.add_permits(added);
             self.semaphore_capacity = limit;
+        }
+        if self.endpoint != endpoint {
+            self.generation = self.generation.saturating_add(1);
         }
         self.endpoint = endpoint;
 

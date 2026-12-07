@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 pub const SCHEMA_SQL: &str = include_str!("../migrations/0001_schema.sql");
 pub const SEED_DEFAULTS_SQL: &str = include_str!("../migrations/0002_seed_defaults.sql");
@@ -38,6 +39,8 @@ pub const DEPARTMENTS_AND_EMPLOYEES_SQL: &str =
     include_str!("../migrations/0005_departments_and_employees.sql");
 pub const EXTENSIBLE_STUDIOS_AND_INTEGRITY_SQL: &str =
     include_str!("../migrations/0006_extensible_studios_and_integrity.sql");
+pub const RUNTIME_DISPATCH_AND_SCHEDULER_LEDGER_SQL: &str =
+    include_str!("../migrations/0007_runtime_dispatch_and_scheduler_ledger.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -62,6 +65,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0006_extensible_studios_and_integrity.sql",
         EXTENSIBLE_STUDIOS_AND_INTEGRITY_SQL,
     ),
+    (
+        7,
+        "0007_runtime_dispatch_and_scheduler_ledger.sql",
+        RUNTIME_DISPATCH_AND_SCHEDULER_LEDGER_SQL,
+    ),
 ];
 
 #[non_exhaustive]
@@ -77,12 +85,15 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("lock poisoned")]
     LockPoisoned,
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 impl From<DbError> for OsError {
     fn from(value: DbError) -> Self {
         match value {
             DbError::Conflict(message) => OsError::Conflict(message),
+            DbError::Cancelled => OsError::Conflict("database operation cancelled".into()),
             other => OsError::Storage(other.to_string()),
         }
     }
@@ -300,4 +311,134 @@ impl OsDb {
             .await
             .map_err(std::io::Error::other)?
     }
+
+    /// Run a read operation on the blocking thread pool while honoring cancellation.
+    ///
+    /// Checks `cancel` before spawning, before taking the connection lock, and after
+    /// the blocking task completes.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Cancelled`] if `cancel` is triggered, or any database/join error.
+    pub async fn run_cancellable<T, F>(
+        &self,
+        cancel: &CancellationToken,
+        f: F,
+    ) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        let db = self.clone();
+        let token = cancel.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            if token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            let result = db.with_conn(f);
+            if token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            result
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DbError::Cancelled),
+            joined = handle => {
+                if cancel.is_cancelled() {
+                    Err(DbError::Cancelled)
+                } else {
+                    joined.map_err(std::io::Error::other)?
+                }
+            }
+        }
+    }
+
+    /// Run and commit a write transaction on the blocking thread pool while honoring cancellation.
+    ///
+    /// Checks `cancel` before spawning, before acquiring the transaction, and before committing
+    /// so a cancelled write rolls back cleanly.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Cancelled`] if `cancel` is triggered, or any database/join error.
+    pub async fn write_cancellable<T, F>(
+        &self,
+        cancel: &CancellationToken,
+        f: F,
+    ) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, DbError> + Send + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        let db = self.clone();
+        let token = cancel.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            if token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            let mut guard = db.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            if token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outbox_before = attention_outbox_max_seq(&tx)?;
+            let value = f(&tx)?;
+            if token.is_cancelled() {
+                return Err(DbError::Cancelled);
+            }
+            let outbox_after = attention_outbox_max_seq(&tx)?;
+            tx.commit()?;
+            drop(guard);
+            if outbox_after > outbox_before {
+                db.notify_attention_wakeup();
+            }
+            Ok(value)
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DbError::Cancelled),
+            joined = handle => {
+                if cancel.is_cancelled() {
+                    Err(DbError::Cancelled)
+                } else {
+                    joined.map_err(std::io::Error::other)?
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `thread_id` currently holds at least one unexpired resource lease.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the query fails or the connection lock is poisoned.
+    pub fn has_active_resource_lease(&self, thread_id: &str, now_ms: i64) -> Result<bool, DbError> {
+        self.with_conn(|conn| has_active_resource_lease(conn, thread_id, now_ms))
+    }
+}
+
+/// Returns `true` when `thread_id` holds at least one unexpired row in `resource_leases`.
+///
+/// Accepts either a `Connection` or a `Transaction` (via deref coercion).
+///
+/// # Errors
+/// Returns [`DbError::Sqlite`] if the query fails.
+pub fn has_active_resource_lease(
+    conn: &Connection,
+    thread_id: &str,
+    now_ms: i64,
+) -> Result<bool, DbError> {
+    let active: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM resource_leases
+            WHERE holder_thread = ?1 AND expires_at_ms > ?2
+        )",
+        params![thread_id, now_ms],
+        |row| row.get(0),
+    )?;
+    Ok(active)
 }

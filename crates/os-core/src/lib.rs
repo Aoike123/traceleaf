@@ -41,6 +41,7 @@ pub trait CredentialVault: Send + Sync {
 }
 
 pub mod id;
+pub mod net;
 pub mod path_guard;
 pub mod process;
 mod redaction;

@@ -573,3 +573,69 @@ fn canary_replays_versioned_distinct_trial_runs_without_changing_sop_history() {
     drop(reopened);
     std::fs::remove_file(cfg.path).unwrap();
 }
+
+#[test]
+fn claim_due_job_writes_pending_dispatch_atomically_and_recovers_before_ack() {
+    let cfg = file_database("scheduler-dispatch-recovery");
+    let db = OsDb::open(&cfg).unwrap();
+    let scheduler = SqliteScheduler::new(db.clone());
+    scheduler
+        .schedule_job(
+            ScheduledJob {
+                job_id: "daily-brief".into(),
+                name: "Daily Brief".into(),
+                dept: "research".into(),
+                cron_expr: "*/5 * * * *".into(),
+                method_id: Some(METHOD.into()),
+                account_id: None,
+                enabled: true,
+                last_run_at: None,
+                next_run_at: None,
+                created_at: 0,
+            },
+            0,
+        )
+        .unwrap();
+
+    // Claiming at 300_000 advances `next_run_at` to 600_000 AND inserts a `pending` dispatch.
+    let claimed = scheduler.claim_due_job(300_000).unwrap().unwrap();
+    assert_eq!(claimed.job_id, "daily-brief");
+    assert_eq!(claimed.next_run_at, Some(300_000));
+    let updated_job = db.scheduled_job("daily-brief").unwrap().unwrap();
+    assert_eq!(updated_job.next_run_at, Some(600_000));
+
+    // Simulate process crash before ack: drop scheduler & db, reopen from disk.
+    drop(scheduler);
+    drop(db);
+
+    let reopened_db = OsDb::open(&cfg).unwrap();
+    let recovered_scheduler = SqliteScheduler::new(reopened_db);
+    let unacked = recovered_scheduler.list_unacked_dispatches().unwrap();
+    assert_eq!(unacked.len(), 1);
+    assert_eq!(unacked[0].job_id, "daily-brief");
+    assert_eq!(unacked[0].occurrence_ms, 300_000);
+    assert_eq!(unacked[0].status, "pending");
+    assert_eq!(unacked[0].claimed_at_ms, 300_000);
+    assert_eq!(unacked[0].acked_at_ms, None);
+
+    // Acknowledge recovered dispatch; duplicate ack returns Ok(false) and unacked list is empty.
+    assert!(
+        recovered_scheduler
+            .ack_dispatched_job_at(&unacked[0].dispatch_id, 300_500)
+            .unwrap()
+    );
+    assert!(
+        !recovered_scheduler
+            .ack_dispatched_job(&unacked[0].dispatch_id)
+            .unwrap()
+    );
+    assert!(
+        recovered_scheduler
+            .list_unacked_dispatches()
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(recovered_scheduler);
+    std::fs::remove_file(cfg.path).unwrap();
+}
