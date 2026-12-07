@@ -34,6 +34,7 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
         "worker/node_modules/@remotion/renderer/index.js",
         r#"
         import fs from 'node:fs';
+        import path from 'node:path';
         import { spawn } from 'node:child_process';
         import { setTimeout } from 'node:timers/promises';
         export async function selectComposition({id}) {
@@ -41,18 +42,21 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
         }
         export async function renderMedia({outputLocation, composition, codec}) {
             fs.writeFileSync(outputLocation + '.pid', String(process.pid));
-            const hold = outputLocation + '.hold';
+            const jobName = path.basename(outputLocation).replace(/\.tmp\.[^.]+$/, '');
+            const jobHold = path.join(path.dirname(path.dirname(outputLocation)), jobName + '.hold');
+            const hold = fs.existsSync(outputLocation + '.hold') ? outputLocation + '.hold' : jobHold;
             if (process.platform === 'win32' && fs.existsSync(hold)) {
                 fs.writeFileSync(outputLocation + '.launcher.pid', String(process.ppid));
                 const script = `
                     const fs = require('node:fs');
                     const output = process.argv[1];
+                    const hold = process.argv[2];
                     fs.writeFileSync(output + '.descendant.pid', String(process.pid));
                     const timer = setInterval(() => {
-                        if (!fs.existsSync(output + '.hold')) clearInterval(timer);
+                        if (!fs.existsSync(hold)) clearInterval(timer);
                     }, 10);
                 `;
-                spawn(process.execPath, ['-e', script, outputLocation], {
+                spawn(process.execPath, ['-e', script, outputLocation, hold], {
                     stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true
                 });
                 if (outputLocation.endsWith('failed.tmp.mp4') || outputLocation.endsWith('crash.tmp.mp4')) {
@@ -83,8 +87,12 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
         ("bundle.js", ""),
         ("vw-bundle.json", r#"{"format":1}"#),
     ] {
-        f.write(&format!("project/bundle/{name}"), body);
+        f.write(&format!("worker/dist/bundle/{name}"), body);
     }
+    f.write(
+        "project/bundle.composition.json",
+        r#"{"version":1,"id":"bundle","name":"bundle","width":1920,"height":1080,"fps":30,"duration":2,"sources":{"title":{"kind":"text","text":"Fixture"}},"layers":[{"id":"title","name":"Title","time":{"start":0,"duration":2},"source":"title"}]}"#,
+    );
     #[cfg(windows)]
     let node_bin = {
         // The launcher waits for the real Node, just like an nvm-windows shim.
@@ -104,12 +112,36 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
     })
 }
 
-/// Host staging file for an MP4 job inside its per-job private subdirectory.
-fn staging_path(f: &Fixture, job_id: &str) -> PathBuf {
-    f.0.join(".meridian")
-        .join("render-staging")
-        .join(job_id)
-        .join(format!("{job_id}.tmp.mp4"))
+fn find_staging_path_in(staging_root: &Path, job_id: &str) -> Option<PathBuf> {
+    let prefix = format!("{job_id}_");
+    let entries = fs::read_dir(staging_root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if (name == job_id || name.starts_with(&prefix)) && path.is_dir() {
+            return Some(path.join(format!("{job_id}.tmp.mp4")));
+        }
+    }
+    None
+}
+
+fn find_staging_path(f: &Fixture, job_id: &str) -> Option<PathBuf> {
+    find_staging_path_in(&f.0.join(".meridian").join("render-staging"), job_id)
+}
+
+/// Host staging file for an MP4 job inside its host-unique per-job subdirectory.
+async fn staging_path(f: &Fixture, job_id: &str) -> PathBuf {
+    eventually(async {
+        loop {
+            if let Some(path) = find_staging_path(f, job_id) {
+                return path;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
 #[tokio::test]
@@ -144,12 +176,6 @@ async fn export_options_reach_render_media_in_the_shipped_runner() {
 async fn ping_checks_the_installed_bundle_and_loads_the_worker_local_renderer() {
     let f = Fixture::new();
     let bridge = renderer_fixture(&f);
-    for name in ["index.html", "bundle.js", "vw-bundle.json"] {
-        f.write(
-            &format!("worker/dist/bundle/{name}"),
-            fs::read(f.0.join("project/bundle").join(name)).unwrap(),
-        );
-    }
     let health = bridge.ping().await.unwrap();
     assert!(health.ok, "{:?}", health.diagnostics);
     fs::remove_file(f.0.join("worker/dist/bundle/bundle.js")).unwrap();
@@ -180,28 +206,39 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 
 /// Releasing the hold on unwind lets the fixture processes exit independently
 /// of bridge cleanup, even if an assertion fires before the PID was collected.
-struct HoldFile(PathBuf);
+struct HoldFile {
+    hold: PathBuf,
+    staging_root: PathBuf,
+    job_id: String,
+}
 
 impl HoldFile {
     fn new(f: &Fixture, job_id: &str) -> Self {
-        let hold = sidecar(&staging_path(f, job_id), "hold");
-        fs::create_dir_all(hold.parent().unwrap()).unwrap();
+        let staging_root = f.0.join(".meridian").join("render-staging");
+        fs::create_dir_all(&staging_root).unwrap();
+        let hold = staging_root.join(format!("{job_id}.hold"));
         fs::write(&hold, "").unwrap();
-        Self(hold)
+        Self {
+            hold,
+            staging_root,
+            job_id: job_id.to_owned(),
+        }
     }
 }
 
 impl Drop for HoldFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.hold);
         #[cfg(windows)]
         if std::thread::panicking() {
             // Let the fixture close its files before the temp directory is removed.
-            for ext in ["descendant.pid", "pid", "launcher.pid"] {
-                if let Ok(text) = fs::read_to_string(self.0.with_extension(ext))
-                    && let Ok(id) = text.parse()
-                {
-                    let _ = wait_for_pid(id, 1000);
+            if let Some(staging) = find_staging_path_in(&self.staging_root, &self.job_id) {
+                for ext in ["descendant.pid", "pid", "launcher.pid"] {
+                    if let Ok(text) = fs::read_to_string(sidecar(&staging, ext))
+                        && let Ok(id) = text.parse()
+                    {
+                        let _ = wait_for_pid(id, 1000);
+                    }
                 }
             }
         }
@@ -274,7 +311,7 @@ fn exited(id: u32) -> bool {
 }
 
 async fn running_tree(f: &Fixture, job_id: &str) -> Vec<u32> {
-    let staging = staging_path(f, job_id);
+    let staging = staging_path(f, job_id).await;
     let runner = pid(&sidecar(&staging, "pid")).await;
     #[cfg(windows)]
     let tree = vec![
@@ -333,6 +370,35 @@ async fn shipped_runner_failure_is_recorded_and_unsafe_paths_never_start_it() {
 }
 
 #[tokio::test]
+async fn untrusted_project_bundle_is_rejected_by_default() {
+    let f = Fixture::new();
+    let (b, ctx) = (renderer_fixture(&f), f.ctx());
+    fs::remove_file(f.0.join("project/bundle.composition.json")).unwrap();
+    for (name, body) in [
+        ("index.html", ""),
+        ("bundle.js", ""),
+        ("vw-bundle.json", r#"{"format":1}"#),
+    ] {
+        f.write(&format!("project/bundle/{name}"), body);
+    }
+    let result = eventually(call(
+        &b,
+        &ctx,
+        "vw_export_render",
+        args("untrusted", "out/untrusted.mp4", true),
+    ))
+    .await;
+    assert!(!result.ok && result.wrote_targets.is_empty());
+    assert_eq!(result.content[0]["job"]["status"], "failed");
+    assert!(
+        result.content[0]["job"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Untrusted project executable")
+    );
+}
+
+#[tokio::test]
 async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
     let f = Fixture::new();
     let (b, ctx) = (renderer_fixture(&f), f.ctx());
@@ -345,7 +411,7 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
     )
     .await;
     assert_eq!(held["content"][0]["job"]["status"], "running");
-    let first_pid = pid(&sidecar(&staging_path(&f, "first"), "pid")).await;
+    let first_pid = pid(&sidecar(&staging_path(&f, "first").await, "pid")).await;
     for (id, path) in [("first", "another.mp4"), ("other", "out/./held.mp4")] {
         assert!(
             !call(&b, &ctx, "vw_export_render", args(id, path, false))
@@ -385,7 +451,8 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
         block["stats"],
         json!({"limit":1,"active":0,"queued":0,"completed":2,"failed":0,"peak_active":1})
     );
-    let second_pid = pid(&sidecar(&staging_path(&f, "second"), "pid")).await;
+    let second_staging = staging_path(&f, "second").await;
+    let second_pid = pid(&sidecar(&second_staging, "pid")).await;
     assert_ne!(first_pid, second_pid);
     assert!(exited(first_pid) && exited(second_pid));
     let r = success(
@@ -400,10 +467,7 @@ async fn each_job_runs_one_child_and_reserves_its_output_until_exit() {
     let published = fs::read(ctx.root_path.join("out/next.mp4")).unwrap();
     assert!(published.starts_with(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"));
     assert!(published.ends_with(b"fixture export"));
-    assert!(
-        !staging_path(&f, "second").exists(),
-        "staging file must be published"
-    );
+    assert!(!second_staging.exists(), "staging file must be published");
     b.shutdown().await.unwrap();
 }
 
@@ -451,7 +515,7 @@ async fn shutdown_and_drop_reap_active_children_and_cancel_queued_jobs() {
             drop(b);
             wait_for_exit(&tree).await;
         }
-        assert!(!sidecar(&staging_path(&f, "next"), "pid").exists());
+        assert!(find_staging_path(&f, "next").is_none_or(|p| !sidecar(&p, "pid").exists()));
     }
 }
 
@@ -462,7 +526,11 @@ async fn timing_out_runner_future_reaps_its_process_tree() {
     let f = Fixture::new();
     let (b, ctx) = (renderer_fixture(&f), f.ctx());
     let _hold = HoldFile::new(&f, "timeout");
-    let staging = staging_path(&f, "timeout");
+    let staging =
+        f.0.join(".meridian")
+            .join("render-staging")
+            .join("timeout_test")
+            .join("timeout.tmp.mp4");
     let spec = crate::RenderJobSpec {
         protocol_version: crate::protocol::RENDER_PROTOCOL_VERSION,
         root_path: studio_video::tools::resolve_safe_workspace_path(&ctx.root_path, "held.mp4")
@@ -524,7 +592,7 @@ async fn early_launcher_exit_preserves_the_render_and_its_shutdown_guard() {
         args("held", "held.mp4", false),
     )
     .await;
-    let staging = staging_path(&f, "held");
+    let staging = staging_path(&f, "held").await;
     let runner = pid(&sidecar(&staging, "pid")).await;
     let descendant = pid(&sidecar(&staging, "descendant.pid")).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -550,7 +618,7 @@ async fn early_launcher_exit_then_node_crash_releases_slot_with_open_pipes() {
         args("crash", "failed.mp4", false),
     )
     .await;
-    let descendant = pid(&sidecar(&staging_path(&f, "crash"), "descendant.pid")).await;
+    let descendant = pid(&sidecar(&staging_path(&f, "crash").await, "descendant.pid")).await;
     let next = tokio::time::timeout(
         Duration::from_secs(6),
         success(&b, &ctx, "vw_export_render", args("next", "next.mp4", true)),
@@ -586,7 +654,11 @@ async fn failed_runner_exits_even_with_descendant_holding_both_pipes() {
     .await;
     assert!(!result.ok);
     assert_eq!(result.content[0]["job"]["status"], "failed");
-    let descendant = pid(&sidecar(&staging_path(&f, "failed"), "descendant.pid")).await;
+    let descendant = pid(&sidecar(
+        &staging_path(&f, "failed").await,
+        "descendant.pid",
+    ))
+    .await;
     assert!(
         exited(descendant),
         "PID {descendant} survived runner failure"
