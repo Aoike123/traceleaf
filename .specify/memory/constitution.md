@@ -1,6 +1,6 @@
 # Meridian Constitution
 
-> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v1.2.0). Both documents MUST remain 100% synchronized on every red line, frozen visual rule, scope boundary, and governance rule.
+> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v1.2.1). Both documents MUST remain 100% synchronized on every red line, frozen visual rule, scope boundary, and governance rule.
 
 ## Core Principles
 
@@ -59,15 +59,15 @@
 
 1. **Single Dark Polarity & Zero Stray Hexes**: Meridian MUST enforce a single D65 obsidian darkroom polarity (`check:ui-feel` and `test:feel` enforce `data-theme="dark"`). `light-dark()`, daylight mode toggles (`[data-theme="light"]`, `[data-color-scheme="light"]`), and glaring solid-white primary buttons MUST NOT exist in runtime code. Hardcoded hex color literals outside `apps/web/src/design/tokens.css` (and the strict `#4c8df6` telemetry allowlist in `telemetry.css` and `quota-fixtures.ts`) MUST be eliminated to `0`. Superseded legacy UI documents (`PRODUCT.md`, `DESIGN.md`, `docs/design/ui-architecture.md`, `docs/roadmap.md`) have been pruned/replaced in Phase 0 so zero conflicting `34px` titlebar, `232px` left-rail, `#ededef` button, or daylight directives remain; `docs/specs/CONSTITUTION.md`, `docs/specs/FEEL_SPEC.md`, and `docs/specs/IA_AND_UI_DESIGN.md` are the sole UI authority.
 2. **Six-Layer Neutral Surface Ladder** (single source in `apps/web/src/design/tokens.css`, aliased by `video-darkroom.css`; `--surface-stage` maps to CSS root token `--surface: #0b0c0e` and `--vw-stage`):
-   - `--surface-monitor: #0A0B0E` (monitor frame, `#000000` pure black playback)
+   - `--surface-monitor: #0A0B0E` (monitor frame, `--monitor-pure: #000000` pure black playback)
    - `--surface-stage: #0B0C0E` (CSS `--surface`, stage floor, canvas dot-grid, timeline bed)
    - `--surface-panel: #121417` (single 40px titlebar, left/right rail surfaces)
    - `--surface-strip: #16191F` (26px optical strip, docks, recessed controls)
-   - `--surface-card: #181B20` (cards, canvas nodes, inputs)
-   - `--surface-raise: #20242B` (hover and elevated popovers)
-3. **Single Primary Accent & Telemetry Chart Isolation**:
-   - Interactive primary focus MUST use Tungsten Amber `#E59A38` (bright `#F5C378`); audio/ready MUST use Film Cyan `#38A39D`; playhead/snap guides/errors MUST use Signal Vermilion `#E0483E`.
-   - Legacy Google Blue (`#4c8df6`) MUST NOT appear outside quantitative telemetry charts (`--c-*` / `--t-*` / `--q-*` tokens are strictly confined to right-rail telemetry matrices, heatmaps, and pool indicators).
+   - `--surface-card: #181B20` (cards, canvas nodes, inputs; subtle card gradient `--surface-card-top: #1E2229` / `--surface-card-bot: #171A20`)
+   - `--surface-raise: #20242B` (hover and elevated popovers; transport controls `--transport-bg: #22262E`)
+3. **Single Primary Accent, Accessibility Floor & Telemetry Chart Isolation**:
+   - Interactive primary focus MUST use Tungsten Amber `#E59A38` (bright `#F5C378`; switch knob `--switch-knob: #FFFFFF`); audio/ready MUST use Film Cyan `#38A39D`; playhead/snap guides/errors MUST use Signal Vermilion `#E0483E`, with `--crit-soft: #F27D75` for WCAG AA (`>= 4.5:1`) error foreground text on darkroom cards, and `>= 24×24px` interactive hit targets (`WCAG 2.5.8`).
+   - Legacy Google Blue (`#4c8df6`) MUST NOT appear outside quantitative telemetry charts (`--c-*` / `--t-*` / `--q-*` tokens are strictly confined to right-rail telemetry matrices, heatmaps, and pool indicators; non-telemetry switches `.dk-switch-track` MUST use `--accent`).
 4. **Ten Visual Noise Prohibitions**:
    - MUST NOT animate `all`, `width`, `height`, `grid-template-columns`, or `grid-template-rows` via CSS/inline `transition`;
    - MUST NOT place single-sided colored vertical accent stripes (`border-left: 2px|3px|4px solid` or `inset 2px 0 0`) inside rounded cards;
@@ -84,7 +84,7 @@
 | **Red Line 1** (Clean-Room / Zero Symlinks & Shims & `@deepseek-ai/*`) | `apps/web`: `check:ui-feel`, `workbench-structure.test.ts`; `workers/video-node`: `worker.test.ts` (`Exit Gate #1`) | Extend `worker.test.ts` with symlink & `/vw-api/` checks; add workspace CI gate scanning `crates/` & `apps/desktop/` for reparse points and forbidden tokens |
 | **Red Line 2** (`FEEL_SPEC.md` Lock, D65 Darkroom & Zero Stray Hexes) | `npm --workspace=apps/web run check:ui-feel`, `workbench-structure.test.ts`, `npm --workspace=apps/web run test:feel`; Phase 0 aligned 4-product baseline & purged conflicting legacy docs | Phase 3A-FE/3B-FE/4 enforcement: zero hardcoded hexes outside `tokens.css` + strict allowlist in `check-ui-feel`, GPU `transform` compositing, 5-tier `Esc` & `Shift+\`, zero-jump `cy-drill`, and Playwright WCAG 2.2 AA gates |
 | **Red Line 3** (Zero `.meridian/` / `.vw/` & Mutual Non-Containment) | `os-core::path_guard`, `studio-code` worktree/path_guard tests, `studio-video` trash/path_guard tests, `studio-video-bridge` `zero_node`/`one_shot` tests, `workers/video-node` `remotion-runner.test.ts` & `worker.test.ts` | Phase 2A enforcement: eliminate `.meridian-data` CWD fallback in `apps/desktop/src-tauri/src/state.rs` and enforce mutual non-containment of `data_dir` and registered workspaces in `crates/os-app` |
-| **Red Line 4** (`IPC_CONTRACT.md` 53-Command Parity & Unidirectional DAG) | Phase 0 reconciled `IPC_CONTRACT.md` (53 commands, 4 events, 4 migrations); `apps/desktop`: `cargo test` (`ipc_tests`); `apps/web`: `bridge-ipc.test.ts`, `workbench-structure.test.ts` | Phase 2A/2B enforcement: remove `crates/os-runtime` `[dev-dependencies] studio-code` + add Cargo DAG / reparse CI gate; wrap `fork_thread`, `studio_call_tool`, `convertFileSrc` in `lib/bridge/` and forbid `invokeKernel`/`__TAURI_INTERNALS__` outside `lib/bridge/` |
+| **Red Line 4** (`IPC_CONTRACT.md` 53-Command Parity & Unidirectional DAG) | Phase 0 reconciled `IPC_CONTRACT.md` (53 commands, 4 events, 4 migrations); `apps/desktop`: `cargo test` (`ipc_tests`); `apps/web`: `bridge-ipc.test.ts`, `workbench-structure.test.ts` | Phase 2A/2B enforcement: remove `crates/os-runtime` `[dev-dependencies] studio-code` + add Cargo DAG / reparse CI gate; sync `UpsertPoolEndpointRequest.secret`, wrap `fork_thread`, `studio_call_tool`, `convertFileSrc` in `lib/bridge/`, and forbid `invokeKernel`/`__TAURI_INTERNALS__` outside `lib/bridge/` |
 
 ## Governance
 
@@ -99,4 +99,4 @@
   - `PATCH`: Non-semantic clarifications, typo fixes, or pointer/reference alignment.
 - **Compliance Review**: No feature implementation or refactor is complete until relevant red-line gates pass without skipping or weakening assertions.
 
-**Version**: 1.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 1.2.1 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07

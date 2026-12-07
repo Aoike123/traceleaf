@@ -1,6 +1,6 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
-> 状态：FROZEN（Phase 0 对齐更新 · 对应 Constitution v1.2.0）  
+> 状态：FROZEN（Phase 0 对齐更新 · 对应 Constitution v1.2.1）  
 > 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0004` 与 `apps/web/src/lib/bridge/` 全部 **53 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **4 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---
@@ -59,7 +59,34 @@ pub enum RoutingStrategy {
     WeightedRoundRobin,
     LowestLatency,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpsertPoolEndpointRequest {
+    pub id: String,
+    pub pool_id: String,
+    pub endpoint_kind: EndpointKind,
+    #[serde(default)]
+    pub credential_ref: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub weight: Option<u32>,
+    pub max_concurrency: Option<u32>,
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub secret: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolEndpointView {
+    #[serde(flatten)]
+    pub endpoint: PoolEndpoint,
+    pub cooldown_until_ms: Option<i64>,
+    pub cooldown_reason: Option<String>,
+    pub auth_invalid_at_ms: Option<i64>,
+}
 ```
+
+> **前端桥接齐平注记（Phase 2B 修复项）**：后端 `crates/os-app/src/dto.rs:82-96` 已定义 `UpsertPoolEndpointRequest.secret: Option<String>`（仅写入 `CredentialVault`，`skip_serializing` 永不回传前端），前端 `apps/web/src/lib/bridge/{types.ts,core.ts}` 必须同步保留并透传 `secret?: string`；目前全仓仅注册以上 53 条命令（端点编辑/密钥轮换复用 `upsert_pool_endpoint`，若后续 Phase 2A 新增端点删除或连通性探测命令，必须先按 `CONSTITUTION.md` §4.2 同步注册至本契约）。
 
 ---
 
@@ -266,6 +293,8 @@ Tauri Commands（45–50）：
 48. `browser_resume(thread_id: String) -> BrowserSessionSnapshot`
 49. `browser_capture_to_thread(thread_id: String) -> BrowserCaptureResult`
 50. `resolve_browser_approval(thread_id: String, approval_id: String, allow: bool) -> BrowserSessionSnapshot`
+
+> **当前实现诚实边界注记**：当前 `crates/os-app/src/browser_service.rs` 中上述 6 条命令仅对 SQLite `browser_sessions` 表执行状态落盘与读取，尚未挂接真实嵌入式 WebView/CDP 浏览器引擎，且 `os-runtime` 尚未读取 `execution_guardrails.browser_policy`；在真实渲染引擎接入前，前端须以诚实会话状态呈现（禁止伪造实时网页帧）。
 
 ---
 
