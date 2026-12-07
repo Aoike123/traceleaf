@@ -195,6 +195,10 @@ async fn sync_delegate_completes_on_one_endpoint_with_one_permit() {
             track: native(),
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -553,6 +557,10 @@ async fn orchestrator_role_on_agy_cli_delegates_sync_and_async_to_worker() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -679,6 +687,10 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
             track: native(),
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -693,6 +705,10 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
             track: cli(),
             employee_id: None,
             parent_thread_id: Some(parent.thread_id.clone()),
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -739,6 +755,10 @@ async fn anti_recursion_blocks_delegation_at_max_depth() {
             track: native(),
             employee_id: None,
             parent_thread_id: Some(parent.thread_id.clone()),
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -864,6 +884,10 @@ async fn peer_symmetry_native_orchestrator_delegates_to_cli_worker() {
             track: native(),
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -958,6 +982,10 @@ async fn non_orchestrator_role_does_not_receive_delegation_tools() {
             track: native(),
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -994,6 +1022,10 @@ async fn non_orchestrator_role_does_not_receive_delegation_tools() {
             track: cli(),
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();

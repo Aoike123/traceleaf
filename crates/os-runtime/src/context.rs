@@ -80,7 +80,9 @@ impl ContextEstimator for ByteEstimator {
 }
 fn fields(p: &LlmProtocol) -> (&'static str, &'static str) {
     match p {
-        LlmProtocol::OpenaiCompletions => ("messages", "/messages/0/content"),
+        LlmProtocol::OpenaiCompletions | LlmProtocol::Unknown(_) => {
+            ("messages", "/messages/0/content")
+        }
         LlmProtocol::OpenaiResponses => ("input", "/instructions"),
         LlmProtocol::AnthropicMessages => ("messages", "/system"),
         LlmProtocol::GoogleGenerativeAi => ("contents", "/systemInstruction/parts/0/text"),
@@ -88,7 +90,7 @@ fn fields(p: &LlmProtocol) -> (&'static str, &'static str) {
 }
 fn remove_results(p: &LlmProtocol, m: &mut Value) -> bool {
     match p {
-        LlmProtocol::OpenaiCompletions => m["role"] != "tool",
+        LlmProtocol::OpenaiCompletions | LlmProtocol::Unknown(_) => m["role"] != "tool",
         LlmProtocol::OpenaiResponses => m["type"] != "function_call_output",
         LlmProtocol::AnthropicMessages | LlmProtocol::GoogleGenerativeAi => {
             let google = *p == LlmProtocol::GoogleGenerativeAi;

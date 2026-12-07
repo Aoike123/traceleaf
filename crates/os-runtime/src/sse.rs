@@ -176,7 +176,10 @@ impl SseParser {
         if !v["error"].is_null() {
             return Err(upstream(&v["error"]));
         }
-        match self.protocol {
+        match &self.protocol {
+            LlmProtocol::Unknown(proto) => {
+                return Err(bad(format!("unsupported LLM protocol `{proto}`")));
+            }
             LlmProtocol::OpenaiCompletions => {
                 let c = &v["choices"][0];
                 let d = &c["delta"];
@@ -421,6 +424,7 @@ impl SseParser {
                 set(&mut u.reasoning, &raw["thoughtsTokenCount"]);
                 set(&mut u.cache_read, &raw["cachedContentTokenCount"]);
             }
+            LlmProtocol::Unknown(_) => {}
         }
     }
     pub(crate) fn received_usage(&self) -> Option<Usage> {

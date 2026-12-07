@@ -179,6 +179,7 @@ fn tool_schema(p: &LlmProtocol, t: &ToolDef) -> Value {
         LlmProtocol::GoogleGenerativeAi => {
             json!({"name":t.name,"description":t.description,"parametersJsonSchema":t.parameters_schema})
         }
+        LlmProtocol::Unknown(_) => json!({"type":"function","function":flat}),
     }
 }
 fn grouped(out: &mut Vec<Value>, role: &str, key: &str, parts: Vec<Value>) {
@@ -207,7 +208,7 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
                 for img in images {
                     let url = || format!("data:{};base64,{}", img.mime, img.base64);
                     parts.push(match p {
-                        OpenaiCompletions=>json!({"type":"image_url","image_url":{"url":url()}}),
+                        OpenaiCompletions | Unknown(_)=>json!({"type":"image_url","image_url":{"url":url()}}),
                         OpenaiResponses=>json!({"type":"input_image","image_url":url()}),
                         AnthropicMessages=>json!({"type":"image","source":{"type":"base64","media_type":img.mime,"data":img.base64}}),
                         GoogleGenerativeAi=>json!({"inlineData":{"mimeType":img.mime,"data":img.base64}}),
@@ -229,7 +230,7 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
                     .filter(|(proto, _)| proto == p)
                     .map(|(_, v)| v);
                 match p {
-                    OpenaiCompletions => {
+                    OpenaiCompletions | Unknown(_) => {
                         let mut msg = json!({"role":"assistant","content":text});
                         if !calls.is_empty() {
                             msg["tool_calls"] = calls.iter().map(|c| json!({
@@ -282,7 +283,7 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
             CanonicalMessage::Tool { call: c, result: r } => {
                 let result = json!({"ok":r.ok,"content":r.content,"wrote_targets":r.wrote_targets});
                 match p {
-                    OpenaiCompletions=>out.push(json!({"role":"tool","tool_call_id":c.call_id,"content":result.to_string()})),
+                    OpenaiCompletions | Unknown(_)=>out.push(json!({"role":"tool","tool_call_id":c.call_id,"content":result.to_string()})),
                     OpenaiResponses=>out.push(json!({"type":"function_call_output","call_id":c.call_id,"output":result.to_string()})),
                     AnthropicMessages=>grouped(&mut out,"user","content",vec![json!({"type":"tool_result","tool_use_id":c.call_id,"is_error":!r.ok,"content":result.to_string()})]),
                     GoogleGenerativeAi=>{
@@ -317,6 +318,9 @@ pub fn build_request(
     tools: &[ToolDef],
 ) -> Result<WireRequest, RuntimeError> {
     use LlmProtocol::*;
+    if let Unknown(proto) = p {
+        return Err(error(format!("unsupported LLM protocol `{proto}`")));
+    }
     let mut msgs = convert_messages(p, history);
     let defs: Vec<_> = tools.iter().map(|t| tool_schema(p, t)).collect();
     let mut headers = BTreeMap::new();
@@ -365,6 +369,9 @@ pub fn build_request(
                 json!({"contents":msgs,"systemInstruction":{"parts":[{"text":system}]}}),
             )
         }
+        Unknown(proto) => {
+            return Err(error(format!("unsupported LLM protocol `{proto}`")));
+        }
     };
     if !defs.is_empty() {
         body["tools"] = if *p == GoogleGenerativeAi {
@@ -384,6 +391,9 @@ pub fn build_request(
             AnthropicMessages => {
                 body["thinking"] = json!({"type":"adaptive"});
                 body["output_config"] = json!({"effort":e});
+            }
+            Unknown(proto) => {
+                return Err(error(format!("unsupported LLM protocol `{proto}`")));
             }
         }
     }

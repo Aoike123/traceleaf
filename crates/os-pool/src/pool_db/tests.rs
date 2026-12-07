@@ -351,3 +351,54 @@ fn corrupt_config_json_surfaces_storage_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn unknown_llm_protocol_is_preserved_in_sqlite_and_rejected_on_acquire() {
+    use crate::{EndpointKindFilter, PoolAcquireRequest, PoolError, RoutingStrategy};
+    use tokio_util::sync::CancellationToken;
+
+    let db = OsDb::open_in_memory().unwrap();
+    let endpoint = PoolEndpoint {
+        id: "ep-unknown-proto".into(),
+        pool_id: "pool-unknown".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::Unknown("custom_wire_v2".into()),
+            base_url: "https://example.invalid".into(),
+        },
+        credential_ref: "cred-unknown".into(),
+        models: vec!["model-x".into()],
+        weight: 100,
+        max_concurrency: 2,
+        enabled: true,
+    };
+    PoolEndpointStore::upsert_endpoint(&db, &endpoint).unwrap();
+    let reloaded = PoolEndpointStore::load_pool(&db, "pool-unknown").unwrap();
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(
+        reloaded[0].endpoint_kind,
+        EndpointKind::LlmApi {
+            protocol: LlmProtocol::Unknown("custom_wire_v2".into()),
+            base_url: "https://example.invalid".into(),
+        }
+    );
+
+    let router = crate::router::ManagedPoolRouter::from_endpoints(reloaded);
+    let err = crate::PoolRouter::acquire(
+        &router,
+        PoolAcquireRequest {
+            pool_id: "pool-unknown".into(),
+            required_kind: Some(EndpointKindFilter::LlmApi),
+            model: None,
+            thread_id: None,
+            require_vision: false,
+            strategy: RoutingStrategy::StickyPriority,
+            exclude_endpoint_ids: Default::default(),
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        matches!(err, Err(PoolError::UnsupportedProtocol(ref p)) if p == "custom_wire_v2"),
+        "expected UnsupportedProtocol, got {err:?}"
+    );
+}

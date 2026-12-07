@@ -129,8 +129,51 @@ impl AppDelegationResolver {
                 "delegation target workspace belongs to a different studio".into(),
             ));
         }
+        if let Some(ref requested_emp) = req.employee_id {
+            let trimmed = requested_emp.trim();
+            if !trimmed.is_empty() {
+                let emp = db
+                    .employee(trimmed)
+                    .map_err(|e| RuntimeError::Internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        RuntimeError::Internal(format!("employee `{trimmed}` not found"))
+                    })?;
+                if emp.view_kind != req.studio_id
+                    || emp
+                        .workspace_id
+                        .as_deref()
+                        .is_some_and(|w| w != req.workspace_id)
+                    || emp.role_id != req.role_id
+                {
+                    return Err(RuntimeError::Internal(format!(
+                        "delegation target employee `{trimmed}` does not match (studio={}, workspace={}, role={})",
+                        req.studio_id, req.workspace_id, req.role_id
+                    )));
+                }
+            }
+        }
 
         let plan = resolve_delegation_plan(db, Some(pool_router), Some(quota_guards), req)?;
+        if let Some(ref resolved_emp) = plan.employee_id {
+            let emp = db
+                .employee(resolved_emp)
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?
+                .ok_or_else(|| {
+                    RuntimeError::Internal(format!("employee `{resolved_emp}` not found"))
+                })?;
+            if emp.view_kind != req.studio_id
+                || emp
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(|w| w != req.workspace_id)
+                || emp.role_id != req.role_id
+            {
+                return Err(RuntimeError::Internal(format!(
+                    "resolved employee `{resolved_emp}` does not match (studio={}, workspace={}, role={})",
+                    req.studio_id, req.workspace_id, req.role_id
+                )));
+            }
+        }
 
         Ok(DelegationTarget {
             studio_id: req.studio_id.clone(),

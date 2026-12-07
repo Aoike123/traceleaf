@@ -1,7 +1,7 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
 > 状态：LOCKED（Phase 0 最终产品架构对齐 · 对应 Constitution v2.1.0）  
-> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0007` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **7 个** SQLite 迁移文件实现 100% 三方对齐。
+> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0008` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **8 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---
 
@@ -36,7 +36,7 @@
   21. `launch_playbook_run(request: PlaybookLaunchRequest) -> PlaybookRun`
   22. `set_run_tier(run_id: String, role_id: String, tier: Option<String>) -> PlaybookRun`
 - **对话树、分支控制与工作区注册（8 条）**：
-  23. `create_thread(spec: CreateThreadSpec) -> ThreadHandle`
+  23. `create_thread(spec: CreateThreadSpec) -> ThreadHandle`（`CreateThreadSpec` 支持 `#[serde(default)]` 可选覆盖字段 `combo_hub_id`、`usage_priority`、`usage_priority_explicit`、`pinned_pool_id`；传入 `employee_id` 时在同事务中校验 `(studio_id, workspace_id, employee_id, role_id)` 并自动派生或拒绝冲突 `role_id`）
   24. `fork_thread(thread_id: String, from_node_id: String, title: Option<String>) -> ThreadHandle`
   25. `send_turn(thread_id: String, input: TurnInput) -> SendTurnResult`
   26. `steer_turn(thread_id: String, message: SteerMessage) -> ()`
@@ -124,7 +124,7 @@ pub struct PoolEndpointView {
 
 ## 二、Phase 2 净室新增契约（4 组领域能力，20 条 IPC：#34–#53）
 
-> 存储迁移清单（`crates/os-db/migrations/` 共 **7 个**幂等迁移，禁止修改已落盘历史迁移）：
+> 存储迁移清单（`crates/os-db/migrations/` 共 **8 个**幂等迁移，禁止修改已落盘历史迁移）：
 > - `0001_schema.sql`：核心 13+ 张表与基础视图
 > - `0002_seed_defaults.sql`：默认角色档位与内置做法种子
 > - `0003_assets_browser_guardrails.sql`：`global_assets`、`execution_guardrails`、`archived_sop_methods`、`browser_sessions`
@@ -132,6 +132,7 @@ pub struct PoolEndpointView {
 > - `0005_departments_and_employees.sql`：`departments`、`employees`、`combo_hubs`、`method_combo_bindings`（N:M 做法 ↔ 组合 Hub）、`threads.combo_hub_id` / `threads.usage_priority_json` / `threads.pinned_pool_id` 列扩展及 `role_profiles` / 初始员工组合种子
 > - `0006_extensible_studios_and_integrity.sql`：放开 `employees.view_kind` 为任意非空工作室 ID、新增 `threads.employee_id` / `threads.usage_priority_explicit`、将 `attention_queue.thread_id` 设为可空并清理历史合成 `'ceo'` 收件箱线程、新增 `config_notices` 持久化缺失 ComboHub 降级告警
 > - `0007_runtime_dispatch_and_scheduler_ledger.sql`：持久化媒体派发幂等账本 `job_dispatch_ledger`、联动解除 `ambiguous_alert` 的触发器 `os_pool_resolve_dispatch_ambiguity`，以及调度出站幂等账本 `scheduler_dispatches`
+> - `0008_dispatch_lease_and_cleanup_jobs.sql`：为 `job_dispatch_ledger` 增补 `owner_lease_id`、`lease_expires_at_ms`、`ambiguous_ever`、`request_fingerprint`、`upstream_unbilled_proof`、`resolution_proof_json`（并回填 `ambiguous_ever = 1`），重建触发器 `os_pool_resolve_dispatch_ambiguity`，并新增异步会话清理账本表 `cleanup_jobs`
 
 ### Group A · 全局资产库（AssetHub）与跨项目复用（5 条：#34–#38）
 
@@ -388,10 +389,10 @@ pub struct ProbeEndpointResult {
 ```
 
 Tauri Commands（54–57）：
-54. `switch_track(thread_id: String, track: ExecutionTrack) -> ThreadSummary`（校验非空池链/模型并调用 `AgentRuntime::switch_track`，在下一轮/排队轮生效并返回持久化的 `ThreadSummary`）
-55. `probe_pool_endpoint(endpoint_id: String) -> ProbeEndpointResult`（读取 `FileCredentialVault` 并按协议向官方 `/models`、CLI 版本握手或 `studio-video-drivers` 安全健康端点执行真实探测，严禁触发计费 `POST` 生成与路径/密钥泄露）
+54. `switch_track(thread_id: String, track: ExecutionTrack, unpin_pool: Option<bool>) -> ThreadSummary`（校验非空池链/模型；若会话存在冲突 `pinned_pool_id` 且未传 `unpin_pool = Some(true)` 则返回 `Conflict`，传入 `Some(true)` 时原子清空 `pinned_pool_id` 并切换轨道，在下一轮/排队轮生效并返回持久化的 `ThreadSummary`）
+55. `probe_pool_endpoint(endpoint_id: String) -> ProbeEndpointResult`（读取 `FileCredentialVault` 并按协议向官方 `/models`、CLI 版本握手或 `studio-video-drivers` 安全健康端点执行真实探测，严禁触发计费 `POST` 生成与路径/密钥泄露；未知 `LlmProtocol::Unknown(String)` 在加载与持久化编解码中保留原串并在探测/分派时显式拒绝）
 56. `delete_pool_endpoint(id: String) -> ()`（删除端点、释放 `ManagedPoolRouter` 信号量与粘性亲和、校验或重置受影响的路由/Hub 引用并在无其他引用时清理关联凭据）
-57. `list_recent_media_jobs(workspace_id: Option<String>, limit: Option<u32>) -> Vec<MediaJobTelemetry>`（返回按 `created_at_ms DESC` 排序的生图/生视频/TTS 作业状态，供 `video` 右栏编辑器与员工视窗行内呈现 `running`/`completed`/`failed`/`ambiguous` 锁死告警）
+57. `list_recent_media_jobs(workspace_id: Option<String>, limit: Option<u32>) -> Vec<MediaJobTelemetry>`（返回按 `created_at_ms DESC` 排序的生图/生视频/TTS 作业状态，供 `video` 右栏编辑器与员工视窗行内呈现 `'queued' | 'running' | 'completed' | 'failed' | 'ambiguous' | 'resolved'` 状态与锁死告警）
 
 ---
 
@@ -616,12 +617,12 @@ Tauri Commands（58–69）：
 59. `upsert_department(request: UpsertDepartmentRequest) -> DepartmentRecord`
 60. `delete_department(id: String) -> ()`（级联清理部门及其名下员工绑定，保留物理工作区文件与全局历史账本）
 61. `list_employees(department_id: Option<String>) -> Vec<EmployeeRecord>`
-62. `upsert_employee(request: UpsertEmployeeRequest) -> EmployeeRecord`（校验 `department_id`、`view_kind`、`combo_hub_id` 与工作区兼容性；若 `role_id` 尚无 `role_profiles` 档位则幂等补齐默认三档）
+62. `upsert_employee(request: UpsertEmployeeRequest) -> EmployeeRecord`（在单个 SQLite 事务内校验 `department_id`、`view_kind`、`combo_hub_id` 与工作区兼容性并清理过期 `config_notices`；变更已有非归档会话员工的 `role_id` 时若存在 `running`/`blocked` 会话则返回 `Conflict`，否则原子同步 `threads.role_id`、重算 `track_json` 并刷新运行时缓存；若 `role_id` 尚无 `role_profiles` 档位则幂等补齐默认三档）
 63. `delete_employee(id: String) -> ()`
 64. `set_employee_method_hub(employee_id: String, method_id: Option<String>, combo_hub_id: Option<String>, overrides: Option<ModelCombinationHub>) -> EmployeeRecord`（更新员工固定做法 `method_id`、挂载的 `combo_hub_id` 与可选覆盖槽位）
 65. `list_combo_hubs() -> Vec<ComboHubRecord>`
 66. `upsert_combo_hub(request: UpsertComboHubRequest) -> ComboHubRecord`
-67. `delete_combo_hub(id: String) -> ()`（拒绝删除 `is_builtin == true` 的内置组合 Hub 并返回错误；仅允许删除自定义组合 Hub 并清理 `method_combo_bindings` 及 `employees`/`threads` 外键引用；已引用会话自动触发 `missing_combo_hub` 降级提示）
+67. `delete_combo_hub(id: String) -> ()`（拒绝删除 `is_builtin == true` 的内置组合 Hub 并返回错误；仅允许删除自定义组合 Hub，清理 `method_combo_bindings` 与外键引用并刷新或驱逐受影响会话的运行时缓存；已引用会话自动触发 `missing_combo_hub` 降级提示）
 68. `link_method_combo_hub(method_id: String, combo_hub_id: String, is_recommended: Option<bool>, sort_order: Option<i32>, unlink: Option<bool>) -> Vec<MethodComboBinding>`（维护做法与组合 Hub 的 N:M 关联 `method_combo_bindings`）
 69. `switch_thread_combo_hub(thread_id: String, combo_hub_id: Option<String>, persist_for_employee_id: Option<String>, usage_priority: Option<UsagePriority>, pinned_pool_id: Option<String>) -> ThreadSummary`（会话内免重启热切换 `ComboHub` 与 Layer-5 `UsagePriority` / `pinned_pool_id`；`usage_priority` 与 `pinned_pool_id` 缺省等价于 `#[serde(default)] None`，现有 3 参数调用无缝兼容：即使 `hub.primary_track` 为 `None` 也**始终持久化更新** `threads.combo_hub_id`，不覆写既有 `threads.track_json`；当 `hub.primary_track` 非 `None` 时同步调用 `switch_track`；提供 `usage_priority` / `pinned_pool_id` 时同步持久化 `threads.usage_priority_json` / `threads.pinned_pool_id`，并在传入 `persist_for_employee_id` 时同步更新对应员工的默认 `combo_hub_id` 与 `model_hub_json.usage_priority`）
 

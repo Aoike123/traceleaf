@@ -768,15 +768,7 @@ impl ParamPriority {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum UsagePriority {
-    #[default]
-    Matrix,
-    Pinned {
-        pool_id: String,
-    },
-}
+pub use os_core::UsagePriority;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

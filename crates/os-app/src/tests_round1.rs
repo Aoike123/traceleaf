@@ -194,6 +194,10 @@ async fn pinned_pool_dominates_combo_hub_primary_track_with_mock_http_hit_assert
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -418,6 +422,10 @@ async fn workflow_method_binding_drives_initial_thread_track_and_delegation() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -441,7 +449,7 @@ async fn workflow_method_binding_drives_initial_thread_track_and_delegation() {
     );
 
     // 2. Apply resolved track to initial turn and confirm HTTP hits `workflow-method`.
-    app.switch_track(&thr.thread_id, thread_plan.track)
+    app.switch_track(&thr.thread_id, thread_plan.track, None)
         .await
         .unwrap();
     let mut events = app.runtime().subscribe();
@@ -691,6 +699,10 @@ async fn employee_id_isolates_threads_and_delegation_without_cross_workspace_bor
             },
             employee_id: Some(emp_1.id.clone()),
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -707,6 +719,10 @@ async fn employee_id_isolates_threads_and_delegation_without_cross_workspace_bor
             },
             employee_id: Some(emp_2.id.clone()),
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -834,6 +850,10 @@ async fn employee_id_isolates_threads_and_delegation_without_cross_workspace_bor
             },
             employee_id: Some("emp_ws2_only".into()),
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await,
         Err(AppError::InvalidArgument(_))
@@ -1036,6 +1056,10 @@ async fn third_studio_plugin_registers_persists_employee_across_reopen_creates_m
             AppOptions {
                 data_dir: Some(data.clone()),
                 extra_studios: vec![Arc::new(ResearchStudio::new())],
+                extra_role_tools: std::collections::HashMap::from([(
+                    ("research".into(), "analyst".into()),
+                    std::collections::HashSet::from(["research_note".into()]),
+                )]),
                 extra_media_drivers: vec![make_custom_driver()],
                 ..Default::default()
             },
@@ -1121,6 +1145,10 @@ async fn third_studio_plugin_registers_persists_employee_across_reopen_creates_m
                 },
                 employee_id: Some("emp_res".into()),
                 parent_thread_id: None,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
             })
             .await
             .unwrap();
@@ -1327,6 +1355,10 @@ async fn app_extra_media_drivers_execute_end_to_end_through_video_studio_bridge(
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -1464,6 +1496,10 @@ async fn delete_combo_hub_records_missing_notice_on_thread_and_threadless_employ
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -1559,6 +1595,10 @@ async fn cleanup_skips_active_resource_lease_during_write_tool() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -1866,6 +1906,10 @@ async fn unknown_protocol_corrupt_json_and_unknown_cost_telemetry_surface_errors
             },
             employee_id: Some("emp_corrupt".into()),
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();

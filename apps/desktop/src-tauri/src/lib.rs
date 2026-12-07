@@ -390,6 +390,10 @@ mod tests {
                 title: "Local provider".into(),
                 employee_id: None,
                 parent_thread_id: None,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
                 track: ExecutionTrack::Native {
                     pool_id: "api".into(),
                     model: "local".into(),

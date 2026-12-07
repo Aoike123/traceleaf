@@ -4,6 +4,7 @@
  * without editing `CenterStageRouter.tsx` or `App.tsx`.
  */
 import { useCallback, useMemo } from 'react';
+import type { StudioDescriptor } from '../contracts/os.ts';
 import {
   useKernelSession,
   useOperationsCatalog,
@@ -191,6 +192,32 @@ export function ensureBuiltinStudiosRegistered(): void {
       rightColumnAriaLabel: '视频检视与助手',
       getCrumbTarget: ({ activeVideoProjectLabel }) => activeVideoProjectLabel,
       renderCenterStage: () => <BuiltinVideoStudioStageHost />,
+    });
+  }
+}
+
+export function syncHostStudioDescriptors(descriptors: readonly StudioDescriptor[]): void {
+  ensureBuiltinStudiosRegistered();
+  for (const host of descriptors) {
+    const existing = getStudioDescriptor(host.id);
+    const labelZh = host.capabilities.label_zh?.trim() || host.label || host.id;
+    const crumbRootZh = host.capabilities.crumb_root_zh?.trim() || labelZh;
+    const defaultRoleId =
+      host.capabilities.default_role_id?.trim() || existing?.defaultRoleId || undefined;
+    registerStudioDescriptor({
+      id: host.id,
+      labelZh,
+      labelEn: host.label || existing?.labelEn || host.id,
+      crumbRootZh,
+      crumbRootEn: host.label || existing?.crumbRootEn || host.id,
+      icon: host.icon || existing?.icon,
+      concurrencyMode: host.concurrency_mode,
+      defaultRoleId,
+      rightColumnAriaLabel: existing?.rightColumnAriaLabel,
+      getCrumbTarget: existing?.getCrumbTarget,
+      renderCenterStage:
+        existing?.renderCenterStage ??
+        ((props) => <DefaultRegisteredStudioHost {...props} studioId={host.id} />),
     });
   }
 }

@@ -200,6 +200,11 @@ impl MeridianApp {
             .endpoint_kind
         {
             EndpointKind::LlmApi { protocol, base_url } => {
+                if let LlmProtocol::Unknown(proto) = protocol {
+                    return Err(AppError::InvalidArgument(format!(
+                        "unsupported LLM protocol `{proto}`"
+                    )));
+                }
                 if base_url.trim().is_empty() {
                     (
                         false,
@@ -238,6 +243,11 @@ impl MeridianApp {
                             }
                             LlmProtocol::OpenaiCompletions | LlmProtocol::OpenaiResponses => {
                                 req.bearer_auth(secret_val)
+                            }
+                            LlmProtocol::Unknown(proto) => {
+                                return Err(AppError::InvalidArgument(format!(
+                                    "unsupported LLM protocol `{proto}`"
+                                )));
                             }
                         };
                     }

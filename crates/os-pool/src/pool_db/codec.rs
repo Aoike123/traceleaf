@@ -319,21 +319,17 @@ pub(super) fn health_columns(
     }
 }
 
-fn llm_protocol_str(protocol: &LlmProtocol) -> &'static str {
-    match protocol {
-        LlmProtocol::OpenaiCompletions => "openai_completions",
-        LlmProtocol::OpenaiResponses => "openai_responses",
-        LlmProtocol::AnthropicMessages => "anthropic_messages",
-        LlmProtocol::GoogleGenerativeAi => "google_generative_ai",
-    }
+fn llm_protocol_str(protocol: &LlmProtocol) -> &str {
+    protocol.as_str()
 }
 
 fn parse_llm_protocol(value: &str) -> LlmProtocol {
-    match value {
+    match value.trim() {
+        "openai_completions" => LlmProtocol::OpenaiCompletions,
         "openai_responses" => LlmProtocol::OpenaiResponses,
         "anthropic_messages" => LlmProtocol::AnthropicMessages,
         "google_generative_ai" => LlmProtocol::GoogleGenerativeAi,
-        _ => LlmProtocol::OpenaiCompletions,
+        other => LlmProtocol::Unknown(other.to_owned()),
     }
 }
 

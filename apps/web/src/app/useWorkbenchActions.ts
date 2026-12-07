@@ -51,6 +51,7 @@ export interface UseWorkbenchActionsParams {
   comboHubs?: ComboHubRecord[];
   methodComboBindings?: MethodComboBinding[];
   projectMethodId?: string | null;
+  employees?: EmployeeRecord[];
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   pendingComboHubId?: string | null;

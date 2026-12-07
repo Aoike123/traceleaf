@@ -55,7 +55,7 @@ use studio_video_bridge::{
 };
 
 use crate::{
-    catalog::{ensure_workspace_non_overlapping, load_pool_endpoints},
+    catalog::{ensure_workspace_non_overlapping, load_pool_endpoints, load_pool_endpoints_conn},
     delegation::{AppDelegationResolver, AppTelemetry, CodeAttention, cli_accounts},
     error::AppError,
     leases::StudioLeases,
@@ -179,6 +179,8 @@ pub struct AppOptions {
     pub allow_local_test_endpoint: bool,
     /// Additional plugins registered after the built-in studios.
     pub extra_studios: Vec<Arc<dyn StudioPlugin>>,
+    /// Host-authorized `(studio_id, role_id) -> tool_names` entries for extra studios.
+    pub extra_role_tools: HashMap<(String, String), HashSet<String>>,
     /// Additional media drivers registered after the built-in media drivers.
     pub extra_media_drivers: Vec<Arc<dyn studio_video_drivers::MediaDriver>>,
 }
@@ -310,6 +312,7 @@ pub struct MeridianApp {
     pub(crate) scheduler: SqliteScheduler,
     pub(crate) studio_leases: Arc<StudioLeases>,
     pub(crate) studios: Arc<StudioRegistry>,
+    pub(crate) role_tools: HashMap<(String, String), HashSet<String>>,
     pub(crate) media_drivers: Arc<studio_video_drivers::MediaDriverRegistry>,
     pub(crate) thread_config_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) video_studio: Arc<VideoStudioBridge>,
@@ -325,7 +328,6 @@ impl MeridianApp {
         options: AppOptions,
     ) -> Result<Self, AppError> {
         let db_path_display = db_path.to_string_lossy().into_owned();
-        let db = OsDb::open(&DbConfig::file(db_path))?;
         let data_dir = options
             .data_dir
             .clone()
@@ -334,6 +336,11 @@ impl MeridianApp {
             .worktree_root
             .clone()
             .unwrap_or_else(default_worktree_root);
+        if os_core::path_guard::has_tilde_prefix(&db_path) {
+            return Err(AppError::InvalidArgument(
+                "db_path cannot use unexpanded `~`".into(),
+            ));
+        }
         if os_core::path_guard::has_tilde_prefix(&data_dir) {
             return Err(AppError::InvalidArgument(
                 "data_dir cannot use unexpanded `~`".into(),
@@ -344,6 +351,40 @@ impl MeridianApp {
                 "worktree_root cannot use unexpanded `~`".into(),
             ));
         }
+
+        // Read-only preflight on preexisting DBs before OsDb::open creates dirs/WAL or migrates.
+        if let Some(ro_conn) = OsDb::open_read_only_existing(&db_path)? {
+            let ignore_missing_table = |err: &os_db::rusqlite::Error| {
+                !matches!(
+                    err,
+                    os_db::rusqlite::Error::SqliteFailure(_, Some(msg))
+                        if msg.contains("no such table")
+                )
+            };
+            let endpoints = match load_pool_endpoints_conn(&ro_conn, &data_dir) {
+                Ok(eps) => eps,
+                Err(AppError::Database(ref msg)) if msg.contains("no such table") => Vec::new(),
+                Err(other) => return Err(other),
+            };
+            let workspace_roots: Vec<String> =
+                match ro_conn.prepare("SELECT root_path FROM workspaces") {
+                    Ok(mut stmt) => stmt
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Err(err) if !ignore_missing_table(&err) => Vec::new(),
+                    Err(err) => return Err(AppError::from(err)),
+                };
+            for root in &workspace_roots {
+                ensure_workspace_non_overlapping(
+                    std::path::Path::new(root),
+                    &data_dir,
+                    &worktree_root,
+                    &endpoints,
+                )?;
+            }
+        }
+
+        let db = OsDb::open(&DbConfig::file(db_path))?;
         let endpoints = load_pool_endpoints(&db, &data_dir)?;
         let workspace_roots: Vec<String> = db.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT root_path FROM workspaces")?;
@@ -559,9 +600,13 @@ impl MeridianApp {
             .browser_driver
             .unwrap_or_else(|| Arc::new(HostChromiumBrowserDriver::default()));
         let allow_local_test_endpoint = options.allow_local_test_endpoint;
+        let mut role_tools = default_role_tools();
+        for (key, tools) in options.extra_role_tools {
+            role_tools.entry(key).or_default().extend(tools);
+        }
         let config = RuntimeConfig {
             studios: studios.as_map().clone(),
-            role_tools: default_role_tools(),
+            role_tools: role_tools.clone(),
             delegation_resolver: Some(Arc::new(AppDelegationResolver {
                 db: db.clone(),
                 pool_router: pool_router.clone(),
@@ -590,6 +635,7 @@ impl MeridianApp {
             scheduler,
             studio_leases,
             studios,
+            role_tools,
             media_drivers,
             thread_config_locks,
             video_studio,

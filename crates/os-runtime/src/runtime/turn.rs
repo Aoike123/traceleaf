@@ -105,7 +105,7 @@ impl Turn {
     }
 
     pub(crate) fn allowed(&self, name: &str) -> bool {
-        self.allowlist.as_ref().is_none_or(|a| a.contains(name))
+        self.allowlist.as_ref().is_some_and(|a| a.contains(name))
     }
 
     pub(crate) fn drain_steers(&mut self, history: &mut CanonicalTranscript) -> bool {

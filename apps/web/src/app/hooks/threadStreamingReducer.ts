@@ -197,6 +197,8 @@ export function selectScopedThread<
     employeeId?: string | null;
     roleId?: string | null;
     strictWorkspace?: boolean;
+    employees?: readonly EmployeeRecord[];
+    allowLegacyFallback?: boolean;
   },
 ): T | null {
   if (params.strictWorkspace && !params.workspaceId) {
@@ -209,12 +211,27 @@ export function selectScopedThread<
     (params.workspaceId === undefined || thread.workspace_id === params.workspaceId);
 
   const employeeId = params.employeeId?.trim() || null;
+  const legacyUniqueMatch = (() => {
+    if (params.allowLegacyFallback === false) return false;
+    if (!employeeId) return true;
+    if (!params.employees) return true;
+    const roleMatches = params.employees.filter(
+      (emp) =>
+        emp.view_kind === params.studioId &&
+        (!params.roleId || emp.role_id === params.roleId) &&
+        (emp.workspace_id == null ||
+          params.workspaceId === undefined ||
+          emp.workspace_id === params.workspaceId),
+    );
+    return roleMatches.length === 1 && roleMatches[0]?.id === employeeId;
+  })();
   const matchesEmployeeExact = (thread: T) =>
     inScope(thread) && (!employeeId || thread.employee_id === employeeId);
   const matchesLegacyFallback = (thread: T) =>
     inScope(thread) &&
     (!employeeId ||
-      ((thread.employee_id == null || thread.employee_id === '') &&
+      (legacyUniqueMatch &&
+        (thread.employee_id == null || thread.employee_id === '') &&
         (!params.roleId || !thread.role_id || thread.role_id === params.roleId)));
 
   const hasExactEmployeeThread = Boolean(employeeId && list.some(matchesEmployeeExact));
@@ -561,6 +578,7 @@ export interface DispatchTurnDeps {
   comboHubs: readonly ComboHubRecord[];
   methodComboBindings?: readonly MethodComboBinding[];
   projectMethodId?: string | null;
+  employees?: readonly EmployeeRecord[];
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   pendingComboHubId?: string | null;
@@ -595,6 +613,7 @@ export function resolveInitialThreadTrack(params: {
   comboHubs: readonly ComboHubRecord[];
   methodComboBindings?: readonly MethodComboBinding[];
   projectMethodId?: string | null;
+  employees?: readonly EmployeeRecord[];
   activeEmployee?: EmployeeRecord | null;
   roleId: string;
   studioId: StudioId;
@@ -729,6 +748,7 @@ export async function dispatchStudioTurnAction(
       employeeId: p.activeEmployee?.id ?? null,
       roleId: req.roleId,
       strictWorkspace,
+      employees: p.employees,
     });
     let threadId = matched?.id ?? null;
     if (!threadId) {
@@ -741,6 +761,12 @@ export async function dispatchStudioTurnAction(
         title: req.title,
         track: initial.track,
         employee_id: p.activeEmployee?.id ?? null,
+        combo_hub_id: initial.cascade.context.combo_hub_id ?? p.pendingComboHubId ?? null,
+        usage_priority: initial.cascade.effectiveUsagePriority ?? null,
+        usage_priority_explicit: Boolean(
+          p.pendingUsagePriority || initial.cascade.context.usage_priority_source === 'thread',
+        ),
+        pinned_pool_id: initial.cascade.effectivePinnedPoolId ?? null,
       });
       threadId = created.thread_id;
       p.setThreads((prev) => [
@@ -807,6 +833,7 @@ export async function dispatchStudioTurnAction(
       employeeId: p.activeEmployee?.id ?? null,
       roleId: req.roleId,
       strictWorkspace,
+      employees: p.employees,
     });
     let threadId = existing?.id ?? null;
     if (!threadId) {
@@ -827,6 +854,12 @@ export async function dispatchStudioTurnAction(
         title: req.title,
         track,
         employee_id: p.activeEmployee?.id ?? null,
+        combo_hub_id: cascade.context.combo_hub_id ?? p.pendingComboHubId ?? null,
+        usage_priority: cascade.effectiveUsagePriority ?? null,
+        usage_priority_explicit: Boolean(
+          p.pendingUsagePriority || cascade.context.usage_priority_source === 'thread',
+        ),
+        pinned_pool_id: cascade.effectivePinnedPoolId ?? null,
       });
       threadId = handle.thread_id;
       const now = Date.now();

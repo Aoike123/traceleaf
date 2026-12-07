@@ -167,7 +167,7 @@ fn migration_0005_upgrades_preexisting_0004_db_and_preserves_data() -> Result<()
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
 
     // Pre-existing thread received 0005 column defaults and decodes cleanly.
     let legacy_thread = db.thread("thr-old")?.expect("legacy thread survives 0005");
@@ -511,5 +511,169 @@ fn migration_0006_upgrades_0005_backfills_employees_purges_ceo_inbox_and_relaxes
 
     // Re-running migration is idempotent.
     db.migrate_idempotent()?;
+    Ok(())
+}
+
+#[test]
+fn migration_0008_upgrades_preexisting_0007_db_and_creates_cleanup_jobs() -> Result<(), DbError> {
+    use rusqlite::Connection;
+
+    let temp = TempDb::new()?;
+    let db_path = temp.0.join("upgrade_0008.sqlite");
+    assert!(OsDb::open_read_only_existing(&db_path)?.is_none());
+
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )?;
+        for (version, name, sql) in [
+            (1_i64, "0001_schema.sql", SCHEMA_SQL),
+            (2_i64, "0002_seed_defaults.sql", SEED_DEFAULTS_SQL),
+            (
+                3_i64,
+                "0003_assets_browser_guardrails.sql",
+                ASSETS_BROWSER_GUARDRAILS_SQL,
+            ),
+            (
+                4_i64,
+                "0004_pool_strategies_and_turn_recovery.sql",
+                POOL_STRATEGIES_AND_TURN_RECOVERY_SQL,
+            ),
+            (
+                5_i64,
+                "0005_departments_and_employees.sql",
+                DEPARTMENTS_AND_EMPLOYEES_SQL,
+            ),
+            (
+                6_i64,
+                "0006_extensible_studios_and_integrity.sql",
+                EXTENSIBLE_STUDIOS_AND_INTEGRITY_SQL,
+            ),
+            (
+                7_i64,
+                "0007_runtime_dispatch_and_scheduler_ledger.sql",
+                RUNTIME_DISPATCH_AND_SCHEDULER_LEDGER_SQL,
+            ),
+        ] {
+            conn.execute_batch(sql)?;
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at_ms) VALUES (?1, ?2, 1000)",
+                params![version, name],
+            )?;
+        }
+
+        conn.execute(
+            "INSERT INTO workspaces (id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+             VALUES ('ws-8', 'video', '/ws8', 'WS8', 10, 10)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO job_dispatch_ledger
+                (job_id, request_key, dispatch_epoch, pool_id, endpoint_id, endpoint_generation, driver_id, remote_job_id, status, output_rel_path, created_at_ms, updated_at_ms)
+             VALUES
+                ('job-amb', 'rk-amb', 1, 'pool-media', 'ep-1', 1, 'ark', NULL, 'ambiguous', 'img.png', 10, 10),
+                ('job-done', 'rk-done', 1, 'pool-media', 'ep-1', 1, 'ark', 'remote-0', 'completed', 'done.png', 10, 10)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO attention_queue
+                (id, studio_id, workspace_id, thread_id, kind, priority, summary, payload_json, status, created_at_ms)
+             VALUES
+                ('att-amb', 'video', 'ws-8', NULL, 'ambiguous_alert', 2, 'Ambiguous media job', '{\"job_id\":\"job-amb\"}', 'pending', 10)",
+            [],
+        )?;
+    }
+
+    // Read-only preflight opens existing DB without running 0008 yet.
+    {
+        let ro = OsDb::open_read_only_existing(&db_path)?.expect("existing sqlite file");
+        let max_ver: i64 = ro.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(max_ver, 7);
+    }
+
+    let db = OsDb::open(&DbConfig::file(&db_path))?;
+    let versions: Vec<i64> = db.select(
+        "SELECT version FROM schema_migrations ORDER BY version",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let fk_violations: i64 = db.with_conn(|conn| {
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let count = stmt.query_map([], |_| Ok(()))?.count();
+        Ok(count as i64)
+    })?;
+    assert_eq!(fk_violations, 0);
+
+    // Preexisting ambiguous row got ambiguous_ever = 1, while completed stayed 0.
+    let (amb_ever, done_ever): (i64, i64) = db.with_conn(|conn| {
+        let a: i64 = conn.query_row(
+            "SELECT ambiguous_ever FROM job_dispatch_ledger WHERE job_id = 'job-amb'",
+            [],
+            |r| r.get(0),
+        )?;
+        let d: i64 = conn.query_row(
+            "SELECT ambiguous_ever FROM job_dispatch_ledger WHERE job_id = 'job-done'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((a, d))
+    })?;
+    assert_eq!(amb_ever, 1);
+    assert_eq!(done_ever, 0);
+
+    // Resolving attention item triggers os_pool_resolve_dispatch_ambiguity with proof metadata.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE attention_queue
+             SET status = 'resolved',
+                 resolved_at_ms = 555,
+                 payload_json = json_set(payload_json, '$.resolution', json('{\"remote_job_id\":\"rem-77\",\"upstream_unbilled_proof\":1,\"proof\":{\"source\":\"operator\"}}'))
+             WHERE id = 'att-amb'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let (status, remote, unbilled, proof): (String, Option<String>, i64, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status, remote_job_id, upstream_unbilled_proof, resolution_proof_json
+                 FROM job_dispatch_ledger WHERE job_id = 'job-amb'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })?;
+    assert_eq!(status, "resolved");
+    assert_eq!(remote.as_deref(), Some("rem-77"));
+    assert_eq!(unbilled, 1);
+    assert!(proof.as_deref().unwrap_or("").contains("operator"));
+
+    // cleanup_jobs table enforces status check constraint and stores rows cleanly.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO cleanup_jobs (thread_id, capture_dir, worktree_key, status, attempts, created_at_ms, updated_at_ms)
+             VALUES ('thr-clean', '/tmp/cap', 'wt-1', 'pending', 0, 100, 100)",
+            [],
+        )?;
+        assert!(
+            conn.execute(
+                "INSERT INTO cleanup_jobs (thread_id, capture_dir, worktree_key, status, attempts, created_at_ms, updated_at_ms)
+                 VALUES ('thr-bad', '/tmp/cap', NULL, 'bogus', 0, 100, 100)",
+                [],
+            )
+            .is_err()
+        );
+        Ok(())
+    })?;
+
     Ok(())
 }

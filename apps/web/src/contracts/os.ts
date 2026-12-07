@@ -3,11 +3,13 @@ export type StudioId = KnownStudioId | (string & {});
 
 export type NavSection = StudioId | 'pools' | 'cfo' | 'sop';
 
-export type LlmProtocol =
+export type KnownLlmProtocol =
   | 'openai_completions'
   | 'openai_responses'
   | 'anthropic_messages'
   | 'google_generative_ai';
+
+export type LlmProtocol = KnownLlmProtocol | (string & {});
 
 export type CliProtocol =
   | 'acp'
@@ -393,6 +395,14 @@ export interface LlmCallTelemetry {
   created_at_ms: number;
 }
 
+export type MediaJobStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'ambiguous'
+  | 'resolved';
+
 export interface MediaJobTelemetry {
   job_id: string;
   workspace_id: string;
@@ -406,7 +416,7 @@ export interface MediaJobTelemetry {
   endpoint_id: string;
   driver_id: string;
   model: string | null;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'ambiguous';
+  status: MediaJobStatus;
   duration_ms: number | null;
   cost_usd: number | null;
   output_rel_path: string | null;

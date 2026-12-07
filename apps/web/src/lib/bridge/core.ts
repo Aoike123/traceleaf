@@ -286,6 +286,12 @@ export function createThread(
     track: spec.track,
     parent_thread_id: spec.parent_thread_id ?? null,
     employee_id: spec.employee_id ?? null,
+    ...(spec.combo_hub_id !== undefined ? { combo_hub_id: spec.combo_hub_id } : {}),
+    ...(spec.usage_priority !== undefined ? { usage_priority: spec.usage_priority } : {}),
+    ...(spec.usage_priority_explicit !== undefined
+      ? { usage_priority_explicit: spec.usage_priority_explicit }
+      : {}),
+    ...(spec.pinned_pool_id !== undefined ? { pinned_pool_id: spec.pinned_pool_id } : {}),
   };
   const fallback =
     previewFallback ??
@@ -586,24 +592,51 @@ export function togglePoolEndpoint(
 export function switchTrack(
   threadId: string,
   track: ExecutionTrack,
-  previewFallback?: () => ThreadSummary | Promise<ThreadSummary>,
+  unpinPoolOrFallback?: boolean | (() => ThreadSummary | Promise<ThreadSummary>),
+  maybePreviewFallback?: () => ThreadSummary | Promise<ThreadSummary>,
 ): Promise<ThreadSummary> {
+  const unpinPool = typeof unpinPoolOrFallback === 'boolean' ? unpinPoolOrFallback : undefined;
+  const previewFallback =
+    typeof unpinPoolOrFallback === 'function' ? unpinPoolOrFallback : maybePreviewFallback;
+  const trackMatchesPin = (candidate: ExecutionTrack, pin: string): boolean => {
+    if (candidate.track === 'native' || candidate.track === 'external_cli') {
+      return candidate.pool_id === pin;
+    }
+    return candidate.pool_chain.includes(pin);
+  };
   const fallback =
     previewFallback ??
     (() => {
       const state = getPreviewKernelState();
       const now = Date.now();
       const existing = state.threads.find((t) => t.id === threadId);
+      let nextPinned = existing?.pinned_pool_id ?? null;
+      if (existing?.pinned_pool_id && !trackMatchesPin(track, existing.pinned_pool_id)) {
+        if (unpinPool === true) {
+          existing.pinned_pool_id = null;
+          nextPinned = null;
+        } else {
+          throw new KernelCommandError(
+            'Conflict',
+            `thread \`${threadId}\` is pinned to pool \`${existing.pinned_pool_id}\`; pass unpinPool=true to switch track`,
+          );
+        }
+      }
       if (existing) {
         existing.track = structuredClone(track);
         existing.updated_at_ms = now;
       }
       return buildPreviewThreadSummary(threadId, {
         track: structuredClone(track),
+        pinned_pool_id: nextPinned,
         updated_at_ms: now,
       });
     });
-  return invokeKernel<ThreadSummary>('switch_track', { threadId, track }, fallback);
+  return invokeKernel<ThreadSummary>(
+    'switch_track',
+    unpinPool === undefined ? { threadId, track } : { threadId, track, unpinPool },
+    fallback,
+  );
 }
 
 export function probePoolEndpoint(

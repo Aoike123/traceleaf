@@ -1396,3 +1396,107 @@ test('Wave A-2 parity: switchThreadComboHub preview NotFound/mismatch errors, nu
   });
   assert.equal(researchMethod.scope, 'research');
 });
+
+test('createThread overrides, switchTrack unpinPool, and MediaJobStatus resolved contract parity', async () => {
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockTauriInternals(
+    {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        recorded.push({ cmd, args });
+        if (cmd === 'create_thread') {
+          return {
+            thread_id: 'thr_override_1',
+            active_leaf_id: null,
+            track: (args?.spec as Record<string, unknown>)?.track,
+          } as T;
+        }
+        if (cmd === 'switch_track') {
+          return {
+            id: String(args?.threadId),
+            workspace_id: 'ws_1',
+            studio_id: 'code',
+            parent_thread_id: null,
+            role_id: 'rust_architect',
+            title: 'Code',
+            active_leaf_id: null,
+            track: args?.track,
+            ext_session_id: null,
+            isolation_ref: null,
+            status: 'idle',
+            archived: false,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            pinned_pool_id: args?.unpinPool ? null : 'pool_api_sticky',
+          } as T;
+        }
+        if (cmd === 'list_recent_media_jobs') {
+          return [
+            {
+              job_id: 'job_resolved_1',
+              workspace_id: 'ws_1',
+              studio_id: 'video',
+              thread_id: null,
+              deliverable_id: null,
+              node_id: null,
+              pack: 'generation',
+              operation: 'generate_video',
+              pool_id: 'pool_media',
+              endpoint_id: 'ep_media_1',
+              driver_id: 'mock_video',
+              model: 'gen-v1',
+              status: 'resolved',
+              duration_ms: 500,
+              cost_usd: 0.25,
+              output_rel_path: null,
+              created_at_ms: 1,
+              finished_at_ms: 501,
+            },
+          ] as T;
+        }
+        throw new Error(`unexpected: ${cmd}`);
+      },
+    },
+    async () => {
+      await createThread({
+        workspace_id: 'ws_1',
+        studio_id: 'code',
+        role_id: 'rust_architect',
+        title: 'Override thread',
+        track: { track: 'native', pool_id: 'pool_api_sticky', model: 'gpt-5.4', reasoning_effort: 'high' },
+        combo_hub_id: 'hub_code_adaptive',
+        usage_priority: { mode: 'pinned', pool_id: 'pool_api_sticky' },
+        usage_priority_explicit: true,
+        pinned_pool_id: 'pool_api_sticky',
+      });
+
+      const unpinned = await switchTrack(
+        'thr_override_1',
+        { track: 'adaptive', pool_chain: ['pool_backup'], model: 'gpt-5.4', reasoning_effort: 'high' },
+        true,
+      );
+      assert.equal(unpinned.pinned_pool_id, null);
+
+      const jobs = await listRecentMediaJobs('ws_1', 10);
+      assert.equal(jobs[0]?.status, 'resolved');
+    },
+  );
+
+  assert.equal(recorded[0]?.cmd, 'create_thread');
+  assert.deepEqual(recorded[0]?.args, {
+    spec: {
+      workspace_id: 'ws_1',
+      studio_id: 'code',
+      role_id: 'rust_architect',
+      title: 'Override thread',
+      track: { track: 'native', pool_id: 'pool_api_sticky', model: 'gpt-5.4', reasoning_effort: 'high' },
+      parent_thread_id: null,
+      employee_id: null,
+      combo_hub_id: 'hub_code_adaptive',
+      usage_priority: { mode: 'pinned', pool_id: 'pool_api_sticky' },
+      usage_priority_explicit: true,
+      pinned_pool_id: 'pool_api_sticky',
+    },
+  });
+  assert.equal(recorded[1]?.cmd, 'switch_track');
+  assert.equal(recorded[1]?.args?.unpinPool, true);
+});

@@ -44,15 +44,37 @@ impl MeridianApp {
             })
             .await?;
 
-        if let Some((ws_id, th_studio, role_id, archived)) = &thread
-            && (*ws_id != ctx.workspace_id
-                || *th_studio != ctx.studio_id
-                || *role_id != ctx.role_id
-                || *archived)
+        let Some((ws_id, th_studio, role_id, archived)) = &thread else {
+            return Err(AppError::NotFound(format!(
+                "tool call requires registered thread {}",
+                ctx.thread_id
+            )));
+        };
+        if *ws_id != ctx.workspace_id
+            || *th_studio != ctx.studio_id
+            || *role_id != ctx.role_id
+            || *archived
         {
             return Err(AppError::InvalidArgument(
                 "session scope differs from the registered thread".into(),
             ));
+        }
+
+        // Fail closed against host role_tools BEFORE consulting studio.list_tools() metadata.
+        let allowed = self
+            .role_tools
+            .get(&(ctx.studio_id.clone(), ctx.role_id.clone()))
+            .ok_or_else(|| {
+                AppError::Unauthorized(format!(
+                    "role `{}` in studio `{}` has no configured tool allowlist",
+                    ctx.role_id, ctx.studio_id
+                ))
+            })?;
+        if !allowed.contains(&call.name) {
+            return Err(AppError::Unauthorized(format!(
+                "tool `{}` is outside role `{}` allowlist in studio `{}`",
+                call.name, ctx.role_id, ctx.studio_id
+            )));
         }
 
         let def = studio
@@ -68,21 +90,6 @@ impl MeridianApp {
             .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
 
         if def.is_write {
-            if thread.is_none() {
-                return Err(AppError::NotFound(format!(
-                    "write requires registered thread {}",
-                    ctx.thread_id
-                )));
-            }
-            if let Some(allowed) =
-                crate::default_role_tools().get(&(ctx.studio_id.clone(), ctx.role_id.clone()))
-                && !allowed.contains(&call.name)
-            {
-                return Err(AppError::InvalidArgument(format!(
-                    "write tool `{}` is outside role `{}` allowlist in studio `{}`",
-                    call.name, ctx.role_id, ctx.studio_id
-                )));
-            }
             return self.studio_leases.call_write(&*studio, &ctx, call).await;
         }
 

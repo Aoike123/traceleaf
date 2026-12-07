@@ -11,7 +11,7 @@
 | [`apps/desktop/`](apps/desktop/) | Tauri v2 桌面原生壳（69 条 IPC 命令、4 个 `os://*` 事件通道、系统托盘与宿主受控目录管理；详见 [`apps/desktop/README.md`](apps/desktop/README.md)） |
 | [`apps/web/`](apps/web/) | 单一套 Vite + React 18 + TS 统一前端（单一 D65 黑曜石暗房、平等三栏 `WorkspaceViewRegistry` 动态视窗、顶栏双悬浮浮层 `Overview` + `agy-lens`、WCAG 2.2 AA 与 Playwright 门禁；详见 [`apps/web/README.md`](apps/web/README.md)） |
 | [`docs/specs/`](docs/specs/) | 冻结宪法（`CONSTITUTION.md` v2.1.0）与 UI / 手感 / IPC 权威规范 |
-| [`crates/os-db/migrations/`](crates/os-db/migrations/) | `rusqlite` WAL 幂等迁移（`0001_schema.sql` – `0005_departments_and_employees.sql`） |
+| [`crates/os-db/migrations/`](crates/os-db/migrations/) | `rusqlite` WAL 幂等迁移（**8 个迁移**：`0001_schema.sql` – `0008_dispatch_lease_and_cleanup_jobs.sql`） |
 
 ## 本机环境前置要求（Windows）
 
@@ -24,6 +24,6 @@
 - [Meridian 文档总索引](docs/README.md)
 - [项目宪法（v2.1.0）](docs/specs/CONSTITUTION.md) · [镜像宪法](.specify/memory/constitution.md)
 - [统一信息架构与 D65 暗房规范](docs/specs/IA_AND_UI_DESIGN.md) · [物理交互手感规范](docs/specs/FEEL_SPEC.md)
-- [前后端通信契约（69 IPC + 4 事件 + 5 迁移）](docs/specs/IPC_CONTRACT.md)
+- [前后端通信契约（69 IPC + 4 事件 + 8 迁移）](docs/specs/IPC_CONTRACT.md)
 - [系统架构、3A/3B 分层调优与桌面端验收清单](docs/architecture.md)
 - [全仓 14-Crate / 前端模块拓扑与边界台账](docs/design/architecture-overview.md) · [Cargo Workspace 清单](Cargo.toml)

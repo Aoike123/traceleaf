@@ -40,86 +40,91 @@ pub(crate) fn load_pool_endpoints(
         .collect())
 }
 
+pub(crate) fn load_pool_endpoints_conn(
+    conn: &os_db::rusqlite::Connection,
+    data_dir: &Path,
+) -> Result<Vec<PoolEndpoint>, AppError> {
+    Ok(load_pool_endpoint_views_conn(conn, data_dir)?
+        .into_iter()
+        .map(|view| view.endpoint)
+        .collect())
+}
+
 fn load_pool_endpoint_views_sync(
     db: &OsDb,
     data_dir: &Path,
 ) -> Result<Vec<PoolEndpointView>, os_db::DbError> {
-    db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
+    db.with_conn(|conn| load_pool_endpoint_views_conn(conn, data_dir))
+}
+
+fn load_pool_endpoint_views_conn(
+    conn: &os_db::rusqlite::Connection,
+    data_dir: &Path,
+) -> Result<Vec<PoolEndpointView>, os_db::DbError> {
+    let mut stmt = conn.prepare(
             "SELECT id, pool_id, kind, protocol, base_url, credential_ref, config_json,
                     weight, max_concurrency, enabled, cooldown_until_ms, cooldown_reason, auth_invalid_at_ms
              FROM pool_endpoints ORDER BY pool_id ASC, weight DESC, id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let endpoint_id: String = row.get(0)?;
-            let kind: String = row.get(2)?;
-            let protocol: String = row.get(3)?;
-            let base_url: Option<String> = row.get(4)?;
-            let config_raw: String = row.get(6)?;
-            let config: Value = serde_json::from_str(&config_raw).map_err(|err| {
-                os_db::rusqlite::Error::FromSqlConversionFailure(
-                    6,
-                    Type::Text,
-                    Box::new(err),
-                )
-            })?;
-            let models = parse_string_vec(config.get("models"));
-            let mut supported_models = parse_string_vec(config.get("supported_models"));
-            if supported_models.is_empty() {
-                supported_models = models.clone();
-            }
-            let preferred_track = config
-                .get("preferred_track")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .or_else(|| {
-                    Some(match kind.as_str() {
-                        "cli_oauth" | "cli_driver" => "cli".to_string(),
-                        "media_driver" => "media".to_string(),
-                        _ => "native".to_string(),
-                    })
-                });
-            let weight: i64 = row.get(7)?;
-            let max_concurrency: i64 = row.get(8)?;
-            let enabled_i: i64 = row.get(9)?;
-
-            let endpoint_kind = parse_endpoint_kind(
-                &kind,
-                &protocol,
-                base_url,
-                &config,
-                data_dir,
-                &endpoint_id,
-            )
-            .map_err(|err| {
-                os_db::rusqlite::Error::FromSqlConversionFailure(
-                    3,
-                    Type::Text,
-                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
-                )
-            })?;
-
-            Ok(PoolEndpointView {
-                endpoint: PoolEndpoint {
-                    endpoint_kind,
-                    id: endpoint_id,
-                    pool_id: row.get(1)?,
-                    credential_ref: row.get(5)?,
-                    models,
-                    weight: u32::try_from(weight.max(0)).unwrap_or(u32::MAX),
-                    max_concurrency: u32::try_from(max_concurrency.max(1)).unwrap_or(u32::MAX),
-                    enabled: enabled_i != 0,
-                },
-                cooldown_until_ms: row.get(10)?,
-                cooldown_reason: row.get(11)?,
-                auth_invalid_at_ms: row.get(12)?,
-                credential_bound: false,
-                supported_models,
-                preferred_track,
-            })
+    let rows = stmt.query_map([], |row| {
+        let endpoint_id: String = row.get(0)?;
+        let kind: String = row.get(2)?;
+        let protocol: String = row.get(3)?;
+        let base_url: Option<String> = row.get(4)?;
+        let config_raw: String = row.get(6)?;
+        let config: Value = serde_json::from_str(&config_raw).map_err(|err| {
+            os_db::rusqlite::Error::FromSqlConversionFailure(6, Type::Text, Box::new(err))
         })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    })
+        let models = parse_string_vec(config.get("models"));
+        let mut supported_models = parse_string_vec(config.get("supported_models"));
+        if supported_models.is_empty() {
+            supported_models = models.clone();
+        }
+        let preferred_track = config
+            .get("preferred_track")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| {
+                Some(match kind.as_str() {
+                    "cli_oauth" | "cli_driver" => "cli".to_string(),
+                    "media_driver" => "media".to_string(),
+                    _ => "native".to_string(),
+                })
+            });
+        let weight: i64 = row.get(7)?;
+        let max_concurrency: i64 = row.get(8)?;
+        let enabled_i: i64 = row.get(9)?;
+
+        let endpoint_kind =
+            parse_endpoint_kind(&kind, &protocol, base_url, &config, data_dir, &endpoint_id)
+                .map_err(|err| {
+                    os_db::rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        Type::Text,
+                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+                    )
+                })?;
+
+        Ok(PoolEndpointView {
+            endpoint: PoolEndpoint {
+                endpoint_kind,
+                id: endpoint_id,
+                pool_id: row.get(1)?,
+                credential_ref: row.get(5)?,
+                models,
+                weight: u32::try_from(weight.max(0)).unwrap_or(u32::MAX),
+                max_concurrency: u32::try_from(max_concurrency.max(1)).unwrap_or(u32::MAX),
+                enabled: enabled_i != 0,
+            },
+            cooldown_until_ms: row.get(10)?,
+            cooldown_reason: row.get(11)?,
+            auth_invalid_at_ms: row.get(12)?,
+            credential_bound: false,
+            supported_models,
+            preferred_track,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn validate_cli_home_path(db: &OsDb, home: &Path) -> Result<(), AppError> {

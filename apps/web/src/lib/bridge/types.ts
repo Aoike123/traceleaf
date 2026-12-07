@@ -192,6 +192,10 @@ export interface CreateThreadSpec {
   track: ExecutionTrack;
   parent_thread_id?: string | null;
   employee_id?: string | null;
+  combo_hub_id?: string | null;
+  usage_priority?: UsagePriority | null;
+  usage_priority_explicit?: boolean | null;
+  pinned_pool_id?: string | null;
 }
 
 export interface ThreadHandle {

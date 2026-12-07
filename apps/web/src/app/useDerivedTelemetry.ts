@@ -7,6 +7,7 @@ import type {
   AttentionItem,
   CleanupItemViewData,
   ContextBreakdown,
+  EmployeeRecord,
   LlmCallTelemetry,
   McnAccount,
   MediaJobTelemetry,
@@ -66,6 +67,9 @@ export interface UseDerivedTelemetryParams {
   tauriContextByThread: Record<string, ContextBreakdown>;
   activeThreadId: string | null;
   activeEmployeeId?: string | null;
+  activeEmployeeRoleId?: string | null;
+  activeCodeWorkspaceId?: string;
+  employees?: EmployeeRecord[];
   pendingItems: AttentionItem[] | undefined;
   resolvedApprovals: Record<string, string>;
   runningTaskIds: string[];
@@ -214,6 +218,9 @@ export function useDerivedTelemetry({
   tauriContextByThread,
   activeThreadId,
   activeEmployeeId,
+  activeEmployeeRoleId,
+  activeCodeWorkspaceId,
+  employees,
   pendingItems,
   resolvedApprovals,
   runningTaskIds,
@@ -289,6 +296,13 @@ export function useDerivedTelemetry({
     videoProjects.find((project) => project.id === activeVideoProjectId) ??
     videoProjects[0] ??
     EMPTY_VIDEO_PROJECT;
+  const codeWorkspaceId = useMemo(
+    () =>
+      activeCodeWorkspaceId ??
+      tauriWorkspaces.find((ws) => ws.studio_id === 'code')?.id ??
+      'ws_code_meridian',
+    [activeCodeWorkspaceId, tauriWorkspaces],
+  );
   const activeVideoThread = useMemo(() => {
     const workspaceId = activeVideoProject.workspaceId;
     if (!workspaceId) return null;
@@ -297,27 +311,40 @@ export function useDerivedTelemetry({
       workspaceId,
       preferredThreadId: activeThreadId,
       employeeId: activeEmployeeId,
+      roleId: activeEmployeeRoleId,
       strictWorkspace: true,
+      employees,
     });
-  }, [visibleThreads, activeThreadId, activeEmployeeId, activeVideoProject.workspaceId]);
+  }, [
+    visibleThreads,
+    activeThreadId,
+    activeEmployeeId,
+    activeEmployeeRoleId,
+    activeVideoProject.workspaceId,
+    employees,
+  ]);
 
   const activeCodeThread = useMemo(() => {
     return (
       selectScopedThread(visibleThreads, {
         studioId: 'code',
+        workspaceId: activeCodeWorkspaceId,
         preferredThreadId: activeThreadId,
         isolationRef: worktree,
         employeeId: activeEmployeeId,
-      }) ??
-      visibleThreads.find(
-        (t) =>
-          t.studio_id === 'code' &&
-          (!activeEmployeeId || !t.employee_id || t.employee_id === activeEmployeeId) &&
-          (t.isolation_ref === worktree || t.id === worktree),
-      ) ??
-      null
+        roleId: activeEmployeeRoleId,
+        employees,
+      }) ?? null
     );
-  }, [visibleThreads, activeThreadId, activeEmployeeId, worktree]);
+  }, [
+    visibleThreads,
+    activeCodeWorkspaceId,
+    activeThreadId,
+    activeEmployeeId,
+    activeEmployeeRoleId,
+    worktree,
+    employees,
+  ]);
 
   const callsByThread = useMemo(() => {
     const map = new Map<string, LlmCallTelemetry[]>();
@@ -398,10 +425,6 @@ export function useDerivedTelemetry({
       });
   }, [bridge.mode, visibleTauriThreads, visibleThreads]);
 
-  const codeWorkspaceId = useMemo(
-    () => tauriWorkspaces.find((ws) => ws.studio_id === 'code')?.id ?? 'ws_code_meridian',
-    [tauriWorkspaces],
-  );
   const codeScope = useMemo<ScopeBinding>(
     () => ({ kind: 'workspace', id: codeWorkspaceId, tier_id: 'balanced' }),
     [codeWorkspaceId],

@@ -544,6 +544,31 @@ impl Fixture {
         config.studios.insert("studio".into(), studio.clone());
         config.workspaces.insert("ws".into(), std::env::temp_dir());
         config.system_prompt = "system".into();
+        let test_tools: HashSet<String> = [
+            "read",
+            "write",
+            "code_write",
+            "code_revert",
+            "code_shell",
+            "release",
+            "os_delegate",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for (s, r) in [
+            ("studio", "editor"),
+            ("studio", "orchestrator"),
+            ("studio", "director"),
+            ("studio", "coder"),
+            ("studio", "worker"),
+            ("code", "editor"),
+            ("code", "coder"),
+        ] {
+            config
+                .role_tools
+                .insert((s.into(), r.into()), test_tools.clone());
+        }
         let mut orchestrator = CliOrchestrator {
             pool: router.clone(),
             launcher: cli.clone(),
@@ -587,6 +612,10 @@ impl Fixture {
                 track,
                 employee_id: None,
                 parent_thread_id: None,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
             })
             .await
             .unwrap()
@@ -705,6 +734,7 @@ async fn delegation_policy_excludes_ceo_and_sync_cached_track_updates_next_turn(
 }
 
 mod adaptive_failover;
+mod authz_and_tracks;
 mod cli_sessions;
 mod delegation;
 mod native_turns;

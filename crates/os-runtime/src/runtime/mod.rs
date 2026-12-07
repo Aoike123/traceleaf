@@ -270,6 +270,29 @@ impl AgentRuntime for AgentRuntimeImpl {
     }
 }
 
+impl AgentRuntimeImpl {
+    /// Atomically updates the cached runtime `role_id` and `ExecutionTrack` for an already-cached
+    /// thread (no-op if not cached, since the next cold load reads persisted state from SQLite).
+    pub async fn sync_cached_role_and_track(
+        &self,
+        tid: &str,
+        role_id: String,
+        next: ExecutionTrack,
+    ) -> Result<(), RuntimeError> {
+        if let Some(cached) = self.cached_thread(tid) {
+            let mut t = cached.lock().await;
+            t.spec.role_id = role_id;
+            t.spec.track = next;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_spec(&self, tid: &str) -> Result<CreateThreadSpec, RuntimeError> {
+        self.inspect_thread(tid, |t| t.spec.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +533,10 @@ mod tests {
                 },
                 parent_thread_id: None,
                 employee_id: None,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
             })
             .await
             .unwrap();

@@ -1389,6 +1389,65 @@ async fn ipc_54_through_69_org_combo_hub_track_and_media_jobs_roundtrip() {
         .unwrap();
     assert_eq!(switched_track["track"]["track"], "native");
 
+    // Verify CreateThreadSpec override fields and switch_track unpinPool IPC handling.
+    let overridden_tid = ipc
+        .call(
+            "create_thread",
+            json!({
+                "spec": {
+                    "workspace_id": ws_id,
+                    "studio_id": "code",
+                    "role_id": "ipc_custom_role",
+                    "title": "Pinned IPC override",
+                    "track": {
+                        "track": "native",
+                        "pool_id": "api",
+                        "model": "gpt-5.4"
+                    },
+                    "combo_hub_id": hub_id,
+                    "usage_priority": { "mode": "pinned", "pool_id": "api" },
+                    "usage_priority_explicit": true,
+                    "pinned_pool_id": "api"
+                }
+            }),
+        )
+        .unwrap()["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let conflict_err = ipc
+        .call(
+            "switch_track",
+            json!({
+                "threadId": overridden_tid,
+                "track": {
+                    "track": "adaptive",
+                    "pool_chain": ["backup"],
+                    "model": "gpt-5.4"
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(conflict_err["code"], "conflict");
+
+    let unpinned_track = ipc
+        .call(
+            "switch_track",
+            json!({
+                "threadId": overridden_tid,
+                "track": {
+                    "track": "adaptive",
+                    "pool_chain": ["backup"],
+                    "model": "gpt-5.4"
+                },
+                "unpinPool": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(unpinned_track["track"]["track"], "adaptive");
+    assert!(unpinned_track["pinned_pool_id"].is_null());
+
     let jobs = ipc
         .call(
             "list_recent_media_jobs",

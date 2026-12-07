@@ -75,9 +75,16 @@ impl AgentRuntimeImpl {
             .get(&(spec.studio_id.clone(), spec.role_id.clone()))
             .cloned()
             .map(|mut set| {
-                if set.contains("os_delegate") {
+                if set.contains("os_delegate")
+                    && t.depth < cfg.delegation_policy.max_depth
+                    && cfg.delegation_policy.role_allowed(&spec.role_id)
+                {
                     for name in crate::delegation::DELEGATION_TOOL_NAMES {
                         set.insert((*name).to_owned());
+                    }
+                } else {
+                    for name in crate::delegation::DELEGATION_TOOL_NAMES {
+                        set.remove(*name);
                     }
                 }
                 set

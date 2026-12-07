@@ -135,6 +135,14 @@ pub struct CreateThreadSpec {
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub employee_id: Option<String>,
+    #[serde(default)]
+    pub combo_hub_id: Option<String>,
+    #[serde(default)]
+    pub usage_priority: Option<UsagePriority>,
+    #[serde(default)]
+    pub usage_priority_explicit: Option<bool>,
+    #[serde(default)]
+    pub pinned_pool_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,6 +230,7 @@ pub use delegation::{
     DelegationPolicy, DelegationResolveReq, DelegationResolver, DelegationTarget,
 };
 pub use guardrails::{SubagentPolicy, TurnGuardrails};
+pub use os_core::UsagePriority;
 pub use runtime::{AgentRuntimeImpl, RuntimeConfig};
 pub use wire::{CanonicalMessage, CanonicalTranscript};
 

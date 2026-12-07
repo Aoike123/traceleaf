@@ -53,6 +53,10 @@ impl OrchestratedStudioPlugin {
                 track: target.track,
                 parent_thread_id: Some(ctx.thread_id.clone()),
                 employee_id: target.employee_id,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
             })
             .await
             .map_err(|e| StudioError::Message(e.to_string()))?;

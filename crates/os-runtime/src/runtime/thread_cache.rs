@@ -255,6 +255,17 @@ impl AgentRuntimeImpl {
             track: spec.track.clone(),
         };
         let track_json = serde_json::to_string(&spec.track).map_err(error)?;
+        let usage_priority_json =
+            serde_json::to_string(&spec.usage_priority.clone().unwrap_or_default())
+                .map_err(error)?;
+        let usage_priority_explicit = i64::from(spec.usage_priority_explicit.unwrap_or(false));
+        let pinned_pool_id = spec
+            .pinned_pool_id
+            .clone()
+            .or_else(|| match &spec.usage_priority {
+                Some(crate::UsagePriority::Pinned { pool_id }) => Some(pool_id.clone()),
+                _ => None,
+            });
         let at = now_ms();
         self.inner
             .db
@@ -265,8 +276,8 @@ impl AgentRuntimeImpl {
                     (&spec.workspace_id, &spec.studio_id, root.to_string_lossy().as_ref(), at),
                 )?;
                 tx.execute(
-                    "INSERT INTO threads(id,workspace_id,studio_id,parent_thread_id,role_id,title,track_json,employee_id,status,created_at_ms,updated_at_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'idle',?9,?9)",
+                    "INSERT INTO threads(id,workspace_id,studio_id,parent_thread_id,role_id,title,track_json,employee_id,combo_hub_id,usage_priority_json,usage_priority_explicit,pinned_pool_id,status,created_at_ms,updated_at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'idle',?13,?13)",
                     (
                         &tid,
                         &spec.workspace_id,
@@ -276,6 +287,10 @@ impl AgentRuntimeImpl {
                         &spec.title,
                         &track_json,
                         &spec.employee_id,
+                        &spec.combo_hub_id,
+                        &usage_priority_json,
+                        usage_priority_explicit,
+                        &pinned_pool_id,
                         at,
                     ),
                 )?;

@@ -524,8 +524,9 @@ pub async fn switch_track(
     state: State<'_, AppState>,
     thread_id: String,
     track: ExecutionTrack,
+    unpin_pool: Option<bool>,
 ) -> Result<ThreadSummary, CommandError> {
-    state.app.switch_track(&thread_id, track).await
+    state.app.switch_track(&thread_id, track, unpin_pool).await
 }
 
 #[tauri::command]

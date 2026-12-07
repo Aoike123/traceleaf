@@ -203,6 +203,10 @@ async fn code_shell_deadline_reaps_the_child_before_releasing_its_write_lease() 
             track: native(),
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -1066,6 +1070,10 @@ async fn native_loop_aborts_immediately_when_endpoint_rebinds_after_write() {
         }),
     );
     config.workspaces.insert("ws".into(), dir.0.clone());
+    config.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["read", "write"].into_iter().map(str::to_owned).collect(),
+    );
     let cli = CliOrchestrator {
         pool: pool.clone(),
         launcher: Arc::new(MockCli::default()),
@@ -1102,6 +1110,10 @@ async fn native_loop_aborts_immediately_when_endpoint_rebinds_after_write() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()

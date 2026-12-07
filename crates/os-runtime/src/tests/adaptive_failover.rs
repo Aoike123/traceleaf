@@ -276,6 +276,10 @@ async fn adaptive_rotates_on_429_without_max_concurrency_1_deadlock_and_auto_rec
     let mut config = RuntimeConfig::default();
     config.studios.insert("studio".into(), studio);
     config.workspaces.insert("ws".into(), dir.clone());
+    config.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["read", "write"].into_iter().map(str::to_owned).collect(),
+    );
     config.quota_guards = Some(quota_guards.clone());
     config.system_prompt = "sys".into();
 
@@ -317,6 +321,10 @@ async fn adaptive_rotates_on_429_without_max_concurrency_1_deadlock_and_auto_rec
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -442,6 +450,10 @@ async fn adaptive_rotates_on_cli_launch_fail_and_401_auth_invalid_to_healthy_api
         .studios
         .insert("studio".into(), Arc::new(Studio::default()));
     config.workspaces.insert("ws".into(), dir.clone());
+    config.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["read", "write"].into_iter().map(str::to_owned).collect(),
+    );
     let cli = CliOrchestrator {
         pool: pool.clone(),
         launcher: Arc::new(FailingCliLauncher),
@@ -479,6 +491,10 @@ async fn adaptive_rotates_on_cli_launch_fail_and_401_auth_invalid_to_healthy_api
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -558,6 +574,10 @@ async fn adaptive_strictly_forbids_retry_after_studio_write() {
         .studios
         .insert("studio".into(), Arc::new(Studio::default()));
     config.workspaces.insert("ws".into(), dir.clone());
+    config.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["read", "write"].into_iter().map(str::to_owned).collect(),
+    );
     let cli = CliOrchestrator {
         pool: pool.clone(),
         launcher: Arc::new(FailingCliLauncher),
@@ -595,6 +615,10 @@ async fn adaptive_strictly_forbids_retry_after_studio_write() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -741,6 +765,10 @@ async fn adaptive_rotates_llm_api_to_cli_on_403_and_protocol_error_with_handoff_
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -880,6 +908,10 @@ async fn adaptive_quota_exhausted_resets_at_ms_auto_recovers_to_primary_pool() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -988,6 +1020,10 @@ async fn adaptive_cli_strictly_forbids_retry_after_mcp_write() {
     let mut config = RuntimeConfig::default();
     config.studios.insert("studio".into(), studio.clone());
     config.workspaces.insert("ws".into(), dir.0.clone());
+    config.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["read", "write"].into_iter().map(str::to_owned).collect(),
+    );
     let cli = CliOrchestrator {
         pool: pool.clone(),
         launcher: cli_launcher.clone(),
@@ -1025,6 +1061,10 @@ async fn adaptive_cli_strictly_forbids_retry_after_mcp_write() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -1144,6 +1184,13 @@ async fn adaptive_native_forbids_retry_after_os_delegate_start_and_passes_parent
         .insert("studio".into(), Arc::new(Studio::default()));
     config.workspaces.insert("ws".into(), dir.0.clone());
     config.delegation_resolver = Some(resolver.clone());
+    config.role_tools.insert(
+        ("studio".into(), "video_director".into()),
+        ["read", "write", "os_delegate"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
 
     let cli = CliOrchestrator {
         pool: pool.clone(),
@@ -1182,6 +1229,10 @@ async fn adaptive_native_forbids_retry_after_os_delegate_start_and_passes_parent
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -1303,6 +1354,10 @@ async fn adaptive_run_self_registers_quota_guard_and_auto_recovers_without_manua
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -1482,6 +1537,10 @@ async fn adaptive_retry_preserves_consumed_steer_across_rotation() {
         Arc::new(SteerStudio(Arc::new(Studio::default()))),
     );
     config.workspaces.insert("ws".into(), dir.0.clone());
+    config.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["read", "write"].into_iter().map(str::to_owned).collect(),
+    );
     let cli = CliOrchestrator {
         pool: pool.clone(),
         launcher: Arc::new(FailingCliLauncher),
@@ -1519,6 +1578,10 @@ async fn adaptive_retry_preserves_consumed_steer_across_rotation() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()
@@ -1657,6 +1720,10 @@ async fn same_protocol_cross_endpoint_rotation_strips_native_blocks() {
         .studios
         .insert("studio".into(), Arc::new(Studio::default()));
     config.workspaces.insert("ws".into(), dir.0.clone());
+    config.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["read", "write"].into_iter().map(str::to_owned).collect(),
+    );
     let cli = CliOrchestrator {
         pool: pool.clone(),
         launcher: Arc::new(FailingCliLauncher),
@@ -1694,6 +1761,10 @@ async fn same_protocol_cross_endpoint_rotation_strips_native_blocks() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap()

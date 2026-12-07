@@ -10,7 +10,7 @@
 
 ### 1.1 纯原生净室融合，零历史目录搬运与跨栈胶水（Red Line 1）
 
-1. **禁止整目录拷贝与软链联接**：严禁从 `video-workbench`、`agy-hub`、`agy-lens` 整目录拷贝源码或建立跨模块、跨仓库软链、目录联接（symlink / junction / NTFS reparse point）或指向外部仓库的 `file:` 本地路径依赖；该禁令覆盖 `crates/`、`apps/`、`workers/` 与 `docs/` 全仓范围（含 `workers/video-node` 与 `apps/desktop`）。
+1. **禁止整目录拷贝与软链联接**：严禁从 `video-workbench`、`agy-hub`、`agy-lens` 整目录拷贝源码或建立跨模块、跨仓库软链、目录联接（symlink / junction / NTFS reparse point）或指向外部仓库的 `file:` 本地路径依赖；该禁令覆盖 `crates/`、`apps/`、`workers/` 与 `docs/` 全仓源码交付树（含 `workers/video-node` 与 `apps/desktop` 源码及静态资源目录，不含 npm 本地安装生成的 `node_modules/` 依赖目录）。
 2. **禁止历史胶水与 `@deepseek-ai/*` 依赖**：严禁在全仓（含 `package.json`、`Cargo.toml`、锁文件与运行时代码）出现 `/vw-api/*` HTTP shim、DSH Cordis 宿主胶水（`@deepseek-ai/dsh-*`、`@deepseek-ai/cordis`、`dsh-core-runtime`、`dsh-shell`、`cordis.patch.yml`、`adapter/dsh.ts`）或任何 `@deepseek-ai/*` 包依赖及跨栈粘合层。
    - Track B（`crates/os-runtime`）对外部 `dsh` CLI 的支持必须严格保持为「隔离环境变量下的子进程标准输入输出协议适配器」（`CliBackend::Dsh`），严禁引入任何 `@deepseek-ai/*` npm 包或 Cordis 运行时。
 3. **Remotion 隔离与零本地反代**：
@@ -20,7 +20,7 @@
 ### 1.2 契约先行、数据单源与跨 Crate 单向依赖（Red Line 4）
 
 1. **`docs/specs/IPC_CONTRACT.md` 为前后端通信唯一准绳（三方同构）**：
-   - 所有前后端能力必须严格通过 `docs/specs/IPC_CONTRACT.md` 声明的 Rust DTO、全部已注册 Tauri Commands（53 条基线命令 + 16 条 Phase 2/R1/R3/组织与 N:M 组合 Hub 命令 = **69 条**，含 `switch_track`、`probe_pool_endpoint`、`delete_pool_endpoint`、`list_recent_media_jobs`、动态 `departments`/`employees` CRUD 与 `combo_hubs` / `switch_thread_combo_hub`）、**4 个** `os://*` 事件通道（`os://attention-updated`、`os://telemetry-updated`、`os://runtime-event`、`os://runtime-lagged`）及 **7 个** SQLite 迁移（`0001`–`0007`）与 `apps/web/src/lib/bridge/` 通信。
+   - 所有前后端能力必须严格通过 `docs/specs/IPC_CONTRACT.md` 声明的 Rust DTO、全部已注册 Tauri Commands（53 条基线命令 + 16 条 Phase 2/R1/R3/组织与 N:M 组合 Hub 命令 = **69 条**，含 `switch_track`、`probe_pool_endpoint`、`delete_pool_endpoint`、`list_recent_media_jobs`、动态 `departments`/`employees` CRUD 与 `combo_hubs` / `switch_thread_combo_hub`）、**4 个** `os://*` 事件通道（`os://attention-updated`、`os://telemetry-updated`、`os://runtime-event`、`os://runtime-lagged`）、**8 个** SQLite 迁移（`0001`–`0008`）、**14 个** Rust Workspace Crate 与 **8 个**内置媒体/配音驱动（`ark`、`custom`、`dashscope`、`fal`、`minimax`、`openai_compat`、`openrouter`、`replicate`）与 `apps/web/src/lib/bridge/` 通信。
    - 严禁在 `apps/web/src/lib/bridge/` 之外的任何组件、上下文、挂件或动作模块（含 `lib/thread-actions.ts` 与 `studios/*/ports/*`）中访问 `window.__TAURI_INTERNALS__` 或直接调用 `invokeKernel`；`fork_thread`、`studio_call_tool`、`switch_track`、`switch_thread_combo_hub`、`probe_pool_endpoint`、`delete_pool_endpoint`、`departments`/`employees`/`combo_hubs` CRUD 与 `convertFileSrc` 必须严格收口为 `lib/bridge/` 具名封装，严禁注册未载入 `IPC_CONTRACT.md` 的暗门命令或带外 HTTP/WebSocket 通道。
    - `docs/specs/IPC_CONTRACT.md`、`apps/desktop/src-tauri/src/{lib.rs,commands.rs}`（及 `crates/os-app/src/dto.rs`）与 `apps/web/src/lib/bridge/` 三方必须保持 100% 签名、参数、返回结构（含 `browser_capture_to_thread -> BrowserCaptureResult`）与 SQLite 迁移编号对齐。
 2. **Web 无内核预览模式同构隔离**：
@@ -129,6 +129,6 @@
 | **Red Line 1**（净室融合 / 零软链 / 零 shim / 零 `@deepseek-ai/*`） | `apps/web`: `check:ui-feel` + `workbench-structure.test.ts`；`workers/video-node`: `worker.test.ts`（`Exit Gate #1`）；全仓 DAG / reparse point 静态门禁已落地 | 持续在每次发布前执行全仓静态 hygiene 扫描 |
 | **Red Line 2**（D65 单一暗房 / 零散值 Hex / 3B 物理动效保护） | `npm --workspace=apps/web run check:ui-feel`（含 `tokens.css` 外 Hex 零容忍、布局过渡禁令、原生控件禁令）、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel`（含 `feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA） | Phase 3A/3B 重设计后同步更新 `test:feel` 断言以覆盖三栏动态视窗、左栏纵向插件列、联动右栏与悬浮 `agy-lens`，同时保持 3B 物理动效硬约束零漂移 |
 | **Red Line 3**（工作区零 `.meridian/` / `.vw/` + 互不包含） | `os-core::path_guard`、`studio-code` worktree/path_guard 测试、`studio-video` trash/path_guard 测试、`studio-video-bridge` `zero_node`/`one_shot` 测试、`workers/video-node` `remotion-runner.test.ts` / `worker.test.ts`；`state.rs` 已移除 `.meridian-data` CWD 回退、`crates/os-app/src/catalog/workspace.rs` 已强制互不包含 | 持续验证 `MERIDIAN_DATA_DIR` 与工作区目录隔离测试 |
-| **Red Line 4**（`IPC_CONTRACT.md` 三方同构 + 单向 Crate DAG） | `IPC_CONTRACT.md` 全量 69 命令 / 4 事件 / 7 迁移对齐；`crates/os-runtime/Cargo.toml` 零 `studio-*` 依赖；`apps/web/src/lib/bridge/` 唯一 `invokeKernel`/`__TAURI_INTERNALS__` 出口；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | 新增命令（#54–#69）与 `0005`–`0007` 迁移经 §4.2 三方同步注册与测试覆盖 |
+| **Red Line 4**（`IPC_CONTRACT.md` 三方同构 + 单向 Crate DAG） | `IPC_CONTRACT.md` 全量 69 命令 / 4 事件 / 8 迁移 / 14 Crate / 8 内置媒体驱动对齐；`crates/os-runtime/Cargo.toml` 零 `studio-*` 依赖；`apps/web/src/lib/bridge/` 唯一 `invokeKernel`/`__TAURI_INTERNALS__` 出口；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | 新增命令（#54–#69）与 `0005`–`0008` 迁移经 §4.2 三方同步注册与测试覆盖 |
 
 **Version**: 2.1.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07

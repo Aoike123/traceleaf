@@ -6,7 +6,8 @@ use super::{
 };
 use crate::{
     AdaptiveCandidate, CliAuthMode, CliBackend, EndpointKind, EndpointKindFilter, EndpointOutcome,
-    PoolAcquireRequest, PoolError, PoolLease, PoolRouter, QuotaGuardRegistry, RoutingStrategy,
+    LlmProtocol, PoolAcquireRequest, PoolError, PoolLease, PoolRouter, QuotaGuardRegistry,
+    RoutingStrategy,
     util::{lock, now_ms},
 };
 use async_trait::async_trait;
@@ -347,6 +348,14 @@ impl ManagedPoolRouter {
                 attempts = attempts.saturating_add(1);
                 continue;
             };
+
+            if let EndpointKind::LlmApi {
+                protocol: LlmProtocol::Unknown(ref proto),
+                ..
+            } = endpoint.endpoint_kind
+            {
+                return Err(PoolError::UnsupportedProtocol(proto.clone()));
+            }
 
             // An ambiguous outcome or circuit-broken account may have arrived while this task waited.
             self.check_pool_breaker_async(&req.pool_id, job_id).await?;
@@ -794,6 +803,13 @@ impl ManagedPoolRouter {
                         now,
                     );
                     let chosen_ep = &endpoints[chosen].endpoint;
+                    if let EndpointKind::LlmApi {
+                        protocol: LlmProtocol::Unknown(ref proto),
+                        ..
+                    } = chosen_ep.endpoint_kind
+                    {
+                        return Err(PoolError::UnsupportedProtocol(proto.clone()));
+                    }
                     return Ok(AdaptiveCandidate {
                         pool_id: chosen_ep.pool_id.clone(),
                         endpoint_id: chosen_ep.id.clone(),

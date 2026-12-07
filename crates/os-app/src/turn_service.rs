@@ -124,27 +124,66 @@ impl MeridianApp {
                 let eid = trimmed.clone();
                 let studio_id = spec.studio_id.clone();
                 let workspace_id = spec.workspace_id.clone();
-                tokio::task::spawn_blocking(move || {
-                    let emp = db
-                        .employee(&eid)?
-                        .ok_or_else(|| AppError::NotFound(format!("employee `{eid}` not found")))?;
-                    if emp.view_kind != studio_id {
-                        return Err(AppError::InvalidArgument(format!(
-                            "employee `{eid}` studio `{}` does not match thread studio `{studio_id}`",
-                            emp.view_kind
-                        )));
-                    }
-                    if emp.workspace_id.as_deref().is_some_and(|w| w != workspace_id) {
-                        return Err(AppError::InvalidArgument(format!(
-                            "employee `{eid}` belongs to a different workspace than thread"
-                        )));
-                    }
-                    Ok::<_, AppError>(())
+                let caller_role = spec.role_id.trim().to_string();
+                let hub_check = spec.combo_hub_id.clone();
+                let derived_role = tokio::task::spawn_blocking(move || {
+                    db.with_conn(|conn| {
+                        let emp = conn
+                            .query_row(
+                                "SELECT * FROM employees WHERE id = ?1",
+                                [&eid],
+                                os_db::Employee::read,
+                            )
+                            .optional()?;
+                        let Some(emp) = emp else {
+                            return Ok(Err(AppError::NotFound(format!("employee `{eid}` not found"))));
+                        };
+                        if emp.view_kind != studio_id {
+                            return Ok(Err(AppError::InvalidArgument(format!(
+                                "employee `{eid}` studio `{}` does not match thread studio `{studio_id}`",
+                                emp.view_kind
+                            ))));
+                        }
+                        if emp.workspace_id.as_deref().is_some_and(|w| w != workspace_id) {
+                            return Ok(Err(AppError::InvalidArgument(format!(
+                                "employee `{eid}` belongs to a different workspace than thread"
+                            ))));
+                        }
+                        if !caller_role.is_empty() && caller_role != emp.role_id {
+                            return Ok(Err(AppError::Unauthorized(format!(
+                                "caller role_id `{caller_role}` does not match employee `{eid}` role `{}`",
+                                emp.role_id
+                            ))));
+                        }
+                        if let Some(ref cid) = hub_check
+                            && !cid.trim().is_empty()
+                        {
+                            let exists: bool = conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM combo_hubs WHERE id = ?1)",
+                                [cid.trim()],
+                                |r| r.get(0),
+                            )?;
+                            if !exists {
+                                return Ok(Err(AppError::NotFound(format!(
+                                    "combo_hub `{}` not found",
+                                    cid.trim()
+                                ))));
+                            }
+                        }
+                        Ok(Ok(emp.role_id))
+                    })
+                    .map_err(AppError::from)?
                 })
                 .await
                 .map_err(|e| AppError::Runtime(format!("validate employee_id failed: {e}")))??;
                 spec.employee_id = Some(trimmed);
+                spec.role_id = derived_role;
             }
+        }
+        if spec.role_id.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "role_id must not be empty".into(),
+            ));
         }
         crate::sync_track_quota_guard(&self.quota_guards, &spec.track);
         Ok(self.runtime.create_thread(spec).await?)
@@ -215,6 +254,7 @@ impl MeridianApp {
             ));
         }
 
+        let _thread_lock = self.lock_thread_config(thread_id.trim()).await;
         let tid = thread_id.to_owned();
         let thread = self
             .db
@@ -310,6 +350,7 @@ impl MeridianApp {
         &self,
         thread_id: &str,
         track: ExecutionTrack,
+        unpin_pool: Option<bool>,
     ) -> Result<ThreadSummary, AppError> {
         if thread_id.trim().is_empty() {
             return Err(AppError::InvalidArgument(
@@ -317,20 +358,94 @@ impl MeridianApp {
             ));
         }
         validate_execution_track(&track)?;
-        let _thread_lock = self.lock_thread_config(thread_id.trim()).await;
+        let tid = thread_id.trim().to_owned();
+        let _thread_lock = self.lock_thread_config(&tid).await;
         crate::sync_track_quota_guard(&self.quota_guards, &track);
-        self.runtime.switch_track(thread_id, track).await?;
-        let tid = thread_id.to_owned();
+
+        let track_compatible_with_pin = |target: &ExecutionTrack, pinned: &str| match target {
+            ExecutionTrack::Native { pool_id, .. }
+            | ExecutionTrack::ExternalCli { pool_id, .. } => pool_id == pinned,
+            ExecutionTrack::Adaptive { pool_chain, .. } => {
+                pool_chain.len() == 1 && pool_chain[0] == pinned
+            }
+        };
+
         let db = self.db.clone();
+        let tid_q = tid.clone();
+        let track_clone = track.clone();
+        let unpin = unpin_pool.unwrap_or(false);
         let (row, missing) = tokio::task::spawn_blocking(move || {
-            let row = db
-                .thread(&tid)?
-                .ok_or_else(|| AppError::NotFound(format!("thread `{tid}` not found")))?;
-            let missing = db.get_config_notice("thread", &tid)?;
-            Ok::<_, AppError>((row, missing))
+            let mut tx_app_err: Option<AppError> = None;
+            let res = db.write_transaction(|tx| {
+                let Some(existing) = tx
+                    .query_row(
+                        "SELECT * FROM threads WHERE id = ?1",
+                        [&tid_q],
+                        os_db::Thread::read,
+                    )
+                    .optional()?
+                else {
+                    tx_app_err = Some(AppError::NotFound(format!("thread `{tid_q}` not found")));
+                    return Err(os_db::DbError::InvalidData("not found".into()));
+                };
+
+                let encoded_track = serde_json::to_string(&track_clone).map_err(|e| {
+                    os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
+                        Box::new(e),
+                    ))
+                })?;
+                let now = os_core::time::now_ms();
+
+                if let Some(ref pinned) = existing.pinned_pool_id
+                    && !pinned.trim().is_empty()
+                    && !track_compatible_with_pin(&track_clone, pinned.trim())
+                {
+                    if !unpin {
+                        tx_app_err = Some(AppError::Conflict(format!(
+                            "pinned_pool_conflict: thread `{tid_q}` is pinned to `{}`",
+                            pinned.trim()
+                        )));
+                        return Err(os_db::DbError::Conflict("pinned_pool_conflict".into()));
+                    }
+                    let matrix_json = serde_json::to_string(&UsagePriority::Matrix).map_err(|e| {
+                        os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
+                            Box::new(e),
+                        ))
+                    })?;
+                    tx.execute(
+                        "UPDATE threads
+                         SET track_json = ?1,
+                             pinned_pool_id = NULL,
+                             usage_priority_json = ?2,
+                             usage_priority_explicit = 1,
+                             updated_at_ms = max(updated_at_ms, ?3)
+                         WHERE id = ?4",
+                        os_db::rusqlite::params![encoded_track, matrix_json, now, &tid_q],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
+                        os_db::rusqlite::params![encoded_track, now, &tid_q],
+                    )?;
+                }
+
+                let row = tx.query_row(
+                    "SELECT * FROM threads WHERE id = ?1",
+                    [&tid_q],
+                    os_db::Thread::read,
+                )?;
+                let missing = os_db::OsDb::get_config_notice_conn(tx, "thread", &tid_q)?;
+                Ok((row, missing))
+            });
+            match res {
+                Ok(ok) => Ok::<_, AppError>(ok),
+                Err(err) => Err(tx_app_err.unwrap_or_else(|| AppError::from(err))),
+            }
         })
         .await
-        .map_err(|e| AppError::Runtime(format!("reload thread failed: {e}")))??;
+        .map_err(|e| AppError::Runtime(format!("switch track failed: {e}")))??;
+
+        self.runtime.sync_cached_track(&tid, track).await?;
         thread_summary_from_db(row, missing)
     }
 

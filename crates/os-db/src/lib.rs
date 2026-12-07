@@ -41,6 +41,8 @@ pub const EXTENSIBLE_STUDIOS_AND_INTEGRITY_SQL: &str =
     include_str!("../migrations/0006_extensible_studios_and_integrity.sql");
 pub const RUNTIME_DISPATCH_AND_SCHEDULER_LEDGER_SQL: &str =
     include_str!("../migrations/0007_runtime_dispatch_and_scheduler_ledger.sql");
+pub const DISPATCH_LEASE_AND_CLEANUP_JOBS_SQL: &str =
+    include_str!("../migrations/0008_dispatch_lease_and_cleanup_jobs.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -69,6 +71,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         7,
         "0007_runtime_dispatch_and_scheduler_ledger.sql",
         RUNTIME_DISPATCH_AND_SCHEDULER_LEDGER_SQL,
+    ),
+    (
+        8,
+        "0008_dispatch_lease_and_cleanup_jobs.sql",
+        DISPATCH_LEASE_AND_CLEANUP_JOBS_SQL,
     ),
 ];
 
@@ -185,6 +192,19 @@ impl OsDb {
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         Self::init_connection(conn, 5_000)
+    }
+
+    /// Opens an existing on-disk database in strictly read-only mode without creating directories,
+    /// opening WAL journals, or executing migrations. Returns `Ok(None)` if `path` does not exist.
+    pub fn open_read_only_existing(path: &std::path::Path) -> Result<Option<Connection>, DbError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        Ok(Some(conn))
     }
 
     fn init_connection(conn: Connection, busy_timeout_ms: u32) -> Result<Self, DbError> {

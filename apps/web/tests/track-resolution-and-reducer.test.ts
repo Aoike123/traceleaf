@@ -956,4 +956,65 @@ test('Pinned(A) single-pool truth, methodComboBindings initial turn dispatch & e
     }),
     null,
   );
+
+  // Legacy unowned threads (employee_id: null) only match when a single employee holds the triplet
+  const legacyThreads = [
+    { id: 'thr_legacy', studio_id: 'video', workspace_id: 'ws_vid', archived: false, isolation_ref: null, employee_id: null, role_id: 'video_director' },
+  ];
+  const twoEmployees = [
+    {
+      id: 'emp_a',
+      department_id: 'dept_v',
+      name: 'Director A',
+      persona_prompt: '',
+      avatar_kind: 'orb',
+      role_id: 'video_director',
+      method_id: null,
+      combo_hub_id: null,
+      model_hub: { primary_track: null, step_assignments: [], param_priority: 'role' as const, usage_priority: { mode: 'matrix' as const } },
+      workspace_id: 'ws_vid',
+      view_kind: 'video',
+      status: 'idle' as const,
+      sort_order: 0,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    },
+    {
+      id: 'emp_b',
+      department_id: 'dept_v',
+      name: 'Director B',
+      persona_prompt: '',
+      avatar_kind: 'orb',
+      role_id: 'video_director',
+      method_id: null,
+      combo_hub_id: null,
+      model_hub: { primary_track: null, step_assignments: [], param_priority: 'role' as const, usage_priority: { mode: 'matrix' as const } },
+      workspace_id: 'ws_vid',
+      view_kind: 'video',
+      status: 'idle' as const,
+      sort_order: 1,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    },
+  ];
+  assert.equal(
+    selectScopedThread(legacyThreads, {
+      studioId: 'video',
+      workspaceId: 'ws_vid',
+      employeeId: 'emp_a',
+      roleId: 'video_director',
+      employees: twoEmployees,
+    }),
+    null,
+  );
+  assert.equal(
+    selectScopedThread(legacyThreads, {
+      studioId: 'video',
+      workspaceId: 'ws_vid',
+      employeeId: 'emp_a',
+      roleId: 'video_director',
+      employees: [twoEmployees[0]!],
+    })?.id,
+    'thr_legacy',
+  );
 });

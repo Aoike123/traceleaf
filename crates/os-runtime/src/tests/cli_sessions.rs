@@ -482,6 +482,10 @@ async fn sqlite_threads_and_forks_can_write_through_cli_in_their_own_worktrees()
             track: cli(),
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -918,6 +922,10 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
                 },
                 employee_id: None,
                 parent_thread_id: None,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
             })
             .await
             .unwrap();
@@ -1066,6 +1074,10 @@ async fn dsh_headless_json_driver_isolates_and_redacts_api_secret() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();

@@ -7,11 +7,15 @@ Ensures per-employee thread isolation, threadless workspace system alerts withou
 ## Requirements
 
 ### Requirement: End-to-End Employee Scoping on Threads and Delegation
-`Thread`, `CreateThreadSpec`, `ThreadSummary`, and `DelegationResolveReq` SHALL carry optional `employee_id`, persist it in SQLite (`threads.employee_id`) with an index and unambiguous legacy backfill, resolve employee configuration by exact `employee_id` before `(role_id, workspace_id)` and global (`workspace_id IS NULL`) fallback without cross-workspace borrowing, and verify employee ownership on `switch_thread_combo_hub`.
+`Thread`, `CreateThreadSpec`, `ThreadSummary`, and `DelegationResolveReq` SHALL enforce strict `(studio_id, workspace_id, employee_id)` triplet scoping across backend config resolution and frontend `selectScopedThread` / `KernelSessionContext` shortcuts, restrict legacy `employee_id IS NULL` auto-claim or fallback strictly to unique (`COUNT(*) == 1`) `(studio_id, workspace_id, role_id)` matches, and verify employee ownership on `switch_thread_combo_hub`.
 
 #### Scenario: Two employees sharing a workspace and studio stay isolated
 - **WHEN** two employees with the same `role_id`, `studio_id`, and `workspace_id` have distinct `employee_id` values and separate threads
 - **THEN** each thread resolves its own employee's `method_id`, `combo_hub_id`, and `model_hub` without cross-contamination, and `find_employee_for_request` never borrows an employee bound to another workspace
+
+#### Scenario: Multiple same-role employees never cross-bind an unowned legacy thread
+- **WHEN** two employees share `(studio_id, workspace_id, role_id)` and a legacy thread has `employee_id IS NULL`
+- **THEN** neither backend auto-claim nor frontend `selectScopedThread` assigns or shares that unowned thread across those employees
 
 ### Requirement: Threadless System Alerts and `'ceo'` Role Purge
 `attention_queue.thread_id` and `AttentionItem.thread_id` SHALL be nullable (`Option<String>` / `string | null`); workspace-level `ambiguous_alert` items SHALL be inserted with `thread_id = NULL` without synthesizing `'ceo'` inbox threads; `"ceo"` SHALL be removed from default delegation roles and approval actor literals (replaced by `"human_reviewer"`); and ambiguity resolution SHALL accept both `{ verified, outcome }` and `{ approved, decision }` payloads.

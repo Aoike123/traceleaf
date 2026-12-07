@@ -419,11 +419,16 @@ fn resolve_cli_command(command: &str) -> OsString {
     OsString::from(command)
 }
 
-fn dsh_api_name(protocol: Option<&LlmProtocol>) -> &'static str {
+fn dsh_api_name(protocol: Option<&LlmProtocol>) -> Result<&'static str, RuntimeError> {
     match protocol {
-        Some(LlmProtocol::OpenaiResponses) => "openai-responses",
-        Some(LlmProtocol::AnthropicMessages) => "anthropic",
-        _ => "openai-completions",
+        None | Some(LlmProtocol::OpenaiCompletions | LlmProtocol::GoogleGenerativeAi) => {
+            Ok("openai-completions")
+        }
+        Some(LlmProtocol::OpenaiResponses) => Ok("openai-responses"),
+        Some(LlmProtocol::AnthropicMessages) => Ok("anthropic"),
+        Some(LlmProtocol::Unknown(proto)) => {
+            Err(error(format!("unsupported LLM protocol `{proto}`")))
+        }
     }
 }
 
@@ -431,7 +436,7 @@ fn yaml_quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn build_dsh_patch_yaml(c: &CliLaunch, api_key_env: Option<&str>) -> String {
+fn build_dsh_patch_yaml(c: &CliLaunch, api_key_env: Option<&str>) -> Result<String, RuntimeError> {
     let provider_id = "meridian_provider";
     let base_url = c
         .driver
@@ -439,7 +444,7 @@ fn build_dsh_patch_yaml(c: &CliLaunch, api_key_env: Option<&str>) -> String {
         .as_deref()
         .unwrap_or("https://api.deepseek.com/v1");
     let model = c.model.as_deref().unwrap_or("deepseek-chat");
-    let api = dsh_api_name(c.driver.api_protocol.as_ref());
+    let api = dsh_api_name(c.driver.api_protocol.as_ref())?;
     let mut lines = vec![
         "- id: models".to_string(),
         "  config:".to_string(),
@@ -471,7 +476,7 @@ fn build_dsh_patch_yaml(c: &CliLaunch, api_key_env: Option<&str>) -> String {
             yaml_quote(&format!("Bearer {}", c.session_token))
         ),
     ]);
-    lines.join("\n") + "\n"
+    Ok(lines.join("\n") + "\n")
 }
 
 fn is_protected_isolation_env_key(key: &str) -> bool {
@@ -598,7 +603,7 @@ priority = 999
                 let yaml = build_dsh_patch_yaml(
                     c,
                     c.api_secret.as_ref().and(driver.api_key_env.as_deref()),
-                );
+                )?;
                 let mut patch_file = create_workspace_file(dir, &name).map_err(error)?;
                 policy = Some(PolicyFile(path.clone()));
                 std::io::Write::write_all(&mut patch_file, yaml.as_bytes()).map_err(error)?;

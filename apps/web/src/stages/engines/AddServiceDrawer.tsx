@@ -149,6 +149,24 @@ export function AddServiceDrawer({
     return list;
   }, [cliPresets, cliProtocol]);
 
+  const effectiveLlmProtocolOptions = useMemo(() => {
+    const seen = new Set<string>(LLM_PROTOCOL_OPTIONS.map((o) => o.value));
+    const list: { value: string; label: string }[] = [...LLM_PROTOCOL_OPTIONS];
+    for (const ep of endpoints) {
+      if (ep.endpoint_kind.kind === 'llm_api' && ep.endpoint_kind.protocol && !seen.has(ep.endpoint_kind.protocol)) {
+        seen.add(ep.endpoint_kind.protocol);
+        list.push({
+          value: ep.endpoint_kind.protocol,
+          label: `自定义 (${ep.endpoint_kind.protocol})`,
+        });
+      }
+    }
+    if (apiProtocol && !seen.has(apiProtocol)) {
+      list.push({ value: apiProtocol, label: `自定义 (${apiProtocol})` });
+    }
+    return list;
+  }, [apiProtocol, endpoints]);
+
   const apiPoolOptions = useMemo(() => {
     const ids = new Set<string>([defaultPoolForProtocol(apiProtocol, endpoints)]);
     for (const ep of endpoints) {
@@ -405,7 +423,7 @@ export function AddServiceDrawer({
             <DarkroomSelect
               ariaLabel="接口协议"
               value={apiProtocol}
-              options={[...LLM_PROTOCOL_OPTIONS]}
+              options={effectiveLlmProtocolOptions}
               onChange={(value) => {
                 const nextProto = value as LlmProtocol;
                 setApiProtocol(nextProto);

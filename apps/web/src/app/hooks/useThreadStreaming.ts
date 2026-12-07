@@ -59,8 +59,7 @@ import {
 } from './trackResolution.ts';
 
 export {
-  buildExecutionTrack, clampEffort, deriveAvailableModels, EFFORT_LADDER,
-  resolveCodeWorkspaceId, resolveConfigCascade, resolveRoute, selectScopedThread,
+  buildExecutionTrack, clampEffort, deriveAvailableModels, EFFORT_LADDER, resolveCodeWorkspaceId, resolveConfigCascade, resolveRoute, selectScopedThread,
 };
 
 export interface UseThreadStreamingParams {
@@ -70,6 +69,7 @@ export interface UseThreadStreamingParams {
   comboHubs?: ComboHubRecord[];
   methodComboBindings?: MethodComboBinding[];
   projectMethodId?: string | null;
+  employees?: EmployeeRecord[];
   activeEmployee?: EmployeeRecord | null;
   preferredTrackMode?: { mode: ExecutionTrack['track']; backend?: CliBackend | null } | null;
   pendingComboHubId?: string | null;

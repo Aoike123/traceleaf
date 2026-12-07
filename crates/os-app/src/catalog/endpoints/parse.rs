@@ -4,12 +4,9 @@ use os_pool::{CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol};
 use serde_json::Value;
 
 fn parse_llm_protocol(raw: &str) -> Result<LlmProtocol, String> {
-    match raw {
-        "openai_completions" => Ok(LlmProtocol::OpenaiCompletions),
-        "openai_responses" => Ok(LlmProtocol::OpenaiResponses),
-        "anthropic_messages" => Ok(LlmProtocol::AnthropicMessages),
-        "google_generative_ai" => Ok(LlmProtocol::GoogleGenerativeAi),
-        other => Err(format!("unknown llm protocol `{other}`")),
+    match LlmProtocol::from_wire_str(raw)? {
+        LlmProtocol::Unknown(other) => Err(format!("unknown llm protocol `{other}`")),
+        known => Ok(known),
     }
 }
 

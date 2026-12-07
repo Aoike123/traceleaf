@@ -43,6 +43,7 @@ import {
 } from '../hooks/trackResolution.ts';
 import { type AssistantFocusMode, type SteerTurnResult } from '../hooks/threadStreamingReducer.ts';
 import { useKernelRuntimeBindings } from '../hooks/useThreadStreaming.ts';
+import { syncHostStudioDescriptors } from '../registerBuiltinStudios.tsx';
 import { useTurnQueue } from '../hooks/useTurnQueue.ts';
 import {
   useWorkspaceCatalogSync,
@@ -286,6 +287,10 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   }, [nav]);
 
   useEffect(() => {
+    syncHostStudioDescriptors(ops.studioDescriptors);
+  }, [ops.studioDescriptors]);
+
+  useEffect(() => {
     nav.setPendingComboHubId(null);
     nav.setPendingUsagePriority(null);
   }, [activeEmployee?.id, nav.setPendingComboHubId, nav.setPendingUsagePriority]);
@@ -293,6 +298,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const baseActions = useWorkbenchActions({
     ...ops,
     projectMethodId,
+    employees: ops.employees,
     activeEmployee,
     preferredTrackMode: nav.preferredTrackMode,
     pendingComboHubId: nav.pendingComboHubId,
@@ -338,6 +344,9 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     tauriContextByThread,
     activeThreadId,
     activeEmployeeId: activeEmployee?.id ?? null,
+    activeEmployeeRoleId: activeEmployee?.role_id ?? null,
+    activeCodeWorkspaceId: activeStudioId === 'code' ? activeWorkspaceId ?? undefined : undefined,
+    employees: ops.employees,
     runningTaskIds: nav.runningTaskIds,
     activeVideoProjectId: video.activeVideoProjectId,
     worktree,
@@ -354,12 +363,41 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const activeThread = useMemo<ThreadRecord | null>(() => {
     if (activeThreadId) {
       const hit = threads.find((t) => t.id === activeThreadId && !t.archived);
-      if (hit && hit.studio_id === activeStudioId) return hit;
+      if (
+        hit &&
+        hit.studio_id === activeStudioId &&
+        (!activeWorkspaceId || hit.workspace_id === activeWorkspaceId) &&
+        (!activeEmployee?.id || hit.employee_id === activeEmployee.id) &&
+        (activeStudioId !== 'code' ||
+          !worktree ||
+          !hit.isolation_ref ||
+          hit.isolation_ref === worktree ||
+          hit.id === worktree)
+      ) {
+        return hit;
+      }
     }
     if (activeStudioId === 'video') return derived.activeVideoThread;
     if (activeStudioId === 'code') return derived.activeCodeThread;
-    return threads.find((t) => !t.archived && t.studio_id === activeStudioId) ?? null;
-  }, [activeStudioId, activeThreadId, derived.activeCodeThread, derived.activeVideoThread, threads]);
+    return (
+      threads.find(
+        (t) =>
+          !t.archived &&
+          t.studio_id === activeStudioId &&
+          (!activeWorkspaceId || t.workspace_id === activeWorkspaceId) &&
+          (!activeEmployee?.id || t.employee_id === activeEmployee.id),
+      ) ?? null
+    );
+  }, [
+    activeEmployee?.id,
+    activeStudioId,
+    activeThreadId,
+    activeWorkspaceId,
+    derived.activeCodeThread,
+    derived.activeVideoThread,
+    threads,
+    worktree,
+  ]);
 
   const cascadeThreadInput = useMemo(() => {
     if (activeThread) return activeThread;

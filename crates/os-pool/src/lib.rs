@@ -10,13 +10,58 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LlmProtocol {
     OpenaiCompletions,
     OpenaiResponses,
     AnthropicMessages,
     GoogleGenerativeAi,
+    Unknown(String),
+}
+
+impl LlmProtocol {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::OpenaiCompletions => "openai_completions",
+            Self::OpenaiResponses => "openai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::GoogleGenerativeAi => "google_generative_ai",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+
+    pub fn from_wire_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("llm protocol must not be empty".to_owned());
+        }
+        Ok(match trimmed {
+            "openai_completions" => Self::OpenaiCompletions,
+            "openai_responses" => Self::OpenaiResponses,
+            "anthropic_messages" => Self::AnthropicMessages,
+            "google_generative_ai" => Self::GoogleGenerativeAi,
+            other => Self::Unknown(other.to_owned()),
+        })
+    }
+}
+
+impl Serialize for LlmProtocol {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LlmProtocol {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_wire_str(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -545,6 +590,8 @@ pub enum EndpointOutcome {
 pub enum PoolError {
     #[error("no healthy endpoint available in pool `{0}`")]
     NoHealthyEndpoint(String),
+    #[error("unsupported LLM protocol `{0}`")]
+    UnsupportedProtocol(String),
     #[error("cancelled while waiting for pool concurrency slot")]
     Cancelled,
     #[error("credential error: {0}")]

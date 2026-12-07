@@ -311,11 +311,26 @@ export function useApprovalAndPoolActions({
     }
   };
 
-  const handleSwitchTrack = async (threadId: string, track: ExecutionTrack): Promise<void> => {
+  const handleSwitchTrack = async (
+    threadId: string,
+    track: ExecutionTrack,
+    unpinPool?: boolean,
+  ): Promise<void> => {
     try {
-      const updated = await switchTrack(threadId, track);
+      const updated = await switchTrack(threadId, track, unpinPool);
       setThreads((prev) =>
-        prev.map((t) => (t.id === threadId ? { ...t, track: updated.track } : t)),
+        prev.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                track: updated.track,
+                pinned_pool_id: updated.pinned_pool_id ?? null,
+                usage_priority: updated.usage_priority ?? t.usage_priority,
+                usage_priority_explicit:
+                  updated.usage_priority_explicit ?? t.usage_priority_explicit,
+              }
+            : t,
+        ),
       );
       setTauriThreads((prev) =>
         prev ? prev.map((t) => (t.id === threadId ? updated : t)) : prev,

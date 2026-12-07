@@ -111,27 +111,34 @@ impl OsDb {
     /// or [`DbError::Sqlite`] / [`DbError::LockPoisoned`] on database failure.
     pub fn save_employee(&self, employee: &Employee) -> Result<(), DbError> {
         validate_json(&employee.model_hub_json, "employees.model_hub_json")?;
-        self.write_transaction(|tx| {
-            seed_default_role_profiles_tx(tx, &employee.role_id, employee.updated_at_ms)?;
-            employee.write(
-                tx,
-                "ON CONFLICT(id) DO UPDATE SET
-                    department_id = excluded.department_id,
-                    name = excluded.name,
-                    persona_prompt = excluded.persona_prompt,
-                    avatar_kind = excluded.avatar_kind,
-                    role_id = excluded.role_id,
-                    method_id = excluded.method_id,
-                    combo_hub_id = excluded.combo_hub_id,
-                    model_hub_json = excluded.model_hub_json,
-                    workspace_id = excluded.workspace_id,
-                    view_kind = excluded.view_kind,
-                    status = excluded.status,
-                    sort_order = excluded.sort_order,
-                    updated_at_ms = excluded.updated_at_ms",
-            )?;
-            Ok(())
-        })
+        self.write_transaction(|tx| Self::save_employee_tx(tx, employee))
+    }
+
+    /// Persists an employee row inside an existing SQLite write transaction.
+    pub fn save_employee_tx(
+        tx: &rusqlite::Transaction<'_>,
+        employee: &Employee,
+    ) -> Result<(), DbError> {
+        validate_json(&employee.model_hub_json, "employees.model_hub_json")?;
+        seed_default_role_profiles_tx(tx, &employee.role_id, employee.updated_at_ms)?;
+        employee.write(
+            tx,
+            "ON CONFLICT(id) DO UPDATE SET
+                department_id = excluded.department_id,
+                name = excluded.name,
+                persona_prompt = excluded.persona_prompt,
+                avatar_kind = excluded.avatar_kind,
+                role_id = excluded.role_id,
+                method_id = excluded.method_id,
+                combo_hub_id = excluded.combo_hub_id,
+                model_hub_json = excluded.model_hub_json,
+                workspace_id = excluded.workspace_id,
+                view_kind = excluded.view_kind,
+                status = excluded.status,
+                sort_order = excluded.sort_order,
+                updated_at_ms = excluded.updated_at_ms",
+        )?;
+        Ok(())
     }
 
     /// Deletes an employee by `id`.
@@ -195,6 +202,15 @@ impl OsDb {
     /// # Errors
     /// Returns [`DbError::Conflict`] for built-in hubs or [`DbError::Sqlite`] / [`DbError::LockPoisoned`] on failure.
     pub fn delete_custom_combo_hub(&self, id: &str) -> Result<bool, DbError> {
+        Ok(self.delete_custom_combo_hub_with_threads(id)?.is_some())
+    }
+
+    /// Deletes a non-built-in combo hub, persists degradation notices, and returns the
+    /// `thread_id`s whose `combo_hub_id` was cleared (`None` if no row exists).
+    pub fn delete_custom_combo_hub_with_threads(
+        &self,
+        id: &str,
+    ) -> Result<Option<Vec<String>>, DbError> {
         self.write_transaction(|tx| {
             let builtin: Option<bool> = tx
                 .query_row(
@@ -204,11 +220,17 @@ impl OsDb {
                 )
                 .optional()?;
             match builtin {
-                None => Ok(false),
+                None => Ok(None),
                 Some(true) => Err(DbError::Conflict(format!(
                     "built-in combo hub `{id}` cannot be deleted"
                 ))),
                 Some(false) => {
+                    let affected_threads = {
+                        let mut stmt =
+                            tx.prepare("SELECT id FROM threads WHERE combo_hub_id = ?1")?;
+                        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
                     let now_ms: i64 = tx.query_row(
                         "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
                         [],
@@ -231,7 +253,7 @@ impl OsDb {
                         params![id, now_ms],
                     )?;
                     tx.execute("DELETE FROM combo_hubs WHERE id = ?1", [id])?;
-                    Ok(true)
+                    Ok(Some(affected_threads))
                 }
             }
         })
@@ -334,13 +356,20 @@ impl OsDb {
 
     /// Clears a persisted `config_notices` entry for `(scope_kind, scope_id)`.
     pub fn clear_config_notice(&self, scope_kind: &str, scope_id: &str) -> Result<(), DbError> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM config_notices WHERE scope_kind = ?1 AND scope_id = ?2",
-                params![scope_kind, scope_id],
-            )?;
-            Ok(())
-        })
+        self.with_conn(|conn| Self::clear_config_notice_conn(conn, scope_kind, scope_id))
+    }
+
+    /// Clears a persisted `config_notices` entry inside an existing connection or transaction.
+    pub fn clear_config_notice_conn(
+        conn: &rusqlite::Connection,
+        scope_kind: &str,
+        scope_id: &str,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "DELETE FROM config_notices WHERE scope_kind = ?1 AND scope_id = ?2",
+            params![scope_kind, scope_id],
+        )?;
+        Ok(())
     }
 
     /// Seeds default `role_profiles` for `role_id` idempotently.

@@ -96,6 +96,10 @@ async fn attention_queue_list_and_resolve_roundtrip() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .expect("create thread");
@@ -193,6 +197,10 @@ async fn create_send_turn_and_fork_thread_preserve_lineage() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .expect("create thread");
@@ -270,6 +278,10 @@ async fn telemetry_overview_separates_output_and_reasoning_and_lists_endpoints()
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .expect("create thread");
@@ -372,6 +384,10 @@ fn spec(ws: &str, studio: &str) -> CreateThreadSpec {
         title: "Review".into(),
         employee_id: None,
         parent_thread_id: None,
+        combo_hub_id: None,
+        usage_priority: None,
+        usage_priority_explicit: None,
+        pinned_pool_id: None,
         track: ExecutionTrack::Native {
             pool_id: "pool_api".into(),
             model: "model".into(),

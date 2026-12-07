@@ -344,6 +344,10 @@ async fn extra_studio_normalizes_leases_validates_assets_and_scopes_methods() {
         VideoWorkerConfig::default(),
         AppOptions {
             extra_studios: vec![Arc::new(studio)],
+            extra_role_tools: std::collections::HashMap::from([(
+                ("design".into(), "designer".into()),
+                std::collections::HashSet::from(["publish_cover".into()]),
+            )]),
             ..Default::default()
         },
     )
@@ -373,6 +377,10 @@ async fn extra_studio_normalizes_leases_validates_assets_and_scopes_methods() {
         },
         employee_id: None,
         parent_thread_id: None,
+        combo_hub_id: None,
+        usage_priority: None,
+        usage_priority_explicit: None,
+        pinned_pool_id: None,
     };
     let a = app.create_thread(spec.clone()).await.unwrap().thread_id;
     let b = app.create_thread(spec).await.unwrap().thread_id;
@@ -703,6 +711,10 @@ async fn send_turn_persists_single_thread_without_shadow_duplicates() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -1058,6 +1070,10 @@ async fn register_workspace_list_thread_nodes_and_switch_branch_roundtrip() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -2458,6 +2474,10 @@ async fn cleanup_evicts_runtime_cache_sticky_routes_worktree_and_captures() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -3073,6 +3093,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
                 model: "gpt-5.4".into(),
                 reasoning_effort: None,
             },
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -3294,6 +3318,10 @@ async fn playbooks_seed_run_propagates_non_conflict_database_errors() {
                 model: "gpt-5.4".into(),
                 reasoning_effort: None,
             },
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -4705,7 +4733,8 @@ async fn switch_track_switch_thread_combo_hub_and_employee_seeding_enforce_invar
                 pool_id: "  ".into(),
                 model: "gpt-5.4".into(),
                 reasoning_effort: None,
-            }
+            },
+            None,
         )
         .await,
         Err(AppError::InvalidArgument(_))
@@ -4718,7 +4747,8 @@ async fn switch_track_switch_thread_combo_hub_and_employee_seeding_enforce_invar
                 model: None,
                 reasoning_effort: None,
                 preferred_cli_backend: None,
-            }
+            },
+            None,
         )
         .await,
         Err(AppError::InvalidArgument(_))
@@ -5047,6 +5077,10 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();
@@ -5060,6 +5094,7 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
             reasoning_effort: None,
             preferred_cli_backend: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -5181,3 +5216,6 @@ async fn quota_guard_auto_registers_across_routes_hubs_restart_and_adaptive_turn
 
 #[path = "tests_round1.rs"]
 mod tests_round1;
+
+#[path = "tests_config_arbitration.rs"]
+mod tests_config_arbitration;

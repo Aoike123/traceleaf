@@ -649,6 +649,7 @@ export function useWorkspaceCatalogSync({
         isolationRef: resolvedWorktreeId,
         employeeId: resolvedEmployee?.id ?? null,
         roleId: resolvedEmployee?.role_id ?? null,
+        employees,
       });
       const resolvedThreadId =
         target.threadId && threads.some((t) => t.id === target.threadId)

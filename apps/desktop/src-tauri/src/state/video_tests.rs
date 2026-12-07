@@ -79,6 +79,10 @@ async fn video_studio_keeps_trash_under_data_dir_and_projects_pure() {
             },
             employee_id: None,
             parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
         })
         .await
         .unwrap();

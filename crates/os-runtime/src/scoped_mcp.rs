@@ -245,12 +245,11 @@ impl ScopedMcpGate {
     /// Returns [`RuntimeError`] if the session is unauthenticated or studio tool listing fails.
     pub async fn list_tools(&self) -> Result<Vec<ToolDef>, RuntimeError> {
         self.check()?;
+        let Some(allowed) = &self.allowlist else {
+            return Ok(Vec::new());
+        };
         let mut tools = self.studio.list_tools(&self.ctx).await.map_err(error)?;
-        tools.retain(|t| {
-            self.allowlist
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(&t.name))
-        });
+        tools.retain(|t| allowed.contains(&t.name));
         Ok(tools)
     }
     #[must_use]
@@ -347,9 +346,10 @@ impl ScopedMcpGate {
         if self.sealed || self.leases.lost_lease.is_cancelled() {
             return Err(error("studio session closed or lease lost"));
         }
-        if let Some(allowed) = &self.allowlist
-            && !allowed.contains(&call.name)
-        {
+        let Some(allowed) = &self.allowlist else {
+            return Err(error("tool outside session allowlist"));
+        };
+        if !allowed.contains(&call.name) {
             return Err(error("tool outside session allowlist"));
         }
         let def = crate::native_loop::interruptible(cancel, self.list_tools())
