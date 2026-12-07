@@ -92,11 +92,24 @@ impl MeridianApp {
         &self,
         req: SetRoleRouteRequest,
     ) -> Result<RoleRouteView, AppError> {
+        if req.role_id.trim().is_empty()
+            || req.studio_id.trim().is_empty()
+            || req.primary_pool_id.trim().is_empty()
+        {
+            return Err(AppError::InvalidArgument(
+                "role_id, studio_id, and primary_pool_id must not be empty".into(),
+            ));
+        }
         let route = RoleRoute {
-            role_id: req.role_id,
-            studio_id: req.studio_id,
-            primary_pool_id: req.primary_pool_id,
-            fallback_pool_ids: req.fallback_pool_ids,
+            role_id: req.role_id.trim().to_string(),
+            studio_id: req.studio_id.trim().to_string(),
+            primary_pool_id: req.primary_pool_id.trim().to_string(),
+            fallback_pool_ids: req
+                .fallback_pool_ids
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect(),
         };
         let track = req
             .primary_track

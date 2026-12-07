@@ -93,12 +93,6 @@ impl PendingTelemetryScope {
     }
 }
 
-fn lock_slot<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 async fn forward_runtime_events<R: tauri::Runtime>(
     handle: tauri::AppHandle<R>,
     mut events: tokio::sync::broadcast::Receiver<os_runtime::RuntimeEvent>,
@@ -116,7 +110,10 @@ async fn forward_runtime_events<R: tauri::Runtime>(
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let next = lock_slot(slot).take_request();
+            let next = slot
+                .lock()
+                .expect("pending telemetry scope lock poisoned")
+                .take_request();
             match next {
                 Some(scope) => {
                     let app_core = worker_handle
@@ -150,7 +147,9 @@ async fn forward_runtime_events<R: tauri::Runtime>(
                 };
                 if let Some(thread_id) = thread_id {
                     let (slot, notify, _) = &*pending;
-                    lock_slot(slot).record_thread(thread_id);
+                    slot.lock()
+                        .expect("pending telemetry scope lock poisoned")
+                        .record_thread(thread_id);
                     notify.notify_one();
                 }
             }

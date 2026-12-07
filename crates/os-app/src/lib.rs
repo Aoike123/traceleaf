@@ -21,8 +21,8 @@ mod turn_service;
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, MutexGuard},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
 };
 
 use base64::Engine as _;
@@ -85,12 +85,6 @@ impl BackgroundError {
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 #[derive(Clone, Default)]
 struct BackgroundErrorStore {
     entries: Arc<StdMutex<VecDeque<BackgroundError>>>,
@@ -98,7 +92,10 @@ struct BackgroundErrorStore {
 
 impl BackgroundErrorStore {
     fn record(&self, source: &str, message: impl Into<String>) {
-        let mut entries = lock_unpoisoned(&self.entries);
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("background error store lock poisoned");
         if entries.len() >= MAX_BACKGROUND_ERRORS {
             entries.pop_front();
         }
@@ -110,7 +107,12 @@ impl BackgroundErrorStore {
     }
 
     fn snapshot(&self) -> Vec<BackgroundError> {
-        lock_unpoisoned(&self.entries).iter().cloned().collect()
+        self.entries
+            .lock()
+            .expect("background error store lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -307,7 +309,9 @@ impl MeridianApp {
                         errors.record("media_job_telemetry", err.to_string());
                     }
                 });
-                let mut pending = lock_unpoisoned(&recorder_pending);
+                let mut pending = recorder_pending
+                    .lock()
+                    .expect("pending telemetry lock poisoned");
                 pending.retain(|h| !h.is_finished());
                 pending.push(join);
             } else if let Err(err) = store.record_media_job_sync(&telemetry) {
@@ -425,7 +429,7 @@ impl MeridianApp {
         &self.db_path
     }
 
-    pub fn data_dir(&self) -> &PathBuf {
+    pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 
@@ -476,7 +480,12 @@ impl MeridianApp {
     pub async fn shutdown(&self) -> Vec<(String, os_studio_sdk::StudioError)> {
         self.runtime.shutdown().await;
         let errors = self.studios.shutdown_all().await;
-        let pending = std::mem::take(&mut *lock_unpoisoned(&self.pending_telemetry));
+        let pending = std::mem::take(
+            &mut *self
+                .pending_telemetry
+                .lock()
+                .expect("pending telemetry lock poisoned"),
+        );
         for handle in pending {
             let _ = handle.await;
         }

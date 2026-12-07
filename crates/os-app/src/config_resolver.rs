@@ -33,8 +33,12 @@ pub struct ResolvedDelegationPlan {
 /// Clamps `requested` reasoning effort onto `EFFORT_LADDER` according to model capabilities.
 pub fn clamp_effort(requested: &str, model: &str) -> (String, Option<String>) {
     let norm_req = requested.trim().to_ascii_lowercase();
-    let Some(orig_idx) = EFFORT_LADDER.iter().position(|level| *level == norm_req) else {
-        return (requested.to_string(), None);
+    let orig_idx = match norm_req.as_str() {
+        "max" | "ultra" => EFFORT_LADDER.len(),
+        other => match EFFORT_LADDER.iter().position(|level| *level == other) {
+            Some(idx) => idx,
+            None => return (requested.to_string(), None),
+        },
     };
 
     let lower_model = model.trim().to_ascii_lowercase();
@@ -78,19 +82,94 @@ fn is_dialogue_endpoint(kind: &EndpointKind) -> bool {
     !matches!(kind, EndpointKind::MediaDriver { .. })
 }
 
-fn is_pool_usable(
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn wildcard_match(pattern: &str, candidate: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    let c = candidate.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if !p.contains('*') {
+        return c == p || c.contains(&p);
+    }
+    let mut parts = p.split('*');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !c.starts_with(first) {
+        return false;
+    }
+    let mut rest = &c[first.len()..];
+    let remaining: Vec<&str> = parts.collect();
+    if let Some((last, middle)) = remaining.split_last() {
+        for part in middle {
+            if part.is_empty() {
+                continue;
+            }
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[pos + part.len()..];
+        }
+        if !last.is_empty() && !rest.ends_with(last) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_endpoint_usable(
+    db: &OsDb,
+    ep: &PoolEndpoint,
+    healthy_ids: Option<&HashSet<String>>,
+    model_hint: Option<&str>,
+) -> bool {
+    if !ep.enabled || !is_dialogue_endpoint(&ep.endpoint_kind) {
+        return false;
+    }
+    if let Some(healthy) = healthy_ids
+        && !healthy.contains(&ep.id)
+    {
+        return false;
+    }
+    if let Some(model) = model_hint
+        && !ep.models.is_empty()
+        && !ep.models.iter().any(|m| m == model)
+    {
+        return false;
+    }
+    if let Some(ResolvedCliDriver {
+        account_id: Some(account_id),
+        ..
+    }) = ep.endpoint_kind.resolve_cli_driver()
+        && !matches!(
+            check_account_budget(db, &account_id),
+            Ok(()) | Err(OsError::NotFound(_))
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn first_usable_endpoint_in_pool<'a>(
     db: &OsDb,
     pool_id: &str,
-    endpoints: &[PoolEndpoint],
+    endpoints: &'a [PoolEndpoint],
     pool_router: Option<&ManagedPoolRouter>,
     quota_guards: Option<&QuotaGuardRegistry>,
     model_hint: Option<&str>,
-) -> bool {
+) -> Option<&'a PoolEndpoint> {
     if let Some(guards) = quota_guards
         && let Some(guard) = guards.get(pool_id)
         && matches!(guard.current(), PoolSelection::FallbackApi { .. })
     {
-        return false;
+        return None;
     }
 
     let healthy_ids: Option<HashSet<String>> = pool_router.and_then(|router| {
@@ -100,34 +179,28 @@ fn is_pool_usable(
             .map(|ids| ids.into_iter().collect())
     });
 
-    endpoints.iter().any(|ep| {
-        if ep.pool_id != pool_id || !ep.enabled || !is_dialogue_endpoint(&ep.endpoint_kind) {
-            return false;
-        }
-        if let Some(ref healthy) = healthy_ids
-            && !healthy.contains(&ep.id)
-        {
-            return false;
-        }
-        if let Some(model) = model_hint
-            && !ep.models.is_empty()
-            && !ep.models.iter().any(|m| m == model)
-        {
-            return false;
-        }
-        if let Some(ResolvedCliDriver {
-            account_id: Some(account_id),
-            ..
-        }) = ep.endpoint_kind.resolve_cli_driver()
-            && !matches!(
-                check_account_budget(db, &account_id),
-                Ok(()) | Err(OsError::NotFound(_))
-            )
-        {
-            return false;
-        }
-        true
+    endpoints.iter().find(|ep| {
+        ep.pool_id == pool_id && is_endpoint_usable(db, ep, healthy_ids.as_ref(), model_hint)
     })
+}
+
+fn is_pool_usable(
+    db: &OsDb,
+    pool_id: &str,
+    endpoints: &[PoolEndpoint],
+    pool_router: Option<&ManagedPoolRouter>,
+    quota_guards: Option<&QuotaGuardRegistry>,
+    model_hint: Option<&str>,
+) -> bool {
+    first_usable_endpoint_in_pool(
+        db,
+        pool_id,
+        endpoints,
+        pool_router,
+        quota_guards,
+        model_hint,
+    )
+    .is_some()
 }
 
 fn first_usable_endpoint<'a>(
@@ -138,39 +211,23 @@ fn first_usable_endpoint<'a>(
     quota_guards: Option<&QuotaGuardRegistry>,
     model_hint: Option<&str>,
 ) -> Option<&'a PoolEndpoint> {
-    for pool_id in pool_chain {
-        if !is_pool_usable(
+    pool_chain.iter().find_map(|pool_id| {
+        first_usable_endpoint_in_pool(
             db,
             pool_id,
             endpoints,
             pool_router,
             quota_guards,
             model_hint,
-        ) {
-            continue;
-        }
-        let healthy_ids: Option<HashSet<String>> = pool_router.and_then(|router| {
-            router
-                .available_endpoint_ids(pool_id)
-                .ok()
-                .map(|ids| ids.into_iter().collect())
-        });
-        if let Some(ep) = endpoints.iter().find(|ep| {
-            ep.pool_id == *pool_id
-                && ep.enabled
-                && is_dialogue_endpoint(&ep.endpoint_kind)
-                && healthy_ids.as_ref().is_none_or(|h| h.contains(&ep.id))
-                && model_hint
-                    .is_none_or(|m| ep.models.is_empty() || ep.models.iter().any(|x| x == m))
-        }) {
-            return Some(ep);
-        }
-    }
-    None
+        )
+    })
 }
 
 /// Model-First & protocol-compatible pool chain builder without hardcoded model or pool constants.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserving existing public 8-argument resolve_route signature"
+)]
 pub fn resolve_route(
     db: &OsDb,
     preferred_pools: &[String],
@@ -184,6 +241,10 @@ pub fn resolve_route(
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
     let mut substituted_from = None;
+    let first_preferred = preferred_pools
+        .iter()
+        .map(|p| p.trim())
+        .find(|p| !p.is_empty());
 
     for pool in preferred_pools.iter().chain(fallback_pools.iter()) {
         let trimmed = pool.trim();
@@ -199,12 +260,12 @@ pub fn resolve_route(
             target_model,
         ) {
             seen.insert(trimmed.to_string());
-            if !preferred_pools.is_empty()
+            if let Some(orig) = first_preferred
                 && ordered.is_empty()
-                && !preferred_pools.iter().any(|p| p == trimmed)
+                && !preferred_pools.iter().any(|p| p.trim() == trimmed)
                 && allow_substitute
             {
-                substituted_from = Some(format!("↪ 替补 {} -> {}", preferred_pools[0], trimmed));
+                substituted_from = Some(format!("↪ 替补 {orig} -> {trimmed}"));
             }
             ordered.push(trimmed.to_string());
         }
@@ -219,7 +280,7 @@ pub fn resolve_route(
             }
             if is_pool_usable(db, trimmed, endpoints, pool_router, quota_guards, None) {
                 seen.insert(trimmed.to_string());
-                if let Some(orig) = preferred_pools.first()
+                if let Some(orig) = first_preferred
                     && substituted_from.is_none()
                 {
                     substituted_from = Some(format!("↪ 替补 {orig} -> {trimmed}"));
@@ -250,7 +311,7 @@ pub fn resolve_route(
                 )
             {
                 seen.insert(ep.pool_id.clone());
-                if let Some(orig) = preferred_pools.first()
+                if let Some(orig) = first_preferred
                     && allow_substitute
                     && substituted_from.is_none()
                 {
@@ -270,7 +331,7 @@ pub fn resolve_route(
                 && is_pool_usable(db, &ep.pool_id, endpoints, pool_router, quota_guards, None)
             {
                 seen.insert(ep.pool_id.clone());
-                if let Some(orig) = preferred_pools.first()
+                if let Some(orig) = first_preferred
                     && substituted_from.is_none()
                 {
                     substituted_from = Some(format!("↪ 替补 {orig} -> {}", ep.pool_id));
@@ -338,14 +399,6 @@ fn parse_hub_track(hub: &ComboHub) -> Option<ExecutionTrack> {
 
 fn parse_hub_slots(hub: &ComboHub) -> Vec<RoleCombinationSlot> {
     serde_json::from_str(&hub.step_assignments_json).unwrap_or_default()
-}
-
-fn parse_param_priority(raw: &str) -> ParamPriority {
-    match raw {
-        "panel" => ParamPriority::Panel,
-        "call" => ParamPriority::Call,
-        _ => ParamPriority::Role,
-    }
 }
 
 fn extract_track_model_effort(
@@ -469,39 +522,52 @@ pub fn resolve_delegation_plan(
         .as_ref()
         .and_then(|t| serde_json::from_str(&t.usage_priority_json).ok());
     let (usage_priority, usage_priority_source) = match thread_usage {
-        Some(UsagePriority::Pinned { ref pool_id }) if !pool_id.is_empty() => (
+        Some(UsagePriority::Pinned { ref pool_id }) if !pool_id.trim().is_empty() => (
             UsagePriority::Pinned {
-                pool_id: pool_id.clone(),
+                pool_id: pool_id.trim().to_string(),
             },
             "thread".to_string(),
         ),
         _ if parent_thread
             .as_ref()
             .and_then(|t| t.pinned_pool_id.as_deref())
-            .is_some_and(|p| !p.is_empty()) =>
+            .is_some_and(|p| !p.trim().is_empty()) =>
         {
             (
                 UsagePriority::Pinned {
                     pool_id: parent_thread
                         .as_ref()
-                        .and_then(|t| t.pinned_pool_id.clone())
-                        .unwrap_or_default(),
+                        .and_then(|t| t.pinned_pool_id.as_deref())
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string(),
                 },
                 "thread".to_string(),
             )
         }
-        _ if matches!(employee_hub.usage_priority, UsagePriority::Pinned { .. }) => {
-            (employee_hub.usage_priority.clone(), "employee".to_string())
+        _ if matches!(
+            employee_hub.usage_priority,
+            UsagePriority::Pinned { ref pool_id } if !pool_id.trim().is_empty()
+        ) =>
+        {
+            let UsagePriority::Pinned { ref pool_id } = employee_hub.usage_priority else {
+                unreachable!("guarded by matches! above");
+            };
+            (
+                UsagePriority::Pinned {
+                    pool_id: pool_id.trim().to_string(),
+                },
+                "employee".to_string(),
+            )
         }
         _ => (UsagePriority::Matrix, "global".to_string()),
     };
 
     let (pinned_pool_id, pinned_account_source) = if let Some(pid) = parent_thread
         .as_ref()
-        .and_then(|t| t.pinned_pool_id.as_ref())
-        .filter(|s| !s.trim().is_empty())
+        .and_then(|t| non_empty_trimmed(t.pinned_pool_id.as_deref()))
     {
-        (Some(pid.clone()), "thread".to_string())
+        (Some(pid), "thread".to_string())
     } else if let UsagePriority::Pinned { ref pool_id } = usage_priority {
         (Some(pool_id.clone()), usage_priority_source.clone())
     } else {
@@ -524,23 +590,25 @@ pub fn resolve_delegation_plan(
         .or_else(|| employee_hub.primary_track.clone());
     let param_priority = active_hub
         .as_ref()
-        .map(|h| parse_param_priority(&h.param_priority))
+        .map(|h| ParamPriority::from_str_lossy(&h.param_priority))
         .unwrap_or(employee_hub.param_priority);
 
     let mut overrides_applied = Vec::new();
     let is_read_only = matches!(
         req.role_id.as_str(),
-        "auditor" | "reviewer" | "code_reviewer" | "researcher" | "qa"
+        "auditor" | "reviewer" | "code_reviewer" | "researcher" | "qa" | "qa_auditor"
     ) || slot.is_some_and(|s| s.lock_model);
 
     let (panel_model, panel_effort, panel_pools, preferred_cli) = hub_track
         .as_ref()
         .map(extract_track_model_effort)
         .unwrap_or((None, None, Vec::new(), None));
-    let slot_model = slot.and_then(|s| s.model.clone());
-    let slot_effort = slot.and_then(|s| s.reasoning_effort.clone());
-    let call_model = req.model.clone();
-    let call_effort = req.reasoning_effort.clone();
+    let panel_model = non_empty_trimmed(panel_model.as_deref());
+    let panel_effort = non_empty_trimmed(panel_effort.as_deref());
+    let slot_model = slot.and_then(|s| non_empty_trimmed(s.model.as_deref()));
+    let slot_effort = slot.and_then(|s| non_empty_trimmed(s.reasoning_effort.as_deref()));
+    let call_model = non_empty_trimmed(req.model.as_deref());
+    let call_effort = non_empty_trimmed(req.reasoning_effort.as_deref());
 
     let (selected_model, raw_effort) = if is_read_only {
         overrides_applied.push("read_only_dominance".to_string());
@@ -588,18 +656,18 @@ pub fn resolve_delegation_plan(
 
     let mut preferred_pools = Vec::new();
     let mut fallback_pools = Vec::new();
-    if let Some(ref pool) = req.pool_id {
-        preferred_pools.push(pool.clone());
+    if let Some(pool) = non_empty_trimmed(req.pool_id.as_deref()) {
+        preferred_pools.push(pool);
     }
     if let Some(ref pinned) = pinned_pool_id {
         preferred_pools.push(pinned.clone());
     }
     if let Some(s) = slot {
-        if !s.primary_pool_id.is_empty() {
-            preferred_pools.push(s.primary_pool_id.clone());
+        if !s.primary_pool_id.trim().is_empty() {
+            preferred_pools.push(s.primary_pool_id.trim().to_string());
         }
         fallback_pools.extend(s.fallback_pool_ids.iter().cloned());
-        // Exclusive-group sibling slots sorted by ascending priority.
+        // Exclusive-group sibling slots sorted by descending priority (higher priority first).
         if let Some(ref group) = s.exclusive_group {
             let mut siblings: Vec<&RoleCombinationSlot> = all_slots
                 .iter()
@@ -608,10 +676,10 @@ pub fn resolve_delegation_plan(
                     other.role_id != s.role_id && other.exclusive_group.as_deref() == Some(group)
                 })
                 .collect();
-            siblings.sort_by_key(|other| other.priority);
+            siblings.sort_by_key(|other| std::cmp::Reverse(other.priority));
             for sib in siblings {
-                if !sib.primary_pool_id.is_empty() {
-                    fallback_pools.push(sib.primary_pool_id.clone());
+                if !sib.primary_pool_id.trim().is_empty() {
+                    fallback_pools.push(sib.primary_pool_id.trim().to_string());
                 }
                 fallback_pools.extend(sib.fallback_pool_ids.iter().cloned());
             }
@@ -678,7 +746,17 @@ pub fn resolve_delegation_plan(
         Some(m) if first_ep.models.is_empty() || first_ep.models.iter().any(|item| item == &m) => {
             Some(m)
         }
-        Some(m) if substituted_from.is_some() => first_ep.models.first().cloned().or(Some(m)),
+        Some(m) if substituted_from.is_some() => slot
+            .and_then(|s| {
+                first_ep.models.iter().find(|cand| {
+                    s.preferred_patterns
+                        .iter()
+                        .any(|pat| wildcard_match(pat, cand))
+                })
+            })
+            .cloned()
+            .or_else(|| first_ep.models.first().cloned())
+            .or(Some(m)),
         Some(m) => Some(m),
         None => first_ep.models.first().cloned(),
     };
