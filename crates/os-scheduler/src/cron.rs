@@ -1,18 +1,29 @@
-//! Pure-Rust 5-field UTC cron parser, calendar arithmetic, and next-run evaluator.
-//!
-//! Avoids external date crates by implementing Howard Hinnant's civil-from-days /
-//! days-from-civil integer algorithms directly for `UtcDateTime`.
+//! Five-field UTC cron schedules and proleptic Gregorian calendar conversions.
 
 use std::fmt;
 use std::str::FromStr;
 
+use chrono::{DateTime, Datelike, Month, NaiveDate, NaiveDateTime, Timelike, Utc};
+use croner::Cron;
+use croner::parser::{CronParser, Seconds, Year};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const SECONDS_PER_MINUTE: i64 = 60;
-const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
 const MAX_SEARCH_YEARS: i32 = 40;
+// Gregorian dates and weekdays repeat together every 400 years. Working within
+// one cycle keeps the full public year range within chrono's and croner's limits.
+const CYCLE_YEARS: i64 = 400;
+const CYCLE_DAYS: i64 = 146_097;
+const CYCLE_SECONDS: i64 = CYCLE_DAYS * SECONDS_PER_DAY;
+
+fn cycle_date(days: i64) -> NaiveDate {
+    NaiveDate::from_epoch_days(days.rem_euclid(CYCLE_DAYS) as i32).expect("date in 1970..=2369")
+}
+
+fn cycle_utc(seconds: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(seconds.rem_euclid(CYCLE_SECONDS), 0).expect("time in 1970..=2369")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CronError {
@@ -28,7 +39,7 @@ pub enum CronError {
     InvalidDateTime(String),
 }
 
-/// Pure-Rust UTC date and time representation without external date crates.
+/// UTC date and time with second precision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct UtcDateTime {
     pub year: i32,
@@ -84,28 +95,26 @@ impl UtcDateTime {
         })
     }
 
-    pub fn from_epoch_secs(epoch_secs: i64) -> Self {
-        let days = epoch_secs.div_euclid(SECONDS_PER_DAY);
-        let secs_of_day = epoch_secs.rem_euclid(SECONDS_PER_DAY);
-        let (year, month, day) = civil_from_days(days);
-        let hour = (secs_of_day / SECONDS_PER_HOUR) as u8;
-        let minute = ((secs_of_day % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE) as u8;
-        let second = (secs_of_day % SECONDS_PER_MINUTE) as u8;
+    fn from_cycle(time: DateTime<Utc>, cycles: i64) -> Self {
         Self {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
+            year: (i64::from(time.year()) + cycles * CYCLE_YEARS) as i32,
+            month: time.month() as u8,
+            day: time.day() as u8,
+            hour: time.hour() as u8,
+            minute: time.minute() as u8,
+            second: time.second() as u8,
         }
     }
 
+    pub fn from_epoch_secs(epoch_secs: i64) -> Self {
+        Self::from_cycle(cycle_utc(epoch_secs), epoch_secs.div_euclid(CYCLE_SECONDS))
+    }
+
     pub fn to_epoch_secs(&self) -> i64 {
-        let days = days_from_civil(i64::from(self.year), i64::from(self.month), i64::from(self.day));
+        let days = days_from_civil(self.year.into(), self.month.into(), self.day.into());
         days * SECONDS_PER_DAY
-            + i64::from(self.hour) * SECONDS_PER_HOUR
-            + i64::from(self.minute) * SECONDS_PER_MINUTE
+            + i64::from(self.hour) * 3_600
+            + i64::from(self.minute) * 60
             + i64::from(self.second)
     }
 
@@ -119,9 +128,8 @@ impl UtcDateTime {
 
     /// Day of week in cron convention: `0 = Sunday ..= 6 = Saturday`.
     pub fn weekday(&self) -> u8 {
-        let days = days_from_civil(i64::from(self.year), i64::from(self.month), i64::from(self.day));
-        // 1970-01-01 (days = 0) was Thursday (4).
-        (days + 4).rem_euclid(7) as u8
+        let days = days_from_civil(self.year.into(), self.month.into(), self.day.into());
+        cycle_date(days).weekday().num_days_from_sunday() as u8
     }
 }
 
@@ -136,205 +144,137 @@ impl fmt::Display for UtcDateTime {
 }
 
 pub fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    NaiveDate::from_ymd_opt(year.rem_euclid(400), 2, 29).is_some()
 }
 
 pub fn days_in_month(year: i32, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
+    Month::try_from(month)
+        .ok()
+        .and_then(|month| month.num_days(year.rem_euclid(400)))
+        .unwrap_or(0)
 }
 
 /// Converts days since 1970-01-01 UTC into proleptic Gregorian `(year, month, day)`.
 pub fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u8, u8) {
-    let z = days_since_unix_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
-    (year, m as u8, d as u8)
+    let date = cycle_date(days_since_unix_epoch);
+    let year = i64::from(date.year()) + days_since_unix_epoch.div_euclid(CYCLE_DAYS) * CYCLE_YEARS;
+    (year as i32, date.month() as u8, date.day() as u8)
 }
 
 /// Converts proleptic Gregorian `(year, month, day)` into days since 1970-01-01 UTC.
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let month0 = month - 1;
+    let year = year + month0.div_euclid(12);
+    let first = NaiveDate::from_ymd_opt(
+        year.rem_euclid(CYCLE_YEARS) as i32,
+        month0.rem_euclid(12) as u32 + 1,
+        1,
+    )
+    .expect("valid month in a Gregorian cycle");
+    year.div_euclid(CYCLE_YEARS) * CYCLE_DAYS + i64::from(first.to_epoch_days()) + (day - 1)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CronField {
-    mask: u64,
-    is_wildcard: bool,
-}
+const FIELDS: [(&str, u8); 5] = [
+    ("minute", 59),
+    ("hour", 23),
+    ("day_of_month", 31),
+    ("month", 12),
+    ("day_of_week", 6),
+];
 
-impl CronField {
-    fn matches(&self, value: u8) -> bool {
-        value < 64 && (self.mask & (1_u64 << value)) != 0
-    }
-
-    fn parse(
-        spec: &str,
-        field_name: &'static str,
-        min: u8,
-        max: u8,
-        normalize_sunday: bool,
-    ) -> Result<Self, CronError> {
-        let trimmed = spec.trim();
-        if trimmed.is_empty() {
-            return Err(CronError::InvalidFieldToken {
-                field: field_name,
-                token: spec.to_string(),
-                reason: "empty field".to_string(),
-            });
+/// Translate the scheduler's numeric shorthand to croner's strict range syntax.
+fn croner_field(spec: &str, field: &'static str, last: u8) -> Result<String, CronError> {
+    let invalid = |token: &str, reason: &str| CronError::InvalidFieldToken {
+        field,
+        token: token.to_owned(),
+        reason: reason.to_owned(),
+    };
+    let mut entries = Vec::new();
+    for entry in spec.split(',') {
+        if entry.is_empty() {
+            return Err(invalid(spec, "empty list entry"));
         }
-
-        let is_wildcard = trimmed == "*";
-        let mut mask = 0_u64;
-
-        for part in trimmed.split(',') {
-            if part.is_empty() {
-                return Err(CronError::InvalidFieldToken {
-                    field: field_name,
-                    token: spec.to_string(),
-                    reason: "empty list entry".to_string(),
-                });
-            }
-
-            let (range_part, step) = match part.split_once('/') {
-                Some((lhs, rhs)) => {
-                    if rhs.contains('/') {
-                        return Err(CronError::InvalidFieldToken {
-                            field: field_name,
-                            token: part.to_string(),
-                            reason: "multiple '/' in token".to_string(),
-                        });
-                    }
-                    let step_val: u8 = rhs.parse().map_err(|_| CronError::InvalidFieldToken {
-                        field: field_name,
-                        token: part.to_string(),
-                        reason: "invalid step integer".to_string(),
-                    })?;
-                    if step_val == 0 {
-                        return Err(CronError::InvalidFieldToken {
-                            field: field_name,
-                            token: part.to_string(),
-                            reason: "step must be >= 1".to_string(),
-                        });
-                    }
-                    (lhs, step_val)
-                }
-                None => (part, 1),
-            };
-
-            let (start, end) = if range_part == "*" {
-                (min, if normalize_sunday { 6 } else { max })
-            } else if let Some((lo_str, hi_str)) = range_part.split_once('-') {
-                let lo = parse_bound(lo_str, field_name, min, max)?;
-                let hi = parse_bound(hi_str, field_name, min, max)?;
-                if lo > hi {
-                    return Err(CronError::InvalidFieldToken {
-                        field: field_name,
-                        token: part.to_string(),
-                        reason: format!("range start {lo} > end {hi}"),
-                    });
-                }
-                (lo, hi)
-            } else {
-                let single = parse_bound(range_part, field_name, min, max)?;
-                if step == 1 {
-                    (single, single)
-                } else {
-                    (single, if normalize_sunday { 6 } else { max })
-                }
-            };
-
-            let mut cur = start;
-            while cur <= end {
-                let bit_val = if normalize_sunday && cur == 7 { 0 } else { cur };
-                mask |= 1_u64 << bit_val;
-                match cur.checked_add(step) {
-                    Some(next) => cur = next,
-                    None => break,
-                }
+        // croner also understands names and modifiers. The scheduler accepts
+        // only unsigned byte operands (including Rust's optional leading '+').
+        for operand in entry.split(['-', '/']) {
+            if operand != "*" && operand.parse::<u8>().is_err() {
+                return Err(invalid(operand, "expected non-negative integer"));
             }
         }
-
-        if mask == 0 {
-            return Err(CronError::InvalidFieldToken {
-                field: field_name,
-                token: spec.to_string(),
-                reason: "field matched zero values".to_string(),
-            });
+        let entry = entry.replace('+', "");
+        if let Some((start, step)) = entry.split_once('/')
+            && let Ok(start) = start.parse::<u8>()
+            && let Ok(step) = step.parse::<u8>()
+        {
+            match step {
+                1 => entries.push(start.to_string()),
+                // Sunday 7 is an alias. An implicit weekday range ends at 6.
+                2.. if field == "day_of_week" && start == 7 => continue,
+                _ => entries.push(format!("{start}-{last}/{step}")),
+            }
+        } else if entry == "*" && spec != "*" {
+            // Only a whole-field '*' is unrestricted for DOM/DOW matching.
+            entries.push("*/1".to_owned());
+        } else {
+            entries.push(entry);
         }
-
-        Ok(Self { mask, is_wildcard })
     }
-}
-
-fn parse_bound(raw: &str, field_name: &'static str, min: u8, max: u8) -> Result<u8, CronError> {
-    let val: u8 = raw.parse().map_err(|_| CronError::InvalidFieldToken {
-        field: field_name,
-        token: raw.to_string(),
-        reason: "expected non-negative integer".to_string(),
-    })?;
-    if val < min || val > max {
-        return Err(CronError::InvalidFieldToken {
-            field: field_name,
-            token: raw.to_string(),
-            reason: format!("value {val} out of range {min}..={max}"),
-        });
+    if entries.is_empty() {
+        return Err(invalid(spec, "field matched zero values"));
     }
-    Ok(val)
+    Ok(entries.join(","))
 }
 
 /// Compiled 5-field UTC cron expression (`minute hour day_of_month month day_of_week`).
 ///
-/// Uses standard Vixie cron day semantics: when both `day_of_month` and `day_of_week`
-/// are restricted (non-`*`), a date matches if either field matches; when at least one
-/// is `*`, both must match.
+/// When both day fields are restricted a date matches if either field matches.
+/// A literal `*` in either day field leaves the other as the sole restriction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct CronExpr {
     raw: String,
-    minutes: CronField,
-    hours: CronField,
-    days_of_month: CronField,
-    months: CronField,
-    days_of_week: CronField,
+    cron: Cron,
 }
 
 impl CronExpr {
     pub fn parse(expr: &str) -> Result<Self, CronError> {
-        let parts: Vec<&str> = expr.split_whitespace().collect();
-        if parts.len() != 5 {
-            return Err(CronError::InvalidFieldCount(parts.len()));
+        let fields: Vec<_> = expr.split_whitespace().collect();
+        if fields.len() != FIELDS.len() {
+            return Err(CronError::InvalidFieldCount(fields.len()));
         }
-        let minutes = CronField::parse(parts[0], "minute", 0, 59, false)?;
-        let hours = CronField::parse(parts[1], "hour", 0, 23, false)?;
-        let days_of_month = CronField::parse(parts[2], "day_of_month", 1, 31, false)?;
-        let months = CronField::parse(parts[3], "month", 1, 12, false)?;
-        let days_of_week = CronField::parse(parts[4], "day_of_week", 0, 7, true)?;
-
+        let parser = CronParser::builder()
+            .seconds(Seconds::Disallowed)
+            .year(Year::Disallowed)
+            .dom_and_dow(false)
+            .build();
+        let compiled = fields
+            .iter()
+            .zip(FIELDS)
+            .map(|(spec, (name, last))| croner_field(spec, name, last))
+            .collect::<Result<Vec<_>, _>>()?;
+        let cron = parser.parse(&compiled.join(" ")).map_err(|error| {
+            // croner reports component errors without a field index.
+            let (field, token) = compiled
+                .iter()
+                .enumerate()
+                .find_map(|(index, field)| {
+                    let mut probe = ["*"; 5];
+                    probe[index] = field;
+                    parser
+                        .parse(&probe.join(" "))
+                        .is_err()
+                        .then_some((FIELDS[index].0, fields[index]))
+                })
+                .unwrap_or(("expression", expr));
+            CronError::InvalidFieldToken {
+                field,
+                token: token.to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
         Ok(Self {
-            raw: parts.join(" "),
-            minutes,
-            hours,
-            days_of_month,
-            months,
-            days_of_week,
+            raw: fields.join(" "),
+            cron,
         })
     }
 
@@ -343,115 +283,31 @@ impl CronExpr {
     }
 
     pub fn matches(&self, dt: &UtcDateTime) -> bool {
-        if !self.minutes.matches(dt.minute)
-            || !self.hours.matches(dt.hour)
-            || !self.months.matches(dt.month)
-        {
-            return false;
-        }
-
-        self.matches_day(dt.day, dt.weekday())
+        // Five-field matches cover the whole minute. Use a year with the same
+        // calendar inside croner's supported range, including for BCE dates.
+        let year = 2000 + dt.year.rem_euclid(400);
+        let minute: Option<NaiveDateTime> =
+            NaiveDate::from_ymd_opt(year, dt.month.into(), dt.day.into())
+                .and_then(|date| date.and_hms_opt(dt.hour.into(), dt.minute.into(), 0));
+        minute.is_some_and(|minute| {
+            self.cron
+                .is_time_matching(&minute.and_utc())
+                .unwrap_or(false)
+        })
     }
 
-    fn matches_day(&self, day: u8, weekday: u8) -> bool {
-        let dom_match = self.days_of_month.matches(day);
-        let dow_match = self.days_of_week.matches(weekday);
-        if !self.days_of_month.is_wildcard && !self.days_of_week.is_wildcard {
-            dom_match || dow_match
-        } else {
-            dom_match && dow_match
-        }
-    }
-
-    /// Returns the earliest `UtcDateTime` (with `second = 0`) strictly after `after`
-    /// that matches this cron expression, or `None` if no match exists within 40 years.
+    /// Returns the earliest matching UTC minute strictly after `after`, within 40 years.
     pub fn next_after(&self, after: &UtcDateTime) -> Option<UtcDateTime> {
-        let next_min_epoch = (after.to_epoch_secs().div_euclid(SECONDS_PER_MINUTE) + 1)
-            * SECONDS_PER_MINUTE;
-        let start = UtcDateTime::from_epoch_secs(next_min_epoch);
-        let max_year = start.year.saturating_add(MAX_SEARCH_YEARS);
-
-        let mut year = start.year;
-        let mut month = start.month;
-        let mut day = start.day;
-        let mut hour = start.hour;
-        let mut minute = start.minute;
-
-        while year <= max_year {
-            if !self.months.matches(month) {
-                month += 1;
-                if month > 12 {
-                    month = 1;
-                    year += 1;
-                }
-                day = 1;
-                hour = 0;
-                minute = 0;
-                continue;
-            }
-
-            let dim = days_in_month(year, month);
-            if day > dim {
-                month += 1;
-                if month > 12 {
-                    month = 1;
-                    year += 1;
-                }
-                day = 1;
-                hour = 0;
-                minute = 0;
-                continue;
-            }
-
-            let candidate_day = UtcDateTime {
-                year,
-                month,
-                day,
-                hour: 0,
-                minute: 0,
-                second: 0,
-            };
-            if !self.matches_day(day, candidate_day.weekday()) {
-                day += 1;
-                hour = 0;
-                minute = 0;
-                continue;
-            }
-
-            if !self.hours.matches(hour) {
-                hour += 1;
-                minute = 0;
-                if hour > 23 {
-                    hour = 0;
-                    day += 1;
-                }
-                continue;
-            }
-
-            if !self.minutes.matches(minute) {
-                minute += 1;
-                if minute > 59 {
-                    minute = 0;
-                    hour += 1;
-                    if hour > 23 {
-                        hour = 0;
-                        day += 1;
-                    }
-                }
-                continue;
-            }
-
-            return Some(UtcDateTime {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second: 0,
-            });
-        }
-
-        None
+        let start_secs = (after.to_epoch_secs().div_euclid(60) + 1) * 60;
+        let start = cycle_utc(start_secs);
+        // Bound the wildcard year component so even an impossible date stops
+        // searching at the scheduler's horizon.
+        let mut cron = self.cron.clone();
+        cron.pattern.years.max = (start.year() + MAX_SEARCH_YEARS) as u16;
+        let next = cron.find_next_occurrence(&start, true).ok()?;
+        let cycles = start_secs.div_euclid(CYCLE_SECONDS);
+        (i64::from(next.year()) + cycles * CYCLE_YEARS <= i64::from(i32::MAX))
+            .then(|| UtcDateTime::from_cycle(next, cycles))
     }
 
     pub fn next_after_ms(&self, after_ms: i64) -> Option<i64> {
@@ -491,6 +347,20 @@ impl From<CronExpr> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn five_fields_match_either_restricted_day_for_the_whole_minute() {
+        for (expr, count) in [("0 * * * * *", 6), ("0 * * * * * 2026", 7)] {
+            assert_eq!(
+                CronExpr::parse(expr),
+                Err(CronError::InvalidFieldCount(count))
+            );
+        }
+        let cron = CronExpr::parse("30 8 15 * 1").unwrap();
+        assert!(cron.matches(&UtcDateTime::new(2026, 6, 22, 8, 30, 42).unwrap())); // Monday
+        assert!(cron.matches(&UtcDateTime::new(2026, 7, 15, 8, 30, 59).unwrap())); // Wednesday
+        assert!(!cron.matches(&UtcDateTime::new(2026, 7, 16, 8, 30, 0).unwrap()));
+    }
 
     #[test]
     fn utc_epoch_roundtrip_and_weekdays() {

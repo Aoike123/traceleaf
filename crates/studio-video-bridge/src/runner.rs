@@ -30,7 +30,7 @@ struct Reply {
 struct RunnerChild {
     child: Child,
     #[cfg(unix)]
-    pgid: Option<i32>,
+    pgid: Option<libc::pid_t>,
     #[cfg(windows)]
     job: Option<windows::Job>,
 }
@@ -47,7 +47,7 @@ impl RunnerChild {
         let child = command.kill_on_drop(true).spawn()?;
         let runner = Self {
             #[cfg(unix)]
-            pgid: Some(child.id().expect("freshly spawned child") as i32),
+            pgid: Some(child.id().expect("freshly spawned child") as libc::pid_t),
             child,
             #[cfg(windows)]
             job: Some(job),
@@ -73,15 +73,11 @@ impl RunnerChild {
         }
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take() {
-            unsafe extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
             // The child established this group before exec. Its descendants
             // retain the PGID even if the launcher has already been reaped.
-            if unsafe { kill(-pgid, 9) } == -1 {
+            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == -1 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(3) {
-                    // ESRCH: the group already exited.
+                if error.raw_os_error() != Some(libc::ESRCH) {
                     return Err(error);
                 }
             }
@@ -230,21 +226,18 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_and_drop_kill_the_unix_group_including_the_pipe_holder() {
-        unsafe extern "C" {
-            fn getpgid(pid: i32) -> i32;
-        }
         for explicit in [true, false] {
             let mut command = Command::new("sh");
             command
                 .args(["-c", "sleep 8 & echo $!; wait"])
                 .stdout(Stdio::piped());
             let mut runner = RunnerChild::spawn(&mut command).await.unwrap();
-            let leader = runner.child.id().unwrap() as i32;
+            let leader = runner.child.id().unwrap() as libc::pid_t;
             let mut pipe = BufReader::new(runner.child.stdout.take().unwrap());
             let mut line = String::new();
             pipe.read_line(&mut line).await.unwrap();
-            let descendant: i32 = line.trim().parse().unwrap();
-            assert_eq!(unsafe { getpgid(descendant) }, leader);
+            let descendant: libc::pid_t = line.trim().parse().unwrap();
+            assert_eq!(unsafe { libc::getpgid(descendant) }, leader);
             if explicit {
                 runner.kill_and_wait().await.unwrap();
             }
@@ -368,119 +361,38 @@ pub(super) async fn run(
 
 #[cfg(windows)]
 mod windows {
-    use std::ffi::c_void;
     use std::io;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::mem::offset_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Stdio;
-    use std::ptr::null;
+    use std::ptr::{null, null_mut};
     use tokio::process::{Child, Command};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
-
-    // Win32 JOBOBJECT_EXTENDED_LIMIT_INFORMATION and THREADENTRY32.
-    #[repr(C)]
-    #[derive(Default)]
-    struct BasicLimits {
-        process_time: i64,
-        job_time: i64,
-        flags: u32,
-        min_working_set: usize,
-        max_working_set: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct ExtendedLimits {
-        basic: BasicLimits,
-        io_counters: [u64; 6],
-        memory_limits_and_peaks: [usize; 4],
-    }
-
-    #[repr(C)]
-    struct ProcessListHeader {
-        assigned: u32,
-        listed: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct BasicAccounting {
-        times: [i64; 4],
-        page_faults: u32,
-        total_processes: u32,
-        active_processes: u32,
-        terminated_processes: u32,
-    }
-
-    #[repr(C)]
-    struct ProcessEntry {
-        size: u32,
-        usage: u32,
-        id: u32,
-        heap_id: usize,
-        module_id: u32,
-        threads: u32,
-        parent_id: u32,
-        priority: i32,
-        flags: u32,
-        exe_file: [u16; 260],
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct ThreadEntry {
-        size: u32,
-        usage: u32,
-        id: u32,
-        process_id: u32,
-        base_priority: i32,
-        delta_priority: i32,
-        flags: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn PeekNamedPipe(
-            pipe: RawHandle,
-            buffer: *mut c_void,
-            len: u32,
-            read: *mut u32,
-            available: *mut u32,
-            left: *mut u32,
-        ) -> i32;
-        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
-        fn SetInformationJobObject(
-            job: RawHandle,
-            class: i32,
-            info: *const c_void,
-            len: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
-        fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
-        fn QueryInformationJobObject(
-            job: RawHandle,
-            class: i32,
-            info: *mut c_void,
-            len: u32,
-            returned: *mut u32,
-        ) -> i32;
-        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> RawHandle;
-        fn Process32FirstW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
-        fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
-        fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
-        fn Thread32Next(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
-        fn OpenThread(access: u32, inherit: i32, id: u32) -> RawHandle;
-        fn ResumeThread(thread: RawHandle) -> u32;
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
-        fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
-    }
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_DATA,
+            ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+                JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            },
+            Pipes::PeekNamedPipe,
+            Threading::{
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenProcess, OpenThread, PROCESS_SYNCHRONIZE,
+                ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+            },
+        },
+    };
 
     pub(super) fn available_bytes(pipe: &impl AsRawHandle) -> io::Result<Option<usize>> {
         let mut available = 0;
@@ -489,26 +401,26 @@ mod windows {
         if unsafe {
             PeekNamedPipe(
                 pipe.as_raw_handle(),
-                std::ptr::null_mut(),
+                null_mut(),
                 0,
-                std::ptr::null_mut(),
+                null_mut(),
                 &mut available,
-                std::ptr::null_mut(),
+                null_mut(),
             )
         } != 0
         {
             return Ok(Some(available as usize));
         }
         let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(109 | 232) => Ok(None), // ERROR_BROKEN_PIPE / ERROR_NO_DATA
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA) => Ok(None),
             _ => Err(error),
         }
     }
 
-    // Each handle-creating API above transfers ownership on success.
-    fn owned(handle: RawHandle) -> io::Result<OwnedHandle> {
-        if handle.is_null() || handle as isize == -1 {
+    // Each handle-creating API used here transfers ownership on success.
+    fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             Err(io::Error::last_os_error())
         } else {
             Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
@@ -519,18 +431,16 @@ mod windows {
 
     impl Job {
         pub(super) fn prepare(command: &mut Command) -> io::Result<Self> {
-            const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-            const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
             // An unnamed, non-inheritable job belongs exclusively to this export.
             let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
-            let mut limits = ExtendedLimits::default();
-            limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if unsafe {
                 SetInformationJobObject(
                     job.as_raw_handle(),
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JobObjectExtendedLimitInformation,
                     (&raw const limits).cast(),
-                    size_of::<ExtendedLimits>() as u32,
+                    size_of_val(&limits) as u32,
                 )
             } == 0
             {
@@ -541,8 +451,6 @@ mod windows {
         }
 
         pub(super) fn attach_and_resume(&self, child: &Child) -> io::Result<()> {
-            const TH32CS_SNAPTHREAD: u32 = 4;
-            const THREAD_SUSPEND_RESUME: u32 = 2;
             let pid = child.id().expect("freshly spawned child");
             let process = child.raw_handle().expect("freshly spawned child");
             // The shim cannot launch Node before assignment. Its sole thread is
@@ -551,14 +459,16 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
             let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
-            let mut thread = ThreadEntry {
-                size: size_of::<ThreadEntry>() as u32,
+            let mut thread = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
                 ..Default::default()
             };
             let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut thread) };
             while found != 0 {
-                if thread.process_id == pid {
-                    let handle = owned(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread.id) })?;
+                if thread.th32OwnerProcessID == pid {
+                    let handle = owned(unsafe {
+                        OpenThread(THREAD_SUSPEND_RESUME, 0, thread.th32ThreadID)
+                    })?;
                     if unsafe { ResumeThread(handle.as_raw_handle()) } == u32::MAX {
                         return Err(io::Error::last_os_error());
                     }
@@ -572,42 +482,39 @@ mod windows {
         }
 
         fn member_handles(&self) -> io::Result<Vec<(u32, OwnedHandle)>> {
-            const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
-            const ERROR_MORE_DATA: i32 = 234;
-            const ERROR_INVALID_PARAMETER: i32 = 87;
-            const SYNCHRONIZE: u32 = 0x0010_0000;
-            // JOBOBJECT_BASIC_PROCESS_ID_LIST has an eight-byte header followed
-            // by a variable array of ULONG_PTRs. Word storage aligns both fields.
-            const HEADER_WORDS: usize = size_of::<ProcessListHeader>() / size_of::<usize>();
+            // Word storage aligns the header and its variable-length array of process IDs.
+            const HEADER_WORDS: usize =
+                offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
             let mut buffer = vec![0usize; HEADER_WORDS + 16];
             let count = loop {
                 let ok = unsafe {
                     QueryInformationJobObject(
                         self.0.as_raw_handle(),
-                        JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                        JobObjectBasicProcessIdList,
                         buffer.as_mut_ptr().cast(),
                         size_of_val(buffer.as_slice()) as u32,
-                        std::ptr::null_mut(),
+                        null_mut(),
                     )
                 };
                 if ok == 0 {
                     let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(ERROR_MORE_DATA) {
+                    if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
                         return Err(error);
                     }
                 } else {
-                    let header = unsafe { &*buffer.as_ptr().cast::<ProcessListHeader>() };
-                    if header.assigned as usize <= buffer.len() - HEADER_WORDS {
-                        break header.listed as usize;
+                    let header =
+                        unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+                    if header.NumberOfAssignedProcesses as usize <= buffer.len() - HEADER_WORDS {
+                        break header.NumberOfProcessIdsInList as usize;
                     }
                 }
                 buffer.resize(buffer.len() * 2, 0);
             };
             let mut members = Vec::with_capacity(count);
             for &pid in &buffer[HEADER_WORDS..][..count] {
-                match owned(unsafe { OpenProcess(SYNCHRONIZE, 0, pid as u32) }) {
+                match owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32) }) {
                     Ok(process) => members.push((pid as u32, process)),
-                    Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER) => (),
+                    Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => (),
                     Err(e) => return Err(e),
                 }
             }
@@ -615,21 +522,20 @@ mod windows {
         }
 
         fn active_processes(&self) -> io::Result<u32> {
-            const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
-            let mut info = BasicAccounting::default();
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
             if unsafe {
                 QueryInformationJobObject(
                     self.0.as_raw_handle(),
-                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    JobObjectBasicAccountingInformation,
                     (&raw mut info).cast(),
-                    size_of::<BasicAccounting>() as u32,
-                    std::ptr::null_mut(),
+                    size_of_val(&info) as u32,
+                    null_mut(),
                 )
             } == 0
             {
                 return Err(io::Error::last_os_error());
             }
-            Ok(info.active_processes)
+            Ok(info.ActiveProcesses)
         }
 
         pub(super) async fn wait_for_writers(&self, launcher: u32) -> io::Result<()> {
@@ -640,31 +546,33 @@ mod windows {
             // Pin their handles: a live Node may render for minutes, whereas an
             // orphaned browser holding its stdout is no longer a reply writer.
             let mut members = self.member_handles()?;
-            const TH32CS_SNAPPROCESS: u32 = 2;
             let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
-            // PROCESSENTRY32W has only integer fields; the API requires dwSize on entry.
-            let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
-            entry.size = size_of::<ProcessEntry>() as u32;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
             let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
             let mut writers = Vec::new();
             while found != 0 {
-                if entry.parent_id == launcher
-                    && let Some(i) = members.iter().position(|(id, _)| *id == entry.id)
+                if entry.th32ParentProcessID == launcher
+                    && let Some(i) = members
+                        .iter()
+                        .position(|(id, _)| *id == entry.th32ProcessID)
                 {
                     writers.push(members.swap_remove(i).1);
                 }
                 found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
             }
             let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(18) {
+            if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
                 return Err(error);
-            } // ERROR_NO_MORE_FILES
+            }
             loop {
                 let mut running = false;
                 for writer in &writers {
                     match unsafe { WaitForSingleObject(writer.as_raw_handle(), 0) } {
-                        0 => (),
-                        258 => running = true,
+                        WAIT_OBJECT_0 => (),
+                        WAIT_TIMEOUT => running = true,
                         _ => return Err(io::Error::last_os_error()),
                     }
                 }
@@ -690,8 +598,8 @@ mod windows {
                 match unsafe {
                     WaitForSingleObject(member.as_raw_handle(), remaining.as_millis() as u32)
                 } {
-                    0 => (),
-                    258 => {
+                    WAIT_OBJECT_0 => (),
+                    WAIT_TIMEOUT => {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "waiting for Remotion process tree to exit",
@@ -725,7 +633,7 @@ mod windows {
         fn drop(&mut self) {
             // Enumeration can stall. The job has already been terminated, and
             // the helper must exit before the launcher's PID can be recycled.
-            if unsafe { WaitForSingleObject(self.0.as_raw_handle(), 200) } != 0 {
+            if unsafe { WaitForSingleObject(self.0.as_raw_handle(), 200) } != WAIT_OBJECT_0 {
                 let _ = self.0.kill();
             }
             let _ = self.0.wait();

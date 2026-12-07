@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
+croner.workspace = true
 os-core = { path = "../os-core" }
 os-db = { path = "../os-db" }
 os-governance = { path = "../os-governance" }

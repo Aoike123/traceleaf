@@ -1,6 +1,9 @@
 //! Structured line changes for reviewing a redacted SOP before publication.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use similar::algorithms::{Capture, lcs};
+use similar::{DiffTag, TextDiff};
 
 use super::{SopDiffSummary, SopLineChange, SopLineDiff};
 
@@ -38,175 +41,146 @@ enum DiffOp {
     Insert(usize),
 }
 
-/// Store one LCS growth bit per old line, in reverse order so each bit describes
-/// a suffix. Each machine-word update covers 64 old lines. Rows cost
-/// O(new.len() * ceil(old.len() / 64)) word operations and storage.
-fn append_lcs_ops(old: &[&str], new: &[&str], offset: usize, operations: &mut Vec<DiffOp>) {
-    const BITS: usize = u64::BITS as usize;
-    let masks: Vec<_> = old
-        .rchunks(BITS)
-        .map(|block| {
-            let mut masks = HashMap::new();
-            for (bit, &line) in block.iter().rev().enumerate() {
-                *masks.entry(line).or_insert(0u64) |= 1u64 << bit;
-            }
-            masks
-        })
-        .collect();
-
-    let words = masks.len();
-    let mut state = vec![0u64; words];
-    let mut rows = Vec::with_capacity(new.len() * words);
-    for &line in new.iter().rev() {
-        // Bit-parallel LCS recurrence. Subtraction selects the first match in
-        // each gap between growth bits. Both carry chains cross word boundaries.
-        let (mut carry, mut borrow) = (1u64, false);
-        for (word, masks) in state.iter_mut().zip(&masks) {
-            let candidates = *word | masks.get(line).copied().unwrap_or(0);
-            let shifted = (*word << 1) | carry;
-            carry = *word >> (BITS - 1);
-            let (delta, first_borrow) = candidates.overflowing_sub(shifted);
-            let (delta, second_borrow) = delta.overflowing_sub(u64::from(borrow));
-            borrow = first_borrow || second_borrow;
-            *word = candidates & !delta;
-        }
-        rows.extend_from_slice(&state);
+fn append_op(op: &similar::DiffOp, offset: usize, output: &mut Vec<DiffOp>) {
+    if let similar::DiffOp::Equal { len, .. } = op {
+        output.resize(output.len() + len, DiffOp::Equal);
+    } else {
+        output.extend(op.old_range().map(|i| DiffOp::Delete(offset + i)));
+        output.extend(op.new_range().map(|i| DiffOp::Insert(offset + i)));
     }
-
-    let (mut i, mut j) = (0, 0);
-    while i < old.len() && j < new.len() {
-        if old[i] == new[j] {
-            operations.push(DiffOp::Equal);
-            i += 1;
-            j += 1;
-        } else {
-            let bit = old.len() - 1 - i;
-            let word = rows[(new.len() - 1 - j) * words + bit / BITS];
-            // Deleting wins ties whenever removing old[i] preserves the LCS length.
-            if word & (1u64 << (bit % BITS)) == 0 {
-                operations.push(DiffOp::Delete(offset + i));
-                i += 1;
-            } else {
-                operations.push(DiffOp::Insert(offset + j));
-                j += 1;
-            }
-        }
-    }
-    operations.extend((offset + i..offset + old.len()).map(DiffOp::Delete));
-    operations.extend((offset + j..offset + new.len()).map(DiffOp::Insert));
 }
 
-pub(super) fn diff_line_changes(before: &str, after: &str) -> (Vec<SopLineDiff>, usize) {
-    let old_lines: Vec<&str> = before.lines().collect();
-    let new_lines: Vec<&str> = after.lines().collect();
+// One side is a subsequence of the other. Consume each equal line as soon as
+// possible so a repeated line keeps its earliest eligible line number.
+fn append_subsequence(
+    old: &[&str],
+    new: &[&str],
+    old_start: usize,
+    new_start: usize,
+    ops: &mut Vec<DiffOp>,
+) {
+    let inserting = old.len() < new.len();
+    let (shorter, longer) = if inserting { (old, new) } else { (new, old) };
+    let mut remaining = shorter.iter().peekable();
+    for (index, line) in longer.iter().enumerate() {
+        ops.push(if remaining.next_if_eq(&line).is_some() {
+            DiffOp::Equal
+        } else if inserting {
+            DiffOp::Insert(new_start + index)
+        } else {
+            DiffOp::Delete(old_start + index)
+        });
+    }
+}
 
-    // Equal leading lines are always consumed before the deletion tie-break.
-    let prefix = old_lines
-        .iter()
-        .zip(&new_lines)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let old = &old_lines[prefix..];
-    let new = &new_lines[prefix..];
-    let mut suffix = old
+// Several shortest scripts can align repeated or reordered lines. Use similar's
+// exact, delete-first LCS walk on the differing middle when the alignment matters.
+fn append_lcs_ops(old: &[&str], new: &[&str], offset: usize, operations: &mut Vec<DiffOp>) {
+    let suffix = old
         .iter()
         .rev()
         .zip(new.iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    if suffix > 0 {
-        // A repeated line in the edit could match the common tail earlier. Keep
-        // that tail in the LCS calculation to preserve the exact line numbers.
-        let edited: HashSet<_> = old[..old.len() - suffix]
-            .iter()
-            .chain(&new[..new.len() - suffix])
-            .copied()
-            .collect();
-        if old[old.len() - suffix..]
-            .iter()
-            .any(|line| edited.contains(line))
-        {
-            suffix = 0;
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    let mut trace = Capture::new();
+    lcs::diff_deadline_raw(&mut trace, old, 0..old_end, new, 0..new_end, None).unwrap();
+    let (mut i, mut j) = (0, 0);
+    for op in trace.ops() {
+        if i == old_end || j == new_end {
+            break;
         }
+        append_op(op, offset, operations);
+        (i, j) = (op.old_range().end, op.new_range().end);
     }
-    let old = &old[..old.len() - suffix];
-    let new = &new[..new.len() - suffix];
-    let mut operations = Vec::with_capacity(old.len() + new.len());
-    let old_set: HashSet<_> = old.iter().copied().collect();
-    if !new.iter().any(|line| old_set.contains(line)) {
-        operations.extend((prefix..prefix + old.len()).map(DiffOp::Delete));
-        operations.extend((prefix..prefix + new.len()).map(DiffOp::Insert));
+
+    // The common suffix adds the same length to every LCS in the middle.
+    // Once either cursor reaches it, its remaining lines all occur on the other side.
+    append_subsequence(&old[i..], &new[j..], offset + i, offset + j, operations);
+}
+
+pub(super) fn diff_line_changes(before: &str, after: &str) -> (Vec<SopLineDiff>, usize) {
+    let old: Vec<_> = before.lines().collect();
+    let new: Vec<_> = after.lines().collect();
+    let mut diff = TextDiff::from_lines(before, after);
+    // A lone CR splits a TextDiff line, but is content in an SOP line.
+    if diff.old_len() != old.len() || diff.new_len() != new.len() {
+        diff = TextDiff::from_slices(&old, &new);
+    }
+    let mut deleted = HashSet::new();
+    let mut inserted = HashSet::new();
+    for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
+        deleted.extend(old[op.old_range()].iter().copied());
+        inserted.extend(new[op.new_range()].iter().copied());
+    }
+    let mut operations = Vec::new();
+    if inserted.is_empty() && deleted.is_empty() {
+        return (Vec::new(), old.len());
+    } else if inserted.is_empty() || deleted.is_empty() {
+        append_subsequence(&old, &new, 0, 0, &mut operations);
+    } else if new.iter().any(|line| deleted.contains(line))
+        || old.iter().any(|line| inserted.contains(line))
+    {
+        append_lcs_ops(&old, &new, 0, &mut operations);
     } else {
-        append_lcs_ops(old, new, prefix, &mut operations);
+        for op in diff.ops() {
+            append_op(op, 0, &mut operations);
+        }
     }
 
     let mut changes = Vec::new();
-    let mut unchanged = prefix + suffix;
-    let mut operation_index = 0usize;
-    while operation_index < operations.len() {
-        if matches!(operations[operation_index], DiffOp::Equal) {
-            unchanged += 1;
-            operation_index += 1;
+    let mut unchanged = 0;
+    for hunk in operations.chunk_by(|a, b| (*a == DiffOp::Equal) == (*b == DiffOp::Equal)) {
+        if hunk[0] == DiffOp::Equal {
+            unchanged += hunk.len();
             continue;
         }
-
-        let mut deleted = Vec::new();
-        let mut inserted = Vec::new();
-        while operation_index < operations.len() {
-            match operations[operation_index] {
-                DiffOp::Equal => break,
-                DiffOp::Delete(index) => {
-                    deleted.push(index);
-                    operation_index += 1;
-                }
-                DiffOp::Insert(index) => {
-                    inserted.push(index);
-                    operation_index += 1;
-                }
-            }
-        }
-
-        let paired = deleted.len().min(inserted.len());
-        for pair_index in 0..paired {
-            let old_line = deleted[pair_index];
-            let new_line = inserted[pair_index];
+        let mut deleted = hunk.iter().filter_map(|op| match op {
+            DiffOp::Delete(i) => Some(*i),
+            _ => None,
+        });
+        let mut inserted = hunk.iter().filter_map(|op| match op {
+            DiffOp::Insert(i) => Some(*i),
+            _ => None,
+        });
+        loop {
+            let (old_idx, new_idx) = (deleted.next(), inserted.next());
+            let (change, line_no) = match (old_idx, new_idx) {
+                (Some(_), Some(j)) => (SopLineChange::Modified, j + 1),
+                (Some(i), None) => (SopLineChange::Removed, i + 1),
+                (None, Some(j)) => (SopLineChange::Added, j + 1),
+                (None, None) => break,
+            };
             changes.push(SopLineDiff {
-                line_no: new_line + 1,
-                old_line_no: Some(old_line + 1),
-                new_line_no: Some(new_line + 1),
-                change: SopLineChange::Modified,
-                before: Some(old_lines[old_line].to_string()),
-                after: Some(new_lines[new_line].to_string()),
-            });
-        }
-        for old_line in deleted.iter().skip(paired) {
-            changes.push(SopLineDiff {
-                line_no: *old_line + 1,
-                old_line_no: Some(*old_line + 1),
-                new_line_no: None,
-                change: SopLineChange::Removed,
-                before: Some(old_lines[*old_line].to_string()),
-                after: None,
-            });
-        }
-        for new_line in inserted.iter().skip(paired) {
-            changes.push(SopLineDiff {
-                line_no: *new_line + 1,
-                old_line_no: None,
-                new_line_no: Some(*new_line + 1),
-                change: SopLineChange::Added,
-                before: None,
-                after: Some(new_lines[*new_line].to_string()),
+                line_no,
+                old_line_no: old_idx.map(|i| i + 1),
+                new_line_no: new_idx.map(|j| j + 1),
+                change,
+                before: old_idx.map(|i| old[i].to_owned()),
+                after: new_idx.map(|j| new[j].to_owned()),
             });
         }
     }
-
     (changes, unchanged)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_endings_preserve_sop_content_and_line_numbers() {
+        let (changes, unchanged) =
+            diff_line_changes("head\r\nold\rtext\r\nend", "head\nnew\rtext\nend\n");
+        assert_eq!((changes.len(), unchanged), (1, 2));
+        let change = &changes[0];
+        assert_eq!(
+            (change.change, change.old_line_no, change.new_line_no),
+            (SopLineChange::Modified, Some(2), Some(2))
+        );
+        assert_eq!(change.before.as_deref(), Some("old\rtext"));
+        assert_eq!(change.after.as_deref(), Some("new\rtext"));
+    }
 
     #[test]
     fn duplicate_suffix_keeps_the_earliest_equal_line() {

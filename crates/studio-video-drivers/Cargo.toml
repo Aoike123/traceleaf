@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 os-core = { path = "../os-core" }
 reqwest.workspace = true
 serde.workspace = true

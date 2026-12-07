@@ -3,46 +3,37 @@
 use super::{Result, ToolError, is_link, lstat, native_realpath, no_symlinks, same, unsafe_path};
 use std::fs::{self, File, OpenOptions};
 use std::io;
+#[cfg(windows)]
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::Path;
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetFileInformationByHandle,
+    },
+};
 
 #[cfg(windows)]
 fn metadata_options() -> OpenOptions {
-    use std::os::windows::fs::OpenOptionsExt;
     let mut options = OpenOptions::new();
-    // FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
     options
-        .access_mode(0x80)
-        .custom_flags(0x0200_0000 | 0x0020_0000);
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     options
 }
 
 #[cfg(windows)]
 fn handle_id(file: &File) -> io::Result<(u64, u64)> {
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-    #[repr(C)]
-    struct ByHandleFileInformation {
-        attributes: u32,
-        times: [[u32; 2]; 3],
-        volume: u32,
-        size: [u32; 2],
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(file: RawHandle, info: *mut ByHandleFileInformation) -> i32;
-    }
-    let mut info = MaybeUninit::uninit();
-    // The handle stays open and Win32 initializes the entire structure on success.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+    let handle: HANDLE = file.as_raw_handle();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let info = unsafe { info.assume_init() };
     Ok((
-        info.volume.into(),
-        (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+        info.dwVolumeSerialNumber.into(),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
 }
 
@@ -94,10 +85,7 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -130,11 +118,8 @@ impl<'a> VerifiedDir<'a> {
     pub(crate) fn open(path: &'a Path) -> Result<Self> {
         no_symlinks(path)?;
         #[cfg(windows)]
-        let handle = {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Keep the verified parent from being renamed or made a junction.
-            metadata_options().share_mode(1).open(path)?
-        };
+        // Keep the verified parent from being renamed or made a junction.
+        let handle = metadata_options().share_mode(FILE_SHARE_READ).open(path)?;
         #[cfg(unix)]
         let handle = File::open(path)?;
         if !handle.metadata()?.is_dir() {
