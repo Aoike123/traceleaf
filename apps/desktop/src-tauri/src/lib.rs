@@ -55,7 +55,7 @@ fn forward_events<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState
                         let _ = handle.emit(EVENT_ATTENTION_UPDATED, item);
                     }
                 }
-                Err(e) => eprintln!("Reading attention updates failed: {e}"),
+                Err(e) => app_core.record_background_error("attention_updates", e.to_string()),
             }
             notified.await;
         }
@@ -93,6 +93,12 @@ impl PendingTelemetryScope {
     }
 }
 
+fn lock_slot<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 async fn forward_runtime_events<R: tauri::Runtime>(
     handle: tauri::AppHandle<R>,
     mut events: tokio::sync::broadcast::Receiver<os_runtime::RuntimeEvent>,
@@ -110,10 +116,7 @@ async fn forward_runtime_events<R: tauri::Runtime>(
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let next = slot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take_request();
+            let next = lock_slot(slot).take_request();
             match next {
                 Some(scope) => {
                     let app_core = worker_handle
@@ -147,9 +150,7 @@ async fn forward_runtime_events<R: tauri::Runtime>(
                 };
                 if let Some(thread_id) = thread_id {
                     let (slot, notify, _) = &*pending;
-                    slot.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .record_thread(thread_id);
+                    lock_slot(slot).record_thread(thread_id);
                     notify.notify_one();
                 }
             }
@@ -243,7 +244,10 @@ pub fn run() {
             {
                 let errors = tauri::async_runtime::block_on(state.app.shutdown());
                 for (studio_id, err) in errors {
-                    eprintln!("Shutting down studio `{studio_id}` failed: {err}");
+                    state.app.record_background_error(
+                        &format!("studio_shutdown:{studio_id}"),
+                        err.to_string(),
+                    );
                 }
             }
         });

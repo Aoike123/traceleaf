@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, MutexGuard},
     time::Duration,
 };
 
@@ -44,8 +44,19 @@ fn domain_lease(lease: os_db::ResourceLease) -> ResourceLease {
     }
 }
 
+/// Recover a short-lived synchronization mutex on plain lease tracking data.
+///
+/// Entries are plain `(thread_id, lease_key) -> usize` reference counts or an
+/// optional error reason; recovering the guard ensures `Drop` and concurrent
+/// `release_all_for_thread` remain panic-free even after an unrelated panic.
+fn lock_state<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl StudioLeases {
-    pub fn new(sqlite: Arc<SqliteLeaseManager>, studios: Arc<StudioRegistry>) -> Self {
+    pub(crate) fn new(sqlite: Arc<SqliteLeaseManager>, studios: Arc<StudioRegistry>) -> Self {
         Self {
             sqlite,
             studios,
@@ -282,10 +293,7 @@ impl LeaseManager for StudioLeases {
     async fn release_all_for_thread(&self, holder: &str) -> Result<usize, OsError> {
         let mut held = self.runtime_leases.lock().await;
         let protected_keys: HashSet<String> = {
-            let active = self
-                .active_call_leases
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let active = lock_state(&self.active_call_leases);
             active
                 .iter()
                 .filter(|((owner, _), count)| owner == holder && **count > 0)
@@ -392,7 +400,7 @@ fn increment_active_call_lease(
     active: &StdMutex<HashMap<(String, String), usize>>,
     key: (String, String),
 ) {
-    let mut map = active.lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = lock_state(active);
     *map.entry(key).or_insert(0) += 1;
 }
 
@@ -400,7 +408,7 @@ fn decrement_active_call_lease(
     active: &StdMutex<HashMap<(String, String), usize>>,
     key: &(String, String),
 ) {
-    let mut map = active.lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = lock_state(active);
     if let Some(count) = map.get_mut(key) {
         if *count <= 1 {
             map.remove(key);
@@ -471,7 +479,7 @@ impl Drop for HeldWrites {
 }
 
 impl StudioLeases {
-    pub async fn call_write(
+    pub(crate) async fn call_write(
         &self,
         studio: &dyn StudioPlugin,
         ctx: &StudioSessionCtx,
@@ -512,7 +520,9 @@ impl StudioLeases {
         let lost_flag = heartbeat_lost.clone();
         let leases = held.leases.clone();
         let db = self.db().clone();
-        let interval = Duration::from_millis(self.sqlite.default_heartbeat_interval_ms() as u64);
+        let interval = Duration::from_millis(
+            u64::try_from(self.sqlite.default_heartbeat_interval_ms().max(1)).unwrap_or(1_000),
+        );
         held.heartbeat = Some(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
@@ -522,13 +532,12 @@ impl StudioLeases {
                     match db.renew_lease_async(lease, now, expires).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            *lost_flag.lock().unwrap_or_else(|p| p.into_inner()) =
+                            *lock_state(&lost_flag) =
                                 Some(format!("studio lease {} expired", lease.lease_key));
                             return;
                         }
                         Err(e) => {
-                            *lost_flag.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(e.to_string());
+                            *lock_state(&lost_flag) = Some(e.to_string());
                             return;
                         }
                     }
@@ -540,14 +549,171 @@ impl StudioLeases {
         // heartbeats and release leases before inspecting any heartbeat loss.
         let call_result = studio.call_tool(ctx, call).await;
         let release_result = held.release_async().await;
-        if let Some(reason) = heartbeat_lost
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+        if let Some(reason) = lock_state(&heartbeat_lost).take() {
             return Err(AppError::Conflict(reason));
         }
         release_result?;
         call_result.map_err(AppError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use os_core::time::now_ms;
+    use os_db::OsDb;
+    use os_studio_sdk::{
+        ConcurrencyMode, PrepareWorkspaceReq, StudioContextBlock, StudioManifest, ToolDef,
+        WorkspaceHandle,
+    };
+    use serde_json::{Value, json};
+
+    struct OkWriteStudio;
+
+    #[async_trait]
+    impl StudioPlugin for OkWriteStudio {
+        fn manifest(&self) -> StudioManifest {
+            StudioManifest {
+                id: "block".into(),
+                label: "Block".into(),
+                icon: "code".into(),
+                concurrency_mode: ConcurrencyMode::ResourceLease,
+                cost_unit_label: None,
+            }
+        }
+        async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+            Ok(vec![])
+        }
+        fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+            vec!["protected:poison".into()]
+        }
+        async fn call_tool(
+            &self,
+            _: &StudioSessionCtx,
+            _: ToolCall,
+        ) -> Result<ToolResult, StudioError> {
+            Ok(ToolResult {
+                ok: true,
+                content: vec![],
+                wrote_targets: vec!["protected:poison".into()],
+                workspace_released: false,
+            })
+        }
+        async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+        async fn render_context(
+            &self,
+            _: &StudioSessionCtx,
+        ) -> Result<StudioContextBlock, StudioError> {
+            unreachable!()
+        }
+        async fn verify_edits(
+            &self,
+            _: &StudioSessionCtx,
+            _: &[String],
+        ) -> Result<Vec<String>, StudioError> {
+            Ok(vec![])
+        }
+        async fn prepare_workspace(
+            &self,
+            _: PrepareWorkspaceReq,
+        ) -> Result<WorkspaceHandle, StudioError> {
+            unreachable!()
+        }
+        async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_active_call_leases_mutex_remains_panic_free() {
+        let db = OsDb::open_in_memory().unwrap();
+        let now = now_ms();
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-lease-poison-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workspaces(id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
+                 VALUES ('ws_p', 'block', ?1, 'p', ?2, ?2)",
+                [dir.to_string_lossy().as_ref(), &now.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO threads(id, workspace_id, studio_id, role_id, title, track_json, status, created_at_ms, updated_at_ms)
+                 VALUES ('thr_p', 'ws_p', 'block', 'editor', 't', '{}', 'idle', ?1, ?1)",
+                [&now.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let plugin = Arc::new(OkWriteStudio);
+        let mut registry = StudioRegistry::new();
+        registry.register(plugin.clone());
+        let leases = StudioLeases::new(
+            Arc::new(SqliteLeaseManager::new(db.clone())),
+            Arc::new(registry),
+        );
+
+        // Poison `active_call_leases` via a panicking thread while holding the guard.
+        let poison_target = leases.active_call_leases.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional mutex poison");
+        })
+        .join();
+        assert!(leases.active_call_leases.is_poisoned());
+
+        // Dropping a HeldWrites guard and calling release_all_for_thread and call_write
+        // must remain panic-free after poisoning.
+        let mut held = HeldWrites {
+            db: db.clone(),
+            leases: vec![os_db::ResourceLease {
+                lease_key: "block:ws_p:held".into(),
+                holder_thread: "thr_p".into(),
+                studio_id: "block".into(),
+                acquired_at_ms: now,
+                heartbeat_at_ms: now,
+                expires_at_ms: now + 30_000,
+            }],
+            active_call_leases: leases.active_call_leases.clone(),
+            heartbeat: None,
+        };
+        increment_active_call_lease(
+            &leases.active_call_leases,
+            ("thr_p".into(), "block:ws_p:held".into()),
+        );
+        drop(held.leases.pop());
+        drop(held);
+
+        let removed = leases.release_all_for_thread("thr_p").await.unwrap();
+        assert_eq!(removed, 0);
+
+        let res = leases
+            .call_write(
+                plugin.as_ref(),
+                &StudioSessionCtx {
+                    studio_id: "block".into(),
+                    workspace_id: "ws_p".into(),
+                    root_path: dir.clone(),
+                    thread_id: "thr_p".into(),
+                    role_id: "editor".into(),
+                    focus_json: None,
+                },
+                ToolCall {
+                    call_id: "c1".into(),
+                    name: "write".into(),
+                    arguments: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(res.ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

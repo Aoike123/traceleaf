@@ -4,7 +4,7 @@ use os_governance::{RoleBindingLevel, RoleBindingRequest, RoleOverride};
 use super::playbooks::{override_list, profile_binding, stored_json};
 use crate::{
     MeridianApp,
-    catalog_service::list_role_routes_sync,
+    catalog::list_role_routes_sync,
     dto::{Override, ResolveRoleRequest, ResolvedBinding, ScopeKind},
     error::AppError,
 };

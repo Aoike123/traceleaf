@@ -1,51 +1,72 @@
-use os_db::{AttentionItem as DbAttentionItem, OsDb, rusqlite};
+use os_db::{
+    AttentionItem as DbAttentionItem, OsDb,
+    rusqlite::{self, types::Type},
+};
 use os_governance::{AttentionItem, AttentionKind, resolve_attention_and_apply};
 use serde_json::Value;
 
 use crate::{MeridianApp, error::AppError};
 
-fn parse_attention_kind(raw: &str) -> AttentionKind {
+fn parse_attention_kind(raw: &str) -> Result<AttentionKind, String> {
     match raw {
-        "approval" => AttentionKind::Approval,
-        "ask_user" => AttentionKind::AskUser,
-        "phase_gate" => AttentionKind::PhaseGate,
-        "ambiguous_alert" => AttentionKind::AmbiguousAlert,
-        "merge_conflict" => AttentionKind::MergeConflict,
-        _ => AttentionKind::Approval,
+        "approval" => Ok(AttentionKind::Approval),
+        "ask_user" => Ok(AttentionKind::AskUser),
+        "phase_gate" => Ok(AttentionKind::PhaseGate),
+        "ambiguous_alert" => Ok(AttentionKind::AmbiguousAlert),
+        "merge_conflict" => Ok(AttentionKind::MergeConflict),
+        other => Err(format!("invalid attention_queue.kind: {other}")),
     }
 }
 
+fn sql_conversion_err(
+    row: &rusqlite::Row<'_>,
+    column: &str,
+    err: Box<dyn std::error::Error + Send + Sync>,
+) -> rusqlite::Error {
+    let idx = row.as_ref().column_index(column).unwrap_or(0);
+    rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, err)
+}
+
 pub(super) fn row_to_attention_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttentionItem> {
-    let kind: String = row.get("kind")?;
+    let kind_raw: String = row.get("kind")?;
+    let kind = parse_attention_kind(&kind_raw)
+        .map_err(|msg| sql_conversion_err(row, "kind", msg.into()))?;
     let payload: String = row.get("payload_json")?;
+    let payload_json: Value = serde_json::from_str(&payload)
+        .map_err(|err| sql_conversion_err(row, "payload_json", Box::new(err)))?;
     Ok(AttentionItem {
         id: row.get("id")?,
         studio_id: row.get("studio_id")?,
         workspace_id: row.get("workspace_id")?,
         thread_id: row.get("thread_id")?,
-        kind: parse_attention_kind(&kind),
+        kind,
         priority: row.get("priority")?,
         summary: row.get("summary")?,
-        payload_json: serde_json::from_str(&payload).unwrap_or(Value::Null),
+        payload_json,
         status: row.get("status")?,
         created_at_ms: row.get("created_at_ms")?,
     })
 }
 
-fn db_to_domain_attention(row: DbAttentionItem) -> AttentionItem {
-    let priority = i32::try_from(row.priority).unwrap_or(i32::MAX);
-    AttentionItem {
+fn db_to_domain_attention(row: DbAttentionItem) -> Result<AttentionItem, AppError> {
+    let kind = parse_attention_kind(&row.kind).map_err(AppError::Database)?;
+    let priority = i32::try_from(row.priority).map_err(|_| {
+        AppError::Database(format!("attention priority out of range: {}", row.priority))
+    })?;
+    let payload_json = serde_json::from_str(&row.payload_json)
+        .map_err(|err| AppError::Database(format!("invalid attention payload_json: {err}")))?;
+    Ok(AttentionItem {
         id: row.id,
         studio_id: row.studio_id,
         workspace_id: row.workspace_id,
         thread_id: row.thread_id,
-        kind: parse_attention_kind(&row.kind),
+        kind,
         priority,
         summary: row.summary,
-        payload_json: serde_json::from_str(&row.payload_json).unwrap_or(Value::Null),
+        payload_json,
         status: row.status,
         created_at_ms: row.created_at_ms,
-    }
+    })
 }
 
 pub(super) fn list_attention_queue_sync(
@@ -84,7 +105,7 @@ impl MeridianApp {
         let rows = tokio::task::spawn_blocking(move || db.drain_attention_outbox())
             .await
             .map_err(|e| AppError::Runtime(format!("drain attention outbox failed: {e}")))??;
-        Ok(rows.into_iter().map(db_to_domain_attention).collect())
+        rows.into_iter().map(db_to_domain_attention).collect()
     }
 
     pub async fn resolve_attention_item(

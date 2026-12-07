@@ -1,4 +1,4 @@
-use os_governance::{AttentionItem, RoleBindingLevel, RoleRoute};
+use os_governance::{RoleBindingLevel, RoleRoute};
 pub use os_pool::RoutingStrategy;
 use os_pool::{CliDriverSpec, EndpointKind, PoolEndpoint};
 use os_runtime::{ExecutionTrack, RuntimeEvent};
@@ -407,8 +407,6 @@ pub struct QaReportView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<QaArtifact>,
 }
-
-pub fn _assert_attention_item_used(_: Option<AttentionItem>) {}
 
 pub type CycleDrillView = CycleDrill;
 
