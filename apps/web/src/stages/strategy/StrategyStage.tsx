@@ -4,6 +4,7 @@ import type {
   RoleProfile,
   RoleRoute,
   RoleViewData,
+  StudioId,
   UnifiedMethod,
 } from '../../contracts/os.ts';
 import { GuardrailsPanel } from './GuardrailsPanel.tsx';
@@ -17,7 +18,7 @@ export interface StrategyStageProps {
   onChange: () => void;
   roles: RoleViewData[];
   routes: RoleRoute[];
-  onChangeRoute: (roleId: string, poolId: string) => void | Promise<void>;
+  onChangeRoute: (roleId: string, poolId: string, studioId?: StudioId) => void | Promise<void>;
   poolOptions: string[];
 }
 

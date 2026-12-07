@@ -2,9 +2,8 @@
  * Pure mapper converting pending kernel AttentionItems into CEO approval cards.
  * Exit Gate #5: `ambiguous_alert` cards never expose retry or pool-switching labels.
  */
-import type { AttentionItem } from '../../contracts/os.ts';
+import type { AttentionItem, SpaceId } from '../../contracts/os.ts';
 import { humanizePhase } from '../humanize.ts';
-import type { SpaceId } from '../workspace-fixtures.ts';
 import type { CeoApprovalCard } from './types.ts';
 
 function formatWaitedAge(createdAtMs: number, nowMs: number): string {

@@ -1,19 +1,31 @@
 /**
  * View-model interfaces and identifiers for the calibrated agy-monochrome preview fixtures.
  */
-import type { CodeDiffFile, VideoSceneNode } from '../../contracts/os.ts';
+import type {
+  ApprovalCardFixture,
+  CodeDiffFile,
+  HistoryFixture,
+  HistoryModelRow,
+  HistoryPeriodId,
+  ModelSpeedFixture,
+  OverviewFixture,
+  RightTabId,
+  SpaceId,
+  TokenRowFixture,
+  VideoSceneNode,
+} from '../../contracts/os.ts';
 
-export type SpaceId =
-  | 'ceo'
-  | 'code'
-  | 'video'
-  | 'assets'
-  | 'workshop'
-  | 'strategy'
-  | 'engines'
-  | 'settings';
-
-export type RightTabId = 'assistant' | 'inspector' | 'live' | 'overview' | 'quota' | 'history';
+export type {
+  ApprovalCardFixture,
+  HistoryFixture,
+  HistoryModelRow,
+  HistoryPeriodId,
+  ModelSpeedFixture,
+  OverviewFixture,
+  RightTabId,
+  SpaceId,
+  TokenRowFixture,
+};
 
 /* ------------------------------ Left rail ------------------------------ */
 
@@ -67,18 +79,6 @@ export interface LeftRailFixture {
 
 /* ------------------------------ CEO inbox ------------------------------ */
 
-export interface ApprovalCardFixture {
-  id: string;
-  title: string;
-  waitedLabel: string;
-  department: string;
-  reason: string;
-  command: string;
-  primaryLabel: string;
-  primarySpace: SpaceId;
-  secondaryLabel: string;
-}
-
 export interface BrowserHandoffFixture {
   sessionLabel: string;
   url: string;
@@ -119,51 +119,6 @@ export interface CeoFixture {
 }
 
 /* ------------------------------ Overview ------------------------------ */
-
-export interface TokenRowFixture {
-  id: string;
-  label: string;
-  tokens: number;
-  share: number;
-  color: string;
-  shape: 'dot' | 'square' | 'ring';
-  group: 0 | 1 | 2;
-}
-
-export interface ModelSpeedFixture {
-  id: string;
-  model: string;
-  tokPerSec: number;
-  ttftSec: number;
-  calls: number;
-  outputTokens: number;
-  reasoningTokens: number | null;
-}
-
-export interface OverviewFixture {
-  modelLabel: string;
-  contextWindow: number;
-  usedTokens: number;
-  requestBudget: number;
-  budgetUsedPct: number;
-  callCount: number;
-  streamTokPerSec: number;
-  avgTokPerSec: number;
-  medianTokPerSec: number;
-  endToEndTokPerSec: number;
-  ttftSec: number;
-  cacheHitPct: number;
-  trend: number[];
-  sessionTokens: number;
-  sessionCostUsd: number;
-  weeklyQuotaPct: number;
-  inputTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  cacheReadTokens: number;
-  tokenRows: TokenRowFixture[];
-  modelSpeeds: ModelSpeedFixture[];
-}
 
 /* ------------------------------ Quota ------------------------------ */
 
@@ -253,45 +208,6 @@ export interface QuotaFixture {
 /* ------------------------------ History ------------------------------ */
 
 export type HistoryViewId = 'totals' | 'sessions' | 'list';
-export type HistoryPeriodId = 'today' | '7d' | '30d' | 'all';
-
-export interface HistoryModelRow {
-  id: string;
-  model: string;
-  tokens: number;
-  weeklyQuotaPct: number;
-  costUsd: number;
-  inputPct: number;
-  cachePct: number;
-  outputPct: number;
-  reasoningPct: number;
-}
-
-export interface HistoryFixture {
-  periods: Record<
-    HistoryPeriodId,
-    {
-      tokens: number;
-      conversations: number;
-      inputTokens: number;
-      outputTokens: number;
-      reasoningTokens: number;
-      cacheReadTokens: number;
-      calls: number;
-      costUsd: number;
-      weeklyQuotaPct: number;
-      poolQuota: Array<{ label: string; pct: number }>;
-      activeDays: number;
-    }
-  >;
-  heat: {
-    weekdays: string[];
-    weeks: string[];
-    levels: number[][];
-  };
-  models: HistoryModelRow[];
-  sessionList: Array<{ id: string; title: string; meta: string; tokens: number; costUsd: number }>;
-}
 
 /* ------------------------------ Live ------------------------------ */
 

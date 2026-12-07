@@ -1,8 +1,8 @@
 /**
  * Tauri kernel bootstrap hydration and live event subscriptions
- * (`os://attention-updated`, `os://telemetry-updated`, `os://runtime-event`).
+ * (`os://attention-updated`, `os://telemetry-updated`, `os://runtime-event`, `os://runtime-lagged`).
  * Accumulates live `stream_delta` (reasoning vs output strictly separated) and
- * `tool_call_started` / `tool_call_finished` into active thread message buffers.
+ * `tool_call_started` / `tool_call_finished` idempotently by `(threadId, turnId)`.
  */
 import { useEffect, useRef } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
@@ -13,13 +13,16 @@ import type {
   PoolEndpoint,
   QuotaCycleSnapshot,
   RoleRoute,
+  RoutingStrategy,
   ThreadNode,
   ThreadRecord,
   WorkedStep,
 } from '../contracts/os.ts';
 import {
   fetchBootstrapState,
+  formatBridgeError,
   getTelemetryOverview,
+  listPoolStrategies,
   subscribeKernelEvent,
   type RuntimeBridgeInfo,
   type RuntimeEvent,
@@ -50,6 +53,7 @@ export interface UseTauriKernelSyncParams {
   setMessagesByThread: Dispatch<SetStateAction<Record<string, ThreadTurnMessage[]>>>;
   setEndpoints: Dispatch<SetStateAction<PoolEndpoint[]>>;
   setRoleRoutes: Dispatch<SetStateAction<RoleRoute[]>>;
+  setPoolStrategies: Dispatch<SetStateAction<Record<string, RoutingStrategy>>>;
   setQuotaCycles: Dispatch<SetStateAction<QuotaCycleSnapshot[]>>;
   setResolvedApprovals: Dispatch<SetStateAction<Record<string, string>>>;
   setOperationsRevision: Dispatch<SetStateAction<number>>;
@@ -57,7 +61,9 @@ export interface UseTauriKernelSyncParams {
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }
 
-function toThreadRecord(summary: ThreadSummary): ThreadRecord {
+const TERMINAL_TURN_STATUSES = new Set<ThreadTurnMessage['status']>(['completed', 'failed', 'cancelled']);
+
+export function toThreadRecord(summary: ThreadSummary): ThreadRecord {
   const status: ThreadRecord['status'] =
     summary.status === 'running' ||
     summary.status === 'blocked' ||
@@ -68,7 +74,7 @@ function toThreadRecord(summary: ThreadSummary): ThreadRecord {
   return {
     id: summary.id,
     workspace_id: summary.workspace_id,
-    studio_id: summary.studio_id === 'code' ? 'code' : 'video',
+    studio_id: summary.studio_id,
     parent_thread_id: summary.parent_thread_id,
     role_id: summary.role_id,
     title: summary.title,
@@ -83,25 +89,38 @@ function toThreadRecord(summary: ThreadSummary): ThreadRecord {
   };
 }
 
-function formatTrackLabel(track: ThreadRecord['track']): string {
+export function formatTrackLabel(track: ThreadRecord['track']): string {
   if (track.track === 'external_cli') {
     return `Track B · ${track.backend} (${track.model ?? track.pool_id})`;
   }
   return `Track A · NativeLoop (${track.model})`;
 }
 
-function mutateTurnMessage(
+export function isTerminalTurnStatus(status: ThreadTurnMessage['status'] | undefined): boolean {
+  return status !== undefined && TERMINAL_TURN_STATUSES.has(status);
+}
+
+/**
+ * Idempotently updates or creates the assistant turn entry keyed by `(threadId, turnId)`.
+ * Never allows a non-terminal update (`turn_started`) to revert an already terminal turn.
+ */
+export function reconcileTurnMessage(
   prev: Record<string, ThreadTurnMessage[]>,
   threadId: string,
   turnId: string,
   trackLabel: string | undefined,
   updater: (existing: ThreadTurnMessage) => ThreadTurnMessage,
+  options?: { allowReopenTerminal?: boolean },
 ): Record<string, ThreadTurnMessage[]> {
   const list = prev[threadId] ?? [];
   const idx = list.findIndex((m) => m.turnId === turnId && m.role === 'assistant');
   if (idx >= 0) {
+    const existing = list[idx]!;
+    if (!options?.allowReopenTerminal && isTerminalTurnStatus(existing.status)) {
+      return prev;
+    }
     const nextList = [...list];
-    nextList[idx] = updater(list[idx]!);
+    nextList[idx] = updater(existing);
     return { ...prev, [threadId]: nextList };
   }
   const created = updater({
@@ -121,6 +140,116 @@ function mutateTurnMessage(
   return { ...prev, [threadId]: [...list, created] };
 }
 
+/**
+ * Idempotently reconciles an immediate `sendTurn` IPC acknowledgement against
+ * live runtime events that may have already arrived out of order.
+ */
+export function reconcileTurnAckMessages(
+  prev: Record<string, ThreadTurnMessage[]>,
+  params: {
+    threadId: string;
+    turnId: string;
+    userNodeId: string;
+    userText: string;
+    focusLabel?: string;
+    trackLabel: string;
+    nowMs?: number;
+  },
+): Record<string, ThreadTurnMessage[]> {
+  const now = params.nowMs ?? Date.now();
+  const existing = prev[params.threadId] ?? [];
+  const next = [...existing];
+
+  const hasUserMsg = next.some(
+    (m) =>
+      m.role === 'user' &&
+      (m.nodeId === params.userNodeId ||
+        m.id === params.userNodeId ||
+        (m.turnId !== undefined && m.turnId === params.turnId)),
+  );
+  if (!hasUserMsg) {
+    next.push({
+      id: params.userNodeId,
+      threadId: params.threadId,
+      turnId: params.turnId,
+      nodeId: params.userNodeId,
+      role: 'user',
+      text: params.userText,
+      workedSteps: [],
+      focusLabel: params.focusLabel,
+      trackLabel: params.trackLabel,
+      createdAtMs: now,
+    });
+  }
+
+  const hasAssistant = next.some(
+    (m) => m.role === 'assistant' && m.turnId === params.turnId,
+  );
+  if (!hasAssistant) {
+    next.push({
+      id: `turn_${params.turnId}`,
+      threadId: params.threadId,
+      turnId: params.turnId,
+      nodeId: params.turnId,
+      role: 'assistant',
+      text: '',
+      reasoningText: '',
+      workedSteps: [],
+      trackLabel: params.trackLabel,
+      streaming: true,
+      status: 'streaming',
+      createdAtMs: now + 1,
+    });
+  }
+
+  return { ...prev, [params.threadId]: next };
+}
+
+/**
+ * Merges incoming telemetry snapshots without allowing background threads to overwrite
+ * the active thread's scoped session metrics.
+ */
+export function mergeScopedTelemetryOverview(
+  current: TelemetryOverview | null,
+  incoming: Partial<TelemetryOverview> | null | undefined,
+  activeThreadId: string | null,
+): TelemetryOverview | null {
+  if (
+    !incoming ||
+    typeof incoming !== 'object' ||
+    typeof incoming.total_cost_usd !== 'number' ||
+    typeof incoming.total_output_tokens !== 'number' ||
+    typeof incoming.total_reasoning_tokens !== 'number'
+  ) {
+    return current;
+  }
+
+  const incomingThreadId = incoming.session_thread_id ?? null;
+  if (!activeThreadId || incomingThreadId === activeThreadId) {
+    return incoming as TelemetryOverview;
+  }
+
+  // Different thread: preserve active thread's session breakdown while refreshing company totals.
+  if (!current) return null;
+  return {
+    ...current,
+    llm_call_count: incoming.llm_call_count ?? current.llm_call_count,
+    media_job_count: incoming.media_job_count ?? current.media_job_count,
+    total_input_tokens: incoming.total_input_tokens ?? current.total_input_tokens,
+    total_cache_read_tokens: incoming.total_cache_read_tokens ?? current.total_cache_read_tokens,
+    total_cache_write_tokens: incoming.total_cache_write_tokens ?? current.total_cache_write_tokens,
+    total_output_tokens: incoming.total_output_tokens,
+    total_reasoning_tokens: incoming.total_reasoning_tokens,
+    total_llm_cost_usd: incoming.total_llm_cost_usd ?? current.total_llm_cost_usd,
+    total_media_cost_usd: incoming.total_media_cost_usd ?? current.total_media_cost_usd,
+    total_cost_usd: incoming.total_cost_usd,
+    ambiguous_media_jobs: incoming.ambiguous_media_jobs ?? current.ambiguous_media_jobs,
+    quota_cycles: Array.isArray(incoming.quota_cycles)
+      ? incoming.quota_cycles
+      : current.quota_cycles,
+  };
+}
+
 export function useTauriKernelSync({
   bridge,
   activeThreadId,
@@ -138,6 +267,7 @@ export function useTauriKernelSync({
   setMessagesByThread,
   setEndpoints,
   setRoleRoutes,
+  setPoolStrategies,
   setQuotaCycles,
   setResolvedApprovals,
   setOperationsRevision,
@@ -194,49 +324,55 @@ export function useTauriKernelSync({
 
     let cancelled = false;
 
-    void fetchBootstrapState()
-      .then((boot) => {
-        if (cancelled) return;
-        setTauriTelemetry(boot.telemetry);
-        setTauriThreads(boot.threads);
-        setThreads(boot.threads.map(toThreadRecord));
-        setTauriWorkspaces(boot.workspaces);
-        const initialThreadId =
-          activeThreadIdRef.current ??
-          boot.threads.find((t) => !t.archived)?.id ??
-          boot.threads[0]?.id ??
-          null;
-        if (initialThreadId && !activeThreadIdRef.current) {
-          activeThreadIdRef.current = initialThreadId;
-          setActiveThreadId(initialThreadId);
-        }
-        if (initialThreadId) {
-          void getTelemetryOverview(initialThreadId)
-            .then((scoped) => {
-              if (!cancelled) setTauriTelemetry(scoped);
-            })
-            .catch(() => {});
-        }
-        setEndpoints(boot.pool_endpoints);
-        setRoleRoutes(
-          boot.role_routes.map((r) => ({
-            role_id: r.role_id,
-            studio_id: r.studio_id === 'code' ? 'code' : 'video',
-            primary_pool_id: r.primary_pool_id,
-            fallback_pool_ids: r.fallback_pool_ids,
-          })),
-        );
-        setQuotaCycles(boot.telemetry.quota_cycles);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-          setCeoLog((prev) => [
-            ...prev,
-            `${stamp} · Tauri 初始化拉取失败: ${err instanceof Error ? err.message : String(err)}`,
-          ]);
-        }
-      });
+    const hydrateBootstrap = () =>
+      Promise.all([fetchBootstrapState(), listPoolStrategies().catch(() => ({}))])
+        .then(([boot, strategies]) => {
+          if (cancelled) return;
+          setTauriTelemetry(boot.telemetry);
+          setTauriThreads(boot.threads);
+          setThreads(boot.threads.map(toThreadRecord));
+          setTauriWorkspaces(boot.workspaces);
+          const initialThreadId =
+            activeThreadIdRef.current ??
+            boot.threads.find((t) => !t.archived)?.id ??
+            boot.threads[0]?.id ??
+            null;
+          if (initialThreadId && !activeThreadIdRef.current) {
+            activeThreadIdRef.current = initialThreadId;
+            setActiveThreadId(initialThreadId);
+          }
+          if (initialThreadId) {
+            void getTelemetryOverview(initialThreadId)
+              .then((scoped) => {
+                if (!cancelled) setTauriTelemetry(scoped);
+              })
+              .catch(() => {});
+          }
+          setEndpoints(boot.pool_endpoints);
+          setRoleRoutes(
+            boot.role_routes.map((r) => ({
+              role_id: r.role_id,
+              studio_id: r.studio_id,
+              primary_pool_id: r.primary_pool_id,
+              fallback_pool_ids: r.fallback_pool_ids,
+            })),
+          );
+          if (strategies && typeof strategies === 'object') {
+            setPoolStrategies(strategies as Record<string, RoutingStrategy>);
+          }
+          setQuotaCycles(boot.telemetry.quota_cycles);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+            setCeoLog((prev) => [
+              ...prev,
+              `${stamp} · Tauri 初始化拉取失败: ${formatBridgeError(err)}`,
+            ]);
+          }
+        });
+
+    void hydrateBootstrap();
 
     const unsubAttention = subscribeKernelEvent<AttentionItem | Record<string, unknown> | null>(
       'os://attention-updated',
@@ -262,36 +398,54 @@ export function useTauriKernelSync({
       (payload) => {
         if (cancelled) return;
         const currentThreadId = activeThreadIdRef.current;
-        const hasSessionMetrics =
-          payload &&
-          typeof payload === 'object' &&
-          (payload.session_cost_usd !== undefined ||
-            payload.session_output_tokens !== undefined ||
-            payload.session_llm_call_count !== undefined);
+        const incomingThreadId =
+          payload && typeof payload === 'object' ? (payload.session_thread_id ?? null) : null;
         if (
           payload &&
           typeof payload === 'object' &&
           typeof payload.total_cost_usd === 'number' &&
           typeof payload.total_output_tokens === 'number' &&
-          typeof payload.total_reasoning_tokens === 'number' &&
-          (!currentThreadId || hasSessionMetrics)
+          typeof payload.total_reasoning_tokens === 'number'
         ) {
-          setTauriTelemetry(payload as TelemetryOverview);
+          setTauriTelemetry((prev) => mergeScopedTelemetryOverview(prev, payload, currentThreadId));
           if (Array.isArray(payload.quota_cycles)) {
             setQuotaCycles(payload.quota_cycles);
           }
-        } else {
-          void getTelemetryOverview(currentThreadId)
-            .then((next) => {
-              if (!cancelled) {
-                setTauriTelemetry(next);
-                setQuotaCycles(next.quota_cycles);
-              }
-            })
-            .catch(() => {});
+          if (currentThreadId && incomingThreadId === currentThreadId) {
+            return;
+          }
+          if (!currentThreadId) return;
         }
+        if (currentThreadId && incomingThreadId !== currentThreadId) {
+          return;
+        }
+        void getTelemetryOverview(currentThreadId)
+          .then((next) => {
+            if (!cancelled) {
+              setTauriTelemetry(next);
+              setQuotaCycles(next.quota_cycles);
+            }
+          })
+          .catch(() => {});
       },
     );
+
+    const unsubLagged = subscribeKernelEvent<{ skipped?: number }>('os://runtime-lagged', () => {
+      if (cancelled) return;
+      void hydrateBootstrap();
+      const tid = activeThreadIdRef.current;
+      if (tid) {
+        void fetchThreadHistory(tid)
+          .then((view) => {
+            if (cancelled) return;
+            const { nodes, activeMessages, branchLeaves } = historyViewToTurnMessages(view);
+            setBranchLeavesByThread((prev) => ({ ...prev, [tid]: branchLeaves }));
+            setThreadNodes((prev) => [...prev.filter((n) => n.thread_id !== tid), ...nodes]);
+            setMessagesByThread((prev) => ({ ...prev, [tid]: activeMessages }));
+          })
+          .catch(() => {});
+      }
+    });
 
     const unsubRuntime = subscribeKernelEvent<RuntimeEvent>('os://runtime-event', (evt) => {
       if (cancelled || !evt || typeof evt !== 'object' || typeof evt.type !== 'string') return;
@@ -309,7 +463,7 @@ export function useTauriKernelSync({
         case 'turn_started':
           appendLog(`Turn 已启动 · ${evt.thread_id} (${evt.turn_id})`);
           setMessagesByThread((prev) =>
-            mutateTurnMessage(
+            reconcileTurnMessage(
               prev,
               evt.thread_id,
               evt.turn_id,
@@ -325,7 +479,7 @@ export function useTauriKernelSync({
           setTauriThreads((prev) =>
             prev
               ? prev.map((t) =>
-                  t.id === evt.thread_id
+                  t.id === evt.thread_id && t.status !== 'done' && t.status !== 'error'
                     ? { ...t, status: 'running', updated_at_ms: Date.now() }
                     : t,
                 )
@@ -333,7 +487,7 @@ export function useTauriKernelSync({
           );
           setThreads((prev) =>
             prev.map((t) =>
-              t.id === evt.thread_id
+              t.id === evt.thread_id && t.status !== 'done' && t.status !== 'error'
                 ? { ...t, status: 'running', updated_at_ms: Date.now() }
                 : t,
             ),
@@ -346,7 +500,7 @@ export function useTauriKernelSync({
 
         case 'stream_delta':
           setMessagesByThread((prev) =>
-            mutateTurnMessage(prev, evt.thread_id, evt.turn_id, undefined, (msg) => {
+            reconcileTurnMessage(prev, evt.thread_id, evt.turn_id, undefined, (msg) => {
               if (evt.channel === 'reasoning') {
                 return {
                   ...msg,
@@ -372,7 +526,7 @@ export function useTauriKernelSync({
             detail: evt.args_preview,
           };
           setMessagesByThread((prev) =>
-            mutateTurnMessage(prev, evt.thread_id, evt.turn_id, undefined, (msg) => {
+            reconcileTurnMessage(prev, evt.thread_id, evt.turn_id, undefined, (msg) => {
               const exists = msg.workedSteps.some((s) => s.id === evt.call_id);
               return {
                 ...msg,
@@ -388,7 +542,7 @@ export function useTauriKernelSync({
         case 'tool_call_finished': {
           appendLog(`工具${evt.ok ? '完成' : '失败'} · ${evt.tool} (${evt.duration_ms}ms)`);
           setMessagesByThread((prev) =>
-            mutateTurnMessage(prev, evt.thread_id, evt.turn_id, undefined, (msg) => {
+            reconcileTurnMessage(prev, evt.thread_id, evt.turn_id, undefined, (msg) => {
               const exists = msg.workedSteps.some((s) => s.id === evt.call_id);
               const updatedStep: WorkedStep = {
                 id: evt.call_id,
@@ -469,12 +623,19 @@ export function useTauriKernelSync({
                 ? 'error'
                 : 'idle';
           setMessagesByThread((prev) =>
-            mutateTurnMessage(prev, evt.thread_id, evt.turn_id, undefined, (msg) => ({
-              ...msg,
-              nodeId: evt.node_id || msg.nodeId,
-              streaming: false,
-              status: evt.status,
-            })),
+            reconcileTurnMessage(
+              prev,
+              evt.thread_id,
+              evt.turn_id,
+              undefined,
+              (msg) => ({
+                ...msg,
+                nodeId: evt.node_id || msg.nodeId,
+                streaming: false,
+                status: evt.status,
+              }),
+              { allowReopenTerminal: true },
+            ),
           );
           if (evt.node_id) {
             setBranchLeavesByThread((prev) => {
@@ -513,10 +674,16 @@ export function useTauriKernelSync({
         }
       }
 
-      const refreshThreadId = activeThreadIdRef.current ?? evtThreadId;
+      const activeId = activeThreadIdRef.current;
+      if (activeId && evtThreadId !== activeId) {
+        return;
+      }
+      const refreshThreadId = activeId ?? evtThreadId;
       void getTelemetryOverview(refreshThreadId)
         .then((next) => {
-          if (!cancelled) setTauriTelemetry(next);
+          if (!cancelled) {
+            setTauriTelemetry((prev) => mergeScopedTelemetryOverview(prev, next, activeThreadIdRef.current));
+          }
         })
         .catch(() => {});
     });
@@ -525,6 +692,7 @@ export function useTauriKernelSync({
       cancelled = true;
       unsubAttention();
       unsubTelemetry();
+      unsubLagged();
       unsubRuntime();
     };
   }, [
@@ -538,9 +706,12 @@ export function useTauriKernelSync({
     setTauriRuntimeCalls,
     setTauriContextByThread,
     setThreads,
+    setThreadNodes,
+    setBranchLeavesByThread,
     setMessagesByThread,
     setEndpoints,
     setRoleRoutes,
+    setPoolStrategies,
     setQuotaCycles,
     setResolvedApprovals,
     setOperationsRevision,

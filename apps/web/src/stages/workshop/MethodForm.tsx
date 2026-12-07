@@ -36,7 +36,13 @@ function newStep(): StepDraft {
 }
 
 export function MethodForm({ method, version, busy, onSave, onCancel }: MethodFormProps) {
-  const [scope, setScope] = useState<MethodScope>(method?.scope ?? 'video');
+  const [scope, setScope] = useState<MethodScope>(
+    method?.scope === 'code'
+      ? 'code'
+      : (method?.scope as string | undefined) === 'general'
+        ? 'general'
+        : 'video',
+  );
   const [steps, setSteps] = useState<StepDraft[]>(() =>
     version?.steps.length
       ? version.steps.map((step) => ({ step, outputs: step.expected_outputs.join('，') }))
