@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   type DragEvent,
   type PointerEvent,
@@ -17,9 +18,172 @@ import type {
 import type { DraftLinkLine } from './CanvasEdges.tsx';
 
 export type HandleDir = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w';
+export type CanvasToolMode = 'select' | 'pan';
+
+export const MARQUEE_THRESHOLD_PX = 3;
+export const EDGE_PAN_MARGIN_PX = 44;
+export const EDGE_PAN_MAX_PX_PER_FRAME = 14;
+export const SNAP_SCREEN_PX = 6;
+export const FIT_DURATION_MS = 220;
 
 export function clampZoom(k: number) {
   return Math.max(0.25, Math.min(2, Number(k.toFixed(3))));
+}
+
+/**
+ * Solves cubic-bezier(p1x, p1y, p2x, p2y) y-value for normalized time u in [0, 1].
+ * Default curve matches FEEL_SPEC frozen spatial easing: cubic-bezier(0.16, 1, 0.3, 1).
+ */
+export function evaluateCubicBezier(
+  u: number,
+  p1x = 0.16,
+  p1y = 1,
+  p2x = 0.3,
+  p2y = 1,
+): number {
+  if (u <= 0) return 0;
+  if (u >= 1) return 1;
+  const cx = 3 * p1x;
+  const bx = 3 * (p2x - p1x) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * p1y;
+  const by = 3 * (p2y - p1y) - cy;
+  const ay = 1 - cy - by;
+
+  const sampleX = (t: number) => ((ax * t + bx) * t + cx) * t;
+  const sampleDerivX = (t: number) => (3 * ax * t + 2 * bx) * t + cx;
+  const sampleY = (t: number) => ((ay * t + by) * t + cy) * t;
+
+  let t = u;
+  for (let i = 0; i < 6; i += 1) {
+    const err = sampleX(t) - u;
+    if (Math.abs(err) < 1e-5) break;
+    const dx = sampleDerivX(t);
+    if (Math.abs(dx) < 1e-6) break;
+    t -= err / dx;
+  }
+  t = Math.max(0, Math.min(1, t));
+  return sampleY(t);
+}
+
+export function computeFitViewport(
+  nodes: ReadonlyArray<Pick<CanvasNode, 'x' | 'y' | 'w' | 'h'>>,
+  stageWidth: number,
+  stageHeight: number,
+): VideoCanvasViewport {
+  if (!stageWidth || !stageHeight || !nodes.length) {
+    return { x: 40, y: 40, k: 1 };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + n.w);
+    maxY = Math.max(maxY, n.y + n.h);
+  }
+  const pad = 64;
+  const w = Math.max(200, maxX - minX + pad * 2);
+  const h = Math.max(200, maxY - minY + pad * 2);
+  const k = clampZoom(Math.min(stageWidth / w, stageHeight / h, 1.15));
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  return {
+    k,
+    x: stageWidth / 2 - cx * k,
+    y: stageHeight / 2 - cy * k,
+  };
+}
+
+export function computeEdgeAutoPan(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; right: number; bottom: number },
+  margin = EDGE_PAN_MARGIN_PX,
+  maxStep = EDGE_PAN_MAX_PX_PER_FRAME,
+): { panX: number; panY: number } {
+  let panX = 0;
+  let panY = 0;
+
+  const distLeft = clientX - rect.left;
+  const distRight = rect.right - clientX;
+  const distTop = clientY - rect.top;
+  const distBottom = rect.bottom - clientY;
+
+  if (distLeft < margin) {
+    const ratio = Math.min(1, Math.max(0, (margin - distLeft) / margin));
+    panX = Math.min(maxStep, Math.round(ratio * maxStep));
+  } else if (distRight < margin) {
+    const ratio = Math.min(1, Math.max(0, (margin - distRight) / margin));
+    panX = -Math.min(maxStep, Math.round(ratio * maxStep));
+  }
+
+  if (distTop < margin) {
+    const ratio = Math.min(1, Math.max(0, (margin - distTop) / margin));
+    panY = Math.min(maxStep, Math.round(ratio * maxStep));
+  } else if (distBottom < margin) {
+    const ratio = Math.min(1, Math.max(0, (margin - distBottom) / margin));
+    panY = -Math.min(maxStep, Math.round(ratio * maxStep));
+  }
+
+  return { panX, panY };
+}
+
+export function computeNodeSnap(
+  primaryRect: { x: number; y: number; w: number; h: number },
+  otherNodes: ReadonlyArray<{ x: number; y: number; w: number; h: number }>,
+  zoomK: number,
+  altKey: boolean,
+): { dx: number; dy: number; vGuides: number[]; hGuides: number[] } {
+  if (altKey || otherNodes.length === 0) {
+    return { dx: 0, dy: 0, vGuides: [], hGuides: [] };
+  }
+  const threshold = SNAP_SCREEN_PX / Math.max(0.05, zoomK);
+  const pX = [primaryRect.x, primaryRect.x + primaryRect.w / 2, primaryRect.x + primaryRect.w];
+  const pY = [primaryRect.y, primaryRect.y + primaryRect.h / 2, primaryRect.y + primaryRect.h];
+
+  let bestDx = 0;
+  let bestDistX = threshold;
+  let bestVX: number | null = null;
+
+  let bestDy = 0;
+  let bestDistY = threshold;
+  let bestHY: number | null = null;
+
+  for (const other of otherNodes) {
+    const oX = [other.x, other.x + other.w / 2, other.x + other.w];
+    for (const px of pX) {
+      for (const ox of oX) {
+        const dist = Math.abs(ox - px);
+        if (dist < bestDistX) {
+          bestDistX = dist;
+          bestDx = ox - px;
+          bestVX = ox;
+        }
+      }
+    }
+
+    const oY = [other.y, other.y + other.h / 2, other.y + other.h];
+    for (const py of pY) {
+      for (const oy of oY) {
+        const dist = Math.abs(oy - py);
+        if (dist < bestDistY) {
+          bestDistY = dist;
+          bestDy = oy - py;
+          bestHY = oy;
+        }
+      }
+    }
+  }
+
+  return {
+    dx: bestDx,
+    dy: bestDy,
+    vGuides: bestVX !== null ? [bestVX] : [],
+    hGuides: bestHY !== null ? [bestHY] : [],
+  };
 }
 
 export interface UseCanvasGesturesParams {
@@ -56,12 +220,78 @@ export function useCanvasGestures({
   onStageCleared,
 }: UseCanvasGesturesParams) {
   const [spaceDown, setSpaceDown] = useState(false);
+  const [activeTool, setActiveTool] = useState<CanvasToolMode>('select');
   const [dropActive, setDropActive] = useState(false);
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [guides, setGuides] = useState<{ v: number[]; h: number[] }>({ v: [], h: [] });
   const [draftLink, setDraftLink] = useState<DraftLinkLine | null>(null);
 
   const vp = doc.viewport;
+  const latestVpRef = useRef<VideoCanvasViewport>(vp);
+  const pendingVpRef = useRef<VideoCanvasViewport | null>(null);
+  const vpRafRef = useRef<number | null>(null);
+  const fitRafRef = useRef<number | null>(null);
+  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
+
+  // Sync latestVpRef when external document loads or resets outside an active rAF batch
+  if (pendingVpRef.current === null && fitRafRef.current === null) {
+    latestVpRef.current = vp;
+  }
+
+  const cancelFitAnimation = useCallback(() => {
+    if (fitRafRef.current !== null) {
+      cancelAnimationFrame(fitRafRef.current);
+      fitRafRef.current = null;
+    }
+  }, []);
+
+  const scheduleViewportUpdate = useCallback(
+    (nextVp: VideoCanvasViewport) => {
+      latestVpRef.current = nextVp;
+      pendingVpRef.current = nextVp;
+      if (vpRafRef.current !== null) return;
+      vpRafRef.current = requestAnimationFrame(() => {
+        vpRafRef.current = null;
+        const queued = pendingVpRef.current;
+        pendingVpRef.current = null;
+        if (queued) onViewportChange(queued);
+      });
+    },
+    [onViewportChange],
+  );
+
+  const commitViewportImmediate = useCallback(
+    (nextVp: VideoCanvasViewport) => {
+      if (vpRafRef.current !== null) {
+        cancelAnimationFrame(vpRafRef.current);
+        vpRafRef.current = null;
+      }
+      pendingVpRef.current = null;
+      latestVpRef.current = nextVp;
+      onViewportChange(nextVp);
+    },
+    [onViewportChange],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (vpRafRef.current !== null) cancelAnimationFrame(vpRafRef.current);
+      if (fitRafRef.current !== null) cancelAnimationFrame(fitRafRef.current);
+      activeGestureCleanupRef.current?.();
+    };
+  }, []);
+
+  const cancelActiveGesture = useCallback(() => {
+    activeGestureCleanupRef.current?.();
+    setMarquee(null);
+    setDraftLink(null);
+    setGuides({ v: [], h: [] });
+  }, []);
+
+  const resetTool = useCallback(() => {
+    setSpaceDown(false);
+    setActiveTool('select');
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -80,6 +310,22 @@ export function useCanvasGestures({
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedNodeIds.length > 0) {
         e.preventDefault();
         onDeleteSelected();
+      } else if (
+        selectedNodeIds.length > 0 &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+        (target?.closest?.('.vw-node') || target?.closest?.('.vw-figstage'))
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+        const nextPos: Record<string, { x: number; y: number }> = {};
+        for (const n of doc.nodes) {
+          if (selectedNodeIds.includes(n.id)) {
+            nextPos[n.id] = { x: Math.round(n.x + dx), y: Math.round(n.y + dy) };
+          }
+        }
+        if (Object.keys(nextPos).length > 0) onMoveNodes(nextPos, true);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -91,76 +337,101 @@ export function useCanvasGestures({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [onUndo, onRedo, onDeleteSelected, selectedNodeIds.length]);
+  }, [doc.nodes, onDeleteSelected, onMoveNodes, onRedo, onUndo, selectedNodeIds]);
 
   const clientToWorld = useCallback(
     (clientX: number, clientY: number) => {
       const rect = stageRef.current?.getBoundingClientRect();
+      const curVp = latestVpRef.current;
       if (!rect) return { x: clientX, y: clientY };
       return {
-        x: (clientX - rect.left - vp.x) / vp.k,
-        y: (clientY - rect.top - vp.y) / vp.k,
+        x: (clientX - rect.left - curVp.x) / curVp.k,
+        y: (clientY - rect.top - curVp.y) / curVp.k,
       };
     },
-    [stageRef, vp],
+    [stageRef],
   );
 
   const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
     e.preventDefault();
+    cancelFitAnimation();
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
+    const curVp = latestVpRef.current;
     if (e.ctrlKey || e.metaKey || (Math.abs(e.deltaY) > 0 && e.deltaX === 0 && !e.shiftKey)) {
       const factor = e.deltaY < 0 ? 1.09 : 0.91;
-      const nextK = clampZoom(vp.k * factor);
+      const nextK = clampZoom(curVp.k * factor);
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
-      const worldX = (px - vp.x) / vp.k;
-      const worldY = (py - vp.y) / vp.k;
-      onViewportChange({ k: nextK, x: px - worldX * nextK, y: py - worldY * nextK });
+      const worldX = (px - curVp.x) / curVp.k;
+      const worldY = (py - curVp.y) / curVp.k;
+      scheduleViewportUpdate({ k: nextK, x: px - worldX * nextK, y: py - worldY * nextK });
     } else {
-      onViewportChange({ ...vp, x: vp.x - e.deltaX, y: vp.y - e.deltaY });
+      scheduleViewportUpdate({ ...curVp, x: curVp.x - e.deltaX, y: curVp.y - e.deltaY });
     }
   };
 
   const fitToScreen = useCallback(() => {
+    cancelFitAnimation();
     const el = stageRef.current;
-    if (!el || !doc.nodes.length) {
-      onViewportChange({ x: 40, y: 40, k: 1 });
+    const target = computeFitViewport(
+      doc.nodes,
+      el?.clientWidth ?? 0,
+      el?.clientHeight ?? 0,
+    );
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      commitViewportImmediate(target);
       return;
     }
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const n of doc.nodes) {
-      minX = Math.min(minX, n.x);
-      minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + n.w);
-      maxY = Math.max(maxY, n.y + n.h);
-    }
-    const pad = 64;
-    const w = Math.max(200, maxX - minX + pad * 2);
-    const h = Math.max(200, maxY - minY + pad * 2);
-    const k = clampZoom(Math.min(el.clientWidth / w, el.clientHeight / h, 1.15));
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    onViewportChange({ k, x: el.clientWidth / 2 - cx * k, y: el.clientHeight / 2 - cy * k });
-  }, [doc.nodes, onViewportChange, stageRef]);
+    const start = { ...latestVpRef.current };
+    const startTime = performance.now();
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const u = Math.min(1, elapsed / FIT_DURATION_MS);
+      const eased = evaluateCubicBezier(u);
+      const next: VideoCanvasViewport = {
+        x: start.x + (target.x - start.x) * eased,
+        y: start.y + (target.y - start.y) * eased,
+        k: start.k + (target.k - start.k) * eased,
+      };
+      latestVpRef.current = next;
+      onViewportChange(next);
+      if (u < 1) {
+        fitRafRef.current = requestAnimationFrame(step);
+      } else {
+        fitRafRef.current = null;
+        commitViewportImmediate(target);
+      }
+    };
+    fitRafRef.current = requestAnimationFrame(step);
+  }, [cancelFitAnimation, commitViewportImmediate, doc.nodes, onViewportChange, stageRef]);
 
   const handleStagePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button === 1 || (e.button === 0 && spaceDown)) {
+    cancelFitAnimation();
+    if (e.button === 1 || (e.button === 0 && (spaceDown || activeTool === 'pan'))) {
       e.preventDefault();
       const startX = e.clientX;
       const startY = e.clientY;
-      const origX = vp.x;
-      const origY = vp.y;
+      const origX = latestVpRef.current.x;
+      const origY = latestVpRef.current.y;
+      const origK = latestVpRef.current.k;
       const onMove = (ev: globalThis.PointerEvent) => {
-        onViewportChange({ ...vp, x: origX + (ev.clientX - startX), y: origY + (ev.clientY - startY) });
+        scheduleViewportUpdate({
+          k: origK,
+          x: origX + (ev.clientX - startX),
+          y: origY + (ev.clientY - startY),
+        });
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
       };
+      const onUp = () => cleanup();
+      activeGestureCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       return;
@@ -169,41 +440,98 @@ export function useCanvasGestures({
     if (e.button !== 0) return;
     onStageCleared?.();
     onSelectEdge(null);
-    onSelectNodes([]);
+    const initialSelected = e.shiftKey ? [...selectedNodeIds] : [];
+    if (!e.shiftKey) onSelectNodes([]);
 
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
     const startClientX = e.clientX;
     const startClientY = e.clientY;
+    const startWorld = clientToWorld(startClientX, startClientY);
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+    let autoPanRaf: number | null = null;
+    let marqueeActive = false;
+
+    const updateMarquee = (clientX: number, clientY: number) => {
+      const stageRect = stageRef.current?.getBoundingClientRect() ?? rect;
+      const curVp = latestVpRef.current;
+      const startStageX = startWorld.x * curVp.k + curVp.x;
+      const startStageY = startWorld.y * curVp.k + curVp.y;
+      const curStageX = clientX - stageRect.left;
+      const curStageY = clientY - stageRect.top;
+      const width = Math.abs(curStageX - startStageX);
+      const height = Math.abs(curStageY - startStageY);
+      if (marqueeActive || width >= MARQUEE_THRESHOLD_PX || height >= MARQUEE_THRESHOLD_PX) {
+        marqueeActive = true;
+        setMarquee({
+          x: Math.min(startStageX, curStageX),
+          y: Math.min(startStageY, curStageY),
+          w: width,
+          h: height,
+        });
+      }
+    };
+
+    const tickEdgePan = () => {
+      autoPanRaf = null;
+      const stageRect = stageRef.current?.getBoundingClientRect();
+      if (!stageRect || !marqueeActive) return;
+      const { panX, panY } = computeEdgeAutoPan(lastClientX, lastClientY, stageRect);
+      if (panX !== 0 || panY !== 0) {
+        const curVp = latestVpRef.current;
+        commitViewportImmediate({ ...curVp, x: curVp.x + panX, y: curVp.y + panY });
+        updateMarquee(lastClientX, lastClientY);
+        autoPanRaf = requestAnimationFrame(tickEdgePan);
+      }
+    };
 
     const onMove = (ev: globalThis.PointerEvent) => {
-      const left = Math.min(startClientX, ev.clientX) - rect.left;
-      const top = Math.min(startClientY, ev.clientY) - rect.top;
-      const width = Math.abs(ev.clientX - startClientX);
-      const height = Math.abs(ev.clientY - startClientY);
-      if (width > 6 || height > 6) setMarquee({ x: left, y: top, w: width, h: height });
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      updateMarquee(ev.clientX, ev.clientY);
+      if (marqueeActive && autoPanRaf === null) {
+        const stageRect = stageRef.current?.getBoundingClientRect();
+        if (stageRect) {
+          const { panX, panY } = computeEdgeAutoPan(ev.clientX, ev.clientY, stageRect);
+          if (panX !== 0 || panY !== 0) autoPanRaf = requestAnimationFrame(tickEdgePan);
+        }
+      }
     };
-    const onUp = (ev: globalThis.PointerEvent) => {
+
+    const cleanup = () => {
+      if (autoPanRaf !== null) cancelAnimationFrame(autoPanRaf);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
-      const width = Math.abs(ev.clientX - startClientX);
-      const height = Math.abs(ev.clientY - startClientY);
-      if (width > 6 || height > 6) {
-        const w1 = clientToWorld(Math.min(startClientX, ev.clientX), Math.min(startClientY, ev.clientY));
-        const w2 = clientToWorld(Math.max(startClientX, ev.clientX), Math.max(startClientY, ev.clientY));
+      if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
+    };
+
+    const onUp = (ev: globalThis.PointerEvent) => {
+      cleanup();
+      if (marqueeActive) {
+        const endWorld = clientToWorld(ev.clientX, ev.clientY);
+        const w1 = { x: Math.min(startWorld.x, endWorld.x), y: Math.min(startWorld.y, endWorld.y) };
+        const w2 = { x: Math.max(startWorld.x, endWorld.x), y: Math.max(startWorld.y, endWorld.y) };
         const hitIds = doc.nodes
           .filter((n) => n.x + n.w >= w1.x && n.x <= w2.x && n.y + n.h >= w1.y && n.y <= w2.y)
           .map((n) => n.id);
-        onSelectNodes(hitIds);
+        onSelectNodes(
+          ev.shiftKey || initialSelected.length > 0
+            ? Array.from(new Set([...initialSelected, ...hitIds]))
+            : hitIds,
+        );
       }
       setMarquee(null);
     };
+
+    activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
 
   const handleNodePointerDown = (e: PointerEvent<HTMLDivElement>, node: CanvasNode) => {
-    if (e.button !== 0 || spaceDown) return;
+    cancelFitAnimation();
+    if (e.button !== 0 || spaceDown || activeTool === 'pan') return;
     e.stopPropagation();
 
     const activeIds = selectedNodeIds.includes(node.id)
@@ -222,32 +550,30 @@ export function useCanvasGestures({
     const otherNodes = doc.nodes.filter((n) => !activeIds.includes(n.id));
     let moved = false;
     let firstMoveRecorded = false;
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+    let lastAltKey = e.altKey;
+    let autoPanRaf: number | null = null;
 
-    const onMove = (ev: globalThis.PointerEvent) => {
-      const cur = clientToWorld(ev.clientX, ev.clientY);
+    const applyMove = (clientX: number, clientY: number, altKey: boolean) => {
+      const cur = clientToWorld(clientX, clientY);
       let dx = cur.x - startWorld.x;
       let dy = cur.y - startWorld.y;
       if (Math.abs(dx) < 2 && Math.abs(dy) < 2 && !moved) return;
       moved = true;
 
-      const vGuides: number[] = [];
-      const hGuides: number[] = [];
       const primaryOrig = origins.get(node.id);
       if (primaryOrig) {
-        const px = primaryOrig.x + dx;
-        const py = primaryOrig.y + dy;
-        for (const other of otherNodes) {
-          if (Math.abs(px - other.x) < 6) {
-            dx = other.x - primaryOrig.x;
-            vGuides.push(other.x);
-          }
-          if (Math.abs(py - other.y) < 6) {
-            dy = other.y - primaryOrig.y;
-            hGuides.push(other.y);
-          }
-        }
+        const snap = computeNodeSnap(
+          { x: primaryOrig.x + dx, y: primaryOrig.y + dy, w: node.w, h: node.h },
+          otherNodes,
+          latestVpRef.current.k,
+          altKey,
+        );
+        dx += snap.dx;
+        dy += snap.dy;
+        setGuides({ v: snap.vGuides, h: snap.hGuides });
       }
-      setGuides({ v: vGuides, h: hGuides });
       const nextPos: Record<string, { x: number; y: number }> = {};
       for (const [id, orig] of origins.entries()) {
         nextPos[id] = { x: Math.round(orig.x + dx), y: Math.round(orig.y + dy) };
@@ -256,16 +582,49 @@ export function useCanvasGestures({
       firstMoveRecorded = true;
     };
 
-    const onUp = () => {
+    const tickEdgePan = () => {
+      autoPanRaf = null;
+      const stageRect = stageRef.current?.getBoundingClientRect();
+      if (!stageRect || !moved) return;
+      const { panX, panY } = computeEdgeAutoPan(lastClientX, lastClientY, stageRect);
+      if (panX !== 0 || panY !== 0) {
+        const curVp = latestVpRef.current;
+        commitViewportImmediate({ ...curVp, x: curVp.x + panX, y: curVp.y + panY });
+        applyMove(lastClientX, lastClientY, lastAltKey);
+        autoPanRaf = requestAnimationFrame(tickEdgePan);
+      }
+    };
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      lastAltKey = ev.altKey;
+      applyMove(ev.clientX, ev.clientY, ev.altKey);
+      if (moved && autoPanRaf === null) {
+        const stageRect = stageRef.current?.getBoundingClientRect();
+        if (stageRect) {
+          const { panX, panY } = computeEdgeAutoPan(ev.clientX, ev.clientY, stageRect);
+          if (panX !== 0 || panY !== 0) autoPanRaf = requestAnimationFrame(tickEdgePan);
+        }
+      }
+    };
+
+    const cleanup = () => {
+      if (autoPanRaf !== null) cancelAnimationFrame(autoPanRaf);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       setGuides({ v: [], h: [] });
+      if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
     };
+
+    const onUp = () => cleanup();
+    activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
 
   const handleResizeDown = (e: PointerEvent<HTMLDivElement>, node: CanvasNode, dir: HandleDir) => {
+    cancelFitAnimation();
     e.stopPropagation();
     e.preventDefault();
     const start = clientToWorld(e.clientX, e.clientY);
@@ -292,24 +651,65 @@ export function useCanvasGestures({
       onResizeNode(node.id, { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) }, !recorded);
       recorded = true;
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
     };
+    const onUp = () => cleanup();
+    activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
 
   const handlePortDown = (e: PointerEvent<HTMLButtonElement>, fromNode: CanvasNode) => {
+    cancelFitAnimation();
     e.stopPropagation();
     e.preventDefault();
-    const onMove = (ev: globalThis.PointerEvent) => {
-      const w = clientToWorld(ev.clientX, ev.clientY);
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+    let autoPanRaf: number | null = null;
+
+    const updateDraft = (clientX: number, clientY: number) => {
+      const w = clientToWorld(clientX, clientY);
       setDraftLink({ fromNodeId: fromNode.id, toX: w.x, toY: w.y });
     };
-    const onUp = (ev: globalThis.PointerEvent) => {
+
+    const tickEdgePan = () => {
+      autoPanRaf = null;
+      const stageRect = stageRef.current?.getBoundingClientRect();
+      if (!stageRect) return;
+      const { panX, panY } = computeEdgeAutoPan(lastClientX, lastClientY, stageRect);
+      if (panX !== 0 || panY !== 0) {
+        const curVp = latestVpRef.current;
+        commitViewportImmediate({ ...curVp, x: curVp.x + panX, y: curVp.y + panY });
+        updateDraft(lastClientX, lastClientY);
+        autoPanRaf = requestAnimationFrame(tickEdgePan);
+      }
+    };
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      updateDraft(ev.clientX, ev.clientY);
+      if (autoPanRaf === null) {
+        const stageRect = stageRef.current?.getBoundingClientRect();
+        if (stageRect) {
+          const { panX, panY } = computeEdgeAutoPan(ev.clientX, ev.clientY, stageRect);
+          if (panX !== 0 || panY !== 0) autoPanRaf = requestAnimationFrame(tickEdgePan);
+        }
+      }
+    };
+
+    const cleanup = () => {
+      if (autoPanRaf !== null) cancelAnimationFrame(autoPanRaf);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
+    };
+
+    const onUp = (ev: globalThis.PointerEvent) => {
+      cleanup();
       const w = clientToWorld(ev.clientX, ev.clientY);
       const hit = doc.nodes.find(
         (n) => n.id !== fromNode.id && w.x >= n.x && w.x <= n.x + n.w && w.y >= n.y && w.y <= n.y + n.h,
@@ -317,6 +717,8 @@ export function useCanvasGestures({
       if (hit) onAddEdge(fromNode.id, hit.id, 'derive');
       setDraftLink(null);
     };
+
+    activeGestureCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
@@ -337,6 +739,10 @@ export function useCanvasGestures({
 
   return {
     spaceDown,
+    activeTool,
+    setActiveTool,
+    cancelActiveGesture,
+    resetTool,
     dropActive,
     setDropActive,
     marquee,

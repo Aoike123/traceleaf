@@ -58,6 +58,7 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: auto;
   scrollbar-gutter: stable;
   padding: 12px 20px 16px;
 }
@@ -255,16 +256,20 @@
   object-fit: contain;
   display: block;
 }
+.browser-frame-box {
+  position: relative;
+  container-type: size;
+}
 .browser-live-cursor {
   position: absolute;
+  left: 0;
+  top: 0;
   pointer-events: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  transform: translate(-3px, -3px);
-  transition:
-    left var(--dur-out) var(--ease),
-    top var(--dur-out) var(--ease);
+  will-change: transform;
+  transition: transform var(--dur-out) var(--ease);
 }
 .browser-cursor-pill {
   padding: 2px 8px;
@@ -294,6 +299,15 @@
   pointer-events: none;
   transform: translate(-50%, -50%);
   animation: inline-browser-click 0.6s ease-out forwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  .browser-live-cursor {
+    transition: none;
+  }
+  .browser-click-ripple {
+    animation: none;
+    opacity: 0;
+  }
 }
 
 /* ---------- AssetHub Stage (16:10 Darkroom Contact Sheet + Detail Drawer) ---------- */

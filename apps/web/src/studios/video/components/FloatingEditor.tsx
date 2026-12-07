@@ -1,5 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { PointerEvent, ReactNode } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import { CloseIcon } from '../../../shell/Icons.tsx';
 
 interface Frame {
@@ -37,6 +41,12 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
   const panel = useRef<HTMLElement>(null);
   const gesture = useRef<{ mode: 'move' | 'resize'; frame: Frame; x: number; y: number } | null>(null);
   const titleId = useId();
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  useEscapeLayer(1, true, () => {
+    if (!busy) onClose();
+    return true;
+  });
 
   useEffect(() => {
     const host = panel.current?.parentElement;
@@ -54,6 +64,7 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
   }, []);
 
   useEffect(() => {
+    if (hasShellNav) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
@@ -62,7 +73,7 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
     };
     window.addEventListener('keydown', escape, true);
     return () => window.removeEventListener('keydown', escape, true);
-  }, [busy, onClose]);
+  }, [busy, hasShellNav, onClose]);
 
   function start(event: PointerEvent<HTMLElement>, mode: 'move' | 'resize') {
     if (!frame || !event.isPrimary || event.button !== 0 || (event.target as Element).closest('button')) return;

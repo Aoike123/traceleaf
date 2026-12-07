@@ -4,6 +4,10 @@
  * Renders the optical cue strip, workspace drawer, canvas and director stage.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../app/contexts/ShellNavigationContext.tsx';
 import type { StudioSessionCtx } from '../../contracts/os.ts';
 import type {
   CanvasNode,
@@ -79,14 +83,32 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     onClearPendingInspectorPatch,
   });
 
-  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  const shellNav = useOptionalShellNavigation();
+  const [localDrawerCollapsed, setLocalDrawerCollapsed] = useState(false);
+  const drawerCollapsed = shellNav ? shellNav.videoDrawerCollapsed : localDrawerCollapsed;
+  const setDrawerCollapsed = shellNav ? shellNav.setVideoDrawerCollapsed : setLocalDrawerCollapsed;
   const [playheadSec, setPlayheadSec] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
   const [voiceModalPath, setVoiceModalPath] = useState<string | null>(null);
   const [docModalNode, setDocModalNode] = useState<CanvasNode | null>(null);
   const documentEditor = useRef<NodeDocumentEditorHandle>(null);
 
+  const hasSelection =
+    ws.selectedNodeIds.length > 0 ||
+    Boolean(ws.selectedEdgeId) ||
+    Boolean(ws.selectedLayerId) ||
+    Boolean(focusedSelection);
+
+  useEscapeLayer(5, hasSelection && !exportOpen && !voiceModalPath && !docModalNode, () => {
+    ws.selectNodes([]);
+    ws.setSelectedEdgeId(null);
+    ws.selectLayer(null);
+    if (focusedSelection) onFocusSelection(null);
+    return true;
+  });
+
   useEffect(() => {
+    if (shellNav) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
       const target = e.target instanceof Element ? e.target : null;
@@ -96,19 +118,21 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
         (e.code === 'Backslash' || e.key === '|' || e.key === '\\') && !typing
       ) {
         e.preventDefault();
-        setDrawerCollapsed((collapsed) => !collapsed);
+        setLocalDrawerCollapsed((collapsed) => !collapsed);
         return;
       }
       if (e.key !== 'Escape') return;
       if (exportOpen || typing) return;
-      if (ws.selectedNodeIds.length > 0 || ws.selectedLayerId || focusedSelection) {
+      if (hasSelection) {
         ws.selectNodes([]);
+        ws.setSelectedEdgeId(null);
         ws.selectLayer(null);
+        if (focusedSelection) onFocusSelection(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [exportOpen, ws, focusedSelection]);
+  }, [shellNav, exportOpen, hasSelection, ws, focusedSelection, onFocusSelection]);
 
   const rootCompPath = ws.canvas?.rootComposition || 'main.composition.json';
   const rootCompDoc = ws.compositions[rootCompPath] ?? null;

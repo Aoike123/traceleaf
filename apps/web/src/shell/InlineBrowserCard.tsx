@@ -92,7 +92,10 @@ function BrowserFrame({ session }: { session: BrowserSessionSnapshot }) {
   return (
     <div className="browser-viewport" aria-busy={session.loading}>
       {session.frame_data_url ? (
-        <div style={{ position: 'relative', width: `min(100%, min(42vh, 360px) * ${ratio})`, aspectRatio: ratio }}>
+        <div
+          className="browser-frame-box"
+          style={{ width: `min(100%, min(42vh, 360px) * ${ratio})`, aspectRatio: ratio }}
+        >
           <img
             className="browser-live-frame"
             src={session.frame_data_url}
@@ -102,7 +105,9 @@ function BrowserFrame({ session }: { session: BrowserSessionSnapshot }) {
             <div
               className="browser-live-cursor"
               aria-hidden="true"
-              style={{ left: `${Math.min(1, Math.max(0, cursorLeft)) * 100}%`, top: `${Math.min(1, Math.max(0, cursorTop)) * 100}%` }}
+              style={{
+                transform: `translate3d(calc(${(Math.min(1, Math.max(0, cursorLeft)) * 100).toFixed(3)}cqw - 3px), calc(${(Math.min(1, Math.max(0, cursorTop)) * 100).toFixed(3)}cqh - 3px), 0)`,
+              }}
             >
               {cursor.action === 'click' && (
                 <span

@@ -3,6 +3,10 @@
  * and keyboard Escape / outside-click dismissal.
  */
 import { useEffect, useId, useRef, useState } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../app/contexts/ShellNavigationContext.tsx';
 import { ChevronIcon } from './Icons.tsx';
 
 export interface DarkroomSelectOption {
@@ -37,6 +41,13 @@ export function DarkroomSelect({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listId = useId();
   const active = options.find((opt) => opt.value === value);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  useEscapeLayer(2, open, () => {
+    setOpen(false);
+    btnRef.current?.focus();
+    return true;
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -51,7 +62,8 @@ export function DarkroomSelect({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (!hasShellNav && e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
         btnRef.current?.focus();
@@ -64,13 +76,20 @@ export function DarkroomSelect({
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, options, value]);
+  }, [hasShellNav, open, options, value]);
 
   const moveFocus = (nextIdx: number) => {
     if (options.length === 0) return;
     const clamped = (nextIdx + options.length) % options.length;
     setFocusIdx(clamped);
     optionRefs.current[clamped]?.focus();
+  };
+
+  const commitOption = (opt: DarkroomSelectOption | undefined) => {
+    if (!opt) return;
+    onChange(opt.value);
+    setOpen(false);
+    btnRef.current?.focus();
   };
 
   return (
@@ -86,7 +105,7 @@ export function DarkroomSelect({
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e) => {
-          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
             e.preventDefault();
             setOpen(true);
           }
@@ -114,6 +133,16 @@ export function DarkroomSelect({
             } else if (e.key === 'End') {
               e.preventDefault();
               moveFocus(options.length - 1);
+            } else if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              commitOption(options[focusIdx]);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              setOpen(false);
+              btnRef.current?.focus();
+            } else if (e.key === 'Tab') {
+              setOpen(false);
             }
           }}
         >
@@ -125,14 +154,11 @@ export function DarkroomSelect({
               }}
               type="button"
               role="option"
+              tabIndex={idx === focusIdx ? 0 : -1}
               className="dk-select-opt"
               aria-selected={opt.value === value}
               title={opt.hint}
-              onClick={() => {
-                onChange(opt.value);
-                setOpen(false);
-                btnRef.current?.focus();
-              }}
+              onClick={() => commitOption(opt)}
             >
               {opt.label}
             </button>

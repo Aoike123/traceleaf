@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useEscapeLayer } from '../../app/contexts/ShellNavigationContext.tsx';
 import type { VideoRightSheetKind } from '../../app/contexts/VideoWorkspaceContext.tsx';
 import type { UnifiedMethod } from '../../contracts/os.ts';
 import { DarkroomSelect } from '../DarkroomSelect.tsx';
@@ -29,6 +30,11 @@ export function RightSheetContainer({
   renderExportSheet,
   onOpenWorkshop,
 }: RightSheetContainerProps) {
+  useEscapeLayer(2, Boolean(activeSheet), () => {
+    onClose();
+    return true;
+  });
+
   if (!activeSheet) return null;
 
   const title =

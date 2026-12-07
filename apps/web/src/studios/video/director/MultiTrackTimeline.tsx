@@ -13,6 +13,10 @@ import {
   type DragEvent,
   type PointerEvent,
 } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import type {
   CompositionDocument,
   CompositionLayer,
@@ -22,6 +26,12 @@ import type {
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 
 const RULER_LEAD_IN = 12;
+export const TIMELINE_MIN_HEIGHT_PX = 150;
+export const TIMELINE_MAX_HEIGHT_PX = 640;
+
+export function clampTimelineHeight(heightPx: number): number {
+  return Math.max(TIMELINE_MIN_HEIGHT_PX, Math.min(TIMELINE_MAX_HEIGHT_PX, Math.round(heightPx)));
+}
 
 export interface MultiTrackTimelineProps {
   doc: CompositionDocument;
@@ -66,18 +76,37 @@ export function MultiTrackTimeline({
     layer?: CompositionLayer;
     track?: CompositionTrack;
   } | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+  const scrubRafRef = useRef<number | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragRef = useRef<(() => void) | null>(null);
+
+  useEscapeLayer(2, Boolean(tlMenu), () => {
+    setTlMenu(null);
+    return true;
+  });
+
+  useEffect(() => {
+    return () => {
+      if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!tlMenu) return;
     const close = () => setTlMenu(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setTlMenu(null); };
+    const onKey = (e: KeyboardEvent) => {
+      if (!hasShellNav && e.key === 'Escape') setTlMenu(null);
+    };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [tlMenu]);
+  }, [hasShellNav, tlMenu]);
   const tracksScrollRef = useRef<HTMLDivElement | null>(null);
 
   const sortedTracks = useMemo(
@@ -103,37 +132,73 @@ export function MultiTrackTimeline({
   );
   const selectedSource = selectedLayer?.source ? doc.sources[selectedLayer.source] : undefined;
 
-  /* Split divider resize (164px - 640px) */
+  /* Split divider resize (150px - 640px) */
   const handleSplitDown = (e: PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const startY = e.clientY;
     const origH = heightPx;
     const onMove = (ev: globalThis.PointerEvent) => {
-      const next = Math.max(164, Math.min(640, origH - (ev.clientY - startY)));
-      onResizeHeight(next);
+      const next = clampTimelineHeight(origH - (ev.clientY - startY));
+      pendingDragRef.current = () => onResizeHeight(next);
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          pendingDragRef.current?.();
+          pendingDragRef.current = null;
+        });
+      }
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      pendingDragRef.current?.();
+      pendingDragRef.current = null;
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
 
-  /* Ruler click/drag scrub */
+  /* Ruler click/drag scrub (rAF-batched) */
   const handleRulerDown = (e: PointerEvent<HTMLDivElement>) => {
-    const scrub = (clientX: number) => {
+    const computeSec = (clientX: number) => {
       const el = tracksScrollRef.current;
-      if (!el) return;
+      if (!el) return null;
       const rect = el.getBoundingClientRect();
       const x = clientX - rect.left + el.scrollLeft - RULER_LEAD_IN;
-      onSeek(Math.max(0, Math.min(doc.duration, x / pxPerSec)));
+      return Math.max(0, Math.min(doc.duration, x / pxPerSec));
     };
-    scrub(e.clientX);
-    const onMove = (ev: globalThis.PointerEvent) => scrub(ev.clientX);
+    const initialSec = computeSec(e.clientX);
+    if (initialSec !== null) onSeek(initialSec);
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const nextSec = computeSec(ev.clientX);
+      if (nextSec === null) return;
+      pendingSeekRef.current = nextSec;
+      if (scrubRafRef.current === null) {
+        scrubRafRef.current = requestAnimationFrame(() => {
+          scrubRafRef.current = null;
+          const queued = pendingSeekRef.current;
+          pendingSeekRef.current = null;
+          if (queued !== null) onSeek(queued);
+        });
+      }
+    };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      if (scrubRafRef.current !== null) {
+        cancelAnimationFrame(scrubRafRef.current);
+        scrubRafRef.current = null;
+      }
+      if (pendingSeekRef.current !== null) {
+        const queued = pendingSeekRef.current;
+        pendingSeekRef.current = null;
+        onSeek(queued);
+      }
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -389,7 +454,37 @@ export function MultiTrackTimeline({
         <div ref={tracksScrollRef} className="vw-dir-tracks" onClick={() => onSelectLayer(null)}>
           <div style={{ position: 'relative', width: timelineWidth + RULER_LEAD_IN, minHeight: '100%' }}>
             {/* Timecode Ruler */}
-            <div className="vw-dir-ruler" onPointerDown={handleRulerDown}>
+            <div
+              className="vw-dir-ruler"
+              tabIndex={0}
+              role="slider"
+              aria-label="时间轴标尺"
+              aria-valuemin={0}
+              aria-valuemax={doc.duration}
+              aria-valuenow={Number(t.toFixed(2))}
+              onPointerDown={handleRulerDown}
+              onKeyDown={(e) => {
+                const frameStep = 1 / Math.max(1, doc.fps);
+                const step = e.shiftKey ? 1 : frameStep;
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSeek(Math.max(0, t - step));
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSeek(Math.min(doc.duration, t + step));
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSeek(0);
+                } else if (e.key === 'End') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSeek(doc.duration);
+                }
+              }}
+            >
               {ticks.map((tick) => (
                 <div
                   key={tick.sec}

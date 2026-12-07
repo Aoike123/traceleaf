@@ -3,6 +3,7 @@
  * across spaces, video projects, git worktrees, and workbench actions.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import { SPACE_REGISTRY } from '../app/spaces.ts';
 import { useWorkbench } from '../app/WorkbenchContext.tsx';
 import type { SpaceId } from '../contracts/os.ts';
@@ -32,17 +33,27 @@ export function CommandPalette() {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const paletteRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEscapeLayer(2, wb.paletteOpen, () => {
+    wb.setPaletteOpen(false);
+    return true;
+  });
 
   useEffect(() => {
     if (wb.paletteOpen) {
+      wasOpenRef.current = true;
       prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery('');
       setCursor(0);
-    } else if (prevFocusRef.current) {
+      requestAnimationFrame(() => inputRef.current?.focus());
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
       const target = prevFocusRef.current;
       prevFocusRef.current = null;
-      if (target.isConnected) target.focus();
+      if (target && target.isConnected) target.focus();
     }
   }, [wb.paletteOpen]);
 
@@ -163,6 +174,7 @@ export function CommandPalette() {
       }}
     >
       <div
+        ref={paletteRef}
         className="cmd-palette"
         role="dialog"
         aria-modal="true"
@@ -170,7 +182,40 @@ export function CommandPalette() {
         onKeyDown={(e) => {
           if (e.key === 'Tab') {
             e.preventDefault();
-            inputRef.current?.focus();
+            const container = paletteRef.current;
+            if (!container) {
+              inputRef.current?.focus();
+              return;
+            }
+            const focusables = Array.from(
+              container.querySelectorAll<HTMLElement>('input:not(:disabled), button:not(:disabled)'),
+            );
+            if (focusables.length === 0) {
+              inputRef.current?.focus();
+              return;
+            }
+            const activeEl = document.activeElement as HTMLElement | null;
+            const idx = activeEl ? focusables.indexOf(activeEl) : -1;
+            const nextIdx = e.shiftKey
+              ? idx <= 0
+                ? focusables.length - 1
+                : idx - 1
+              : idx < 0 || idx >= focusables.length - 1
+                ? 0
+                : idx + 1;
+            focusables[nextIdx]?.focus();
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setCursor((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setCursor((i) =>
+              filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0,
+            );
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            wb.setPaletteOpen(false);
           }
         }}
       >
@@ -186,20 +231,9 @@ export function CommandPalette() {
               setCursor(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setCursor((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setCursor((i) =>
-                  filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0,
-                );
-              } else if (e.key === 'Enter') {
+              if (e.key === 'Enter') {
                 e.preventDefault();
                 execute(filtered[safeCursor]);
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                wb.setPaletteOpen(false);
               }
             }}
           />

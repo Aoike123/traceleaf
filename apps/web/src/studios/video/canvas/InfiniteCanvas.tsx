@@ -4,6 +4,10 @@
  * annotation pins, and Canvas HUD popovers/context menus.
  */
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CanvasEdge,
@@ -97,8 +101,26 @@ export function InfiniteCanvas({
   const [newCommentText, setNewCommentText] = useState('');
   const [edgeMenu, setEdgeMenu] = useState<{ edge: CanvasEdge; anchor: { x: number; y: number } } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ node: CanvasNode | null; x: number; y: number } | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
 
   const vp = doc.viewport;
+
+  useEscapeLayer(2, Boolean(contextMenu), () => {
+    setContextMenu(null);
+    return true;
+  });
+  useEscapeLayer(2, Boolean(edgeMenu), () => {
+    setEdgeMenu(null);
+    return true;
+  });
+  useEscapeLayer(2, Boolean(commentComposerNode), () => {
+    setCommentComposerNode(null);
+    return true;
+  });
+  useEscapeLayer(2, Boolean(activeCommentId), () => {
+    setActiveCommentId(null);
+    return true;
+  });
 
   useEffect(() => {
     let alive = true;
@@ -120,14 +142,16 @@ export function InfiniteCanvas({
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setContextMenu(null); };
+    const onKey = (e: KeyboardEvent) => {
+      if (!hasShellNav && e.key === 'Escape') setContextMenu(null);
+    };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu]);
+  }, [contextMenu, hasShellNav]);
 
   const gestures = useCanvasGestures({
     stageRef,
@@ -150,6 +174,16 @@ export function InfiniteCanvas({
     },
   });
 
+  useEscapeLayer(3, Boolean(gestures.marquee || gestures.draftLink), () => {
+    gestures.cancelActiveGesture();
+    return true;
+  });
+
+  useEscapeLayer(4, gestures.spaceDown || gestures.activeTool !== 'select', () => {
+    gestures.resetTool();
+    return true;
+  });
+
   const collapsedGroupHiddenIds = useMemo(() => {
     const hidden = new Set<string>();
     for (const g of doc.groups) {
@@ -167,7 +201,7 @@ export function InfiniteCanvas({
   return (
     <div
       ref={stageRef}
-      className={`vw-figstage${gridClass}${lodClass}${gestures.spaceDown ? ' is-panning' : ''}${gestures.draftLink ? ' is-linking' : ''}${gestures.dropActive ? ' is-drop' : ''}`}
+      className={`vw-figstage${gridClass}${lodClass}${gestures.spaceDown || gestures.activeTool === 'pan' ? ' is-panning' : ''}${gestures.draftLink ? ' is-linking' : ''}${gestures.dropActive ? ' is-drop' : ''}`}
       style={{ '--k': vp.k } as CSSProperties}
       onWheel={gestures.handleWheel}
       onPointerDown={gestures.handleStagePointerDown}

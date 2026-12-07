@@ -30,6 +30,25 @@ import { useLocalPreference } from '../useLocalPreference.ts';
 
 export type CeoTab = '收件箱' | '账号产线' | '部门日报';
 
+/**
+ * 5-tier Escape unwind priority (FEEL_SPEC §1):
+ * 1: FloatingEditor (auto-save & close)
+ * 2: Popovers / Menus / Sheets (CommandPalette, DarkroomSelect, RightSheetContainer,
+ *    ProductImpactDialog, cy-drill, readPreview, context menus)
+ * 3: Active page gestures (marquee, draftLink, inline create/rename)
+ * 4: Active canvas tool (reset to select)
+ * 5: Selection (selectedNodeIds, selectedEdgeId, selectedLayerId, videoFocusSelection)
+ */
+export type EscapeTier = 1 | 2 | 3 | 4 | 5;
+
+export type EscapeHandler = () => boolean | void;
+
+interface EscapeEntry {
+  id: number;
+  tier: EscapeTier;
+  handler: EscapeHandler;
+}
+
 export interface ShellNavigationContextValue {
   lang: Locale;
   setLang: (next: Locale) => void;
@@ -44,6 +63,10 @@ export interface ShellNavigationContextValue {
   setLeftCompact: Dispatch<SetStateAction<boolean>>;
   rightCollapsed: boolean;
   setRightCollapsed: (next: boolean | ((prev: boolean) => boolean)) => void;
+  videoDrawerCollapsed: boolean;
+  setVideoDrawerCollapsed: Dispatch<SetStateAction<boolean>>;
+  toggleFocusMode: () => void;
+  registerEscapeLayer: (tier: EscapeTier, handler: EscapeHandler) => () => void;
   videoAutoCompact: boolean;
   setVideoAutoCompact: (next: boolean | ((prev: boolean) => boolean)) => void;
   paletteOpen: boolean;
@@ -87,6 +110,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [rtab, setRtab] = useState<RightTabId>(DEFAULT_RIGHT_TAB);
   const [videoRightMode, setVideoRightMode] = useState<'creation' | 'telemetry'>('creation');
   const [leftCompact, setLeftCompact] = useState(false);
+  const [videoDrawerCollapsed, setVideoDrawerCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [lastStudio, setLastStudio] = useState<KnownStudioId>('video');
   const [ceoTab, setCeoTab] = useState<CeoTab>('收件箱');
@@ -102,6 +126,68 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
 
   const prevSpaceRef = useRef<SpaceId>(DEFAULT_SPACE);
   const leftBeforeVideoRef = useRef<boolean | null>(null);
+  const focusSnapshotRef = useRef<{
+    leftCompact: boolean;
+    rightCollapsed: boolean;
+    videoDrawerCollapsed: boolean;
+  } | null>(null);
+  const latestLayoutRef = useRef({
+    space: DEFAULT_SPACE as SpaceId,
+    leftCompact: false,
+    rightCollapsed: false,
+    videoDrawerCollapsed: false,
+  });
+  latestLayoutRef.current = {
+    space,
+    leftCompact,
+    rightCollapsed,
+    videoDrawerCollapsed,
+  };
+
+  const escapeEntriesRef = useRef<EscapeEntry[]>([]);
+  const nextEscapeIdRef = useRef(1);
+
+  const registerEscapeLayer = useCallback((tier: EscapeTier, handler: EscapeHandler) => {
+    const id = nextEscapeIdRef.current++;
+    escapeEntriesRef.current = [...escapeEntriesRef.current, { id, tier, handler }];
+    return () => {
+      escapeEntriesRef.current = escapeEntriesRef.current.filter((entry) => entry.id !== id);
+    };
+  }, []);
+
+  const toggleFocusMode = useCallback(() => {
+    const cur = latestLayoutRef.current;
+    const isAllCollapsed =
+      cur.leftCompact &&
+      cur.rightCollapsed &&
+      (cur.space !== 'video' || cur.videoDrawerCollapsed);
+    const snap = focusSnapshotRef.current;
+
+    if (snap && isAllCollapsed) {
+      focusSnapshotRef.current = null;
+      setLeftCompact(snap.leftCompact);
+      setRightCollapsed(snap.rightCollapsed);
+      setVideoDrawerCollapsed(snap.videoDrawerCollapsed);
+      return;
+    }
+
+    if (isAllCollapsed) {
+      focusSnapshotRef.current = null;
+      setLeftCompact(false);
+      setRightCollapsed(false);
+      setVideoDrawerCollapsed(false);
+      return;
+    }
+
+    focusSnapshotRef.current = {
+      leftCompact: cur.leftCompact,
+      rightCollapsed: cur.rightCollapsed,
+      videoDrawerCollapsed: cur.videoDrawerCollapsed,
+    };
+    setLeftCompact(true);
+    setRightCollapsed(true);
+    setVideoDrawerCollapsed(true);
+  }, [setRightCollapsed]);
 
   const selectSpace = useCallback(
     (next: SpaceId) => {
@@ -148,22 +234,92 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     [setExpandedProjectIds],
   );
 
-  /* Global keyboard shortcuts: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+\, Escape */
+  /* Global keyboard shortcuts: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+\, Shift+\, 5-tier Esc stack */
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
       }
+
       if (e.key === 'Escape') {
-        setPaletteOpen(false);
+        if (e.defaultPrevented) return;
+        const ordered = [...escapeEntriesRef.current].sort((a, b) =>
+          a.tier !== b.tier ? a.tier - b.tier : b.id - a.id,
+        );
+        const runTier = (tier: EscapeTier): boolean => {
+          for (const entry of ordered) {
+            if (entry.tier !== tier) continue;
+            if (entry.handler() !== false) return true;
+          }
+          return false;
+        };
+
+        // Tier 1: FloatingEditor (auto-save & close)
+        if (runTier(1)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        // Tier 2: Popovers / Menus / Sheets / cy-drill / readPreview
+        if (runTier(2)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const readPreviewClose = document.querySelector<HTMLButtonElement>('.read-preview-sheet button');
+        if (readPreviewClose) {
+          e.preventDefault();
+          readPreviewClose.click();
+          return;
+        }
+        if (document.querySelector('.vw-context-menu, .vw-pop, .vw-modal-scrim, aside.vw-right-sheet')) {
+          return;
+        }
+
+        // Tier 3: Active page gestures (marquee, draftLink, inline create/rename)
+        if (runTier(3)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const targetEl = e.target instanceof Element ? e.target : null;
+        if (targetEl?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
+          return;
+        }
+
+        // Tier 4: Active canvas tool (reset to select)
+        if (runTier(4)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+
+        // Tier 5: Selection
+        if (runTier(5)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
         return;
       }
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-      if (mod && e.key.toLowerCase() === 'b') {
+
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const typing = targetEl?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
+      if (typing) return;
+
+      if (
+        e.shiftKey &&
+        !mod &&
+        !e.altKey &&
+        !e.repeat &&
+        (e.code === 'Backslash' || e.key === '|' || e.key === '\\')
+      ) {
+        e.preventDefault();
+        toggleFocusMode();
+      } else if (mod && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setLeftCompact((v) => !v);
       } else if (mod && e.key === '\\') {
@@ -173,7 +329,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setRightCollapsed]);
+  }, [setRightCollapsed, toggleFocusMode]);
 
   const modelOptions = useMemo(() => [...MODEL_OPTIONS], []);
   const effortOptions = useMemo(() => [...EFFORT_OPTIONS], []);
@@ -194,6 +350,10 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setLeftCompact,
       rightCollapsed,
       setRightCollapsed,
+      videoDrawerCollapsed,
+      setVideoDrawerCollapsed,
+      toggleFocusMode,
+      registerEscapeLayer,
       videoAutoCompact,
       setVideoAutoCompact,
       paletteOpen,
@@ -229,6 +389,9 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       leftCompact,
       rightCollapsed,
       setRightCollapsed,
+      videoDrawerCollapsed,
+      toggleFocusMode,
+      registerEscapeLayer,
       videoAutoCompact,
       setVideoAutoCompact,
       paletteOpen,
@@ -263,4 +426,23 @@ export function useShellNavigation(): ShellNavigationContextValue {
 
 export function useOptionalShellNavigation(): ShellNavigationContextValue | null {
   return useContext(ShellNavigationContext);
+}
+
+/**
+ * Registers an Escape handler at the specified priority tier (1..5) while `active` is true.
+ * Falls back to a no-op when rendered outside ShellNavigationProvider.
+ */
+export function useEscapeLayer(
+  tier: EscapeTier,
+  active: boolean,
+  handler: EscapeHandler,
+): void {
+  const nav = useOptionalShellNavigation();
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+
+  useEffect(() => {
+    if (!nav || !active) return;
+    return nav.registerEscapeLayer(tier, () => handlerRef.current());
+  }, [nav, tier, active]);
 }

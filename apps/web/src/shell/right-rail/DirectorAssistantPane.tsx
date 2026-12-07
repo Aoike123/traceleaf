@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { sliceWorkedTail } from '../../studios/code/CodeConversationStream.tsx';
 import type {
   SpaceId,
   ThreadRecord,
@@ -54,6 +55,39 @@ export function AssistantPane({
   const [sending, setSending] = useState(false);
   const [excludeFocus, setExcludeFocus] = useState(false);
   const [sendError, setSendError] = useState('');
+  const [openByMsg, setOpenByMsg] = useState<Record<string, boolean>>({});
+  const [tailChunksByMsg, setTailChunksByMsg] = useState<Record<string, number>>({});
+  const scrollAnchorRef = useRef<{
+    el: HTMLElement;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = scrollAnchorRef.current;
+    if (!pending) return;
+    scrollAnchorRef.current = null;
+    const delta = pending.el.scrollHeight - pending.prevScrollHeight;
+    if (delta !== 0) {
+      pending.el.scrollTop = pending.prevScrollTop + delta;
+    }
+  }, [tailChunksByMsg]);
+
+  const latestWorkMsg = messages.findLast(
+    (m) => m.role !== 'user' && (Boolean(m.reasoningText) || Boolean(m.workedSteps?.length)),
+  );
+
+  const handleLoadEarlier = (msgId: string, event: MouseEvent<HTMLButtonElement>) => {
+    const scroller = event.currentTarget.closest('.assistant-log, .pane');
+    if (scroller instanceof HTMLElement) {
+      scrollAnchorRef.current = {
+        el: scroller,
+        prevScrollHeight: scroller.scrollHeight,
+        prevScrollTop: scroller.scrollTop,
+      };
+    }
+    setTailChunksByMsg((prev) => ({ ...prev, [msgId]: (prev[msgId] ?? 0) + 1 }));
+  };
 
   const isThreadRunning =
     activeThread?.status === 'running' || messages.some((m) => m.streaming);
@@ -269,41 +303,69 @@ export function AssistantPane({
               )}
 
               {m.role !== 'user' &&
-                (m.reasoningText || (m.workedSteps && m.workedSteps.length > 0)) && (
-                  <details className="worked-block" style={{ marginBottom: 6 }}>
-                    <summary className="worked-sum">
-                      <ChevronIcon size={10} />
-                      <span>
-                        已思考与执行 · {m.workedSteps?.length ?? 0} 步
-                        {m.reasoningText ? ` · ${m.reasoningText.length} 字` : ''}
-                      </span>
-                    </summary>
-                    <div className="worked-body">
-                      {m.reasoningText && (
-                        <div className="dim" style={{ whiteSpace: 'pre-wrap' }}>
-                          {m.reasoningText}
-                        </div>
-                      )}
-                      {m.workedSteps?.map((st) => (
-                        <div
-                          key={st.id}
-                          style={{
-                            color:
-                              st.ok === true
-                                ? 'var(--ok)'
-                                : st.ok === false
-                                  ? 'var(--crit-soft)'
-                                  : 'var(--dim)',
-                          }}
-                        >
-                          {st.title}
-                          {st.duration_ms != null ? ` (${st.duration_ms}ms)` : ''}
-                          {st.detail ? ` — ${st.detail}` : ''}
-                        </div>
-                      ))}
-                    </div>
-                  </details>
-                )}
+                (m.reasoningText || (m.workedSteps && m.workedSteps.length > 0)) && (() => {
+                  const expanded =
+                    openByMsg[m.id] ?? (Boolean(m.streaming) || m.id === latestWorkMsg?.id);
+                  const tail = sliceWorkedTail(
+                    m.reasoningText,
+                    m.workedSteps ?? [],
+                    tailChunksByMsg[m.id] ?? 0,
+                  );
+                  const hasEarlier = tail.hiddenReasoningChars > 0 || tail.hiddenStepCount > 0;
+                  return (
+                    <details className="worked-block" open={expanded} style={{ marginBottom: 6 }}>
+                      <summary
+                        className="worked-sum"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setOpenByMsg((prev) => ({ ...prev, [m.id]: !expanded }));
+                        }}
+                      >
+                        <ChevronIcon className="chev" size={10} />
+                        <span>
+                          已思考与执行 · {m.workedSteps?.length ?? 0} 步
+                          {m.reasoningText ? ` · ${m.reasoningText.length} 字` : ''}
+                        </span>
+                      </summary>
+                      <div className="worked-body">
+                        {hasEarlier && (
+                          <button
+                            type="button"
+                            className="quiet-btn"
+                            style={{ alignSelf: 'flex-start', paddingInline: 0 }}
+                            onClick={(e) => handleLoadEarlier(m.id, e)}
+                          >
+                            加载更早（剩余
+                            {tail.hiddenStepCount > 0 ? ` ${tail.hiddenStepCount} 步` : ''}
+                            {tail.hiddenReasoningChars > 0 ? ` ${tail.hiddenReasoningChars} 字` : ''}）
+                          </button>
+                        )}
+                        {tail.visibleReasoning && (
+                          <div className="dim" style={{ whiteSpace: 'pre-wrap' }}>
+                            {tail.visibleReasoning}
+                          </div>
+                        )}
+                        {tail.visibleSteps.map((st) => (
+                          <div
+                            key={st.id}
+                            style={{
+                              color:
+                                st.ok === true
+                                  ? 'var(--ok)'
+                                  : st.ok === false
+                                    ? 'var(--crit-soft)'
+                                    : 'var(--dim)',
+                            }}
+                          >
+                            {st.title}
+                            {st.duration_ms != null ? ` (${st.duration_ms}ms)` : ''}
+                            {st.detail ? ` — ${st.detail}` : ''}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  );
+                })()}
 
               <div style={{ whiteSpace: 'pre-wrap' }}>
                 {m.text || (m.streaming ? '正在生成回复…' : '')}

@@ -3,7 +3,11 @@
  * with the kernel cycle ledger (`get_quota_cycle_drill`), and static context
  * injection budget. Owns its own local selection/drill UI state.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../app/contexts/ShellNavigationContext.tsx';
 import { getQuotaCycleDrill, type CycleDrillView } from '../../lib/bridge.ts';
 import { humanizePoolId } from '../../lib/humanize.ts';
 import { allocateQuotaDots } from '../../lib/telemetry-math.ts';
@@ -73,12 +77,18 @@ export function QuotaPane({ data }: QuotaPaneProps) {
   const [autoWake, setAutoWake] = useState<Record<string, boolean>>({});
   const [cycleRange, setCycleRange] = useState<CycleRangeId>('month');
   const [drillColumnId, setDrillColumnId] = useState<string | null>(null);
+  const [drillOriginX, setDrillOriginX] = useState('50%');
   const [selectedSegId, setSelectedSegId] = useState<string | null>(null);
   const [cycleDrill, setCycleDrill] = useState<CycleDrillView | null>(null);
   const [cycleDrillLoading, setCycleDrillLoading] = useState(false);
   const [cycleDrillError, setCycleDrillError] = useState<string | null>(null);
   const drillRequestRef = useRef(0);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const cbarRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const originColIdRef = useRef<string | null>(null);
+  const backBtnRef = useRef<HTMLButtonElement | null>(null);
   const [ctxExpanded, setCtxExpanded] = useState(false);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
 
   const accountById = useMemo(
     () => new Map(data.accounts.map((a) => [a.id, a])),
@@ -88,6 +98,27 @@ export function QuotaPane({ data }: QuotaPaneProps) {
   const range = data.ranges[cycleRange];
   const drill = drillColumnId ? range.drills[drillColumnId] ?? null : null;
   const drillColumn = range.columns.find((column) => column.id === drillColumnId);
+
+  const closeDrillAndRestoreFocus = useCallback(() => {
+    const targetColId = originColIdRef.current;
+    setDrillColumnId(null);
+    requestAnimationFrame(() => {
+      if (targetColId) cbarRefs.current[targetColId]?.focus();
+    });
+  }, []);
+
+  useEscapeLayer(2, Boolean(drillColumn), () => {
+    closeDrillAndRestoreFocus();
+    return true;
+  });
+
+  useEffect(() => {
+    if (!drillColumn) return;
+    const raf = requestAnimationFrame(() => {
+      backBtnRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [drillColumn?.id]);
   const chartColumns = range.columns.length > 10
     ? { gridTemplateColumns: `repeat(${range.columns.length}, minmax(24px, 1fr))` }
     : undefined;
@@ -303,8 +334,12 @@ export function QuotaPane({ data }: QuotaPaneProps) {
           </span>
         </div>
 
-        <div className="cy-stage">
-          <div className={drillColumn ? 'cy-overview is-hidden-layer' : 'cy-overview'} aria-hidden={Boolean(drillColumn)}>
+        <div
+          ref={stageRef}
+          className={drillColumn ? 'cy-stage is-drill' : 'cy-stage'}
+          style={{ '--ox': drillOriginX } as CSSProperties}
+        >
+          <div className="cy-overview" aria-hidden={Boolean(drillColumn)}>
             <div className="cy-chart" style={chartColumns ? { overflowX: 'auto' } : undefined}>
               <div className="cy-x" style={chartColumns}>
                 {range.columns.map((col) => (
@@ -319,15 +354,36 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                 ))}
               </div>
               <div className="cy-cols" style={chartColumns}>
-                {range.columns.map((col) =>
+                {range.columns.map((col, colIdx) =>
                   col.clickable ? (
                     <button
+                      ref={(el) => {
+                        cbarRefs.current[col.id] = el;
+                      }}
                       type="button"
                       className="cbar"
                       key={col.id}
                       tabIndex={drillColumn ? -1 : undefined}
                       title={`点击查看 ${col.label} 段级下钻`}
-                      onClick={() => setDrillColumnId(col.id)}
+                      onClick={(e) => {
+                        const stageEl = stageRef.current;
+                        const btnEl = e.currentTarget;
+                        let ox = `${(((colIdx + 0.5) / Math.max(1, range.columns.length)) * 100).toFixed(2)}%`;
+                        if (stageEl) {
+                          const stageRect = stageEl.getBoundingClientRect();
+                          const btnRect = btnEl.getBoundingClientRect();
+                          if (stageRect.width > 0 && btnRect.width > 0) {
+                            const pct =
+                              ((btnRect.left + btnRect.width / 2 - stageRect.left) /
+                                stageRect.width) *
+                              100;
+                            ox = `${Math.max(4, Math.min(96, pct)).toFixed(2)}%`;
+                          }
+                        }
+                        setDrillOriginX(ox);
+                        originColIdRef.current = col.id;
+                        setDrillColumnId(col.id);
+                      }}
                     >
                       {col.cells.map((c, i) => (
                         <i className="cell" key={i} style={c ? { background: c } : undefined} />
@@ -355,15 +411,26 @@ export function QuotaPane({ data }: QuotaPaneProps) {
             </div>
           </div>
 
-          <div className={drillColumn ? 'cy-drill' : 'cy-drill is-hidden-layer'} aria-hidden={!drillColumn}>
+          <div
+            className="cy-drill"
+            aria-hidden={!drillColumn}
+            onKeyDown={(e) => {
+              if (!hasShellNav && e.key === 'Escape' && drillColumn) {
+                e.preventDefault();
+                e.stopPropagation();
+                closeDrillAndRestoreFocus();
+              }
+            }}
+          >
             {drillColumn && (
               <>
             <div className="cy-drill-head">
               <button
+                ref={backBtnRef}
                 type="button"
                 className="btn-xs"
                 style={{ minHeight: 24, padding: '0 8px' }}
-                onClick={() => setDrillColumnId(null)}
+                onClick={closeDrillAndRestoreFocus}
               >
                 <BackArrowIcon />
                 <span>

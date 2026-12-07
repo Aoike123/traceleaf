@@ -402,6 +402,7 @@ textarea.dk-input {
   border-radius: 999px;
   background: color-mix(in srgb, var(--dim) 45%, transparent);
   flex: none;
+  transition: background-color var(--dur-out) var(--ease);
 }
 .dk-switch-track::after {
   content: '';
@@ -412,6 +413,8 @@ textarea.dk-input {
   height: 10px;
   border-radius: 50%;
   background: var(--switch-knob);
+  transform: translateX(0);
+  transition: transform var(--dur-out) var(--ease);
 }
 .dk-switch-track[aria-checked='true'],
 .dk-switch-track.is-on {
@@ -419,7 +422,27 @@ textarea.dk-input {
 }
 .dk-switch-track[aria-checked='true']::after,
 .dk-switch-track.is-on::after {
-  left: 12px;
+  transform: translateX(10px);
+}
+
+/* ---------- Worked Block Smooth Expand (::details-content 240ms) ---------- */
+details.worked-block::details-content {
+  opacity: 0;
+  transform: translateY(-4px);
+  transition:
+    opacity 240ms var(--ease),
+    transform 240ms var(--ease),
+    content-visibility 240ms allow-discrete;
+}
+details.worked-block[open]::details-content {
+  opacity: 1;
+  transform: translateY(0);
+}
+@starting-style {
+  details.worked-block[open]::details-content {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
 }
 
 /* ---------- Motion preference ---------- */
@@ -431,6 +454,10 @@ textarea.dk-input {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
+  }
+  details.worked-block::details-content {
+    transition: none;
+    transform: none;
   }
   .ring-pulse::after {
     animation: none;

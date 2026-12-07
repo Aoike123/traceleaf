@@ -371,7 +371,7 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--dim) 45%, transparent);
   flex: none;
-  transition: background 0.15s var(--ease);
+  transition: background-color 150ms var(--ease);
 }
 .switch-track::after {
   content: '';
@@ -382,13 +382,14 @@
   height: 9px;
   border-radius: 50%;
   background: var(--switch-knob);
-  transition: left 0.15s var(--ease);
+  transform: translateX(0);
+  transition: transform 150ms var(--ease);
 }
 .switch-track[aria-checked='true'] {
   background: var(--t-agent, #4c8df6);
 }
 .switch-track[aria-checked='true']::after {
-  left: 11px;
+  transform: translateX(9px);
 }
 .limit {
   margin-top: 8px;
@@ -774,6 +775,7 @@
   margin-bottom: 10px;
   max-height: 200px;
   overflow-y: auto;
+  overflow-anchor: auto;
 }
 .assistant-msg {
   font-size: 12px;
@@ -1011,16 +1013,67 @@
 
 /* Quota pane cycle-ledger drill (token / cost / model attribution) */
 .cy-stage {
+  position: relative;
   display: grid;
+  container-type: inline-size;
+  container-name: cy-stage;
 }
 .cy-overview,
 .cy-drill {
   grid-area: 1 / 1;
   min-width: 0;
+  transform-origin: var(--ox, 50%) center;
 }
-.cy-stage .is-hidden-layer {
-  visibility: hidden;
+.cy-overview {
+  transition:
+    opacity 220ms var(--ease-lens),
+    transform 260ms var(--ease-lens),
+    visibility 0s linear 0s;
+}
+.cy-stage.is-drill .cy-overview {
+  opacity: 0;
+  transform: scaleX(1.06);
   pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity 220ms var(--ease-lens),
+    transform 260ms var(--ease-lens),
+    visibility 0s linear 220ms;
+}
+.cy-drill {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  opacity: 0;
+  transform: scaleX(0.18);
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity 240ms var(--ease-lens),
+    transform 280ms var(--ease-lens),
+    visibility 0s linear 240ms;
+}
+.cy-stage.is-drill .cy-drill {
+  opacity: 1;
+  transform: scaleX(1);
+  pointer-events: auto;
+  visibility: visible;
+  transition:
+    opacity 240ms var(--ease-lens),
+    transform 280ms var(--ease-lens),
+    visibility 0s linear 0s;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cy-overview,
+  .cy-drill,
+  .switch-track,
+  .switch-track::after {
+    transition: none;
+    transform: none;
+  }
 }
 .cy-drill-head {
   display: flex;
