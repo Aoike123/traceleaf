@@ -186,13 +186,17 @@ impl ManagedPoolRouter {
 
     async fn acquire_inner(
         &self,
-        req: PoolAcquireRequest,
+        mut req: PoolAcquireRequest,
         job_id: Option<&str>,
+        strategy_override: Option<RoutingStrategy>,
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
         if cancel.is_cancelled() {
             return Err(PoolError::Cancelled);
         }
+        req.strategy = strategy_override
+            .or_else(|| self.configured_strategy(&req.pool_id))
+            .unwrap_or(req.strategy);
         let check_breaker = || {
             if self.has_open_ambiguity(|a| {
                 a.pool_id == req.pool_id || Some(a.job_id.as_str()) == job_id
@@ -295,7 +299,19 @@ impl ManagedPoolRouter {
         req: PoolAcquireRequest,
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
-        self.acquire_inner(req, None, cancel).await
+        self.acquire_inner(req, None, None, cancel).await
+    }
+
+    /// An explicit override applies only to this lease. Otherwise selection
+    /// uses the configured pool strategy, falling back to the request's strategy.
+    pub async fn acquire_with_strategy(
+        &self,
+        req: PoolAcquireRequest,
+        strategy_override: Option<RoutingStrategy>,
+        cancel: CancellationToken,
+    ) -> Result<PoolLease, PoolError> {
+        self.acquire_inner(req, None, strategy_override, cancel)
+            .await
     }
 
     /// Acquire with an explicit media job correlation id.
@@ -310,7 +326,8 @@ impl ManagedPoolRouter {
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
         let job_id = job_id.into();
-        self.acquire_inner(req, Some(job_id.as_str()), cancel).await
+        self.acquire_inner(req, Some(job_id.as_str()), None, cancel)
+            .await
     }
 
     pub async fn acquire_with_job(
@@ -337,7 +354,7 @@ impl PoolRouter for ManagedPoolRouter {
         req: PoolAcquireRequest,
         cancel: CancellationToken,
     ) -> Result<PoolLease, PoolError> {
-        self.acquire_inner(req, None, cancel).await
+        self.acquire_inner(req, None, None, cancel).await
     }
 
     fn report(&self, endpoint_id: &str, outcome: EndpointOutcome) {

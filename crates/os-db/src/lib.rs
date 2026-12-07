@@ -28,6 +28,8 @@ pub const SCHEMA_SQL: &str = include_str!("../migrations/0001_schema.sql");
 pub const SEED_DEFAULTS_SQL: &str = include_str!("../migrations/0002_seed_defaults.sql");
 pub const ASSETS_BROWSER_GUARDRAILS_SQL: &str =
     include_str!("../migrations/0003_assets_browser_guardrails.sql");
+pub const POOL_STRATEGIES_AND_TURN_RECOVERY_SQL: &str =
+    include_str!("../migrations/0004_pool_strategies_and_turn_recovery.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -36,6 +38,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         3,
         "0003_assets_browser_guardrails.sql",
         ASSETS_BROWSER_GUARDRAILS_SQL,
+    ),
+    (
+        4,
+        "0004_pool_strategies_and_turn_recovery.sql",
+        POOL_STRATEGIES_AND_TURN_RECOVERY_SQL,
     ),
 ];
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::path_guard::normalize_and_validate_path;
+use crate::path_guard::{create_workspace_file, normalize_and_validate_path, open_workspace_file};
 use crate::vault::{FileCredentialVault, MemoryCredentialVault};
 use std::fs;
 use std::future::Future;
@@ -138,6 +138,42 @@ fn validates_existing_and_new_paths_and_rejects_traversal() {
 }
 
 #[test]
+fn workspace_files_open_existing_and_create_exclusively_in_existing_parents() {
+    use std::io::{Read, Write};
+
+    let dir = TempDir::new();
+    let root = dir.0.canonicalize().unwrap();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    create_workspace_file(&root, "nested/file")
+        .unwrap()
+        .write_all(b"original")
+        .unwrap();
+    assert!(create_workspace_file(&root, "nested/file").is_err());
+    let mut contents = String::new();
+    open_workspace_file(&root, nested.join("file").to_str().unwrap())
+        .unwrap()
+        .read_to_string(&mut contents)
+        .unwrap();
+    assert_eq!(contents, "original");
+    assert!(matches!(
+        open_workspace_file(&root, "missing"),
+        Err(OsError::NotFound(_))
+    ));
+    assert!(open_workspace_file(&root, "nested").is_err());
+    assert!(create_workspace_file(&root, "missing/new").is_err());
+    assert!(!root.join("missing").exists());
+
+    for name in [".MeRiDiAn", ".vw", ".Git"] {
+        fs::create_dir(nested.join(name)).unwrap();
+        let file = format!("nested/{name}/config");
+        assert!(create_workspace_file(&root, &file).is_err());
+        fs::write(root.join(&file), b"readable").unwrap();
+        assert!(open_workspace_file(&root, &file).is_ok());
+    }
+}
+
+#[test]
 fn follows_in_root_links_and_rejects_escape_and_dangling_links() {
     #[cfg(unix)]
     use std::os::unix::fs::symlink as link;
@@ -161,6 +197,42 @@ fn follows_in_root_links_and_rejects_escape_and_dangling_links() {
     );
     assert!(normalize_and_validate_path(&root, Path::new("out/new")).is_err());
     assert!(normalize_and_validate_path(&root, Path::new("dangling/new")).is_err());
+
+    fs::write(root.join("ok/data"), b"data").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("ok/data"), root.join("linked-file")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(root.join("ok/data"), root.join("linked-file")).unwrap();
+    assert!(open_workspace_file(&root, "linked-file").is_err());
+    assert!(create_workspace_file(&root, "linked-file").is_err());
+    for link in ["alias", "out", "dangling"] {
+        assert!(open_workspace_file(&root, &format!("{link}/data")).is_err());
+        assert!(create_workspace_file(&root, &format!("{link}/new")).is_err());
+    }
+    assert!(open_workspace_file(&root.join("alias"), "data").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn workspace_files_require_a_pinned_parent_until_the_leaf_opens() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS};
+
+    let dir = TempDir::new();
+    let parent = dir.0.join("assets");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("data"), b"data").unwrap();
+    // An existing writer prevents acquiring the read-only share on this directory.
+    let writer = fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&parent)
+        .unwrap();
+    assert!(open_workspace_file(&dir.0, "assets/data").is_err());
+    assert!(create_workspace_file(&dir.0, "assets/new").is_err());
+    drop(writer);
+    assert!(open_workspace_file(&dir.0, "assets/data").is_ok());
+    assert!(create_workspace_file(&dir.0, "assets/new").is_ok());
 }
 
 // These vault implementations complete synchronously and need no async runtime.

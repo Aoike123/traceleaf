@@ -133,7 +133,7 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 29);
+    assert_eq!(table_count, 30);
     Ok(())
 }
 
@@ -151,7 +151,7 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     let config = DbConfig::file(temp.0.join("db.sqlite"));
     let db = OsDb::open(&config)?;
     let applied = migrations(&db)?;
-    assert_eq!(applied.len(), 3);
+    assert_eq!(applied.len(), 4);
     assert_eq!(
         (applied[0].0, applied[0].1.as_str()),
         (1, "0001_schema.sql")
@@ -164,9 +164,18 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
         (applied[2].0, applied[2].1.as_str()),
         (3, "0003_assets_browser_guardrails.sql")
     );
+    assert_eq!(
+        (applied[3].0, applied[3].1.as_str()),
+        (4, "0004_pool_strategies_and_turn_recovery.sql")
+    );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
     assert!(db.role_profile("writer:budget")?.is_some());
     db.with_conn(|conn| {
+        let invalid_strategy = conn.execute(
+            "INSERT INTO pool_strategies (pool_id, strategy, updated_at_ms) VALUES ('p', 'unknown', 1)",
+            [],
+        ).unwrap_err();
+        assert_eq!(invalid_strategy.sqlite_error_code(), Some(rusqlite::ErrorCode::ConstraintViolation));
         conn.execute(
             "DELETE FROM role_profiles WHERE profile_id='writer:budget'",
             [],

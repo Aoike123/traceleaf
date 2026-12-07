@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
-    EndpointKind, EndpointKindFilter, PoolAcquireRequest, PoolEndpoint, PoolError, QuotaWindowKind,
+    EndpointKind, EndpointKindFilter, PoolAcquireRequest, PoolEndpoint, PoolEndpointStore,
+    PoolError, QuotaWindowKind, RoutingStrategy,
 };
 use crate::{
     pool_db,
@@ -299,12 +300,20 @@ struct PoolInner {
     /// (pool_id, thread_id) -> endpoint_id
     sticky: Mutex<HashMap<String, String>>,
     ambiguities: Mutex<MediaBreakers>,
+    strategies: Mutex<PoolStrategies>,
     rr_cursor: AtomicU64,
     vault: Option<Arc<dyn CredentialVault>>,
 }
 
 static ALERT_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Default)]
+struct PoolStrategies {
+    db: Option<OsDb>,
+    by_pool: HashMap<String, RoutingStrategy>,
+}
+
+#[derive(Clone)]
 struct TrackedAlert {
     alert: AmbiguousAlert,
     driver_id: String,
@@ -420,16 +429,61 @@ impl ManagedPoolRouter {
         Ok(router)
     }
 
-    /// Persist any outstanding reports and restore breakers before returning.
+    /// Restore breakers and pool strategies. On first attachment, existing
+    /// database settings take precedence over any in-memory settings.
     pub fn attach_db(&self, db: OsDb) -> Result<(), PoolError> {
         let mut breakers = lock(&self.inner.ambiguities);
         breakers.refresh()?;
         pool_db::initialize_ambiguities(&db)?;
-        breakers.db = Some(db);
-        for record in &mut breakers.records {
+        let mut restored = MediaBreakers {
+            db: Some(db.clone()),
+            records: breakers.records.clone(),
+        };
+        for record in &mut restored.records {
             record.needs_save = !record.alert.resolved;
         }
-        breakers.refresh()
+        restored.refresh()?;
+
+        let mut strategies = lock(&self.inner.strategies);
+        let by_pool = if strategies.db.is_none() && !strategies.by_pool.is_empty() {
+            PoolEndpointStore::seed_pool_strategies(&db, &strategies.by_pool)?
+        } else {
+            PoolEndpointStore::load_pool_strategies(&db)?
+        };
+        *strategies = PoolStrategies {
+            db: Some(db),
+            by_pool,
+        };
+        *breakers = restored;
+        Ok(())
+    }
+
+    /// Publish the strategy to router clones after its database write succeeds.
+    pub fn set_pool_strategy(
+        &self,
+        pool_id: &str,
+        strategy: RoutingStrategy,
+    ) -> Result<(), PoolError> {
+        let mut strategies = lock(&self.inner.strategies);
+        if let Some(db) = &strategies.db {
+            PoolEndpointStore::set_pool_strategy(db, pool_id, strategy)?;
+        }
+        strategies.by_pool.insert(pool_id.to_owned(), strategy);
+        Ok(())
+    }
+
+    /// Returns only explicitly configured pools.
+    pub fn list_pool_strategies(&self) -> HashMap<String, RoutingStrategy> {
+        lock(&self.inner.strategies).by_pool.clone()
+    }
+
+    fn configured_strategy(&self, pool_id: &str) -> Option<RoutingStrategy> {
+        lock(&self.inner.strategies).by_pool.get(pool_id).copied()
+    }
+
+    /// Unconfigured pools default to sticky thread affinity.
+    pub fn effective_strategy(&self, pool_id: &str) -> RoutingStrategy {
+        self.configured_strategy(pool_id).unwrap_or_default()
     }
 
     pub fn with_vault(
@@ -455,6 +509,7 @@ impl ManagedPoolRouter {
                 endpoints: Mutex::new(endpoints),
                 sticky: Mutex::new(HashMap::new()),
                 ambiguities: Mutex::default(),
+                strategies: Mutex::default(),
                 rr_cursor: AtomicU64::new(0),
                 vault,
             }),

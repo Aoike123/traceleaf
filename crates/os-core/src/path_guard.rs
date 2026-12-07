@@ -1,5 +1,6 @@
 use crate::OsError;
 use std::borrow::Cow;
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -76,21 +77,27 @@ pub fn is_within(root: &Path, candidate: &Path) -> bool {
     }
 }
 
-/// Resolves an existing directory root cleanly, rejecting UNC paths, control chars,
-/// and symlink/reparse-point segments.
-pub fn resolve_real_root(root: &Path) -> Result<PathBuf, OsError> {
+fn absolute_workspace_root(root: &Path) -> Result<PathBuf, OsError> {
     let plain = plain_path(root);
     if plain.to_string_lossy().trim().is_empty() {
         return Err(invalid());
     }
     check_spelling(&plain)?;
-    if !plain.exists() {
+    let abs = std::path::absolute(&plain).map_err(storage)?;
+    check_spelling(&abs)?;
+    Ok(abs)
+}
+
+/// Resolves an existing directory root cleanly, rejecting UNC paths, control chars,
+/// and symlink/reparse-point segments.
+pub fn resolve_real_root(root: &Path) -> Result<PathBuf, OsError> {
+    let abs = absolute_workspace_root(root)?;
+    if !abs.exists() {
         return Err(OsError::NotFound(format!(
             "workspace base does not exist: {}",
-            plain.display()
+            abs.display()
         )));
     }
-    let abs = std::path::absolute(&plain).map_err(storage)?;
     for p in abs.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         match p.symlink_metadata() {
             Ok(m) if is_reparse_or_symlink(&m) => return Err(invalid()),
@@ -99,7 +106,7 @@ pub fn resolve_real_root(root: &Path) -> Result<PathBuf, OsError> {
             Err(e) => return Err(storage(e)),
         }
     }
-    let real = plain_path(&plain.canonicalize().map_err(storage)?).into_owned();
+    let real = plain_path(&abs.canonicalize().map_err(storage)?).into_owned();
     if !real.is_dir() {
         return Err(invalid());
     }
@@ -256,93 +263,161 @@ pub fn assert_within_root(root: &Path, target: &str) -> Result<PathBuf, OsError>
 }
 
 /// Opens an existing regular non-link file under `root`.
-pub fn open_workspace_file(root: &Path, target: &str) -> Result<std::fs::File, OsError> {
-    let path = assert_within_root(root, target)?;
-    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            OsError::NotFound(format!("file not found: {}", path.display()))
-        } else {
-            storage(e)
-        }
-    })?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+pub fn open_workspace_file(root: &Path, target: &str) -> Result<File, OsError> {
+    workspace_file(root, target, false)
+}
+
+/// Exclusively creates a file in an existing non-link workspace directory.
+/// Writes to reserved workspace directories are rejected.
+pub fn create_workspace_file(root: &Path, target: &str) -> Result<File, OsError> {
+    workspace_file(root, target, true)
+}
+
+fn file_error(err: std::io::Error) -> OsError {
+    if err.kind() == ErrorKind::NotFound {
+        return OsError::NotFound(err.to_string());
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return invalid();
+    }
+    storage(err)
+}
+
+fn workspace_file(root: &Path, target: &str, create_new: bool) -> Result<File, OsError> {
+    if target.trim().is_empty() {
         return Err(invalid());
     }
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .map_err(storage)?
+    let root = absolute_workspace_root(root)?;
+    let target = plain_path(Path::new(target));
+    check_spelling(&target)?;
+    let relative = if target.is_absolute() {
+        match target.strip_prefix(&root) {
+            Ok(relative) => relative,
+            Err(_) => target
+                .strip_prefix(resolve_real_root(&root)?)
+                .map_err(|_| invalid())?,
+        }
+    } else {
+        &target
     };
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(storage)?
-    };
-    #[cfg(not(any(windows, unix)))]
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .open(&path)
-        .map_err(storage)?;
-    let opened_meta = file.metadata().map_err(storage)?;
-    if !opened_meta.is_file() || is_reparse_or_symlink(&opened_meta) {
+    if relative.file_name().is_none()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(invalid());
+    }
+    check_spelling_with_policy(
+        relative,
+        PathPolicy {
+            reject_reserved_dirs: create_new,
+            ..PathPolicy::default()
+        },
+    )?;
+    // Walk the supplied spelling. Canonicalizing the target here would follow links.
+    let file = open_pinned_file(&root, relative, create_new)?;
+    let meta = file.metadata().map_err(file_error)?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
         return Err(invalid());
     }
     Ok(file)
 }
 
-/// Atomically creates a new regular file under `root`, rejecting reserved dirs and links.
-pub fn create_workspace_file(root: &Path, target: &str) -> Result<std::fs::File, OsError> {
-    if target.trim().is_empty() {
-        return Err(invalid());
-    }
-    let root = resolve_real_root(root)?;
-    let resolved = normalize_and_validate_with_policy(
-        &root,
-        Path::new(target),
-        PathPolicy {
-            reject_reserved_dirs: true,
-            reject_windows_illegal_chars: false,
-        },
-    )?;
-    let path = plain_path(&resolved).into_owned();
-    if !is_within(&root, &path) {
-        return Err(invalid());
-    }
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .map_err(storage)?
+#[cfg(windows)]
+fn open_pinned_file(root: &Path, relative: &Path, create_new: bool) -> Result<File, OsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_TRAVERSE,
     };
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(storage)?
+
+    let path = root.join(relative);
+    let parent = path.parent().ok_or_else(invalid)?;
+    let ancestors: Vec<_> = parent.ancestors().collect();
+    let mut pins = Vec::with_capacity(ancestors.len());
+    for dir in ancestors.into_iter().rev() {
+        // FILE_TRAVERSE participates in share-access checks. Hold the read
+        // share through the leaf open to deny directory writes and renames.
+        let pin = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .map_err(file_error)?;
+        let meta = pin.metadata().map_err(file_error)?;
+        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+            return Err(invalid());
+        }
+        pins.push(pin);
+    }
+    if create_new {
+        // A DOS short name can also refer to a reserved directory.
+        let long_parent = parent.canonicalize().map_err(file_error)?;
+        let long_root = root.canonicalize().map_err(file_error)?;
+        check_spelling_with_policy(
+            long_parent.strip_prefix(long_root).map_err(|_| invalid())?,
+            PathPolicy {
+                reject_reserved_dirs: true,
+                ..PathPolicy::default()
+            },
+        )?;
+    }
+    fs::OpenOptions::new()
+        .read(!create_new)
+        .write(create_new)
+        .create_new(create_new)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(file_error)
+}
+
+#[cfg(unix)]
+fn open_pinned_file(root: &Path, relative: &Path, create_new: bool) -> Result<File, OsError> {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> Result<File, OsError> {
+        let name = CString::new(name.as_bytes()).map_err(|_| invalid())?;
+        // The directory descriptor and C string live through the syscall. The
+        // successful openat returns a new descriptor owned by the returned File.
+        let fd =
+            unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o666 as libc::c_uint) };
+        if fd < 0 {
+            return Err(file_error(std::io::Error::last_os_error()));
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let dir_flags = flags | libc::O_DIRECTORY | libc::O_RDONLY;
+    let mut dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(dir_flags)
+        .open("/")
+        .map_err(file_error)?;
+    let path = root.join(relative);
+    for part in path.parent().ok_or_else(invalid)?.components() {
+        if let Component::Normal(name) = part {
+            dir = open_at(&dir, name, dir_flags)?;
+        }
+    }
+    let access = if create_new {
+        libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
     };
-    #[cfg(not(any(windows, unix)))]
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(storage)?;
-    Ok(file)
+    open_at(
+        &dir,
+        path.file_name().ok_or_else(invalid)?,
+        flags | libc::O_NONBLOCK | access,
+    )
+}
+
+#[cfg(not(any(windows, unix)))]
+fn open_pinned_file(_root: &Path, _relative: &Path, _create_new: bool) -> Result<File, OsError> {
+    Err(OsError::Storage(
+        "guarded workspace files are unsupported on this platform".into(),
+    ))
 }

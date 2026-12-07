@@ -323,9 +323,10 @@ impl EndpointKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingStrategy {
+    #[default]
     StickyPriority,
     MostRemaining,
     ExpiringSoon,
@@ -359,6 +360,7 @@ pub struct PoolAcquireRequest {
     pub model: Option<String>,
     pub thread_id: Option<String>,
     pub require_vision: bool,
+    /// Selection policy when the managed pool has no configured strategy.
     pub strategy: RoutingStrategy,
     pub exclude_endpoint_ids: HashSet<String>,
 }
