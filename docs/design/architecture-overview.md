@@ -7,7 +7,7 @@
 | 层 | Crate / 路径 | 最终拆分子模块与核心职责 |
 | :--- | :--- | :--- |
 | **共享底座** | [`crates/os-core`](../../crates/os-core) | `id.rs`、`time.rs`、`path_guard.rs`、`redaction.rs`（`RedactionDfa` 跨分片脱敏）、`vault.rs`（`CredentialVault` / `FileCredentialVault` 跨平台加密凭据落盘与 `MemoryCredentialVault`）；`process/`（`mod.rs`、`streams.rs`、`sync_tree.rs`、`async_tree.rs`、`windows_job.rs` 跨平台进程树回收）。 |
-| **持久化层** | [`crates/os-db`](../../crates/os-db) | **单源单仓 Schema 与 8 个幂等迁移**（`0001_schema.sql`、`0002_seed_defaults.sql`、`0003_assets_browser_guardrails.sql`、`0004_pool_strategies_and_turn_recovery.sql`、`0005_departments_and_employees.sql`、`0006_extensible_studios_and_integrity.sql`、`0007_runtime_dispatch_and_scheduler_ledger.sql`、`0008_dispatch_lease_and_cleanup_jobs.sql`，含 `departments`/`employees`/`combo_hubs`/`method_combo_bindings`、`threads` 组合字段、`config_notices`、`job_dispatch_ledger` 租约与消歧字段、`cleanup_jobs` 与 `scheduler_dispatches`）；`lib.rs`（含只读重叠预检 `open_read_only_existing`）、`catalog.rs`、`governance.rs`、`json.rs`、`ledger.rs`、`mcn.rs`、`org.rs`、`playbooks.rs`、`records.rs`、`threads.rs` 与唤醒通知（`subscribe_attention_wakeup`）。 |
+| **持久化层** | [`crates/os-db`](../../crates/os-db) | **单源单仓 Schema 与 13 个幂等迁移**（`0001_schema.sql`、`0002_seed_defaults.sql`、`0003_assets_browser_guardrails.sql`、`0004_pool_strategies_and_turn_recovery.sql`、`0005_departments_and_employees.sql`、`0006_extensible_studios_and_integrity.sql`、`0007_runtime_dispatch_and_scheduler_ledger.sql`、`0008_dispatch_lease_and_cleanup_jobs.sql`、`0009_cleanup_quarantine_and_quota_keys.sql`、`0010_endpoint_generation.sql`、`0011_config_version_and_overrides.sql`、`0012_lease_generation.sql`、`0013_media_dispatch_idempotency.sql`，含 `departments`/`employees`/`combo_hubs`/`method_combo_bindings`、`threads` 组合字段与所有权收敛、`config_notices`、`job_dispatch_ledger` 租约/消歧/请求指纹字段、`cleanup_jobs`（逻辑键与认领租约）、`attention_outbox_quarantine`、`endpoint_generation_seq`/`endpoint_generations`、`runtime_meta` 单调配置版本与显式线程 ComboHub 覆盖追踪、`resource_leases.lease_generation` 单调租约代次与调度出站账本、遥测账本、配额周期、计划/租约、全局片库、浏览器会话与流池策略）；`lib.rs`（含只读重叠预检 `open_read_only_existing`）、`catalog.rs`、`governance.rs`、`json.rs`、`ledger.rs`、`mcn.rs`、`org.rs`、`playbooks.rs`、`records.rs`、`threads.rs` 与唤醒通知（`subscribe_attention_wakeup`）。 |
 | **算力与账本** | [`crates/os-pool`](../../crates/os-pool)<br>[`crates/os-telemetry`](../../crates/os-telemetry) | `os-pool`：`autowake.rs`、`quota.rs`（`QuotaGuard` / `QuotaGuardRegistry` 5h/周/RPM 冷却追踪与 `resets_at_ms` 自动恢复）、`registry.rs`、`pool_db/`（`mod.rs`、`endpoints.rs`、`strategies.rs`、`ambiguities.rs`、`codec.rs`）、`router/`（`mod.rs` `ManagedPoolRouter`、`breakers.rs`、`endpoint_state.rs`、`health.rs`、`outcomes.rs`、`selection.rs`），支持 5 种持久化路由策略与 `ambiguous` 闭锁熔断。<br>`os-telemetry`：`context.rs`（100 点上下文归因）、`calibration/`（`ridge.rs`、`weights.rs` LOOCV 校准）、`pricing/`（`models.rs` 分层定价）、`quota/`（`activity.rs`、`segments.rs` `CycleDrill`）、`store/`（`attribution.rs` 按 `dedupe_key` 去重与 `output_tokens`/`reasoning_tokens` 严格分列）。 |
 | **治理与调度** | [`crates/os-governance`](../../crates/os-governance)<br>[`crates/os-scheduler`](../../crates/os-scheduler) | `os-governance`：`attention.rs`、`budget.rs`、`lease.rs`、`playbooks.rs`、`roles.rs`、`route.rs`、`sop/`（`diff.rs`）、`workflow/`（`gates.rs`）。<br>`os-scheduler`：`canary.rs`、`cron.rs`、`head_loop.rs`、`qa_gate.rs`、`tickets.rs`、`sqlite/`（`digest.rs`、`qa.rs`、`tickets.rs`）。 |
 | **插件契约** | [`crates/os-studio-sdk`](../../crates/os-studio-sdk) | `lib.rs`：极薄 `StudioPlugin` trait、`StudioRegistry` 有序注册中心（含 `shutdown_all`）、`ToolResult.workspace_released` 与共享 JSON Schema 校验 `validate_tool_arguments`。 |
@@ -47,7 +47,7 @@
 | `apps/web/src/app/hooks/useThreadStreaming.ts` | `apps/web/src/app/hooks/useThreadStreaming.ts`<br>`apps/web/src/app/hooks/threadStreamingReducer.ts`<br>`apps/web/src/app/hooks/trackResolution.ts` | `15.4 KB` / `402` 行<br>`28.5 KB` / `847` 行<br>`22.4 KB` / `699` 行 | React 流式订阅、排队派发与公共符号再导出<br>纯函数 `RuntimeEvent` / 消息 / 确认态归约器<br>5 层正交配置、`EFFORT_LADDER` / `clampEffort` 与 `resolveRoute` |
 | `apps/web/src/app/useTauriKernelSync.ts` | `apps/web/src/app/useTauriKernelSync.ts`<br>`apps/web/src/app/kernelMessageMapper.ts` | `19.6 KB` / `570` 行<br>`6.7 KB` / `207` 行 | 启动水合、`os://*` 事件监听与全局目录状态同步<br>`ThreadHistoryView` 消息转换与 `formatTrackLabel`（含 `'adaptive'`） |
 
-> 下表盘点全仓上述已拆分架构之外留存的 **次级大文件**（Rust 阈值 `>= 23.0 KB` 或生产代码 `>= 620` 行；前端阈值 `>= 24.0 KB` 或 `>= 700` 行；不含纯测试文件如 `os-app/src/tests.rs`、`ipc_tests.rs`、`cli_sessions.rs`），明确区分**Rust 生产代码 vs 内联 `#[cfg(test)]` 体积**、内聚边界及未来触发二次拆分的客观阈值。
+> 下表盘点全仓上述已拆分架构之外留存的 **次级大文件**（Rust 阈值 `>= 23.0 KB` 或生产代码 `>= 620` 行；前端阈值 `>= 24.0 KB` 或 `>= 700` 行；生产模块与测试/E2E 套件统一适用 §3.3 内聚体量标准，测试文件不再豁免盘点），明确区分**Rust 生产代码 vs 内联 `#[cfg(test)]` 体积**、内聚边界及未来触发二次拆分的客观阈值。
 
 ### 3.1 Rust 次级模块边界台账
 
@@ -56,7 +56,7 @@
 | `crates/os-runtime/src/cli_orchestrator.rs` | `28.0 KB` / `767` 行 | `330` 生产 + `437` 内联测试 | 外部 CLI 轮次执行、会话恢复、`turn/steer` 补救与 `Scoped MCP` 注入 | 将底部 `437` 行内联单测迁至 `cli_orchestrator/tests.rs` 后即可降至 `~330` 行 |
 | `crates/studio-code/src/pty.rs` | `27.4 KB` / `865` 行 | `863` 生产 / 外置 `pty/tests.rs` | 嵌入式伪终端进程组创建、尺寸同步、有界缓冲读取与关闭清理 | 生产代码超过 `1,000` 行，或拆分 Windows ConPTY 与 Unix PTY 双后端时拆为 `pty/{mod,conpty,unix,sessions}.rs` |
 | `crates/os-pool/src/router/selection.rs` | `26.7 KB` / `717` 行 | `717` 生产（单测在 `router/tests.rs`） | 5 种路由策略、并发槽位等待、`QuotaGuard` 切换与等待后断路器复核 | 生产代码超过 `850` 行时将自适应候选排序拆入 `router/adaptive.rs` |
-| `crates/os-app/src/org_service.rs` | `45.2 KB` / `1037` 行 | `1037` 生产（单测在 `os-app/src/tests.rs` / `tests_config_arbitration.rs`） | `#58–#69` 动态部门/员工 CRUD、单事务状态同步、N:M 做法 ↔ `ComboHub` 绑定与会话热切换 | 超过 `1,150` 行时拆为 `org_service/{mod,departments,employees,hubs}.rs` |
+| `crates/os-app/src/org_service.rs` | `45.2 KB` / `1037` 行 | `1037` 生产（单测在 `os-app/src/tests.rs` / `tests_config_arbitration.rs`） | `#58–#69` 动态部门/员工 CRUD、单事务状态同步、N:M 做法 ↔ `ComboHub` 绑定与会话热切换 | 已超 §3.3 `1,000` 行硬上限，须立即拆为 `org_service/{mod,departments,employees,hubs}.rs`（单测同步迁入 `org_service/tests.rs`） |
 | `crates/studio-video-drivers/src/http.rs` | `26.7 KB` / `784` 行 | `631` 生产 + `153` 内联测试 | 媒体 HTTP 传输、SSRF/Origin 校验、脱敏诊断、幂等重试边界与端点探活 | 生产代码超过 `750` 行时将 `#[cfg(test)]` 迁出并拆出 `http/probe.rs` |
 | `crates/os-app/src/browser_service.rs` | `25.5 KB` / `687` 行 | `687` 生产（单测在 `os-app/src/tests.rs`） | `BrowserDriver` trait、`HostChromiumBrowserDriver` 无头导航/截帧与 `browser_sessions` 持久化 | 新增双向 CDP 输入转发或 DOM 实时检查协议时拆为 `browser/{mod,driver,chromium,session}.rs` |
 | `crates/os-app/src/leases.rs` | `25.4 KB` / `719` 行 | `559` 生产 + `160` 内联测试 | `StudioLeases`、`HeldWrites` 与租约心跳续期 RAII 守卫 | 生产代码超过 `750` 行或测试扩充时将内联测试迁至 `leases/tests.rs` |
@@ -83,6 +83,15 @@
 | `apps/web/src/shell/right-rail/QuotaPane.tsx` | `25.4 KB` / `648` 行 | 20 点额度健康条、自动唤醒与 `10×3` `.cy-stage` / `.cy-drill` 原地展开（供 `agy-lens` 浮层挂载） | 超过 `750` 行时拆出 `QuotaCycleMatrix.tsx` |
 | `apps/web/src/studios/video/ports/tauriVideoPort.ts` | `22.7 KB` / `723` 行 | Tauri Video Studio 适配器（`studioCallTool`、`vw_synthesize_voice`、`vw_generate_image`/`video`、`listRecentMediaJobs` 与 `convertFileSrc`） | 超过 `850` 行时将媒体生成/配音方法拆出 `tauriVideoMediaOps.ts` |
 | `apps/web/src/contracts/os.ts` | `21.7 KB` / `915` 行 | 全仓 TypeScript 核心领域模型、5 层配置与 69 IPC 契约类型定义（纯类型无运行时逻辑） | 超过 `1,100` 行时按 `contracts/{org,pool,runtime}.ts` 分域导出 |
+
+### 3.3 模块与测试统一内聚体量标准（Module & Test Cohesive Sizing Standard · v2.2.0）
+
+> 生产模块与测试/E2E 套件**同标准适用**，不存在纯测试豁免：任何一个源码文件（含 `tests.rs`、`*_tests.rs`、`tests/*.rs`、`apps/web/tests/*`、`apps/web/e2e/*.spec.ts`）都必须满足同一套内聚体量纪律。
+
+1. **统一体量阈值**：单一文件目标体量 `300–600` 行；超过 `800` 行必须主动拆分；`1,000` 行为硬性上限（Rust 生产代码、内联测试、前端模块与测试套件一视同仁）。超过 `600` 行即视为拆分预警，禁止继续增长。
+2. **内聚拆分边界**：拆分必须沿真实内聚边界进行——按业务域、状态机或契约（IPC/DTO/协议）边界切分，产出语义完整子模块；严禁按行数机械均分或按任务轮次命名。
+3. **禁止轮次式命名与尾部无限追加**：严禁 `tests_round1.rs`、`step-c1-*.ts` 等按开发轮次/步骤命名的文件；严禁向既有单体 `tests.rs` 无限尾部追加用例——新增行为域必须新建按域命名的测试文件（如 `org_and_migration.rs`、`router/tests.rs`）或迁移至既有同域套件。
+4. **辅助代码复用与去重**：优先复用同 Crate/测试套件本地的 helper（fixture 构造器、mock 驱动、临时目录工具），合并冗余 setup/teardown；去重合并严禁丢失任何行为断言——每一条既有断言（含错误路径、边界值与 fail-closed 语义）在重组后必须原样保留并通过。
 
 ---
 
