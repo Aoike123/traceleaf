@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Maintains strict 69-command frontend-to-backend Tauri IPC parity (`IPC_CONTRACT.md`), dynamic organization and ComboHub contracts, and strict Tauri-kernel-only fail-closed bridging: outside the Tauri kernel (`!hasTauriKernel()`), the bridge throws `TauriRuntimeRequiredError` and the shell renders a clean D65 disconnected prompt — no browser-preview fallbacks exist.
+Maintains strict 69-command frontend-to-backend Tauri IPC parity (`IPC_CONTRACT.md`), dynamic organization and ComboHub contracts, and strict Tauri-kernel-only fail-closed bridging: outside the Tauri kernel (`!hasTauriKernel()`), `invokeKernel`-backed command wrappers throw `TauriRuntimeRequiredError`, `convertFileSrc` returns `null`, event subscriptions return a no-op unsubscribe function, and the shell renders a clean D65 disconnected prompt — no browser-preview fallbacks exist.
 
 ## Requirements
 
@@ -16,6 +16,14 @@ The frontend bridge SHALL expose typed wrappers for all 69 Tauri IPC commands (`
 #### Scenario: Bridge fails closed outside the Tauri kernel
 - **WHEN** any bridge wrapper is invoked while `!hasTauriKernel()` (no Tauri WebView runtime)
 - **THEN** it throws a typed `TauriRuntimeRequiredError` instead of falling back to in-memory preview stores, and the shell renders the D65 disconnected prompt
+
+#### Scenario: Per-API disconnected behavior outside the Tauri kernel
+- **WHEN** any of the 69 `invokeKernel`-backed command wrappers is invoked while `!hasTauriKernel()`
+- **THEN** it synchronously throws `TauriRuntimeRequiredError` (name `'TauriRuntimeRequiredError'`, code `'TAURI_RUNTIME_REQUIRED'`, carrying the failed `command`), with no in-memory preview store or browser fallback path
+- **WHEN** `convertFileSrc(filePath, protocol?)` is invoked while `typeof window === 'undefined'` or `window.__TAURI_INTERNALS__.convertFileSrc` is not a function
+- **THEN** it returns `null` (it does not throw and does not return a placeholder URL); callers MUST branch explicitly on `null`
+- **WHEN** `subscribeKernelEvent(event, handler)` is invoked while `window.__TAURI_INTERNALS__.invoke` or `.transformCallback` is not a function
+- **THEN** it returns a no-op unsubscribe function (`() => {}`) without throwing and without registering any listener; with a kernel present it registers via `plugin:event|listen` and unsubscribes via `plugin:event|unlisten` plus callback unregistration
 
 #### Scenario: Bridge forwards CreateThreadSpec overrides and switchTrack unpinPool
 - **WHEN** `createThread` is invoked with `combo_hub_id`, `usage_priority`, `usage_priority_explicit`, and `pinned_pool_id` or `switchTrack` is invoked with `unpinPool = true`

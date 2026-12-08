@@ -9,7 +9,7 @@
 
 1. **彻底废除平级 8 空间与特权 CEO / 财务窗口**：
    - 破坏性删除 `ceo` 空间及特权总控/财务/部门日报组件（`CeoInboxStage`、`ApprovalQueueSection`、`CeoRunningTasksList`、`AccountMatrixPane`、`DepartmentReportPane`、`space === 'ceo'` 与 `ceoTab`）。
-   - 所有岗位、团队与能力通过持久化数据库实体 **「部门（`departments`）→ 员工（`employees`）」**（迁移 `0005_departments_and_employees.sql` 与 `0006_extensible_studios_and_scoping.sql`）平等组织；未来若需组织者或分析类角色，均作为绑定对应「做法」的普通员工实体动态创建与扩展，不存在凌驾于部门之上的特权总控页。`threads.employee_id` 精确隔离共享工作区的多员工会话，无关联线程的系统级告警以 `thread_id = NULL` 写入 `attention_queue` 并在工作区内联呈现。
+   - 所有岗位、团队与能力通过持久化数据库实体 **「部门（`departments`）→ 员工（`employees`）」**（迁移 `0005_departments_and_employees.sql` 与 `0006_extensible_studios_and_integrity.sql`）平等组织；未来若需组织者或分析类角色，均作为绑定对应「做法」的普通员工实体动态创建与扩展，不存在凌驾于部门之上的特权总控页。`threads.employee_id` 精确隔离共享工作区的多员工会话，无关联线程的系统级告警以 `thread_id = NULL` 写入 `attention_queue` 并在工作区内联呈现。
 2. **五层正交配置体系：N:M `做法` ↔ `ComboHub`（`method_combo_bindings`）与晚绑定替补**：
    - 「做法（`sop_methods`）」描述工作流程步骤与门禁；「组合配置 Hub（`combo_hubs`）」封装主控默认执行轨道、各步骤/子角色分配、`exclusive_group`、`priority`、`auto_substitute`、`preferred_patterns`（面向实时 `AvailableModelPool` 晚绑定，而非写死脆弱模型 ID）及有序 `fallback_pool_ids`；二者通过 `method_combo_bindings` 建立 N:M 推荐关联，同时任意固定做法均可自由挂载任意兼容组合 Hub！
    - **独立逐字段作用域级联（`Thread > Employee > Method > Global`）**：系统逐字段独立解析 `combo_hub_source`、`usage_priority_source`、`pinned_account_source`，若引用的自定义组合已被删除则平滑执行 `missing_combo_hub` 降级提醒；受阻/限流并在 `exclusive_group` 内启用 `auto_substitute` 时，向界面与 `agy-lens` 透传 `↪ 替补` 提示。

@@ -9,7 +9,7 @@
 | # | 决策维度 | 已拍板结论 |
 | :--- | :--- | :--- |
 | ADR-01 | **仓库形态** | 独立净室 Monorepo（**Meridian**），零历史仓库整目录拷贝、零外部 `file:` 路径依赖；源码交付树（`crates/`、`apps/`、`workers/`、`docs/`，不含 `node_modules/`）零 symlink/junction/NTFS reparse point。 |
-| ADR-02 | **运行与技术栈** | **Tauri v2 + 14 个模块化 Rust Crate（`tokio` + `rusqlite`）+ 单一套 Vite / React 18 / TS（单一 D65 黑曜石暗房）统一前端**；仅 Video Studio 的 Remotion 导出通过按需单次拉起的 Node 24 子进程（`workers/video-node/src/remotion-runner.ts`）执行。 |
+| ADR-02 | **运行与技术栈** | **Tauri v2 + 14 个模块化 Rust Crate（`tokio` + `rusqlite`）+ 单一套 Vite / React 18 / TS（单一 D65 黑曜石暗房）统一前端**；仅 Video Studio 的 Remotion 导出通过按需单次拉起的 Node 子进程（`workers/video-node/src/remotion-runner.ts`，要求 Node `>= 22.18.0`，见 `workers/video-node/package.json` `engines`；**Node 可执行文件不随安装包捆绑**，运行时供给方式见 §2.1）执行。 |
 | ADR-03 | **存储与会话模型** | 全量 `rusqlite` WAL（**13 个幂等迁移** `0001_schema.sql`–`0013_media_dispatch_idempotency.sql`）统一存储会话树、部门与员工（`departments` / `employees`）、N:M 组合矩阵（`combo_hubs` / `method_combo_bindings`）、可扩展工作室、媒体派发租约/幂等账本（`job_dispatch_ledger`）、异步清理任务队列表（`cleanup_jobs`）、单调资源租约代次（`lease_generation`）与调度出站账本、遥测账本、配额周期、计划/租约、全局片库、浏览器会话与流池策略；原生支持 `pi` 风格树形会话分叉（Fork/Tree）；用户代码/视频项目目录保持 100% 纯净（零 `.meridian/` / `.vw/`，且 `data_dir` 与工作区严格互不包含，开启前先以只读连接预检目录重合）。 |
 | ADR-04 | **三态执行内核（Track A / B / `Adaptive`）** | **轨道 A（内部专项 Loop）**：纯 Rust 双层 `NativeLoop` + 4 协议直连；**轨道 B（外部泛化 CLI Loop）**：支持 **Codex CLI（`codex app-server` 多账号 OAuth 池）**、**Gemini / Antigravity CLI**、**Minimal Headless DSH CLI**，通过 Rust 内置 `Scoped MCP Gate` + Turn 末自动 `steer` 实现全治理保真；**`ExecutionTrack::Adaptive`**：在协议兼容 `pool_chain` 间动态轮转，借助 `CanonicalTranscript::handoff()` 剥离源协议签名 `native` 块并执行流式脱敏后无损跨轨接力。 |
 | ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A/`Adaptive` 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；跨平台 `FileCredentialVault` 加密保管密钥 + 流式跨 chunk 脱敏 DFA。 |
@@ -105,6 +105,22 @@ flowchart TD
 
 ---
 
+### 2.1 Remotion 导出 Worker 的 Node 运行时供给与打包资源边界（Windows / macOS / Linux）
+
+Video Studio 的 Remotion 导出依赖一次性拉起的 `remotion-runner.ts` Node 子进程（每作业一个进程，进程树用完即退）。其运行时供给边界如下（对照 `apps/desktop/src-tauri/src/state.rs::resolve_video_worker_config`、`apps/desktop/src-tauri/tauri.conf.json` `bundle.resources` 与 `crates/studio-video-bridge/src/plugin.rs::ping`）：
+
+1. **Node 可执行文件不随安装包捆绑**：`tauri.conf.json` 的 `bundle.resources` 仅打包 Worker 源码与打包产物（`workers/video-node/package.json`、`workers/video-node/src/`、`workers/video-node/bundle/`），**不包含任何平台 Node 二进制**（`node.exe` / `node`）。三个桌面平台（Windows / macOS / Linux）一致适用此边界。
+2. **`node` 解析顺序（三平台一致）**：
+   - 环境变量 `MERIDIAN_NODE_BIN`（非空值优先，可为可执行文件名或绝对路径）；
+   - 否则回退为字面量 `"node"`，由 OS `PATH` 在启动导出时解析。
+   - 因此，在**未安装 Node 且未配置 `MERIDIAN_NODE_BIN` 的干净系统**上，安装后导出的前提不成立：`ping()` 健康探测会以 `node_bin <value>: <error>` 诊断项报告失败，导出作业在拉起子进程阶段失败。这是已知的安装包级缺口（审计编号 R4-L1 P1-06），发版验收必须在每个目标平台完成「干净系统安装 → 配置或预装 Node → 真实导出」冒烟（见 §5.2 第 3 条）。
+3. **Worker 入口解析顺序**：环境变量 `MERIDIAN_VIDEO_WORKER_ENTRY`（非空值优先）→ 安装包捆绑资源 `resource_dir/workers/video-node/src/remotion-runner.ts`（存在即用）→ 开发环境 `apps/desktop/src-tauri/../../../workers/video-node/src/remotion-runner.ts`（存在即用）→ 兜底相对路径 `workers/video-node/src/remotion-runner.ts`。历史配置中的 `index.ts` 入口自动解析为同目录 `remotion-runner.ts`。
+4. **Node 版本要求**：`workers/video-node/package.json` 声明 `engines.node: ">= 22.18.0"`；宿主供给的 `node` 必须满足该版本下限，否则导出运行时行为不受支持。文档与验收清单**不假设任何具体安装路径**（不预设 Node 安装器、不预设 `node` 的绝对路径），仅约束上述解析顺序与版本下限。
+5. **其余相关环境变量**：`MERIDIAN_RENDER_CONCURRENCY`（渲染并发上限，缺省 `1`，`RenderGate` 钳制为 `1..=2`）；`MERIDIAN_DATA_DIR`（宿主数据目录，与 Node 供给无关，见 §5.2 第 1 条）。
+6. **发布依赖解析缺口**：`workers/video-node/bundle/build.mjs` 的 `--with-runtime` 构建步骤以 `npm install --no-package-lock` 按 `package.json` 版本区间重新解析 `node_modules`，未固定锁文件——发布产物的传递依赖可能与开发锁文件不一致（R4-L1 P1-06 同项）。修复该缺口属于 `workers/**` 边界，本仓库文档仅如实记录现状。
+
+---
+
 ## 3. 高并发三层调度架构（代码部 × 视频部并行）
 
 ```mermaid
@@ -134,7 +150,7 @@ flowchart LR
 
 ## 4. UI 分层调优指南（3A 静态视觉层 vs 3B 物理动效层）
 
-后续任何界面调优或缺陷修复必须严格保持 **3A 视觉/密度层** 与 **3B 物理动效/交互层** 的边界分离，且严禁在未履行 `CONSTITUTION.md` §4.2 修订程序前改动 `docs/specs/FEEL_SPEC.md` 中的冻结硬参数：
+后续任何界面调优或缺陷修复必须严格保持 **3A 视觉/密度层** 与 **3B 物理动效/交互层** 的边界分离，且严禁在未履行 `CONSTITUTION.md` §4.3 修订程序前改动 `docs/specs/FEEL_SPEC.md` 中的冻结硬参数：
 
 | 层次 | 负责域与文件边界 | 调优准绳与禁区 |
 | :--- | :--- | :--- |
@@ -164,6 +180,7 @@ flowchart LR
 3. **Video Studio 实机导演台、`studio-video-drivers` 与 Remotion MP4 导出**：
    - 打开一个包含音视频/字幕的本地视频项目，验证 `convertFileSrc` / `asset_protocol_scope` 下本地素材预览正常播放与 3 态 `safeGuide`（`关 | 16:9 | 9:16`）切换；测试联动右栏的 `VoiceStudioEditor` 逐句配音合成（`vw_synthesize_voice`）与生图/生视频触发（`vw_generate_image` / `vw_generate_video`）。
    - 触发「导出成片」与连续 2 路导出排队（验证 `RenderGate(1..=2)` 与 `cancel_queued_render`），确认 `workers/video-node/src/remotion-runner.ts` 产出的 MP4 原子落盘至工作区输出路径且子进程用完即退（任务管理器无残留 Node 守护进程）。
+   - **Node 供给与安装包验证（Windows / macOS / Linux 各自执行，对照 §2.1）**：安装包不捆绑 Node 二进制，须确认目标机器可经 `MERIDIAN_NODE_BIN`（绝对路径或可执行名）或 `PATH` 解析到满足 `engines.node >= 22.18.0` 的 `node`；在未安装 Node 且未设置 `MERIDIAN_NODE_BIN` 的干净系统上，导出必须失败并给出 `ping()` 诊断（`node_bin <value>: <error>`），不产生静默假成功。
 4. **流内浏览器与 Code Worktree 真实隔离**：
    - 若本机已安装 Edge/Chrome（或配置 `MERIDIAN_BROWSER_BIN`），在对话内触发 `browser_navigate` / `browser_capture_to_thread` 验证真实截图回传；在 Code Studio 创建 Worktree 会话执行命令与单文件 Diff 还原，确认主工作区未被污染。
 
