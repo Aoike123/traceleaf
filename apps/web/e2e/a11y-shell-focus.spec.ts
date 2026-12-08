@@ -477,10 +477,19 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
     await lensPopover.getByRole('tab', { name: '额度', exact: true }).click();
     const cyStage = lensPopover.locator('.cy-stage');
     await expect(cyStage).toBeVisible();
-    const beforeBox = await cyStage.boundingBox();
-    expect(beforeBox).not.toBeNull();
     const firstCbar = cyStage.locator('button.cbar').first();
     await expect(firstCbar).toBeVisible();
+    await page.waitForFunction(() => {
+      const el = document.querySelector<HTMLElement>('.tb-popover-card.is-lens');
+      if (!el) return false;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (parseFloat(cs.opacity) < 0.99) return false;
+      const anims = typeof el.getAnimations === 'function' ? el.getAnimations() : [];
+      return anims.every((a) => a.playState !== 'running');
+    });
+    const beforeBox = await cyStage.boundingBox();
+    expect(beforeBox).not.toBeNull();
 
     const startStageProbe = async () =>
       cyStage.evaluate((el) => {
