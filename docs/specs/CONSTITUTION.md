@@ -1,6 +1,6 @@
 # Meridian 项目宪法（Constitution）
 
-> 状态：AMENDED（Phase 0 架构锁定修正 · Module & Test Cohesive Sizing 修正案 · Constitutional Lock v2.2.0）
+> 状态：AMENDED（Phase 0 架构锁定修正 · Module & Test Cohesive Sizing 修正案 · Strict Tauri-Kernel-Only 运行时与测试修正案 · Constitutional Lock v3.0.0）
 > 适用范围：Meridian 全仓（`crates/os-*` 内核层 + `crates/os-app` 组合根 + `crates/studio-*` 工作室 + `apps/desktop` Tauri 壳层 + `apps/web` 前端 + `workers/video-node` + 测试与门禁脚本）
 > 规范镜像：本文与 [`.specify/memory/constitution.md`](../../.specify/memory/constitution.md) 为同一宪法的双路径同步文本，二者红线与治理条款必须保持 100% 一致；与历史草案或局部设计文档冲突时，以本宪法及 `docs/specs/` 规范为准。
 
@@ -23,8 +23,10 @@
    - 所有前后端能力必须严格通过 `docs/specs/IPC_CONTRACT.md` 声明的 Rust DTO、全部已注册 Tauri Commands（53 条基线命令 + 16 条 Phase 2/R1/R3/组织与 N:M 组合 Hub 命令 = **69 条**，含 `switch_track`、`probe_pool_endpoint`、`delete_pool_endpoint`、`list_recent_media_jobs`、动态 `departments`/`employees` CRUD 与 `combo_hubs` / `switch_thread_combo_hub`）、**4 个** `os://*` 事件通道（`os://attention-updated`、`os://telemetry-updated`、`os://runtime-event`、`os://runtime-lagged`）、**13 个** SQLite 迁移（`0001`–`0013`）、**14 个** Rust Workspace Crate 与 **8 个**内置媒体/配音驱动（`ark`、`custom`、`dashscope`、`fal`、`minimax`、`openai_compat`、`openrouter`、`replicate`）与 `apps/web/src/lib/bridge/` 通信。
    - 严禁在 `apps/web/src/lib/bridge/` 之外的任何组件、上下文、挂件或动作模块（含 `lib/thread-actions.ts` 与 `studios/*/ports/*`）中访问 `window.__TAURI_INTERNALS__` 或直接调用 `invokeKernel`；`fork_thread`、`studio_call_tool`、`switch_track`、`switch_thread_combo_hub`、`probe_pool_endpoint`、`delete_pool_endpoint`、`departments`/`employees`/`combo_hubs` CRUD 与 `convertFileSrc` 必须严格收口为 `lib/bridge/` 具名封装，严禁注册未载入 `IPC_CONTRACT.md` 的暗门命令或带外 HTTP/WebSocket 通道。
    - `docs/specs/IPC_CONTRACT.md`、`apps/desktop/src-tauri/src/{lib.rs,commands.rs}`（及 `crates/os-app/src/dto.rs`）与 `apps/web/src/lib/bridge/` 三方必须保持 100% 签名、参数、返回结构（含 `browser_capture_to_thread -> BrowserCaptureResult`）与 SQLite 迁移编号对齐。
-2. **Web 无内核预览模式同构隔离**：
-   - Web 无内核预览模式必须共用 `apps/web/src/lib/bridge/` 下的同构内存存储适配器；严禁在 UI 组件内部硬编码假业务数据、空壳「发现市场」或伪造成功回执；运行时目录（`apps/web/src/{app,shell,stages,studios}`）严禁直接导入 `preview-data` 或 `workspace-fixtures`。
+2. **Strict Tauri-Kernel-Only 运行时与测试**：
+   - `apps/web/src/` 内严禁存在任何浏览器内预览回退存储、假种子数据（`preview-data`、`workspace-fixtures`、`external-seeds`）、假 TTS 适配器（`previewVideoPort`）或假 Code 适配器（`ExternalSeedCodeAdapter`）；上述文件与符号一经出现即为红线违规。
+   - 在 Tauri 内核之外（`!hasTauriKernel()`）时，桥接层必须 fail-closed 抛出类型化运行时缺失错误（`TauriRuntimeRequiredError`），外壳仅渲染干净的 D65 断连提示，严禁回退到内存假数据渲染任何业务界面。
+   - 全部 UI E2E 测试必须执行于真实编译的 Tauri 内核（`npm run test:e2e:tauri`，真实 WebView2 + CDP），严禁再以 Vite browser preview 模式运行 UI E2E。
 3. **跨 Crate 依赖严格单向（`crates/os-*` 禁止反向依赖 `studio-*`）**：
    - **OS 内核层**（`crates/os-core`、`crates/os-db`、`crates/os-pool`、`crates/os-telemetry`、`crates/os-governance`、`crates/os-scheduler`、`crates/os-studio-sdk`、`crates/os-runtime`）必须严格保持单向依赖 DAG，**严禁**在 `[dependencies]` 或 `[dev-dependencies]` 中反向依赖任何 `crates/studio-*` crate（`studio-code`、`studio-video`、`studio-video-drivers`、`studio-video-bridge`）。跨工作室编排与工具调用必须且仅能通过 `crates/os-studio-sdk` 定义的 Trait（`StudioPlugin` / `StudioRegistry`）单向解耦。
    - **应用组合根边界**：`crates/os-app`（`MeridianApp`）仅作为宿主无关的应用服务门面与组合根（位于 `os-*` 内核层与 `studio-*` 插件层之上、`apps/desktop/src-tauri` 之下）；任何 OS 内核层 crate 严禁反向依赖 `os-app` 或 `studio-*`。
@@ -64,7 +66,7 @@
 
 ## 2. 视觉宪章（单一 D65 暗房系统 + R2 工业级重设计授权）
 
-1. **单一极性与零散值 Hex 清零**：全站仅保留 D65 黑曜石暗房单一深色极性，严禁 `light-dark()`、浅色模式切换（含 `[data-theme="light"]` / `[data-color-scheme="light"]`）或高对比刺眼白块主按钮。除 `apps/web/src/design/tokens.css`（及遥测 `#4c8df6` 白名单 `telemetry.css`、`quota-fixtures.ts`）外，全站 `.css` / `.tsx` / `.ts` UI 代码硬编码十六进制色值必须归零；统一以本宪法及同步更新后的 `docs/specs/IA_AND_UI_DESIGN.md`、`docs/specs/FEEL_SPEC.md` 为唯一准绳。
+1. **单一极性与零散值 Hex 清零**：全站仅保留 D65 黑曜石暗房单一深色极性，严禁 `light-dark()`、浅色模式切换（含 `[data-theme="light"]` / `[data-color-scheme="light"]`）或高对比刺眼白块主按钮。除 `apps/web/src/design/tokens.css`（及遥测 `#4c8df6` 白名单 `telemetry.css`）外，全站 `.css` / `.tsx` / `.ts` UI 代码硬编码十六进制色值必须归零；统一以本宪法及同步更新后的 `docs/specs/IA_AND_UI_DESIGN.md`、`docs/specs/FEEL_SPEC.md` 为唯一准绳。
 2. **六层中性表面阶梯（允许 3A 表面纵深调优）**（`apps/web/src/design/tokens.css` 为唯一色值真源，并由 `video-{canvas,director,editors}.css` 共用；其中 `--surface-stage` 在 CSS 根令牌中对应 `--surface: #0b0c0e`，并由 `--vw-stage` 别名复用）：
    - `--surface-monitor: #0A0B0E`（监视器外框、纯黑播放区 `--monitor-pure: #000000`）
    - `--surface-stage: #0B0C0E`（对应 `--surface`，底层舞台、画布点阵底、时间线轨道底）
@@ -105,7 +107,7 @@
 
 ## 4. 宪法治理、变更流程与合规门禁（Governance & Enforcement）
 
-### 4.1 模块与测试统一内聚体量标准（Module & Test Cohesive Sizing Standard · v2.2.0 新增工程护栏）
+### 4.1 模块与测试统一内聚体量标准（Module & Test Cohesive Sizing Standard · v2.2.0 新增工程护栏，v3.0.0 原样保留）
 
 > 生产模块与测试/E2E 套件**同标准适用**，不存在纯测试豁免（`os-app/src/tests.rs`、`ipc_tests.rs`、`cli_sessions.rs` 等纯测试文件不再豁免体量盘点）：
 
@@ -136,9 +138,9 @@
 
 | 红线 | 当前自动化门禁 | 当前人工/待补门禁缺口 |
 | :--- | :--- | :--- |
-| **Red Line 1**（净室融合 / 零软链 / 零 shim / 零 `@deepseek-ai/*`） | `apps/web`: `check:ui-feel` + `workbench-structure.test.ts`；`workers/video-node`: `worker.test.ts`（`Exit Gate #1`）；全仓 DAG / reparse point 静态门禁已落地 | 持续在每次发布前执行全仓静态 hygiene 扫描 |
-| **Red Line 2**（D65 单一暗房 / 零散值 Hex / 3B 物理动效保护） | `npm --workspace=apps/web run check:ui-feel`（含 `tokens.css` 外 Hex 零容忍、布局过渡禁令、原生控件禁令）、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel`（含 `feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA） | Phase 3A/3B 重设计后同步更新 `test:feel` 断言以覆盖三栏动态视窗、左栏纵向插件列、联动右栏与悬浮 `agy-lens`，同时保持 3B 物理动效硬约束零漂移 |
+| **Red Line 1**（净室融合 / 零软链 / 零 shim / 零 `@deepseek-ai/*`） | `apps/web`: `check:ui-feel` + `workbench-structure.test.ts`（`check:ui-feel` 对 `preview-data` / `workspace-fixtures` / `external-seeds` / `previewVideoPort` / `ExternalSeedCodeAdapter` / `*fixtures*` 等预览与 mock 文件及符号实施硬禁令，命中即失败）；`workers/video-node`: `worker.test.ts`（`Exit Gate #1`）；全仓 DAG / reparse point 静态门禁已落地 | 持续在每次发布前执行全仓静态 hygiene 扫描 |
+| **Red Line 2**（D65 单一暗房 / 零散值 Hex / 3B 物理动效保护） | `npm --workspace=apps/web run check:ui-feel`（含 `tokens.css` 外 Hex 零容忍、布局过渡禁令、原生控件禁令、预览/mock 文件与符号硬禁令）、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel`（含 `feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA，执行于真实 Tauri 内核） | Phase 3A/3B 重设计后同步更新 `test:feel` 断言以覆盖三栏动态视窗、左栏纵向插件列、联动右栏与悬浮 `agy-lens`，同时保持 3B 物理动效硬约束零漂移 |
 | **Red Line 3**（工作区零 `.meridian/` / `.vw/` + 互不包含） | `os-core::path_guard`、`studio-code` worktree/path_guard 测试、`studio-video` trash/path_guard 测试、`studio-video-bridge` `zero_node`/`one_shot` 测试、`workers/video-node` `remotion-runner.test.ts` / `worker.test.ts`；`state.rs` 已移除 `.meridian-data` CWD 回退、`crates/os-app/src/catalog/workspace.rs` 已强制互不包含 | 持续验证 `MERIDIAN_DATA_DIR` 与工作区目录隔离测试 |
-| **Red Line 4**（`IPC_CONTRACT.md` 三方同构 + 单向 Crate DAG） | `IPC_CONTRACT.md` 全量 69 命令 / 4 事件 / 13 迁移（`0001`–`0013`）/ 14 Crate / 8 内置媒体驱动对齐；`crates/os-runtime/Cargo.toml` 零 `studio-*` 依赖；`apps/web/src/lib/bridge/` 唯一 `invokeKernel`/`__TAURI_INTERNALS__` 出口；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | 新增命令（#54–#69）与 `0005`–`0013` 迁移经 §4.3 三方同步注册与测试覆盖 |
+| **Red Line 4**（`IPC_CONTRACT.md` 三方同构 + 单向 Crate DAG） | `IPC_CONTRACT.md` 全量 69 命令 / 4 事件 / 13 迁移（`0001`–`0013`）/ 14 Crate / 8 内置媒体驱动对齐；`crates/os-runtime/Cargo.toml` 零 `studio-*` 依赖；`apps/web/src/lib/bridge/` 唯一 `invokeKernel`/`__TAURI_INTERNALS__` 出口且 `!hasTauriKernel()` 时 fail-closed 抛出 `TauriRuntimeRequiredError`；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts`；UI E2E 统一为 `npm run test:e2e:tauri`（真实 WebView2 + CDP 内核 E2E，替代 Vite preview E2E） | 新增命令（#54–#69）与 `0005`–`0013` 迁移经 §4.3 三方同步注册与测试覆盖 |
 
-**Version**: 2.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-08
+**Version**: 3.0.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-08

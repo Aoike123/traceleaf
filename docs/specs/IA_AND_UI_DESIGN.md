@@ -49,7 +49,7 @@
 
 ### 六大视觉锚区与 `WorkspaceViewRegistry` 双向槽位协议
 1. **全局固定左壳：顶部一列纵向插件入口 + 极简底栏状态位（Anchor #1 · `LeftRail` + `LEFT_PLUGIN_STACK`）**：
-   - 全局左壳（`apps/web/src/shell/LeftRail.tsx`）**仅固定拥有**顶部一列纵向插件列表（`LEFT_PLUGIN_STACK`，**严禁横向一排挤在一起的小按钮**）与底部极简内核连接状态位（`内核已连接` / `预览模式` + `PanelLeftIcon` 收放按钮）；展开态 `236px`（`--left-w`）显示线性 SVG 图标 + 名称，收窄态 `52px`（`.left-collapsed`）居中对齐图标：
+   - 全局左壳（`apps/web/src/shell/LeftRail.tsx`）**仅固定拥有**顶部一列纵向插件列表（`LEFT_PLUGIN_STACK`，**严禁横向一排挤在一起的小按钮**）与底部极简内核连接状态位（`内核已连接` / `未连接内核` + `PanelLeftIcon` 收放按钮）；展开态 `236px`（`--left-w`）显示线性 SVG 图标 + 名称，收窄态 `52px`（`.left-collapsed`）居中对齐图标：
      - **`部门/员工切换`**（`OrgSwitchDrawer`，确保即使当前主视角将 `leftSlot` 设为 `null`，用户也随时能切换部门/员工并 `+ 新建部门` / `+ 新建员工`）
      - **`全局资产库`**（`AssetHubStage`）
      - **`做法与模型组合 Hub`**（`StrategyStage`，含 4 页签：`模型组合 Hub` 管理 N:M `sop_methods` ↔ `combo_hubs` 关联、`RoleRoutingPanel` 管理角色分工与有序 `fallback_pool_ids`、`WorkshopStage` 管理做法库、`GuardrailsPanel` 管理全局执行护栏）
@@ -91,7 +91,7 @@
 
 ### 1. Token 对照表（`apps/web/src/design/tokens.css` 唯一真源）
 
-> 颜色硬规约：`apps/web/src/design/tokens.css` 为全站唯一色值真源；除 `tokens.css` 与遥测白名单 `#4c8df6`（仅 `tokens.css`、`telemetry.css`、`quota-fixtures.ts`）外，其余 `.css` / `.tsx` / `.ts` UI 文件硬编码十六进制色值必须为 **0**。
+> 颜色硬规约：`apps/web/src/design/tokens.css` 为全站唯一色值真源；除 `tokens.css` 与遥测白名单 `#4c8df6`（仅 `tokens.css`、`telemetry.css`）外，其余 `.css` / `.tsx` / `.ts` UI 文件硬编码十六进制色值必须为 **0**。
 
 - **表面阶梯**：
   `--surface-monitor: #090a0d` · `--monitor-pure: #000000` · `--surface: #0b0c0e` · `--surface-left: #111317` · `--surface-center: #0b0c0e` · `--surface-right: #111317` · `--surface-panel: #13161b` · `--surface-strip: #171a21` · `--surface-card: #181c23`（微渐变顶/底：`--surface-card-top: #20252e` · `--surface-card-bot: #171b22`） · `--surface-raise: #222731` · `--transport-bg: #242933`

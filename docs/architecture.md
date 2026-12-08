@@ -15,7 +15,7 @@
 | ADR-05 | **算力池合规边界** | **坚决不做反代**，100% 官方允许直连模式（轨道 A/`Adaptive` 客户端选路直连；轨道 B 隔离 `HOME` 官方 CLI 直连）；跨平台 `FileCredentialVault` 加密保管密钥 + 流式跨 chunk 脱敏 DFA。 |
 | ADR-06 | **高并发与行内人机闸门** | `tokio` 异步调度 + 分端点并发槽位（`Semaphore`）+ 分部门隔离（代码部自动 Git Worktree / 视频部节点级 `ResourceLease` + Remotion `1–2` 路渲染限流）+ `os-scheduler` 账号硬预算熔断 / Auto-QA 门禁 / 部门工单；所有运行时审批、人工问答、`phase_gate`、`merge_conflict`、浏览器接管 `paused_handoff` 与 `ambiguous` 锁死告警 **100% 行内呈现在触发它的员工视窗与对话流中**（后端 `os-governance` 与 `attention_queue` 保持完整降级防护）。 |
 | ADR-07 | **五层正交配置与 CFO 精算核** | ① Model-First 协议兼容 `resolve_route`（基于真实 `probe_pool_endpoint` 缓存的 `supported_models`）；② N:M `sop_methods` ↔ `combo_hubs` 晚绑定（`method_combo_bindings`、`exclusive_group`、`auto_substitute`）；③ `Thread > Employee > Method > Global` 逐字段独立作用域级联与 `missing_combo_hub` 安全降级；④ 只读单向支配（`param_priority` + `lock_model` + `clamp_effort` / `EFFORT_LADDER` + 正交 `execution_baseline`）；⑤ `UsagePriority`（`Matrix \| Pinned`）× `os-pool::QuotaGuard`（追踪 5h/周/RPM 冷却并在 `resets_at_ms` 自动恢复）。`os-telemetry` 严格分离 `output_tokens` 与 `reasoning_tokens` 并按 `dedupe_key` 唯一落账。 |
-| ADR-08 | **平等三栏 UI 范式与双悬浮浮层** | 单一套 React + D65 黑曜石暗房设计系统（见 [宪法 v2.1.0](specs/CONSTITUTION.md)、[UI 规范](specs/IA_AND_UI_DESIGN.md) 与 [手感规范](specs/FEEL_SPEC.md)），彻底删除平级 8 空间与特权 `ceo` 窗口，收敛为 **左栏固定纵向插件列（`LEFT_PLUGIN_STACK`）+ `WorkspaceViewRegistry` 双向自适应三栏（`leftSlot?` \| `centerStage` \| `rightSlot?`）+ 顶栏双悬浮浮层（`Overview` + `agy-lens`）+ 统一底栏 `Composer` 快切栏**。 |
+| ADR-08 | **平等三栏 UI 范式与双悬浮浮层** | 单一套 React + D65 黑曜石暗房设计系统（见 [宪法 v3.0.0](specs/CONSTITUTION.md)、[UI 规范](specs/IA_AND_UI_DESIGN.md) 与 [手感规范](specs/FEEL_SPEC.md)），彻底删除平级 8 空间与特权 `ceo` 窗口，收敛为 **左栏固定纵向插件列（`LEFT_PLUGIN_STACK`）+ `WorkspaceViewRegistry` 双向自适应三栏（`leftSlot?` \| `centerStage` \| `rightSlot?`）+ 顶栏双悬浮浮层（`Overview` + `agy-lens`）+ 统一底栏 `Composer` 快切栏**。 |
 | ADR-09 | **双工作室并发落地** | Rust OS 底座 + 完整 Video Studio（无限画布 + 导演台时间线 + 跨项目片库 + 做法库）+ Code Studio（Worktree 并发 + Diff 审阅/单文件还原 + PTY 终端）同步落地。 |
 
 ---
@@ -138,7 +138,7 @@ flowchart LR
 
 | 层次 | 负责域与文件边界 | 调优准绳与禁区 |
 | :--- | :--- | :--- |
-| **3A · 静态视觉、令牌与结构密度层** | `apps/web/src/design/{tokens,base,shell,stages,studios,telemetry,video-canvas,video-director,video-editors}.css`、`stages/**`、`shell/**`、`studios/**`（DOM 结构、按钮层级、空/错/载态、上下文菜单、文案、ARIA 标签） | 1. 全站色值唯一真源为 `tokens.css`（仅 `telemetry.css` 与 `quota-fixtures.ts` 允许 `--t-agent` `#4c8df6`）；报错前景使用 `--crit-soft`（`#F27D75` >= 4.5:1），非遥测开关用 `.dk-switch-track`（`--accent` `#E59A38`）。<br>2. 严格遵守 4 级按钮（`.btn-cta-final[.is-compact]` / `.btn-ink` / `.btn-inst` / `.btn-ghost` & `.btn-danger`）、`.dk-input`、`DarkroomSelect`、无框中盒、无 `border-left: 2\|3\|4px` 竖条、无全大写眉标、交互靶区 `>= 24×24px`。<br>3. 静态 DOM 与数值逻辑：`worked-blocks` 折叠结构、`.cy-stage` 双层 grid 叠放、`100-dot` / `20-dot` 非零保底与 `< 99.95%` 防假 `100%`、3 态 `safeGuide`（`关 \| 16:9 \| 9:16`）、`8+16` / `16+32` 无页码分页。<br>4. **严禁**在此层引入手势 rAF 循环、缓动曲线或布局过渡属性。 |
+| **3A · 静态视觉、令牌与结构密度层** | `apps/web/src/design/{tokens,base,shell,stages,studios,telemetry,video-canvas,video-director,video-editors}.css`、`stages/**`、`shell/**`、`studios/**`（DOM 结构、按钮层级、空/错/载态、上下文菜单、文案、ARIA 标签） | 1. 全站色值唯一真源为 `tokens.css`（仅 `telemetry.css` 允许 `--t-agent` `#4c8df6`）；报错前景使用 `--crit-soft`（`#F27D75` >= 4.5:1），非遥测开关用 `.dk-switch-track`（`--accent` `#E59A38`）。<br>2. 严格遵守 4 级按钮（`.btn-cta-final[.is-compact]` / `.btn-ink` / `.btn-inst` / `.btn-ghost` & `.btn-danger`）、`.dk-input`、`DarkroomSelect`、无框中盒、无 `border-left: 2\|3\|4px` 竖条、无全大写眉标、交互靶区 `>= 24×24px`。<br>3. 静态 DOM 与数值逻辑：`worked-blocks` 折叠结构、`.cy-stage` 双层 grid 叠放、`100-dot` / `20-dot` 非零保底与 `< 99.95%` 防假 `100%`、3 态 `safeGuide`（`关 \| 16:9 \| 9:16`）、`8+16` / `16+32` 无页码分页。<br>4. **严禁**在此层引入手势 rAF 循环、缓动曲线或布局过渡属性。 |
 | **3B · 物理动效、GPU 合成与交互手感层** | `stages.css` / `telemetry.css` / `shell.css` / `video-*.css` 中的动效规则，及 `InfiniteCanvas.tsx`、`useCanvasGestures.ts`、`MultiTrackTimeline.tsx`、`QuotaPane.tsx`、`ShellNavigationContext.tsx`、`VideoStudioStage.tsx`、`FloatingEditor.tsx` | 1. **只允许 GPU 合成属性过渡**（`transform` / `opacity` / `color` / `border-color` / `background-color`）；禁止 `all`、`width`、`height`、`left`、`top`、`grid-template-*` 过渡（例如 `.browser-live-cursor` 与 `.switch-track::after` 必须使用 `translate3d` / `translateX`）。<br>2. **物理曲线与可打断性**：空间/暗房严格采用 `cubic-bezier(0.16, 1, 0.3, 1)`（`130/150/220ms`）与 `240ms` `::details-content`；遥测采用 `cubic-bezier(0.22, 1, 0.36, 1)`（`150ms` / `220–280ms`）；画布 `fitToScreen()` 必须在 `pointerdown`/`wheel` 时瞬时打断并归还控制权。<br>3. **画布/时间线/壳层手感**：`rAF` 合帧缩放/平移/标尺拖洗、`>= 3px` 框选、`44px` 边缘漫游（`14px/frame`）、`6/vp.k` 边+中线吸附（`Alt` 屏蔽）、时间线 `150px` 拖拽底限、`.cy-drill` `--ox` `scaleX(0.18)->scaleX(1)` 零高度跳动（`<= 1px`）+ `Esc` 归还焦点、`Shift+\` 记忆双侧栏开关、5 级 `Esc` 退栈及 `@media (prefers-reduced-motion: reduce)` 降级。<br>4. **严禁**在此层私自更改色值、字号、静态间距或放宽 `FEEL_SPEC.md` 数值阈值。 |
 
 ---
@@ -151,7 +151,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Rust 后端静态与单测** | `$env:PATH = "C:\Users\LAPTOP\.cargo\bin;$env:PATH"; cargo fmt --all -- --check; cargo machete; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace` | 14 个 Crate 编译期格式/零警告/零未使用依赖、DAG 单向性、`FileCredentialVault`、`os_core::path_guard`、`data_dir` 互不包含、69 IPC 与伪故障注入、`ExecutionTrack::Adaptive` / `QuotaGuard` / `CanonicalTranscript::handoff()`、`studio-video-drivers`、`0005` 组织迁移、mock `BrowserDriver` 与 one-shot runner 契约测试 | 真实宿主机外部 `codex` / `dsh` / `gemini` CLI 长连接响应与真实 Chrome/Edge 渲染页面 |
 | **前端静态与 TS/Worker 门禁** | `npm --workspace=apps/web run check:ui-feel; npm run verify:ts` | 零 `tokens.css` 外硬编码 Hex、零布局过渡、零外部 `invokeKernel`/`__TAURI_INTERNALS__`、零原生 `<select>`/`<dialog>`、零 `.vw-topbar`、TS 类型检查、Bridge 69 命令契约单测、5 层轨道解析与 Reducer 单测及 Vite 构建 | WebView2 真实原生渲染管线与 `asset://` 协议本地媒体解码 |
-| **Playwright + Axe-Core E2E** | `npm --workspace=apps/web run test:feel` | `1440×900` 与 `1280×800` 下 `code` / `video` 三栏动态视窗、左栏纵向插件覆盖层与顶栏 `Overview`/`agy-lens` 悬浮胶囊 WCAG 2.2 AA（`axe-core`）、`>= 24×24px` 命中区、`Tab`/焦点陷阱、`DarkroomSelect` 键盘、`Shift+\`、5 级 `Esc`、`.cy-drill` 高度变化 `<= 1px`、IME `isComposing` 与零横向溢出（**运行于 Web Preview 同构适配器**） | 真实 Tauri 窗口缩放/托盘、Windows Media Foundation/Remotion 真实 MP4 编码导出与多路子进程抢占 |
+| **Playwright + Axe-Core E2E** | `npm run test:e2e:tauri`（真实 WebView2 + CDP Tauri 内核 E2E） | `1440×900` 与 `1280×800` 下 `code` / `video` 三栏动态视窗、左栏纵向插件覆盖层与顶栏 `Overview`/`agy-lens` 悬浮胶囊 WCAG 2.2 AA（`axe-core`）、`>= 24×24px` 命中区、`Tab`/焦点陷阱、`DarkroomSelect` 键盘、`Shift+\`、5 级 `Esc`、`.cy-drill` 高度变化 `<= 1px`、IME `isComposing` 与零横向溢出（**统一执行于真实编译的 Tauri 内核，替代 Vite preview E2E**） | Windows Media Foundation/Remotion 真实 MP4 编码导出与多路子进程抢占 |
 
 ### 5.2 实机 Tauri 桌面端手工冒烟清单（发版前必跑）
 
@@ -173,8 +173,9 @@ flowchart LR
 
 > 详细红线、UI/手感规范与 69 条 IPC 接口定义见 `docs/specs/` 冻结规范族：
 
-- [Meridian 项目宪法（v2.1.0）](specs/CONSTITUTION.md)（同步镜像：[`.specify/memory/constitution.md`](../.specify/memory/constitution.md)）
+- [Meridian 项目宪法（v3.0.0）](specs/CONSTITUTION.md)（同步镜像：[`.specify/memory/constitution.md`](../.specify/memory/constitution.md)）
 - [统一信息架构与 D65 暗房视觉规范（IA_AND_UI_DESIGN）](specs/IA_AND_UI_DESIGN.md)
 - [三路手感与物理交互参数冻结规范（FEEL_SPEC）](specs/FEEL_SPEC.md)
-- [净室前后端通信契约（IPC_CONTRACT · 69 IPC + 4 事件 + 12 迁移）](specs/IPC_CONTRACT.md)
+- [净室前后端通信契约（IPC_CONTRACT · 69 IPC + 4 事件 + 13 迁移）](specs/IPC_CONTRACT.md)
 - [全仓 14-Crate / 前端模块拓扑与次级文件边界台账](design/architecture-overview.md)
+- [归档设计参考（非现行实现）](reference/deferred-video-domain-models.md) 与 [Tauri 内核 E2E 真实种子参考](reference/tauri-e2e-seed-reference.md)

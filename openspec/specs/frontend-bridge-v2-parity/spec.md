@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Maintains strict 69-command frontend-to-backend Tauri IPC parity (`IPC_CONTRACT.md`), dynamic organization and ComboHub contracts, and realistic browser-preview fallbacks strictly encapsulated inside `apps/web/src/lib/bridge/`.
+Maintains strict 69-command frontend-to-backend Tauri IPC parity (`IPC_CONTRACT.md`), dynamic organization and ComboHub contracts, and strict Tauri-kernel-only fail-closed bridging: outside the Tauri kernel (`!hasTauriKernel()`), the bridge throws `TauriRuntimeRequiredError` and the shell renders a clean D65 disconnected prompt — no browser-preview fallbacks exist.
 
 ## Requirements
 
@@ -13,24 +13,28 @@ The frontend bridge SHALL expose typed wrappers for all 69 Tauri IPC commands (`
 - **WHEN** the frontend invokes `switchTrack`, `probePoolEndpoint`, `deletePoolEndpoint`, `listRecentMediaJobs`, `listDepartments`, `upsertDepartment`, `deleteDepartment`, `listEmployees`, `upsertEmployee`, `deleteEmployee`, `setEmployeeMethodHub`, `listComboHubs`, `upsertComboHub`, `deleteComboHub`, `linkMethodComboHub`, or `switchThreadComboHub` in Tauri mode
 - **THEN** the bridge forwards the exact snake_case Tauri command name and camelCase argument envelope to `window.__TAURI_INTERNALS__.invoke`
 
-#### Scenario: Built-in ComboHub deletion guard in preview fallback
-- **WHEN** `deleteComboHub` is called in browser preview mode for a built-in ComboHub (`is_builtin === true`)
-- **THEN** the preview fallback rejects the deletion with an error instead of removing the built-in hub
+#### Scenario: Bridge fails closed outside the Tauri kernel
+- **WHEN** any bridge wrapper is invoked while `!hasTauriKernel()` (no Tauri WebView runtime)
+- **THEN** it throws a typed `TauriRuntimeRequiredError` instead of falling back to in-memory preview stores, and the shell renders the D65 disconnected prompt
 
 #### Scenario: Bridge forwards CreateThreadSpec overrides and switchTrack unpinPool
 - **WHEN** `createThread` is invoked with `combo_hub_id`, `usage_priority`, `usage_priority_explicit`, and `pinned_pool_id` or `switchTrack` is invoked with `unpinPool = true`
 - **THEN** the bridge preserves all optional fields cleanly in the IPC payload without stripping them
 
 ### Requirement: Dynamic Organization, ComboHub, and Endpoint Contracts
-The contracts layer SHALL define `ExecutionTrack`, `MediaJobStatus` (`'queued' | 'running' | 'completed' | 'failed' | 'ambiguous' | 'resolved'`), `LlmProtocol`, `LlmProtocolDescriptor`, `CliProtocolDescriptor`, organization/ComboHub records, `StudioDescriptor`, `DriverDescriptor`, `BootstrapState` (including `llm_protocol_descriptors` and `cli_protocol_descriptors`), `EmployeeViewKind = StudioId`, `AttentionItem.thread_id`, nullable `McnAccount.calendar[].run`, and `ThreadSummary` override fields, enforce `NotFound` parity in preview, support `StudioDescriptorRegistry`, and omit `'ceo'` roles.
+The contracts layer SHALL define `ExecutionTrack`, `MediaJobStatus` (`'queued' | 'running' | 'completed' | 'failed' | 'ambiguous' | 'resolved'`), `LlmProtocol`, `LlmProtocolDescriptor`, `CliProtocolDescriptor`, organization/ComboHub records, `StudioDescriptor`, `DriverDescriptor`, `BootstrapState` (including `llm_protocol_descriptors` and `cli_protocol_descriptors`), `EmployeeViewKind = StudioId`, `AttentionItem.thread_id`, nullable `McnAccount.calendar[].run`, and `ThreadSummary` override fields, support `StudioDescriptorRegistry`, and omit `'ceo'` roles. `apps/web/src/` MUST contain zero `preview-data`, `workspace-fixtures`, or `external-seeds` fake seed stores.
+
+#### Scenario: No preview fallback files or symbols in the frontend
+- **WHEN** static hygiene gates scan `apps/web/src/` for `preview-data`, `workspace-fixtures`, `external-seeds`, or any in-memory preview store imports
+- **THEN** zero matches exist; all command behavior is served exclusively by the real Tauri kernel
 
 #### Scenario: No hardcoded pool_api_sticky fallback strings in core bridge helpers
-- **WHEN** `forkThread`, `sendTurn`, `listThreadNodes`, `switchBranch`, or `togglePoolEndpoint` execute in browser preview mode
-- **THEN** fallback tracks and pool metadata are derived dynamically from preview pools/threads without hardcoded `'pool_api_sticky'` fallback strings in `core.ts`
+- **WHEN** `forkThread`, `sendTurn`, `listThreadNodes`, `switchBranch`, or `togglePoolEndpoint` execute against the real Tauri kernel
+- **THEN** tracks and pool metadata are derived dynamically from live kernel pools/threads without hardcoded `'pool_api_sticky'` fallback strings in `core.ts`
 
-#### Scenario: Preview switchThreadComboHub rejects unknown thread_id
-- **WHEN** `switchThreadComboHub` is invoked in preview mode for a nonexistent `thread_id`
-- **THEN** it throws a `NotFound` error matching backend `org_service` behavior
+#### Scenario: Unknown thread_id rejected at the kernel boundary
+- **WHEN** `switchThreadComboHub` is invoked for a nonexistent `thread_id`
+- **THEN** the kernel returns a `NotFound` error that the bridge propagates verbatim to the caller
 
 #### Scenario: MediaJobTelemetry status accepts resolved alongside queued and running
 - **WHEN** `MediaJobTelemetryView` JSON from the backend serializes `status: "resolved"`

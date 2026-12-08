@@ -1,6 +1,6 @@
 # Meridian Constitution
 
-> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v2.2.0 — Phase 0 Final Architecture Amendment + Module & Test Cohesive Sizing Amendment). Both documents MUST remain 100% synchronized on every red line, visual charter rule, scope boundary, and governance rule.
+> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v3.0.0 — Phase 0 Final Architecture Amendment + Module & Test Cohesive Sizing Amendment + Strict Tauri-Kernel-Only Runtime & Testing Amendment). Both documents MUST remain 100% synchronized on every red line, visual charter rule, scope boundary, and governance rule.
 
 ## Core Principles
 
@@ -19,7 +19,7 @@
 - **14 Workspace Crates & 8 Built-In Media Drivers**: The root Cargo workspace maintains **14 crates** under strict unidirectional DAG (`crates/os-*` never reverse-depend on `studio-*` or `os-app`; `studio-video-bridge` never reverse-depends on `os-app` or `os-runtime`), and `studio-video-drivers` registers **8 built-in media/voice drivers** (`ark`, `custom`, `dashscope`, `fal`, `minimax`, `openai_compat`, `openrouter`, `replicate`).
 - UI components, contexts, overlays, action helpers, and studio ports (`apps/web/src/{app,shell,stages,studios}`, `lib/thread-actions.ts`, `studios/*/ports/*`) MUST NOT access `window.__TAURI_INTERNALS__` or call `invokeKernel` directly outside `apps/web/src/lib/bridge/`. `fork_thread`, `studio_call_tool`, `switch_track`, `switch_thread_combo_hub`, `probe_pool_endpoint`, `delete_pool_endpoint`, `departments`/`employees`/`combo_hubs` CRUD, and `convertFileSrc` MUST be wrapped exclusively inside `apps/web/src/lib/bridge/`, and undocumented IPC commands or out-of-band HTTP/WebSocket backdoors MUST NOT exist.
 - **Three-Way Parity Mandate**: `docs/specs/IPC_CONTRACT.md`, Tauri/DTO bindings, and `apps/web/src/lib/bridge/` MUST stay 100% synchronized across all registered command signatures, payload/return structs (including `browser_capture_to_thread -> BrowserCaptureResult`), and migration indices.
-- **Isomorphic Web Preview**: Web preview mode without the Rust kernel MUST share the isomorphic in-memory adapter in `apps/web/src/lib/bridge/` and MUST NOT hardcode fake business payloads, empty "discovery market" placeholders, or fabricated success receipts inside UI components; runtime UI modules MUST NOT directly import `preview-data` or `workspace-fixtures`.
+- **Strict Tauri-Kernel-Only Runtime & Testing**: `apps/web/src/` MUST contain ZERO in-browser preview fallback stores, fake seed data (`preview-data`, `workspace-fixtures`, `external-seeds`), fake TTS adapters (`previewVideoPort`), or fake Code adapters (`ExternalSeedCodeAdapter`); the presence of any of these files or symbols is a red-line violation. Outside the Tauri kernel (`!hasTauriKernel()`), the bridge MUST fail closed by throwing the typed runtime-required error (`TauriRuntimeRequiredError`) and the shell MUST render only a clean D65 disconnected prompt — no business surface may fall back to in-memory fake data. ALL UI E2E tests MUST execute against the real compiled Tauri kernel (`npm run test:e2e:tauri`, real WebView2 + CDP); running UI E2E against a Vite browser-preview build is forbidden.
 - **Strict Unidirectional Cross-Crate DAG (`crates/os-*` MUST NOT reverse-depend on `studio-*`)**:
   - OS kernel crates (`crates/os-core`, `crates/os-db`, `crates/os-pool`, `crates/os-telemetry`, `crates/os-governance`, `crates/os-scheduler`, `crates/os-studio-sdk`, `crates/os-runtime`) MUST NEVER depend on any `crates/studio-*` crate (`studio-code`, `studio-video`, `studio-video-drivers`, `studio-video-bridge`) in either `[dependencies]` or `[dev-dependencies]`. Cross-studio coordination MUST pass solely through `os-studio-sdk` traits (`StudioPlugin` / `StudioRegistry`).
   - `crates/os-app` (`MeridianApp`) is strictly bounded as the host-agnostic Application Composition Root / Facade above `os-*` kernel crates and `studio-*` plugins; NO OS kernel crate may depend on `os-app` or `studio-*`.
@@ -71,7 +71,7 @@
 
 ## Visual Charter: Single D65 Optical Darkroom & R2 Redesign Authority
 
-1. **Single Dark Polarity & Zero Stray Hexes**: Meridian MUST enforce a single D65 obsidian darkroom polarity (`check:ui-feel` and `test:feel` enforce `data-theme="dark"`). `light-dark()`, daylight mode toggles (`[data-theme="light"]`, `[data-color-scheme="light"]`), and glaring solid-white primary buttons MUST NOT exist in runtime code. Hardcoded hex color literals outside `apps/web/src/design/tokens.css` (and the strict `#4c8df6` telemetry allowlist in `telemetry.css` and `quota-fixtures.ts`) MUST be eliminated to `0`. `docs/specs/CONSTITUTION.md`, `docs/specs/FEEL_SPEC.md`, and `docs/specs/IA_AND_UI_DESIGN.md` MUST stay converged as the sole UI authority.
+1. **Single Dark Polarity & Zero Stray Hexes**: Meridian MUST enforce a single D65 obsidian darkroom polarity (`check:ui-feel` and `test:feel` enforce `data-theme="dark"`). `light-dark()`, daylight mode toggles (`[data-theme="light"]`, `[data-color-scheme="light"]`), and glaring solid-white primary buttons MUST NOT exist in runtime code. Hardcoded hex color literals outside `apps/web/src/design/tokens.css` (and the strict `#4c8df6` telemetry allowlist in `telemetry.css`) MUST be eliminated to `0`. `docs/specs/CONSTITUTION.md`, `docs/specs/FEEL_SPEC.md`, and `docs/specs/IA_AND_UI_DESIGN.md` MUST stay converged as the sole UI authority.
 2. **Six-Layer Neutral Surface Ladder (3A Depth Refinement Permitted)** (single source in `apps/web/src/design/tokens.css`, shared by `video-{canvas,director,editors}.css`; `--surface-stage` maps to CSS root token `--surface: #0b0c0e` and `--vw-stage`):
    - `--surface-monitor: #0A0B0E` (monitor frame, `--monitor-pure: #000000` pure black playback)
    - `--surface-stage: #0B0C0E` (CSS `--surface`, stage floor, canvas dot-grid, timeline bed)
@@ -96,7 +96,7 @@
 
 ## Engineering & Verification Guardrails
 
-### Module & Test Cohesive Sizing Standard (v2.2.0 New Engineering Guardrail)
+### Module & Test Cohesive Sizing Standard (v2.2.0 New Engineering Guardrail, kept verbatim in v3.0.0)
 
 > Production modules AND test/E2E suites are governed by the SAME cohesive sizing standard; pure-test files are no longer exempt from sizing ledger inventory (`os-app/src/tests.rs`, `ipc_tests.rs`, `cli_sessions.rs`, etc.):
 
@@ -108,10 +108,10 @@
 
 | Red Line | Active Automated Gates | Tracked Verification & Enforcement Gaps |
 | :--- | :--- | :--- |
-| **Red Line 1** (Clean-Room / Zero Symlinks & Shims & `@deepseek-ai/*`) | `apps/web`: `check:ui-feel`, `workbench-structure.test.ts`; `workers/video-node`: `worker.test.ts` (`Exit Gate #1`); workspace DAG & reparse-point hygiene gates active | Re-run full-repo static hygiene scan prior to each release |
-| **Red Line 2** (D65 Darkroom, Zero Stray Hexes & 3B Motion Protection) | `npm --workspace=apps/web run check:ui-feel` (0 hex outside `tokens.css` + telemetry allowlist, layout transition ban, native control ban), `workbench-structure.test.ts`, `npm --workspace=apps/web run test:feel` (`feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA) | Update `test:feel` assertions for dynamic 3-column employee viewports, vertical left plugins, context-coupled right panel, and floating `agy-lens` capsule while keeping 3B motion physics zero-drift |
+| **Red Line 1** (Clean-Room / Zero Symlinks & Shims & `@deepseek-ai/*`) | `apps/web`: `check:ui-feel`, `workbench-structure.test.ts` (`check:ui-feel` hard-bans preview/mock files & symbols such as `preview-data` / `workspace-fixtures` / `external-seeds` / `previewVideoPort` / `ExternalSeedCodeAdapter` / `*fixtures*` — any hit fails the gate); `workers/video-node`: `worker.test.ts` (`Exit Gate #1`); workspace DAG & reparse-point hygiene gates active | Re-run full-repo static hygiene scan prior to each release |
+| **Red Line 2** (D65 Darkroom, Zero Stray Hexes & 3B Motion Protection) | `npm --workspace=apps/web run check:ui-feel` (0 hex outside `tokens.css` + telemetry allowlist, layout transition ban, native control ban, preview/mock file & symbol hard ban), `workbench-structure.test.ts`, `npm --workspace=apps/web run test:feel` (`feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA, executed against the real Tauri kernel) | Update `test:feel` assertions for dynamic 3-column employee viewports, vertical left plugins, context-coupled right panel, and floating `agy-lens` capsule while keeping 3B motion physics zero-drift |
 | **Red Line 3** (Zero `.meridian/` / `.vw/` & Mutual Non-Containment) | `os-core::path_guard`, `studio-code` worktree/path_guard tests, `studio-video` trash/path_guard tests, `studio-video-bridge` `zero_node`/`one_shot` tests, `workers/video-node` `remotion-runner.test.ts` & `worker.test.ts`; `.meridian-data` CWD fallback removed in `state.rs` & mutual non-containment enforced in `crates/os-app/src/catalog/workspace.rs` | Maintain containment tests covering `MERIDIAN_DATA_DIR`, `worktree_root`, and `isolated_home` |
-| **Red Line 4** (`IPC_CONTRACT.md` Parity & Unidirectional DAG) | `IPC_CONTRACT.md` reconciled (69 commands, 4 events, 13 migrations `0001`–`0013`, 14 crates, 8 built-in media drivers); `os-runtime` zero `studio-*` dependency; `lib/bridge/` sole `invokeKernel`/`__TAURI_INTERNALS__` boundary; `cargo test` (`ipc_tests`); `bridge-ipc.test.ts` | Enforce §4.3 three-way registration for migrations `0001`–`0013` and commands #1–#69 |
+| **Red Line 4** (`IPC_CONTRACT.md` Parity & Unidirectional DAG) | `IPC_CONTRACT.md` reconciled (69 commands, 4 events, 13 migrations `0001`–`0013`, 14 crates, 8 built-in media drivers); `os-runtime` zero `studio-*` dependency; `lib/bridge/` sole `invokeKernel`/`__TAURI_INTERNALS__` boundary failing closed with `TauriRuntimeRequiredError` when `!hasTauriKernel()`; `cargo test` (`ipc_tests`); `bridge-ipc.test.ts`; UI E2E unified as `npm run test:e2e:tauri` (real WebView2 + CDP kernel E2E, replacing Vite preview E2E) | Enforce §4.3 three-way registration for migrations `0001`–`0013` and commands #1–#69 |
 
 ## Governance
 
@@ -126,4 +126,4 @@
   - `PATCH`: Non-semantic clarifications, typo fixes, or pointer/reference alignment.
 - **Compliance Review**: No feature implementation or refactor is complete until relevant red-line gates pass without skipping or weakening assertions.
 
-**Version**: 2.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-08
+**Version**: 3.0.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-08
