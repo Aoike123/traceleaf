@@ -174,6 +174,7 @@ export function Composer({
   const [queueDraft, setQueueDraft] = useState('');
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueListExpanded, setQueueListExpanded] = useState(false);
+  const [secondaryConfigsOpen, setSecondaryConfigsOpen] = useState(false);
   const [openPopover, setOpenPopover] = useState<QuickPopoverId>(null);
   const [exitingPopover, setExitingPopover] = useState<QuickPopoverId>(null);
   const popoverTokenRef = useRef(0);
@@ -212,6 +213,7 @@ export function Composer({
   const effortBtnRef = useRef<HTMLButtonElement | null>(null);
   const baseId = useId();
   const queuePanelId = `${baseId}-queue`;
+  const secondaryConfigsId = `${baseId}-sec-configs`;
   const hubPopoverId = `${baseId}-hub`;
   const trackPopoverId = `${baseId}-track`;
   const effortPopoverId = `${baseId}-effort`;
@@ -1405,38 +1407,7 @@ export function Composer({
             <PlusIcon />
           </button>
 
-          {/* Capsule 1: ComboHub quick-switch */}
-          <div className="composer-capsule-wrap">
-            <button
-              ref={hubBtnRef}
-              type="button"
-              className={`quick-trigger ${openPopover === 'hub' ? 'is-open' : ''}`}
-              aria-expanded={openPopover === 'hub'}
-              aria-controls={renderedPopover === 'hub' ? hubPopoverId : undefined}
-              onClick={() => setOpenPopover((p) => (p === 'hub' ? null : 'hub'))}
-              title={`切换当前对话组合配置（${pillMeta.hub.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`}
-            >
-              <HubIcon size={12} />
-              <span className="ellipsis composer-caps-hub">
-                {activeHub?.name ?? '默认组合'}
-              </span>
-              <span className="composer-source-badge" data-source={pillMeta.hub.source}>
-                {pillMeta.hub.sourceLabel}
-              </span>
-              {pillMeta.isPendingNewThread && (
-                <span className="composer-pending-badge">待建预览</span>
-              )}
-              {cascade?.substitutedFrom && (
-                <span className="attribution-pill">↪ 替补</span>
-              )}
-              {cascade?.context.missing_combo_hub && (
-                <span className="sdot is-warn" title="原组合配置已移除，已回退默认组合" />
-              )}
-              <ChevronIcon size={10} />
-            </button>
-          </div>
-
-          {/* Capsule 2: Main Engine / Track & Model quick-switch */}
+          {/* Primary target capsule: Main Engine / Track & Model quick-switch */}
           <div className="composer-capsule-wrap">
             {boundRouteLabel ? (
               <span className="attribution-pill">{boundRouteLabel}</span>
@@ -1466,27 +1437,77 @@ export function Composer({
             )}
           </div>
 
-          {/* Capsule 3: Reasoning Effort & Execution Baseline */}
-          <div className="composer-capsule-wrap">
-            <button
-              ref={effortBtnRef}
-              type="button"
-              className={`quick-trigger ${openPopover === 'effort' ? 'is-open' : ''}`}
-              aria-expanded={openPopover === 'effort'}
-              aria-controls={renderedPopover === 'effort' ? effortPopoverId : undefined}
-              onClick={() => setOpenPopover((p) => (p === 'effort' ? null : 'effort'))}
-              title={`调整思考强度（${pillMeta.effort.sourceLabel}）`}
-            >
-              <span>
-                {narrowRail
-                  ? humanizeEffort(effort)
-                  : `${humanizeEffort(effort)} · ${humanizeExecutionBaseline(wb?.executionBaseline ?? 'risk_tested')}`}
-              </span>
-              <span className="composer-source-badge" data-source={pillMeta.effort.source}>
-                {pillMeta.effort.sourceLabel}
-              </span>
-              <ChevronIcon size={10} />
-            </button>
+          <button
+            type="button"
+            className={`quick-trigger composer-config-toggle ${secondaryConfigsOpen ? 'is-open' : ''}`}
+            aria-expanded={secondaryConfigsOpen}
+            aria-controls={secondaryConfigsId}
+            onClick={() => setSecondaryConfigsOpen((v) => !v)}
+            title="展开或收起组合配置与思考强度"
+          >
+            <HubIcon size={12} />
+            <span>{secondaryConfigsOpen ? '收起配置' : '配置'}</span>
+            <ChevronIcon size={10} />
+          </button>
+
+          <div
+            id={secondaryConfigsId}
+            className="composer-secondary-pills"
+            data-expanded={secondaryConfigsOpen ? 'true' : 'false'}
+          >
+            {/* Secondary Capsule: ComboHub quick-switch */}
+            <div className="composer-capsule-wrap">
+              <button
+                ref={hubBtnRef}
+                type="button"
+                className={`quick-trigger ${openPopover === 'hub' ? 'is-open' : ''}`}
+                aria-expanded={openPopover === 'hub'}
+                aria-controls={renderedPopover === 'hub' ? hubPopoverId : undefined}
+                onClick={() => setOpenPopover((p) => (p === 'hub' ? null : 'hub'))}
+                title={`切换当前对话组合配置（${pillMeta.hub.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`}
+              >
+                <HubIcon size={12} />
+                <span className="ellipsis composer-caps-hub">
+                  {activeHub?.name ?? '默认组合'}
+                </span>
+                <span className="composer-source-badge" data-source={pillMeta.hub.source}>
+                  {pillMeta.hub.sourceLabel}
+                </span>
+                {pillMeta.isPendingNewThread && (
+                  <span className="composer-pending-badge">待建预览</span>
+                )}
+                {cascade?.substitutedFrom && (
+                  <span className="attribution-pill">↪ 替补</span>
+                )}
+                {cascade?.context.missing_combo_hub && (
+                  <span className="sdot is-warn" title="原组合配置已移除，已回退默认组合" />
+                )}
+                <ChevronIcon size={10} />
+              </button>
+            </div>
+
+            {/* Secondary Capsule: Reasoning Effort & Execution Baseline */}
+            <div className="composer-capsule-wrap">
+              <button
+                ref={effortBtnRef}
+                type="button"
+                className={`quick-trigger ${openPopover === 'effort' ? 'is-open' : ''}`}
+                aria-expanded={openPopover === 'effort'}
+                aria-controls={renderedPopover === 'effort' ? effortPopoverId : undefined}
+                onClick={() => setOpenPopover((p) => (p === 'effort' ? null : 'effort'))}
+                title={`调整思考强度（${pillMeta.effort.sourceLabel}）`}
+              >
+                <span>
+                  {narrowRail
+                    ? humanizeEffort(effort)
+                    : `${humanizeEffort(effort)} · ${humanizeExecutionBaseline(wb?.executionBaseline ?? 'risk_tested')}`}
+                </span>
+                <span className="composer-source-badge" data-source={pillMeta.effort.source}>
+                  {pillMeta.effort.sourceLabel}
+                </span>
+                <ChevronIcon size={10} />
+              </button>
+            </div>
           </div>
 
           {browserTrigger}
@@ -1502,7 +1523,7 @@ export function Composer({
             aria-label="发送"
             disabled={!text.trim() || sendDisabled || sending}
           >
-            <SendArrowIcon />
+            <SendArrowIcon size={15} />
           </button>
         </div>
       </div>

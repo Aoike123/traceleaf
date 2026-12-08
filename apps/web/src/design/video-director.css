@@ -148,7 +148,7 @@
   width: 100%;
   height: 3px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--timeline-jog-track);
 }
 
 .vw-dir-jog-fill {
@@ -355,13 +355,13 @@
   bottom: 0;
   width: 1px;
   height: 6px;
-  background: rgba(255, 255, 255, 0.2);
+  background: var(--timeline-tick);
 }
 
 .vw-dir-tick.is-major {
   top: 0;
   height: auto;
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--timeline-tick);
 }
 
 .vw-dir-tick.is-major b {
@@ -423,8 +423,8 @@
   height: 36px;
   z-index: 1;
   border-radius: var(--vw-r-sm);
-  background: var(--vw-card);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--timeline-clip-bg);
+  border: 1px solid var(--timeline-clip-border);
   overflow: visible;
   display: flex;
   align-items: center;
@@ -450,20 +450,35 @@
   z-index: 4;
 }
 
-.vw-dir-clip.is-sel {
-  border: 1.5px solid var(--vw-sel);
-  z-index: 6;
-}
-
 .vw-dir-clip.is-voice,
 .vw-dir-clip.is-audio {
-  background: rgba(56, 163, 157, 0.14);
-  border-color: rgba(56, 163, 157, 0.34);
+  background: var(--timeline-clip-voice-bg);
+  border-color: var(--timeline-clip-voice-border);
 }
 
 .vw-dir-clip.is-subcomp {
-  background: rgba(229, 154, 56, 0.12);
-  border-color: rgba(229, 154, 56, 0.36);
+  background: var(--timeline-clip-subcomp-bg);
+  border-color: var(--timeline-clip-subcomp-border);
+}
+
+.vw-dir-clip.is-muted,
+.vw-dir-track.is-off .vw-dir-clip {
+  background: var(--timeline-clip-muted-bg);
+  border-color: var(--timeline-clip-muted-border);
+}
+.vw-dir-clip.is-muted .vw-dir-clip-inner,
+.vw-dir-track.is-off .vw-dir-clip-inner {
+  opacity: 0.78;
+}
+
+.vw-dir-clip.is-short {
+  border-width: 1.5px;
+}
+
+.vw-dir-clip.is-sel,
+.vw-dir-track.is-off .vw-dir-clip.is-sel {
+  border: 1.5px solid var(--vw-sel);
+  z-index: 6;
 }
 
 .vw-dir-clip-trim {
@@ -481,7 +496,7 @@
   bottom: 6px;
   width: 3px;
   border-radius: 2px;
-  background: var(--muted);
+  background: var(--timeline-clip-trim);
   pointer-events: none;
 }
 .vw-dir-clip-trim:hover::after,

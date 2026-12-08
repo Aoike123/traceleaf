@@ -151,6 +151,69 @@
   color: var(--fg);
   background: var(--surface-raise);
 }
+.tb-popover-slots {
+  display: contents;
+}
+.tb-mobile-only {
+  display: none;
+}
+.tb-overflow-wrap {
+  display: none;
+  position: relative;
+  flex: none;
+}
+.tb-overflow-btn {
+  position: relative;
+  min-width: 28px;
+  min-height: 28px;
+}
+.tb-overflow-btn.is-open {
+  color: var(--accent-bright);
+  background: var(--accent-weak);
+  border: 1px solid var(--nav-active-border);
+}
+.tb-overflow-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+.tb-overflow-menu {
+  position: fixed;
+  top: calc(var(--titlebar-h, 40px) + 4px);
+  right: 8px;
+  z-index: 75;
+  min-width: 210px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+  box-shadow: var(--rim-float), 0 18px 42px rgba(0, 0, 0, 0.62);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tb-overflow-item {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: var(--r-seg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--fg);
+  text-align: left;
+}
+.tb-overflow-item:hover {
+  background: var(--surface-raise);
+}
+.tb-overflow-item:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+  background: var(--nav-active-bg);
+}
 
 /* Workspace 3-column grid: dynamic leftSlot + centerStage + zero-gutter rightSlot */
 .workspace-grid {
@@ -859,12 +922,13 @@ details[open] > summary .chev {
   display: flex;
   flex-direction: column;
   background: var(--surface-card);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-control);
   border-radius: var(--r-composer);
   box-shadow: var(--rim-top);
+  transition: border-color var(--dur-fast) var(--ease);
 }
 .composer:focus-within {
-  border-color: rgba(229, 154, 56, 0.55);
+  border-color: var(--border-control-hover);
 }
 .composer-queue {
   border-bottom: 1px solid var(--line-soft);
@@ -897,16 +961,27 @@ details[open] > summary .chev {
   flex: 1 1 auto;
   min-width: 0;
   height: 26px;
-  border: 0;
-  outline: none;
-  background: transparent;
+  padding: 0 8px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-seg);
+  background: var(--surface-panel);
   font-size: 12px;
   color: var(--fg);
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.composer-queue-add input:focus:not(:focus-visible) {
+  outline: none;
+  border-color: var(--accent);
+}
+.composer-queue-add input:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
 }
 .composer-input {
   width: 100%;
   border: 0;
-  outline: none;
+  border-radius: calc(var(--r-composer) - 2px);
   background: transparent;
   resize: none;
   min-height: 44px;
@@ -916,6 +991,13 @@ details[open] > summary .chev {
   font: inherit;
   font-size: 13.5px;
   color: var(--fg);
+}
+.composer-input:focus:not(:focus-visible) {
+  outline: none;
+}
+.composer-input:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -2px;
 }
 .composer-input::placeholder {
   color: var(--muted);
@@ -932,6 +1014,29 @@ details[open] > summary .chev {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+.composer-config-toggle {
+  display: none;
+}
+.composer-secondary-pills {
+  display: contents;
+}
+.composer.is-narrow-rail .composer-hint {
+  display: none;
+}
+.composer.is-narrow-rail .composer-config-toggle {
+  display: inline-flex;
+}
+.composer.is-narrow-rail .composer-secondary-pills[data-expanded='false'] {
+  display: none;
+}
+.composer.is-narrow-rail .composer-secondary-pills[data-expanded='true'] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
 }
 .composer-hint {
   font-size: 11px;
@@ -1195,8 +1300,9 @@ details[open] > summary .chev {
   font-size: 11px;
 }
 .composer-send {
-  width: 30px;
-  height: 30px;
+  min-width: 36px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   border-radius: var(--r-ctrl);
   flex: none;
@@ -1492,7 +1598,9 @@ details[open] > summary .chev {
   .activity-bar-chev,
   .left-emp-card,
   .left-compact-tree-btn,
-  .composer-revert-btn {
+  .composer-revert-btn,
+  .composer,
+  .composer-queue-add input {
     transition: none;
     transform: none;
   }
@@ -1534,14 +1642,12 @@ details[open] > summary .chev {
     gap: 6px;
     padding: 0 8px;
     flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
+    overflow: visible;
   }
   .tb-left {
-    flex: 0 1 auto;
-    max-width: 132px;
+    flex: 1 1 0;
     min-width: 0;
+    max-width: none;
     overflow: hidden;
   }
   .tb-crumb > span:first-child,
@@ -1550,6 +1656,18 @@ details[open] > summary .chev {
   }
   .tb-kbd {
     display: none;
+  }
+  .tb-desktop-only {
+    display: none;
+  }
+  .tb-mobile-only {
+    display: inline-flex;
+  }
+  .tb-popover-slots .tb-popover-anchor > button.tb-chip {
+    display: none;
+  }
+  .tb-overflow-wrap {
+    display: inline-flex;
   }
   .tb-center {
     flex: 0 0 auto;
@@ -1640,9 +1758,30 @@ details[open] > summary .chev {
   }
 }
 
+@media (max-width: 640px) {
+  .composer-hint {
+    display: none;
+  }
+  .composer-config-toggle {
+    display: inline-flex;
+  }
+  .composer-secondary-pills[data-expanded='false'] {
+    display: none;
+  }
+  .composer-secondary-pills[data-expanded='true'] {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+  }
+}
+
 @media (max-width: 420px) {
   .tb-left {
-    max-width: 96px;
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
   }
   .tb-chip {
     padding: 0 6px;

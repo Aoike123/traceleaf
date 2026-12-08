@@ -220,15 +220,21 @@ h3 {
   background: var(--surface-card);
   color: var(--fg);
   font-size: 12px;
-  outline: none;
   transition: border-color var(--dur-fast) var(--ease);
 }
 .dk-input:hover:not(:focus):not(:disabled),
 .dk-textarea:hover:not(:focus):not(:disabled) {
   border-color: var(--border-control-hover);
 }
-.dk-input:focus,
-.dk-textarea:focus {
+.dk-input:focus:not(:focus-visible),
+.dk-textarea:focus:not(:focus-visible) {
+  outline: none;
+  border-color: var(--accent);
+}
+.dk-input:focus-visible,
+.dk-textarea:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
   border-color: var(--accent);
 }
 .dk-input::placeholder,
@@ -386,13 +392,18 @@ textarea.dk-input,
   background: var(--surface-card);
   color: var(--fg);
   font-size: 12.5px;
-  outline: none;
   transition: border-color var(--dur-fast) var(--ease);
 }
 .text-input:hover:not(:focus):not(:disabled) {
   border-color: var(--border-control-hover);
 }
-.text-input:focus {
+.text-input:focus:not(:focus-visible) {
+  outline: none;
+  border-color: var(--accent);
+}
+.text-input:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
   border-color: var(--accent);
 }
 .text-input::placeholder {

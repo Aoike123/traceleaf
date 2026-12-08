@@ -839,6 +839,8 @@ export function MultiTrackTimeline({
                     const isSel = layer.id === selectedLayerId;
                     const left = layer.time.start * pxPerSec + RULER_LEAD_IN;
                     const width = Math.max(22, layer.time.duration * pxPerSec);
+                    const isMuted = Boolean(track.muted);
+                    const isShort = width <= 40;
                     const locked = Boolean(track.locked || layer.locked);
 
                     return (
@@ -851,7 +853,7 @@ export function MultiTrackTimeline({
                         tabIndex={0}
                         role="group"
                         aria-label={`${layer.name} 片段（${layer.time.start.toFixed(1)}s - ${(layer.time.start + layer.time.duration).toFixed(1)}s）`}
-                        className={`vw-dir-clip${kindClass}${isSel ? ' is-sel' : ''}`}
+                        className={`vw-dir-clip${kindClass}${isMuted ? ' is-muted' : ''}${isShort ? ' is-short' : ''}${isSel ? ' is-sel' : ''}`}
                         style={{ left, width }}
                         title={`${layer.name} (${layer.time.start.toFixed(1)}s - ${(layer.time.start + layer.time.duration).toFixed(1)}s)`}
                         onClick={(e) => e.stopPropagation()}

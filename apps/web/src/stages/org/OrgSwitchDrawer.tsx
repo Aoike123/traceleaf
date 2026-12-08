@@ -4,16 +4,19 @@
  * - Direct click switches active employee & mounts its `code` / `video` viewport
  * - Full `+ 新建部门`, `+ 新建员工`, edit & inline 2-step delete confirmation
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEscapeLayer, useOptionalShellNavigation } from '../../app/contexts/ShellNavigationContext.tsx';
 import { useWorkbench } from '../../app/WorkbenchContext.tsx';
-import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
 import type { EmployeeViewKind } from '../../contracts/os.ts';
 import { humanizeRoleId } from '../../lib/humanize.ts';
 import { scopeLabel } from '../workshop/methodFields.ts';
-import { BotIcon, FolderIcon, PlayFrameIcon, PlusIcon } from '../../shell/Icons.tsx';
+import { BotIcon, FolderIcon, MoreHorizontalIcon, PlayFrameIcon, PlusIcon } from '../../shell/Icons.tsx';
+
+import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
 
 export function OrgSwitchDrawer() {
   const wb = useWorkbench();
+  const hasShellNav = Boolean(useOptionalShellNavigation());
   const registeredStudios = useStudioDescriptors();
   const studioOptions = useMemo(() => {
     const map = new Map<string, { id: string; label: string; defaultRoleId: string }>();
@@ -60,9 +63,80 @@ export function OrgSwitchDrawer() {
   const [empPersona, setEmpPersona] = useState('');
 
   const [confirmDeleteDeptId, setConfirmDeleteDeptId] = useState<string | null>(null);
+  const [openMenuEmpId, setOpenMenuEmpId] = useState<string | null>(null);
   const [confirmDeleteEmpId, setConfirmDeleteEmpId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [orgError, setOrgError] = useState('');
+  const menuRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const menuBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  useEscapeLayer(
+    2,
+    Boolean(openMenuEmpId),
+    () => {
+      const closingId = openMenuEmpId;
+      setOpenMenuEmpId(null);
+      setConfirmDeleteEmpId(null);
+      if (closingId) {
+        requestAnimationFrame(() => menuBtnRefs.current.get(closingId)?.focus({ preventScroll: true }));
+      }
+      return true;
+    },
+    'org-emp-menu',
+  );
+
+  useEffect(() => {
+    if (!openMenuEmpId) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const menuEl = menuRefs.current.get(openMenuEmpId);
+      const btnEl = menuBtnRefs.current.get(openMenuEmpId);
+      if (
+        e.target instanceof Node &&
+        !menuEl?.contains(e.target) &&
+        !btnEl?.contains(e.target)
+      ) {
+        setOpenMenuEmpId(null);
+        setConfirmDeleteEmpId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!hasShellNav && e.key === 'Escape') {
+        e.preventDefault();
+        const closingId = openMenuEmpId;
+        setOpenMenuEmpId(null);
+        setConfirmDeleteEmpId(null);
+        requestAnimationFrame(() => menuBtnRefs.current.get(closingId)?.focus({ preventScroll: true }));
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [hasShellNav, openMenuEmpId]);
+
+  const handleEmpMenuKeyDown = (empId: string, e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const container = menuRefs.current.get(empId);
+    const items = Array.from(
+      container?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
+    );
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(idx + 1) % items.length]?.focus({ preventScroll: true });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus({ preventScroll: true });
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus({ preventScroll: true });
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus({ preventScroll: true });
+    }
+  };
 
   const hubNameById = useMemo(
     () => new Map(wb.comboHubs.map((h) => [h.id, h.name])),
@@ -433,94 +507,136 @@ export function OrgSwitchDrawer() {
                   const isActive = wb.activeEmployee?.id === emp.id;
                   const hubLabel = emp.combo_hub_id ? hubNameById.get(emp.combo_hub_id) : null;
                   const methodLabel = emp.method_id ? methodNameById.get(emp.method_id) : null;
+                  const studioLabel =
+                    studioOptions.find((s) => s.id === emp.view_kind)?.label ?? emp.view_kind;
+                  const menuOpen = openMenuEmpId === emp.id;
                   return (
                     <div
                       key={emp.id}
                       className={`org-emp-card ${isActive ? 'is-active' : ''}`}
                     >
-                      <button
-                        type="button"
-                        className="org-emp-main"
-                        onClick={() => wb.selectEmployee(emp.id)}
-                      >
-                        <div className="org-emp-top">
-                          <span className="org-emp-icon">
-                            {emp.view_kind === 'video' ? (
-                              <PlayFrameIcon size={14} />
-                            ) : emp.view_kind === 'code' ? (
-                              <FolderIcon size={14} />
-                            ) : (
-                              <BotIcon size={14} />
-                            )}
-                          </span>
-                          <strong className="ellipsis">{emp.name}</strong>
-                          <span
-                            className={`sdot ${
-                              emp.status === 'running'
-                                ? 'is-ok'
-                                : emp.status === 'blocked'
-                                  ? 'is-warn'
-                                  : 'is-idle'
-                            }`}
-                          />
-                        </div>
-                        <div className="org-emp-meta">
-                          <span>
-                            {studioOptions.find((s) => s.id === emp.view_kind)?.label ?? emp.view_kind}
-                          </span>
-                          <span>·</span>
-                          <span>{humanizeRoleId(emp.role_id)}</span>
-                          {hubLabel && (
-                            <>
-                              <span>·</span>
-                              <span>{hubLabel}</span>
-                            </>
-                          )}
-                          {methodLabel && (
-                            <>
-                              <span>·</span>
-                              <span>{methodLabel}</span>
-                            </>
-                          )}
-                        </div>
-                        {emp.persona_prompt && (
-                          <p className="org-emp-persona ellipsis">{emp.persona_prompt}</p>
-                        )}
-                      </button>
-
-                      <div className="org-emp-actions">
-                        {confirmDeleteEmpId === emp.id ? (
-                          <div className="inline-confirm">
-                            <button
-                              type="button"
-                              className="btn-danger is-compact"
-                              onClick={() => {
-                                void wb.actions.handleDeleteEmployee(emp.id);
-                                setConfirmDeleteEmpId(null);
-                              }}
-                            >
-                              确认移除
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-ghost is-compact"
-                              onClick={() => setConfirmDeleteEmpId(null)}
-                            >
-                              取消
-                            </button>
+                      <div className="org-emp-row">
+                        <button
+                          type="button"
+                          className="org-emp-main"
+                          onClick={() => wb.selectEmployee(emp.id)}
+                        >
+                          <div className="org-emp-top">
+                            <span className="org-emp-icon">
+                              {emp.view_kind === 'video' ? (
+                                <PlayFrameIcon size={14} />
+                              ) : emp.view_kind === 'code' ? (
+                                <FolderIcon size={14} />
+                              ) : (
+                                <BotIcon size={14} />
+                              )}
+                            </span>
+                            <strong className="ellipsis">{emp.name}</strong>
+                            <span
+                              className={`sdot ${
+                                emp.status === 'running'
+                                  ? 'is-ok'
+                                  : emp.status === 'blocked'
+                                    ? 'is-warn'
+                                    : 'is-idle'
+                              }`}
+                            />
                           </div>
-                        ) : (
-                          wb.employees.length > 1 && (
-                            <button
-                              type="button"
-                              className="btn-ghost is-compact"
-                              onClick={() => setConfirmDeleteEmpId(emp.id)}
-                              title="移除该员工"
+                          <div className="org-emp-meta">
+                            <span className="org-emp-target-label">{studioLabel}</span>
+                          </div>
+                        </button>
+
+                        <div className="org-emp-menu-anchor">
+                          <button
+                            ref={(el) => {
+                              if (el) menuBtnRefs.current.set(emp.id, el);
+                              else menuBtnRefs.current.delete(emp.id);
+                            }}
+                            type="button"
+                            className="icon-btn org-emp-menu-btn"
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen}
+                            aria-label={`更多操作：${emp.name}`}
+                            title={`更多操作：${emp.name}`}
+                            onClick={() => {
+                              setConfirmDeleteEmpId(null);
+                              setOpenMenuEmpId((prev) => (prev === emp.id ? null : emp.id));
+                            }}
+                          >
+                            <MoreHorizontalIcon size={14} />
+                          </button>
+
+                          {menuOpen && (
+                            <div
+                              ref={(el) => {
+                                if (el) menuRefs.current.set(emp.id, el);
+                                else menuRefs.current.delete(emp.id);
+                              }}
+                              className="org-emp-menu"
+                              role="menu"
+                              aria-label={`${emp.name} 员工操作`}
+                              onKeyDown={(e) => handleEmpMenuKeyDown(emp.id, e)}
                             >
-                              移除
-                            </button>
-                          )
-                        )}
+                              <div className="org-emp-menu-meta">
+                                <span>{humanizeRoleId(emp.role_id)}</span>
+                                {hubLabel && <span>组合：{hubLabel}</span>}
+                                {methodLabel && <span>做法：{methodLabel}</span>}
+                                {emp.persona_prompt && (
+                                  <span className="ellipsis" title={emp.persona_prompt}>
+                                    {emp.persona_prompt}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="org-emp-menu-item"
+                                onClick={() => {
+                                  setOpenMenuEmpId(null);
+                                  wb.selectEmployee(emp.id);
+                                }}
+                              >
+                                切换至{studioLabel}
+                              </button>
+                              {wb.employees.length > 1 && (
+                                confirmDeleteEmpId === emp.id ? (
+                                  <div className="org-emp-menu-confirm">
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="btn-danger is-compact"
+                                      onClick={() => {
+                                        void wb.actions.handleDeleteEmployee(emp.id);
+                                        setConfirmDeleteEmpId(null);
+                                        setOpenMenuEmpId(null);
+                                      }}
+                                    >
+                                      确认移除
+                                    </button>
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="btn-ghost is-compact"
+                                      onClick={() => setConfirmDeleteEmpId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="org-emp-menu-item is-danger"
+                                    onClick={() => setConfirmDeleteEmpId(emp.id)}
+                                  >
+                                    移除员工
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );

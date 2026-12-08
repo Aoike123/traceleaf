@@ -3,11 +3,21 @@
  * switcher in center when activeSpace === 'video', and center-right `工作区活动` +
  * far-right `agy-lens` floating popover triggers on the right.
  */
-import type { ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
+import { useEscapeLayer, useOptionalShellNavigation } from '../app/contexts/ShellNavigationContext.tsx';
+import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
 import type { SpaceId } from '../contracts/os.ts';
 import type { VideoModeTab } from '../contracts/video-studio.ts';
 import { getQuickJumpShortcutLabel, t, type Locale } from '../lib/i18n.ts';
-import { ExportIcon, PanelRightIcon, ZoomIcon } from './Icons.tsx';
+import { ExportIcon, MoreHorizontalIcon, PanelRightIcon, ZoomIcon } from './Icons.tsx';
 
 export interface TitleBarProps {
   crumbRoot: string;
@@ -26,6 +36,8 @@ export interface TitleBarProps {
   onToggleRight: () => void;
   onOpenPending?: () => void;
   onOpenPalette: () => void;
+  onOpenOverview?: () => void;
+  onOpenLens?: () => void;
   overviewSlot?: ReactNode;
   lensSlot?: ReactNode;
 }
@@ -47,11 +59,109 @@ export function TitleBar({
   onToggleRight,
   onOpenPending,
   onOpenPalette,
+  onOpenOverview,
+  onOpenLens,
   overviewSlot,
   lensSlot,
 }: TitleBarProps) {
+  const wb = useOptionalWorkbench();
+  const hasShellNav = Boolean(useOptionalShellNavigation());
   const isVideo = activeSpace === 'video';
   const quickJumpShortcut = getQuickJumpShortcutLabel();
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const overflowWrapRef = useRef<HTMLDivElement | null>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+  const overflowMenuId = useId();
+
+  const closeOverflow = useCallback((restoreFocus = false) => {
+    setOverflowOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => {
+        overflowBtnRef.current?.focus({ preventScroll: true });
+      });
+    }
+  }, []);
+
+  useEscapeLayer(
+    2,
+    overflowOpen,
+    () => {
+      closeOverflow(true);
+      return true;
+    },
+    'titlebar-overflow',
+    overflowMenuRef,
+  );
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (overflowWrapRef.current && e.target instanceof Node && !overflowWrapRef.current.contains(e.target)) {
+        setOverflowOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!hasShellNav && e.key === 'Escape') {
+        e.preventDefault();
+        closeOverflow(true);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    const raf = requestAnimationFrame(() => {
+      const firstItem = overflowMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+      firstItem?.focus({ preventScroll: true });
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [closeOverflow, hasShellNav, overflowOpen]);
+
+  const handleOverflowMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      overflowMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+    );
+    if (items.length === 0) return;
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(currentIdx + 1) % items.length]?.focus({ preventScroll: true });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(currentIdx - 1 + items.length) % items.length]?.focus({ preventScroll: true });
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus({ preventScroll: true });
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus({ preventScroll: true });
+    } else if (e.key === 'Tab') {
+      setOverflowOpen(false);
+    }
+  };
+
+  const triggerOverview = () => {
+    setOverflowOpen(false);
+    if (onOpenOverview) {
+      onOpenOverview();
+    } else if (wb) {
+      wb.setLensPopoverOpen(false);
+      wb.setOverviewPopoverOpen(true);
+    }
+  };
+
+  const triggerLens = () => {
+    setOverflowOpen(false);
+    if (onOpenLens) {
+      onOpenLens();
+    } else if (wb) {
+      wb.setOverviewPopoverOpen(false);
+      wb.setLensPopoverOpen(true);
+    }
+  };
 
   return (
     <header className="titlebar">
@@ -112,7 +222,7 @@ export function TitleBar({
       <div className="tb-right">
         <button
           type="button"
-          className="tb-chip is-clickable"
+          className="tb-chip is-clickable tb-desktop-only"
           onClick={onOpenPalette}
           title={`${t(lang, 'titlebar.quickJump')} (${quickJumpShortcut})`}
         >
@@ -124,7 +234,7 @@ export function TitleBar({
         {pendingCount > 0 && onOpenPending && (
           <button
             type="button"
-            className={`tb-chip num is-clickable ${pendingOpen ? 'is-open' : ''}`}
+            className={`tb-chip num is-clickable tb-desktop-only ${pendingOpen ? 'is-open' : ''}`}
             aria-expanded={pendingOpen}
             onClick={onOpenPending}
             title={t(lang, 'titlebar.pendingAria')}
@@ -136,13 +246,15 @@ export function TitleBar({
           </button>
         )}
 
-        {overviewSlot}
-        {lensSlot}
+        <div className="tb-popover-slots">
+          {overviewSlot}
+          {lensSlot}
+        </div>
 
         {hasRightSlot && (
           <button
             type="button"
-            className="tb-icon-btn"
+            className={`tb-icon-btn ${isVideo ? 'tb-desktop-only' : 'tb-mobile-primary'}`}
             onClick={onToggleRight}
             title={t(lang, 'titlebar.toggleRight')}
             aria-label={t(lang, 'titlebar.toggleRight')}
@@ -151,6 +263,112 @@ export function TitleBar({
             <PanelRightIcon />
           </button>
         )}
+
+        {!hasRightSlot && !isVideo && (
+          <button
+            type="button"
+            className="tb-icon-btn tb-mobile-only"
+            onClick={onOpenPalette}
+            title={`${t(lang, 'titlebar.quickJump')} (${quickJumpShortcut})`}
+            aria-label={t(lang, 'titlebar.quickJump')}
+          >
+            <ZoomIcon size={13} />
+          </button>
+        )}
+
+        <div className="tb-overflow-wrap" ref={overflowWrapRef}>
+          <button
+            ref={overflowBtnRef}
+            type="button"
+            className={`tb-icon-btn tb-overflow-btn ${overflowOpen ? 'is-open' : ''}`}
+            aria-haspopup="menu"
+            aria-expanded={overflowOpen}
+            aria-controls={overflowOpen ? overflowMenuId : undefined}
+            aria-label={lang === 'en' ? 'More titlebar actions' : '更多顶栏操作'}
+            title={lang === 'en' ? 'More titlebar actions' : '更多顶栏操作'}
+            onClick={() => setOverflowOpen((v) => !v)}
+          >
+            <MoreHorizontalIcon size={14} />
+            {pendingCount > 0 && <span className="sdot is-warn tb-overflow-dot" aria-hidden="true" />}
+          </button>
+
+          {overflowOpen && (
+            <div
+              ref={overflowMenuRef}
+              id={overflowMenuId}
+              className="tb-overflow-menu"
+              role="menu"
+              aria-label={lang === 'en' ? 'Titlebar overflow menu' : '顶栏更多操作'}
+              onKeyDown={handleOverflowMenuKeyDown}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="tb-overflow-item"
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onOpenPalette();
+                }}
+              >
+                <span>{t(lang, 'titlebar.quickJump')}</span>
+                <span className="tb-kbd">{quickJumpShortcut}</span>
+              </button>
+
+              {pendingCount > 0 && onOpenPending && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tb-overflow-item"
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onOpenPending();
+                  }}
+                >
+                  <span>
+                    {t(lang, 'titlebar.pending')} ({pendingCount})
+                  </span>
+                  <span className="sdot is-warn" aria-hidden="true" />
+                </button>
+              )}
+
+              {(overviewSlot || onOpenOverview) && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tb-overflow-item"
+                  onClick={triggerOverview}
+                >
+                  <span>{lang === 'en' ? 'Workspace Activity' : '工作区活动'}</span>
+                </button>
+              )}
+
+              {(lensSlot || onOpenLens) && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tb-overflow-item"
+                  onClick={triggerLens}
+                >
+                  <span>{lang === 'en' ? 'Telemetry & Cost' : '算力与费用监测'}</span>
+                </button>
+              )}
+
+              {hasRightSlot && isVideo && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tb-overflow-item"
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onToggleRight();
+                  }}
+                >
+                  <span>{t(lang, 'titlebar.toggleRight')}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );

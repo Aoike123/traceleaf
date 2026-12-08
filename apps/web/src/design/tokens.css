@@ -34,6 +34,17 @@
   --border-control: #677182;
   --border-control-hover: #838e9f;
   --line-control: var(--border-control);
+  --timeline-jog-track: #677182;
+  --timeline-tick: #5d6676;
+  --timeline-clip-bg: #232a37;
+  --timeline-clip-border: #707b8f;
+  --timeline-clip-voice-bg: #153436;
+  --timeline-clip-voice-border: #38a39d;
+  --timeline-clip-subcomp-bg: #2b2113;
+  --timeline-clip-subcomp-border: #c58430;
+  --timeline-clip-muted-bg: #1e242f;
+  --timeline-clip-muted-border: #6a7587;
+  --timeline-clip-trim: #b6bfcc;
   --raise: rgba(255, 255, 255, 0.05);
   --raise-strong: rgba(255, 255, 255, 0.09);
   --empty: color-mix(in srgb, var(--dim) 24%, transparent);

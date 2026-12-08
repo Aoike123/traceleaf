@@ -18,10 +18,25 @@ import type {
   RoleViewData,
   StudioId,
 } from '../../contracts/os.ts';
-import { PlusIcon } from '../../shell/Icons.tsx';
+import { CloseIcon, PlusIcon } from '../../shell/Icons.tsx';
 import { WorkshopStage } from '../workshop/WorkshopStage.tsx';
 import { GuardrailsPanel } from './GuardrailsPanel.tsx';
 import { RoleRoutingPanel } from './RoleRoutingPanel.tsx';
+
+export function filterUnassignedMethodsForHub<
+  T extends { id: string; title: string; summary?: string; scope?: string },
+>(
+  methods: ReadonlyArray<T>,
+  assignedMethodIds: ReadonlySet<string>,
+  searchQuery: string,
+): T[] {
+  const q = searchQuery.trim().toLowerCase();
+  return methods.filter((m) => {
+    if (assignedMethodIds.has(m.id)) return false;
+    if (!q) return true;
+    return `${m.title} ${m.summary ?? ''} ${m.scope ?? ''}`.toLowerCase().includes(q);
+  });
+}
 
 export interface StrategyStageProps {
   profiles: RoleProfile[];
@@ -67,6 +82,8 @@ export function StrategyStage({
   const [hubModel, setHubModel] = useState('');
   const [confirmDeleteHubId, setConfirmDeleteHubId] = useState<string | null>(null);
   const [hubBusy, setHubBusy] = useState(false);
+  const [openPickerHubId, setOpenPickerHubId] = useState<string | null>(null);
+  const [hubMethodSearch, setHubMethodSearch] = useState('');
 
   const hubDirty = creatingHub && Boolean(hubName.trim() || hubDesc.trim() || hubModel.trim());
   const hasUnsavedDraft =
@@ -367,8 +384,16 @@ export function StrategyStage({
               </div>
             )}
             {wb.comboHubs.map((hub) => {
-              const linkedMethods = bindingsByHub.get(hub.id) ?? [];
+              const linkedMethods = [...(bindingsByHub.get(hub.id) ?? [])].sort(
+                (a, b) => a.rank - b.rank || a.sortOrder - b.sortOrder,
+              );
               const linkedMethodIds = new Set(linkedMethods.map((m) => m.methodId));
+              const pickerOpen = openPickerHubId === hub.id;
+              const availableMethods = filterUnassignedMethodsForHub(
+                wb.methodsData,
+                linkedMethodIds,
+                pickerOpen ? hubMethodSearch : '',
+              );
               const trackSummary = hub.primary_track
                 ? hub.primary_track.track === 'adaptive'
                   ? `自适应 · ${hub.primary_track.model ?? '默认'}`
@@ -422,46 +447,47 @@ export function StrategyStage({
                   </div>
 
                   <div className="combo-hub-bindings">
-                    <span className="dim" style={{ fontSize: 11.5 }}>
-                      关联做法（推荐 / 备选 / 生效顺位）：
-                    </span>
-                    <div className="seg-pills">
-                      {wb.methodsData.map((method) => {
-                        const binding = linkedMethods.find((m) => m.methodId === method.id);
-                        const active = Boolean(binding);
-                        return (
-                          <div
-                            key={method.id}
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                          >
-                            <button
-                              type="button"
-                              className="btn-inst is-compact"
-                              aria-pressed={active}
-                              onClick={() =>
-                                void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
-                                  isRecommended: true,
-                                  sortOrder: linkedMethods.length + 1,
-                                  unlink: active,
-                                })
-                              }
-                            >
-                              <span>{method.title}</span>
-                               {binding && (
-                                 <span className="dim num" style={{ marginLeft: 4 }}>
-                                   {binding.recommended ? '推荐' : '备选'} · 生效顺位 #{binding.rank}
-                                   {binding.isActiveEffective ? ' · 当前生效' : ''}
-                                   {binding.fallbackReason ? ` (${binding.fallbackReason})` : ''}
-                                 </span>
-                               )}
-                            </button>
-                            {binding && (
+                    <div className="combo-hub-bindings-head">
+                      <span className="dim" style={{ fontSize: 11.5 }}>
+                        已关联做法（{linkedMethods.length}）
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-inst is-compact"
+                        aria-expanded={pickerOpen}
+                        onClick={() => {
+                          setHubMethodSearch('');
+                          setOpenPickerHubId((prev) => (prev === hub.id ? null : hub.id));
+                        }}
+                      >
+                        <PlusIcon size={11} />
+                        <span>{pickerOpen ? '收起选择器' : '添加关联做法'}</span>
+                      </button>
+                    </div>
+
+                    {linkedMethods.length === 0 ? (
+                      <p className="dim combo-hub-empty">
+                        暂未关联做法，点击右上角「添加关联做法」搜索挂载。
+                      </p>
+                    ) : (
+                      <div className="combo-hub-assigned-list">
+                        {linkedMethods.map((binding) => (
+                          <div className="combo-hub-assigned-row" key={binding.methodId}>
+                            <div className="combo-hub-assigned-meta">
+                              <strong>{binding.title}</strong>
+                              <span className="dim num">
+                                {binding.recommended ? '推荐' : '备选'} · 生效顺位 #{binding.rank}
+                                {binding.isActiveEffective ? ' · 当前生效' : ''}
+                                {binding.fallbackReason ? ` (${binding.fallbackReason})` : ''}
+                              </span>
+                            </div>
+                            <div className="action-row">
                               <button
                                 type="button"
                                 className="btn-ghost is-compact"
                                 title={binding.recommended ? '切换为备选组合' : '设为推荐组合'}
                                 onClick={() =>
-                                  void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
+                                  void wb.actions.handleLinkMethodComboHub(binding.methodId, hub.id, {
                                     isRecommended: !binding.recommended,
                                     sortOrder: binding.sortOrder,
                                   })
@@ -469,11 +495,66 @@ export function StrategyStage({
                               >
                                 {binding.recommended ? '转备选' : '设推荐'}
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label={`移除关联做法 ${binding.title}`}
+                                title={`移除关联做法 ${binding.title}`}
+                                onClick={() =>
+                                  void wb.actions.handleLinkMethodComboHub(binding.methodId, hub.id, {
+                                    isRecommended: binding.recommended,
+                                    sortOrder: binding.sortOrder,
+                                    unlink: true,
+                                  })
+                                }
+                              >
+                                <CloseIcon size={11} />
+                              </button>
+                            </div>
                           </div>
-                        );
-                      })}
-                    </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {pickerOpen && (
+                      <div className="combo-hub-picker">
+                        <input
+                          type="search"
+                          className="dk-input"
+                          aria-label={`搜索可添加至 ${hub.name} 的做法`}
+                          placeholder="搜索做法名称或适用范围…"
+                          value={hubMethodSearch}
+                          onChange={(e) => setHubMethodSearch(e.target.value)}
+                        />
+                        <div className="combo-hub-picker-list">
+                          {availableMethods.length === 0 ? (
+                            <span className="dim" style={{ fontSize: 11.5 }}>
+                              {wb.methodsData.length === linkedMethods.length
+                                ? '全部做法已关联到此组合 Hub'
+                                : '没有匹配的可添加做法'}
+                            </span>
+                          ) : (
+                            availableMethods.map((method) => (
+                              <button
+                                key={method.id}
+                                type="button"
+                                className="combo-hub-picker-item"
+                                onClick={() => {
+                                  void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
+                                    isRecommended: true,
+                                    sortOrder: linkedMethods.length + 1,
+                                    unlink: false,
+                                  });
+                                }}
+                              >
+                                <span className="ellipsis">{method.title}</span>
+                                <span className="dim">+ 关联</span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </section>
               );

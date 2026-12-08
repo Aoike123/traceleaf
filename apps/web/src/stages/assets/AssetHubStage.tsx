@@ -17,7 +17,7 @@ import {
   type GlobalAssetRecord,
   type UpsertGlobalAssetRequest,
 } from '../../lib/bridge/platform.ts';
-import { CloseIcon } from '../../shell/Icons.tsx';
+import { BackArrowIcon, CloseIcon } from '../../shell/Icons.tsx';
 import { getOrCreateDarkroomPortalRoot } from '../../shell/shellTelemetryHelpers.ts';
 import { previewVideoStudio } from '../../studios/video/ports/videoStudioPort.ts';
 import { AssetForm } from './AssetForm.tsx';
@@ -151,12 +151,22 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   }, [inTrash, reload]);
 
   const needle = query.trim().toLowerCase();
+  const isFiltered = needle.length > 0;
   const visible = records.filter((asset) => {
     const categoryMatches = tab === 'all' || tab === 'trash' || getAssetKind(asset) === tab;
     const matches = [asset.title, asset.summary, asset.pack, ...asset.tags].join(' ').toLowerCase();
     return asset.trashed === inTrash && categoryMatches && matches.includes(needle);
   });
   const selected = records.find((asset) => asset.id === selectedId && asset.trashed === inTrash);
+  const gridScrollRef = useRef<HTMLDivElement | null>(null);
+  const handleBackToGrid = () => {
+    setSelectedId(null);
+    setEditing(false);
+    requestAnimationFrame(() => {
+      const firstCard = gridScrollRef.current?.querySelector<HTMLButtonElement>('.asset-card');
+      firstCard?.focus({ preventScroll: true });
+    });
+  };
 
   function selectTab(value: Tab) {
     if (value === tab) return;
@@ -296,8 +306,11 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
 
   return (
-    <section className="space-view asset-hub-shell" data-testid="asset-hub-stage">
-      <header className="asset-hub-topbar" style={{ overflowX: 'auto' }}>
+    <section
+      className={`space-view asset-hub-shell${selected ? ' has-selection' : ''}`}
+      data-testid="asset-hub-stage"
+    >
+      <header className="asset-hub-topbar">
         <div
           className="seg"
           role="tablist"
@@ -339,9 +352,14 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 type="button"
                 className="btn-danger"
                 disabled={busy}
-                onClick={() => setEmptyTrashModal(createEmptyTrashSnapshot(visible))}
+                aria-label={
+                  isFiltered
+                    ? `永久删除筛选结果 (${visible.length}) / Delete filtered items`
+                    : `清空回收站 (${visible.length})`
+                }
+                onClick={() => setEmptyTrashModal(createEmptyTrashSnapshot(visible, { isFiltered }))}
               >
-                清空回收站
+                {isFiltered ? `永久删除筛选结果 (${visible.length})` : '清空回收站'}
               </button>
             </div>
           )}
@@ -357,7 +375,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
         </div>
       </header>
       <div className="asset-hub-body">
-        <div className="asset-hub-grid-scroll" aria-busy={loading}>
+        <div className="asset-hub-grid-scroll" ref={gridScrollRef} aria-busy={loading}>
           {message && (
             <p role={message.error ? 'alert' : 'status'} style={{ color: message.error ? 'var(--crit-soft)' : 'var(--ok-soft)' }}>
               {message.text}
@@ -442,11 +460,26 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           <aside
             className="asset-hub-drawer asset-detail-drawer"
             aria-label="资产详情"
-            style={{ width: 'min(340px, 52%)', scrollbarGutter: 'stable' }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <strong className="ellipsis">{selected.title}</strong>
-              <button type="button" className="icon-btn" aria-label="关闭资产详情" disabled={busy} onClick={() => setSelectedId(null)}>
+            <div className="asset-detail-head">
+              <button
+                type="button"
+                className="btn-ghost is-compact asset-detail-back"
+                aria-label="返回资产列表"
+                disabled={busy}
+                onClick={handleBackToGrid}
+              >
+                <BackArrowIcon size={12} />
+                <span>返回列表</span>
+              </button>
+              <strong className="ellipsis asset-detail-title">{selected.title}</strong>
+              <button
+                type="button"
+                className="icon-btn asset-detail-close"
+                aria-label="关闭资产详情"
+                disabled={busy}
+                onClick={() => setSelectedId(null)}
+              >
                 <CloseIcon />
               </button>
             </div>
@@ -552,7 +585,9 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
             style={{ width: 'min(460px, calc(100vw - 32px))', padding: 18 }}
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <strong id="asset-empty-trash-title">确认清空回收站</strong>
+              <strong id="asset-empty-trash-title">
+                {emptyTrashModal.isFiltered ? '确认永久删除筛选结果' : '确认清空回收站'}
+              </strong>
               <button
                 type="button"
                 className="icon-btn"
@@ -564,11 +599,26 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               </button>
             </div>
             <p className="dim" style={{ margin: '10px 0 6px', fontSize: 13 }}>
-              即将永久删除已筛选的 <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> 项回收站资产（Permanently delete {emptyTrashModal.count} filtered items）。
+              {emptyTrashModal.isFiltered ? (
+                <>
+                  即将永久删除当前筛选命中的 <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> 项回收站资产（Delete filtered items）。
+                </>
+              ) : (
+                <>
+                  即将永久删除回收站中的 <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> 项资产。
+                </>
+              )}
             </p>
-            <p className="dim" style={{ margin: '0 0 10px', fontSize: 12 }}>
-              列表已按打开弹窗时的筛选快照锁定，仅删除当前锁定的 {emptyTrashModal.count} 项，不可恢复。
+            <p className="dim" style={{ margin: '0 0 8px', fontSize: 12 }}>
+              列表已按打开弹窗时的筛选快照锁定，仅删除以下 {emptyTrashModal.count} 项，不可恢复：
             </p>
+            <ul className="asset-trash-confirm-list" aria-label="即将删除的资产名称">
+              {emptyTrashModal.ids.map((id) => (
+                <li key={id} className="ellipsis">
+                  {emptyTrashModal.titlesById[id] ?? id}
+                </li>
+              ))}
+            </ul>
             {emptyTrashModal.errorSummary && (
               <div className="error-banner" role="alert" style={{ marginBottom: 10 }}>
                 <span>{emptyTrashModal.errorSummary}</span>

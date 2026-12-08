@@ -3,6 +3,7 @@ export interface EmptyTrashSnapshot {
   count: number;
   titlesById: Record<string, string>;
   failedIds: string[];
+  isFiltered?: boolean;
   errorSummary?: string;
 }
 
@@ -21,6 +22,7 @@ export interface BatchTrashExecutionResult {
 
 export function createEmptyTrashSnapshot(
   items: ReadonlyArray<{ id: string; title: string }>,
+  options?: { isFiltered?: boolean },
 ): EmptyTrashSnapshot {
   const uniqueIds: string[] = [];
   const titlesById: Record<string, string> = {};
@@ -34,6 +36,7 @@ export function createEmptyTrashSnapshot(
     count: uniqueIds.length,
     titlesById,
     failedIds: [],
+    isFiltered: Boolean(options?.isFiltered),
   };
 }
 
@@ -85,6 +88,7 @@ export async function executeLockedBatchTrashDelete(
       count: failed.length,
       titlesById: nextTitles,
       failedIds: failed.map((f) => f.id),
+      isFiltered: snapshot.isFiltered,
       errorSummary: summaryMessage,
     },
     summaryMessage,
