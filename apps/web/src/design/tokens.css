@@ -30,6 +30,10 @@
   --disabled: #737d8c;
   --line: rgba(255, 255, 255, 0.09);
   --line-soft: rgba(255, 255, 255, 0.06);
+  --line-subtle: var(--line-soft);
+  --border-control: #677182;
+  --border-control-hover: #838e9f;
+  --line-control: var(--border-control);
   --raise: rgba(255, 255, 255, 0.05);
   --raise-strong: rgba(255, 255, 255, 0.09);
   --empty: color-mix(in srgb, var(--dim) 24%, transparent);
@@ -129,4 +133,21 @@
   --right-w: 368px;
   --center-max: 820px;
   --center-gap: 16px;
+
+  /* ---- Unified Darkroom Portal & Stacking Aliases ---- */
+  --bg-monitor: var(--surface-monitor);
+  --bg-stage: var(--surface);
+  --bg-panel: var(--surface-panel);
+  --bg-strip: var(--surface-strip);
+  --bg-card: var(--surface-card);
+  --bg-raise: var(--surface-raise);
+  --text-primary: var(--fg);
+  --text-secondary: var(--dim);
+  --text-muted: var(--muted);
+  --z-base: 1;
+  --z-canvas-ui: 20;
+  --z-floating-window: 40;
+  --z-popover-menu: 60;
+  --z-sheet-drawer: 80;
+  --z-modal-dialog: 100;
 }

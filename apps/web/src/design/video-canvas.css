@@ -48,8 +48,24 @@
   --vw-disabled: var(--disabled);
 
   --vw-line: var(--line);
-  --vw-line-1: var(--line-soft);
-  --vw-control-bd: rgba(255, 255, 255, 0.24);
+  --vw-line-1: var(--line-subtle, var(--line-soft));
+  --vw-control-bd: var(--border-control);
+  --vw-control-bd-hover: var(--border-control-hover);
+  --bg-monitor: var(--surface-monitor);
+  --bg-stage: var(--surface);
+  --bg-panel: var(--surface-panel);
+  --bg-strip: var(--surface-strip);
+  --bg-card: var(--surface-card);
+  --bg-raise: var(--surface-raise);
+  --text-primary: var(--fg);
+  --text-secondary: var(--dim);
+  --text-muted: var(--muted);
+  --z-base: 1;
+  --z-canvas-ui: 20;
+  --z-floating-window: 40;
+  --z-popover-menu: 60;
+  --z-sheet-drawer: 80;
+  --z-modal-dialog: 100;
   --vw-hover: var(--raise);
   --vw-hover-2: var(--raise-strong);
 
@@ -405,6 +421,11 @@
   opacity: 1;
 }
 
+.vw-input:hover:not(:focus):not(:disabled),
+.vw-textarea:hover:not(:focus):not(:disabled) {
+  border-color: var(--vw-control-bd-hover);
+}
+
 .vw-input:focus {
   border-color: var(--vw-sel);
   box-shadow: var(--vw-focus-ring);
@@ -526,7 +547,7 @@
   padding: 0 8px;
   height: 28px;
   border-radius: var(--vw-r);
-  border: 1px solid var(--vw-line);
+  border: 1px solid var(--vw-control-bd);
   background: var(--vw-card);
   color: var(--vw-text-3);
 }

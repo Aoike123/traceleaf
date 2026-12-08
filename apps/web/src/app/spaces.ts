@@ -131,3 +131,91 @@ export const STUDIO_NAV_SPACES: readonly SpaceId[] = ['code', 'video'];
 export const LIBRARY_NAV_SPACES: readonly SpaceId[] = ['assets', 'workshop'];
 export const CONFIG_NAV_SPACES: readonly SpaceId[] = ['strategy', 'engines', 'settings'];
 export const UTILITY_NAV_SPACES: readonly SpaceId[] = CONFIG_NAV_SPACES;
+
+export interface ViewportSidebarYieldInput {
+  viewportWidth: number;
+  leftExpandedWidth?: number;
+  leftCompactWidth?: number;
+  rightExpandedWidth?: number;
+  minCenterWidthNarrow?: number;
+  minCenterWidthWide?: number;
+}
+
+export interface ViewportSidebarYieldPlan {
+  viewportWidth: number;
+  minCenterWidth: number;
+  yieldRight: boolean;
+  yieldLeft: boolean;
+  overlaySidebars: boolean;
+  effectiveLeftWidth: number;
+  effectiveRightWidth: number;
+  centerWidth: number;
+}
+
+/**
+ * Computes narrow-viewport sidebar auto-yield so the center stage preserves
+ * usable minimum width (>= 240px at 320px, >= 420px at 800px) without
+ * crowding out primary navigation or workspace context.
+ */
+export function resolveViewportSidebarYield({
+  viewportWidth,
+  leftExpandedWidth = 236,
+  leftCompactWidth = 52,
+  rightExpandedWidth = 368,
+  minCenterWidthNarrow = 240,
+  minCenterWidthWide = 420,
+}: ViewportSidebarYieldInput): ViewportSidebarYieldPlan {
+  const safeViewport = Math.max(320, Math.round(viewportWidth));
+  if (safeViewport <= 768) {
+    const compactWidth = Math.min(leftCompactWidth, 48);
+    const centerWidth = Math.max(minCenterWidthNarrow, safeViewport - compactWidth);
+    return {
+      viewportWidth: safeViewport,
+      minCenterWidth: minCenterWidthNarrow,
+      yieldRight: true,
+      yieldLeft: true,
+      overlaySidebars: true,
+      effectiveLeftWidth: compactWidth,
+      effectiveRightWidth: 0,
+      centerWidth,
+    };
+  }
+
+  if (leftExpandedWidth + rightExpandedWidth + minCenterWidthWide <= safeViewport) {
+    return {
+      viewportWidth: safeViewport,
+      minCenterWidth: minCenterWidthWide,
+      yieldRight: false,
+      yieldLeft: false,
+      overlaySidebars: false,
+      effectiveLeftWidth: leftExpandedWidth,
+      effectiveRightWidth: rightExpandedWidth,
+      centerWidth: safeViewport - leftExpandedWidth - rightExpandedWidth,
+    };
+  }
+
+  // First yield secondary right inspector so primary tree + center stage fit >= 420px (e.g. 800px)
+  if (leftExpandedWidth + minCenterWidthWide <= safeViewport) {
+    return {
+      viewportWidth: safeViewport,
+      minCenterWidth: minCenterWidthWide,
+      yieldRight: true,
+      yieldLeft: false,
+      overlaySidebars: true,
+      effectiveLeftWidth: leftExpandedWidth,
+      effectiveRightWidth: 0,
+      centerWidth: safeViewport - leftExpandedWidth,
+    };
+  }
+
+  return {
+    viewportWidth: safeViewport,
+    minCenterWidth: minCenterWidthWide,
+    yieldRight: true,
+    yieldLeft: true,
+    overlaySidebars: true,
+    effectiveLeftWidth: leftCompactWidth,
+    effectiveRightWidth: 0,
+    centerWidth: Math.max(minCenterWidthWide, safeViewport - leftCompactWidth),
+  };
+}

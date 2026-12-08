@@ -332,17 +332,24 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mql = window.matchMedia('(max-width: 768px)');
-    const applyCompactIfMobile = (matches: boolean) => {
-      if (!matches) return;
-      setLeftCompact(true);
-      setRightCollapsed(true);
-      setVideoDrawerCollapsed(true);
+    const narrowMql = window.matchMedia('(max-width: 1040px)');
+    const mobileMql = window.matchMedia('(max-width: 768px)');
+    const applyYield = () => {
+      if (narrowMql.matches) {
+        setRightCollapsed(true);
+        setVideoDrawerCollapsed(true);
+      }
+      if (mobileMql.matches) {
+        setLeftCompact(true);
+      }
     };
-    applyCompactIfMobile(mql.matches);
-    const onChange = (e: MediaQueryListEvent) => applyCompactIfMobile(e.matches);
-    mql.addEventListener('change', onChange);
-    return () => mql.removeEventListener('change', onChange);
+    applyYield();
+    narrowMql.addEventListener('change', applyYield);
+    mobileMql.addEventListener('change', applyYield);
+    return () => {
+      narrowMql.removeEventListener('change', applyYield);
+      mobileMql.removeEventListener('change', applyYield);
+    };
   }, [setRightCollapsed]);
 
   const prevSpaceRef = useRef<SpaceId>(DEFAULT_SPACE);

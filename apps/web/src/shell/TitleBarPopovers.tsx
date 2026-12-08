@@ -92,14 +92,29 @@ export function OverviewTitleTrigger({
   const dialogId = useId();
   const presence = usePopoverPresence(wb.overviewPopoverOpen, 150);
 
+  const threadWorkspaceById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const th of wb.threads) {
+      if (th.id && th.workspace_id) map.set(th.id, th.workspace_id);
+    }
+    for (const th of wb.tauriThreads ?? []) {
+      if (th.id && th.workspace_id && !map.has(th.id)) {
+        map.set(th.id, th.workspace_id);
+      }
+    }
+    return map;
+  }, [wb.tauriThreads, wb.threads]);
+
   const activity = useMemo(
     () =>
       deduplicateWorkspaceActivity({
         summary,
         runningTasks: wb.derived.runningTasks,
         runningTaskIds: wb.runningTaskIds,
+        activeWorkspaceId: wb.activeWorkspaceId,
+        threadWorkspaceById,
       }),
-    [summary, wb.derived.runningTasks, wb.runningTaskIds],
+    [summary, threadWorkspaceById, wb.activeWorkspaceId, wb.derived.runningTasks, wb.runningTaskIds],
   );
   const activeCount = activity.taskCount + activity.subagentsCount;
 
@@ -138,8 +153,6 @@ export function OverviewTitleTrigger({
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [wb, wb.overviewPopoverOpen]);
 
-  if (!activity.hasContent && !wb.overviewPopoverOpen && !presence.rendered) return null;
-
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
       <button
@@ -163,7 +176,7 @@ export function OverviewTitleTrigger({
             <span className="del">-{activity.reviewDeletions}</span>
           </span>
         )}
-        {activeCount > 0 && <span className="dim">· {activeCount}</span>}
+        <span className="dim">· {activeCount}</span>
         <ChevronIcon size={10} />
       </button>
 
@@ -272,6 +285,12 @@ export function OverviewTitleTrigger({
             <div className="tb-overview-empty">
               <span>当前工作区暂无活跃任务或变更明细</span>
               <span className="dim">当有进行中的任务、代码改动或终端会话时，会按任务去重汇总在此。</span>
+            </div>
+          )}
+          {activity.crossWorkspaceTaskCount > 0 && (
+            <div className="tb-overview-cross-ws">
+              <span className="dim">其他工作区并行中（已隔离）</span>
+              <span className="tb-ov-tag num">{activity.crossWorkspaceTaskCount} 项</span>
             </div>
           )}
         </div>

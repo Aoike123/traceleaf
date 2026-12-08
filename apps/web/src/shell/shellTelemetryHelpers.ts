@@ -2,6 +2,25 @@ import type { RunningTaskSeed } from '../contracts/os.ts';
 import type { BridgeStatus } from '../lib/bridge.ts';
 import type { BrowserSessionSnapshot } from '../lib/bridge/platform.ts';
 
+export const DARKROOM_PORTAL_ROOT_ID = 'vw-overlay-portal-root';
+
+export function getOrCreateDarkroomPortalRoot(doc?: Document | null): HTMLElement | null {
+  const targetDoc = doc ?? (typeof document !== 'undefined' ? document : null);
+  if (!targetDoc || !targetDoc.body) return null;
+  let root =
+    targetDoc.getElementById(DARKROOM_PORTAL_ROOT_ID) ??
+    targetDoc.getElementById('vw-portal-root');
+  if (!root) {
+    root = targetDoc.createElement('div');
+    root.id = DARKROOM_PORTAL_ROOT_ID;
+    root.className = 'vw-overlay-root';
+    targetDoc.body.appendChild(root);
+  } else if (!root.classList.contains('vw-overlay-root')) {
+    root.classList.add('vw-overlay-root');
+  }
+  return root;
+}
+
 export type ActivityCategory =
   | 'subagent'
   | 'review'
@@ -15,11 +34,13 @@ export interface ActivitySummaryItem {
   category: ActivityCategory;
   title: string;
   meta?: string;
+  workspaceId?: string | null;
   actionLabel?: string;
   onAction?: () => void;
 }
 
 export interface ActivitySummaryInput {
+  workspaceId?: string | null;
   subagentsCount?: number;
   reviewStats?: { additions: number; deletions: number } | null;
   filesCount?: number;
@@ -28,6 +49,11 @@ export interface ActivitySummaryInput {
   activeTaskIds?: readonly string[];
   artifactsCount?: number;
   items?: readonly ActivitySummaryItem[];
+}
+
+export interface ScopedRunningTaskInput
+  extends Pick<RunningTaskSeed, 'id' | 'title' | 'subtitle'> {
+  workspaceId?: string | null;
 }
 
 export interface DeduplicatedWorkspaceActivity {
@@ -42,31 +68,122 @@ export interface DeduplicatedWorkspaceActivity {
   reviewTotal: number;
   items: ActivitySummaryItem[];
   hasContent: boolean;
+  crossWorkspaceTaskCount: number;
+  crossWorkspaceTasks: ScopedRunningTaskInput[];
+}
+
+function lookupThreadWorkspace(
+  taskId: string,
+  mapOrRecord?:
+    | ReadonlyMap<string, string | null | undefined>
+    | Readonly<Record<string, string | null | undefined>>,
+): string | null {
+  if (!mapOrRecord) return null;
+  const raw =
+    mapOrRecord instanceof Map
+      ? mapOrRecord.get(taskId)
+      : (mapOrRecord as Record<string, string | null | undefined>)[taskId];
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
 }
 
 export function deduplicateWorkspaceActivity(params: {
   summary?: ActivitySummaryInput | null;
-  runningTasks?: ReadonlyArray<Pick<RunningTaskSeed, 'id' | 'title' | 'subtitle'>>;
+  runningTasks?: ReadonlyArray<ScopedRunningTaskInput>;
   runningTaskIds?: readonly string[];
+  activeWorkspaceId?: string | null;
+  threadWorkspaceById?:
+    | ReadonlyMap<string, string | null | undefined>
+    | Readonly<Record<string, string | null | undefined>>;
 }): DeduplicatedWorkspaceActivity {
-  const { summary, runningTasks = [], runningTaskIds = [] } = params;
-  const taskIdSet = new Set<string>();
+  const {
+    summary,
+    runningTasks = [],
+    runningTaskIds = [],
+    activeWorkspaceId,
+    threadWorkspaceById,
+  } = params;
+  const scopedWorkspace = activeWorkspaceId?.trim() || null;
+  const summaryTaskIds = new Set<string>();
   for (const id of summary?.activeTaskIds ?? []) {
-    if (id.trim()) taskIdSet.add(id.trim());
+    if (id.trim()) summaryTaskIds.add(id.trim());
+  }
+
+  const belongsToActiveWorkspace = (
+    taskId: string,
+    explicitWorkspaceId?: string | null,
+  ): 'current' | 'other' => {
+    if (!scopedWorkspace) return 'current';
+    const explicit = explicitWorkspaceId?.trim() || null;
+    if (explicit) {
+      return explicit === scopedWorkspace ? 'current' : 'other';
+    }
+    const mapped = lookupThreadWorkspace(taskId, threadWorkspaceById);
+    if (mapped) {
+      return mapped === scopedWorkspace ? 'current' : 'other';
+    }
+    if (summaryTaskIds.has(taskId)) {
+      return !summary?.workspaceId || summary.workspaceId === scopedWorkspace ? 'current' : 'other';
+    }
+    return threadWorkspaceById ? 'other' : 'current';
+  };
+
+  const taskIdSet = new Set<string>();
+  const crossWorkspaceIdSet = new Set<string>();
+  const crossWorkspaceTasks: ScopedRunningTaskInput[] = [];
+
+  for (const id of summaryTaskIds) {
+    if (!scopedWorkspace || !summary?.workspaceId || summary.workspaceId === scopedWorkspace) {
+      taskIdSet.add(id);
+    }
   }
   for (const task of runningTasks) {
-    if (task.id.trim()) taskIdSet.add(task.id.trim());
+    const tid = task.id.trim();
+    if (!tid) continue;
+    if (belongsToActiveWorkspace(tid, task.workspaceId) === 'current') {
+      taskIdSet.add(tid);
+    } else if (!crossWorkspaceIdSet.has(tid)) {
+      crossWorkspaceIdSet.add(tid);
+      crossWorkspaceTasks.push({
+        ...task,
+        workspaceId: task.workspaceId ?? lookupThreadWorkspace(tid, threadWorkspaceById),
+      });
+    }
   }
   for (const id of runningTaskIds) {
-    if (id.trim()) taskIdSet.add(id.trim());
+    const tid = id.trim();
+    if (!tid) continue;
+    if (belongsToActiveWorkspace(tid) === 'current') {
+      taskIdSet.add(tid);
+    } else if (!crossWorkspaceIdSet.has(tid)) {
+      crossWorkspaceIdSet.add(tid);
+      crossWorkspaceTasks.push({
+        id: tid,
+        title: tid,
+        subtitle: '其他工作区运行中',
+        workspaceId: lookupThreadWorkspace(tid, threadWorkspaceById),
+      });
+    }
   }
 
   const dedupedItems = new Map<string, ActivitySummaryItem>();
   for (const item of summary?.items ?? []) {
     if (!item.id) continue;
+    if (
+      scopedWorkspace &&
+      item.workspaceId &&
+      item.workspaceId !== scopedWorkspace
+    ) {
+      continue;
+    }
     if (item.category === 'task') {
       const normalizedTaskId = item.id.replace(/^task:/, '').trim();
-      if (normalizedTaskId) taskIdSet.add(normalizedTaskId);
+      if (normalizedTaskId) {
+        if (belongsToActiveWorkspace(normalizedTaskId, item.workspaceId) === 'current') {
+          taskIdSet.add(normalizedTaskId);
+        } else {
+          continue;
+        }
+      }
     }
     if (!dedupedItems.has(item.id)) {
       dedupedItems.set(item.id, item);
@@ -74,13 +191,16 @@ export function deduplicateWorkspaceActivity(params: {
   }
 
   for (const task of runningTasks) {
-    const taskItemId = `task:${task.id}`;
-    if (!dedupedItems.has(taskItemId) && !dedupedItems.has(task.id)) {
+    const tid = task.id.trim();
+    if (!tid || belongsToActiveWorkspace(tid, task.workspaceId) !== 'current') continue;
+    const taskItemId = `task:${tid}`;
+    if (!dedupedItems.has(taskItemId) && !dedupedItems.has(tid)) {
       dedupedItems.set(taskItemId, {
         id: taskItemId,
         category: 'task',
         title: task.title,
         meta: task.subtitle,
+        workspaceId: task.workspaceId ?? scopedWorkspace,
       });
     }
   }
@@ -119,6 +239,8 @@ export function deduplicateWorkspaceActivity(params: {
     reviewTotal,
     items,
     hasContent,
+    crossWorkspaceTaskCount: crossWorkspaceTasks.length,
+    crossWorkspaceTasks,
   };
 }
 

@@ -8,6 +8,7 @@
  */
 import type { ReactNode } from 'react';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
+import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
 import type { DepartmentRecord, EmployeeRecord, PluginOverlayId } from '../contracts/os.ts';
 import type { BridgeStatus } from '../lib/bridge.ts';
 import { t, type Locale } from '../lib/i18n.ts';
@@ -30,6 +31,7 @@ export interface LeftRailProps {
   activeOverlay: PluginOverlayId | null;
   activeDepartment?: DepartmentRecord | null;
   activeEmployee?: EmployeeRecord | null;
+  activeWorkspaceTitle?: string | null;
   pendingCount: number;
   kernelConnected?: boolean;
   bridgeStatus?: BridgeStatus;
@@ -61,6 +63,7 @@ export function LeftRail({
   activeOverlay,
   activeDepartment,
   activeEmployee,
+  activeWorkspaceTitle: activeWorkspaceTitleProp,
   pendingCount,
   kernelConnected = false,
   bridgeStatus,
@@ -70,6 +73,7 @@ export function LeftRail({
   onExpandProjectTree,
   leftSlot,
 }: LeftRailProps) {
+  const wb = useOptionalWorkbench();
   const effectiveStatus: BridgeStatus =
     bridgeStatus ?? (kernelConnected ? 'connected' : 'preview');
   const statusInfo = describeBridgeStatus(effectiveStatus, bridgeError);
@@ -78,6 +82,20 @@ export function LeftRail({
       ? `${activeDepartment.name} · ${activeEmployee.name}`
       : activeEmployee.name
     : undefined;
+  const activeWorkspaceTitle =
+    activeWorkspaceTitleProp ??
+    (wb
+      ? (wb.tauriWorkspaces.find((w) => w.id === wb.activeWorkspaceId)?.display_name ??
+        (wb.lastStudio === 'video'
+          ? wb.derived.activeVideoProject.label
+          : (wb.codeProjects.find((g) => g.workspaceId === wb.activeWorkspaceId)?.label ??
+            wb.worktree)))
+      : undefined);
+  const highRiskPendingCount = wb
+    ? wb.derived.approvalCards.filter(
+        (card) => !wb.resolvedApprovals[card.id] && card.kind === 'ambiguous_alert',
+      ).length
+    : 0;
 
   return (
     <aside className={`left-rail ${compact ? 'is-rail-compact' : ''}`} aria-label="主导航">
@@ -112,9 +130,15 @@ export function LeftRail({
               )}
               {plugin.id === 'org' && pendingCount > 0 && (
                 <span
-                  className="nav-badge num"
+                  className={`nav-badge num ${highRiskPendingCount > 0 ? 'is-high-risk' : ''}`}
                   aria-hidden={compact || undefined}
-                  aria-label={compact ? undefined : `${pendingCount} 项待确认`}
+                  aria-label={
+                    compact
+                      ? undefined
+                      : highRiskPendingCount > 0
+                        ? `${pendingCount} 项待确认（含 ${highRiskPendingCount} 项高风险告警）`
+                        : `${pendingCount} 项待确认`
+                  }
                 >
                   {pendingCount}
                 </span>
@@ -129,8 +153,16 @@ export function LeftRail({
           <button
             type="button"
             className="left-compact-tree-btn"
-            aria-label="展开项目目录"
-            title="展开项目目录"
+            aria-label={
+              activeWorkspaceTitle
+                ? `展开项目目录（${activeWorkspaceTitle}）`
+                : '展开项目目录'
+            }
+            title={
+              activeWorkspaceTitle
+                ? `展开项目目录（${activeWorkspaceTitle}）`
+                : '展开项目目录'
+            }
             onClick={onExpandProjectTree ?? onToggleCompact}
           >
             <FolderIcon size={15} />
@@ -141,7 +173,28 @@ export function LeftRail({
       {leftSlot != null && (
         <>
           <div className="left-stack-divider" role="separator" />
-          <div className="left-slot-scroll">{leftSlot}</div>
+          <div className="left-slot-scroll">
+            {activeWorkspaceTitle && (
+              <div className="left-workspace-summary">
+                <span className="left-workspace-title ellipsis" title={activeWorkspaceTitle}>
+                  {activeWorkspaceTitle}
+                </span>
+                {pendingCount > 0 && (
+                  <span
+                    className={`nav-badge num ${highRiskPendingCount > 0 ? 'is-high-risk' : ''}`}
+                    title={
+                      highRiskPendingCount > 0
+                        ? `${pendingCount} 项待审批/核实（含 ${highRiskPendingCount} 项高风险）`
+                        : `${pendingCount} 项待审批/核实`
+                    }
+                  >
+                    {pendingCount}
+                  </span>
+                )}
+              </div>
+            )}
+            {leftSlot}
+          </div>
         </>
       )}
 

@@ -116,10 +116,25 @@
 .vw-overlay-root {
   position: fixed;
   inset: 0;
-  z-index: var(--vw-z-modal-dialog);
+  z-index: var(--z-modal-dialog, var(--vw-z-modal-dialog, 100));
   pointer-events: none;
   font: var(--vw-fs-2) / var(--vw-lh-2) var(--vw-font);
-  color: var(--vw-text);
+  color: var(--text-primary, var(--vw-text, var(--fg)));
+  --bg-monitor: var(--surface-monitor);
+  --bg-stage: var(--surface);
+  --bg-panel: var(--surface-panel);
+  --bg-strip: var(--surface-strip);
+  --bg-card: var(--surface-card);
+  --bg-raise: var(--surface-raise);
+  --text-primary: var(--fg);
+  --text-secondary: var(--dim);
+  --text-muted: var(--muted);
+  --z-base: 1;
+  --z-canvas-ui: 20;
+  --z-floating-window: 40;
+  --z-popover-menu: 60;
+  --z-sheet-drawer: 80;
+  --z-modal-dialog: 100;
 }
 
 .vw-overlay-root > * {
@@ -136,6 +151,21 @@
   padding: 20px;
   background: var(--vw-modal-scrim);
   animation: vw-scrim-in var(--vw-dur-in) var(--vw-ease);
+}
+
+.vw-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(480px, calc(100vw - 32px));
+  max-height: 86vh;
+  border-radius: var(--vw-r-xl);
+  border: 1px solid var(--vw-line);
+  background: var(--vw-panel);
+  color: var(--vw-text);
+  box-shadow: var(--vw-shadow), var(--vw-rim-top);
+  overflow-y: auto;
+  outline: none;
+  animation: vw-modal-in var(--vw-dur-in) var(--vw-ease);
 }
 
 .vw-portal-dialog {
@@ -249,7 +279,11 @@
 }
 
 .vw-select-trigger:hover:not(:disabled) {
-  border-color: rgba(255, 255, 255, 0.36);
+  border-color: var(--vw-control-bd-hover);
+}
+.vw-select-trigger:focus-visible,
+.vw-select-trigger[aria-expanded='true'] {
+  border-color: var(--vw-sel);
 }
 
 /* ---------- 10. Motion Keyframes & Reduced Motion ---------- */
@@ -360,6 +394,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .vw-modal-scrim,
+  .vw-modal,
   .vw-portal-dialog,
   .vw-pop,
   .vw-floating-editor,

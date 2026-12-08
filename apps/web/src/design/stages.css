@@ -183,12 +183,16 @@
   height: 24px;
   padding: 0 8px;
   border-radius: var(--r-seg);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-control);
   background: var(--surface-card);
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--fg);
   outline: none;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.browser-url-input:hover:not(:focus):not(:disabled) {
+  border-color: var(--border-control-hover);
 }
 .browser-url-input:focus {
   border-color: var(--accent);
@@ -666,12 +670,16 @@
   height: 28px;
   padding: 0 8px;
   border-radius: var(--r-ctrl);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-control);
   background: var(--surface-card);
   color: var(--fg);
   font-size: 12px;
   outline: none;
   min-width: 0;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.inline-form input:hover:not(:focus):not(:disabled) {
+  border-color: var(--border-control-hover);
 }
 .inline-form input:focus {
   border-color: var(--accent);
@@ -891,14 +899,34 @@ button.attribution-pill {
   min-width: 120px;
   padding: 0 9px;
   border-radius: var(--r-ctrl);
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-control);
   background: var(--surface-card);
   color: var(--fg);
   font-size: 12px;
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    background-color var(--dur-fast) var(--ease);
 }
-.dk-select-btn:hover {
-  border-color: rgba(255, 255, 255, 0.22);
+.dk-select-btn:hover:not(:disabled) {
+  border-color: var(--border-control-hover);
   background: var(--surface-raise);
+}
+.dk-select-btn:focus-visible,
+.dk-select-btn[aria-expanded='true'] {
+  border-color: var(--accent);
+}
+.stage-scroll input:not([type='checkbox']):not([type='radio']):not(:focus),
+.stage-scroll textarea:not(:focus),
+.workshop-shell .workshop-field > input:not([type='checkbox']):not(:focus),
+.workshop-shell .workshop-topbar input:not([type='checkbox']):not(:focus),
+.workshop-shell .workshop-method-form textarea:not(:focus) {
+  border-color: var(--border-control);
+}
+.workshop-shell .workshop-field > input:not([type='checkbox']):focus,
+.workshop-shell .workshop-topbar input:not([type='checkbox']):focus,
+.workshop-shell .workshop-method-form textarea:focus {
+  border-color: var(--accent);
+  outline: none;
 }
 .dk-select-menu {
   position: absolute;
@@ -1147,5 +1175,10 @@ button.attribution-pill {
   .composer .dk-select-menu {
     transition: opacity 80ms linear;
     transform: none;
+  }
+  .browser-url-input,
+  .inline-form input,
+  .dk-select-btn {
+    transition: none;
   }
 }

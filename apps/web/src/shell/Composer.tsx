@@ -37,8 +37,10 @@ import {
   formatCascadeSourceLabel,
   inferActiveTrackMode,
   resolveRetryDispatch,
+  summarizeComposerQueue,
   type CascadeSourceKind,
   type ComposerPillMeta,
+  type ComposerQueueSummary,
   type ComposerSendIntent,
   type ComputedPopoverPosition,
   type PinnedSendFailure,
@@ -66,6 +68,7 @@ import {
   SendArrowIcon,
 } from './Icons.tsx';
 import { restoreFocusIfScoped, syncInertState } from './popoverFocus.ts';
+import { getOrCreateDarkroomPortalRoot } from './shellTelemetryHelpers.ts';
 
 export interface ComposerQueueItem {
   id: string;
@@ -113,8 +116,10 @@ export {
   deriveComposerPillMeta,
   formatCascadeSourceLabel,
   inferActiveTrackMode,
+  summarizeComposerQueue,
   type CascadeSourceKind,
   type ComposerPillMeta,
+  type ComposerQueueSummary,
   type ComputedPopoverPosition,
   type PopoverAnchorRect,
 };
@@ -164,6 +169,7 @@ export function Composer({
   });
   const [queueDraft, setQueueDraft] = useState('');
   const [queueOpen, setQueueOpen] = useState(false);
+  const [queueListExpanded, setQueueListExpanded] = useState(false);
   const [openPopover, setOpenPopover] = useState<QuickPopoverId>(null);
   const [renderedPopover, setRenderedPopover] = useState<QuickPopoverId>(null);
   const [closingPopover, setClosingPopover] = useState<QuickPopoverId>(null);
@@ -1154,73 +1160,98 @@ export function Composer({
     return null;
   };
 
-  const portalTarget = typeof document !== 'undefined' ? document.body : null;
+  const portalTarget = renderedPopover ? getOrCreateDarkroomPortalRoot() : null;
+  const queueSummary = useMemo(
+    () => summarizeComposerQueue(queue, queueListExpanded),
+    [queue, queueListExpanded],
+  );
 
   return (
     <div className={`composer ${narrowRail ? 'is-narrow-rail' : ''}`} ref={barRef}>
-      {queue.length > 0 && (
+      {queueSummary.totalCount > 0 && (
         <div className="composer-queue">
           <div className="composer-queue-banner">
-            <span>
+            <span className="composer-queue-status">
               <i
                 className={`sdot ${queue[0]?.status === 'failed' ? 'is-crit' : 'is-ok'}`}
                 aria-hidden="true"
                 style={{ marginRight: 6 }}
               />
               {queue[0]?.status === 'failed'
-                ? `队首发送失败（保留在队首，共 ${queue.length} 条）`
+                ? `队首发送失败（保留在队首，共 ${queueSummary.totalCount} 条）`
                 : queue[0]?.status === 'dispatching'
-                  ? `正在派发队首待办（共 ${queue.length} 条）`
+                  ? `正在派发队首待办（共 ${queueSummary.totalCount} 条）`
                   : thread?.status === 'running'
-                    ? `顺序待办队列（当前轮结束后逐条发送，共 ${queue.length} 条）`
-                    : `待执行队列已就绪（共 ${queue.length} 条，可立即派发）`}
+                    ? `顺序待办队列（当前轮结束后逐条发送，共 ${queueSummary.totalCount} 条）`
+                    : `待执行队列已就绪（共 ${queueSummary.totalCount} 条，可立即派发）`}
             </span>
-            {queue[0]?.status !== 'failed' &&
-              queue[0]?.status !== 'dispatching' &&
-              thread?.status !== 'running' &&
-              onDispatchQueueHead && (
+            <div className="action-row" style={{ flex: 'none' }}>
+              {queueSummary.isCollapsible && (
                 <button
                   type="button"
-                  className="btn-inst is-compact"
-                  onClick={onDispatchQueueHead}
+                  className="btn-ghost is-compact"
+                  aria-expanded={queueSummary.expanded}
+                  onClick={() => setQueueListExpanded((v) => !v)}
                 >
-                  立即派发
+                  {queueSummary.expanded
+                    ? '收起队列'
+                    : `展开全部 (${queueSummary.totalCount})`}
                 </button>
               )}
-          </div>
-          {queue.map((item, idx) => (
-            <div className="composer-queue-row" key={item.id}>
-              <span className="composer-queue-index num">
-                #{idx + 1}
-              </span>
-              <span className="ellipsis" style={{ flex: 1 }}>
-                {item.text}
-                {idx === 0 && item.status === 'failed' && item.error && (
-                  <span style={{ color: 'var(--crit-soft)', marginLeft: 8 }}>
-                    · {item.error}
-                  </span>
+              {queue[0]?.status !== 'failed' &&
+                queue[0]?.status !== 'dispatching' &&
+                thread?.status !== 'running' &&
+                onDispatchQueueHead && (
+                  <button
+                    type="button"
+                    className="btn-inst is-compact"
+                    onClick={onDispatchQueueHead}
+                  >
+                    立即派发
+                  </button>
                 )}
-              </span>
-              {idx === 0 && item.status === 'failed' && onRetryQueueHead && (
+            </div>
+          </div>
+          <div
+            className={`composer-queue-list ${queueSummary.expanded ? 'is-expanded' : ''}`}
+          >
+            {queueSummary.visibleItems.map(({ item, index: idx }) => (
+              <div className="composer-queue-row" key={item.id}>
+                <span className="composer-queue-index num">#{idx + 1}</span>
+                <span className="ellipsis" style={{ flex: 1 }}>
+                  {item.text}
+                  {idx === 0 && item.status === 'failed' && item.error && (
+                    <span style={{ color: 'var(--crit-soft)', marginLeft: 8 }}>
+                      · {item.error}
+                    </span>
+                  )}
+                </span>
+                {idx === 0 && item.status === 'failed' && onRetryQueueHead && (
+                  <button
+                    type="button"
+                    className="btn-inst is-compact"
+                    onClick={onRetryQueueHead}
+                  >
+                    重试
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="btn-inst is-compact"
-                  onClick={onRetryQueueHead}
+                  className="icon-btn"
+                  onClick={() => onRemoveQueue(item.id)}
+                  title="移出待办"
+                  aria-label="移出待办"
                 >
-                  重试
+                  <CloseIcon />
                 </button>
-              )}
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => onRemoveQueue(item.id)}
-                title="移出待办"
-                aria-label="移出待办"
-              >
-                <CloseIcon />
-              </button>
+              </div>
+            ))}
+          </div>
+          {queueSummary.hiddenCount > 0 && (
+            <div className="composer-queue-collapsed-hint">
+              <span>已折叠其余 {queueSummary.hiddenCount} 条待办（共 {queueSummary.totalCount} 条）</span>
             </div>
-          ))}
+          )}
         </div>
       )}
 

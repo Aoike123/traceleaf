@@ -8,6 +8,7 @@ import {
 } from '../app/WorkbenchContext.tsx';
 import type { CeoApprovalCard } from '../lib/bridge/types.ts';
 import { CloseIcon, ExternalIcon } from './Icons.tsx';
+import { getOrCreateDarkroomPortalRoot } from './shellTelemetryHelpers.ts';
 
 export function PendingAttentionDrawer() {
   const nav = useShellNavigation();
@@ -34,7 +35,8 @@ export function PendingAttentionDrawer() {
     [ops.resolvedApprovals, session.derived.approvalCards],
   );
 
-  if (!nav.pendingDrawerOpen || typeof document === 'undefined') return null;
+  const portalTarget = nav.pendingDrawerOpen ? getOrCreateDarkroomPortalRoot() : null;
+  if (!nav.pendingDrawerOpen || !portalTarget) return null;
 
   const locateOrigin = (card: CeoApprovalCard) => {
     if (card.unverifiedSource && !card.workspaceId && !card.methodId) {
@@ -272,6 +274,6 @@ export function PendingAttentionDrawer() {
         </div>
       </aside>
     </div>,
-    document.body,
+    portalTarget,
   );
 }

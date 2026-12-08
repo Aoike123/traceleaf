@@ -275,3 +275,35 @@ export function resolveRetryDispatch<TResult>(
     run: fallbackRun,
   };
 }
+
+export interface ComposerQueueSummary<T> {
+  totalCount: number;
+  hiddenCount: number;
+  isCollapsible: boolean;
+  expanded: boolean;
+  visibleItems: ReadonlyArray<{ item: T; index: number }>;
+}
+
+/**
+ * Collapses multi-item Composer queues (> 2 items) by default to show
+ * queue head + next item + total count, preventing long queues from
+ * crushing the conversation stream or editor.
+ */
+export function summarizeComposerQueue<T>(
+  queue: readonly T[],
+  expanded: boolean,
+): ComposerQueueSummary<T> {
+  const totalCount = queue.length;
+  const isCollapsible = totalCount > 2;
+  const effectiveExpanded = isCollapsible && expanded;
+  const visibleSlice =
+    !isCollapsible || effectiveExpanded ? queue : queue.slice(0, 2);
+  const hiddenCount = Math.max(0, totalCount - visibleSlice.length);
+  return {
+    totalCount,
+    hiddenCount,
+    isCollapsible,
+    expanded: effectiveExpanded,
+    visibleItems: visibleSlice.map((item, index) => ({ item, index })),
+  };
+}

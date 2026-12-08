@@ -17,6 +17,7 @@ import {
   type UpsertGlobalAssetRequest,
 } from '../../lib/bridge/platform.ts';
 import { CloseIcon } from '../../shell/Icons.tsx';
+import { getOrCreateDarkroomPortalRoot } from '../../shell/shellTelemetryHelpers.ts';
 import { previewVideoStudio } from '../../studios/video/ports/videoStudioPort.ts';
 import { AssetForm } from './AssetForm.tsx';
 import { AssetCover, AssetDetail } from './AssetDetail.tsx';
@@ -119,7 +120,10 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
       const cancelBtn = permDialogRef.current?.querySelector<HTMLButtonElement>('button.btn-ghost');
       (cancelBtn ?? permDialogRef.current)?.focus({ preventScroll: true });
     });
-    return () => cancelAnimationFrame(raf);
+    const portalTarget =
+    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
+
+  return () => cancelAnimationFrame(raf);
   }, [confirmPermanentDelete]);
 
   useEffect(() => {
@@ -130,7 +134,10 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
-    return () => {
+    const portalTarget =
+    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
+
+  return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
@@ -144,7 +151,10 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
       .then((items) => { if (current) setRecords(items); })
       .catch((error) => { if (current) setLoadError(String(error)); })
       .finally(() => { if (current) setLoading(false); });
-    return () => { current = false; };
+    const portalTarget =
+    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
+
+  return () => { current = false; };
   }, [inTrash, reload]);
 
   const needle = query.trim().toLowerCase();
@@ -289,6 +299,9 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     }
   }
 
+  const portalTarget =
+    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
+
   return (
     <section className="space-view asset-hub-shell" data-testid="asset-hub-stage">
       <header className="asset-hub-topbar" style={{ overflowX: 'auto' }}>
@@ -393,7 +406,10 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           <div className="asset-hub-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 210px), 260px))' }}>
             {!loading && !loadError && visible.map((asset) => {
               const kind = getAssetKind(asset);
-              return (
+              const portalTarget =
+    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
+
+  return (
                 <button
                   key={asset.id}
                   type="button"
@@ -527,7 +543,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           )}
         </div>
       )}
-      {emptyTrashModal && typeof document !== 'undefined' && createPortal(
+      {emptyTrashModal && portalTarget && createPortal(
         <div
           className="vw-modal-scrim"
           role="presentation"
@@ -592,9 +608,9 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
             </div>
           </div>
         </div>,
-        document.body,
+        portalTarget,
       )}
-      {confirmPermanentDelete && typeof document !== 'undefined' && createPortal(
+      {confirmPermanentDelete && portalTarget && createPortal(
         <div
           className="vw-modal-scrim"
           role="presentation"
@@ -663,7 +679,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
             </div>
           </div>
         </div>,
-        document.body,
+        portalTarget,
       )}
     </section>
   );
