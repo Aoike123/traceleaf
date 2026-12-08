@@ -132,27 +132,33 @@ export function GroupFrame({
             />
           </div>
         ) : (
-          <button
-            type="button"
-            className="vw-glabel"
-            style={{ left: 10, top: -12, pointerEvents: 'auto' }}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleCollapse(group.id);
-            }}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
+          <div className="vw-glabel" style={{ left: 10, top: -12, pointerEvents: 'auto' }}>
+            <button
+              type="button"
+              className="vw-group-toggle"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleCollapse(group.id);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setDraft(group.label);
+                setEditing(true);
+              }}
+              title="点击折叠/展开分组，双击重命名"
+            >
+              <span className="vw-glabel-dot" style={{ background: dotColor }} />
+              <span>
+                {group.label} · {members.length}
+                {group.collapsed ? '（已折叠）' : ''}
+              </span>
+            </button>
+            <button type="button" aria-label={`重命名分组：${group.label}`} onClick={(event) => {
+              event.stopPropagation();
               setDraft(group.label);
               setEditing(true);
-            }}
-            title="点击折叠/展开分组，双击重命名"
-          >
-            <span className="vw-glabel-dot" style={{ background: dotColor }} />
-            <span>
-              {group.label} · {members.length}
-              {group.collapsed ? '（已折叠）' : ''}
-            </span>
-          </button>
+            }}>重命名</button>
+          </div>
         )}
       </div>
     </div>

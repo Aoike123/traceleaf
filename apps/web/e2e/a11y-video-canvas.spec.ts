@@ -1,12 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { Page } from '@playwright/test';
 import { expect, test } from './tauri-fixture.ts';
 import {
+  assertActionBarClearance,
   assertMin24HitTarget,
   assertSpaceA11yAndGeometry,
   createErrorCollector,
   dispatchImeComposingEnter,
+  dispatchInternalImeEscape,
 } from './a11y-helpers.ts';
 
 function videoWorkspacePath(relativePath: string): string {
@@ -15,22 +16,6 @@ function videoWorkspacePath(relativePath: string): string {
     throw new Error('MERIDIAN_E2E_VIDEO_WS is required for the real video-demo fixture');
   }
   return path.join(root, ...relativePath.split('/'));
-}
-
-async function assertActionBarClearance(page: Page) {
-  const bar = page.locator('.vw-actbar');
-  await expect(bar).toBeVisible();
-  const collisions = await bar.evaluate(el => {
-    const barRect = el.getBoundingClientRect();
-    const stage = document.querySelector('.vw-figstage')!.getBoundingClientRect();
-    return Array.from(document.querySelectorAll('.vw-node-outer-title, .vw-glabel'))
-      .filter(label => {
-        const rect = label.getBoundingClientRect();
-        return Math.max(rect.left, stage.left, barRect.left) < Math.min(rect.right, stage.right, barRect.right)
-          && Math.max(rect.top, stage.top, barRect.top) < Math.min(rect.bottom, stage.bottom, barRect.bottom);
-      }).map(label => label.textContent);
-  });
-  expect(collisions).toEqual([]);
 }
 
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
@@ -92,6 +77,40 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
     await expect.poll(position).toEqual([x, y]);
   });
 
+  test('a disk revision conflict keeps the local draft through Escape until discard is confirmed', async ({ page }) => {
+    await page.locator('.left-rail').getByRole('button', { name: /部门\/员工切换/ }).click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频导演' }).first().click();
+    const script = page.locator('[data-node-id="node_script"]');
+    await script.press('Enter');
+    const editor = page.locator('.vw-floating-editor');
+    const field = editor.locator('textarea');
+    await expect(field).toBeEditable();
+    const file = videoWorkspacePath('script/intro.md');
+    const original = fs.readFileSync(file, 'utf8');
+    const draft = original + '\nLocal draft';
+    const disk = original + '\nIndependent disk edit';
+    await field.fill(draft);
+    fs.writeFileSync(file, disk);
+    try {
+      await editor.getByRole('button', { name: '保存更改' }).click();
+      await expect(editor.getByTestId('doc-conflict-banner')).toBeVisible();
+      await field.press('Escape');
+      await expect(field).toHaveValue(draft);
+      await editor.getByRole('button', { name: '继续编辑' }).click();
+      await field.fill(draft + '!');
+      await editor.getByRole('button', { name: '放弃修改并关闭' }).click();
+      await expect(field).toHaveValue(draft + '!');
+      await editor.getByRole('button', { name: '确认放弃草稿' }).click();
+      await expect(editor).toHaveCount(0);
+      expect(fs.readFileSync(file, 'utf8')).toBe(disk);
+      await script.press('Enter');
+      await expect(field).toHaveValue(disk);
+      await field.press('Escape');
+    } finally {
+      fs.writeFileSync(file, original);
+    }
+  });
+
   test('Video Canvas foreground-exclusive Esc, 0.25x zoom >= 24px targets, keyboard edges/stale badge, 320px FloatingEditor zero-clipping, IME replies, and resize Esc->pointerup rollback', async ({
     page,
   }, testInfo) => {
@@ -133,13 +152,19 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
     await page.waitForTimeout(280);
     const glabel = page.locator('.vw-glabel').first();
     await expect(glabel).toBeVisible();
-    await glabel.dblclick();
+    await glabel.locator('.vw-group-toggle').dblclick();
     const grpInput = page.locator('input[aria-label="重命名分组"]');
     await expect(grpInput).toBeVisible();
     await dispatchImeComposingEnter(grpInput);
     await expect(grpInput).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(grpInput).toHaveCount(0);
+
+    await glabel.getByRole('button', { name: /重命名分组/ }).press('Enter');
+    await expect(grpInput).toBeFocused();
+    await grpInput.fill('叙事组');
+    await grpInput.press('Enter');
+    await expect(glabel).toContainText('叙事组');
 
     const docNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).first();
     const secondNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).nth(1);
@@ -301,6 +326,9 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
     const replyInput = page.locator('input[placeholder="补充批注回复…"]');
     await expect(replyInput).toBeVisible();
     await replyInput.fill('审片补充中文回复');
+    expect((await dispatchInternalImeEscape(replyInput)).defaultPrevented).toBe(false);
+    await expect(page.locator('.vw-pop').filter({ has: replyInput })).toBeVisible();
+    await expect(replyInput).toHaveValue('审片补充中文回复');
     await dispatchImeComposingEnter(replyInput);
     await expect(replyInput).toHaveValue('审片补充中文回复');
     await replyInput.press('Enter');
@@ -318,15 +346,22 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
 
     const boxBeforeDrag = await docNode.boundingBox();
     expect(boxBeforeDrag).not.toBeNull();
-    await page.mouse.move(boxBeforeDrag!.x + 40, boxBeforeDrag!.y + 20);
+    const dragStart = await docNode.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const x = r.x + r.width / 2, y = r.y + r.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      if (!el.contains(hit) || hit?.closest('button, .vw-handle')) {
+        throw new Error(`Card centre intercepted by ${hit?.className}`);
+      }
+      return { x, y };
+    });
+    await page.mouse.move(dragStart.x, dragStart.y);
     await page.mouse.down();
-    await page.mouse.move(boxBeforeDrag!.x + 120, boxBeforeDrag!.y + 70, { steps: 4 });
-    const boxDuringDrag = await docNode.boundingBox();
-    expect(boxDuringDrag).not.toBeNull();
-    expect(
-      Math.abs((boxDuringDrag?.x ?? 0) - (boxBeforeDrag?.x ?? 0)) > 20 ||
-        Math.abs((boxDuringDrag?.y ?? 0) - (boxBeforeDrag?.y ?? 0)) > 20,
-    ).toBe(true);
+    await page.mouse.move(dragStart.x + 80, dragStart.y + 50, { steps: 4 });
+    await expect.poll(async () => {
+      const during = (await docNode.boundingBox())!;
+      return Math.max(Math.abs(during.x - boxBeforeDrag!.x), Math.abs(during.y - boxBeforeDrag!.y));
+    }).toBeGreaterThan(20);
     await page.keyboard.press('Escape');
     await page.mouse.up();
     const boxAfterEscDrag = await docNode.boundingBox();
@@ -374,7 +409,16 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
 
     const grip = floatingEditor.locator('.vw-floating-editor-resize');
     const frameSize = () => floatingEditor.evaluate(el => [el.style.width, el.style.height]);
+    const beforeSteps = await frameSize();
+    await floatingEditor.getByRole('button', { name: '调整编辑器尺寸' }).press('Enter');
+    const sizeDialog = page.getByRole('dialog', { name: '调整编辑器尺寸' });
+    await sizeDialog.getByRole('button', { name: '缩小高度' }).press('Enter');
+    await expect.poll(async () => parseFloat((await frameSize())[1]!)).toBeCloseTo(parseFloat(beforeSteps[1]!) - 16);
+    await sizeDialog.getByRole('button', { name: '增大高度' }).click();
+    await sizeDialog.press('Escape');
+    await expect(sizeDialog).toHaveCount(0);
     const initialSize = await frameSize();
+    expect(initialSize).toEqual(beforeSteps);
     const panelBox = (await floatingEditor.boundingBox())!;
     const gripBox = (await grip.boundingBox())!;
     const gripX = gripBox.x + gripBox.width / 2;

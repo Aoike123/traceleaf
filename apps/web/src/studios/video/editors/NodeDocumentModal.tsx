@@ -112,6 +112,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
   const [error, setError] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
   const [conflict, setConflict] = useState<DocConflictState | null>(null);
+  const [discardIntent, setDiscardIntent] = useState<'close' | 'discard' | 'reload' | null>(null);
   const savedText = useRef('');
   const saving = useRef(false);
   const draftVersionRef = useRef(0);
@@ -133,6 +134,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
     let current = true;
     setError('');
     setSavedMsg('');
+    setDiscardIntent(null);
     setConflict(null);
     setMediaUrl(null);
     setMediaHint('');
@@ -301,6 +303,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
 
   const close = async () => {
     if (conflict) {
+      setDiscardIntent('close');
       return;
     }
     if (!hasUnsavedChanges) {
@@ -317,13 +320,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
       title={node.label}
       subtitle={node.asset}
       busy={busy}
-      onClose={() => {
-        if (conflict) {
-          handleDiscardChanges(true);
-        } else {
-          void close();
-        }
-      }}
+      onClose={() => void close()}
       footer={
         <>
           {savedMsg && (
@@ -336,7 +333,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               type="button"
               className="vw-btn"
               disabled={busy}
-              onClick={() => handleDiscardChanges(true)}
+              onClick={() => setDiscardIntent('close')}
             >
               {isEn ? 'Discard & Close' : '放弃修改并关闭'}
             </button>
@@ -396,7 +393,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               type="button"
               className="vw-btn"
               disabled={busy}
-              onClick={() => void handleReloadDisk()}
+              onClick={() => setDiscardIntent('reload')}
             >
               {isEn ? 'Reload Disk' : '重新加载磁盘'}
             </button>
@@ -412,11 +409,25 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               type="button"
               className="vw-btn"
               disabled={busy}
-              onClick={() => handleDiscardChanges(false)}
+              onClick={() => setDiscardIntent('discard')}
             >
               {isEn ? 'Discard Local Edits' : '放弃本地修改'}
             </button>
           </div>
+          {discardIntent && (
+            <div role="group" aria-label={isEn ? 'Discard unsaved draft?' : '放弃未保存的草稿？'}>
+              <button type="button" className="vw-btn" onClick={() => setDiscardIntent(null)}>
+                {isEn ? 'Keep editing' : '继续编辑'}
+              </button>
+              <button type="button" className="vw-btn vw-btn-danger" disabled={busy} onClick={() => {
+                setDiscardIntent(null);
+                if (discardIntent === 'reload') void handleReloadDisk();
+                else handleDiscardChanges(discardIntent === 'close');
+              }}>
+                {isEn ? 'Confirm discard' : '确认放弃草稿'}
+              </button>
+            </div>
+          )}
           {conflict.diskText !== undefined && (
             <div
               data-testid="doc-conflict-diff"

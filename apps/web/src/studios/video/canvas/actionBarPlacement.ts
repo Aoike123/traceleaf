@@ -33,7 +33,13 @@ export function computeActionBarPlacement({
 }: ActionBarPlacementInput): ActionBarPlacementResult {
   const center = viewport.x + (node.x + node.w / 2) * viewport.k;
   const left = Math.max(gap, Math.min(stageRect.width - barWidth - gap, center - barWidth / 2));
-  const bounds = obstacles.filter(
+  // Reserve the body as well as its measured handles, including the gaps between them.
+  const nodeLeft = stageRect.left + viewport.x + node.x * viewport.k;
+  const nodeTop = stageRect.top + viewport.y + node.y * viewport.k;
+  const bounds = [...obstacles, {
+    left: nodeLeft, right: nodeLeft + node.w * viewport.k,
+    top: nodeTop, bottom: nodeTop + node.h * viewport.k,
+  }].filter(
     (label) =>
       (label.height ?? label.bottom - label.top) > 0 &&
       label.right > stageRect.left + left - gap &&

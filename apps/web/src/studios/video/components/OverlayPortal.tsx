@@ -19,6 +19,7 @@ import {
   useSurfaceHostId,
   type SurfaceHostId,
 } from '../../../app/contexts/ShellNavigationContext.tsx';
+import { isImeComposingEvent } from '../../../app/contexts/shellLayoutState.ts';
 import { CheckIcon, ChevronIcon, CloseIcon } from '../../../shell/Icons.tsx';
 import { restoreFocusIfScoped, syncInertState } from '../../../shell/popoverFocus.ts';
 import { getOrCreateDarkroomPortalRoot } from '../../../shell/shellTelemetryHelpers.ts';
@@ -125,7 +126,7 @@ export function PortalDialog({
       dialogRef.current?.focus();
     }, 0);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!hasShellNav && e.key === 'Escape' && !busy) {
+      if (!hasShellNav && !isImeComposingEvent(e) && e.key === 'Escape' && !busy) {
         e.stopPropagation();
         onClose();
       }
@@ -272,7 +273,7 @@ export function PortalSelect<T extends string = string>({
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!hasShellNav && e.key === 'Escape') {
+      if (!hasShellNav && !isImeComposingEvent(e) && e.key === 'Escape') {
         e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
@@ -440,7 +441,7 @@ export function PortalPopover({
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (!hasShellNav && e.key === 'Escape') {
+      if (!hasShellNav && !isImeComposingEvent(e) && e.key === 'Escape') {
         e.stopPropagation();
         closeScoped();
       }

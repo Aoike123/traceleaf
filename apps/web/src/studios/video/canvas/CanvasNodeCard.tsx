@@ -6,6 +6,7 @@ import { formatNodeDragTransform, type HandleDir } from './useCanvasGestures.ts'
 
 export interface CanvasNodeCardProps {
   node: CanvasNode;
+  zoom: number;
   selected: boolean;
   singleSelected: boolean;
   hovered: boolean;
@@ -30,6 +31,7 @@ export interface CanvasNodeCardProps {
 
 export function CanvasNodeCard({
   node,
+  zoom,
   selected,
   singleSelected,
   hovered,
@@ -52,6 +54,9 @@ export function CanvasNodeCard({
   onResizePointerDown,
 }: CanvasNodeCardProps) {
   const stale = node.freshness === 'stale';
+  // Keep neighbouring handle centres at least one full hit target apart on screen.
+  const halfW = Math.max(node.w / 2, 26 / zoom);
+  const halfH = Math.max(node.h / 2, 26 / zoom);
   const reading = Boolean(node.leaseHolder);
 
   return (
@@ -127,7 +132,7 @@ export function CanvasNodeCard({
         <button
           type="button"
           className={`vw-port${isLinkSource ? ' is-active' : ''}`}
-          style={{ left: `calc(${node.w}px + 28px * var(--inv-zoom, 1))`, top: node.h / 2 }}
+          style={{ left: `calc(${node.w / 2 + halfW}px + 28px * var(--inv-zoom, 1))`, top: node.h / 2 }}
           title={
             isLinkSource
               ? '已选为连线起点（再次点击取消）'
@@ -159,8 +164,8 @@ export function CanvasNodeCard({
       {selected && singleSelected && (
         <>
           {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const).map((dir) => {
-            const left = dir.includes('w') ? 0 : dir.includes('e') ? node.w : node.w / 2;
-            const top = dir.includes('n') ? 0 : dir.includes('s') ? node.h : node.h / 2;
+            const left = node.w / 2 + (dir.includes('w') ? -halfW : dir.includes('e') ? halfW : 0);
+            const top = node.h / 2 + (dir.includes('n') ? -halfH : dir.includes('s') ? halfH : 0);
             return (
               <div
                 key={dir}

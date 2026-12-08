@@ -135,7 +135,7 @@ test('verifyPlaywrightManifest enforces all 4 projects, matches planned counts, 
   const mkSuite = (projectName: string, statuses: string[]) => ({
     title: 'a11y-keyboard.spec.ts',
     specs: statuses.map((status, idx) => ({
-      title: `spec-${idx}`,
+      id: `id-${idx}`, title: `spec-${idx}`,
       tests: [
         {
           projectName,
@@ -152,13 +152,28 @@ test('verifyPlaywrightManifest enforces all 4 projects, matches planned counts, 
       mkSuite(projectName, ['passed', 'passed', 'passed', 'passed', 'passed']),
     ),
   };
-  const healthyResult = verifyPlaywrightManifest(healthyReport);
+  const healthyResult = verifyPlaywrightManifest(healthyReport, { plan: healthyReport });
   assert.equal(healthyResult.ok, true);
   assert.deepEqual(healthyResult.errors, []);
   for (const proj of REQUIRED_PLAYWRIGHT_PROJECTS) {
     assert.equal(healthyResult.projects[proj].planned, 5);
     assert.equal(healthyResult.projects[proj].passed, 5);
     assert.equal(healthyResult.projects[proj].skipped, 0);
+  }
+
+  for (const mutation of ['substitute', 'duplicate', 'flaky', 'missing'] as const) {
+    const altered = structuredClone(healthyReport);
+    for (const suite of altered.suites) {
+      const spec = suite.specs[0]!;
+      if (mutation === 'substitute') spec.id = 'unplanned';
+      if (mutation === 'duplicate') spec.id = suite.specs[1]!.id;
+      if (mutation === 'flaky') {
+        spec.tests[0]!.status = 'flaky';
+        spec.tests[0]!.results.unshift({ status: 'failed' });
+      }
+      if (mutation === 'missing') suite.specs.pop();
+    }
+    assert.equal(verifyPlaywrightManifest(altered, { plan: healthyReport }).ok, false, mutation);
   }
 
   const skippedReport = {
@@ -169,7 +184,7 @@ test('verifyPlaywrightManifest enforces all 4 projects, matches planned counts, 
       mkSuite('narrow-320', ['passed', 'passed']),
     ],
   };
-  const skippedResult = verifyPlaywrightManifest(skippedReport);
+  const skippedResult = verifyPlaywrightManifest(skippedReport, { plan: healthyReport });
   assert.equal(skippedResult.ok, false);
   assert.ok(skippedResult.errors.some((e) => e.includes('1 skipped test')));
 
@@ -180,7 +195,7 @@ test('verifyPlaywrightManifest enforces all 4 projects, matches planned counts, 
       mkSuite('mobile-390', ['passed']),
     ],
   };
-  const missingResult = verifyPlaywrightManifest(missingProjReport);
+  const missingResult = verifyPlaywrightManifest(missingProjReport, { plan: healthyReport });
   assert.equal(missingResult.ok, false);
   assert.ok(missingResult.errors.some((e) => e.includes('narrow-320')));
 
@@ -192,7 +207,10 @@ test('verifyPlaywrightManifest enforces all 4 projects, matches planned counts, 
       mkSuite('narrow-320', ['passed', 'passed']),
     ],
   };
-  const mismatchResult = verifyPlaywrightManifest(mismatchPlannedReport);
+  const incomplete = verifyPlaywrightManifest(mismatchPlannedReport, { plan: healthyReport });
+  assert.equal(incomplete.ok, false);
+  assert.ok(incomplete.errors.some(e => e.includes('Missing planned test: desktop-1280/')));
+  const mismatchResult = verifyPlaywrightManifest(mismatchPlannedReport, { plan: mismatchPlannedReport });
   assert.equal(mismatchResult.ok, false);
   assert.ok(mismatchResult.errors.some((e) => /planned test count mismatch/i.test(e)));
 });

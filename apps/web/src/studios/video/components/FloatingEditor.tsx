@@ -4,6 +4,7 @@ import {
   useEscapeLayer,
   useOptionalShellNavigation,
 } from '../../../app/contexts/ShellNavigationContext.tsx';
+import { ResizeControls } from './ResizeControls.tsx';
 import { CloseIcon } from '../../../shell/Icons.tsx';
 
 export interface FloatingEditorFrame {
@@ -275,6 +276,11 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
           <strong id={titleId}>{title}</strong>
           <small style={{ marginInlineStart: 8, color: 'var(--vw-text-2)' }}>{subtitle}</small>
         </div>
+        <ResizeControls label="调整编辑器尺寸" directions={[[ 'width', '宽度' ], [ 'height', '高度' ]] as const}
+          onStep={(axis, amount) => {
+            const host = panel.current?.parentElement;
+            if (host) setFrame(current => current && fit({ ...current, [axis]: current[axis] + amount }, host));
+          }} />
         <button type="button" className="vw-iconbtn" aria-label="关闭编辑器" disabled={busy} onClick={onClose}>
           <CloseIcon />
         </button>

@@ -22,9 +22,9 @@ function collectTestsFromSuite(suite, acc) {
       if (!spec || !Array.isArray(spec.tests)) continue;
       for (const testEntry of spec.tests) {
         acc.push({
-          title: spec.title || '',
+          id: spec.id,
           projectName: testEntry.projectName || 'default',
-          expectedStatus: testEntry.expectedStatus || 'passed',
+          expectedStatus: testEntry.expectedStatus,
           status: testEntry.status || 'unknown',
           results: Array.isArray(testEntry.results) ? testEntry.results : [],
         });
@@ -58,11 +58,22 @@ export function verifyPlaywrightManifest(
     }
   }
 
-  const projects = {};
+  const planned = new Map(requiredProjects.map(name => [name, new Set()]));
+  const listed = [];
+  for (const suite of options.plan?.suites ?? []) collectTestsFromSuite(suite, listed);
+  if (options.plan?.errors?.length) errors.push('Playwright discovery reported errors');
+  for (const test of listed) {
+    const ids = planned.get(test.projectName);
+    if (!ids || !test.id || ids.has(test.id)) errors.push(`Invalid planned ID: ${test.projectName}/${test.id}`);
+    else ids.add(test.id);
+  }
+  const seen = new Map(requiredProjects.map(name => [name, new Set()]));
+  const projects = Object.create(null);
   for (const t of tests) {
     if (!projects[t.projectName]) {
       projects[t.projectName] = {
-        planned: 0,
+        planned: planned.get(t.projectName)?.size ?? 0,
+        flaky: 0,
         passed: 0,
         failed: 0,
         skipped: 0,
@@ -71,7 +82,11 @@ export function verifyPlaywrightManifest(
       };
     }
     const stat = projects[t.projectName];
-    stat.planned += 1;
+    const ids = seen.get(t.projectName);
+    if (!planned.get(t.projectName)?.has(t.id) || ids?.has(t.id)) {
+      errors.push(`Unexpected or duplicate test ID: ${t.projectName}/${t.id}`);
+    }
+    ids?.add(t.id);
     const latest = t.results.length > 0 ? t.results[t.results.length - 1] : null;
     if (
       !latest ||
@@ -80,7 +95,10 @@ export function verifyPlaywrightManifest(
       latest.status === 'skipped'
     ) {
       stat.skipped += 1;
-    } else if (latest.status === 'passed' && (t.status === 'expected' || t.status === 'flaky')) {
+    } else if (t.status === 'flaky' || t.results.length > 1 || latest.retry > 0) {
+      stat.flaky += 1;
+    } else if (latest.status === 'passed' && t.status === 'expected' && t.expectedStatus === 'passed'
+      && !latest.error && !latest.errors?.length) {
       stat.passed += 1;
     } else if (latest.status === 'timedOut') {
       stat.timedOut += 1;
@@ -92,6 +110,9 @@ export function verifyPlaywrightManifest(
   }
 
   for (const reqProj of requiredProjects) {
+    for (const id of planned.get(reqProj)) {
+      if (!seen.get(reqProj).has(id)) errors.push(`Missing planned test: ${reqProj}/${id}`);
+    }
     if (!projects[reqProj]) {
       errors.push(`Missing required Playwright project '${reqProj}' in manifest`);
     }
@@ -100,6 +121,7 @@ export function verifyPlaywrightManifest(
   const plannedCounts = new Set();
   for (const [projName, stat] of Object.entries(projects)) {
     plannedCounts.add(stat.planned);
+    if (stat.flaky) errors.push(`Project '${projName}' had ${stat.flaky} flaky test(s)`);
     if (stat.planned === 0) {
       errors.push(`Project '${projName}' has 0 planned tests`);
     }
@@ -108,7 +130,7 @@ export function verifyPlaywrightManifest(
     }
     if (stat.failed > 0 || stat.timedOut > 0 || stat.interrupted > 0) {
       errors.push(
-        `Project '${projName}' had failures (failed=${stat.failed}, timedOut=${stat.timedOut}, interrupted=${stat.interrupted})`,
+        `Project '${projName}' had failures (failed=${stat.failed}, flaky=${stat.flaky}, timedOut=${stat.timedOut}, interrupted=${stat.interrupted})`,
       );
     }
     if (stat.passed !== stat.planned) {
@@ -147,6 +169,20 @@ function parseProjectFilterArgs(args) {
   return selected;
 }
 
+export function discoverPlan(projectArgs) {
+  const require = createRequire(import.meta.url);
+  const cli = path.join(path.dirname(require.resolve('@playwright/test/package.json')), 'cli.js');
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('PLAYWRIGHT_JSON_OUTPUT_')) delete env[key];
+  }
+  const result = spawnSync(process.execPath, [cli, 'test', '--list', '--forbid-only', '--reporter=json', ...projectArgs], {
+    cwd: WEB_ROOT, windowsHide: true, encoding: 'utf8', env, maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.status !== 0) throw new Error(result.error?.message ?? result.stderr ?? 'Test discovery failed');
+  return JSON.parse(result.stdout);
+}
+
 function main() {
   const extraArgs = process.argv.slice(2);
   const filteredProjects = parseProjectFilterArgs(extraArgs);
@@ -162,6 +198,7 @@ function main() {
   const pwPkgDir = path.dirname(require.resolve('@playwright/test/package.json'));
   const pwCliPath = path.join(pwPkgDir, 'cli.js');
 
+  const plan = discoverPlan(requiredProjects.map(name => `--project=${name}`));
   const result = spawnSync(process.execPath, [pwCliPath, 'test', ...extraArgs], {
     cwd: WEB_ROOT,
     stdio: 'inherit',
@@ -178,12 +215,12 @@ function main() {
 
   const raw = fs.readFileSync(DEFAULT_MANIFEST_PATH, 'utf8');
   const report = JSON.parse(raw);
-  const verification = verifyPlaywrightManifest(report, { requiredProjects });
+  const verification = verifyPlaywrightManifest(report, { requiredProjects, plan });
 
   console.log('[playwright-zero-skip] Project summary:');
   for (const [proj, stat] of Object.entries(verification.projects)) {
     console.log(
-      `  - ${proj}: ${stat.passed}/${stat.planned} passed, skipped=${stat.skipped}, failed=${stat.failed}, timedOut=${stat.timedOut}, interrupted=${stat.interrupted}`,
+      `  - ${proj}: ${stat.passed}/${stat.planned} passed, skipped=${stat.skipped}, failed=${stat.failed}, flaky=${stat.flaky}, timedOut=${stat.timedOut}, interrupted=${stat.interrupted}`,
     );
   }
 

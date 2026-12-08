@@ -1,3 +1,4 @@
+import { checkLedgerFrames, holdLedgerResponse } from './quota-ledger-probe.ts';
 import { expect, test } from './tauri-fixture.ts';
 import {
   assertSpaceA11yAndGeometry,
@@ -542,10 +543,12 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
         return stop ? stop() : { heights: [], cls: 0, slots: {} as Record<string, number[]> };
       });
 
+    await holdLedgerResponse(cyStage);
     await startStageProbe();
     await firstCbar.click();
     await expect(cyStage).toHaveClass(/is-drill/);
     await page.waitForTimeout(260);
+    await checkLedgerFrames(cyStage);
     const openProbe = await stopStageProbe();
     expect(Object.keys(openProbe.slots)).toHaveLength(6);
     for (const positions of Object.values(openProbe.slots)) {

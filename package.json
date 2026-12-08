@@ -16,6 +16,7 @@
     "typecheck:worker": "npm --workspace=workers/video-node run typecheck",
     "test:worker": "npm --workspace=workers/video-node test",
     "verify:ts": "npm --workspace=apps/web run check:ui-feel && npm run typecheck:worker && npm run test:worker && npm run typecheck:web && npm run test:web && npm run build:web",
+    "verify": "npm run verify:ts && npm run test:e2e:tauri",
     "test:e2e:tauri": "node apps/web/scripts/run-tauri-e2e.mjs"
   }
 }

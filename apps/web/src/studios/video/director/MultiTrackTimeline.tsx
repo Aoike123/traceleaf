@@ -423,7 +423,7 @@ export function MultiTrackTimeline({
                     const left = layer.time.start * pxPerSec + RULER_LEAD_IN;
                     const width = Math.max(22, layer.time.duration * pxPerSec);
                     const isMuted = Boolean(track.muted);
-                    const isShort = width <= 40;
+                    const isShort = width < 56;
                     const locked = Boolean(track.locked || layer.locked);
 
                     return (

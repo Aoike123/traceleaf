@@ -155,6 +155,18 @@ function mountHook<TProps, TResult>(useHook: (props: TProps) => TResult, initial
   };
 }
 
+test('tall selection docks the bar outside the stage when its resize targets fill the margins', () => {
+  const placement = computeActionBarPlacement({
+    stageRect: { left: 0, top: 0, width: 800, height: 500 },
+    barWidth: 240, barHeight: 32, viewport: { x: 0, y: 0, k: 0.25 },
+    node: { x: 1000, y: 100, w: 400, h: 1840 },
+    obstacles: [25, 255, 485].flatMap(y => [250, 350].map(x => ({
+      left: x - 12.5, right: x + 12.5, top: y - 12.5, bottom: y + 12.5,
+    }))),
+  });
+  assert.equal(placement.docked, true);
+});
+
 test('computeActionBarPlacement uses stage rect.height and stays fixed-point without data-docked oscillation', () => {
   const gap = 8;
   const barWidth = 240;

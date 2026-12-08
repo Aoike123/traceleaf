@@ -375,6 +375,54 @@ export async function assertMin24HitTarget(locator: Locator, label: string): Pro
   expect(hitMatches, `[${label}] center point hit did not resolve to control`).toBe(true);
 }
 
+export async function assertActionBarClearance(page: Page) {
+  const bar = page.locator('.vw-actbar');
+  await expect(bar).toBeVisible();
+  const collisions = await bar.evaluate(el => {
+    const barRect = el.getBoundingClientRect();
+    const stage = document.querySelector('.vw-figstage')!.getBoundingClientRect();
+    return Array.from(document.querySelectorAll('.vw-node-outer-title, .vw-glabel, .vw-handle'))
+      .filter(label => {
+        const rect = label.getBoundingClientRect();
+        return Math.max(rect.left, stage.left, barRect.left) < Math.min(rect.right, stage.right, barRect.right)
+          && Math.max(rect.top, stage.top, barRect.top) < Math.min(rect.bottom, stage.bottom, barRect.bottom);
+      }).map(label => label.textContent);
+  });
+  expect(collisions).toEqual([]);
+}
+
+/** Verify a full 24px square, then deliver a real pointer click to each control. */
+export async function assertDistinctPointerTargets(page: Page, targets: Locator) {
+  const boxes = [];
+  for (const target of await targets.all()) {
+    await target.scrollIntoViewIfNeeded();
+    const box = (await target.boundingBox())!;
+    expect(box.width).toBeGreaterThanOrEqual(24);
+    expect(box.height).toBeGreaterThanOrEqual(24);
+    for (const other of boxes) {
+      const overlapX = Math.min(other.x + other.width, box.x + box.width) - Math.max(other.x, box.x);
+      const overlapY = Math.min(other.y + other.height, box.y + box.height) - Math.max(other.y, box.y);
+      expect(Math.min(overlapX, overlapY)).toBeLessThanOrEqual(0);
+    }
+    boxes.push(box);
+    const reachable = await target.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const x = r.x + r.width / 2, y = r.y + r.height / 2;
+      return [-11.99, 0, 11.99].every(dx => [-11.99, 0, 11.99].every(dy =>
+        el.contains(document.elementFromPoint(x + dx, y + dy))));
+    });
+    expect(reachable, await target.getAttribute('class') ?? 'pointer target').toBe(true);
+    await target.evaluate(el => {
+      el.removeAttribute('data-pointer-hit');
+      el.addEventListener('pointerdown', ev => {
+        if (ev.isTrusted) el.setAttribute('data-pointer-hit', 'true');
+      }, { once: true });
+    });
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(target).toHaveAttribute('data-pointer-hit', 'true');
+  }
+}
+
 export function createErrorCollector(page: Page): string[] {
   const errors: string[] = [];
   page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));

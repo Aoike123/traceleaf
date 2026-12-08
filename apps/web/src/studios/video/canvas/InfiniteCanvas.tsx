@@ -18,6 +18,8 @@ import type {
   VideoNodeKind,
   VideoStudioPort,
 } from '../../../contracts/video-studio.ts';
+import { ResizeControls } from '../components/ResizeControls.tsx';
+import { computeNodeResizeRect } from './canvasGestureGeometry.ts';
 import { CanvasAnnotations } from './CanvasAnnotations.tsx';
 import { CanvasEdges, type LiveEdgeSyncFn, type LiveNodePreviewOffset } from './CanvasEdges.tsx';
 import { CanvasHudAndPopovers } from './CanvasHudAndPopovers.tsx';
@@ -332,7 +334,7 @@ export function InfiniteCanvas({
       const width = bar.offsetWidth;
       const height = bar.offsetHeight;
       const obstacles = Array.from(
-        wrap.querySelectorAll('.vw-node-outer-title, .vw-glabel, .vw-canvas-hud-bottom, .vw-edge-legend'),
+        wrap.querySelectorAll('.vw-handle, .vw-port, .vw-pin, .vw-node-outer-title, .vw-glabel, .vw-canvas-hud-bottom, .vw-edge-legend'),
       ).map((label) => label.getBoundingClientRect());
       const { left, top, docked } = computeActionBarPlacement({
         stageRect: rect,
@@ -437,6 +439,7 @@ export function InfiniteCanvas({
           const selected = selectedNodeIds.includes(node.id);
           return (
             <CanvasNodeCard
+              zoom={vp.k}
               key={node.id}
               node={node}
               selected={selected}
@@ -499,6 +502,7 @@ export function InfiniteCanvas({
           comments={doc.comments}
           nodes={doc.nodes}
           viewportK={vp.k}
+          resizeNodeId={singleSelectedNode?.id}
           activeCommentId={activeCommentId}
           popoverAnchor={commentAnchor}
           onSelectComment={(id, anchor) => {
@@ -601,6 +605,16 @@ export function InfiniteCanvas({
           >
             {pendingLinkFromId === singleSelectedNode.id ? '取消连线' : '连线'}
           </button>
+          <ResizeControls label="调整节点尺寸" directions={[
+            ['nw', '左上'], ['n', '上边'], ['ne', '右上'], ['e', '右边'],
+            ['se', '右下'], ['s', '下边'], ['sw', '左下'], ['w', '左边'],
+          ] as const} onStep={(dir, amount) => {
+            const rect = computeNodeResizeRect(singleSelectedNode, dir,
+              dir.includes('w') ? -amount : amount, dir.includes('n') ? -amount : amount);
+            if (rect.w !== singleSelectedNode.w || rect.h !== singleSelectedNode.h) {
+              onResizeNode(singleSelectedNode.id, rect, true);
+            }
+          }} />
           <button
             type="button"
             className="vw-btn vw-btn-danger"

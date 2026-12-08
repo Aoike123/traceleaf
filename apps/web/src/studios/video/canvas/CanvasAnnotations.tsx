@@ -10,6 +10,7 @@ export interface CanvasAnnotationsProps {
   comments: CanvasComment[];
   nodes: CanvasNode[];
   viewportK?: number;
+  resizeNodeId?: string;
   activeCommentId: string | null;
   onSelectComment: (commentId: string | null, anchor?: { x: number; y: number }) => void;
   popoverAnchor: { x: number; y: number } | null;
@@ -21,6 +22,7 @@ export function CanvasAnnotations({
   comments,
   nodes,
   viewportK = 1,
+  resizeNodeId,
   activeCommentId,
   onSelectComment,
   popoverAnchor,
@@ -43,8 +45,15 @@ export function CanvasAnnotations({
         const targetKey = targetNode?.id ?? 'stage';
         const seen = perNodeCount.get(targetKey) ?? 0;
         perNodeCount.set(targetKey, seen + 1);
-        const x = (primary?.anchor?.x ?? (targetNode ? targetNode.x + targetNode.w + 14 : 120 + index * 32)) - seen * staggerStep;
-        const y = primary?.anchor?.y ?? (targetNode ? targetNode.y + 18 : 90);
+        const resizing = targetNode && targetNode.id === resizeNodeId;
+        const pinX = resizing
+          ? targetNode.x + targetNode.w / 2 + Math.max(targetNode.w / 2, staggerStep) + (seen + 1) * 32 / viewportK
+          : (targetNode ? targetNode.x + targetNode.w + 14 : 120 + index * 32) - seen * staggerStep;
+        const pinY = resizing
+          ? targetNode.y + targetNode.h / 2 - Math.max(targetNode.h / 2, staggerStep)
+          : targetNode ? targetNode.y + 18 : 90;
+        const x = primary?.anchor?.x !== undefined ? primary.anchor.x - seen * staggerStep : pinX;
+        const y = primary?.anchor?.y ?? pinY;
         const isSel = cm.id === activeCommentId;
         const layerClass =
           targetNode?.kind === 'voice' || targetNode?.kind === 'audio'
@@ -124,10 +133,12 @@ export function CanvasAnnotations({
                 style={{ flex: 1, height: 26, fontSize: 12 }}
                 value={replyDraft}
                 placeholder="补充批注回复…"
-                onCompositionStart={() => {
+                onCompositionStart={(event) => {
+                  event.currentTarget.dataset.imeComposing = 'true';
                   replyComposingRef.current = true;
                 }}
-                onCompositionEnd={() => {
+                onCompositionEnd={(event) => {
+                  delete event.currentTarget.dataset.imeComposing;
                   replyComposingRef.current = false;
                 }}
                 onChange={(e) => setReplyDraft(e.target.value)}

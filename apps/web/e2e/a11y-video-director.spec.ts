@@ -1,5 +1,6 @@
 import { expect, test } from './tauri-fixture.ts';
 import {
+  assertDistinctPointerTargets,
   assertMin24HitTarget,
   assertSpaceA11yAndGeometry,
   createErrorCollector,
@@ -153,6 +154,15 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video director', () => {
     await expect(page.locator('.vw-dir-clip')).toHaveCount(clipsCount + 2);
 
     const zoomRange = director.locator('input[aria-label="时间轴缩放比例"]');
+    await zoomRange.fill('26');
+    await firstClip.press('Enter');
+    const trimEnd = firstClip.locator('.vw-dir-clip-trim.is-r');
+    for (let i = 0; i < 3; i++) await trimEnd.press('ArrowLeft');
+    await expect(trimEnd).toHaveAttribute('aria-valuenow', '1.7');
+    expect((await firstClip.boundingBox())!.width).toBeCloseTo(44.2, 1);
+    await assertDistinctPointerTargets(page, firstClip.locator('.vw-dir-clip-trim'));
+    for (let i = 0; i < 3; i++) await trimEnd.press('ArrowRight');
+    await expect(trimEnd).toHaveAttribute('aria-valuenow', '2');
     await zoomRange.fill('10');
 
     const shortChips = director.locator('.vw-dir-short-strip .vw-dir-short-chip');

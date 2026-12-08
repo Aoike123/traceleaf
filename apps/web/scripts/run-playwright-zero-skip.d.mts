@@ -1,6 +1,7 @@
 export interface PlaywrightProjectSummary {
   planned: number;
   passed: number;
+  flaky: number;
   failed: number;
   skipped: number;
   timedOut: number;
@@ -17,5 +18,5 @@ export const REQUIRED_PLAYWRIGHT_PROJECTS: readonly string[];
 
 export function verifyPlaywrightManifest(
   report: unknown,
-  options?: { requiredProjects?: readonly string[] },
+  options: { plan: unknown; requiredProjects?: readonly string[] },
 ): PlaywrightManifestVerification;
