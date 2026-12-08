@@ -117,12 +117,12 @@ fn descendant_holding_pipes_is_terminated_at_the_original_deadline() {
         Ok("parent") => {
             // The leader intentionally exits immediately without waiting so its child
             // becomes an orphan holding inherited pipes across deadline reaping.
-            #[allow(clippy::zombie_processes)]
-            Command::new(&exe)
+            let mut child = std::process::Command::new(&exe)
                 .args(["--exact", NAME, "--nocapture"])
                 .env(STAGE, "descendant")
                 .spawn()
                 .unwrap();
+            std::thread::spawn(move || child.wait());
             return;
         }
         Ok("descendant") => {
@@ -231,7 +231,7 @@ fn poisoned_cancellation_lock_returns_error_on_check_and_does_not_panic_on_cance
     let cancel = Arc::new(PtyCancellation::default());
     let cloned = cancel.clone();
     let handle = std::thread::spawn(move || {
-        let _guard = cloned.0.lock().unwrap();
+        let _guard = cloned.state.lock().unwrap();
         panic!("intentional poison");
     });
     assert!(handle.join().is_err());

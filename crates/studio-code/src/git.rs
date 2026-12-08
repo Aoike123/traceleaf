@@ -64,6 +64,8 @@ fn first_non_empty<'a>(a: &'a str, b: &'a str) -> &'a str {
 /// Which `git` binary to invoke. Injectable so unit tests can stub a fake git.
 #[derive(Clone, Debug)]
 pub struct GitRunner {
+    #[cfg(test)]
+    after_success: Option<fn(&Command) -> CodeResult<()>>,
     program: OsString,
     timeout: Duration,
     max_output_bytes: usize,
@@ -79,10 +81,18 @@ impl GitRunner {
     /// Creates a runner for the given git executable name or absolute path.
     pub fn new(program: impl Into<OsString>) -> Self {
         Self {
+            #[cfg(test)]
+            after_success: None,
             program: program.into(),
             timeout: DEFAULT_GIT_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_GIT_OUTPUT_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_completion_hook(mut self, hook: fn(&Command) -> CodeResult<()>) -> Self {
+        self.after_success = Some(hook);
+        self
     }
 
     /// Overrides the per-command wall-clock timeout (including Git hooks).
@@ -141,6 +151,13 @@ impl GitRunner {
                 self.program.to_string_lossy()
             )),
         })?;
+
+        #[cfg(test)]
+        if out.status.success()
+            && let Some(hook) = self.after_success
+        {
+            hook(&cmd)?;
+        }
 
         Ok(GitOutput {
             ok: out.status.success(),
@@ -231,6 +248,14 @@ impl GitRunner {
             )));
         }
         Ok(local_path(Path::new(top.trim()))?.into_owned())
+    }
+
+    pub(crate) fn check_unborn(&self, repo: &Path) -> CodeResult<bool> {
+        let out = self.run(repo, ["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        if out.code == 1 {
+            return Ok(true);
+        }
+        out.into_stdout().map(|_| false)
     }
 
     /// True when the repo has no commits yet (fresh `git init`).

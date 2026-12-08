@@ -481,3 +481,202 @@ fn write_and_shell_dispatch_reject_swapped_or_unregistered_worktree() {
         "unexpected error: {err_unreg}"
     );
 }
+
+#[test]
+fn restart_checks_unborn_directory_identity_and_requires_explicit_legacy_rebind() {
+    use os_core::locks::physical_dir_id;
+    let repo = TempRepo::new("unborn-restart");
+    let root = TempDir::new("unborn-restart-root");
+    let cfg = WorktreeConfig {
+        root: root.path().join("worktrees"),
+        data_dir: Some(root.path().to_path_buf()),
+        ..Default::default()
+    };
+    let restart = || WorktreeSupervisor::new(repo.git.clone(), cfg.clone());
+    let req = prepare_req(repo.path(), "restart");
+    let handle = restart().prepare(&req).unwrap();
+    let wt = handle.effective_cwd;
+    let repo_id = physical_dir_id(repo.path()).unwrap();
+    let wt_id = physical_dir_id(&wt).unwrap();
+    assert_eq!(restart().prepare(&req).unwrap().effective_cwd, wt);
+    let moved = root.path().join("original");
+    std::fs::rename(&wt, &moved).unwrap();
+    std::fs::create_dir(&wt).unwrap();
+    assert!(
+        restart()
+            .prepare(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("physical identity changed")
+    );
+
+    let meta_path = std::fs::read_dir(cfg.locks_dir().join("worktrees"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    // Even a recycled directory ID is insufficient without the marker.
+    let replacement = physical_dir_id(&wt).unwrap();
+    meta["worktree_id"] = json!([replacement.device_id, replacement.file_id]);
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert!(
+        restart()
+            .prepare(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("ownership marker")
+    );
+    meta["version"] = json!(1);
+    for key in ["repo_id", "worktree_id", "owner_marker"] {
+        meta.as_object_mut().unwrap().remove(key);
+    }
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert!(
+        restart()
+            .prepare(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("explicit")
+    );
+    assert!(
+        restart()
+            .rebind_legacy_unborn(&req, repo_id, wt_id)
+            .is_err()
+    );
+    std::fs::remove_dir(&wt).unwrap();
+    std::fs::rename(moved, &wt).unwrap();
+    assert!(restart().prepare(&req).is_err());
+    restart()
+        .rebind_legacy_unborn(&req, repo_id, wt_id)
+        .unwrap();
+    assert_eq!(restart().prepare(&req).unwrap().effective_cwd, wt);
+}
+
+#[test]
+fn merge_recovery_observes_subprocess_side_effects_before_removing_ledger() {
+    fn failed_update_ref(cmd: &std::process::Command) -> crate::error::CodeResult<()> {
+        if cmd.get_args().next().is_some_and(|arg| arg == "update-ref") {
+            return Err(CodeError::Process("lost update-ref completion".into()));
+        }
+        Ok(())
+    }
+    fn partial_read_tree(cmd: &std::process::Command) -> crate::error::CodeResult<()> {
+        if cmd.get_args().next().is_some_and(|arg| arg == "read-tree") {
+            std::fs::write(cmd.get_current_dir().unwrap().join("feature"), "partial")?;
+            return Err(CodeError::Process("lost read-tree completion".into()));
+        }
+        Ok(())
+    }
+
+    for partial in [false, true] {
+        let repo = TempRepo::new("merge-side-effect");
+        repo.write("base", "base");
+        repo.commit_all("initial");
+        let root = TempDir::new("merge-side-effect-root");
+        let cfg = WorktreeConfig {
+            root: root.path().join("wt"),
+            data_dir: Some(root.path().to_owned()),
+            ..Default::default()
+        };
+        let git = &repo.git;
+        let sup = WorktreeSupervisor::new(
+            git.clone().with_completion_hook(if partial {
+                partial_read_tree
+            } else {
+                failed_update_ref
+            }),
+            cfg.clone(),
+        );
+        let handle = sup.prepare(&prepare_req(repo.path(), "merge")).unwrap();
+        let wt = &handle.effective_cwd;
+        std::fs::write(wt.join("feature"), "complete").unwrap();
+        git.run_ok(wt, ["add", "feature"]).unwrap();
+        git.run_ok(wt, ["commit", "-m", "feature"]).unwrap();
+        let old = git.run_ok(repo.path(), ["rev-parse", "main"]).unwrap();
+        let new = git.run_ok(wt, ["rev-parse", "HEAD"]).unwrap();
+        let err = sup.merge(&handle.handle_id, "main").unwrap_err();
+        assert!(err.to_string().contains(if partial {
+            "lost read-tree"
+        } else {
+            "lost update-ref"
+        }));
+        assert_eq!(git.run_ok(repo.path(), ["rev-parse", "main"]).unwrap(), new);
+        let ledgers = cfg.locks_dir().join("merge-ledger");
+        let count = || std::fs::read_dir(&ledgers).unwrap().count();
+        assert_eq!(count(), 1);
+        let restarted = WorktreeSupervisor::new(git.clone(), cfg);
+        if partial {
+            assert!(restarted.reconcile_merge_ledgers().is_err());
+            assert_eq!(count(), 1);
+            assert_eq!(
+                std::fs::read_to_string(repo.path().join("feature")).unwrap(),
+                "partial"
+            );
+            git.run_ok(repo.path(), ["update-ref", "refs/heads/main", &old, &new])
+                .unwrap();
+            assert!(restarted.reconcile_merge_ledgers().is_err());
+            assert_eq!(count(), 1);
+            git.run_ok(repo.path(), ["reset", "--hard", &old]).unwrap();
+        }
+        assert_eq!(restarted.reconcile_merge_ledgers().unwrap(), 1);
+        assert_eq!(count(), 0);
+        assert_eq!(git.run_ok(repo.path(), ["rev-parse", "main"]).unwrap(), old);
+        assert!(
+            git.run_ok(repo.path(), ["status", "--porcelain"])
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn release_and_shutdown_retain_ownership_after_one_shot_pipe_drain_timeout() {
+    let repo = TempRepo::new("one-shot-reap");
+    let root = TempDir::new("one-shot-reap-root");
+    let (finish, pending) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let _ = pending.recv();
+    });
+    let runner = crate::pty::CommandPtyRunner::new().with_pending_pipe_worker(worker);
+    let studio = studio(root.path()).with_pty_backend(Box::new(runner));
+    let owner = prepare_req(repo.path(), "one-shot");
+    let handle = block_on(studio.prepare_workspace(owner)).unwrap();
+    let other = block_on(studio.prepare_workspace(prepare_req(repo.path(), "unrelated"))).unwrap();
+    let subdir = handle.effective_cwd.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    let ctx = session_ctx(repo.path(), "one-shot");
+    let err = block_on(studio.call_tool(
+        &ctx,
+        call(
+            "code_shell",
+            json!({"command":"echo done","cwd":"nested","timeout_secs":1}),
+        ),
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out draining pipes"),
+        "{err}"
+    );
+    block_on(studio.release_workspace(&other.handle_id)).unwrap();
+    assert!(!studio.supervisor().has_active_lock(&other.handle_id));
+
+    let release_err = block_on(studio.release_workspace(&handle.handle_id)).unwrap_err();
+    assert!(
+        release_err.to_string().contains("timed out draining pipes"),
+        "{release_err}"
+    );
+    assert!(studio.supervisor().has_active_lock(&handle.handle_id));
+    let shutdown_err =
+        block_on(studio.shutdown_with_timeout(std::time::Duration::ZERO)).unwrap_err();
+    assert!(
+        shutdown_err.to_string().contains("timed out draining PTY"),
+        "{shutdown_err}"
+    );
+    assert!(studio.supervisor().has_active_lock(&handle.handle_id));
+
+    finish.send(()).unwrap();
+    block_on(studio.shutdown()).unwrap();
+    assert!(!studio.supervisor().has_active_lock(&handle.handle_id));
+}

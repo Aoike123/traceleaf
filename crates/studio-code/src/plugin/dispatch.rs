@@ -244,7 +244,7 @@ impl CodeStudio {
                 })
             }
             "release" => {
-                let outcome = self.supervisor.release(&handle)?;
+                let outcome = self.release_after_reap(&handle)?;
                 Ok(ToolResult {
                     ok: true,
                     content: vec![tools::release_json(outcome)],
