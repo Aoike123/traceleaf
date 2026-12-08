@@ -278,7 +278,10 @@ impl RenderJobs {
             &output_key,
             &path,
             &job_staging_dir,
-        )?;
+        )
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir(&job_staging_dir);
+        })?;
         let spec = RenderJobSpec {
             protocol_version: crate::protocol::RENDER_PROTOCOL_VERSION,
             job_id: Some(id.clone()),
@@ -301,7 +304,9 @@ impl RenderJobs {
         let recorder = lock_checked(&self.recorder, "recorder")?.clone();
         let token = CancellationToken::new();
         let done = Arc::new(Notify::new());
-        let commit_gate = RenderCommitGate::new();
+        let commit_gate = RenderCommitGate::with_reservation(
+            reservation_guard.disarm_into_task(Some(staging_output_path)),
+        );
         let (initial, ready, waiting, initial_stats) = {
             let mut records = lock_checked(&self.records, "records")?;
             let mut index = lock_checked(&self.index, "index")?;
@@ -372,9 +377,7 @@ impl RenderJobs {
         let output_key_for_task = output_key;
         let job_staging_dir_for_task = job_staging_dir;
         let job_id = id;
-        let task_reservation = reservation_guard.disarm_into_task(Some(staging_output_path));
         let render = tokio::spawn(async move {
-            let _task_reservation = task_reservation;
             let (permit, gate_error) = match waiting {
                 Some(slot) => tokio::select! {
                     biased;
@@ -490,7 +493,7 @@ impl RenderJobs {
                 prune_locked(&mut records, &mut index);
                 record
             };
-            drop(_task_reservation);
+            drop(commit_gate);
             lock_recover(&controls).remove(&job_id);
             if let Some(recorder) = recorder {
                 recorder(record.clone());
@@ -523,94 +526,12 @@ impl RenderJobs {
             workspace_released: false,
         })
     }
-    pub fn reconcile_startup(&self, data_dir: &Path) -> Result<usize, StudioError> {
-        self.reconcile_startup_with_sync(data_dir, runner::sync_parent_dir_best_effort)
-    }
-
-    pub(crate) fn reconcile_startup_with_sync(
-        &self,
-        data_dir: &Path,
-        mut sync_fn: impl FnMut(&Path) -> std::io::Result<()>,
-    ) -> Result<usize, StudioError> {
-        let abs_data_dir = resolve_data_dir(data_dir);
-        let canonical_data_dir =
-            resolve_canonical_path(&abs_data_dir).map_err(super::native::error)?;
-        let reservations_root = abs_data_dir.join("render-reservations");
-        let render_staging_root = canonical_data_dir.join("render-staging");
-        let mut reconciled = 0usize;
-
-        if reservations_root.exists() {
-            for subdir in ["jobs", "outputs"] {
-                let dir = reservations_root.join(subdir);
-                if !dir.exists() {
-                    continue;
-                }
-                let dir_meta = match std::fs::symlink_metadata(&dir) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                if os_core::path_guard::is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
-                    continue;
-                }
-                let entries = match std::fs::read_dir(&dir) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                        continue;
-                    }
-                    let lock_path = path.with_extension("lock");
-                    // Keep `.lock` persistent on disk; mutate and remove `.json` strictly while holding the lock.
-                    if let Ok(Some(lock)) = try_acquire_file_lock(&lock_path) {
-                        if let Ok(bytes) = std::fs::read(&path)
-                            && let Ok(meta) = serde_json::from_slice::<PersistedReservation>(&bytes)
-                        {
-                            let staging_dir = Path::new(&meta.staging_dir);
-                            recover_publish_journals_in_dir(
-                                &render_staging_root,
-                                staging_dir,
-                                &mut sync_fn,
-                            )?;
-                            cleanup_stale_staging_dir(&render_staging_root, staging_dir);
-                        }
-                        let _ = std::fs::remove_file(&path);
-                        drop(lock);
-                        reconciled += 1;
-                    }
-                }
-            }
-        }
-
-        // Also recover any orphaned publish journals left inside `render-staging/*`.
-        if let Ok(root_meta) = std::fs::symlink_metadata(&render_staging_root)
-            && !os_core::path_guard::is_reparse_or_symlink(&root_meta)
-            && root_meta.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&render_staging_root)
-        {
-            for entry in entries.flatten() {
-                let dir_path = entry.path();
-                if let Ok(meta) = std::fs::symlink_metadata(&dir_path)
-                    && !os_core::path_guard::is_reparse_or_symlink(&meta)
-                    && meta.is_dir()
-                {
-                    let recovered = recover_publish_journals_in_dir(
-                        &render_staging_root,
-                        &dir_path,
-                        &mut sync_fn,
-                    )?;
-                    if recovered > 0 {
-                        cleanup_stale_staging_dir(&render_staging_root, &dir_path);
-                        reconciled += recovered;
-                    }
-                }
-            }
-        }
-
-        Ok(reconciled)
-    }
 }
+
+mod recovery;
+mod reservation;
+pub(crate) use reservation::TaskReservation;
+use reservation::*;
 
 pub(super) fn resolve_data_dir(data_dir: &Path) -> PathBuf {
     if data_dir.is_absolute() {
@@ -620,423 +541,6 @@ pub(super) fn resolve_data_dir(data_dir: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(data_dir)
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedReservation {
-    job_id: String,
-    output_rel_path: String,
-    staging_dir: String,
-    created_at_ms: u64,
-}
-
-struct ReservationGuard {
-    armed: bool,
-    job_staging_dir: PathBuf,
-    output_lock: Option<HostFileLock>,
-    job_lock: Option<HostFileLock>,
-    output_meta_path: PathBuf,
-    job_meta_path: PathBuf,
-}
-
-impl ReservationGuard {
-    fn acquire(
-        canonical_data_dir: &Path,
-        job_id: &str,
-        output_key: &Path,
-        output_rel_path: &str,
-        job_staging_dir: &Path,
-    ) -> Result<Self, StudioError> {
-        let reservations_root = canonical_data_dir.join("render-reservations");
-        let jobs_dir = reservations_root.join("jobs");
-        let outputs_dir = reservations_root.join("outputs");
-        for dir in [&reservations_root, &jobs_dir, &outputs_dir] {
-            std::fs::create_dir_all(dir).map_err(|err| {
-                StudioError::Message(format!(
-                    "cannot create render reservations dir {}: {err}",
-                    dir.display()
-                ))
-            })?;
-            let meta = std::fs::symlink_metadata(dir).map_err(|err| {
-                StudioError::Message(format!(
-                    "stat render reservations dir {}: {err}",
-                    dir.display()
-                ))
-            })?;
-            if os_core::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
-                return Err(StudioError::Validation(format!(
-                    "render reservations directory is unsafe: {}",
-                    dir.display()
-                )));
-            }
-        }
-
-        let output_hash = sha256_hex(output_key.to_string_lossy().as_bytes());
-        let output_lock_path = outputs_dir.join(format!("{output_hash}.lock"));
-        let output_meta_path = outputs_dir.join(format!("{output_hash}.json"));
-        let output_lock = try_acquire_file_lock(&output_lock_path)
-            .map_err(|err| {
-                StudioError::Message(format!(
-                    "failed acquiring output reservation lock {}: {err}",
-                    output_lock_path.display()
-                ))
-            })?
-            .ok_or_else(|| {
-                StudioError::Validation(format!(
-                    "concurrent render already queued or running for output path {output_rel_path}"
-                ))
-            })?;
-
-        let job_hash = sha256_hex(job_id.as_bytes());
-        let job_lock_path = jobs_dir.join(format!("{job_hash}.lock"));
-        let job_meta_path = jobs_dir.join(format!("{job_hash}.json"));
-        let job_lock = try_acquire_file_lock(&job_lock_path)
-            .map_err(|err| {
-                StudioError::Message(format!(
-                    "failed acquiring job reservation lock {}: {err}",
-                    job_lock_path.display()
-                ))
-            })?
-            .ok_or_else(|| StudioError::Validation(format!("duplicate render job_id: {job_id}")))?;
-
-        let mut guard = Self {
-            armed: true,
-            job_staging_dir: job_staging_dir.to_path_buf(),
-            output_lock: Some(output_lock),
-            job_lock: Some(job_lock),
-            output_meta_path,
-            job_meta_path,
-        };
-
-        let meta = PersistedReservation {
-            job_id: job_id.to_owned(),
-            output_rel_path: output_rel_path.to_owned(),
-            staging_dir: job_staging_dir.to_string_lossy().into_owned(),
-            created_at_ms: u64::try_from(now_ms()).unwrap_or_default(),
-        };
-        let bytes = serde_json::to_vec(&meta)
-            .map_err(|err| StudioError::Message(format!("serialize reservation: {err}")))?;
-        std::fs::write(&guard.output_meta_path, &bytes).map_err(|err| {
-            StudioError::Message(format!(
-                "write output reservation {}: {err}",
-                guard.output_meta_path.display()
-            ))
-        })?;
-        std::fs::write(&guard.job_meta_path, &bytes).map_err(|err| {
-            StudioError::Message(format!(
-                "write job reservation {}: {err}",
-                guard.job_meta_path.display()
-            ))
-        })?;
-        guard.armed = true;
-        Ok(guard)
-    }
-
-    fn disarm_into_task(mut self, staging_output_path: Option<PathBuf>) -> TaskReservation {
-        self.armed = false;
-        TaskReservation {
-            output_lock: self.output_lock.take(),
-            job_lock: self.job_lock.take(),
-            output_meta_path: std::mem::take(&mut self.output_meta_path),
-            job_meta_path: std::mem::take(&mut self.job_meta_path),
-            staging_output_path,
-        }
-    }
-}
-
-impl Drop for ReservationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            // Mutate/clear reservation metadata strictly while holding the advisory OS locks,
-            // and keep `.lock` files persistent on disk for Unix inode continuity.
-            let _ = std::fs::remove_file(&self.output_meta_path);
-            let _ = std::fs::remove_file(&self.job_meta_path);
-            let _ = self.output_lock.take();
-            let _ = self.job_lock.take();
-            let _ = std::fs::remove_dir(&self.job_staging_dir);
-        }
-    }
-}
-
-struct TaskReservation {
-    output_lock: Option<HostFileLock>,
-    job_lock: Option<HostFileLock>,
-    output_meta_path: PathBuf,
-    job_meta_path: PathBuf,
-    staging_output_path: Option<PathBuf>,
-}
-
-impl Drop for TaskReservation {
-    fn drop(&mut self) {
-        // Clear reservation metadata strictly while holding the advisory OS locks, and
-        // only after any publish state transitions have completed or been safely aborted.
-        let pending_publish = self
-            .staging_output_path
-            .as_deref()
-            .is_some_and(has_incomplete_publish_journal);
-        if !pending_publish {
-            let _ = std::fs::remove_file(&self.output_meta_path);
-            let _ = std::fs::remove_file(&self.job_meta_path);
-        }
-        let _ = self.output_lock.take();
-        let _ = self.job_lock.take();
-    }
-}
-
-fn has_incomplete_publish_journal(staging: &Path) -> bool {
-    let journal_path = runner::publish_journal_path(staging);
-    let Ok(bytes) = std::fs::read(&journal_path) else {
-        return false;
-    };
-    let Ok(intent) = serde_json::from_slice::<runner::PublishIntent>(&bytes) else {
-        return true;
-    };
-    intent.state != runner::PublishState::Synced
-}
-
-fn recover_publish_journals_in_dir(
-    render_staging_root: &Path,
-    staging_dir: &Path,
-    sync_fn: &mut impl FnMut(&Path) -> std::io::Result<()>,
-) -> Result<usize, StudioError> {
-    if !is_within_normalized(render_staging_root, staging_dir) || staging_dir == render_staging_root
-    {
-        return Ok(0);
-    }
-    let Ok(meta) = std::fs::symlink_metadata(staging_dir) else {
-        return Ok(0);
-    };
-    if os_core::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
-        return Ok(0);
-    }
-    let entries = std::fs::read_dir(staging_dir).map_err(|err| {
-        StudioError::Message(format!(
-            "cannot inspect staging dir {}: {err}",
-            staging_dir.display()
-        ))
-    })?;
-    let mut recovered = 0usize;
-    for entry in entries.flatten() {
-        let journal_path = entry.path();
-        let Some(name) = journal_path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".publish-journal.json") {
-            continue;
-        }
-        let bytes = std::fs::read(&journal_path).map_err(|err| {
-            StudioError::Message(format!(
-                "cannot read publish journal {}: {err}",
-                journal_path.display()
-            ))
-        })?;
-        let mut intent: runner::PublishIntent = serde_json::from_slice(&bytes).map_err(|err| {
-            StudioError::Message(format!(
-                "corrupt publish journal {}: {err}",
-                journal_path.display()
-            ))
-        })?;
-
-        let verified = studio_video::tools::resolve_safe_workspace_path(
-            &intent.root_path,
-            &intent.output_rel_path,
-        )
-        .map_err(super::native::error)?;
-        let target = verified.abs_path;
-        let target_parent = target.parent().ok_or_else(|| {
-            StudioError::Message(format!(
-                "recovered publish target has no parent: {}",
-                target.display()
-            ))
-        })?;
-
-        match intent.state {
-            runner::PublishState::Staging => {
-                if let Some(temp) = &intent.temp_path {
-                    let _ = std::fs::remove_file(temp);
-                }
-                let _ = std::fs::remove_file(&intent.staging_path);
-                let _ = std::fs::remove_file(&journal_path);
-                recovered += 1;
-            }
-            runner::PublishState::Replacing => {
-                if let Some(temp_str) = &intent.temp_path {
-                    let temp = Path::new(temp_str);
-                    if temp.exists() {
-                        let temp_meta = std::fs::symlink_metadata(temp).map_err(|err| {
-                            StudioError::Message(format!(
-                                "stat recovery temp {}: {err}",
-                                temp.display()
-                            ))
-                        })?;
-                        if os_core::path_guard::is_reparse_or_symlink(&temp_meta)
-                            || !temp_meta.is_file()
-                        {
-                            return Err(StudioError::Validation(format!(
-                                "recovery temp file is unsafe: {}",
-                                temp.display()
-                            )));
-                        }
-                        std::fs::create_dir_all(target_parent).map_err(|err| {
-                            StudioError::Message(format!(
-                                "create recovery target dir {}: {err}",
-                                target_parent.display()
-                            ))
-                        })?;
-                        runner::atomic_rename_with_retry(temp, &target).map_err(|err| {
-                            StudioError::Message(format!(
-                                "complete cross-volume publish {}: {err}",
-                                target.display()
-                            ))
-                        })?;
-                    } else if !target.exists() {
-                        return Err(StudioError::Message(format!(
-                            "incomplete cross-volume publish missing temp and target: {}",
-                            target.display()
-                        )));
-                    }
-                } else {
-                    let staging = Path::new(&intent.staging_path);
-                    if staging.exists() {
-                        let staging_meta = std::fs::symlink_metadata(staging).map_err(|err| {
-                            StudioError::Message(format!(
-                                "stat recovery staging {}: {err}",
-                                staging.display()
-                            ))
-                        })?;
-                        if os_core::path_guard::is_reparse_or_symlink(&staging_meta)
-                            || !staging_meta.is_file()
-                        {
-                            return Err(StudioError::Validation(format!(
-                                "recovery staging file is unsafe: {}",
-                                staging.display()
-                            )));
-                        }
-                        std::fs::create_dir_all(target_parent).map_err(|err| {
-                            StudioError::Message(format!(
-                                "create recovery target dir {}: {err}",
-                                target_parent.display()
-                            ))
-                        })?;
-                        if std::fs::rename(staging, &target).is_err() {
-                            runner::publish_staging_with_all_hooks(
-                                Path::new(&intent.root_path),
-                                staging,
-                                &intent.output_rel_path,
-                                None,
-                                None,
-                                true,
-                                |src, dst| std::fs::rename(src, dst),
-                                |src, dst| {
-                                    runner::copy_verified_staging_cancellable(src, dst, None, None)
-                                },
-                                |dir| sync_fn(dir),
-                            )
-                            .map_err(StudioError::Message)?;
-                            recovered += 1;
-                            continue;
-                        }
-                    } else if !target.exists() {
-                        return Err(StudioError::Message(format!(
-                            "incomplete publish missing staging and target: {}",
-                            target.display()
-                        )));
-                    }
-                }
-
-                sync_fn(target_parent).map_err(|err| {
-                    StudioError::Message(format!(
-                        "cannot sync recovered render output directory {}: {err}",
-                        target_parent.display()
-                    ))
-                })?;
-                intent.state = runner::PublishState::Synced;
-                intent.updated_at_ms = now_ms();
-                runner::write_publish_intent_durable(
-                    &journal_path,
-                    &intent,
-                    &mut runner::sync_parent_dir_best_effort,
-                )
-                .map_err(|err| {
-                    StudioError::Message(format!("cannot persist synced recovery state: {err}"))
-                })?;
-                let _ = std::fs::remove_file(&intent.staging_path);
-                let _ = std::fs::remove_file(&journal_path);
-                recovered += 1;
-            }
-            runner::PublishState::Synced => {
-                if let Some(temp) = &intent.temp_path {
-                    let _ = std::fs::remove_file(temp);
-                }
-                let _ = std::fs::remove_file(&intent.staging_path);
-                let _ = std::fs::remove_file(&journal_path);
-                recovered += 1;
-            }
-        }
-    }
-    Ok(recovered)
-}
-
-fn cleanup_stale_staging_dir(render_staging_root: &Path, staging_dir: &Path) {
-    if !is_within_normalized(render_staging_root, staging_dir) || staging_dir == render_staging_root
-    {
-        return;
-    }
-    let Ok(meta) = std::fs::symlink_metadata(staging_dir) else {
-        return;
-    };
-    if os_core::path_guard::is_reparse_or_symlink(&meta) || !meta.is_dir() {
-        return;
-    }
-    if let Ok(entries) = std::fs::read_dir(staging_dir) {
-        for entry in entries.flatten() {
-            let entry_path = entry.path();
-            if let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path)
-                && !os_core::path_guard::is_reparse_or_symlink(&entry_meta)
-                && entry_meta.is_file()
-            {
-                let _ = std::fs::remove_file(&entry_path);
-            }
-        }
-    }
-    let _ = std::fs::remove_dir(staging_dir);
-}
-
-fn ensure_private_staging_dir(
-    render_staging_root: &Path,
-    job_staging_dir: &Path,
-) -> Result<(), StudioError> {
-    std::fs::create_dir_all(render_staging_root).map_err(|err| {
-        StudioError::Message(format!(
-            "cannot create render staging root {}: {err}",
-            render_staging_root.display()
-        ))
-    })?;
-    let root_meta = std::fs::symlink_metadata(render_staging_root).map_err(|err| {
-        StudioError::Message(format!(
-            "stat render staging root {}: {err}",
-            render_staging_root.display()
-        ))
-    })?;
-    if os_core::path_guard::is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
-        return Err(StudioError::Validation(format!(
-            "render staging root is unsafe or not a directory: {}",
-            render_staging_root.display()
-        )));
-    }
-    std::fs::create_dir(job_staging_dir).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::AlreadyExists {
-            StudioError::Validation(format!(
-                "per-job render staging directory already exists: {}",
-                job_staging_dir.display()
-            ))
-        } else {
-            StudioError::Message(format!(
-                "cannot create per-job render staging directory {}: {err}",
-                job_staging_dir.display()
-            ))
-        }
-    })
 }
 
 #[cfg(test)]

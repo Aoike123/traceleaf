@@ -171,7 +171,7 @@ fn three_process_reservation_handoff_keeps_single_holder_and_persistent_lockfile
         assert!(status.success(), "worker {worker} failed: {status}");
     }
 
-    let output_hash = sha256_hex(output_key.to_string_lossy().as_bytes());
+    let output_hash = output_lock_hash(&output_key);
     let output_lock_path = canonical_data
         .join("render-reservations")
         .join("outputs")
@@ -245,7 +245,7 @@ fn startup_reconcile_recovers_incomplete_publishes_and_propagates_fsync_failure(
     let job_id = "job_fsync_fail";
     let job_staging_dir = canonical_data.join("render-staging").join("job_fsync_s1");
     std::fs::create_dir_all(&job_staging_dir).unwrap();
-    let staging = job_staging_dir.join("job_fsync.tmp.mp4");
+    let staging = job_staging_dir.join(format!("{job_id}.tmp.mp4"));
     std::fs::write(&staging, b"rendered-video-1").unwrap();
 
     let output_key = canonical_root.join("out").join("video1.mp4");
@@ -266,7 +266,7 @@ fn startup_reconcile_recovers_incomplete_publishes_and_propagates_fsync_failure(
         None,
         None,
         false,
-        |src, dst| std::fs::rename(src, dst),
+        |src, dst| std::fs::hard_link(src, dst),
         |src, dst| copy_verified_staging_cancellable(src, dst, None, None),
         |_| Err(std::io::Error::other("injected parent dir fsync failure")),
     )
@@ -289,6 +289,39 @@ fn startup_reconcile_recovers_incomplete_publishes_and_propagates_fsync_failure(
     let jobs = RenderJobs::new(Arc::new(crate::runner::ProcessRenderRunner::new(
         VideoWorkerConfig::default(),
     )));
+    // Each individual reservation must exclude both index and orphan scans.
+    for lock in [
+        job_meta_path.with_extension("lock"),
+        canonical_data
+            .join("render-reservations/outputs")
+            .join(format!("{}.lock", output_lock_hash(&output_key))),
+    ] {
+        let held = try_acquire_file_lock(&lock).unwrap().unwrap();
+        assert_eq!(
+            jobs.reconcile_startup_with_sync(&data, |_| panic!("live publish recovered"))
+                .unwrap(),
+            0
+        );
+        assert!(publish_journal_path(&staging).is_file());
+        drop(held);
+    }
+    assert_eq!(std::fs::read(&staging).unwrap(), b"rendered-video-1");
+    // Simulate an unpersisted target rename rolling back to an older artifact.
+    let old = canonical_root.join("out/old.mp4");
+    std::fs::write(&old, b"old video").unwrap();
+    std::fs::rename(old, &output_key).unwrap();
+    // An older host can leave only the job index. The journal still identifies
+    // the output lock, even without the newer index field.
+    let mut legacy: PersistedReservation =
+        serde_json::from_slice(&std::fs::read(&job_meta_path).unwrap()).unwrap();
+    legacy.output_hash = None;
+    std::fs::write(&job_meta_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::remove_file(
+        canonical_data
+            .join("render-reservations/outputs")
+            .join(format!("{}.json", output_lock_hash(&output_key))),
+    )
+    .unwrap();
     let rec_err = jobs
         .reconcile_startup_with_sync(&data, |_| {
             Err(std::io::Error::other("recovery fsync failure"))
@@ -324,6 +357,7 @@ fn startup_reconcile_recovers_incomplete_publishes_and_propagates_fsync_failure(
         staging_path: staging_2.to_string_lossy().into_owned(),
         temp_path: Some(temp_2.to_string_lossy().into_owned()),
         target_path: target_2.to_string_lossy().into_owned(),
+        artifact_sha256: None,
         updated_at_ms: 1,
     };
     std::fs::write(
@@ -352,6 +386,7 @@ fn startup_reconcile_recovers_incomplete_publishes_and_propagates_fsync_failure(
         staging_path: staging_3.to_string_lossy().into_owned(),
         temp_path: None,
         target_path: target_3.to_string_lossy().into_owned(),
+        artifact_sha256: None,
         updated_at_ms: 1,
     };
     std::fs::write(
@@ -360,17 +395,57 @@ fn startup_reconcile_recovers_incomplete_publishes_and_propagates_fsync_failure(
     )
     .unwrap();
 
+    let held = try_acquire_file_lock(
+        &canonical_data
+            .join("render-reservations/outputs")
+            .join(format!("{}.lock", output_lock_hash(&target_3))),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(jobs.reconcile_startup(&data).unwrap(), 0);
+    assert!(staging_3.is_file());
+    drop(held);
     let recovered_3 = jobs.reconcile_startup_with_sync(&data, |_| Ok(())).unwrap();
     assert!(recovered_3 >= 1);
     assert!(!target_3.exists());
     assert!(!staging_3.exists());
     assert!(!publish_journal_path(&staging_3).exists());
 
+    // An old target alone cannot settle an interrupted publish. Surface it to the host.
+    std::fs::write(&target_3, b"old video").unwrap();
+    std::fs::create_dir_all(&job_dir_3).unwrap();
+    let lost = PublishIntent {
+        version: 2,
+        state: PublishState::Replacing,
+        artifact_sha256: Some(sha256_hex(b"missing new video")),
+        ..intent_3
+    };
+    std::fs::write(
+        publish_journal_path(&staging_3),
+        serde_json::to_vec(&lost).unwrap(),
+    )
+    .unwrap();
+    let bridge = crate::VideoStudioBridge::new(VideoWorkerConfig {
+        data_dir: data.clone(),
+        ..Default::default()
+    });
+    let err = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(bridge.queue_status(None))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot recover verified render artifact")
+    );
+    assert!(publish_journal_path(&staging_3).exists());
+    assert_eq!(std::fs::read(&target_3).unwrap(), b"old video");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn chunked_staging_copy_aborts_cleanly_when_cancelled_mid_transfer() {
+#[tokio::test]
+async fn chunked_staging_copy_aborts_cleanly_when_cancelled_mid_transfer() {
     let dir = isolated_dir("chunk-cancel");
     let root = dir.join("ws");
     let staging_dir = dir.join("staging");
@@ -382,37 +457,45 @@ fn chunked_staging_copy_aborts_cleanly_when_cancelled_mid_transfer() {
     std::fs::write(&staging, &payload).unwrap();
 
     let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-    let target_temp = root.join("out").join(".chunk.tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&target_temp)
-        .unwrap();
-
-    // Cancel after reading one 64 KiB chunk by wrapping via a reader/hook:
-    // publish_staging_with_all_hooks calls copy_fn; we test mid-copy cancellation directly.
-    let err = copy_verified_staging_cancellable(&staging, &mut file, Some(&cancel_clone), None);
-    assert!(err.is_ok(), "uncancelled chunked copy should succeed");
-    drop(file);
-
-    // Now cancel mid-transfer by flipping token from a concurrent writer/reader check:
-    // Use a small 2-thread test where `cancel` is triggered before the second chunk completes,
-    // or verify cancellation stops before copying full payload.
-    let target_temp_2 = root.join("out").join(".chunk2.tmp");
-    let mut file_2 = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&target_temp_2)
-        .unwrap();
+    struct PauseAfterFirstWrite {
+        file: std::fs::File,
+        written: Option<tokio::sync::oneshot::Sender<()>>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+    impl Write for PauseAfterFirstWrite {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.file.write_all(bytes)?;
+            if let Some(written) = self.written.take() {
+                written.send(()).unwrap();
+                self.resume.recv().unwrap();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+    let target = root.join("out").join(".chunk.tmp");
+    let (written, first_chunk) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let mut writer = PauseAfterFirstWrite {
+        file: std::fs::File::create(&target).unwrap(),
+        written: Some(written),
+        resume: paused,
+    };
+    let token = cancel.clone();
+    let copy = tokio::task::spawn_blocking(move || {
+        copy_verified_staging_cancellable(&staging, &mut writer, Some(&token), None)
+    });
+    first_chunk.await.unwrap();
+    assert_eq!(std::fs::metadata(&target).unwrap().len(), 64 * 1024);
     cancel.cancel();
-    let err_2 =
-        copy_verified_staging_cancellable(&staging, &mut file_2, Some(&cancel), None).unwrap_err();
-    assert_eq!(err_2.kind(), std::io::ErrorKind::Interrupted);
-    assert_eq!(file_2.metadata().unwrap().len(), 0);
-    drop(file_2);
+    resume.send(()).unwrap();
+    assert_eq!(
+        copy.await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), payload[..64 * 1024]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

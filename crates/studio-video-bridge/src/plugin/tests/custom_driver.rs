@@ -227,10 +227,7 @@ async fn repeated_failover_calls_do_not_collide_on_r1_dispatch_ledger_key() {
     })
     .await;
 
-    // Bind & drop two ports so connection-refused triggers Retryable pre-write failover.
-    let closed1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_url_1 = format!("http://127.0.0.1:{}", closed1.local_addr().unwrap().port());
-    drop(closed1);
+    let (rejection_url, rejection_task) = unbilled_rejection_endpoint().await;
 
     let router = Arc::new(
         os_pool::ManagedPoolRouter::with_db(
@@ -240,7 +237,7 @@ async fn repeated_failover_calls_do_not_collide_on_r1_dispatch_ledger_key() {
                     pool_id: "pool_failover".into(),
                     endpoint_kind: os_pool::EndpointKind::MediaDriver {
                         driver_id: "openai-compatible".into(),
-                        base_url: Some(dead_url_1),
+                        base_url: Some(rejection_url.clone()),
                     },
                     credential_ref: "cred-1".into(),
                     models: vec!["gpt-image-1".into()],
@@ -316,17 +313,14 @@ async fn repeated_failover_calls_do_not_collide_on_r1_dispatch_ledger_key() {
     assert_eq!(call1.content[0]["endpoint_id"], json!("ep-2"));
     assert_eq!(fs::read(root.join("assets/failover.png")).unwrap(), png_a);
 
-    // Take ep-2 down (closed port) so Call 2 hits ep-2 -> fails Retryable (#r2), then fails over to ep-3 (#r3).
+    // Route ep-2 to the same explicit unbilled rejection for the next handoff.
     ep2_task.abort();
-    let closed2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_url_2 = format!("http://127.0.0.1:{}", closed2.local_addr().unwrap().port());
-    drop(closed2);
     router.upsert_endpoint(os_pool::PoolEndpoint {
         id: "ep-2".into(),
         pool_id: "pool_failover".into(),
         endpoint_kind: os_pool::EndpointKind::MediaDriver {
             driver_id: "openai-compatible".into(),
-            base_url: Some(dead_url_2),
+            base_url: Some(rejection_url),
         },
         credential_ref: "cred-2".into(),
         models: vec!["gpt-image-1".into()],
@@ -354,6 +348,7 @@ async fn repeated_failover_calls_do_not_collide_on_r1_dispatch_ledger_key() {
     assert_eq!(call2.content[0]["endpoint_id"], json!("ep-3"));
     assert_eq!(fs::read(root.join("assets/failover.png")).unwrap(), png_b);
 
+    rejection_task.abort();
     ep3_task.abort();
     fs::remove_dir_all(&root).unwrap();
     let _ = fs::remove_file(&db_path);

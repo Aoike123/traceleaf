@@ -10,8 +10,7 @@ use serde_json::{Map, Value, json};
 use studio_video::tools::{
     SUPPORTED_VOICE_AUDIO_FORMATS, VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit,
     audio::commit_voice_synthesis_versioned_bytes, ensure_distinct_voice_audio_paths,
-    hash::sha256_hex, is_supported_voice_audio_format, read_voice_sentence_snapshot,
-    validate_voice,
+    hash::sha256_hex, is_supported_voice_audio_format, validate_voice,
 };
 use studio_video_drivers::{
     DriverDescriptor, MediaDriver, MediaDriverRequest, VoiceTimbreCapability, base64_util,
@@ -58,7 +57,7 @@ pub trait VoiceAssetResolver: Send + Sync {
     ) -> Result<VoiceAssetSample, StudioError>;
 }
 
-pub(super) fn validate_voice_targets(
+pub(super) fn voice_request_targets(
     ctx: &StudioSessionCtx,
     args: &Value,
 ) -> Result<MediaTargets, StudioError> {
@@ -75,34 +74,38 @@ pub(super) fn validate_voice_targets(
             "vw_synthesize_voice `path` must end with `.voice.json`".into(),
         ));
     }
-    if !voice_pre.abs_path.is_file() {
-        return Err(StudioError::Validation(format!(
-            "voice script `{}` does not exist",
-            voice_pre.rel_path
-        )));
-    }
     let out_rel = match explicit_out {
         Some(rel) => rel,
         None => default_voice_audio_rel_path(&voice_pre.rel_path, &sentence_id, args),
     };
-    let (voice_target, out_target) =
-        ensure_distinct_voice_audio_paths(&ctx.root_path, &voice_pre.rel_path, &out_rel)
-            .map_err(|err| StudioError::Validation(err.to_string()))?;
+    let output = studio_video::tools::resolve_safe_workspace_path(&ctx.root_path, &out_rel)
+        .map_err(|e| StudioError::Validation(e.to_string()))?;
+    Ok(MediaTargets {
+        prompt_or_text: text,
+        target_rel: output.rel_path,
+        voice_path: Some(voice_pre.rel_path),
+        sentence_id: Some(sentence_id),
+        voice_snapshot: None,
+        timbre_id: arg_str_opt(args, "voice_timbre_id"),
+        explicit_output_rel,
+        other_sentence_audio_files: HashSet::new(),
+    })
+}
 
-    let snapshot =
-        read_voice_sentence_snapshot(&ctx.root_path, &voice_target.rel_path, &sentence_id)
-            .map_err(|err| StudioError::Validation(err.to_string()))?;
-
-    if let Some(expected_rev) =
-        arg_str_opt(args, "expected_doc_rev").or_else(|| arg_str_opt(args, "doc_rev"))
-        && !expected_rev.trim().eq_ignore_ascii_case(&snapshot.doc_rev)
-    {
-        return Err(StudioError::Validation(format!(
-            "voice document revision conflict for {}",
-            voice_target.rel_path
-        )));
-    }
-    if snapshot.sentence_text != text {
+pub(super) fn validate_voice_targets(
+    ctx: &StudioSessionCtx,
+    targets: &mut MediaTargets,
+    snapshot: VoiceSentenceSnapshot,
+) -> Result<(), StudioError> {
+    let sentence_id = &snapshot.sentence_id;
+    let text = &targets.prompt_or_text;
+    let (voice_target, out_target) = ensure_distinct_voice_audio_paths(
+        &ctx.root_path,
+        &snapshot.voice_rel_path,
+        &targets.target_rel,
+    )
+    .map_err(|e| StudioError::Validation(e.to_string()))?;
+    if &snapshot.sentence_text != text {
         return Err(StudioError::Validation(format!(
             "sentence `{sentence_id}` text does not match voice script `{}`",
             voice_target.rel_path
@@ -135,7 +138,7 @@ pub(super) fn validate_voice_targets(
             ))
         })?;
 
-    let mut timbre_id = arg_str_opt(args, "voice_timbre_id");
+    let mut timbre_id = targets.timbre_id.clone();
     if timbre_id.is_none() {
         timbre_id = target_sentence
             .get("voice")
@@ -164,16 +167,10 @@ pub(super) fn validate_voice_targets(
         }
     }
 
-    Ok(MediaTargets {
-        prompt_or_text: text,
-        target_rel: out_target.rel_path,
-        voice_path: Some(voice_target.rel_path),
-        sentence_id: Some(sentence_id),
-        voice_snapshot: Some(snapshot),
-        timbre_id,
-        explicit_output_rel,
-        other_sentence_audio_files,
-    })
+    targets.voice_snapshot = Some(snapshot);
+    targets.timbre_id = timbre_id;
+    targets.other_sentence_audio_files = other_sentence_audio_files;
+    Ok(())
 }
 
 fn default_voice_audio_rel_path(voice_rel: &str, sentence_id: &str, args: &Value) -> String {

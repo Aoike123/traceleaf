@@ -75,24 +75,50 @@ async fn vw_synthesize_voice_uses_managed_timbre_real_wav_duration_and_atomic_vo
     let mut session = ctx();
     session.root_path = root.clone();
 
+    let snapshot =
+        studio_video::tools::read_voice_sentence_snapshot(&root, "narration.voice.json", "s1")
+            .unwrap();
+    let voice_call = |text: &str, key: &str| ToolCall {
+        call_id: "tts-1".into(),
+        name: "vw_synthesize_voice".into(),
+        arguments: json!({"path":"narration.voice.json","sentence_id":"s1","text":text,"format":"wav",
+            "idempotency_key":key,"expected_doc_rev":snapshot.doc_rev}),
+    };
     let res1 = bridge
-        .call_tool(
-            &session,
-            ToolCall {
-                call_id: "tts-1".into(),
-                name: "vw_synthesize_voice".into(),
-                arguments: json!({
-                    "path": "narration.voice.json",
-                    "sentence_id": "s1",
-                    "text": "Line one.",
-                    "format": "wav"
-                }),
-            },
-        )
+        .call_tool(&session, voice_call("Line one.", "tts-key"))
         .await
         .unwrap();
     assert!(res1.ok, "{:?}", res1.content);
     assert_eq!(res1.content[0]["duration_sec"], json!(0.25));
+
+    let replay = bridge
+        .call_tool(&session, voice_call("Line one.", "tts-key"))
+        .await
+        .unwrap();
+    assert!(replay.ok, "{:?}", replay.content);
+    assert_eq!(replay.content[0]["replayed"], true);
+    assert_eq!(replay.content[0]["job_id"], res1.content[0]["job_id"]);
+    assert!(replay.wrote_targets.is_empty());
+    let changed = bridge
+        .call_tool(&session, voice_call("Different text.", "tts-key"))
+        .await
+        .unwrap();
+    assert!(
+        changed.content[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("fingerprint mismatch")
+    );
+    let stale = bridge
+        .call_tool(&session, voice_call("Line one.", "new-key"))
+        .await
+        .unwrap();
+    assert!(
+        stale.content[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("revision conflict")
+    );
 
     let res2 = bridge
         .call_tool(

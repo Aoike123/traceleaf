@@ -172,7 +172,7 @@ async fn rate_limited_poll_keeps_the_accepted_job_for_reconciliation() {
 }
 
 #[tokio::test]
-async fn client_errors_are_permanent_and_secrets_do_not_leak() {
+async fn unconfirmed_client_errors_are_ambiguous_and_secrets_do_not_leak() {
     for code in [400, 401, 403, 429] {
         let mock = Mock::start(vec![Reply::Raw(
             code,
@@ -184,7 +184,7 @@ async fn client_errors_are_permanent_and_secrets_do_not_leak() {
             .execute(&mock.client(), &image_request())
             .await
             .unwrap_err();
-        assert!(matches!(e, DriverError::Permanent { .. }));
+        assert!(matches!(e, DriverError::Ambiguous { .. }));
         assert!(!e.can_retry_across_accounts());
         let message = format!("{e:?} {e}");
         assert!(!message.contains("test-key-opaque") && !message.contains("private-header-value"));
@@ -415,4 +415,28 @@ async fn header_only_auth_and_resumed_read_use_the_account_client() {
                 && !r.headers.contains_key("authorization"))
     );
     assert_eq!(seen[1].path, "/jobs/j");
+}
+
+#[tokio::test]
+async fn only_an_explicit_unbilled_receipt_without_a_job_releases_a_submission() {
+    for id in [None, Some("already-accepted")] {
+        let mock = Mock::start(vec![Reply::Raw(
+            409,
+            "application/json",
+            serde_json::to_vec(
+                &json!({"submission":{"accepted":false,"billed":false},"job_id":id}),
+            )
+            .unwrap(),
+        )])
+        .await;
+        let err = driver("openai-compatible")
+            .submit(&mock.client(), &image_request())
+            .await
+            .unwrap_err();
+        if let Some(id) = id {
+            assert_ambiguous(err, Some(id));
+        } else {
+            assert!(matches!(err, DriverError::ConfirmedRejected { .. }));
+        }
+    }
 }

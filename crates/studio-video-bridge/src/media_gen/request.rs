@@ -10,7 +10,7 @@ use studio_video_drivers::{DriverDescriptor, MediaDriverRequest, Operation, base
 
 use crate::tools::{arg_str, arg_str_opt};
 
-use super::voice::{VoiceAssetResolver, build_speech_driver_args, validate_voice_targets};
+use super::voice::{VoiceAssetResolver, build_speech_driver_args, voice_request_targets};
 
 /// Maximum i2v first-frame image size read into memory (32 MiB).
 ///
@@ -123,7 +123,7 @@ pub(super) fn validate_and_extract_targets(
     args: &Value,
 ) -> Result<MediaTargets, StudioError> {
     if operation == Operation::Speech {
-        return validate_voice_targets(ctx, args);
+        return voice_request_targets(ctx, args);
     }
 
     let prompt = arg_str(args, "prompt").map_err(StudioError::Validation)?;

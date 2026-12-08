@@ -273,17 +273,18 @@ async fn case_variant_jobs_keep_distinct_staging_dirs_and_startup_reconciles_sta
     std::fs::write(stale_staging.join("crashed.tmp.mp4"), b"stale").unwrap();
     let stale_meta = PersistedReservation {
         job_id: "crashed".into(),
+        output_hash: Some(output_lock_hash(&root.join("out/crashed.mp4"))),
         output_rel_path: "out/crashed.mp4".into(),
         staging_dir: stale_staging.to_string_lossy().into_owned(),
         created_at_ms: 1,
     };
     std::fs::write(
-        res_jobs.join("stale.json"),
+        res_jobs.join(format!("{}.json", sha256_hex(b"crashed"))),
         serde_json::to_vec(&stale_meta).unwrap(),
     )
     .unwrap();
 
-    let live_lock_path = res_jobs.join("live.lock");
+    let live_lock_path = res_jobs.join(format!("{}.lock", sha256_hex(b"live")));
     let live_lock = try_acquire_file_lock(&live_lock_path)
         .unwrap()
         .expect("acquire live reservation lock");
@@ -291,21 +292,30 @@ async fn case_variant_jobs_keep_distinct_staging_dirs_and_startup_reconciles_sta
     std::fs::create_dir_all(&live_staging).unwrap();
     let live_meta = PersistedReservation {
         job_id: "live".into(),
+        output_hash: Some(output_lock_hash(&root.join("out/live.mp4"))),
         output_rel_path: "out/live.mp4".into(),
         staging_dir: live_staging.to_string_lossy().into_owned(),
         created_at_ms: 2,
     };
     std::fs::write(
-        res_jobs.join("live.json"),
+        res_jobs.join(format!("{}.json", sha256_hex(b"live"))),
         serde_json::to_vec(&live_meta).unwrap(),
     )
     .unwrap();
 
     let reconciled = jobs.reconcile_startup(&data).unwrap();
     assert_eq!(reconciled, 1);
-    assert!(!res_jobs.join("stale.json").exists());
+    assert!(
+        !res_jobs
+            .join(format!("{}.json", sha256_hex(b"crashed")))
+            .exists()
+    );
     assert!(!stale_staging.exists());
-    assert!(res_jobs.join("live.json").exists());
+    assert!(
+        res_jobs
+            .join(format!("{}.json", sha256_hex(b"live")))
+            .exists()
+    );
     assert!(live_staging.exists());
 
     drop(live_lock);

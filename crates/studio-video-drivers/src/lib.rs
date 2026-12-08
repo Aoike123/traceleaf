@@ -38,5 +38,26 @@ pub use http::{Credentials, HttpClient, HttpConfig};
 pub use profiles::{ModelProfile, model_profile, model_profiles};
 pub use types::*;
 
+/// Computes a media artifact's SHA-256 without buffering the entire file.
+pub fn media_sha256(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(hex)
+}
+
 #[cfg(test)]
 mod tests;

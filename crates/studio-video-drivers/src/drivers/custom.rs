@@ -37,6 +37,8 @@ pub(super) static GATEWAY: CustomDriver = CustomDriver {
     config: None,
 };
 
+const JOBS_PATH: &str = "v1/media/jobs";
+
 const CONFIG_KEYS: [&str; 15] = [
     "allowPrivateHttp",
     "allow_private_http",
@@ -307,23 +309,38 @@ impl CustomDriver {
     /// Returns a deterministic version identifier for this driver's frozen transform rules.
     #[must_use]
     pub fn protocol_transform_version(&self) -> String {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write as _;
-
-        if self.request_transform.is_none() && self.response_transform.is_none() {
-            return "custom:v1:default".to_owned();
-        }
         let payload = json!({
             "requestTransform": self.request_transform,
             "responseTransform": self.response_transform,
+            "config": self.config,
         });
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let digest = Sha256::digest(&bytes);
-        let mut hex = String::with_capacity(16);
-        for byte in &digest[..8] {
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        format!("custom:v1:{hex}")
+        format!(
+            "custom:v2:{}",
+            os_core::locks::sha256_hex(payload.to_string().as_bytes())
+        )
+    }
+
+    fn bind_headers(
+        &self,
+        http: &HttpClient,
+        extensions: &Map<String, Value>,
+    ) -> Result<PollBinding, DriverError> {
+        let cfg = self.config.as_ref();
+        let headers = collect_custom_headers(cfg.map(|c| &c.custom_headers), extensions)?;
+        let ordered: std::collections::BTreeMap<_, _> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+            .collect();
+        let base = cfg
+            .and_then(|c| c.base.as_deref())
+            .unwrap_or_else(|| http.base_url().as_str());
+        let identity = json!([self.protocol_transform_version(), base, JOBS_PATH, ordered]);
+        let version = format!(
+            "custom-route:v2:{}",
+            os_core::locks::sha256_hex(identity.to_string().as_bytes())
+        );
+        let handle = json!({"version":version,"extensions":extensions}).to_string();
+        Ok(PollBinding { version, handle })
     }
 
     fn result_with_transform(
@@ -383,6 +400,19 @@ impl MediaDriver for CustomDriver {
     }
     fn protocol_transform_version(&self) -> Option<String> {
         Some(CustomDriver::protocol_transform_version(self))
+    }
+
+    fn poll_binding(
+        &self,
+        http: &HttpClient,
+        options: Option<&Value>,
+    ) -> Result<Option<PollBinding>, DriverError> {
+        let mut opts = options
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let rules = parse_tool_options(&mut opts)?;
+        self.bind_headers(http, &rules.custom_headers).map(Some)
     }
 
     async fn submit(
@@ -490,15 +520,20 @@ impl MediaDriver for CustomDriver {
             .custom_override(effective_base, allow_private_http)
             .await?;
         let active_http = overridden_http.as_ref().unwrap_or(http);
+        let binding = self.bind_headers(http, &tool_rules.custom_headers)?;
         let response = active_http
             .submit_with_headers(
-                "v1/media/jobs",
+                JOBS_PATH,
                 Auth::Bearer,
                 &json!({"tool":request.operation,"arguments":args}),
                 &extra_headers,
             )
             .await?;
-        self.result_with_transform(active_http, &response, None, None)
+        let mut result = self.result_with_transform(active_http, &response, None, None)?;
+        if result.remote_job_id.is_some() {
+            result.handle = Some(binding.handle);
+        }
+        Ok(result)
     }
 
     async fn poll(
@@ -506,17 +541,27 @@ impl MediaDriver for CustomDriver {
         http: &HttpClient,
         job: &RemoteJob,
     ) -> Result<MediaDriverResult, DriverError> {
-        let (allow_private_http, allow_no_key, effective_base, extra_headers) =
-            if let Some(cfg) = self.config.as_ref() {
-                (
-                    cfg.allow_private_http,
-                    cfg.allow_no_key,
-                    cfg.base.as_deref(),
-                    collect_custom_headers(Some(&cfg.custom_headers), &Map::new())?,
-                )
-            } else {
-                (false, false, None, Vec::new())
-            };
+        let pinned: Value = serde_json::from_str(&job.handle).map_err(|_| {
+            DriverError::ambiguous("missing frozen gateway poll context", Some(&job.id))
+        })?;
+        let extensions = pinned["extensions"]
+            .as_object()
+            .ok_or_else(|| DriverError::ambiguous("invalid gateway poll context", Some(&job.id)))?;
+        let binding = self
+            .bind_headers(http, extensions)
+            .map_err(|e| e.with_job(&job.id))?;
+        if Some(binding.version.as_str()) != pinned["version"].as_str() {
+            return Err(DriverError::ambiguous(
+                "gateway poll routing configuration changed",
+                Some(&job.id),
+            ));
+        }
+        let cfg = self.config.as_ref();
+        let allow_private_http = cfg.is_some_and(|c| c.allow_private_http);
+        let allow_no_key = cfg.is_some_and(|c| c.allow_no_key);
+        let effective_base = cfg.and_then(|c| c.base.as_deref());
+        let extra_headers = collect_custom_headers(cfg.map(|c| &c.custom_headers), extensions)
+            .map_err(|e| e.with_job(&job.id))?;
         let effective_target = effective_base.unwrap_or_else(|| http.base_url().as_str());
         if !http.has_credentials() {
             if !allow_no_key {
@@ -537,11 +582,13 @@ impl MediaDriver for CustomDriver {
             .await
             .map_err(|e| e.with_job(&job.id))?;
         let active_http = overridden_http.as_ref().unwrap_or(http);
-        let mut url = active_http.append("v1/media/jobs", &[&job.id])?;
+        let mut url = active_http.append(JOBS_PATH, &[&job.id])?;
         url.query_pairs_mut().append_pair("wait_seconds", "0");
         let v = active_http
             .poll_with_headers(url, Auth::Bearer, &job.id, &extra_headers)
             .await?;
-        self.result_with_transform(active_http, &v, Some(job), None)
+        let mut result = self.result_with_transform(active_http, &v, Some(job), None)?;
+        result.handle = Some(job.handle.clone());
+        Ok(result)
     }
 }

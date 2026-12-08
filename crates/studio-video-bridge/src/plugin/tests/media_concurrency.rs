@@ -194,7 +194,7 @@ async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_w
 }
 
 #[tokio::test]
-async fn media_dispatch_concurrent_prefail_retry_handoff_emits_at_most_one_post() {
+async fn media_dispatch_concurrent_unbilled_retry_handoff_emits_at_most_one_post() {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -216,11 +216,7 @@ async fn media_dispatch_concurrent_prefail_retry_handoff_emits_at_most_one_post(
     let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
     let db = telemetry.db().clone();
 
-    // Ephemeral closed port for ep-1 so connect fails pre-write (Retryable) deterministically.
-    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = closed_listener.local_addr().unwrap();
-    drop(closed_listener);
-    let dead_base_url = format!("http://{closed_addr}/v1");
+    let (rejection_url, rejection_task) = unbilled_rejection_endpoint().await;
 
     let post_count = Arc::new(AtomicUsize::new(0));
     let post_entered = Arc::new(tokio::sync::Notify::new());
@@ -272,11 +268,11 @@ async fn media_dispatch_concurrent_prefail_retry_handoff_emits_at_most_one_post(
         os_pool::ManagedPoolRouter::with_db(
             vec![
                 os_pool::PoolEndpoint {
-                    id: "ep-1-dead".into(),
+                    id: "ep-1-rejected".into(),
                     pool_id: "pool_handoff".into(),
                     endpoint_kind: os_pool::EndpointKind::MediaDriver {
                         driver_id: "openai-compatible".into(),
-                        base_url: Some(dead_base_url),
+                        base_url: Some(rejection_url),
                     },
                     credential_ref: "cred-1".into(),
                     models: vec!["gpt-image-1".into()],
@@ -323,7 +319,7 @@ async fn media_dispatch_concurrent_prefail_retry_handoff_emits_at_most_one_post(
         "idempotency_key": "idem-handoff-race"
     });
 
-    // Race two concurrent calls with Barrier while ep-1 fails pre-send and ep-2 holds at POST.
+    // Race two concurrent calls with Barrier while ep-1 confirms an unbilled rejection and ep-2 holds at POST.
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let b1 = barrier.clone();
     let bridge1 = bridge.clone();
@@ -394,4 +390,5 @@ async fn media_dispatch_concurrent_prefail_retry_handoff_emits_at_most_one_post(
         r1.content,
         r2.content
     );
+    rejection_task.abort();
 }

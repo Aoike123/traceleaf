@@ -305,9 +305,14 @@ impl MediaDriverResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum DriverError {
-    /// Positive evidence of a pre-write transport failure. The only fallback-safe variant.
+    /// Positive evidence of a pre-write transport failure. No upstream response was received.
     #[error("pre-write failure: {message}")]
     Retryable { message: String },
+    /// The upstream explicitly confirmed it neither accepted nor billed the submission.
+    /// HTTP gateways can opt in with a 4xx receipt containing
+    /// `{"submission":{"accepted":false,"billed":false}}`.
+    #[error("confirmed unbilled rejection: {message}")]
+    ConfirmedRejected { message: String },
     #[error("permanent failure: {message}")]
     Permanent { message: String },
     #[error("ambiguous outcome: {message}")]
@@ -320,7 +325,10 @@ pub enum DriverError {
 
 impl DriverError {
     pub fn can_retry_across_accounts(&self) -> bool {
-        matches!(self, Self::Retryable { .. })
+        matches!(
+            self,
+            Self::Retryable { .. } | Self::ConfirmedRejected { .. }
+        )
     }
 
     pub(crate) fn permanent(message: impl Into<String>) -> Self {
@@ -338,13 +346,16 @@ impl DriverError {
     pub(crate) fn with_job(self, id: &str) -> Self {
         match self {
             Self::Retryable { message }
+            | Self::ConfirmedRejected { message }
             | Self::Permanent { message }
             | Self::Ambiguous { message, .. } => Self::ambiguous(message, Some(id)),
         }
     }
     pub(crate) fn after_prior_write(self) -> Self {
         match self {
-            Self::Retryable { message } => Self::ambiguous(message, None),
+            Self::Retryable { message } | Self::ConfirmedRejected { message } => {
+                Self::ambiguous(message, None)
+            }
             error => error,
         }
     }

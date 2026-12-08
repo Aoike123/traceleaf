@@ -16,6 +16,12 @@ mod media;
 pub(crate) mod metadata;
 use media::*;
 
+/// Per-request routing identity and the opaque polling context reconstructed from the request.
+pub struct PollBinding {
+    pub version: String,
+    pub handle: String,
+}
+
 #[async_trait]
 pub trait MediaDriver: Send + Sync {
     fn descriptor(&self) -> &DriverDescriptor;
@@ -38,6 +44,14 @@ pub trait MediaDriver: Send + Sync {
     /// Returns a version identifier for the driver's active protocol/transform mapping, if pinned.
     fn protocol_transform_version(&self) -> Option<String> {
         None
+    }
+
+    fn poll_binding(
+        &self,
+        _http: &HttpClient,
+        _options: Option<&serde_json::Value>,
+    ) -> Result<Option<PollBinding>, DriverError> {
+        Ok(None)
     }
 
     async fn wait(
@@ -111,6 +125,14 @@ impl MediaDriver for BuiltinDriverRef {
 
     fn protocol_transform_version(&self) -> Option<String> {
         self.0.protocol_transform_version()
+    }
+
+    fn poll_binding(
+        &self,
+        http: &HttpClient,
+        options: Option<&serde_json::Value>,
+    ) -> Result<Option<PollBinding>, DriverError> {
+        self.0.poll_binding(http, options)
     }
 
     async fn wait(

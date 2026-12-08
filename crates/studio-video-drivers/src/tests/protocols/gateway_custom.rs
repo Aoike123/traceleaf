@@ -329,7 +329,7 @@ async fn custom_driver_freezes_host_headers_and_transforms_across_post_and_get()
     let submitted = custom
         .submit(
             &http,
-            &req(Operation::Image, None, json!({ "prompt": "frozen config" })),
+            &req(Operation::Image, None, json!({ "prompt": "frozen config","options":{"customHeaders":{"X-Render-Lane":"lane-5"}} })),
         )
         .await
         .unwrap();
@@ -337,6 +337,24 @@ async fn custom_driver_freezes_host_headers_and_transforms_across_post_and_get()
     let remote = submitted.remote_job(Operation::Image).unwrap();
     assert_eq!(remote.id, "gw-job-1");
 
+    for changed in [
+        CustomDriverConfig {
+            base: Some(format!("{}changed/", http.base_url())),
+            ..custom.config.clone().unwrap()
+        },
+        CustomDriverConfig {
+            custom_headers: serde_json::Map::new(),
+            ..custom.config.clone().unwrap()
+        },
+    ] {
+        let err = CustomDriver::from_config(changed)
+            .poll(&http, &remote)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DriverError::Ambiguous {remote_job_id: Some(id),..} if id == remote.id)
+        );
+    }
     let polled = custom.poll(&http, &remote).await.unwrap();
     assert_eq!(polled.state, JobState::Succeeded);
     assert_eq!(polled.assets.len(), 1);
@@ -348,6 +366,7 @@ async fn custom_driver_freezes_host_headers_and_transforms_across_post_and_get()
     let seen = mock.received().await;
     assert_eq!(seen.len(), 2);
     for r in &seen {
+        assert_eq!(r.headers["x-render-lane"], "lane-5");
         assert_eq!(r.headers["x-tenant-id"], "host-tenant-a");
         assert_eq!(r.headers["x-gateway-auth"], "host-secret-token");
     }

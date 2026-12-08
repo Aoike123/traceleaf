@@ -55,7 +55,7 @@ async fn tts_rejects_alias_paths_pre_http_and_stale_rev_mid_flight_and_uses_capa
     ]));
     let telemetry = Arc::new(MockTelemetryStore::default());
     let bridge = VideoStudioBridge::new(config(1))
-        .with_pool_router(router)
+        .with_pool_router(router.clone())
         .with_telemetry_store(telemetry)
         .with_http_config(studio_video_drivers::HttpConfig {
             allow_local_test_endpoint: true,
@@ -141,6 +141,10 @@ async fn tts_rejects_alias_paths_pre_http_and_stale_rev_mid_flight_and_uses_capa
     assert!(!mid_conflict.ok);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(!root.join("audio/s1.wav").exists());
+
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert!(router.resolve_ambiguous(&alerts[0].job_id));
 
     // 4. Matching updated sentence succeeds via PresetVoice capability without VoiceAssetResolver.
     mutate_on_hit.store(false, Ordering::SeqCst);

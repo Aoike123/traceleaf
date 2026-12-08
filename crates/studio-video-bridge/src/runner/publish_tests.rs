@@ -13,7 +13,7 @@ fn publish_staging_falls_back_only_on_cross_device_and_journals_dir_sync_error()
     let stage_dir = temp_dir("pub_stage");
     fs::create_dir_all(root.join("out")).unwrap();
 
-    // 1) Non-CrossesDevices rename error must NOT enter cross-volume copy fallback.
+    // 1) A permission error creating the target-side link must NOT enter cross-volume copy fallback.
     let stage_a = stage_dir.join("a.tmp.mp4");
     fs::write(&stage_a, b"video-a").unwrap();
     let copy_calls = Arc::new(AtomicUsize::new(0));
@@ -59,7 +59,7 @@ fn publish_staging_falls_back_only_on_cross_device_and_journals_dir_sync_error()
     assert_eq!(fs::read(&ok_path).unwrap(), b"video-a");
     assert!(!publish_journal_path(&stage_a).exists());
 
-    // 3) If parent dir.sync_all() fails after fs::rename succeeds, publish MUST propagate
+    // 3) If parent dir.sync_all() fails after target replacement, publish MUST propagate
     //    the fsync failure, leave intent in `replacing`, and run cross-volume fallback 0 times.
     let stage_c = stage_dir.join("c.tmp.mp4");
     fs::write(&stage_c, b"video-c").unwrap();
@@ -73,7 +73,7 @@ fn publish_staging_falls_back_only_on_cross_device_and_journals_dir_sync_error()
         None,
         Some(&gate),
         false,
-        |src, dst| fs::rename(src, dst),
+        |src, dst| fs::hard_link(src, dst),
         move |_, _| {
             copy_calls3_ref.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -88,6 +88,11 @@ fn publish_staging_falls_back_only_on_cross_device_and_journals_dir_sync_error()
     let intent: PublishIntent =
         serde_json::from_slice(&fs::read(publish_journal_path(&stage_c)).unwrap()).unwrap();
     assert_eq!(intent.state, PublishState::Replacing);
+    assert_eq!(
+        intent.artifact_sha256,
+        Some(os_core::locks::sha256_hex(b"video-c"))
+    );
+    assert_eq!(fs::read(&stage_c).unwrap(), b"video-c");
     assert_eq!(intent.staging_path, stage_c.to_string_lossy());
     assert_eq!(
         PathBuf::from(&intent.target_path),

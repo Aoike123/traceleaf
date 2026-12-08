@@ -109,13 +109,13 @@ async fn media_dispatch_custom_driver_freezes_transforms_and_records_transform_v
     resp_fields.insert("state".into(), Transform::Pointer("/gw_state".into()));
     resp_fields.insert("artifacts".into(), Transform::Pointer("/gw_out".into()));
 
-    let custom = Arc::new(CustomDriver::from_config(CustomDriverConfig {
+    let original_config = CustomDriverConfig {
         custom_headers: host_headers,
         response_transform: Some(Transform::Fields(resp_fields)),
         allow_no_key: true,
         ..Default::default()
-    }));
-    let expected_version = custom.protocol_transform_version();
+    };
+    let custom = Arc::new(CustomDriver::from_config(original_config.clone()));
 
     let mut reg = studio_video_drivers::MediaDriverRegistry::new();
     reg.try_register(custom).unwrap();
@@ -150,7 +150,8 @@ async fn media_dispatch_custom_driver_freezes_transforms_and_records_transform_v
                 let head = String::from_utf8_lossy(&buf[..n]);
                 for line in head.lines() {
                     if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("x-tenant-id")
+                        && (k.trim().eq_ignore_ascii_case("x-tenant-id")
+                            || k.trim().eq_ignore_ascii_case("x-render-lane"))
                     {
                         tenants_req.lock().unwrap().push(v.trim().to_owned());
                     }
@@ -228,9 +229,9 @@ async fn media_dispatch_custom_driver_freezes_transforms_and_records_transform_v
     let bridge = VideoStudioBridge::new(config(1))
         .with_driver_registry(Arc::new(reg))
         .with_pool_router(router.clone())
-        .with_telemetry_store(telemetry)
+        .with_telemetry_store(telemetry.clone())
         .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
-            expected_prefix: base_url,
+            expected_prefix: base_url.clone(),
         }))
         .with_http_config(studio_video_drivers::HttpConfig {
             allow_local_test_endpoint: true,
@@ -273,7 +274,8 @@ async fn media_dispatch_custom_driver_freezes_transforms_and_records_transform_v
         "prompt": "frozen custom",
         "output_rel_path": "clips/custom.mp4",
         "driver_id": "custom",
-        "idempotency_key": "idem-custom-frozen"
+        "idempotency_key": "idem-custom-frozen",
+        "provider_options":{"customHeaders":{"X-Render-Lane":"tool-lane"}}
     });
     let first = bridge
         .call_tool(
@@ -293,11 +295,58 @@ async fn media_dispatch_custom_driver_freezes_transforms_and_records_transform_v
         .lookup_dispatch_by_job_id(&alerts[0].job_id)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        persisted_entry.protocol_transform_version(),
-        Some(expected_version.as_str())
+    assert!(
+        persisted_entry
+            .protocol_transform_version()
+            .unwrap()
+            .starts_with("custom-route:v2:")
     );
     assert!(router.resolve_ambiguous(&alerts[0].job_id));
+
+    let mut headers = original_config.custom_headers.clone();
+    headers.insert("x-tenant-id".into(), json!("changed-tenant"));
+    for changed in [
+        CustomDriverConfig {
+            base: Some(format!("{base_url}/new-path")),
+            ..original_config.clone()
+        },
+        CustomDriverConfig {
+            custom_headers: headers,
+            ..original_config
+        },
+    ] {
+        let mut registry = studio_video_drivers::MediaDriverRegistry::new();
+        registry
+            .try_register(Arc::new(CustomDriver::from_config(changed)))
+            .unwrap();
+        let restarted = VideoStudioBridge::new(config(1))
+            .with_driver_registry(Arc::new(registry))
+            .with_pool_router(router.clone())
+            .with_telemetry_store(telemetry.clone())
+            .with_http_config(studio_video_drivers::HttpConfig {
+                allow_local_test_endpoint: true,
+                ..Default::default()
+            });
+        let mismatch = restarted
+            .call_tool(
+                &session,
+                ToolCall {
+                    call_id: "changed-config".into(),
+                    name: "vw_generate_video".into(),
+                    arguments: valid_args.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            mismatch.content[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("routing configuration changed")
+        );
+    }
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert_eq!(get_count.load(Ordering::SeqCst), 1);
 
     let resumed = bridge
         .call_tool(
@@ -315,8 +364,15 @@ async fn media_dispatch_custom_driver_freezes_transforms_and_records_transform_v
     assert_eq!(post_count.load(Ordering::SeqCst), 1);
     assert_eq!(get_count.load(Ordering::SeqCst), 2);
     let tenants = seen_tenant_headers.lock().unwrap().clone();
-    assert_eq!(tenants.len(), 3);
-    assert!(tenants.iter().all(|h| h == "host-tenant-pinned"));
+    assert_eq!(tenants.len(), 6);
+    assert_eq!(
+        tenants
+            .iter()
+            .filter(|h| *h == "host-tenant-pinned")
+            .count(),
+        3
+    );
+    assert_eq!(tenants.iter().filter(|h| *h == "tool-lane").count(), 3);
 
     server_task.abort();
     fs::remove_dir_all(&root).unwrap();

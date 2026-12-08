@@ -40,6 +40,7 @@ pub struct VideoStudioBridge {
     pub(crate) render_gate: Arc<RenderGate>,
     roots: RegisteredProjectRoots,
     jobs: RenderJobs,
+    recovery_ready: std::sync::OnceLock<()>,
     media_gen: MediaGenContext,
 }
 
@@ -78,12 +79,16 @@ impl VideoStudioBridge {
             .join("render_gate");
         let gate = RenderGate::with_lock_dir(config.render_concurrency_limit, gate_lock_dir);
         let jobs = RenderJobs::new(runner);
-        let _ = jobs.reconcile_startup(&config.data_dir);
+        let recovery_ready = std::sync::OnceLock::new();
+        if jobs.reconcile_startup(&config.data_dir).is_ok() {
+            let _ = recovery_ready.set(());
+        }
         Self {
             config,
             render_gate: gate,
             roots: Default::default(),
             jobs,
+            recovery_ready,
             media_gen: MediaGenContext::default(),
         }
     }
@@ -160,7 +165,16 @@ impl VideoStudioBridge {
         &self.config
     }
 
+    fn ensure_render_recovery(&self) -> Result<(), StudioError> {
+        if self.recovery_ready.get().is_none() {
+            self.jobs.reconcile_startup(&self.config.data_dir)?;
+            let _ = self.recovery_ready.set(());
+        }
+        Ok(())
+    }
+
     fn register_root(&self, root: &Path) -> Result<(), StudioError> {
+        self.ensure_render_recovery()?;
         self.roots.register(root).map_err(native::error)
     }
 
@@ -197,6 +211,7 @@ impl VideoStudioBridge {
 
     /// Probes the configured Node executable, worker entry, bundle and renderer.
     pub async fn ping(&self) -> Result<WorkerHealth, StudioError> {
+        self.ensure_render_recovery()?;
         let mut diagnostics = Vec::new();
         let mut version = Command::new(&self.config.node_bin);
         let node = match probe(version.arg("--version")).await {
@@ -275,6 +290,7 @@ impl VideoStudioBridge {
         &self,
         job_id: Option<&str>,
     ) -> Result<RenderStatusEnvelope, StudioError> {
+        self.ensure_render_recovery()?;
         Ok(self.jobs.status(job_id, &self.render_gate, None))
     }
 

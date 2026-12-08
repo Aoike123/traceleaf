@@ -449,3 +449,60 @@ async fn i2v_source_image_rejects_empty_or_symlink_target_before_http() {
     fs::remove_dir_all(&root).unwrap();
     fs::remove_dir_all(&outside).unwrap();
 }
+
+#[tokio::test]
+async fn ambiguous_client_error_retains_remote_id_and_freezes_repeat_post() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = hits.clone();
+    let (url, server) = spawn_http_double(move |method, _| {
+        assert_eq!(method, "POST");
+        count.fetch_add(1, Ordering::SeqCst);
+        (
+            409,
+            "application/json",
+            br#"{"job_id":"accepted-before-error","error":"conflict"}"#.to_vec(),
+        )
+    })
+    .await;
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "gateway".into(),
+            pool_id: "images".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(url),
+            },
+            credential_ref: "key".into(),
+            models: vec![],
+            weight: 1,
+            max_concurrency: 1,
+            enabled: true,
+        },
+    ]));
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(Arc::new(MockTelemetryStore::default()))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+    let mut session = ctx();
+    session.root_path = scratch();
+    fs::create_dir_all(&session.root_path).unwrap();
+    for call in ["first", "repeat"] {
+        let result = bridge.call_tool(&session, ToolCall {call_id:call.into(),name:"vw_generate_image".into(),
+            arguments:json!({"prompt":"test","output_rel_path":"out/image.png","idempotency_key":"same"})}).await.unwrap();
+        assert!(!result.ok);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let alerts = router.ambiguous_alerts().unwrap();
+    let row = router
+        .lookup_dispatch_by_job_id(&alerts[0].job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.remote_job_id.as_deref(), Some("accepted-before-error"));
+    assert_eq!(row.status, "ambiguous");
+    assert!(!row.upstream_unbilled_proof());
+    server.abort();
+    fs::remove_dir_all(session.root_path).unwrap();
+}

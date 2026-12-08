@@ -284,6 +284,17 @@ where
     (format!("http://127.0.0.1:{}", addr.port()), task)
 }
 
+pub(super) async fn unbilled_rejection_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+    spawn_http_double(|_, _| {
+        (
+            429,
+            "application/json",
+            br#"{"submission":{"accepted":false,"billed":false}}"#.to_vec(),
+        )
+    })
+    .await
+}
+
 pub(super) struct LocalTestAssetDownloader {
     pub(super) expected_prefix: String,
 }

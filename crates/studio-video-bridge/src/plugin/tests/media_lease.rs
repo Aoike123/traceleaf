@@ -23,6 +23,10 @@ async fn media_dispatch_resume_enforces_fingerprint_target_path_and_exclusive_po
     let post_count_srv = post_count.clone();
     let get_count_srv = get_count.clone();
     let fail_first_get_srv = fail_first_get.clone();
+    let download_entered = Arc::new(tokio::sync::Notify::new());
+    let download_release = Arc::new(tokio::sync::Notify::new());
+    let download_entered_srv = download_entered.clone();
+    let download_release_srv = download_release.clone();
     let poll_entered_srv = poll_entered.clone();
     let poll_release_srv = poll_release.clone();
     let base_holder = Arc::new(Mutex::new(String::new()));
@@ -43,6 +47,8 @@ async fn media_dispatch_resume_enforces_fingerprint_target_path_and_exclusive_po
             let fail_get_req = fail_first_get_srv.clone();
             let poll_entered_req = poll_entered_srv.clone();
             let poll_release_req = poll_release_srv.clone();
+            let download_entered = download_entered_srv.clone();
+            let download_release = download_release_srv.clone();
             let base_req = base_holder_srv.clone();
             let mp4_req = mp4_srv.clone();
             tokio::spawn(async move {
@@ -84,6 +90,8 @@ async fn media_dispatch_resume_enforces_fingerprint_target_path_and_exclusive_po
                         )
                     }
                 } else if method == "GET" && path.ends_with("/assets/exclusivity.mp4") {
+                    download_entered.notify_one();
+                    download_release.notified().await;
                     (200, "video/mp4", mp4_req)
                 } else {
                     (404, "text/plain", b"not found".to_vec())
@@ -118,19 +126,19 @@ async fn media_dispatch_resume_enforces_fingerprint_target_path_and_exclusive_po
         .unwrap(),
     );
 
-    let bridge = Arc::new(
-        VideoStudioBridge::new(config(1))
-            .with_pool_router(router.clone())
-            .with_telemetry_store(telemetry)
-            .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
-                expected_prefix: base_url,
-            }))
-            .with_http_config(studio_video_drivers::HttpConfig {
-                allow_local_test_endpoint: true,
-                poll_interval: Duration::from_millis(5),
-                ..Default::default()
-            }),
-    );
+    let mut bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(telemetry)
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+    bridge.media_gen.submit_lease_ttl_override_ms = Some(300);
+    let bridge = Arc::new(bridge);
 
     let root = scratch();
     fs::create_dir_all(&root).unwrap();
@@ -233,6 +241,52 @@ async fn media_dispatch_resume_enforces_fingerprint_target_path_and_exclusive_po
     assert_eq!(get_count.load(Ordering::SeqCst), 2);
 
     poll_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), download_entered.notified())
+        .await
+        .unwrap();
+    let row = || {
+        router
+            .lookup_dispatch_by_job_id(&alerts[0].job_id)
+            .unwrap()
+            .unwrap()
+    };
+    let before_download = row();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(row().lease_expires_at_ms() > before_download.lease_expires_at_ms());
+    assert!(matches!(
+        router
+            .claim_resume_poll_lease(&alerts[0].job_id, before_download.dispatch_epoch, 300)
+            .unwrap(),
+        os_pool::ResumePollLeaseDecision::InProgress { .. }
+    ));
+
+    let id = os_core::locks::physical_dir_id(&root).unwrap();
+    let write_lock = os_core::locks::acquire_file_lock(&os_core::locks::default_locks_dir().join(
+        format!("video-workspace-{:x}-{:x}.lock", id.device_id, id.file_id),
+    ))
+    .unwrap();
+    download_release.notify_one();
+    let publishing = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let r = row();
+            if r.status == "publishing" {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("write must be fenced before waiting for the workspace lock");
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(row().lease_expires_at_ms() > publishing.lease_expires_at_ms());
+    assert!(matches!(
+        router
+            .claim_resume_poll_lease(&alerts[0].job_id, publishing.dispatch_epoch, 300)
+            .unwrap(),
+        os_pool::ResumePollLeaseDecision::NotResumable(_)
+    ));
+    assert!(!root.join("clips/original.mp4").exists());
+    drop(write_lock);
     let res1 = tokio::time::timeout(Duration::from_secs(5), resumer1)
         .await
         .expect("resumer1 timed out")
