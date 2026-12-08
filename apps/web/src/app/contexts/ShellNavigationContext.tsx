@@ -90,6 +90,12 @@ interface EscapeEntry {
   handler: EscapeHandler;
 }
 
+export interface DeepLinkTarget {
+  methodId?: string | null;
+  methodVersion?: number | null;
+  mediaJobId?: string | null;
+}
+
 export interface ShellNavigationContextValue {
   lang: Locale;
   setLang: (next: Locale) => void;
@@ -125,6 +131,10 @@ export interface ShellNavigationContextValue {
   lastStudio: StudioId;
   activeOverlay: PluginOverlayId | null;
   setActiveOverlay: Dispatch<SetStateAction<PluginOverlayId | null>>;
+  deepLinkTarget: DeepLinkTarget | null;
+  setDeepLinkTarget: Dispatch<SetStateAction<DeepLinkTarget | null>>;
+  registerOverlayExitGuard: (guard: () => boolean) => () => void;
+  canCloseOverlay: () => boolean;
   activeDepartmentId: string | null;
   setActiveDepartmentId: Dispatch<SetStateAction<string | null>>;
   activeEmployeeId: string | null;
@@ -150,6 +160,11 @@ export interface ShellNavigationContextValue {
   executionBaseline: ExecutionBaseline;
   setExecutionBaseline: Dispatch<SetStateAction<ExecutionBaseline>>;
   executionBaselineCustomNote: string;
+  executionBaselineError: string | null;
+  updateExecutionBaseline: (
+    mode: ExecutionBaseline,
+    customNote?: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
   syncExecutionBaseline: (mode: ExecutionBaseline, customNote?: string) => void;
   effortOptions: string[];
   cleanedIds: string[];
@@ -184,6 +199,20 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [pendingDrawerOpen, setPendingDrawerOpen] = useState(false);
   const [lastStudio, setLastStudio] = useState<StudioId>('code');
   const [activeOverlay, setActiveOverlay] = useState<PluginOverlayId | null>(null);
+  const [deepLinkTarget, setDeepLinkTarget] = useState<DeepLinkTarget | null>(null);
+  const overlayExitGuardsRef = useRef<Array<() => boolean>>([]);
+  const registerOverlayExitGuard = useCallback((guard: () => boolean) => {
+    overlayExitGuardsRef.current.push(guard);
+    return () => {
+      overlayExitGuardsRef.current = overlayExitGuardsRef.current.filter((item) => item !== guard);
+    };
+  }, []);
+  const canCloseOverlay = useCallback(() => {
+    for (const guard of overlayExitGuardsRef.current) {
+      if (!guard()) return false;
+    }
+    return true;
+  }, []);
   const [activeDepartmentId, setActiveDepartmentId] = useLocalPreference<string | null>(
     'activeDepartmentId',
     null,
@@ -206,12 +235,15 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [executionBaseline, setExecutionBaselineState] =
     useState<ExecutionBaseline>('risk_tested');
   const [executionBaselineCustomNote, setExecutionBaselineCustomNote] = useState('');
+  const [executionBaselineError, setExecutionBaselineError] = useState<string | null>(null);
   const [cleanedIds, setCleanedIds] = useState<string[]>([]);
 
   const baselineTouchedRef = useRef(false);
   const baselineRef = useRef<ExecutionBaseline>('risk_tested');
   const customNoteRef = useRef('');
-  const baselineWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const baselineWriteChainRef = useRef<Promise<{ ok: boolean; error?: string }>>(
+    Promise.resolve({ ok: true }),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -234,21 +266,30 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     baselineTouchedRef.current = true;
     baselineRef.current = mode;
     setExecutionBaselineState(mode);
+    setExecutionBaselineError(null);
     if (customNote !== undefined) {
       customNoteRef.current = customNote;
       setExecutionBaselineCustomNote(customNote);
     }
   }, []);
 
-  const setExecutionBaseline = useCallback<Dispatch<SetStateAction<ExecutionBaseline>>>(
-    (next) => {
-      const nextMode = typeof next === 'function' ? next(baselineRef.current) : next;
+  const updateExecutionBaseline = useCallback(
+    async (
+      nextMode: ExecutionBaseline,
+      customNote?: string,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const prevMode = baselineRef.current;
+      const prevNote = customNoteRef.current;
+      const resolvedNote = customNote !== undefined ? customNote : prevNote;
       baselineTouchedRef.current = true;
       baselineRef.current = nextMode;
+      customNoteRef.current = resolvedNote;
       setExecutionBaselineState(nextMode);
-      const serialized = serializeExecutionBaseline(nextMode, customNoteRef.current);
-      baselineWriteChainRef.current = baselineWriteChainRef.current
-        .then(async () => {
+      setExecutionBaselineCustomNote(resolvedNote);
+      setExecutionBaselineError(null);
+      const serialized = serializeExecutionBaseline(nextMode, resolvedNote);
+      const run = baselineWriteChainRef.current.then(async (): Promise<{ ok: boolean; error?: string }> => {
+        try {
           const current = await getExecutionGuardrails();
           const saved = await updateExecutionGuardrails({
             ...current,
@@ -259,10 +300,30 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
           customNoteRef.current = parsed.customNote;
           setExecutionBaselineState(parsed.mode);
           setExecutionBaselineCustomNote(parsed.customNote);
-        })
-        .catch(() => {});
+          setExecutionBaselineError(null);
+          return { ok: true };
+        } catch (err) {
+          baselineRef.current = prevMode;
+          customNoteRef.current = prevNote;
+          setExecutionBaselineState(prevMode);
+          setExecutionBaselineCustomNote(prevNote);
+          const msg = err instanceof Error ? err.message : String(err);
+          setExecutionBaselineError(msg);
+          return { ok: false, error: msg };
+        }
+      });
+      baselineWriteChainRef.current = run;
+      return run;
     },
     [],
+  );
+
+  const setExecutionBaseline = useCallback<Dispatch<SetStateAction<ExecutionBaseline>>>(
+    (next) => {
+      const nextMode = typeof next === 'function' ? next(baselineRef.current) : next;
+      void updateExecutionBaseline(nextMode);
+    },
+    [updateExecutionBaseline],
   );
 
   useEffect(() => {
@@ -538,6 +599,10 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       lastStudio,
       activeOverlay,
       setActiveOverlay,
+      deepLinkTarget,
+      setDeepLinkTarget,
+      registerOverlayExitGuard,
+      canCloseOverlay,
       activeDepartmentId,
       setActiveDepartmentId,
       activeEmployeeId,
@@ -561,6 +626,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       executionBaseline,
       setExecutionBaseline,
       executionBaselineCustomNote,
+      executionBaselineError,
+      updateExecutionBaseline,
       syncExecutionBaseline,
       effortOptions,
       cleanedIds,
@@ -590,6 +657,9 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       handleToggleProject,
       lastStudio,
       activeOverlay,
+      deepLinkTarget,
+      registerOverlayExitGuard,
+      canCloseOverlay,
       activeDepartmentId,
       setActiveDepartmentId,
       activeEmployeeId,
@@ -605,6 +675,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       executionBaseline,
       setExecutionBaseline,
       executionBaselineCustomNote,
+      executionBaselineError,
+      updateExecutionBaseline,
       syncExecutionBaseline,
       effortOptions,
       cleanedIds,

@@ -177,7 +177,7 @@ export function useApprovalAndPoolActions({
     }
   };
 
-  const handleToggleEndpoint = (id: string) => {
+  const handleToggleEndpoint = async (id: string): Promise<void> => {
     const target = endpoints.find((ep) => ep.id === id);
     if (!target) return;
     const nextEnabled = !target.enabled;
@@ -186,27 +186,39 @@ export function useApprovalAndPoolActions({
       prev.map((ep) => (ep.id === id ? { ...ep, enabled: nextEnabled } : ep)),
     );
 
-    if (bridge.mode === 'tauri') {
-      void togglePoolEndpoint(id, nextEnabled, () => ({ ...target, enabled: nextEnabled }))
-        .then((saved) => {
-          setEndpoints((prev) => prev.map((ep) => (ep.id === saved.id ? saved : ep)));
-        })
-        .catch((err) => {
-          setEndpoints((prev) =>
-            prev.map((ep) => (ep.id === id ? { ...ep, enabled: target.enabled } : ep)),
-          );
-          pushMessage('ops', `切换端点 ${id} 状态失败: ${formatBridgeError(err)}`);
-        });
+    try {
+      const saved = await togglePoolEndpoint(id, nextEnabled, () => ({
+        ...target,
+        enabled: nextEnabled,
+      }));
+      setEndpoints((prev) => prev.map((ep) => (ep.id === saved.id ? saved : ep)));
+    } catch (err) {
+      // Roll back ONLY the failing row
+      setEndpoints((prev) =>
+        prev.map((ep) => (ep.id === id ? { ...ep, enabled: target.enabled } : ep)),
+      );
+      pushMessage('ops', `切换端点 ${id} 状态失败: ${formatBridgeError(err)}`);
+      throw err;
     }
   };
 
   const handleDeleteEndpoint = async (id: string): Promise<void> => {
-    const previous = endpoints;
+    const targetIndex = endpoints.findIndex((ep) => ep.id === id);
+    const target = targetIndex >= 0 ? endpoints[targetIndex] : undefined;
     setEndpoints((prev) => prev.filter((ep) => ep.id !== id));
     try {
       await deletePoolEndpoint(id);
     } catch (err) {
-      setEndpoints(previous);
+      // Restore ONLY the failing row without overwriting sibling row edits
+      if (target) {
+        setEndpoints((prev) => {
+          if (prev.some((ep) => ep.id === id)) return prev;
+          const next = [...prev];
+          const insertAt = Math.min(targetIndex, next.length);
+          next.splice(insertAt, 0, target);
+          return next;
+        });
+      }
       pushMessage('ops', `删除端点 ${id} 失败: ${formatBridgeError(err)}`);
       throw err;
     }

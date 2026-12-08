@@ -50,7 +50,8 @@ function BuiltinCodeStudioStageHost() {
       onSend={actions.handleCodeSend}
       onSteerTurn={
         derived.activeCodeThread
-          ? (text) => session.steerTurn(derived.activeCodeThread!.id, text)
+          ? (text, pinnedThreadId) =>
+              session.steerTurn(pinnedThreadId ?? derived.activeCodeThread!.id, text)
           : undefined
       }
       onCancelTurn={
@@ -65,9 +66,19 @@ function BuiltinCodeStudioStageHost() {
             }
           : undefined
       }
-      onAddQueue={(text) => session.enqueueTurn(queueScopeKey, text)}
+      onAddQueue={(text) =>
+        session.enqueueTurn(queueScopeKey, text, {
+          threadId: derived.activeCodeThread?.id ?? null,
+          workspaceId: derived.codeScope.id || session.activeWorkspaceId || null,
+          employeeId: session.activeEmployee?.id ?? null,
+          studioId: 'code',
+          roleId: session.activeEmployee?.role_id ?? null,
+          isolationRef: session.worktree,
+        })
+      }
       onRemoveQueue={(id) => session.removeTurnQueueItem(queueScopeKey, id)}
       onRetryQueueHead={() => void session.retryTurnQueueHead(queueScopeKey, 'code')}
+      onDispatchQueueHead={() => void session.dispatchTurnQueueHead(queueScopeKey, 'code')}
       onChangeModel={nav.setModel}
       onChangeEffort={nav.setEffort}
       onNotify={(text) => actions.pushMessage('code', text)}

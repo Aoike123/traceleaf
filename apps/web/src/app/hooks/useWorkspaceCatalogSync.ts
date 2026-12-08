@@ -54,7 +54,7 @@ import type {
 import { readVideoCreationDefaults } from '../../studios/video/ports/videoPortShared.ts';
 import { DEFAULT_VIDEO_WORKFLOW } from '../contexts/VideoWorkspaceContext.tsx';
 import type { VideoWorkspaceContextValue } from '../contexts/VideoWorkspaceContext.tsx';
-import { selectScopedThread } from './threadStreamingReducer.ts';
+import { resolveAtomicJumpBinding } from './threadStreamingReducer.ts';
 
 export function isSpaceId(value: string): value is SpaceId {
   return value.trim().length > 0;
@@ -133,6 +133,7 @@ export interface UseWorkspaceCatalogSyncParams {
 export interface AtomicJumpTarget {
   studioId: StudioId;
   employeeId?: string | null;
+  employee?: EmployeeRecord | null;
   workspaceId?: string | null;
   threadId?: string | null;
   videoProject?: VideoProjectEntry;
@@ -607,81 +608,41 @@ export function useWorkspaceCatalogSync({
 
   const jumpToTarget = useCallback(
     (target: AtomicJumpTarget) => {
-      const resolvedEmployee =
-        (target.employeeId ? employees.find((e) => e.id === target.employeeId) : undefined) ??
-        (activeEmployee &&
-        activeEmployee.view_kind === target.studioId &&
-        (!target.workspaceId || !activeEmployee.workspace_id || activeEmployee.workspace_id === target.workspaceId)
-          ? activeEmployee
-          : undefined) ??
-        (target.workspaceId
-          ? employees.find((e) => e.view_kind === target.studioId && e.workspace_id === target.workspaceId)
-          : undefined) ??
-        employees.find((e) => e.view_kind === target.studioId) ??
-        null;
-
-      const resolvedWorkspaceId =
-        target.workspaceId ??
-        target.videoProject?.workspaceId ??
-        (target.worktreeId
-          ? codeProjects.find((g) => g.worktrees.some((wt) => wt.id === target.worktreeId))?.workspaceId
-          : undefined) ??
-        resolvedEmployee?.workspace_id ??
-        undefined;
-
-      const matchedVideoProject =
-        target.videoProject ??
-        (target.studioId === 'video' && resolvedWorkspaceId
-          ? videoProjects.find((p) => p.workspaceId === resolvedWorkspaceId || p.id === resolvedWorkspaceId)
-          : undefined);
-
-      const resolvedWorktreeId =
-        target.worktreeId ??
-        (target.studioId === 'code'
-          ? codeProjects.find((g) => !resolvedWorkspaceId || g.workspaceId === resolvedWorkspaceId)?.worktrees[0]?.id
-          : undefined) ??
-        null;
-
-      const scopedThread = selectScopedThread(threads, {
-        studioId: target.studioId,
-        workspaceId: resolvedWorkspaceId,
-        preferredThreadId: target.threadId,
-        isolationRef: resolvedWorktreeId,
-        employeeId: resolvedEmployee?.id ?? null,
-        roleId: resolvedEmployee?.role_id ?? null,
+      const bound = resolveAtomicJumpBinding({
+        target,
         employees,
+        activeEmployee: activeEmployee ?? null,
+        codeProjects,
+        videoProjects,
+        threads,
       });
-      const resolvedThreadId =
-        target.threadId && threads.some((t) => t.id === target.threadId)
-          ? target.threadId
-          : scopedThread?.id ?? null;
 
       setActiveOverlay?.(null);
-      if (resolvedEmployee) {
-        setActiveEmployeeId?.(resolvedEmployee.id);
-        setActiveDepartmentId?.(resolvedEmployee.department_id);
+      if (bound.employee) {
+        setActiveEmployeeId?.(bound.employee.id);
+        setActiveDepartmentId?.(bound.departmentId ?? bound.employee.department_id);
       }
-      if (matchedVideoProject) {
-        setActiveVideoProjectId(matchedVideoProject.id);
+      if (bound.videoProject) {
+        setActiveVideoProjectId(bound.videoProject.id);
         setVideoFocusSelection(null);
         clearPendingInspectorPatch();
         setInspectorParams((prev) => ({
           ...prev,
-          duration: formatTimecode(matchedVideoProject.durationSec),
+          duration: formatTimecode(bound.videoProject!.durationSec),
         }));
       }
-      if (resolvedWorktreeId) {
-        setActiveWorktreeId(resolvedWorktreeId);
+      if (bound.worktreeId) {
+        setActiveWorktreeId(bound.worktreeId);
       }
-      activeThreadIdRef.current = resolvedThreadId;
-      setActiveThreadId(resolvedThreadId);
+      activeThreadIdRef.current = bound.threadId;
+      setActiveThreadId(bound.threadId);
       selectSpace(target.studioId);
 
-      if (resolvedEmployee && activeEmployee && resolvedEmployee.id !== activeEmployee.id) {
+      if (bound.employee && activeEmployee && bound.employee.id !== activeEmployee.id) {
         const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         setOpsLog((prev) => [
           ...prev,
-          `${stamp} · 已随跳转切换工作区员工至「${resolvedEmployee.name}」(${target.studioId})`,
+          `${stamp} · 已随跳转切换工作区员工至「${bound.employee!.name}」(${target.studioId})`,
         ]);
       }
     },

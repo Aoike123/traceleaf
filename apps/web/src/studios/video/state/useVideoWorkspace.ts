@@ -57,24 +57,27 @@ export interface ScopedConflictReloadResult {
 export async function reloadSingleConflictedSlot(params: {
   conflict: Pick<CasConflictInfo, 'target' | 'path'>;
   saves: WorkspaceSaves;
-  port: Pick<VideoStudioPort, 'readCanvas' | 'readComposition'>;
+  port: Pick<VideoStudioPort, 'readCanvas' | 'readCanvasWithHash' | 'readComposition'>;
   ctx: StudioSessionCtx;
 }): Promise<ScopedConflictReloadResult> {
   const { conflict, saves, port, ctx } = params;
   if (conflict.target === 'canvas') {
+    // Read disk content + CAS hash FIRST; retain pending draft & hash on failure.
+    const next = port.readCanvasWithHash
+      ? await port.readCanvasWithHash(ctx)
+      : { doc: await port.readCanvas(ctx), hash: undefined };
     stopSaveTimer(saves.canvas);
     saves.canvas.pending = undefined;
-    saves.canvas.hash = undefined;
-    const nextCanvas = await port.readCanvas(ctx);
-    return { canvas: nextCanvas };
+    saves.canvas.hash = next.hash;
+    return { canvas: next.doc };
   }
   const targetPath = conflict.path;
   if (!targetPath) return {};
+  // Read disk content + CAS hash FIRST before modifying the queue slot.
+  const res = await port.readComposition(ctx, targetPath);
   const slot = compositionSaveSlot(saves, targetPath);
   stopSaveTimer(slot);
   slot.pending = undefined;
-  slot.hash = undefined;
-  const res = await port.readComposition(ctx, targetPath);
   slot.hash = res.hash;
   return { composition: { path: targetPath, doc: res.doc, hash: res.hash } };
 }
@@ -194,13 +197,15 @@ export function useVideoWorkspace({
         }
       });
       const activeCtx = ctxRef.current;
-      const [nextScan, nextCanvas] = await Promise.all([
+      const [nextScan, canvasLoaded] = await Promise.all([
         port.scanWorkspace(activeCtx),
-        port.readCanvas(activeCtx),
+        port.readCanvasWithHash
+          ? port.readCanvasWithHash(activeCtx)
+          : port.readCanvas(activeCtx).then((doc) => ({ doc, hash: undefined })),
       ]);
       if (!isCurrent()) return;
-      const currentCanvas = saves.canvas.pending?.doc ?? nextCanvas;
-      if (!saves.canvas.pending) saves.canvas.hash = undefined;
+      const currentCanvas = saves.canvas.pending?.doc ?? canvasLoaded.doc;
+      if (!saves.canvas.pending) saves.canvas.hash = canvasLoaded.hash;
       setScan(nextScan);
       hydrateCanvas(currentCanvas);
       resetHistory();
@@ -228,6 +233,7 @@ export function useVideoWorkspace({
 
   const reloadConflictedDocument = useCallback(async () => {
     if (!casConflict) return;
+    setCasConflict((prev) => (prev ? { ...prev, reloadError: undefined } : prev));
     try {
       const result = await reloadSingleConflictedSlot({
         conflict: casConflict,
@@ -249,7 +255,9 @@ export function useVideoWorkspace({
       }
       setCasConflict(null);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '重新加载冲突文档失败');
+      const msg = err instanceof Error ? err.message : '重新加载冲突文档失败';
+      setCasConflict((prev) => (prev ? { ...prev, reloadError: msg } : prev));
+      showToast(msg);
     }
   }, [casConflict, hydrateCanvas, port, resetHistory, saves, showToast]);
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
@@ -20,6 +21,11 @@ import { previewVideoStudio } from '../../studios/video/ports/videoStudioPort.ts
 import { AssetForm } from './AssetForm.tsx';
 import { AssetCover, AssetDetail } from './AssetDetail.tsx';
 import { assetKindLabels, assetPreviewUrl, getAssetKind } from './assetFields.ts';
+import {
+  createEmptyTrashSnapshot,
+  executeLockedBatchTrashDelete,
+  type EmptyTrashSnapshot,
+} from './assetTrashBatch.ts';
 import '/src/stages/assets/assets.css';
 
 export interface AssetHubStageProps {
@@ -58,14 +64,26 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   const [reload, setReload] = useState(0);
   const [loadError, setLoadError] = useState('');
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
-  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [emptyTrashModal, setEmptyTrashModal] = useState<EmptyTrashSnapshot | null>(null);
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState<GlobalAssetRecord | null>(null);
   const [permanentDeleteError, setPermanentDeleteError] = useState('');
   const [cardMenu, setCardMenu] = useState<{ x: number; y: number; asset: GlobalAssetRecord } | null>(null);
   const permDialogRef = useRef<HTMLDivElement | null>(null);
   const permOpenerRef = useRef<HTMLElement | null>(null);
+  const ops = useOptionalOperationsCatalog();
   const hasShellNav = Boolean(useOptionalShellNavigation());
   const inTrash = tab === 'trash';
+
+  useEscapeLayer(
+    2,
+    Boolean(emptyTrashModal),
+    () => {
+      if (busy) return true;
+      setEmptyTrashModal(null);
+      return true;
+    },
+    'asset-empty-trash',
+  );
 
   useEscapeLayer(
     2,
@@ -215,16 +233,27 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   }
 
   async function emptyTrash() {
-    if (!visible.length || busy) return;
+    if (!emptyTrashModal || emptyTrashModal.count === 0 || busy) return;
     setBusy(true);
     setMessage(null);
     try {
-      await Promise.all(visible.map((item) => trashGlobalAsset(item.id, true)));
-      const ids = new Set(visible.map((item) => item.id));
-      setRecords((current) => current.filter((item) => !ids.has(item.id)));
-      setSelectedId(null);
-      setConfirmEmptyTrash(false);
-      setMessage({ text: `已清空回收站（${visible.length} 项）` });
+      const outcome = await executeLockedBatchTrashDelete(emptyTrashModal, (id) =>
+        trashGlobalAsset(id, true),
+      );
+      if (outcome.succeededIds.length > 0) {
+        const removedSet = new Set(outcome.succeededIds);
+        setRecords((current) => current.filter((item) => !removedSet.has(item.id)));
+        if (selectedId && removedSet.has(selectedId)) {
+          setSelectedId(null);
+        }
+      }
+      if (outcome.remainingSnapshot) {
+        setEmptyTrashModal(outcome.remainingSnapshot);
+        setMessage({ text: outcome.summaryMessage, error: true });
+      } else {
+        setEmptyTrashModal(null);
+        setMessage({ text: outcome.summaryMessage });
+      }
     } catch (error) {
       setMessage({ text: String(error), error: true });
     } finally {
@@ -238,7 +267,8 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     let applied = false;
     try {
       const result = await applyAssetToProject(asset.id, workspaceId);
-      if (!detectBridgeMode().kernelConnected) {
+      const kernelConnected = ops ? ops.bridge.kernelConnected : detectBridgeMode().kernelConnected;
+      if (!kernelConnected) {
         const preview = assetPreviewUrl(asset.preview_url);
         const kind = getAssetKind(asset);
         await previewVideoStudio.placeLibraryAsset(
@@ -277,7 +307,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               aria-selected={tab === value}
               disabled={busy}
               onClick={() => {
-                setConfirmEmptyTrash(false);
+                setEmptyTrashModal(null);
                 selectTab(value);
               }}
             >
@@ -299,20 +329,14 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               <button type="button" className="btn-xs" disabled={busy} onClick={() => void restoreAllTrash()}>
                 批量恢复 ({visible.length})
               </button>
-              {confirmEmptyTrash ? (
-                <>
-                  <button type="button" className="btn-danger" disabled={busy} onClick={() => void emptyTrash()}>
-                    确认彻底清空
-                  </button>
-                  <button type="button" className="quiet-btn" onClick={() => setConfirmEmptyTrash(false)}>
-                    取消
-                  </button>
-                </>
-              ) : (
-                <button type="button" className="btn-danger" disabled={busy} onClick={() => setConfirmEmptyTrash(true)}>
-                  清空回收站
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={busy}
+                onClick={() => setEmptyTrashModal(createEmptyTrashSnapshot(visible))}
+              >
+                清空回收站
+              </button>
             </div>
           )}
           {!inTrash && (
@@ -502,6 +526,73 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
             </button>
           )}
         </div>
+      )}
+      {emptyTrashModal && typeof document !== 'undefined' && createPortal(
+        <div
+          className="vw-modal-scrim"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busy) {
+              setEmptyTrashModal(null);
+            }
+          }}
+        >
+          <div
+            tabIndex={-1}
+            className="vw-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="asset-empty-trash-title"
+            style={{ width: 'min(460px, calc(100vw - 32px))', padding: 18 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <strong id="asset-empty-trash-title">确认清空回收站</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭确认窗口"
+                disabled={busy}
+                onClick={() => setEmptyTrashModal(null)}
+              >
+                <CloseIcon />
+              </button>
+            </div>
+            <p className="dim" style={{ margin: '10px 0 6px', fontSize: 13 }}>
+              即将永久删除已筛选的 <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> 项回收站资产（Permanently delete {emptyTrashModal.count} filtered items）。
+            </p>
+            <p className="dim" style={{ margin: '0 0 10px', fontSize: 12 }}>
+              列表已按打开弹窗时的筛选快照锁定，仅删除当前锁定的 {emptyTrashModal.count} 项，不可恢复。
+            </p>
+            {emptyTrashModal.errorSummary && (
+              <div className="error-banner" role="alert" style={{ marginBottom: 10 }}>
+                <span>{emptyTrashModal.errorSummary}</span>
+              </div>
+            )}
+            <div className="action-row" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy}
+                onClick={() => setEmptyTrashModal(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={busy || emptyTrashModal.count === 0}
+                onClick={() => void emptyTrash()}
+              >
+                {busy
+                  ? '正在批量删除…'
+                  : emptyTrashModal.failedIds.length > 0
+                    ? `重试失败项 (${emptyTrashModal.count})`
+                    : `确认永久删除 (${emptyTrashModal.count})`}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
       )}
       {confirmPermanentDelete && typeof document !== 'undefined' && createPortal(
         <div

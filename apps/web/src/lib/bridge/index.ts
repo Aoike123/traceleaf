@@ -4,6 +4,7 @@
 export * from './types.ts';
 export {
   cancelTurn,
+  configurePreviewSimulation,
   convertFileSrc,
   createThread,
   deletePoolEndpoint,
@@ -23,7 +24,9 @@ export {
   listThreadNodes,
   probePoolEndpoint,
   registerWorkspace,
+  resetPreviewSimulation,
   resolveAttentionItem,
+  resolveEffectiveBridgeInfo,
   sendTurn,
   setPoolStrategy,
   setRoleRoute,

@@ -100,6 +100,36 @@ interface SeedStoreState {
   legacy: LegacyInventory | null;
 }
 
+interface PreviewVideoSimulationConfig {
+  latencyMs: number;
+  rejectOps: Record<string, string>;
+}
+
+const previewVideoSim: PreviewVideoSimulationConfig = {
+  latencyMs: 0,
+  rejectOps: {},
+};
+
+export function configurePreviewVideoPort(next: Partial<PreviewVideoSimulationConfig>): void {
+  if (next.latencyMs !== undefined) previewVideoSim.latencyMs = next.latencyMs;
+  if (next.rejectOps !== undefined) previewVideoSim.rejectOps = { ...next.rejectOps };
+}
+
+export function resetPreviewVideoPort(): void {
+  previewVideoSim.latencyMs = 0;
+  previewVideoSim.rejectOps = {};
+}
+
+async function applyPreviewVideoSim(opName: string): Promise<void> {
+  if (previewVideoSim.latencyMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, previewVideoSim.latencyMs));
+  }
+  const err = previewVideoSim.rejectOps[opName];
+  if (err) {
+    throw new Error(err);
+  }
+}
+
 export class ExternalSeedVideoAdapter implements VideoStudioPort {
   readonly mode = 'standalone-seed' as const;
   readonly capabilities: VideoPortCapabilities = {
@@ -197,15 +227,32 @@ export class ExternalSeedVideoAdapter implements VideoStudioPort {
   }
 
   async readCanvas(ctx: StudioSessionCtx): Promise<VideoCanvasDocument> {
+    const { doc } = await this.readCanvasWithHash(ctx);
+    return doc;
+  }
+
+  async readCanvasWithHash(
+    ctx: StudioSessionCtx,
+  ): Promise<{ doc: VideoCanvasDocument; hash?: string }> {
+    await applyPreviewVideoSim('readCanvas');
     const store = await this.ensureProject(ctx);
-    return structuredClone(store.seed.canvas);
+    const doc = structuredClone(store.seed.canvas);
+    const hash = store.hashes.get('canvas.json') ?? (await computeHashHex(JSON.stringify(doc)));
+    store.hashes.set('canvas.json', hash);
+    return { doc, hash };
   }
 
   async saveCanvas(
     ctx: StudioSessionCtx,
     next: VideoCanvasDocument,
+    expectedHash?: string,
   ): Promise<{ hash: string; mtime: number }> {
+    await applyPreviewVideoSim('saveCanvas');
     const store = await this.ensureProject(ctx);
+    const currentHash = store.hashes.get('canvas.json');
+    if (expectedHash && currentHash && currentHash !== expectedHash) {
+      throw new Error(`CAS conflict: canvas.json 版本已变更 (${expectedHash} !== ${currentHash})`);
+    }
     const updated: VideoCanvasDocument = {
       ...structuredClone(next),
       updatedAt: new Date().toISOString(),
@@ -312,10 +359,12 @@ export class ExternalSeedVideoAdapter implements VideoStudioPort {
     ctx: StudioSessionCtx,
     path: string,
   ): Promise<{ doc: CompositionDocument; hash: string; persistedWritable: boolean }> {
+    await applyPreviewVideoSim('readComposition');
     const store = await this.ensureProject(ctx);
     const norm = normalizeRelPath(path);
     const doc = store.seed.compositions[norm] ?? createEmptyComposition(norm);
     const hash = store.hashes.get(norm) ?? (await computeHashHex(JSON.stringify(doc)));
+    store.hashes.set(norm, hash);
     return { doc: structuredClone(doc), hash, persistedWritable: true };
   }
 
@@ -323,9 +372,15 @@ export class ExternalSeedVideoAdapter implements VideoStudioPort {
     ctx: StudioSessionCtx,
     path: string,
     doc: CompositionDocument,
+    expectedHash?: string,
   ): Promise<{ persisted: boolean; hash: string; message?: string }> {
+    await applyPreviewVideoSim('saveComposition');
     const store = await this.ensureProject(ctx);
     const norm = normalizeRelPath(path);
+    const currentHash = store.hashes.get(norm);
+    if (expectedHash && currentHash && currentHash !== expectedHash) {
+      throw new Error(`CAS conflict: ${norm} 版本已变更 (${expectedHash} !== ${currentHash})`);
+    }
     store.seed.compositions[norm] = structuredClone(doc);
     const hash = await computeHashHex(JSON.stringify(doc));
     store.hashes.set(norm, hash);

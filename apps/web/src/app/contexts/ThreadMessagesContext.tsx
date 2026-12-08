@@ -4,7 +4,7 @@ import {
   useContext,
   useMemo,
   useRef,
-  useState,
+  useSyncExternalStore,
   type Dispatch,
   type MutableRefObject,
   type ReactNode,
@@ -13,6 +13,9 @@ import {
 import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import type { AssistantMessage } from '../../shell/right-rail/formatters.ts';
 import { toAssistantMessages } from '../hooks/threadStreamingReducer.ts';
+import { createThreadMessagesStore, type ThreadMessagesStore } from './threadMessagesStore.ts';
+
+export { createThreadMessagesStore, type ThreadMessagesStore };
 
 export interface ThreadMessagesActionsValue {
   messagesByThreadRef: MutableRefObject<Record<string, ThreadTurnMessage[]>>;
@@ -20,18 +23,36 @@ export interface ThreadMessagesActionsValue {
   clearThreadMessages: (threadId: string | null | undefined) => void;
 }
 
+const EMPTY_THREAD_MESSAGES: ThreadTurnMessage[] = [];
+
 const ThreadMessagesActionsContext = createContext<ThreadMessagesActionsValue | null>(null);
-const ThreadMessagesStateContext = createContext<Record<string, ThreadTurnMessage[]>>({});
+const ThreadMessagesStoreContext = createContext<ThreadMessagesStore | null>(null);
 
 export function ThreadMessagesProvider({ children }: { children: ReactNode }) {
-  const [messagesByThread, setMessagesByThread] = useState<Record<string, ThreadTurnMessage[]>>({});
-  const messagesByThreadRef = useRef<Record<string, ThreadTurnMessage[]>>(messagesByThread);
-  messagesByThreadRef.current = messagesByThread;
+  const storeRef = useRef<ThreadMessagesStore | null>(null);
+  if (!storeRef.current) {
+    storeRef.current = createThreadMessagesStore();
+  }
+  const store = storeRef.current;
 
-  const clearThreadMessages = useCallback((threadId: string | null | undefined) => {
-    if (!threadId) return;
-    setMessagesByThread((prev) => ({ ...prev, [threadId]: [] }));
-  }, []);
+  const messagesByThreadRef = useRef<Record<string, ThreadTurnMessage[]>>(store.getMap());
+  messagesByThreadRef.current = store.getMap();
+
+  const setMessagesByThread = useCallback<Dispatch<SetStateAction<Record<string, ThreadTurnMessage[]>>>>(
+    (updater) => {
+      store.setMap(updater);
+      messagesByThreadRef.current = store.getMap();
+    },
+    [store],
+  );
+
+  const clearThreadMessages = useCallback(
+    (threadId: string | null | undefined) => {
+      if (!threadId) return;
+      setMessagesByThread((prev) => ({ ...prev, [threadId]: [] }));
+    },
+    [setMessagesByThread],
+  );
 
   const actions = useMemo<ThreadMessagesActionsValue>(
     () => ({
@@ -39,14 +60,14 @@ export function ThreadMessagesProvider({ children }: { children: ReactNode }) {
       setMessagesByThread,
       clearThreadMessages,
     }),
-    [clearThreadMessages],
+    [clearThreadMessages, setMessagesByThread],
   );
 
   return (
     <ThreadMessagesActionsContext.Provider value={actions}>
-      <ThreadMessagesStateContext.Provider value={messagesByThread}>
+      <ThreadMessagesStoreContext.Provider value={store}>
         {children}
-      </ThreadMessagesStateContext.Provider>
+      </ThreadMessagesStoreContext.Provider>
     </ThreadMessagesActionsContext.Provider>
   );
 }
@@ -60,18 +81,25 @@ export function useThreadMessagesActions(): ThreadMessagesActionsValue {
 }
 
 export function useThreadMessagesMap(): Record<string, ThreadTurnMessage[]> {
-  return useContext(ThreadMessagesStateContext);
+  const store = useContext(ThreadMessagesStoreContext);
+  if (!store) return {};
+  return useSyncExternalStore(store.subscribeAll, store.getMap, store.getMap);
 }
 
 export function useScopedCodeMessages(threadId: string | null | undefined): ThreadTurnMessage[] {
-  const map = useThreadMessagesMap();
-  return useMemo(() => (threadId ? map[threadId] ?? [] : []), [map, threadId]);
+  const store = useContext(ThreadMessagesStoreContext);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => (store ? store.subscribeThread(threadId, onStoreChange) : () => {}),
+    [store, threadId],
+  );
+  const getSnapshot = useCallback(
+    () => (store ? store.getThreadMessages(threadId) : EMPTY_THREAD_MESSAGES),
+    [store, threadId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 export function useScopedAssistantMessages(threadId: string | null | undefined): AssistantMessage[] {
-  const map = useThreadMessagesMap();
-  return useMemo(
-    () => toAssistantMessages(threadId ? map[threadId] : undefined),
-    [map, threadId],
-  );
+  const raw = useScopedCodeMessages(threadId);
+  return useMemo(() => toAssistantMessages(raw), [raw]);
 }

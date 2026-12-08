@@ -16,6 +16,13 @@ import type {
 import { DirectorAudioMixer } from './audioMixer.ts';
 import { MonitorViewport, type SubtitleCuePreview } from './MonitorViewport.tsx';
 import { MultiTrackTimeline } from './MultiTrackTimeline.tsx';
+import {
+  getCompositionHistoryCounts,
+  pushCompositionHistory,
+  redoCompositionHistory,
+  undoCompositionHistory,
+  type CompositionHistoryMap,
+} from './timelineHistory.ts';
 import type { CompositionLoadState } from '../state/useDirectorBridgeSync.ts';
 
 export interface DirectorStageProps {
@@ -85,6 +92,7 @@ export function DirectorStage({
 
   const [resolvedMedia, setResolvedMedia] = useState<Record<string, string>>({});
   const [subtitleCues, setSubtitleCues] = useState<Record<string, SubtitleCuePreview[]>>({});
+  const [historyByComp, setHistoryByComp] = useState<CompositionHistoryMap>({});
   const mixerRef = useRef<DirectorAudioMixer | null>(null);
   const directorRef = useRef<HTMLDivElement | null>(null);
   const shellNav = useOptionalShellNavigation();
@@ -200,10 +208,46 @@ export function DirectorStage({
     (updater: (doc: CompositionDocument) => CompositionDocument) => {
       if (!activeDoc) return;
       const next = updater(activeDoc);
+      if (next === activeDoc) return;
+      setHistoryByComp((prev) => pushCompositionHistory(prev, activeEntry.path, activeDoc, next));
       void onSaveComposition(activeEntry.path, next);
     },
     [activeDoc, activeEntry.path, onSaveComposition],
   );
+
+  const historyCounts = getCompositionHistoryCounts(historyByComp, activeEntry.path);
+
+  const handleUndo = useCallback(() => {
+    if (!activeDoc) return;
+    let targetDoc: CompositionDocument | null = null;
+    setHistoryByComp((prev) => {
+      const res = undoCompositionHistory(prev, activeEntry.path, activeDoc);
+      targetDoc = res.nextDoc;
+      return res.map;
+    });
+    if (!targetDoc) return;
+    const resolvedDoc: CompositionDocument = targetDoc;
+    if (selectedLayerId && !resolvedDoc.layers.some((l) => l.id === selectedLayerId)) {
+      onSelectLayer(null, resolvedDoc);
+    }
+    void onSaveComposition(activeEntry.path, resolvedDoc);
+  }, [activeDoc, activeEntry.path, onSaveComposition, onSelectLayer, selectedLayerId]);
+
+  const handleRedo = useCallback(() => {
+    if (!activeDoc) return;
+    let targetDoc: CompositionDocument | null = null;
+    setHistoryByComp((prev) => {
+      const res = redoCompositionHistory(prev, activeEntry.path, activeDoc);
+      targetDoc = res.nextDoc;
+      return res.map;
+    });
+    if (!targetDoc) return;
+    const resolvedDoc: CompositionDocument = targetDoc;
+    if (selectedLayerId && !resolvedDoc.layers.some((l) => l.id === selectedLayerId)) {
+      onSelectLayer(null, resolvedDoc);
+    }
+    void onSaveComposition(activeEntry.path, resolvedDoc);
+  }, [activeDoc, activeEntry.path, onSaveComposition, onSelectLayer, selectedLayerId]);
 
   const handleSplitLayer = useCallback(
     (layerId: string, atSec: number) => {
@@ -281,6 +325,17 @@ export function DirectorStage({
         void onSaveComposition(activeEntry.path, activeDoc);
         return;
       }
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'y' && !e.shiftKey) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
       if (mod || e.altKey) return;
 
       if (e.code === 'Space') {
@@ -315,7 +370,9 @@ export function DirectorStage({
       activeDoc,
       activeEntry.path,
       handleDeleteLayer,
+      handleRedo,
       handleSplitLayer,
+      handleUndo,
       onPlayheadChange,
       onSaveComposition,
       playing,
@@ -503,6 +560,10 @@ export function DirectorStage({
         t={playheadSec}
         selectedLayerId={selectedLayerId}
         heightPx={timelineHeight}
+        undoCount={historyCounts.undoCount}
+        redoCount={historyCounts.redoCount}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         onResizeHeight={setTimelineHeight}
         onSeek={onPlayheadChange}
         onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}

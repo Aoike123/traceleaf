@@ -135,6 +135,24 @@ function buildPreviewThreadSummary(
   return { ...base, ...overrides };
 }
 
+export interface PreviewSimulationConfig {
+  latencyMs?: number;
+  failNextByCommand?: Record<string, { message: string; code?: string }>;
+}
+
+let previewSimConfig: PreviewSimulationConfig = {};
+
+export function configurePreviewSimulation(config: PreviewSimulationConfig): void {
+  previewSimConfig = {
+    latencyMs: config.latencyMs,
+    failNextByCommand: config.failNextByCommand ? { ...config.failNextByCommand } : undefined,
+  };
+}
+
+export function resetPreviewSimulation(): void {
+  previewSimConfig = {};
+}
+
 export function detectBridgeMode(): RuntimeBridgeInfo {
   const hasTauri =
     typeof window !== 'undefined' &&
@@ -142,6 +160,16 @@ export function detectBridgeMode(): RuntimeBridgeInfo {
   return {
     kernelConnected: hasTauri,
     mode: hasTauri ? 'tauri' : 'preview',
+  };
+}
+
+export function resolveEffectiveBridgeInfo(
+  mode: RuntimeBridgeInfo['mode'],
+  bridgeStatus: BridgeStatus,
+): RuntimeBridgeInfo {
+  return {
+    mode,
+    kernelConnected: mode === 'tauri' && bridgeStatus === 'connected',
   };
 }
 
@@ -230,6 +258,19 @@ export async function invokeKernel<T>(
       throw toKernelError(err);
     }
   }
+  const simLatency =
+    previewSimConfig.latencyMs ??
+    (typeof window !== 'undefined' && typeof document !== 'undefined' ? 12 : 0);
+  if (simLatency > 0) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, simLatency);
+    });
+  }
+  const injectedFailure = previewSimConfig.failNextByCommand?.[command];
+  if (injectedFailure) {
+    delete previewSimConfig.failNextByCommand![command];
+    throw new KernelCommandError(injectedFailure.message, injectedFailure.code ?? 'PREVIEW_REJECTED');
+  }
   return previewFallback();
 }
 
@@ -295,11 +336,37 @@ export function createThread(
   };
   const fallback =
     previewFallback ??
-    (() => ({
-      thread_id: `thr_preview_${Date.now()}`,
-      active_leaf_id: null,
-      track: normalized.track,
-    }));
+    (() => {
+      const state = getPreviewKernelState();
+      const now = Date.now();
+      const threadId = `thr_preview_${now}`;
+      state.threads.unshift({
+        id: threadId,
+        workspace_id: normalized.workspace_id,
+        studio_id: normalized.studio_id,
+        parent_thread_id: normalized.parent_thread_id ?? null,
+        role_id: normalized.role_id,
+        title: normalized.title,
+        active_leaf_id: null,
+        track: structuredClone(normalized.track),
+        ext_session_id: null,
+        isolation_ref: null,
+        status: 'idle',
+        archived: false,
+        created_at_ms: now,
+        updated_at_ms: now,
+        combo_hub_id: normalized.combo_hub_id ?? null,
+        employee_id: normalized.employee_id ?? null,
+        usage_priority: normalized.usage_priority ?? { mode: 'matrix' },
+        usage_priority_explicit: normalized.usage_priority_explicit ?? false,
+        pinned_pool_id: normalized.pinned_pool_id ?? null,
+      });
+      return {
+        thread_id: threadId,
+        active_leaf_id: null,
+        track: normalized.track,
+      };
+    });
   return invokeKernel<ThreadHandle>('create_thread', { spec: normalized }, fallback);
 }
 
@@ -380,11 +447,31 @@ export function sendTurn(
   const fallback =
     previewFallback ??
     (() => {
-      const turnId = `turn_preview_${Date.now()}`;
+      const state = getPreviewKernelState();
+      const existing = state.threads.find((t) => t.id === threadId);
+      if (!normalizedInput.text.trim()) {
+        throw new KernelCommandError('输入内容不能为空', 'INVALID_ARGUMENT');
+      }
+      if (!existing) {
+        throw new KernelCommandError(`Thread ${threadId} does not exist`, 'THREAD_NOT_FOUND');
+      }
+      if (existing.status === 'blocked') {
+        throw new KernelCommandError(
+          `会话 ${threadId} 当前处于待审批阻塞状态，请先完成审批`,
+          'THREAD_BLOCKED',
+        );
+      }
+      const now = Date.now();
+      const turnId = `turn_preview_${now}`;
+      const userNodeId = `node_preview_${now}`;
+      if (existing) {
+        existing.active_leaf_id = existing.active_leaf_id ?? userNodeId;
+        existing.updated_at_ms = now;
+      }
       return {
         thread_id: threadId,
         turn_id: turnId,
-        user_node_id: `node_preview_${Date.now()}`,
+        user_node_id: userNodeId,
         turn_seq: 1,
         event: {
           type: 'turn_started' as const,
@@ -459,18 +546,46 @@ export function registerWorkspace(
 export function steerTurn(
   threadId: string,
   message: SteerMessage | string,
-  previewFallback: () => void | Promise<void> = () => {},
+  previewFallback?: () => void | Promise<void>,
 ): Promise<void> {
   const normalized: SteerMessage =
     typeof message === 'string' ? { source: 'user', text: message } : message;
-  return invokeKernel<void>('steer_turn', { threadId, message: normalized }, previewFallback);
+  const fallback =
+    previewFallback ??
+    (() => {
+      if (!normalized.text.trim()) {
+        throw new KernelCommandError('引导指令不能为空', 'INVALID_ARGUMENT');
+      }
+      const state = getPreviewKernelState();
+      const existing = state.threads.find((t) => t.id === threadId);
+      if (!existing) {
+        throw new KernelCommandError(`Thread ${threadId} does not exist`, 'THREAD_NOT_FOUND');
+      }
+      if (existing.status !== 'running') {
+        throw new KernelCommandError(
+          `会话 ${threadId} 当前未在运行，无法执行实时引导`,
+          'TURN_NOT_RUNNING',
+        );
+      }
+    });
+  return invokeKernel<void>('steer_turn', { threadId, message: normalized }, fallback);
 }
 
 export function cancelTurn(
   threadId: string,
-  previewFallback: () => void | Promise<void> = () => {},
+  previewFallback?: () => void | Promise<void>,
 ): Promise<void> {
-  return invokeKernel<void>('cancel_turn', { threadId }, previewFallback);
+  const fallback =
+    previewFallback ??
+    (() => {
+      const state = getPreviewKernelState();
+      const existing = state.threads.find((t) => t.id === threadId);
+      if (existing) {
+        existing.status = 'idle';
+        existing.updated_at_ms = Date.now();
+      }
+    });
+  return invokeKernel<void>('cancel_turn', { threadId }, fallback);
 }
 
 const DEFAULT_CLI_DRIVER_PRESETS: readonly CliDriverPreset[] = [
@@ -546,17 +661,29 @@ export function upsertPoolEndpoint(
   };
   const fallback =
     previewFallback ??
-    (() => ({
-      id: normalized.id,
-      pool_id: normalized.pool_id,
-      endpoint_kind: normalized.endpoint_kind,
-      credential_ref: normalized.credential_ref,
-      models: normalized.models,
-      weight: normalized.weight ?? 100,
-      max_concurrency: normalized.max_concurrency ?? 2,
-      enabled: normalized.enabled ?? true,
-      active_permits: 0,
-    }));
+    (() => {
+      if (!normalized.pool_id.trim()) {
+        throw new KernelCommandError('算力池标识不能为空', 'INVALID_ARGUMENT');
+      }
+      const state = getPreviewKernelState();
+      const saved: PoolEndpointView = {
+        id: normalized.id,
+        pool_id: normalized.pool_id,
+        endpoint_kind: normalized.endpoint_kind,
+        credential_ref: normalized.credential_ref,
+        models: normalized.models,
+        supported_models: normalized.models,
+        weight: normalized.weight ?? 100,
+        max_concurrency: normalized.max_concurrency ?? 2,
+        enabled: normalized.enabled ?? true,
+        active_permits: 0,
+        credential_bound: Boolean(normalized.secret || normalized.credential_ref),
+      };
+      const idx = state.endpoints.findIndex((ep) => ep.id === saved.id);
+      if (idx >= 0) state.endpoints[idx] = saved;
+      else state.endpoints.push(saved);
+      return structuredClone(saved);
+    });
   return invokeKernel<PoolEndpointView>('upsert_pool_endpoint', { request: normalized }, fallback);
 }
 

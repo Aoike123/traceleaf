@@ -5,7 +5,11 @@
  * - Tab 2 (`做法库`): WorkshopStage SOP editor & rollout
  * - Tab 3 (`执行护栏`): GuardrailsPanel
  */
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  rankMethodComboBindings,
+  resolveMethodComboBindingFallback,
+} from '../../app/hooks/trackResolution.ts';
 import { useWorkbench } from '../../app/WorkbenchContext.tsx';
 import type {
   ParamPriority,
@@ -46,10 +50,12 @@ export function StrategyStage({
   error,
 }: StrategyStageProps) {
   const wb = useWorkbench();
-  const [tab, setTab] = useState(0);
+  const [tab, setTab] = useState(() => (wb.deepLinkTarget?.methodId ? 2 : 0));
   const [routingDirty, setRoutingDirty] = useState(false);
+  const [workshopDirty, setWorkshopDirty] = useState(false);
   const [tabWarnOpen, setTabWarnOpen] = useState(false);
   const [pendingTab, setPendingTab] = useState<number | null>(null);
+  const [pendingOverlayClose, setPendingOverlayClose] = useState(false);
   const id = useId();
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -62,50 +68,87 @@ export function StrategyStage({
   const [confirmDeleteHubId, setConfirmDeleteHubId] = useState<string | null>(null);
   const [hubBusy, setHubBusy] = useState(false);
 
+  const hubDirty = creatingHub && Boolean(hubName.trim() || hubDesc.trim() || hubModel.trim());
+  const hasUnsavedDraft =
+    (tab === 0 && hubDirty) || (tab === 1 && routingDirty) || (tab === 2 && workshopDirty);
+
+  useEffect(() => {
+    if (wb.deepLinkTarget?.methodId) {
+      setTab(2);
+    }
+  }, [wb.deepLinkTarget?.methodId]);
+
+  useEffect(() => {
+    return wb.registerOverlayExitGuard(() => {
+      if (!hasUnsavedDraft) return true;
+      setPendingOverlayClose(true);
+      setPendingTab(null);
+      setTabWarnOpen(true);
+      return false;
+    });
+  }, [hasUnsavedDraft, wb.registerOverlayExitGuard]);
+
+  const methodFallbackByMethod = useMemo(() => {
+    const out = new Map<string, ReturnType<typeof resolveMethodComboBindingFallback>>();
+    for (const method of wb.methodsData) {
+      out.set(
+        method.id,
+        resolveMethodComboBindingFallback(wb.methodComboBindings, method.id, wb.comboHubs),
+      );
+    }
+    return out;
+  }, [wb.comboHubs, wb.methodComboBindings, wb.methodsData]);
+
   const bindingsByHub = useMemo(() => {
     const rankByMethod = new Map<string, Map<string, number>>();
-    const groupedByMethod = new Map<string, typeof wb.methodComboBindings>();
-    for (const b of wb.methodComboBindings) {
-      const list = groupedByMethod.get(b.method_id) ?? [];
-      list.push(b);
-      groupedByMethod.set(b.method_id, list);
-    }
-    for (const [mid, list] of groupedByMethod) {
-      const sorted = [...list].sort((a, b) => {
-        if (a.is_recommended !== b.is_recommended) return a.is_recommended ? -1 : 1;
-        return a.sort_order - b.sort_order;
-      });
+    for (const m of wb.methodsData) {
+      const sorted = rankMethodComboBindings(wb.methodComboBindings, m.id, wb.comboHubs);
       const rankMap = new Map<string, number>();
-      sorted.forEach((b, idx) => rankMap.set(b.combo_hub_id, idx + 1));
-      rankByMethod.set(mid, rankMap);
+      sorted.forEach((item) => rankMap.set(item.binding.combo_hub_id, item.rank));
+      rankByMethod.set(m.id, rankMap);
     }
 
     const map = new Map<
       string,
-      Array<{ methodId: string; title: string; recommended: boolean; sortOrder: number; rank: number }>
+      Array<{
+        methodId: string;
+        title: string;
+        recommended: boolean;
+        sortOrder: number;
+        rank: number;
+        isActiveEffective: boolean;
+        fallbackReason: string | null;
+      }>
     >();
     for (const b of wb.methodComboBindings) {
       const m = wb.methodsData.find((item) => item.id === b.method_id);
+      const fb = methodFallbackByMethod.get(b.method_id);
       const list = map.get(b.combo_hub_id) ?? [];
+      const rank = rankByMethod.get(b.method_id)?.get(b.combo_hub_id) ?? list.length + 1;
+      const isSelected = fb?.selected?.binding.combo_hub_id === b.combo_hub_id;
       list.push({
         methodId: b.method_id,
         title: m?.title ?? b.method_id,
         recommended: b.is_recommended,
         sortOrder: b.sort_order,
-        rank: rankByMethod.get(b.method_id)?.get(b.combo_hub_id) ?? list.length + 1,
+        rank,
+        isActiveEffective: isSelected,
+        fallbackReason: isSelected ? fb?.fallbackReason ?? null : null,
       });
       map.set(b.combo_hub_id, list);
     }
     return map;
-  }, [wb.methodComboBindings, wb.methodsData]);
+  }, [methodFallbackByMethod, wb.comboHubs, wb.methodComboBindings, wb.methodsData]);
 
   const requestTab = (next: number) => {
     if (next === tab) return;
-    if (tab === 1 && routingDirty) {
+    if (hasUnsavedDraft) {
+      setPendingOverlayClose(false);
       setPendingTab(next);
       setTabWarnOpen(true);
       return;
     }
+    setPendingOverlayClose(false);
     setPendingTab(null);
     setTabWarnOpen(false);
     setTab(next);
@@ -183,7 +226,11 @@ export function StrategyStage({
 
       {tabWarnOpen && (
         <div className="error-banner" role="alert" style={{ margin: '8px 18px 0' }}>
-          <span>分工方案中有未应用的草稿，切换标签页后草稿仍会保留但不会自动生效。</span>
+          <span>
+            {pendingOverlayClose
+              ? '当前有未保存的编辑草稿，确认放弃并离开当前面板吗？'
+              : '当前页面有未保存的草稿，切换标签页将不会自动应用这些修改。'}
+          </span>
           <div className="action-row">
             <button
               type="button"
@@ -191,6 +238,7 @@ export function StrategyStage({
               onClick={() => {
                 setTabWarnOpen(false);
                 setPendingTab(null);
+                setPendingOverlayClose(false);
               }}
             >
               留在此页
@@ -199,13 +247,19 @@ export function StrategyStage({
               type="button"
               className="btn-ghost is-compact"
               onClick={() => {
+                const closeOverlay = pendingOverlayClose;
                 const target = pendingTab;
                 setTabWarnOpen(false);
                 setPendingTab(null);
-                if (target !== null) setTab(target);
+                setPendingOverlayClose(false);
+                setRoutingDirty(false);
+                setWorkshopDirty(false);
+                setCreatingHub(false);
+                if (closeOverlay) wb.setActiveOverlay(null);
+                else if (target !== null) setTab(target);
               }}
             >
-              仍然切换
+              {pendingOverlayClose ? '放弃并离开' : '仍然切换'}
             </button>
           </div>
         </div>
@@ -393,11 +447,13 @@ export function StrategyStage({
                               }
                             >
                               <span>{method.title}</span>
-                              {binding && (
-                                <span className="dim num" style={{ marginLeft: 4 }}>
-                                  {binding.recommended ? '推荐' : '备选'} · 生效顺位 #{binding.rank}
-                                </span>
-                              )}
+                               {binding && (
+                                 <span className="dim num" style={{ marginLeft: 4 }}>
+                                   {binding.recommended ? '推荐' : '备选'} · 生效顺位 #{binding.rank}
+                                   {binding.isActiveEffective ? ' · 当前生效' : ''}
+                                   {binding.fallbackReason ? ` (${binding.fallbackReason})` : ''}
+                                 </span>
+                               )}
                             </button>
                             {binding && (
                               <button
@@ -457,6 +513,7 @@ export function StrategyStage({
           videoProjects={wb.videoProjects}
           activeVideoProjectId={wb.activeVideoProjectId}
           onChange={wb.refreshOperations}
+          onDirtyChange={setWorkshopDirty}
         />
       </div>
 

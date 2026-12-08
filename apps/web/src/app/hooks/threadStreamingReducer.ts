@@ -4,6 +4,7 @@
  * Extracted from `useThreadStreaming.ts` (R4 split).
  */
 import type {
+  AttentionItem,
   CliBackend,
   CodeProjectGroup,
   ComboHubRecord,
@@ -17,6 +18,8 @@ import type {
   ThreadNode,
   ThreadRecord,
   UsagePriority,
+  VideoProjectEntry,
+  WorkflowRecord,
 } from '../../contracts/os.ts';
 import {
   formatBridgeError,
@@ -57,18 +60,44 @@ export function resolveAssistantFocus<T>(
 
 export type TurnQueueMap = Record<string, ComposerQueueItem[]>;
 
+export interface QueueItemPinMeta {
+  id?: string;
+  threadId?: string | null;
+  workspaceId?: string | null;
+  employeeId?: string | null;
+  studioId?: StudioId;
+  roleId?: string | null;
+  isolationRef?: string | null;
+}
+
 export function enqueueThreadQueueItem(
   queues: TurnQueueMap,
   scopeKey: string,
   text: string,
-  id: string = `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+  idOrMeta?: string | QueueItemPinMeta,
+  maybeMeta?: QueueItemPinMeta,
 ): TurnQueueMap {
   const trimmed = text.trim();
   if (!trimmed || !scopeKey) return queues;
+  const meta: QueueItemPinMeta =
+    typeof idOrMeta === 'string' ? { ...(maybeMeta ?? {}), id: idOrMeta } : (idOrMeta ?? {});
+  const id =
+    meta.id ?? `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const current = queues[scopeKey] ?? [];
+  const item: ComposerQueueItem = {
+    id,
+    text: trimmed,
+    status: 'queued',
+    ...(meta.threadId !== undefined ? { threadId: meta.threadId } : {}),
+    ...(meta.workspaceId !== undefined ? { workspaceId: meta.workspaceId } : {}),
+    ...(meta.employeeId !== undefined ? { employeeId: meta.employeeId } : {}),
+    ...(meta.studioId !== undefined ? { studioId: meta.studioId } : {}),
+    ...(meta.roleId !== undefined ? { roleId: meta.roleId } : {}),
+    ...(meta.isolationRef !== undefined ? { isolationRef: meta.isolationRef } : {}),
+  };
   return {
     ...queues,
-    [scopeKey]: [...current, { id, text: trimmed, status: 'queued' }],
+    [scopeKey]: [...current, item],
   };
 }
 
@@ -142,7 +171,10 @@ export function migrateThreadQueueScope(
   if (!pending || pending.length === 0) return queues;
   const copy = { ...queues };
   delete copy[fromScopeKey];
-  copy[toScopeKey] = [...(copy[toScopeKey] ?? []), ...pending];
+  const pinnedPending = pending.map((item) =>
+    item.threadId ? item : { ...item, threadId: toScopeKey },
+  );
+  copy[toScopeKey] = [...(copy[toScopeKey] ?? []), ...pinnedPending];
   return copy;
 }
 
@@ -236,9 +268,15 @@ export function selectScopedThread<
 
   const hasExactEmployeeThread = Boolean(employeeId && list.some(matchesEmployeeExact));
 
+  const matchesIsolation = (thread: T) =>
+    !params.isolationRef ||
+    thread.isolation_ref === params.isolationRef ||
+    thread.id === params.isolationRef;
+
   const preferred = params.preferredThreadId
     ? list.find((t) => {
         if (t.id !== params.preferredThreadId) return false;
+        if (!matchesIsolation(t)) return false;
         if (employeeId) {
           if (t.employee_id) return t.employee_id === employeeId && inScope(t);
           return !hasExactEmployeeThread && matchesLegacyFallback(t);
@@ -250,12 +288,11 @@ export function selectScopedThread<
 
   if (params.isolationRef) {
     const exactIsolation =
-      list.find((t) => matchesEmployeeExact(t) && t.isolation_ref === params.isolationRef) ??
+      list.find((t) => matchesEmployeeExact(t) && matchesIsolation(t)) ??
       (!hasExactEmployeeThread
-        ? list.find((t) => matchesLegacyFallback(t) && t.isolation_ref === params.isolationRef)
+        ? list.find((t) => matchesLegacyFallback(t) && matchesIsolation(t))
         : undefined);
-    if (exactIsolation) return exactIsolation;
-    if (params.strictWorkspace) return null;
+    return exactIsolation ?? null;
   }
 
   return (
@@ -263,6 +300,110 @@ export function selectScopedThread<
     (!hasExactEmployeeThread ? list.find(matchesLegacyFallback) : undefined) ??
     null
   );
+}
+
+export interface AtomicJumpTargetInput {
+  studioId: StudioId;
+  employeeId?: string | null;
+  employee?: EmployeeRecord | null;
+  workspaceId?: string | null;
+  threadId?: string | null;
+  videoProject?: VideoProjectEntry;
+  worktreeId?: string | null;
+}
+
+export interface AtomicJumpBindingResult {
+  employee: EmployeeRecord | null;
+  departmentId: string | null;
+  workspaceId: string | null;
+  videoProject: VideoProjectEntry | null;
+  worktreeId: string | null;
+  threadId: string | null;
+}
+
+export function resolveAtomicJumpBinding(params: {
+  target: AtomicJumpTargetInput;
+  employees: readonly EmployeeRecord[];
+  activeEmployee: EmployeeRecord | null;
+  codeProjects: readonly CodeProjectGroup[];
+  videoProjects: readonly VideoProjectEntry[];
+  threads: readonly ThreadRecord[];
+}): AtomicJumpBindingResult {
+  const { target, employees, activeEmployee, codeProjects, videoProjects, threads } = params;
+  const explicitThread = target.threadId
+    ? threads.find((t) => t.id === target.threadId && !t.archived)
+    : undefined;
+
+  const targetEmpId = target.employee?.id ?? target.employeeId ?? explicitThread?.employee_id ?? null;
+  const resolvedEmployee =
+    target.employee ??
+    (targetEmpId ? employees.find((e) => e.id === targetEmpId) : undefined) ??
+    (activeEmployee &&
+    activeEmployee.view_kind === target.studioId &&
+    (!target.workspaceId || !activeEmployee.workspace_id || activeEmployee.workspace_id === target.workspaceId)
+      ? activeEmployee
+      : undefined) ??
+    (target.workspaceId
+      ? employees.find((e) => e.view_kind === target.studioId && e.workspace_id === target.workspaceId)
+      : undefined) ??
+    employees.find((e) => e.view_kind === target.studioId) ??
+    null;
+
+  const worktreeGroup = target.worktreeId
+    ? codeProjects.find((g) => g.worktrees.some((wt) => wt.id === target.worktreeId))
+    : undefined;
+
+  const resolvedWorkspaceId =
+    target.workspaceId ??
+    explicitThread?.workspace_id ??
+    target.videoProject?.workspaceId ??
+    worktreeGroup?.workspaceId ??
+    resolvedEmployee?.workspace_id ??
+    null;
+
+  const matchedVideoProject =
+    target.videoProject ??
+    (target.studioId === 'video' && resolvedWorkspaceId
+      ? videoProjects.find((p) => p.workspaceId === resolvedWorkspaceId || p.id === resolvedWorkspaceId) ?? null
+      : null);
+
+  const resolvedWorktreeId =
+    target.studioId === 'code'
+      ? target.worktreeId ??
+        explicitThread?.isolation_ref ??
+        codeProjects.find((g) => !resolvedWorkspaceId || g.workspaceId === resolvedWorkspaceId)?.worktrees[0]?.id ??
+        null
+      : null;
+
+  const scopedThread = selectScopedThread(threads, {
+    studioId: target.studioId,
+    workspaceId: resolvedWorkspaceId ?? undefined,
+    preferredThreadId: target.threadId,
+    isolationRef: resolvedWorktreeId,
+    employeeId: resolvedEmployee?.id ?? null,
+    roleId: resolvedEmployee?.role_id ?? null,
+    strictWorkspace: target.studioId === 'code',
+    employees,
+  });
+
+  const resolvedThreadId =
+    explicitThread &&
+    explicitThread.studio_id === target.studioId &&
+    (!resolvedWorkspaceId || explicitThread.workspace_id === resolvedWorkspaceId) &&
+    (!resolvedWorktreeId ||
+      explicitThread.isolation_ref === resolvedWorktreeId ||
+      explicitThread.id === resolvedWorktreeId)
+      ? explicitThread.id
+      : scopedThread?.id ?? null;
+
+  return {
+    employee: resolvedEmployee,
+    departmentId: resolvedEmployee?.department_id ?? null,
+    workspaceId: resolvedWorkspaceId,
+    videoProject: matchedVideoProject,
+    worktreeId: resolvedWorktreeId,
+    threadId: resolvedThreadId,
+  };
 }
 
 export function buildPreviewTurnPair(params: {
@@ -694,6 +835,9 @@ export interface DispatchTurnInput {
   preferredThreadId?: string | null;
   isolationRef?: string | null;
   workspaceId?: string;
+  pinnedEmployeeId?: string | null;
+  preserveForeground?: boolean;
+  onTurnDispatched?: (info: { threadId: string; turnId: string }) => void;
 }
 
 export async function dispatchStudioTurnAction(
@@ -701,12 +845,20 @@ export async function dispatchStudioTurnAction(
   req: DispatchTurnInput,
 ): Promise<boolean> {
   const strictWorkspace = req.studioId === 'code';
+  const pinnedEmployee =
+    req.pinnedEmployeeId !== undefined
+      ? (p.employees?.find((e) => e.id === req.pinnedEmployeeId) ?? null)
+      : (p.activeEmployee ?? null);
+  const pinnedEmployeeId = req.pinnedEmployeeId !== undefined ? req.pinnedEmployeeId : (pinnedEmployee?.id ?? null);
   const inScope = (t: ThreadSummary | ThreadRecord) =>
     !t.archived &&
     t.studio_id === req.studioId &&
     (req.workspaceId === undefined || t.workspace_id === req.workspaceId);
   const activeAtDispatch = p.activeThreadIdRef.current;
   const activateThread = (threadId: string) => {
+    if (req.preserveForeground) {
+      return;
+    }
     if (
       req.workspaceId !== undefined &&
       (p.activeVideoProjectIdRef.current !== p.activeVideoProjectId ||
@@ -724,7 +876,7 @@ export async function dispatchStudioTurnAction(
       comboHubs: p.comboHubs,
       methodComboBindings: p.methodComboBindings,
       projectMethodId: p.projectMethodId,
-      activeEmployee: p.activeEmployee,
+      activeEmployee: pinnedEmployee,
       roleId,
       studioId,
       model: p.model,
@@ -743,9 +895,9 @@ export async function dispatchStudioTurnAction(
     const matched = selectScopedThread(p.threads, {
       studioId: req.studioId,
       workspaceId: req.workspaceId,
-      preferredThreadId: req.preferredThreadId ?? p.activeThreadIdRef.current,
+      preferredThreadId: req.preferredThreadId ?? (req.preserveForeground ? null : p.activeThreadIdRef.current),
       isolationRef: req.isolationRef,
-      employeeId: p.activeEmployee?.id ?? null,
+      employeeId: pinnedEmployeeId,
       roleId: req.roleId,
       strictWorkspace,
       employees: p.employees,
@@ -760,7 +912,7 @@ export async function dispatchStudioTurnAction(
         role_id: req.roleId,
         title: req.title,
         track: initial.track,
-        employee_id: p.activeEmployee?.id ?? null,
+        employee_id: pinnedEmployeeId,
         combo_hub_id: initial.cascade.context.combo_hub_id ?? p.pendingComboHubId ?? null,
         usage_priority: initial.cascade.effectiveUsagePriority ?? null,
         usage_priority_explicit: Boolean(
@@ -785,7 +937,7 @@ export async function dispatchStudioTurnAction(
           archived: false,
           created_at_ms: now,
           updated_at_ms: now,
-          employee_id: p.activeEmployee?.id ?? null,
+          employee_id: pinnedEmployeeId,
           combo_hub_id: initial.cascade.context.combo_hub_id,
           usage_priority: initial.cascade.effectiveUsagePriority,
           usage_priority_explicit: initial.cascade.context.usage_priority_source === 'thread',
@@ -811,6 +963,7 @@ export async function dispatchStudioTurnAction(
       baseTurnSeq: p.threadNodes.length + 1,
       nowMs: now,
     });
+    req.onTurnDispatched?.({ threadId, turnId: pair.assistantNode.id });
     p.setMessagesByThread((prev) => ({
       ...prev,
       [threadId!]: [...(prev[threadId!] ?? []), pair.userMsg, pair.assistantMsg],
@@ -828,9 +981,9 @@ export async function dispatchStudioTurnAction(
     const existing = selectScopedThread(p.tauriThreadsRef.current ?? [], {
       studioId: req.studioId,
       workspaceId: req.workspaceId,
-      preferredThreadId: req.preferredThreadId ?? p.activeThreadIdRef.current,
+      preferredThreadId: req.preferredThreadId ?? (req.preserveForeground ? null : p.activeThreadIdRef.current),
       isolationRef: req.isolationRef,
-      employeeId: p.activeEmployee?.id ?? null,
+      employeeId: pinnedEmployeeId,
       roleId: req.roleId,
       strictWorkspace,
       employees: p.employees,
@@ -853,7 +1006,7 @@ export async function dispatchStudioTurnAction(
         role_id: req.roleId,
         title: req.title,
         track,
-        employee_id: p.activeEmployee?.id ?? null,
+        employee_id: pinnedEmployeeId,
         combo_hub_id: cascade.context.combo_hub_id ?? p.pendingComboHubId ?? null,
         usage_priority: cascade.effectiveUsagePriority ?? null,
         usage_priority_explicit: Boolean(
@@ -879,7 +1032,7 @@ export async function dispatchStudioTurnAction(
         created_at_ms: now,
         updated_at_ms: now,
         combo_hub_id: cascade.context.combo_hub_id,
-        employee_id: p.activeEmployee?.id ?? null,
+        employee_id: pinnedEmployeeId,
         usage_priority: cascade.effectiveUsagePriority,
         usage_priority_explicit: cascade.context.usage_priority_source === 'thread',
         pinned_pool_id: cascade.effectivePinnedPoolId,
@@ -893,6 +1046,7 @@ export async function dispatchStudioTurnAction(
     }
     activateThread(threadId);
     const res = await sendStudioTurn(threadId, { text: req.text, image_paths: [], focus_json: req.focusJson });
+    req.onTurnDispatched?.({ threadId: res.thread_id, turnId: res.turn_id });
     p.setMessagesByThread((prev) =>
       reconcileTurnAckMessages(prev, {
         threadId: res.thread_id,
@@ -1073,4 +1227,119 @@ export async function cancelTurnAction(
   } catch (err) {
     p.pushMessage(logTarget, `中断轮次失败: ${formatBridgeError(err)}`);
   }
+}
+
+export function findMatchingPhaseGateAttention(params: {
+  pendingItems: readonly AttentionItem[] | undefined;
+  resolvedApprovals?: Record<string, string>;
+  workspaceId?: string | null;
+  threadId?: string | null;
+  currentPhase?: string | null;
+  nextPhase: string;
+}): AttentionItem | null {
+  const { pendingItems, resolvedApprovals = {}, workspaceId, threadId, currentPhase, nextPhase } = params;
+  if (!pendingItems || pendingItems.length === 0) return null;
+  const wsId = workspaceId?.trim() || '';
+  const tid = threadId?.trim() || '';
+  const curPhase = currentPhase?.trim() || '';
+
+  return (
+    pendingItems.find((item) => {
+      if (item.studio_id !== 'video' || item.kind !== 'phase_gate' || item.status !== 'pending') {
+        return false;
+      }
+      if (resolvedApprovals[item.id]) return false;
+      if (wsId && item.workspace_id !== wsId) return false;
+      if (tid) {
+        if (item.thread_id !== tid) return false;
+      } else if (item.thread_id) {
+        return false;
+      }
+      const payload =
+        item.payload_json && typeof item.payload_json === 'object' ? item.payload_json : {};
+      const toPhase = typeof payload.to_phase === 'string' ? payload.to_phase.trim() : '';
+      const phaseField = typeof payload.phase === 'string' ? payload.phase.trim() : '';
+      const fromPhase = typeof payload.from_phase === 'string' ? payload.from_phase.trim() : '';
+      if (toPhase && toPhase !== nextPhase) return false;
+      if (!toPhase && phaseField && phaseField !== nextPhase) return false;
+      if (curPhase && fromPhase && fromPhase !== curPhase) return false;
+      return Boolean(toPhase || phaseField || fromPhase);
+    }) ?? null
+  );
+}
+
+export async function approveVideoPhaseGateAction(params: {
+  nextPhase: string;
+  workspaceId?: string | null;
+  threadId?: string | null;
+  workflow: WorkflowRecord | null;
+  pendingItems: readonly AttentionItem[] | undefined;
+  resolvedApprovals?: Record<string, string>;
+  handleResolveApproval: (
+    id: string,
+    decision: string,
+    payload?: Record<string, unknown>,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  setVideoWorkflow: (updater: (prev: WorkflowRecord | null) => WorkflowRecord | null) => void;
+  pushMessage: (target: 'ops' | 'code', text: string) => void;
+}): Promise<{ ok: boolean; attentionId?: string; error?: string }> {
+  const {
+    nextPhase,
+    workspaceId,
+    threadId,
+    workflow,
+    pendingItems,
+    resolvedApprovals,
+    handleResolveApproval,
+    setVideoWorkflow,
+    pushMessage,
+  } = params;
+  const activePhase = workflow?.active_phase ?? null;
+  const effectiveWsId = workspaceId ?? workflow?.workspace_id ?? null;
+  const pendingGate = findMatchingPhaseGateAttention({
+    pendingItems,
+    resolvedApprovals,
+    workspaceId: effectiveWsId,
+    threadId,
+    currentPhase: activePhase,
+    nextPhase,
+  });
+  if (!pendingGate) {
+    const error = `未找到匹配的待审批阶段门禁记录（目标阶段：${nextPhase}），已保持当前阶段`;
+    pushMessage('ops', error);
+    return { ok: false, error };
+  }
+
+  const res = await handleResolveApproval(pendingGate.id, '已批准进入下一阶段', {
+    approved: true,
+    decision: 'approve_phase_gate',
+    to_phase: nextPhase,
+    ...(activePhase ? { from_phase: activePhase } : {}),
+    ...(effectiveWsId ? { workspace_id: effectiveWsId } : {}),
+    ...(threadId ? { thread_id: threadId } : {}),
+  });
+  if (!res.ok) {
+    const error = res.error || `阶段门禁审批失败（${pendingGate.id}），已保持当前阶段`;
+    pushMessage('ops', error);
+    return { ok: false, attentionId: pendingGate.id, error };
+  }
+
+  setVideoWorkflow((prev) =>
+    prev
+      ? {
+          ...prev,
+          active_phase: nextPhase,
+          high_water_phase: nextPhase,
+          steps: prev.steps.map((s) =>
+            s.phase === prev.active_phase
+              ? { ...s, status: 'done' }
+              : s.phase === nextPhase
+                ? { ...s, status: 'in_progress' }
+                : s,
+          ),
+        }
+      : prev,
+  );
+  pushMessage('ops', `视频流程已确认进入阶段：${nextPhase}`);
+  return { ok: true, attentionId: pendingGate.id };
 }

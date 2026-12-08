@@ -46,6 +46,7 @@ import {
   listCliDriverPresets,
   listRoleProfiles,
   listUnifiedMethods,
+  resolveEffectiveBridgeInfo,
   type BridgeStatus,
   type RuntimeBridgeInfo,
   type WorkspaceSummary,
@@ -150,9 +151,13 @@ export interface OperationsCatalogContextValue {
 const OperationsCatalogContext = createContext<OperationsCatalogContextValue | null>(null);
 
 export function OperationsCatalogProvider({ children }: { children: ReactNode }) {
-  const bridge = useMemo(() => detectBridgeMode(), []);
+  const rawBridge = useMemo(() => detectBridgeMode(), []);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>(() =>
-    detectBridgeStatus(bridge.mode),
+    detectBridgeStatus(rawBridge.mode),
+  );
+  const bridge = useMemo(
+    () => resolveEffectiveBridgeInfo(rawBridge.mode, bridgeStatus),
+    [bridgeStatus, rawBridge.mode],
   );
   const [bridgeError, setBridgeError] = useState<string | undefined>(undefined);
   const [operationsRevision, setOperationsRevision] = useState(0);

@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type {
+  AttentionItem,
   CliBackend,
   CodeProjectGroup,
   ComboHubRecord,
@@ -35,6 +36,7 @@ import type { AssistantMessage } from '../../shell/right-rail/formatters.ts';
 import { createCodeStudioPort } from '../../studios/code/ports/codeStudioPort.ts';
 import type { VideoWorkspaceContextValue } from '../contexts/VideoWorkspaceContext.tsx';
 import {
+  approveVideoPhaseGateAction,
   buildCodeSessionCtx,
   buildCodeThreadRecord,
   buildVideoSessionCtx,
@@ -49,6 +51,7 @@ import {
   toAssistantMessages,
   type AssistantFocusMode,
 } from './threadStreamingReducer.ts';
+import type { QueuedDispatchTarget } from './useTurnQueue.ts';
 import {
   buildExecutionTrack,
   clampEffort,
@@ -177,21 +180,30 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
     }
   };
 
-  const dispatchQueuedTurn = async (threadId: string, studioId: StudioId, text: string): Promise<boolean> => {
-    const th = p.threads.find((t) => t.id === threadId) ?? p.tauriThreadsRef.current?.find((t) => t.id === threadId);
-    const workspaceId = th?.workspace_id ?? (studioId === 'code'
-      ? resolveCodeWorkspaceId({ worktreeLabel: p.activeWorktreeId ?? p.worktree, codeProjects: p.codeProjects, tauriWorkspaces: p.tauriWorkspaces })
-      : undefined);
+  const dispatchQueuedTurn = async (target: QueuedDispatchTarget): Promise<boolean> => {
+    const targetTid = target.threadId ?? target.scopeKey;
+    const th = p.threads.find((t) => t.id === targetTid) ?? p.tauriThreadsRef.current?.find((t) => t.id === targetTid);
+    const studioId = target.studioId ?? th?.studio_id ?? 'code';
+    const isolationRef = target.isolationRef ?? th?.isolation_ref ?? null;
+    const workspaceId =
+      target.workspaceId ??
+      th?.workspace_id ??
+      (studioId === 'code'
+        ? resolveCodeWorkspaceId({ worktreeLabel: isolationRef ?? p.worktree, codeProjects: p.codeProjects, tauriWorkspaces: p.tauriWorkspaces })
+        : undefined);
+    const pinnedEmployeeId = target.employeeId ?? th?.employee_id ?? null;
     return dispatchStudioTurnAction(dispatchDeps, {
       target: studioId === 'code' ? 'code' : 'ops',
       studioId,
-      roleId: th?.role_id ?? (studioId === 'code' ? 'rust_architect' : 'video_director'),
-      title: th?.title ?? `${studioId} · ${threadId}`,
-      text,
+      roleId: target.roleId ?? th?.role_id ?? (studioId === 'code' ? 'rust_architect' : 'video_director'),
+      title: th?.title ?? `${studioId} · ${targetTid}`,
+      text: target.text,
       focusJson: { model: p.model, effort: p.effort, source: 'turn_queue' },
       preferredThreadId: th ? th.id : null,
-      isolationRef: th?.isolation_ref ?? (studioId === 'code' ? (p.activeWorktreeId ?? p.worktree) : null),
+      isolationRef,
       workspaceId,
+      pinnedEmployeeId,
+      preserveForeground: true,
     });
   };
 
@@ -233,9 +245,10 @@ export interface UseKernelRuntimeBindingsParams {
     focusJson?: Record<string, unknown>,
     preferredThreadId?: string | null,
   ) => Promise<boolean>;
-  handleResolveApproval: (id: string, decision: string, payload?: Record<string, unknown>) => void;
+  handleResolveApproval: (id: string, decision: string, payload?: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>;
   pushMessage: (target: 'ops' | 'code', text: string) => void;
-  pendingItems: Array<{ id: string; studio_id: string; kind: string }> | undefined;
+  pendingItems: AttentionItem[] | undefined;
+  resolvedApprovals?: Record<string, string>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
   refreshOperations: () => void;
   setRefreshTick: Dispatch<SetStateAction<number>>;
@@ -262,36 +275,22 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
       createCodeStudioPort(p.bridge.kernelConnected, {
         getDefaultTrack: () =>
           buildExecutionTrack({
-            endpoints: endpointsRef.current,
-            roleRoutes: roleRoutesRef.current,
-            roleId: activeEmployeeRoleIdRef.current || 'rust_architect',
-            studioId: 'code',
-            mode: 'adaptive',
-            model: modelRef.current,
-            effort: effortRef.current,
+            endpoints: endpointsRef.current, roleRoutes: roleRoutesRef.current,
+            roleId: activeEmployeeRoleIdRef.current || 'rust_architect', studioId: 'code',
+            mode: 'adaptive', model: modelRef.current, effort: effortRef.current,
           }).track,
         onThreadCreated: (threadId, ctx) => {
           const track = buildExecutionTrack({
-            endpoints: endpointsRef.current,
-            roleRoutes: roleRoutesRef.current,
-            roleId: ctx.role_id || activeEmployeeRoleIdRef.current || 'rust_architect',
-            studioId: 'code',
-            mode: 'adaptive',
-            model: modelRef.current,
-            effort: effortRef.current,
+            endpoints: endpointsRef.current, roleRoutes: roleRoutesRef.current,
+            roleId: ctx.role_id || activeEmployeeRoleIdRef.current || 'rust_architect', studioId: 'code',
+            mode: 'adaptive', model: modelRef.current, effort: effortRef.current,
           }).track;
           const next = buildCodeThreadRecord({
-            threadId,
-            ctx,
-            track,
-            fallbackIsolationRef: p.activeWorktreeIdRef.current,
+            threadId, ctx, track, fallbackIsolationRef: p.activeWorktreeIdRef.current,
           });
           p.setThreads((prev) => (prev.some((t) => t.id === threadId) ? prev : [next, ...prev]));
           if (p.bridge.mode === 'tauri') {
-            p.setTauriThreads((prev) => {
-              const list = prev ?? [];
-              return list.some((t) => t.id === threadId) ? list : [next, ...list];
-            });
+            p.setTauriThreads((prev) => ((prev ?? []).some((t) => t.id === threadId) ? (prev ?? []) : [next, ...(prev ?? [])]));
           }
           if (!ctx.focus_json?.worktree || p.activeWorktreeIdRef.current === ctx.focus_json.worktree) {
             p.activeThreadIdRef.current = threadId;
@@ -342,34 +341,19 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
   );
 
   const approveVideoPhaseGate = useCallback(
-    async (nextPhase: string) => {
-      p.video.setVideoWorkflow((prev) =>
-        prev
-          ? {
-              ...prev,
-              active_phase: nextPhase,
-              high_water_phase: nextPhase,
-              steps: prev.steps.map((s) =>
-                s.phase === prev.active_phase
-                  ? { ...s, status: 'done' }
-                  : s.phase === nextPhase
-                    ? { ...s, status: 'in_progress' }
-                    : s,
-              ),
-            }
-          : prev,
-      );
-      const pendingGate = (p.pendingItems ?? []).find((item) => item.studio_id === 'video' && item.kind === 'phase_gate');
-      if (pendingGate) {
-        p.handleResolveApproval(pendingGate.id, '已批准进入下一阶段', {
-          approved: true,
-          decision: 'approve_phase_gate',
-          to_phase: nextPhase,
-        });
-      }
-      p.pushMessage('ops', `视频流程已确认进入阶段：${nextPhase}`);
-    },
-    [p.handleResolveApproval, p.pendingItems, p.pushMessage, p.video],
+    async (nextPhase: string) =>
+      approveVideoPhaseGateAction({
+        nextPhase,
+        workspaceId: p.derived.activeVideoProject.workspaceId ?? null,
+        threadId: p.derived.activeVideoThread?.id ?? null,
+        workflow: p.video.videoWorkflow,
+        pendingItems: p.pendingItems,
+        resolvedApprovals: p.resolvedApprovals,
+        handleResolveApproval: p.handleResolveApproval,
+        setVideoWorkflow: p.video.setVideoWorkflow,
+        pushMessage: p.pushMessage,
+      }),
+    [p.derived.activeVideoProject.workspaceId, p.derived.activeVideoThread?.id, p.handleResolveApproval, p.pendingItems, p.pushMessage, p.resolvedApprovals, p.video],
   );
 
   const clearAssistantMessages = useCallback(() => {
@@ -393,7 +377,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
   const codeSessionCtx = useMemo<StudioSessionCtx>(
     () =>
       buildCodeSessionCtx({
-        kernelConnected: p.bridge.mode === 'tauri',
+        kernelConnected: p.bridge.kernelConnected,
         codeProjects: p.codeProjects,
         tauriWorkspaces: p.tauriWorkspaces,
         worktree: p.worktree,
@@ -401,7 +385,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
         activeCodeThread: p.derived.activeCodeThread,
         activeEmployeeRoleId: p.activeEmployeeRoleId,
       }),
-    [p.activeEmployeeRoleId, p.bridge.mode, p.codeProjects, p.derived.activeCodeThread, p.derived.codeWorkspaceId, p.tauriWorkspaces, p.worktree],
+    [p.activeEmployeeRoleId, p.bridge.kernelConnected, p.codeProjects, p.derived.activeCodeThread, p.derived.codeWorkspaceId, p.tauriWorkspaces, p.worktree],
   );
 
   const videoSessionCtx = useMemo<StudioSessionCtx>(

@@ -39,11 +39,16 @@ export function CenterStageRouter() {
   const openerRef = useRef<HTMLElement | null>(null);
   const prevOverlayRef = useRef<typeof activeOverlay>(null);
 
+  const requestCloseOverlay = () => {
+    if (!nav.canCloseOverlay()) return;
+    setActiveOverlay(null);
+  };
+
   useEscapeLayer(
     2,
     Boolean(activeOverlay),
     () => {
-      setActiveOverlay(null);
+      requestCloseOverlay();
       return true;
     },
     'plugin-overlay',
@@ -118,7 +123,7 @@ export function CenterStageRouter() {
             <button
               type="button"
               className="btn-ghost is-compact"
-              onClick={() => setActiveOverlay(null)}
+              onClick={requestCloseOverlay}
             >
               返回当前工作区 · Esc
             </button>

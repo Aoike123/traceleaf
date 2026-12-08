@@ -38,6 +38,7 @@ import {
   type RuntimeEvent,
   type TelemetryOverview,
   type ThreadSummary,
+  type TurnFinishStatus,
   type WorkspaceSummary,
 } from '../lib/bridge.ts';
 import type { ThreadTurnMessage } from '../lib/telemetry-models.ts';
@@ -96,6 +97,7 @@ export interface UseTauriKernelSyncParams {
   setBridgeError?: Dispatch<SetStateAction<string | undefined>>;
   setOpsLog: Dispatch<SetStateAction<string[]>>;
   setCodeLog: Dispatch<SetStateAction<string[]>>;
+  onTurnCompleted?: (evt: { threadId: string; turnId: string; status: TurnFinishStatus }) => void;
 }
 
 export function useTauriKernelSync({
@@ -131,8 +133,11 @@ export function useTauriKernelSync({
   setBridgeError,
   setOpsLog,
   setCodeLog,
+  onTurnCompleted,
 }: UseTauriKernelSyncParams) {
   const seenDedupeKeysRef = useRef(new Set<string>());
+  const onTurnCompletedRef = useRef(onTurnCompleted);
+  onTurnCompletedRef.current = onTurnCompleted;
 
   // Hydrate persisted thread nodes & branch leaves whenever activeThreadId changes in Tauri mode.
   useEffect(() => {
@@ -544,6 +549,11 @@ export function useTauriKernelSync({
                 : t,
             ),
           );
+          onTurnCompletedRef.current?.({
+            threadId: evt.thread_id,
+            turnId: evt.turn_id,
+            status: evt.status,
+          });
           break;
         }
       }

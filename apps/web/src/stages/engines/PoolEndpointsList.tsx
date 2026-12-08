@@ -10,15 +10,23 @@ export interface ProbeState {
   message: string;
 }
 
+export interface RowActionState {
+  pending: 'toggle' | 'delete' | null;
+  error?: string;
+  failedAction?: 'toggle' | 'delete';
+}
+
 export interface PoolEndpointsListProps {
   endpointsByPool: Map<string, PoolEndpoint[]>;
   strategies: Record<string, RoutingStrategy>;
   probeById: Record<string, ProbeState>;
+  rowActionById?: Record<string, RowActionState>;
   onChangeStrategy: (poolId: string, strategy: RoutingStrategy) => void;
   onToggleEndpoint: (id: string) => void;
   onEditEndpoint: (ep: PoolEndpoint) => void;
   onProbeEndpoint: (ep: PoolEndpoint) => void;
   onDeleteEndpoint?: (id: string) => Promise<void> | void;
+  onDismissRowError?: (id: string) => void;
   onContextMenuEndpoint: (ep: PoolEndpoint, event: MouseEvent<HTMLDivElement>) => void;
   onResetFilters: () => void;
 }
@@ -38,11 +46,13 @@ export function PoolEndpointsList({
   endpointsByPool,
   strategies,
   probeById,
+  rowActionById = {},
   onChangeStrategy,
   onToggleEndpoint,
   onEditEndpoint,
   onProbeEndpoint,
   onDeleteEndpoint,
+  onDismissRowError,
   onContextMenuEndpoint,
   onResetFilters,
 }: PoolEndpointsListProps) {
@@ -79,6 +89,8 @@ export function PoolEndpointsList({
             {poolEndpoints.map((ep) => {
               const cooling = !!ep.cooldown_until_ms && ep.cooldown_until_ms > Date.now();
               const probe = probeById[ep.id];
+              const rowAction = rowActionById[ep.id];
+              const rowBusy = Boolean(rowAction?.pending);
               const canEdit =
                 ep.endpoint_kind.kind === 'llm_api' || ep.endpoint_kind.kind === 'cli_driver';
               const modelsList =
@@ -134,14 +146,20 @@ export function PoolEndpointsList({
                     <button
                       type="button"
                       className="btn-inst is-compact"
+                      disabled={rowBusy}
                       onClick={() => onToggleEndpoint(ep.id)}
                     >
-                      {ep.enabled ? '停用' : '启用'}
+                      {rowAction?.pending === 'toggle'
+                        ? '切换中…'
+                        : ep.enabled
+                          ? '停用'
+                          : '启用'}
                     </button>
                     {canEdit && (
                       <button
                         type="button"
                         className="btn-ghost is-compact"
+                        disabled={rowBusy}
                         onClick={() => onEditEndpoint(ep)}
                       >
                         编辑
@@ -150,7 +168,7 @@ export function PoolEndpointsList({
                     <button
                       type="button"
                       className="btn-ghost is-compact"
-                      disabled={probe?.status === 'testing'}
+                      disabled={rowBusy || probe?.status === 'testing'}
                       onClick={() => onProbeEndpoint(ep)}
                     >
                       {probe?.status === 'testing' ? '测速中…' : '测速'}
@@ -161,16 +179,18 @@ export function PoolEndpointsList({
                           <button
                             type="button"
                             className="btn-danger is-compact"
+                            disabled={rowBusy}
                             onClick={() => {
                               setConfirmDeleteId(null);
                               void onDeleteEndpoint(ep.id);
                             }}
                           >
-                            确认删除
+                            {rowAction?.pending === 'delete' ? '删除中…' : '确认删除'}
                           </button>
                           <button
                             type="button"
                             className="btn-ghost is-compact"
+                            disabled={rowBusy}
                             onClick={() => setConfirmDeleteId(null)}
                           >
                             取消
@@ -180,6 +200,7 @@ export function PoolEndpointsList({
                         <button
                           type="button"
                           className="btn-danger is-compact"
+                          disabled={rowBusy}
                           onClick={() => setConfirmDeleteId(ep.id)}
                         >
                           删除
@@ -187,6 +208,42 @@ export function PoolEndpointsList({
                       )
                     )}
                   </div>
+                  {rowAction?.error && (
+                    <div className="error-banner" role="alert" style={{ marginTop: 6, fontSize: 11.5 }}>
+                      <span className="ellipsis">{rowAction.error}</span>
+                      <div className="action-row" style={{ flex: 'none' }}>
+                        {rowAction.failedAction === 'toggle' && (
+                          <button
+                            type="button"
+                            className="btn-inst is-compact"
+                            disabled={rowBusy}
+                            onClick={() => onToggleEndpoint(ep.id)}
+                          >
+                            重试
+                          </button>
+                        )}
+                        {rowAction.failedAction === 'delete' && onDeleteEndpoint && (
+                          <button
+                            type="button"
+                            className="btn-inst is-compact"
+                            disabled={rowBusy}
+                            onClick={() => void onDeleteEndpoint(ep.id)}
+                          >
+                            重试删除
+                          </button>
+                        )}
+                        {onDismissRowError && (
+                          <button
+                            type="button"
+                            className="btn-ghost is-compact"
+                            onClick={() => onDismissRowError(ep.id)}
+                          >
+                            忽略
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}

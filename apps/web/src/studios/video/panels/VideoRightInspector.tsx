@@ -81,6 +81,20 @@ export function VideoRightInspector({
   const [assetBusyId, setAssetBusyId] = useState<string | null>(null);
 
   useEffect(() => {
+    const jobId = wb.deepLinkTarget?.mediaJobId;
+    if (!jobId) return;
+    setTab('inspector');
+    const matchedJob = wb.recentMediaJobs.find((j) => j.job_id === jobId);
+    setGenMessage({
+      text: matchedJob
+        ? `已定位生成任务 ${jobId}（${matchedJob.status} · ${matchedJob.pool_id}）`
+        : `已定位生成任务 ${jobId}`,
+      isAmbiguous: matchedJob?.status === 'ambiguous',
+    });
+    wb.setDeepLinkTarget(null);
+  }, [wb]);
+
+  useEffect(() => {
     if (drawerMode !== 'assets') return;
     let alive = true;
     void listGlobalAssets({ include_trashed: false })
@@ -437,7 +451,8 @@ export function VideoRightInspector({
             onSend={(text, focus, focusMode) => onSendDirectorTurn(text, focus, focusMode)}
             onSteerTurn={
               wb.derived.activeVideoThread
-                ? (text) => wb.steerTurn(wb.derived.activeVideoThread!.id, text)
+                ? (text, pinnedThreadId) =>
+                    wb.steerTurn(pinnedThreadId ?? wb.derived.activeVideoThread!.id, text)
                 : undefined
             }
             onCancelTurn={
@@ -449,13 +464,25 @@ export function VideoRightInspector({
             onApprovePhaseGate={wb.approveVideoPhaseGate}
             onClearFocus={() => wb.setVideoFocusSelection(null)}
             onSuggestion={(text) =>
-              wb.enqueueTurn(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`, text)
+              wb.enqueueTurn(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`, text, {
+                threadId: wb.derived.activeVideoThread?.id ?? null,
+                workspaceId,
+                employeeId: wb.activeEmployee?.id ?? null,
+                studioId: 'video',
+                roleId: wb.activeEmployee?.role_id ?? null,
+              })
             }
             onRemoveQueue={(id) =>
               wb.removeTurnQueueItem(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`, id)
             }
             onRetryQueueHead={() =>
               void wb.retryTurnQueueHead(
+                wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`,
+                'video',
+              )
+            }
+            onDispatchQueueHead={() =>
+              void wb.dispatchTurnQueueHead(
                 wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`,
                 'video',
               )

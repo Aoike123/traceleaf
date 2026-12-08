@@ -488,6 +488,7 @@ export interface VideoStudioPort {
 
   scanWorkspace(ctx: StudioSessionCtx): Promise<WorkspaceScanResult>;
   readCanvas(ctx: StudioSessionCtx): Promise<VideoCanvasDocument>;
+  readCanvasWithHash?(ctx: StudioSessionCtx): Promise<{ doc: VideoCanvasDocument; hash?: string }>;
   saveCanvas(
     ctx: StudioSessionCtx,
     next: VideoCanvasDocument,

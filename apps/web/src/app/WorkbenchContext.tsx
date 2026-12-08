@@ -9,7 +9,10 @@ import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import {
   KernelSessionProvider,
   useKernelSession,
+  useKernelSessionActions,
   useOptionalKernelSession,
+  useOptionalKernelSessionActions,
+  type KernelSessionActionsValue,
   type KernelSessionContextValue,
 } from './contexts/KernelSessionContext.tsx';
 import {
@@ -39,6 +42,7 @@ import {
 } from './contexts/ThreadMessagesContext.tsx';
 
 export type {
+  KernelSessionActionsValue,
   KernelSessionContextValue,
   OperationsCatalogContextValue,
   ShellNavigationContextValue,
@@ -47,8 +51,10 @@ export type {
 
 export {
   useKernelSession,
+  useKernelSessionActions,
   useOperationsCatalog,
   useOptionalKernelSession,
+  useOptionalKernelSessionActions,
   useOptionalOperationsCatalog,
   useOptionalShellNavigation,
   useOptionalVideoWorkspace,

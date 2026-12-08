@@ -233,13 +233,25 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
   }
 
   async readCanvas(ctx: StudioSessionCtx): Promise<VideoCanvasDocument> {
+    const { doc } = await this.readCanvasWithHash(ctx);
+    return doc;
+  }
+
+  async readCanvasWithHash(
+    ctx: StudioSessionCtx,
+  ): Promise<{ doc: VideoCanvasDocument; hash?: string }> {
     const res = await this.callTool<{
-      snapshot: { exists: boolean; canvas?: VideoCanvasDocument; error?: string };
+      snapshot: { exists: boolean; canvas?: VideoCanvasDocument; hash?: string; error?: string };
     }>(ctx, 'vw_canvas_read', {}, false);
     if (res.snapshot?.exists && res.snapshot.canvas) {
-      return res.snapshot.canvas;
+      let hash = res.snapshot.hash;
+      if (!hash) {
+        const meta = await this.readFile(ctx, 'canvas.json', { start: 1, end: 1 }).catch(() => null);
+        hash = meta?.hash;
+      }
+      return { doc: res.snapshot.canvas, hash };
     }
-    return createEmptyCanvas(ctx.workspace_id, ctx.workspace_id);
+    return { doc: createEmptyCanvas(ctx.workspace_id, ctx.workspace_id) };
   }
 
   async saveCanvas(

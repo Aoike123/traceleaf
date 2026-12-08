@@ -6,7 +6,7 @@
 import type { ReactNode } from 'react';
 import type { SpaceId } from '../contracts/os.ts';
 import type { VideoModeTab } from '../contracts/video-studio.ts';
-import { t, type Locale } from '../lib/i18n.ts';
+import { getQuickJumpShortcutLabel, t, type Locale } from '../lib/i18n.ts';
 import { ExportIcon, PanelRightIcon, ZoomIcon } from './Icons.tsx';
 
 export interface TitleBarProps {
@@ -51,6 +51,7 @@ export function TitleBar({
   lensSlot,
 }: TitleBarProps) {
   const isVideo = activeSpace === 'video';
+  const quickJumpShortcut = getQuickJumpShortcutLabel();
 
   return (
     <header className="titlebar">
@@ -65,7 +66,7 @@ export function TitleBar({
 
       {isVideo && (
         <div className="tb-center">
-          <div className="tb-video-seg" role="tablist" aria-label="视频工作台视图">
+          <div className="tb-video-seg" role="tablist" aria-label={t(lang, 'titlebar.videoSegAria')}>
             {(
               [
                 ['canvas', t(lang, 'video.modeCanvas')],
@@ -92,16 +93,16 @@ export function TitleBar({
               onClick={onOpenVideoExport}
               title={
                 videoFrozen
-                  ? '账号已暂停'
+                  ? t(lang, 'titlebar.accountFrozen')
                   : videoStaleCount > 0
-                    ? `打开成片导出队列（${videoStaleCount} 处素材已变更待重烘）`
-                    : '打开成片导出队列'
+                    ? `${t(lang, 'titlebar.exportStaleTooltip')} (${videoStaleCount})`
+                    : t(lang, 'titlebar.exportTooltip')
               }
             >
               <ExportIcon size={12} />
-              <span>{videoFrozen ? '账号已暂停' : '导出成片'}</span>
+              <span>{videoFrozen ? t(lang, 'titlebar.accountFrozen') : t(lang, 'titlebar.exportFinal')}</span>
               {!videoFrozen && videoStaleCount > 0 && (
-                <span className="sdot is-warn" aria-hidden="true" title={`${videoStaleCount} 处待更新`} />
+                <span className="sdot is-warn" aria-hidden="true" title={t(lang, 'titlebar.exportStaleTooltip')} />
               )}
             </button>
           )}
@@ -113,11 +114,11 @@ export function TitleBar({
           type="button"
           className="tb-chip is-clickable"
           onClick={onOpenPalette}
-          title={`${t(lang, 'titlebar.quickJump')} (Ctrl+K)`}
+          title={`${t(lang, 'titlebar.quickJump')} (${quickJumpShortcut})`}
         >
           <ZoomIcon size={11} />
           <span>{t(lang, 'titlebar.quickJump')}</span>
-          <span className="tb-kbd">⌘K</span>
+          <span className="tb-kbd">{quickJumpShortcut}</span>
         </button>
 
         {pendingCount > 0 && onOpenPending && (
@@ -126,7 +127,7 @@ export function TitleBar({
             className={`tb-chip num is-clickable ${pendingOpen ? 'is-open' : ''}`}
             aria-expanded={pendingOpen}
             onClick={onOpenPending}
-            title="打开待审批与核实队列"
+            title={t(lang, 'titlebar.pendingAria')}
           >
             <span className="sdot is-warn" aria-hidden="true" />
             <span>

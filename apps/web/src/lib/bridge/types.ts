@@ -327,6 +327,8 @@ export interface CeoApprovalCard extends ApprovalCardFixture {
   threadId?: string | null;
   methodId?: string | null;
   methodVersion?: number | null;
+  mediaJobId?: string | null;
+  unverifiedSource?: boolean;
   primaryDecision?: string;
   secondaryDecision?: string;
   primaryResolution?: Record<string, unknown>;

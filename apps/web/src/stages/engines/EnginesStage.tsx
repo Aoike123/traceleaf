@@ -25,7 +25,7 @@ import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
 import { PlusIcon } from '../../shell/Icons.tsx';
 import { AddServiceDrawer } from './AddServiceDrawer.tsx';
 import { MediaTtsProvidersPane } from './MediaTtsProvidersPane.tsx';
-import { PoolEndpointsList, type ProbeState } from './PoolEndpointsList.tsx';
+import { PoolEndpointsList, type ProbeState, type RowActionState } from './PoolEndpointsList.tsx';
 
 export interface EnginesStageProps {
   endpoints: PoolEndpoint[];
@@ -33,7 +33,7 @@ export interface EnginesStageProps {
   cliPresets?: CliDriverPreset[];
   mediaDriverDescriptors?: DriverDescriptor[];
   bridgeStatus?: BridgeStatus;
-  onToggleEndpoint: (id: string) => void;
+  onToggleEndpoint: (id: string) => Promise<void> | void;
   onDeleteEndpoint?: (id: string) => Promise<void> | void;
   onProbeEndpoint?: (id: string) => Promise<ProbeEndpointResult>;
   onChangeStrategy: (poolId: string, strategy: RoutingStrategy) => void;
@@ -75,6 +75,7 @@ export function EnginesStage({
   const [filter, setFilter] = useState<EndpointFilter>('all');
   const [query, setQuery] = useState('');
   const [probeById, setProbeById] = useState<Record<string, ProbeState>>({});
+  const [rowActionById, setRowActionById] = useState<Record<string, RowActionState>>({});
   const [ctxMenu, setCtxMenu] = useState<{
     ep: PoolEndpoint;
     x: number;
@@ -326,14 +327,71 @@ export function EnginesStage({
             endpointsByPool={endpointsByPool}
             strategies={strategies}
             probeById={probeById}
+            rowActionById={rowActionById}
             onChangeStrategy={onChangeStrategy}
-            onToggleEndpoint={onToggleEndpoint}
+            onToggleEndpoint={(id) => {
+              setRowActionById((prev) => ({
+                ...prev,
+                [id]: { pending: 'toggle' },
+              }));
+              void Promise.resolve(onToggleEndpoint(id))
+                .then(() => {
+                  setRowActionById((prev) => {
+                    const next = { ...prev };
+                    delete next[id];
+                    return next;
+                  });
+                })
+                .catch((err) => {
+                  setRowActionById((prev) => ({
+                    ...prev,
+                    [id]: {
+                      pending: null,
+                      error: formatBridgeError(err),
+                      failedAction: 'toggle',
+                    },
+                  }));
+                });
+            }}
             onEditEndpoint={(ep) => {
               setEditingEndpoint(ep);
               setAddOpen(true);
             }}
             onProbeEndpoint={(ep) => void handleProbe(ep)}
-            onDeleteEndpoint={onDeleteEndpoint}
+            onDeleteEndpoint={
+              onDeleteEndpoint
+                ? async (id) => {
+                    setRowActionById((prev) => ({
+                      ...prev,
+                      [id]: { pending: 'delete' },
+                    }));
+                    try {
+                      await onDeleteEndpoint(id);
+                      setRowActionById((prev) => {
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                      });
+                    } catch (err) {
+                      setRowActionById((prev) => ({
+                        ...prev,
+                        [id]: {
+                          pending: null,
+                          error: formatBridgeError(err),
+                          failedAction: 'delete',
+                        },
+                      }));
+                    }
+                  }
+                : undefined
+            }
+            onDismissRowError={(id) =>
+              setRowActionById((prev) => {
+                const next = { ...prev };
+                delete next[id];
+                return next;
+              })
+            }
             onContextMenuEndpoint={handleContextMenu}
             onResetFilters={() => {
               setFilter('all');

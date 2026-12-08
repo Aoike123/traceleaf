@@ -35,14 +35,15 @@ export interface AssistantPaneProps {
     focus?: VideoFocusSelection | null,
     focusMode?: AssistantFocusMode,
   ) => Promise<boolean> | void;
-  onSteerTurn?: (text: string) => Promise<{ ok: boolean; error?: string }>;
+  onSteerTurn?: (text: string, pinnedThreadId?: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelTurn?: () => Promise<void>;
   onForkThread?: (fromNodeId: string, title?: string) => Promise<void> | void;
-  onApprovePhaseGate?: (nextPhase: string) => Promise<void> | void;
+  onApprovePhaseGate?: (nextPhase: string) => Promise<{ ok: boolean; error?: string } | void> | void;
   onClearFocus?: () => void;
   onSuggestion: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onRetryQueueHead?: () => void;
+  onDispatchQueueHead?: () => void;
   onClearMessages: () => void;
   onOpenEngines?: () => void;
 }
@@ -65,11 +66,14 @@ export function AssistantPane({
   onSuggestion,
   onRemoveQueue,
   onRetryQueueHead,
+  onDispatchQueueHead,
   onClearMessages,
   onOpenEngines,
 }: AssistantPaneProps) {
   const wb = useOptionalWorkbench();
   const [excludeFocus, setExcludeFocus] = useState(false);
+  const [phaseGateBusy, setPhaseGateBusy] = useState(false);
+  const [phaseGateError, setPhaseGateError] = useState('');
   const [openByMsg, setOpenByMsg] = useState<Record<string, boolean>>({});
   const [tailChunksByMsg, setTailChunksByMsg] = useState<Record<string, number>>({});
   const scrollAnchorRef = useRef<{
@@ -226,12 +230,34 @@ export function AssistantPane({
               <button
                 type="button"
                 className="btn-inst is-compact"
-                onClick={() => void onApprovePhaseGate(nextGate)}
+                disabled={phaseGateBusy}
+                onClick={() => {
+                  if (phaseGateBusy) return;
+                  setPhaseGateBusy(true);
+                  setPhaseGateError('');
+                  void Promise.resolve(onApprovePhaseGate(nextGate))
+                    .then((res) => {
+                      if (res && typeof res === 'object' && res.ok === false) {
+                        setPhaseGateError(res.error || '当前阶段审批门禁尚未就绪');
+                      }
+                    })
+                    .catch((err) => {
+                      setPhaseGateError(err instanceof Error ? err.message : String(err));
+                    })
+                    .finally(() => {
+                      setPhaseGateBusy(false);
+                    });
+                }}
               >
-                进入 {humanizePhase(nextGate)}
+                {phaseGateBusy ? '审批确认中…' : `进入 ${humanizePhase(nextGate)}`}
               </button>
             )}
           </div>
+          {phaseGateError && (
+            <div role="alert" className="error-banner" style={{ marginBottom: 6, fontSize: 11 }}>
+              <span>{phaseGateError}</span>
+            </div>
+          )}
           <div className="assistant-phase-list">
             {workflow.steps.map((step) => (
               <span
@@ -398,17 +424,23 @@ export function AssistantPane({
           effort={wb?.effort ?? 'high'}
           modelOptions={wb?.availableModels}
           effortOptions={wb?.effortOptions}
-          onSend={async (text) => {
+          sendIntent={isThreadRunning && onSteerTurn ? 'steer' : 'send'}
+          onSend={(() => {
             if (isThreadRunning && onSteerTurn) {
-              return onSteerTurn(text);
+              const pinnedThreadId = activeThread?.id;
+              return (text: string) => onSteerTurn(text, pinnedThreadId);
             }
-            const focusMode: AssistantFocusMode = excludeFocus ? 'explicitNone' : 'inherit';
-            const ok = await onSend(text, excludeFocus ? null : selection, focusMode);
-            return ok !== false;
-          }}
+            const pinnedFocus = excludeFocus ? null : selection;
+            const pinnedFocusMode: AssistantFocusMode = excludeFocus ? 'explicitNone' : 'inherit';
+            return async (text: string) => {
+              const ok = await onSend(text, pinnedFocus, pinnedFocusMode);
+              return ok !== false;
+            };
+          })()}
           onAddQueue={onSuggestion}
           onRemoveQueue={onRemoveQueue}
           onRetryQueueHead={onRetryQueueHead}
+          onDispatchQueueHead={onDispatchQueueHead}
           onChangeModel={(val) => wb?.setModel(val)}
           onChangeEffort={(val) => wb?.setEffort(val)}
         />

@@ -32,10 +32,11 @@ export interface CodeLaunchBarProps {
   modelOptions: string[];
   effortOptions: string[];
   onSend: (text: string) => Promise<boolean>;
-  onSteerTurn?: (text: string) => Promise<{ ok: boolean; error?: string }>;
+  onSteerTurn?: (text: string, pinnedThreadId?: string) => Promise<{ ok: boolean; error?: string }>;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onRetryQueueHead?: () => void;
+  onDispatchQueueHead?: () => void;
   onChangeModel: (v: string) => void;
   onChangeEffort: (v: string) => void;
   browserTrigger: ReactNode;
@@ -67,6 +68,7 @@ export function CodeLaunchBar({
   onAddQueue,
   onRemoveQueue,
   onRetryQueueHead,
+  onDispatchQueueHead,
   onChangeModel,
   onChangeEffort,
   browserTrigger,
@@ -157,16 +159,25 @@ export function CodeLaunchBar({
           effort={effort}
           modelOptions={modelOptions}
           effortOptions={effortOptions}
-          onSend={
+          sendIntent={
             mode === 'method'
-              ? onLaunch
+              ? 'method'
               : activeThread?.status === 'running' && onSteerTurn
-                ? (text) => onSteerTurn(text)
-                : onSend
+                ? 'steer'
+                : 'send'
           }
+          onSend={(() => {
+            if (mode === 'method') return onLaunch;
+            if (activeThread?.status === 'running' && onSteerTurn) {
+              const pinnedThreadId = activeThread.id;
+              return (text: string) => onSteerTurn(text, pinnedThreadId);
+            }
+            return onSend;
+          })()}
           onAddQueue={onAddQueue}
           onRemoveQueue={onRemoveQueue}
           onRetryQueueHead={onRetryQueueHead}
+          onDispatchQueueHead={onDispatchQueueHead}
           onChangeModel={onChangeModel}
           onChangeEffort={onChangeEffort}
           browserTrigger={browserTrigger}

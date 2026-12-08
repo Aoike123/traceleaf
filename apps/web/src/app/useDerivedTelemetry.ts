@@ -297,11 +297,8 @@ export function useDerivedTelemetry({
     videoProjects[0] ??
     EMPTY_VIDEO_PROJECT;
   const codeWorkspaceId = useMemo(
-    () =>
-      activeCodeWorkspaceId ??
-      tauriWorkspaces.find((ws) => ws.studio_id === 'code')?.id ??
-      'ws_code_meridian',
-    [activeCodeWorkspaceId, tauriWorkspaces],
+    () => activeCodeWorkspaceId ?? '',
+    [activeCodeWorkspaceId],
   );
   const activeVideoThread = useMemo(() => {
     const workspaceId = activeVideoProject.workspaceId;
@@ -333,6 +330,7 @@ export function useDerivedTelemetry({
         isolationRef: worktree,
         employeeId: activeEmployeeId,
         roleId: activeEmployeeRoleId,
+        strictWorkspace: Boolean(activeCodeWorkspaceId),
         employees,
       }) ?? null
     );

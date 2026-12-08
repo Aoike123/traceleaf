@@ -447,6 +447,11 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
                   {ws.casConflict.localSummary} ｜ {ws.casConflict.serverSummary}
                 </small>
               )}
+              {ws.casConflict.reloadError && (
+                <small style={{ color: 'var(--vw-err)' }}>
+                  重载失败（本地暂存已保留）：{ws.casConflict.reloadError}
+                </small>
+              )}
             </div>
             <div className="action-row" style={{ flex: 'none' }}>
               <button

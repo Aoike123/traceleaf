@@ -951,6 +951,71 @@ export interface ResolvedCascadeResult<
   substitutedFrom: string | null;
 }
 
+export interface RankedMethodComboBinding<
+  THub extends Pick<ComboHubRecord, 'id' | 'primary_track' | 'step_assignments' | 'param_priority'> = ComboHubRecord,
+> {
+  binding: MethodComboBinding;
+  hub: THub | null;
+  rank: number;
+  missing: boolean;
+}
+
+export function rankMethodComboBindings<
+  THub extends Pick<ComboHubRecord, 'id' | 'primary_track' | 'step_assignments' | 'param_priority'> = ComboHubRecord,
+>(
+  bindings: readonly MethodComboBinding[],
+  methodId: string,
+  comboHubs: readonly THub[] = [],
+): RankedMethodComboBinding<THub>[] {
+  const hubById = new Map(comboHubs.map((h) => [h.id, h]));
+  return [...bindings]
+    .filter((b) => b.method_id === methodId)
+    .sort(
+      (a, b) =>
+        Number(b.is_recommended) - Number(a.is_recommended) ||
+        a.sort_order - b.sort_order ||
+        a.combo_hub_id.localeCompare(b.combo_hub_id),
+    )
+    .map((binding, idx) => {
+      const hub = hubById.get(binding.combo_hub_id) ?? null;
+      return {
+        binding,
+        hub,
+        rank: idx + 1,
+        missing: comboHubs.length > 0 && hub === null,
+      };
+    });
+}
+
+export function resolveMethodComboBindingFallback<
+  THub extends Pick<ComboHubRecord, 'id' | 'primary_track' | 'step_assignments' | 'param_priority'> = ComboHubRecord,
+>(
+  bindings: readonly MethodComboBinding[],
+  methodId: string,
+  comboHubs: readonly THub[],
+): {
+  ranked: RankedMethodComboBinding<THub>[];
+  selected: RankedMethodComboBinding<THub> | null;
+  skippedMissingHubIds: string[];
+  fallbackReason: string | null;
+} {
+  const ranked = rankMethodComboBindings(bindings, methodId, comboHubs);
+  const skippedMissingHubIds: string[] = [];
+  let selected: RankedMethodComboBinding<THub> | null = null;
+  for (const item of ranked) {
+    if (item.hub) {
+      selected = item;
+      break;
+    }
+    skippedMissingHubIds.push(item.binding.combo_hub_id);
+  }
+  const fallbackReason =
+    selected && skippedMissingHubIds.length > 0
+      ? `原推荐组合（${skippedMissingHubIds.join('、')}）已不存在，已按顺位回退至 #${selected.rank}`
+      : null;
+  return { ranked, selected, skippedMissingHubIds, fallbackReason };
+}
+
 export function resolveConfigCascade<
   THub extends Pick<
     ComboHubRecord,
@@ -968,24 +1033,19 @@ export function resolveConfigCascade<
     nonEmptyTrimmed(params.employee?.method_id) ??
     nonEmptyTrimmed(params.projectMethodId) ??
     nonEmptyTrimmed(params.methodId);
-  const methodBinding = effectiveMethodId
-    ? [...(params.methodComboBindings ?? [])]
-        .filter((b) => b.method_id === effectiveMethodId)
-        .sort(
-          (a, b) =>
-            Number(b.is_recommended) - Number(a.is_recommended) ||
-            a.sort_order - b.sort_order ||
-            a.combo_hub_id.localeCompare(b.combo_hub_id),
-        )[0]
-    : undefined;
+  const rankedMethodBindings = effectiveMethodId
+    ? rankMethodComboBindings(params.methodComboBindings ?? [], effectiveMethodId, params.comboHubs)
+    : [];
 
   const hubCandidates: Array<[ResolvedConfigContext['combo_hub_source'], string]> = [];
   const threadHubId = nonEmptyTrimmed(params.thread?.combo_hub_id);
   const employeeHubId = nonEmptyTrimmed(params.employee?.combo_hub_id);
-  const methodHubId = nonEmptyTrimmed(methodBinding?.combo_hub_id);
   if (threadHubId) hubCandidates.push(['thread', threadHubId]);
   if (employeeHubId) hubCandidates.push(['employee', employeeHubId]);
-  if (methodHubId) hubCandidates.push(['method', methodHubId]);
+  for (const entry of rankedMethodBindings) {
+    const cid = nonEmptyTrimmed(entry.binding.combo_hub_id);
+    if (cid) hubCandidates.push(['method', cid]);
+  }
 
   let activeHub: THub | null = null;
   let comboHubSource: ResolvedConfigContext['combo_hub_source'] = 'global';

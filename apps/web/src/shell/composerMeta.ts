@@ -234,3 +234,44 @@ export function deriveComposerPillMeta(params: {
     },
   };
 }
+
+export type ComposerSendIntent = 'send' | 'steer' | 'method';
+
+export interface PinnedSendFailure<TResult = unknown> {
+  text: string;
+  intent: ComposerSendIntent;
+  threadId?: string | null;
+  workspaceId?: string | null;
+  employeeId?: string | null;
+  run: (text: string) => TResult | Promise<TResult>;
+}
+
+export function resolveRetryDispatch<TResult>(
+  failedRetry: PinnedSendFailure<TResult> | null,
+  fallbackText: string,
+  fallbackIntent: ComposerSendIntent,
+  fallbackRun: (text: string) => TResult | Promise<TResult>,
+): {
+  text: string;
+  intent: ComposerSendIntent;
+  threadId?: string | null;
+  workspaceId?: string | null;
+  employeeId?: string | null;
+  run: (text: string) => TResult | Promise<TResult>;
+} {
+  if (failedRetry) {
+    return {
+      text: failedRetry.text,
+      intent: failedRetry.intent,
+      threadId: failedRetry.threadId,
+      workspaceId: failedRetry.workspaceId,
+      employeeId: failedRetry.employeeId,
+      run: failedRetry.run,
+    };
+  }
+  return {
+    text: fallbackText,
+    intent: fallbackIntent,
+    run: fallbackRun,
+  };
+}

@@ -2,22 +2,52 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ackQueueHeadDispatch,
+  approveVideoPhaseGateAction,
   dispatchStudioTurnAction,
   enqueueThreadQueueItem,
   failQueueHeadDispatch,
+  findMatchingPhaseGateAttention,
   getNextAutoDispatchItem,
   markQueueHeadDispatching,
   migrateThreadQueueScope,
   resolveAssistantFocus,
+  resolveAtomicJumpBinding,
+  selectScopedThread,
   steerTurnAction,
   type TurnQueueMap,
 } from '../src/app/hooks/threadStreamingReducer.ts';
+import { createThreadMessagesStore } from '../src/app/contexts/threadMessagesStore.ts';
 import type { ThreadRecord } from '../src/contracts/os.ts';
 import type { VideoCanvasDocument, VideoFocusSelection } from '../src/contracts/video-studio.ts';
 import {
   buildAmbiguousResolutionPayload,
   filterScopedPendingAttentions,
+  mapAttentionToApprovalCards,
 } from '../src/lib/bridge/attention-cards.ts';
+import {
+  configurePreviewSimulation,
+  createThread,
+  resetPreviewSimulation,
+  resolveEffectiveBridgeInfo,
+  sendTurn,
+} from '../src/lib/bridge/core.ts';
+import { getQuickJumpShortcutLabel, t } from '../src/lib/i18n.ts';
+import { resolveRetryDispatch } from '../src/shell/composerMeta.ts';
+import {
+  createEmptyTrashSnapshot,
+  executeLockedBatchTrashDelete,
+} from '../src/stages/assets/assetTrashBatch.ts';
+import {
+  pushCompositionHistory,
+  redoCompositionHistory,
+  undoCompositionHistory,
+  type CompositionHistoryMap,
+} from '../src/studios/video/director/timelineHistory.ts';
+import {
+  configurePreviewVideoPort,
+  ExternalSeedVideoAdapter,
+  resetPreviewVideoPort,
+} from '../src/studios/video/ports/previewVideoPort.ts';
 import {
   canvasDocumentReducer,
   INITIAL_CANVAS_STATE,
@@ -484,4 +514,586 @@ test('ambiguous_alert workspace/thread isolation, unified resolution payload, an
   state = canvasDocumentReducer(state, { type: 'REDO' });
   assert.equal(state.doc?.nodes.length, 1);
   assert.equal(state.persistSeq, 3);
+});
+
+test('Atomic jump binding to a branch with no existing thread enters pending-new-thread state and never falls back to another branch', () => {
+  const existingThread: ThreadRecord = {
+    id: 'thr_main',
+    workspace_id: 'ws_code_1',
+    studio_id: 'code',
+    parent_thread_id: null,
+    role_id: 'rust_architect',
+    employee_id: 'emp_code_1',
+    title: 'Main Branch Thread',
+    active_leaf_id: null,
+    track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
+    ext_session_id: null,
+    status: 'idle',
+    isolation_ref: 'wt-main',
+    archived: false,
+    created_at_ms: 90,
+    updated_at_ms: 100,
+  };
+  const bound = resolveAtomicJumpBinding({
+    target: {
+      studioId: 'code',
+      workspaceId: 'ws_code_1',
+      worktreeId: 'wt-feature-new',
+    },
+    employees: [],
+    activeEmployee: null,
+    codeProjects: [
+      {
+        id: 'pg_1',
+        workspaceId: 'ws_code_1',
+        label: 'Meridian',
+        count: 2,
+        defaultExpanded: true,
+        rootPath: '/repo',
+        worktrees: [
+          { id: 'wt-main', label: 'main', space: 'code', status: 'idle', stat: '', branch: 'main' },
+          { id: 'wt-feature-new', label: 'feature-new', space: 'code', status: 'idle', stat: '', branch: 'feature/new' },
+        ],
+      },
+    ],
+    videoProjects: [],
+    threads: [existingThread],
+  });
+
+  assert.equal(bound.worktreeId, 'wt-feature-new');
+  assert.equal(bound.workspaceId, 'ws_code_1');
+  assert.equal(bound.threadId, null);
+
+  assert.equal(
+    selectScopedThread([existingThread], {
+      studioId: 'code',
+      workspaceId: 'ws_code_1',
+      preferredThreadId: 'thr_main',
+      isolationRef: 'wt-feature-new',
+      strictWorkspace: true,
+    }),
+    null,
+  );
+});
+
+test('Background queue pins target identity at enqueue time and retry preserves steer intent even after turn completes', async () => {
+  let queues: TurnQueueMap = {};
+  queues = enqueueThreadQueueItem(queues, 'thr_bg', 'follow up bg', 'q_bg', {
+    threadId: 'thr_bg',
+    workspaceId: 'ws_code_bg',
+    employeeId: 'emp_bg',
+    studioId: 'code',
+    roleId: 'rust_architect',
+    isolationRef: 'wt-bg',
+  });
+  const queued = queues.thr_bg?.[0];
+  assert.equal(queued?.threadId, 'thr_bg');
+  assert.equal(queued?.workspaceId, 'ws_code_bg');
+  assert.equal(queued?.employeeId, 'emp_bg');
+  assert.equal(queued?.isolationRef, 'wt-bg');
+
+  let preservedActiveEmp = 'emp_fg';
+  const dispatches: string[] = [];
+  const bgThreads: ThreadRecord[] = [
+    {
+      id: 'thr_bg',
+      workspace_id: 'ws_code_bg',
+      studio_id: 'code',
+      parent_thread_id: null,
+      role_id: 'rust_architect',
+      employee_id: 'emp_bg',
+      title: 'BG Thread',
+      active_leaf_id: null,
+      track: { track: 'adaptive', pool_chain: ['p1'], model: null, reasoning_effort: null },
+      ext_session_id: null,
+      status: 'idle',
+      isolation_ref: 'wt-bg',
+      archived: false,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    },
+  ];
+  const ok = await withMockTauriInvoke(
+    async (cmd, args) => {
+      if (cmd === 'send_turn') {
+        const input = args?.input as { text?: string } | undefined;
+        const tid = String(args?.threadId ?? args?.thread_id ?? '');
+        dispatches.push(`${tid}:${input?.text ?? ''}`);
+        return {
+          thread_id: tid,
+          turn_id: 'turn_bg_1',
+          user_node_id: 'node_bg_1',
+          turn_seq: 1,
+          event: {
+            type: 'turn_started',
+            thread_id: tid,
+            turn_id: 'turn_bg_1',
+            parent_node_id: null,
+            track: bgThreads[0]!.track,
+          },
+        };
+      }
+      return {};
+    },
+    () =>
+      dispatchStudioTurnAction(
+        {
+          bridge: { kernelConnected: true, mode: 'tauri' },
+          activeEmployee: {
+            id: 'emp_fg',
+            department_id: 'dept_1',
+            name: 'Foreground Emp',
+            persona_prompt: '',
+            avatar_kind: 'orb',
+            role_id: 'rust_architect',
+            method_id: null,
+            combo_hub_id: null,
+            model_hub: { primary_track: null, step_assignments: [], param_priority: 'role', usage_priority: { mode: 'matrix' } },
+            workspace_id: 'ws_code_fg',
+            view_kind: 'code',
+            status: 'idle',
+            sort_order: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+          employees: [
+            {
+              id: 'emp_bg',
+              department_id: 'dept_1',
+              name: 'Background Emp',
+              persona_prompt: '',
+              avatar_kind: 'orb',
+              role_id: 'rust_architect',
+              method_id: null,
+              combo_hub_id: null,
+              model_hub: { primary_track: null, step_assignments: [], param_priority: 'role', usage_priority: { mode: 'matrix' } },
+              workspace_id: 'ws_code_bg',
+              view_kind: 'code',
+              status: 'idle',
+              sort_order: 1,
+              created_at_ms: 1,
+              updated_at_ms: 1,
+            },
+          ],
+          endpoints: [],
+          roleRoutes: [],
+          comboHubs: [],
+          methodComboBindings: [],
+          projectMethodId: null,
+          preferredTrackMode: null,
+          pendingComboHubId: null,
+          pendingUsagePriority: null,
+          model: 'gpt-4o',
+          effort: 'high',
+          worktree: 'wt-fg',
+          activeVideoProjectId: 'p1',
+          threads: bgThreads,
+          threadNodes: [],
+          tauriWorkspaces: [
+            {
+              id: 'ws_code_bg',
+              studio_id: 'code',
+              root_path: '/repo/bg',
+              display_name: 'BG',
+              fingerprint: null,
+              created_at_ms: 1,
+              last_opened_ms: 1,
+            },
+          ],
+          tauriThreadsRef: { current: bgThreads },
+          activeThreadIdRef: { current: 'thr_fg' },
+          activeVideoProjectIdRef: { current: 'p1' },
+          setActiveThreadId: (v) => {
+            if (typeof v === 'string') preservedActiveEmp = `changed:${v}`;
+          },
+          setThreads: () => {},
+          setThreadNodes: () => {},
+          setMessagesByThread: () => {},
+          setTauriThreads: () => {},
+          setTauriTelemetry: () => {},
+          pushMessage: () => {},
+        },
+        {
+          target: 'code',
+          studioId: 'code',
+          roleId: 'rust_architect',
+          title: 'BG',
+          text: 'queued cmd',
+          focusJson: { source: 'turn_queue' },
+          preferredThreadId: 'thr_bg',
+          workspaceId: 'ws_code_bg',
+          pinnedEmployeeId: 'emp_bg',
+          preserveForeground: true,
+        },
+      ),
+  );
+  assert.equal(ok, true);
+  assert.deepEqual(dispatches, ['thr_bg:queued cmd']);
+  assert.equal(preservedActiveEmp, 'emp_fg');
+
+  // Retry dispatch preserves original steer intent & runner even when fallback changes to idle send
+  const originalSteer = async (msg: string) => ({ ok: true, mode: 'steer', msg });
+  const idleSend = async (msg: string) => ({ ok: true, mode: 'send', msg });
+  const retryTarget = resolveRetryDispatch(
+    {
+      text: 'steer mid-turn',
+      intent: 'steer',
+      threadId: 'thr_1',
+      run: originalSteer,
+    },
+    'edited draft',
+    'send',
+    idleSend,
+  );
+  assert.equal(retryTarget.intent, 'steer');
+  assert.equal(retryTarget.text, 'steer mid-turn');
+  assert.deepEqual(await retryTarget.run(retryTarget.text), {
+    ok: true,
+    mode: 'steer',
+    msg: 'steer mid-turn',
+  });
+});
+
+test('Director Assistant attentionId gate awaits IPC approval before advancing phase and keeps phase on failure or missing gate', async () => {
+  const workflow = {
+    workspace_id: 'ws_vid_1',
+    studio_id: 'video' as const,
+    method_id: 'm_video',
+    active_phase: 'script',
+    high_water_phase: 'script',
+    ready_turn_seq: 1,
+    current_turn_seq: 1,
+    steps: [
+      { id: 's1', title: 'Script', phase: 'script', status: 'done' as const },
+      { id: 's2', title: 'Storyboard', phase: 'storyboard', status: 'pending' as const },
+    ],
+    gates: [{ phase: 'storyboard', required_packs: [], human_confirm: true }],
+  };
+
+  // Missing pending gate blocks phase advance
+  let currentPhase = workflow.active_phase;
+  const missingResult = await approveVideoPhaseGateAction({
+    nextPhase: 'storyboard',
+    workspaceId: 'ws_vid_1',
+    threadId: 'thr_vid_1',
+    workflow,
+    pendingItems: [],
+    resolvedApprovals: {},
+    handleResolveApproval: async () => ({ ok: true }),
+    setVideoWorkflow: (updater) => {
+      const next = typeof updater === 'function' ? updater(workflow) : updater;
+      if (next) currentPhase = next.active_phase;
+    },
+    pushMessage: () => {},
+  });
+  assert.equal(missingResult.ok, false);
+  assert.equal(currentPhase, 'script');
+
+  // Exact match by (workspaceId, threadId, phase, status === 'pending')
+  const matchingGate = findMatchingPhaseGateAttention({
+    pendingItems: [
+      {
+        id: 'att_wrong_ws',
+        studio_id: 'video',
+        workspace_id: 'ws_other',
+        thread_id: 'thr_vid_1',
+        kind: 'phase_gate',
+        priority: 10,
+        summary: 'Wrong ws',
+        payload_json: { to_phase: 'storyboard' },
+        status: 'pending',
+        created_at_ms: 1,
+      },
+      {
+        id: 'att_exact',
+        studio_id: 'video',
+        workspace_id: 'ws_vid_1',
+        thread_id: 'thr_vid_1',
+        kind: 'phase_gate',
+        priority: 10,
+        summary: 'Enter storyboard',
+        payload_json: { to_phase: 'storyboard' },
+        status: 'pending',
+        created_at_ms: 2,
+      },
+    ],
+    resolvedApprovals: {},
+    workspaceId: 'ws_vid_1',
+    threadId: 'thr_vid_1',
+    nextPhase: 'storyboard',
+  });
+  assert.equal(matchingGate?.id, 'att_exact');
+
+  // IPC rejection keeps original phase
+  const failResult = await approveVideoPhaseGateAction({
+    nextPhase: 'storyboard',
+    workspaceId: 'ws_vid_1',
+    threadId: 'thr_vid_1',
+    workflow,
+    pendingItems: matchingGate ? [matchingGate] : [],
+    resolvedApprovals: {},
+    handleResolveApproval: async () => ({ ok: false, error: 'IPC timeout' }),
+    setVideoWorkflow: (updater) => {
+      const next = typeof updater === 'function' ? updater(workflow) : updater;
+      if (next) currentPhase = next.active_phase;
+    },
+    pushMessage: () => {},
+  });
+  assert.equal(failResult.ok, false);
+  assert.equal(currentPhase, 'script');
+
+  // IPC approval advances phase and passes exact attentionId
+  let submittedAttentionId = '';
+  const passResult = await approveVideoPhaseGateAction({
+    nextPhase: 'storyboard',
+    workspaceId: 'ws_vid_1',
+    threadId: 'thr_vid_1',
+    workflow,
+    pendingItems: matchingGate ? [matchingGate] : [],
+    resolvedApprovals: {},
+    handleResolveApproval: async (id) => {
+      submittedAttentionId = id;
+      return { ok: true };
+    },
+    setVideoWorkflow: (updater) => {
+      const next = typeof updater === 'function' ? updater(workflow) : updater;
+      if (next) currentPhase = next.active_phase;
+    },
+    pushMessage: () => {},
+  });
+  assert.equal(passResult.ok, true);
+  assert.equal(submittedAttentionId, 'att_exact');
+  assert.equal(currentPhase, 'storyboard');
+});
+
+test('Lossless document reload retains pending draft and CAS hash on read failure and enforces preview CAS checks', async () => {
+  const saves: WorkspaceSaves = {
+    canvas: {
+      pending: {
+        doc: {
+          version: 1,
+          projectId: 'p1',
+          title: 'Local Unsaved Draft',
+          rootComposition: 'main.composition.json',
+          viewport: { x: 0, y: 0, k: 1 },
+          nodes: [],
+          edges: [],
+          groups: [],
+          comments: [],
+          references: [],
+          productSources: {},
+          updatedAt: '2026-12-07T00:00:00Z',
+        },
+        write: async () => ({ hash: 'h_new' }),
+      },
+      hash: 'h_canvas_orig',
+    },
+    compositions: new Map(),
+  };
+
+  await assert.rejects(
+    () =>
+      reloadSingleConflictedSlot({
+        conflict: { target: 'canvas' },
+        saves,
+        port: {
+          readCanvas: async () => {
+            throw new Error('disk read timeout');
+          },
+          readCanvasWithHash: async () => {
+            throw new Error('disk read timeout');
+          },
+          readComposition: async () => {
+            throw new Error('not called');
+          },
+        },
+        ctx: { studio_id: 'video', workspace_id: 'ws_v1', root_path: '', thread_id: '', role_id: 'reader' },
+      }),
+    /disk read timeout/,
+  );
+
+  // Pending draft and hash MUST remain intact after failed reload
+  assert.equal(saves.canvas.pending?.doc.title, 'Local Unsaved Draft');
+  assert.equal(saves.canvas.hash, 'h_canvas_orig');
+
+  // Preview adapter CAS conflict rejection
+  resetPreviewVideoPort();
+  const adapter = new ExternalSeedVideoAdapter();
+  const ctx = {
+    studio_id: 'video' as const,
+    workspace_id: 'ws_vid_spring',
+    root_path: '/tmp/spring',
+    thread_id: 'thr_1',
+    role_id: 'video_director',
+  };
+  const { doc: initialCanvas, hash: initialHash } = await adapter.readCanvasWithHash(ctx);
+  assert.ok(initialHash);
+  await assert.rejects(
+    () => adapter.saveCanvas(ctx, { ...initialCanvas, title: 'Stale' }, 'wrong_hash'),
+    /CAS conflict/,
+  );
+
+  configurePreviewVideoPort({ rejectOps: { readCanvas: 'simulated read failure' } });
+  await assert.rejects(() => adapter.readCanvasWithHash(ctx), /simulated read failure/);
+  resetPreviewVideoPort();
+});
+
+test('Timeline undo/redo stack isolates per composition across delete, trim, and move', () => {
+  const baseA = createEmptyComposition('a.composition.json');
+  baseA.tracks = [{ id: 't1', label: 'V1', kind: 'video', order: 1 }];
+  baseA.layers = [
+    { id: 'l1', trackId: 't1', name: 'Clip 1', source: 'clip1.mp4', time: { start: 0, duration: 4 } },
+    { id: 'l2', trackId: 't1', name: 'Clip 2', source: 'clip2.mp4', time: { start: 4, duration: 3 } },
+  ];
+  const movedA = {
+    ...baseA,
+    layers: baseA.layers.map((l) => (l.id === 'l1' ? { ...l, time: { start: 2, duration: 4 } } : l)),
+  };
+  const trimmedA = {
+    ...movedA,
+    layers: movedA.layers.map((l) => (l.id === 'l1' ? { ...l, time: { start: 2, duration: 2.5 } } : l)),
+  };
+  const deletedA = {
+    ...trimmedA,
+    layers: trimmedA.layers.filter((l) => l.id !== 'l2'),
+  };
+
+  let history: CompositionHistoryMap = {};
+  history = pushCompositionHistory(history, 'a.composition.json', baseA, movedA);
+  history = pushCompositionHistory(history, 'a.composition.json', movedA, trimmedA);
+  history = pushCompositionHistory(history, 'a.composition.json', trimmedA, deletedA);
+
+  let currentA = deletedA;
+  const u1 = undoCompositionHistory(history, 'a.composition.json', currentA);
+  history = u1.map;
+  currentA = u1.nextDoc!;
+  assert.equal(currentA.layers.length, 2);
+
+  const u2 = undoCompositionHistory(history, 'a.composition.json', currentA);
+  history = u2.map;
+  currentA = u2.nextDoc!;
+  assert.equal(currentA.layers[0]?.time.duration, 4);
+
+  const r1 = redoCompositionHistory(history, 'a.composition.json', currentA);
+  history = r1.map;
+  currentA = r1.nextDoc!;
+  assert.equal(currentA.layers[0]?.time.duration, 2.5);
+});
+
+test('Asset Hub locked batch empty-trash snapshots ids/count and retains only failed items on partial failure', async () => {
+  const snapshot = createEmptyTrashSnapshot([
+    { id: 'asset_1', title: 'Shot 1' },
+    { id: 'asset_2', title: 'Shot 2' },
+    { id: 'asset_3', title: 'Shot 3' },
+  ]);
+  assert.equal(snapshot.count, 3);
+  assert.deepEqual(snapshot.ids, ['asset_1', 'asset_2', 'asset_3']);
+
+  const outcome = await executeLockedBatchTrashDelete(snapshot, async (id) => {
+    if (id === 'asset_2') throw new Error('disk locked');
+  });
+
+  assert.deepEqual(outcome.succeededIds, ['asset_1', 'asset_3']);
+  assert.equal(outcome.failed.length, 1);
+  assert.equal(outcome.failed[0]?.id, 'asset_2');
+  assert.equal(outcome.remainingSnapshot?.count, 1);
+  assert.deepEqual(outcome.remainingSnapshot?.ids, ['asset_2']);
+  assert.match(outcome.summaryMessage, /Shot 2/);
+});
+
+test('Unverified ambiguous alerts stay in global drawer with Unverified Source badge, while ThreadMessagesContext isolates subscriptions per threadId', async () => {
+  const unverifiedItem = {
+    id: 'att_unverified',
+    studio_id: 'video',
+    workspace_id: '',
+    thread_id: null,
+    kind: 'ambiguous_alert' as const,
+    priority: 100,
+    summary: 'Orphaned media generation timeout',
+    payload_json: { job_id: 'job_orphan_9', method_id: 'method_v1', version: 2 },
+    status: 'pending' as const,
+    created_at_ms: 100,
+  };
+  const scoped = filterScopedPendingAttentions({
+    pendingItems: [unverifiedItem],
+    resolvedApprovals: {},
+    studioId: 'video',
+    workspaceId: 'ws_vid_1',
+    threadId: 'thr_1',
+  });
+  assert.equal(scoped.length, 0);
+
+  const cards = mapAttentionToApprovalCards([unverifiedItem], 5000);
+  assert.equal(cards[0]?.unverifiedSource, true);
+  assert.equal(cards[0]?.department, '来源未核实');
+  assert.equal(cards[0]?.spaceLabel, undefined);
+  assert.equal(cards[0]?.mediaJobId, 'job_orphan_9');
+  assert.equal(cards[0]?.methodId, 'method_v1');
+
+  // Preview state machine validation & handshake gating
+  assert.equal(resolveEffectiveBridgeInfo('tauri', 'connecting').kernelConnected, false);
+  assert.equal(resolveEffectiveBridgeInfo('tauri', 'error').kernelConnected, false);
+  assert.equal(resolveEffectiveBridgeInfo('tauri', 'connected').kernelConnected, true);
+
+  resetPreviewSimulation();
+  await assert.rejects(
+    () =>
+      sendTurn('thr_missing_in_preview', { text: 'hello' }),
+    /Thread .* does not exist/i,
+  );
+  const created = await createThread({
+    workspace_id: 'ws_sim',
+    studio_id: 'code',
+    role_id: 'rust_architect',
+    title: 'Sim Thread',
+    track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
+  });
+  configurePreviewSimulation({
+    failNextByCommand: {
+      send_turn: { message: 'simulated IPC reject' },
+    },
+  });
+  await assert.rejects(
+    () => sendTurn(created.thread_id, { text: 'hello' }),
+    /simulated IPC reject/,
+  );
+  resetPreviewSimulation();
+
+  // ThreadMessagesStore per-threadId subscription isolation
+  const msgStore = createThreadMessagesStore();
+  let callsA = 0;
+  let callsB = 0;
+  const unsubA = msgStore.subscribeThread('thr_a', () => {
+    callsA += 1;
+  });
+  const unsubB = msgStore.subscribeThread('thr_b', () => {
+    callsB += 1;
+  });
+
+  msgStore.setMap((prev) => ({
+    ...prev,
+    thr_a: [
+      {
+        id: 'm1',
+        nodeId: 'n1',
+        threadId: 'thr_a',
+        role: 'assistant',
+        text: 'streaming delta on A',
+        workedSteps: [],
+        streaming: true,
+        status: 'streaming',
+        createdAtMs: 1,
+      },
+    ],
+  }));
+  assert.equal(callsA, 1);
+  assert.equal(callsB, 0);
+  unsubA();
+  unsubB();
+
+  // Platform shortcut label & English locale consistency
+  assert.equal(getQuickJumpShortcutLabel('Win32'), 'Ctrl+K');
+  assert.equal(getQuickJumpShortcutLabel('Linux x86_64'), 'Ctrl+K');
+  assert.equal(getQuickJumpShortcutLabel('MacIntel'), '⌘K');
+  assert.equal(t('en', 'settings.secAppearance'), 'Appearance & Language');
 });

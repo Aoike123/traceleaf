@@ -36,9 +36,12 @@ import {
   deriveComposerPillMeta,
   formatCascadeSourceLabel,
   inferActiveTrackMode,
+  resolveRetryDispatch,
   type CascadeSourceKind,
   type ComposerPillMeta,
+  type ComposerSendIntent,
   type ComputedPopoverPosition,
+  type PinnedSendFailure,
   type PopoverAnchorRect,
 } from './composerMeta.ts';
 import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
@@ -46,6 +49,7 @@ import type {
   CliBackend,
   ExecutionBaseline,
   ExecutionTrack,
+  StudioId,
   UsagePriority,
 } from '../contracts/os.ts';
 import { formatBridgeError } from '../lib/bridge.ts';
@@ -68,6 +72,12 @@ export interface ComposerQueueItem {
   text: string;
   status?: 'queued' | 'dispatching' | 'failed';
   error?: string;
+  threadId?: string | null;
+  workspaceId?: string | null;
+  employeeId?: string | null;
+  studioId?: StudioId;
+  roleId?: string | null;
+  isolationRef?: string | null;
 }
 
 export type ComposerSendResult = void | boolean | { ok: boolean; error?: string };
@@ -81,6 +91,7 @@ export interface ComposerProps {
   modelOptions?: string[];
   effortOptions?: string[];
   onSend: (text: string) => ComposerSendResult | Promise<ComposerSendResult>;
+  sendIntent?: ComposerSendIntent;
   sendDisabled?: boolean;
   boundRouteLabel?: string;
   browserTrigger?: ReactNode;
@@ -90,6 +101,7 @@ export interface ComposerProps {
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onRetryQueueHead?: () => void;
+  onDispatchQueueHead?: () => void;
   onChangeModel: (value: string) => void;
   onChangeEffort: (value: string) => void;
 }
@@ -128,6 +140,7 @@ export function Composer({
   modelOptions: modelOptionsProp,
   effortOptions: effortOptionsProp,
   onSend,
+  sendIntent = 'send',
   sendDisabled,
   boundRouteLabel,
   browserTrigger,
@@ -137,6 +150,7 @@ export function Composer({
   onAddQueue,
   onRemoveQueue,
   onRetryQueueHead,
+  onDispatchQueueHead,
   onChangeModel,
   onChangeEffort,
 }: ComposerProps) {
@@ -156,6 +170,7 @@ export function Composer({
   const [persistEmployeeDefault, setPersistEmployeeDefault] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
+  const [failedRetry, setFailedRetry] = useState<PinnedSendFailure<ComposerSendResult> | null>(null);
   const [trackError, setTrackError] = useState('');
   const [popoverPos, setPopoverPos] = useState<ComputedPopoverPosition | null>(null);
   const inFlight = useRef(false);
@@ -357,6 +372,7 @@ export function Composer({
       setText('');
     }
     setSendError('');
+    setFailedRetry(null);
   }, [draftKey]);
 
   useEffect(() => {
@@ -375,14 +391,17 @@ export function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
   }, [text]);
 
-  const submit = async () => {
-    const trimmed = text.trim();
-    if (!trimmed || sendDisabled || inFlight.current) return;
+  const executeSend = async (
+    payloadText: string,
+    intent: ComposerSendIntent,
+    runner: (text: string) => ComposerSendResult | Promise<ComposerSendResult>,
+  ) => {
+    if (!payloadText || sendDisabled || inFlight.current) return;
     inFlight.current = true;
     setSending(true);
     setSendError('');
     try {
-      const result = await onSend(trimmed);
+      const result = await runner(payloadText);
       const ok = typeof result === 'object' && result !== null ? result.ok : result !== false;
       if (!ok) {
         const errorText =
@@ -390,15 +409,44 @@ export function Composer({
             ? result.error
             : '指令未能送达，草稿已保留';
         setSendError(errorText);
+        setFailedRetry({
+          text: payloadText,
+          intent,
+          threadId: thread?.id ?? null,
+          workspaceId: thread?.workspace_id ?? wb?.activeWorkspaceId ?? null,
+          employeeId: wb?.activeEmployee?.id ?? null,
+          run: runner,
+        });
       } else {
-        setText((draft) => (draft.trim() === trimmed ? '' : draft));
+        setFailedRetry(null);
+        setText((draft) => (draft.trim() === payloadText ? '' : draft));
       }
     } catch (error) {
       setSendError(error instanceof Error ? error.message : String(error));
+      setFailedRetry({
+        text: payloadText,
+        intent,
+        threadId: thread?.id ?? null,
+        workspaceId: thread?.workspace_id ?? wb?.activeWorkspaceId ?? null,
+        employeeId: wb?.activeEmployee?.id ?? null,
+        run: runner,
+      });
     } finally {
       inFlight.current = false;
       setSending(false);
     }
+  };
+
+  const submit = async () => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    await executeSend(trimmed, sendIntent, onSend);
+  };
+
+  const retryFailedSend = async () => {
+    const dispatch = resolveRetryDispatch(failedRetry, text.trim(), sendIntent, onSend);
+    if (!dispatch.text) return;
+    await executeSend(dispatch.text, dispatch.intent, dispatch.run);
   };
 
   const submitQueue = () => {
@@ -758,7 +806,13 @@ export function Composer({
               checked={persistEmployeeDefault}
               onChange={(e) => setPersistEmployeeDefault(e.target.checked)}
             />
-            <span>设为该员工默认</span>
+            <span>设为该员工默认（Employee Default）</span>
+            <span
+              className="composer-source-badge"
+              data-source={persistEmployeeDefault ? 'employee' : 'thread'}
+            >
+              {persistEmployeeDefault ? '员工默认' : '本会话'}
+            </span>
           </label>
 
           {trackError && (
@@ -1043,8 +1097,11 @@ export function Composer({
               <details className="composer-advanced-sec">
                 <summary className="composer-advanced-summary">
                   <ChevronIcon className="chev" size={10} />
-                  <span>高级设置 · 执行基线（{humanizeExecutionBaseline(wb.executionBaseline)}）</span>
+                  <span>全局执行基线（{humanizeExecutionBaseline(wb.executionBaseline)}）</span>
                 </summary>
+                <div className="dim" style={{ marginTop: 4, fontSize: 11 }}>
+                  作用域：全局（Global · 影响全部会话与员工）
+                </div>
                 <div className="seg-pills" style={{ marginTop: 6 }}>
                   {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
                     <button
@@ -1052,7 +1109,12 @@ export function Composer({
                       type="button"
                       className="btn-inst is-compact"
                       aria-pressed={wb.executionBaseline === modeId}
-                      onClick={() => wb.setExecutionBaseline(modeId)}
+                      onClick={() => {
+                        setTrackError('');
+                        void wb.updateExecutionBaseline(modeId).then((res) => {
+                          if (!res.ok && res.error) setTrackError(res.error);
+                        });
+                      }}
                     >
                       {humanizeExecutionBaseline(modeId)}
                     </button>
@@ -1061,7 +1123,9 @@ export function Composer({
               </details>
             ) : (
               <div className="composer-popover-sec" style={{ marginTop: 4 }}>
-                <span className="composer-popover-sec-label">执行基线</span>
+                <span className="composer-popover-sec-label">
+                  全局执行基线（Global · 影响全部会话）
+                </span>
                 <div className="seg-pills">
                   {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
                     <button
@@ -1069,7 +1133,12 @@ export function Composer({
                       type="button"
                       className="btn-inst is-compact"
                       aria-pressed={wb.executionBaseline === modeId}
-                      onClick={() => wb.setExecutionBaseline(modeId)}
+                      onClick={() => {
+                        setTrackError('');
+                        void wb.updateExecutionBaseline(modeId).then((res) => {
+                          if (!res.ok && res.error) setTrackError(res.error);
+                        });
+                      }}
                     >
                       {humanizeExecutionBaseline(modeId)}
                     </button>
@@ -1102,8 +1171,22 @@ export function Composer({
                 ? `队首发送失败（保留在队首，共 ${queue.length} 条）`
                 : queue[0]?.status === 'dispatching'
                   ? `正在派发队首待办（共 ${queue.length} 条）`
-                  : `顺序待办队列（当前轮结束后逐条发送，共 ${queue.length} 条）`}
+                  : thread?.status === 'running'
+                    ? `顺序待办队列（当前轮结束后逐条发送，共 ${queue.length} 条）`
+                    : `待执行队列已就绪（共 ${queue.length} 条，可立即派发）`}
             </span>
+            {queue[0]?.status !== 'failed' &&
+              queue[0]?.status !== 'dispatching' &&
+              thread?.status !== 'running' &&
+              onDispatchQueueHead && (
+                <button
+                  type="button"
+                  className="btn-inst is-compact"
+                  onClick={onDispatchQueueHead}
+                >
+                  立即派发
+                </button>
+              )}
           </div>
           {queue.map((item, idx) => (
             <div className="composer-queue-row" key={item.id}>
@@ -1188,10 +1271,25 @@ export function Composer({
         <div role="alert" className="composer-error-banner">
           <span className="ellipsis">{sendError}</span>
           <div className="action-row" style={{ flex: 'none' }}>
-            <button type="button" className="btn-inst is-compact" onClick={() => void submit()}>
-              重试
+            <button
+              type="button"
+              className="btn-inst is-compact"
+              onClick={() => void retryFailedSend()}
+            >
+              {failedRetry?.intent === 'steer'
+                ? '重试插话'
+                : failedRetry?.intent === 'method'
+                  ? '重试启动'
+                  : '重试'}
             </button>
-            <button type="button" className="btn-ghost is-compact" onClick={() => setSendError('')}>
+            <button
+              type="button"
+              className="btn-ghost is-compact"
+              onClick={() => {
+                setSendError('');
+                setFailedRetry(null);
+              }}
+            >
               忽略
             </button>
           </div>

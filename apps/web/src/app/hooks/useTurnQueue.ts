@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import type { StudioId, ThreadRecord } from '../../contracts/os.ts';
+import type { TurnFinishStatus } from '../../lib/bridge.ts';
 import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import type { ComposerQueueItem } from '../../shell/Composer.tsx';
 import {
@@ -10,13 +11,35 @@ import {
   markQueueHeadDispatching,
   migrateThreadQueueScope,
   removeThreadQueueItem,
+  type QueueItemPinMeta,
   type TurnQueueMap,
 } from './threadStreamingReducer.ts';
+
+export type { QueueItemPinMeta };
+
+export interface CompletedTurnSignal {
+  threadId: string;
+  turnId: string;
+  status: TurnFinishStatus;
+  seq: number;
+}
+
+export interface QueuedDispatchTarget {
+  scopeKey: string;
+  threadId: string | null;
+  workspaceId: string | null;
+  employeeId: string | null;
+  studioId: StudioId;
+  roleId: string | null;
+  isolationRef: string | null;
+  text: string;
+}
 
 export interface UseTurnQueueParams {
   threads: readonly ThreadRecord[];
   messagesByThreadRef: MutableRefObject<Record<string, ThreadTurnMessage[]>>;
-  dispatchQueuedTurn: (threadId: string, studioId: StudioId, text: string) => Promise<boolean>;
+  completedTurnSignal?: CompletedTurnSignal | null;
+  dispatchQueuedTurn: (target: QueuedDispatchTarget) => Promise<boolean>;
 }
 
 const EMPTY_QUEUE: ComposerQueueItem[] = [];
@@ -24,12 +47,13 @@ const EMPTY_QUEUE: ComposerQueueItem[] = [];
 export function useTurnQueue({
   threads,
   messagesByThreadRef,
+  completedTurnSignal,
   dispatchQueuedTurn,
 }: UseTurnQueueParams) {
   const [turnQueuesByThread, setTurnQueuesByThread] = useState<TurnQueueMap>({});
   const queuesRef = useRef<TurnQueueMap>(turnQueuesByThread);
   queuesRef.current = turnQueuesByThread;
-  const prevRunningRef = useRef<Set<string>>(new Set());
+  const processedTurnsRef = useRef<Set<string>>(new Set());
   const dispatchRef = useRef(dispatchQueuedTurn);
   dispatchRef.current = dispatchQueuedTurn;
   const threadsRef = useRef(threads);
@@ -40,8 +64,8 @@ export function useTurnQueue({
     [turnQueuesByThread],
   );
 
-  const enqueueTurn = useCallback((scopeKey: string, text: string) => {
-    setTurnQueuesByThread((prev) => enqueueThreadQueueItem(prev, scopeKey, text));
+  const enqueueTurn = useCallback((scopeKey: string, text: string, pinMeta?: QueueItemPinMeta) => {
+    setTurnQueuesByThread((prev) => enqueueThreadQueueItem(prev, scopeKey, text, pinMeta));
   }, []);
 
   const removeTurnQueueItem = useCallback((scopeKey: string, itemId: string) => {
@@ -53,12 +77,27 @@ export function useTurnQueue({
   }, []);
 
   const dispatchQueueHead = useCallback(
-    async (scopeKey: string, studioId: StudioId): Promise<boolean> => {
+    async (scopeKey: string, fallbackStudio: StudioId): Promise<boolean> => {
       const head = queuesRef.current[scopeKey]?.[0];
       if (!head || head.status === 'dispatching') return false;
+      const pinnedThread =
+        threadsRef.current.find((t) => t.id === (head.threadId ?? scopeKey)) ??
+        threadsRef.current.find((t) => t.id === scopeKey);
+      if (pinnedThread?.status === 'running' || pinnedThread?.status === 'blocked') {
+        return false;
+      }
       setTurnQueuesByThread((prev) => markQueueHeadDispatching(prev, scopeKey, head.id));
       try {
-        const acked = await dispatchRef.current(scopeKey, studioId, head.text);
+        const acked = await dispatchRef.current({
+          scopeKey,
+          threadId: head.threadId ?? (pinnedThread?.id ?? null),
+          workspaceId: head.workspaceId ?? pinnedThread?.workspace_id ?? null,
+          employeeId: head.employeeId ?? pinnedThread?.employee_id ?? null,
+          studioId: head.studioId ?? pinnedThread?.studio_id ?? fallbackStudio,
+          roleId: head.roleId ?? pinnedThread?.role_id ?? null,
+          isolationRef: head.isolationRef ?? pinnedThread?.isolation_ref ?? null,
+          text: head.text,
+        });
         if (acked) {
           setTurnQueuesByThread((prev) => ackQueueHeadDispatch(prev, scopeKey, head.id));
           return true;
@@ -85,33 +124,24 @@ export function useTurnQueue({
     [dispatchQueueHead],
   );
 
+  // Advance queue strictly on explicit `turnId` completion events (never on foreground switching).
   useEffect(() => {
-    const runningNow = new Set<string>();
-    for (const t of threads) {
-      if (t.status === 'running') {
-        runningNow.add(t.id);
-      }
-    }
+    if (!completedTurnSignal) return;
+    const { threadId, turnId } = completedTurnSignal;
+    const dedupeKey = `${threadId}:${turnId}`;
+    if (processedTurnsRef.current.has(dedupeKey)) return;
+    processedTurnsRef.current.add(dedupeKey);
 
-    const finishedThreads: ThreadRecord[] = [];
-    for (const prevId of prevRunningRef.current) {
-      if (!runningNow.has(prevId)) {
-        const th = threads.find((t) => t.id === prevId);
-        const hasStreaming = (messagesByThreadRef.current[prevId] ?? []).some((m) => m.streaming);
-        if (th && th.status !== 'blocked' && !hasStreaming) {
-          finishedThreads.push(th);
-        }
-      }
+    const th = threadsRef.current.find((t) => t.id === threadId);
+    const hasStreaming = (messagesByThreadRef.current[threadId] ?? []).some((m) => m.streaming);
+    if (!th || th.status === 'running' || th.status === 'blocked' || hasStreaming) {
+      return;
     }
-    prevRunningRef.current = runningNow;
-
-    for (const th of finishedThreads) {
-      const nextItem = getNextAutoDispatchItem(queuesRef.current[th.id], false);
-      if (nextItem) {
-        void dispatchQueueHead(th.id, th.studio_id);
-      }
+    const nextItem = getNextAutoDispatchItem(queuesRef.current[th.id], false);
+    if (nextItem) {
+      void dispatchQueueHead(th.id, th.studio_id);
     }
-  }, [dispatchQueueHead, messagesByThreadRef, threads]);
+  }, [completedTurnSignal, dispatchQueueHead, messagesByThreadRef]);
 
   return {
     turnQueuesByThread,
@@ -119,6 +149,7 @@ export function useTurnQueue({
     enqueueTurn,
     removeTurnQueueItem,
     migrateQueueScope,
+    dispatchQueueHead,
     retryTurnQueueHead,
   };
 }

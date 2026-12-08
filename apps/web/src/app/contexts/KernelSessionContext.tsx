@@ -44,7 +44,7 @@ import {
 import { type AssistantFocusMode, type SteerTurnResult } from '../hooks/threadStreamingReducer.ts';
 import { useKernelRuntimeBindings } from '../hooks/useThreadStreaming.ts';
 import { syncHostStudioDescriptors } from '../registerBuiltinStudios.tsx';
-import { useTurnQueue } from '../hooks/useTurnQueue.ts';
+import { useTurnQueue, type CompletedTurnSignal, type QueueItemPinMeta } from '../hooks/useTurnQueue.ts';
 import {
   useWorkspaceCatalogSync,
   type AtomicJumpTarget,
@@ -85,12 +85,13 @@ export interface KernelSessionContextValue {
   codeQueue: ComposerQueueItem[];
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
   getTurnQueue: (scopeKey: string) => ComposerQueueItem[];
-  enqueueTurn: (scopeKey: string, text: string) => void;
+  enqueueTurn: (scopeKey: string, text: string, pinMeta?: QueueItemPinMeta) => void;
   removeTurnQueueItem: (scopeKey: string, itemId: string) => void;
   retryTurnQueueHead: (scopeKey: string, fallbackStudio: StudioId) => Promise<boolean>;
+  dispatchTurnQueueHead: (scopeKey: string, fallbackStudio: StudioId) => Promise<boolean>;
   activeDepartment: DepartmentRecord | null;
   activeEmployee: EmployeeRecord | null;
-  selectEmployee: (employeeId: string) => void;
+  selectEmployee: (employeeOrId: string | EmployeeRecord) => void;
   availableModels: string[];
   activeThread: ThreadRecord | null;
   activeCascade: ResolvedCascadeResult;
@@ -105,7 +106,7 @@ export interface KernelSessionContextValue {
     focus?: VideoFocusSelection | null,
     focusMode?: AssistantFocusMode,
   ) => Promise<boolean>;
-  approveVideoPhaseGate: (nextPhase: string) => Promise<void>;
+  approveVideoPhaseGate: (nextPhase: string) => Promise<{ ok: boolean; error?: string }>;
   refreshTelemetry: () => void;
   actions: ReturnType<typeof useWorkbenchActions>;
   derived: ReturnType<typeof useDerivedTelemetry>;
@@ -113,7 +114,34 @@ export interface KernelSessionContextValue {
   changeRunTier: (tier: ProfileTierId | null) => Promise<void>;
 }
 
+export interface KernelSessionActionsValue {
+  selectThread: KernelSessionContextValue['selectThread'];
+  jumpToTarget: KernelSessionContextValue['jumpToTarget'];
+  forkThread: KernelSessionContextValue['forkThread'];
+  switchBranch: KernelSessionContextValue['switchBranch'];
+  steerTurn: KernelSessionContextValue['steerTurn'];
+  cancelTurn: KernelSessionContextValue['cancelTurn'];
+  registerWorkspace: KernelSessionContextValue['registerWorkspace'];
+  handleSelectVideoProject: KernelSessionContextValue['handleSelectVideoProject'];
+  handleSelectWorktree: KernelSessionContextValue['handleSelectWorktree'];
+  createVideoProject: KernelSessionContextValue['createVideoProject'];
+  createWorktree: KernelSessionContextValue['createWorktree'];
+  enqueueTurn: KernelSessionContextValue['enqueueTurn'];
+  removeTurnQueueItem: KernelSessionContextValue['removeTurnQueueItem'];
+  retryTurnQueueHead: KernelSessionContextValue['retryTurnQueueHead'];
+  dispatchTurnQueueHead: KernelSessionContextValue['dispatchTurnQueueHead'];
+  selectEmployee: KernelSessionContextValue['selectEmployee'];
+  clearAssistantMessages: KernelSessionContextValue['clearAssistantMessages'];
+  handleAssistantSend: KernelSessionContextValue['handleAssistantSend'];
+  approveVideoPhaseGate: KernelSessionContextValue['approveVideoPhaseGate'];
+  refreshTelemetry: KernelSessionContextValue['refreshTelemetry'];
+  launchCodeRun: KernelSessionContextValue['launchCodeRun'];
+  changeRunTier: KernelSessionContextValue['changeRunTier'];
+  actions: KernelSessionContextValue['actions'];
+}
+
 const KernelSessionContext = createContext<KernelSessionContextValue | null>(null);
+const KernelSessionActionsContext = createContext<KernelSessionActionsValue | null>(null);
 
 export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const nav = useShellNavigation();
@@ -132,6 +160,8 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [codeQueue, setCodeQueue] = useState<ComposerQueueItem[]>([]);
+  const [completedTurnSignal, setCompletedTurnSignal] = useState<CompletedTurnSignal | null>(null);
+  const turnCompletionSeqRef = useRef(0);
 
   const activeThreadIdRef = useRef<string | null>(null);
   const tauriThreadsRef = useRef<ThreadSummary[] | null>(null);
@@ -221,6 +251,15 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setBridgeError: ops.setBridgeError,
     setOpsLog: ops.setOpsLog,
     setCodeLog: ops.setCodeLog,
+    onTurnCompleted: ({ threadId, turnId, status }) => {
+      turnCompletionSeqRef.current += 1;
+      setCompletedTurnSignal({
+        threadId,
+        turnId,
+        status,
+        seq: turnCompletionSeqRef.current,
+      });
+    },
   });
 
   const worktree = activeWorktreeId ?? 'wt-os-pool';
@@ -330,6 +369,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const turnQueue = useTurnQueue({
     threads,
     messagesByThreadRef,
+    completedTurnSignal,
     dispatchQueuedTurn: baseActions.dispatchQueuedTurn,
   });
   migrateQueueScopeRef.current = turnQueue.migrateQueueScope;
@@ -370,7 +410,6 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
         (!activeEmployee?.id || hit.employee_id === activeEmployee.id) &&
         (activeStudioId !== 'code' ||
           !worktree ||
-          !hit.isolation_ref ||
           hit.isolation_ref === worktree ||
           hit.id === worktree)
       ) {
@@ -504,6 +543,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     handleResolveApproval: baseActions.handleResolveApproval,
     pushMessage: baseActions.pushMessage,
     pendingItems: ops.pendingItems,
+    resolvedApprovals: ops.resolvedApprovals,
     setCodeRuns: ops.setCodeRuns,
     refreshOperations: ops.refreshOperations,
     setRefreshTick,
@@ -512,12 +552,16 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   });
 
   const selectEmployee = useCallback(
-    (employeeId: string) => {
-      const emp = ops.employees.find((e) => e.id === employeeId);
+    (employeeOrId: string | EmployeeRecord) => {
+      const emp =
+        typeof employeeOrId === 'string'
+          ? ops.employees.find((e) => e.id === employeeOrId)
+          : employeeOrId;
       if (!emp) return;
       catalog.jumpToTarget({
         studioId: emp.view_kind,
         employeeId: emp.id,
+        employee: emp,
         workspaceId: emp.workspace_id,
       });
     },
@@ -546,6 +590,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     enqueueTurn: turnQueue.enqueueTurn,
     removeTurnQueueItem: turnQueue.removeTurnQueueItem,
     retryTurnQueueHead: turnQueue.retryTurnQueueHead,
+    dispatchTurnQueueHead: turnQueue.dispatchQueueHead,
     activeDepartment,
     activeEmployee,
     selectEmployee,
@@ -555,9 +600,39 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     inheritedCascade,
     actions: baseActions,
     derived,
-  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorkspaceId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, inheritedCascade, projectMethodId, selectEmployee, tauriThreads, threads, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
+  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorkspaceId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, inheritedCascade, projectMethodId, selectEmployee, tauriThreads, threads, turnQueue.dispatchQueueHead, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
 
-  return <KernelSessionContext.Provider value={value}>{children}</KernelSessionContext.Provider>;
+  const actionsValue = useMemo<KernelSessionActionsValue>(() => ({
+    selectThread: catalog.selectThread,
+    jumpToTarget: catalog.jumpToTarget,
+    forkThread: baseActions.handleForkThread,
+    switchBranch: baseActions.handleSwitchBranch,
+    steerTurn: baseActions.handleSteerTurn,
+    cancelTurn: baseActions.handleCancelTurn,
+    registerWorkspace: baseActions.handleRegisterWorkspace,
+    handleSelectVideoProject: catalog.handleSelectVideoProject,
+    handleSelectWorktree: catalog.handleSelectWorktree,
+    createVideoProject: catalog.createVideoProject,
+    createWorktree: catalog.createWorktree,
+    enqueueTurn: turnQueue.enqueueTurn,
+    removeTurnQueueItem: turnQueue.removeTurnQueueItem,
+    retryTurnQueueHead: turnQueue.retryTurnQueueHead,
+    dispatchTurnQueueHead: turnQueue.dispatchQueueHead,
+    selectEmployee,
+    clearAssistantMessages: bindings.clearAssistantMessages,
+    handleAssistantSend: bindings.handleAssistantSend,
+    approveVideoPhaseGate: bindings.approveVideoPhaseGate,
+    refreshTelemetry: bindings.refreshTelemetry,
+    launchCodeRun: bindings.launchCodeRun,
+    changeRunTier: bindings.changeRunTier,
+    actions: baseActions,
+  }), [baseActions, bindings.approveVideoPhaseGate, bindings.changeRunTier, bindings.clearAssistantMessages, bindings.handleAssistantSend, bindings.launchCodeRun, bindings.refreshTelemetry, catalog.createVideoProject, catalog.createWorktree, catalog.handleSelectVideoProject, catalog.handleSelectWorktree, catalog.jumpToTarget, catalog.selectThread, selectEmployee, turnQueue.dispatchQueueHead, turnQueue.enqueueTurn, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead]);
+
+  return (
+    <KernelSessionActionsContext.Provider value={actionsValue}>
+      <KernelSessionContext.Provider value={value}>{children}</KernelSessionContext.Provider>
+    </KernelSessionActionsContext.Provider>
+  );
 }
 
 export function useKernelSession(): KernelSessionContextValue {
@@ -568,4 +643,14 @@ export function useKernelSession(): KernelSessionContextValue {
 
 export function useOptionalKernelSession(): KernelSessionContextValue | null {
   return useContext(KernelSessionContext);
+}
+
+export function useKernelSessionActions(): KernelSessionActionsValue {
+  const ctx = useContext(KernelSessionActionsContext);
+  if (!ctx) throw new Error('useKernelSessionActions must be used inside KernelSessionProvider');
+  return ctx;
+}
+
+export function useOptionalKernelSessionActions(): KernelSessionActionsValue | null {
+  return useContext(KernelSessionActionsContext);
 }

@@ -30,8 +30,10 @@ import {
   clampEffort,
   deriveAvailableModels,
   EFFORT_LADDER,
+  rankMethodComboBindings,
   resolveComposerTrackSwitch,
   resolveConfigCascade,
+  resolveMethodComboBindingFallback,
   resolveRoute,
 } from '../src/app/hooks/trackResolution.ts';
 import { formatTrackLabel, toThreadRecord } from '../src/app/kernelMessageMapper.ts';
@@ -1017,4 +1019,47 @@ test('Pinned(A) single-pool truth, methodComboBindings initial turn dispatch & e
     })?.id,
     'thr_legacy',
   );
+});
+
+test('rankMethodComboBindings & resolveMethodComboBindingFallback keep Strategy/Workshop/Cascade ordering parity', () => {
+  const hubs = [
+    {
+      id: 'hub_alt_1',
+      primary_track: { track: 'adaptive' as const, pool_chain: ['pool_openai_main'], model: 'gpt-4o', reasoning_effort: 'medium' },
+      step_assignments: [],
+      param_priority: 'role' as const,
+    },
+    {
+      id: 'hub_alt_2',
+      primary_track: { track: 'adaptive' as const, pool_chain: ['pool_codex_oauth'], model: 'gpt-5-codex', reasoning_effort: 'high' },
+      step_assignments: [],
+      param_priority: 'role' as const,
+    },
+  ];
+  const bindings = [
+    { method_id: 'm_1', combo_hub_id: 'hub_deleted', is_recommended: true, sort_order: 0 },
+    { method_id: 'm_1', combo_hub_id: 'hub_alt_2', is_recommended: false, sort_order: 5 },
+    { method_id: 'm_1', combo_hub_id: 'hub_alt_1', is_recommended: false, sort_order: 1 },
+  ];
+
+  const ranked = rankMethodComboBindings(bindings, 'm_1', hubs);
+  assert.deepEqual(
+    ranked.map((r) => r.binding.combo_hub_id),
+    ['hub_deleted', 'hub_alt_1', 'hub_alt_2'],
+  );
+
+  const fallback = resolveMethodComboBindingFallback(bindings, 'm_1', hubs);
+  assert.deepEqual(fallback.skippedMissingHubIds, ['hub_deleted']);
+  assert.equal(fallback.selected?.hub?.id, 'hub_alt_1');
+  assert.ok(fallback.fallbackReason);
+
+  const cascade = resolveConfigCascade({
+    methodId: 'm_1',
+    comboHubs: hubs,
+    methodComboBindings: bindings,
+    endpoints: SAMPLE_ENDPOINTS,
+    roleRoutes: SAMPLE_ROUTES,
+  });
+  assert.equal(cascade.activeHub?.id, 'hub_alt_1');
+  assert.equal(cascade.context.missing_combo_hub, 'hub_deleted');
 });

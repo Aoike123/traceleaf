@@ -114,6 +114,7 @@ export interface CasConflictInfo {
   localSummary?: string;
   serverSummary?: string;
   comparing?: boolean;
+  reloadError?: string;
 }
 
 export type CompositionLoadStatus = 'loading' | 'ready' | 'empty' | 'error';

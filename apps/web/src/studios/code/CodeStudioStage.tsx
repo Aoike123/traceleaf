@@ -56,12 +56,13 @@ export interface CodeStudioStageProps {
   modelOptions: string[];
   effortOptions: string[];
   onSend: (text: string) => Promise<boolean>;
-  onSteerTurn?: (text: string) => Promise<{ ok: boolean; error?: string }>;
+  onSteerTurn?: (text: string, pinnedThreadId?: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelTurn?: () => Promise<void>;
   onForkThread?: (fromNodeId: string, title?: string) => Promise<void>;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
   onRetryQueueHead?: () => void;
+  onDispatchQueueHead?: () => void;
   onChangeModel: (v: string) => void;
   onChangeEffort: (v: string) => void;
   onNotify?: (text: string) => void;
@@ -91,6 +92,7 @@ export function CodeStudioStage({
   onAddQueue,
   onRemoveQueue,
   onRetryQueueHead,
+  onDispatchQueueHead,
   onChangeModel,
   onChangeEffort,
   onNotify,
@@ -157,7 +159,7 @@ export function CodeStudioStage({
   const firstBinding = version?.steps[0] && bindings.data?.[version.steps[0].id];
 
   const launch = async (instruction: string) => {
-    if (!method || !version || !firstBinding || launchLock.current) return false;
+    if (!scope.id || !method || !version || !firstBinding || launchLock.current) return false;
     launchLock.current = true;
     setLaunching(true);
     setLaunchError('');
@@ -675,6 +677,7 @@ export function CodeStudioStage({
         onAddQueue={onAddQueue}
         onRemoveQueue={onRemoveQueue}
         onRetryQueueHead={onRetryQueueHead}
+        onDispatchQueueHead={onDispatchQueueHead}
         onChangeModel={onChangeModel}
         onChangeEffort={onChangeEffort}
         browserTrigger={browser.trigger}

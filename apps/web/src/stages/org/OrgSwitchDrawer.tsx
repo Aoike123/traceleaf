@@ -62,6 +62,7 @@ export function OrgSwitchDrawer() {
   const [confirmDeleteDeptId, setConfirmDeleteDeptId] = useState<string | null>(null);
   const [confirmDeleteEmpId, setConfirmDeleteEmpId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [orgError, setOrgError] = useState('');
 
   const hubNameById = useMemo(
     () => new Map(wb.comboHubs.map((h) => [h.id, h.name])),
@@ -96,6 +97,7 @@ export function OrgSwitchDrawer() {
     const trimmed = deptName.trim();
     if (!trimmed || busy) return;
     setBusy(true);
+    setOrgError('');
     try {
       const saved = await wb.actions.handleUpsertDepartment({
         name: trimmed,
@@ -105,6 +107,8 @@ export function OrgSwitchDrawer() {
       setDeptDesc('');
       setCreatingDept(false);
       wb.setActiveDepartmentId(saved.id);
+    } catch (err) {
+      setOrgError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -114,6 +118,7 @@ export function OrgSwitchDrawer() {
     const trimmed = empName.trim();
     if (!trimmed || !creatingEmpDeptId || busy) return;
     setBusy(true);
+    setOrgError('');
     try {
       const saved = await wb.actions.handleUpsertEmployee({
         department_id: creatingEmpDeptId,
@@ -127,7 +132,10 @@ export function OrgSwitchDrawer() {
       setEmpName('');
       setEmpPersona('');
       setCreatingEmpDeptId(null);
-      wb.selectEmployee(saved.id);
+      // Pass saved EmployeeRecord directly so navigation never hits stale ops.employees
+      wb.selectEmployee(saved);
+    } catch (err) {
+      setOrgError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -153,6 +161,15 @@ export function OrgSwitchDrawer() {
           </button>
         </div>
       </div>
+
+      {orgError && (
+        <div className="error-banner" role="alert" style={{ marginBottom: 12 }}>
+          <span>{orgError}</span>
+          <button type="button" className="btn-ghost is-compact" onClick={() => setOrgError('')}>
+            关闭
+          </button>
+        </div>
+      )}
 
       {creatingDept && (
         <section className="stage-section org-form-card">

@@ -30,14 +30,16 @@ export function filterScopedPendingAttentions(params: {
   const tid = threadId?.trim() || null;
   return pendingItems.filter((item) => {
     if (item.status !== 'pending' || resolvedApprovals[item.id]) return false;
+    const itemWs = item.workspace_id?.trim() || '';
     if (item.kind === 'ambiguous_alert') {
-      if (wsId && item.workspace_id !== wsId) return false;
+      if (!itemWs) return false;
+      if (wsId && itemWs !== wsId) return false;
       if (!wsId && item.studio_id !== studioId) return false;
       if (item.thread_id === null || item.thread_id === '') return true;
       return Boolean(tid && item.thread_id === tid);
     }
     if (tid && item.thread_id === tid) return true;
-    if (wsId && item.workspace_id === wsId && item.studio_id === studioId && (!item.thread_id || !tid)) {
+    if (wsId && itemWs === wsId && item.studio_id === studioId && (!item.thread_id || !tid)) {
       return true;
     }
     return !wsId && !tid && item.studio_id === studioId;
@@ -125,12 +127,17 @@ export function mapAttentionToApprovalCards(
       typeof payload.version === 'number' && Number.isFinite(payload.version)
         ? payload.version
         : null;
+    const mediaJobId = readPayloadString(payload, ['job_id', 'media_job_id', 'job']);
+    const normalizedWorkspaceId = item.workspace_id?.trim() || undefined;
+    const unverifiedSource = item.kind === 'ambiguous_alert' && !normalizedWorkspaceId;
     const baseMeta = {
       studioId: item.studio_id,
-      workspaceId: item.workspace_id,
+      workspaceId: normalizedWorkspaceId,
       threadId: item.thread_id ?? null,
       methodId,
       methodVersion,
+      mediaJobId,
+      unverifiedSource,
     };
 
     if (item.kind === 'ambiguous_alert') {
@@ -142,15 +149,15 @@ export function mapAttentionToApprovalCards(
         kind: item.kind,
         ...baseMeta,
         title: item.summary,
-        waitedLabel,
-        department,
+        waitedLabel: unverifiedSource ? `${formatWaitedAge(item.created_at_ms, nowMs)} · 来源未核实` : waitedLabel,
+        department: unverifiedSource ? '来源未核实' : department,
         reason: detail,
         command,
         primaryLabel: '我已人工核对，确认已计费完成',
         primaryDecision: '已人工核对供应商状态并确认计费完成',
         primaryResolution: buildAmbiguousResolutionPayload('billed'),
         primarySpace: space,
-        spaceLabel,
+        spaceLabel: unverifiedSource ? undefined : spaceLabel,
         secondaryLabel: '我已人工核对，确认未扣费作废',
         secondaryDecision: '已人工核对未扣费并确认作废',
         secondaryResolution: buildAmbiguousResolutionPayload('not_billed'),

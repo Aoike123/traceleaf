@@ -54,6 +54,10 @@ export interface MultiTrackTimelineProps {
   t: number;
   selectedLayerId: string | null;
   heightPx: number;
+  undoCount?: number;
+  redoCount?: number;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onResizeHeight: (nextPx: number) => void;
   onSeek: (sec: number) => void;
   onSelectLayer: (layer: CompositionLayer | null) => void;
@@ -74,6 +78,10 @@ export function MultiTrackTimeline({
   t,
   selectedLayerId,
   heightPx,
+  undoCount = 0,
+  redoCount = 0,
+  onUndo,
+  onRedo,
   onResizeHeight,
   onSeek,
   onSelectLayer,
@@ -484,6 +492,28 @@ export function MultiTrackTimeline({
           onPointerDown={handleSplitDown}
         />
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {onUndo && (
+            <button
+              type="button"
+              className="vw-btn vw-btn-ghost"
+              disabled={undoCount === 0}
+              title="撤销上一步剪辑操作（Ctrl+Z）"
+              onClick={onUndo}
+            >
+              撤销
+            </button>
+          )}
+          {onRedo && (
+            <button
+              type="button"
+              className="vw-btn vw-btn-ghost"
+              disabled={redoCount === 0}
+              title="重做剪辑操作（Ctrl+Shift+Z）"
+              onClick={onRedo}
+            >
+              重做
+            </button>
+          )}
           <button
             type="button"
             className="vw-btn vw-btn-ghost"

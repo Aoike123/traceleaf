@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useOptionalKernelSession } from '../../app/contexts/KernelSessionContext.tsx';
 import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
+import { useOptionalShellNavigation } from '../../app/contexts/ShellNavigationContext.tsx';
+import {
+  resolveMethodComboBindingFallback,
+} from '../../app/hooks/trackResolution.ts';
 import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
 import type { MethodVersion, RolloutAction, UnifiedMethod, VideoProjectEntry } from '../../contracts/os.ts';
 import { detectBridgeMode, resolveAttentionItem } from '../../lib/bridge/core.ts';
@@ -25,6 +29,7 @@ export interface WorkshopStageProps {
   videoProjects: VideoProjectEntry[];
   activeVideoProjectId: string;
   onChange: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type MethodChanges = ReadonlyMap<string, UnifiedMethod | null>;
@@ -45,9 +50,10 @@ function mergeMethods(methods: UnifiedMethod[], changes: MethodChanges, connecte
   return [...merged.values()];
 }
 
-export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, onChange }: WorkshopStageProps) {
-  const { kernelConnected } = detectBridgeMode();
+export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, onChange, onDirtyChange }: WorkshopStageProps) {
   const ops = useOptionalOperationsCatalog();
+  const kernelConnected = ops ? ops.bridge.kernelConnected : detectBridgeMode().kernelConnected;
+  const shellNav = useOptionalShellNavigation();
   const session = useOptionalKernelSession();
   const registeredStudios = useStudioDescriptors();
   const studioDescriptors = ops?.studioDescriptors;
@@ -106,21 +112,52 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
     );
   }, [ops?.pendingItems, ops?.resolvedApprovals, selected]);
 
-  const boundComboHubs = useMemo(() => {
-    if (!selected || !ops) return [];
-    const hubById = new Map(ops.comboHubs.map((h) => [h.id, h]));
-    return [...ops.methodComboBindings]
-      .filter((b) => b.method_id === selected.id)
-      .sort((a, b) => {
-        if (a.is_recommended !== b.is_recommended) return a.is_recommended ? -1 : 1;
-        return a.sort_order - b.sort_order;
-      })
-      .map((b, idx) => ({
-        binding: b,
-        hub: hubById.get(b.combo_hub_id) ?? null,
-        rank: idx + 1,
-      }));
+  const comboResolution = useMemo(() => {
+    if (!selected || !ops) {
+      return {
+        entries: [],
+        selectedHubId: null as string | null,
+        selectedHubName: null as string | null,
+        fallbackReason: null as string | null,
+      };
+    }
+    const res = resolveMethodComboBindingFallback(
+      ops.methodComboBindings,
+      selected.id,
+      ops.comboHubs,
+    );
+    const entries = res.ranked.map((item) => ({
+      binding: item.binding,
+      hub: item.hub,
+      rank: item.rank,
+      isActiveEffective: res.selected?.binding.combo_hub_id === item.binding.combo_hub_id,
+    }));
+    return {
+      entries,
+      selectedHubId: res.selected?.hub?.id ?? null,
+      selectedHubName: res.selected?.hub?.name ?? null,
+      fallbackReason: res.fallbackReason,
+    };
   }, [ops, selected]);
+  const boundComboHubs = comboResolution.entries;
+
+  useEffect(() => {
+    onDirtyChange?.(Boolean(editor && formDirty));
+  }, [editor, formDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!shellNav) return;
+    const link = shellNav.deepLinkTarget;
+    if (!link?.methodId) return;
+    if (catalog.some((m) => m.id === link.methodId)) {
+      setSelectedId(link.methodId);
+      setVersionNumber(link.methodVersion ?? null);
+      setScope('');
+      setFilter('');
+      setSearch('');
+      shellNav.setDeepLinkTarget(null);
+    }
+  }, [catalog, shellNav]);
 
   useEffect(() => {
     if (!kernelConnected) return;
@@ -451,16 +488,27 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                 {methodSummary(version) && <p className="workshop-summary">{methodSummary(version)}</p>}
                 <section className="workshop-reader-section">
                   <h3>关联模型组合 Hub（推荐 / 备选 / 生效顺位）</h3>
+                  {comboResolution.fallbackReason && (
+                    <div className="composer-notice" style={{ marginBottom: 8 }}>
+                      生效来源：{comboResolution.selectedHubName ?? '角色/全局兜底'}（{comboResolution.fallbackReason}）
+                    </div>
+                  )}
                   {boundComboHubs.length > 0 ? (
                     <ul className="workshop-gates">
-                      {boundComboHubs.map(({ binding: b, hub, rank }) => (
+                      {boundComboHubs.map(({ binding: b, hub, rank, isActiveEffective }) => (
                         <li key={`${b.method_id}:${b.combo_hub_id}`}>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                             <span className="status-chip num">生效顺位 #{rank}</span>
                             <span className="attribution-pill">
                               {b.is_recommended ? '推荐' : '备选'}
                             </span>
-                            <strong>{hub?.name ?? b.combo_hub_id}</strong>
+                            <strong>{hub?.name ?? `${b.combo_hub_id}（已缺失）`}</strong>
+                            {isActiveEffective && (
+                              <span className="status-chip">当前生效</span>
+                            )}
+                            {!hub && (
+                              <span className="attribution-pill">已跳过缺失组合</span>
+                            )}
                           </span>
                           {session?.actions.handleLinkMethodComboHub && (
                             <button

@@ -37,10 +37,21 @@ export function PendingAttentionDrawer() {
   if (!nav.pendingDrawerOpen || typeof document === 'undefined') return null;
 
   const locateOrigin = (card: CeoApprovalCard) => {
+    if (card.unverifiedSource && !card.workspaceId && !card.methodId) {
+      return;
+    }
     nav.setPendingDrawerOpen(false);
     if (card.primarySpace === 'workshop' || card.methodId) {
+      nav.setDeepLinkTarget({
+        methodId: card.methodId ?? null,
+        methodVersion: card.methodVersion ?? null,
+        mediaJobId: card.mediaJobId ?? null,
+      });
       nav.setActiveOverlay('combo_hub');
       return;
+    }
+    if (card.mediaJobId) {
+      nav.setDeepLinkTarget({ mediaJobId: card.mediaJobId });
     }
     const studioId = card.studioId ?? card.primarySpace;
     const matchedThread = card.threadId
@@ -175,8 +186,19 @@ export function PendingAttentionDrawer() {
                   </div>
 
                   <div className="pending-origin-row">
-                    <span className="attribution-pill">项目：{originWs}</span>
+                    <span className="attribution-pill">
+                      {card.unverifiedSource ? '来源未核实（Unverified Source）' : `项目：${originWs}`}
+                    </span>
                     <span className="attribution-pill">会话：{originThread}</span>
+                    {card.mediaJobId && (
+                      <span className="attribution-pill num">任务：{card.mediaJobId}</span>
+                    )}
+                    {card.methodId && (
+                      <span className="attribution-pill num">
+                        做法：{card.methodId}
+                        {card.methodVersion ? ` v${card.methodVersion}` : ''}
+                      </span>
+                    )}
                   </div>
 
                   <p className="approval-card-reason">{card.reason}</p>
@@ -211,15 +233,21 @@ export function PendingAttentionDrawer() {
                     >
                       {card.secondaryLabel}
                     </button>
-                    <button
-                      type="button"
-                      className="btn-inst is-compact"
-                      style={{ marginLeft: 'auto' }}
-                      onClick={() => locateOrigin(card)}
-                    >
-                      <span>{card.spaceLabel ?? '定位来源'}</span>
-                      <ExternalIcon />
-                    </button>
+                    {card.unverifiedSource && !card.workspaceId && !card.methodId ? (
+                      <span className="attribution-pill" style={{ marginLeft: 'auto' }}>
+                        来源未核实
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-inst is-compact"
+                        style={{ marginLeft: 'auto' }}
+                        onClick={() => locateOrigin(card)}
+                      >
+                        <span>{card.spaceLabel ?? '定位来源'}</span>
+                        <ExternalIcon />
+                      </button>
+                    )}
                   </div>
 
                   {failed && (
