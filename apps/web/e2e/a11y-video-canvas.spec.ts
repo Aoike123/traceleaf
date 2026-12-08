@@ -1,0 +1,390 @@
+import { expect, test } from '@playwright/test';
+import {
+  assertMin24HitTarget,
+  assertSpaceA11yAndGeometry,
+  createErrorCollector,
+  dispatchImeComposingEnter,
+} from './a11y-helpers';
+
+test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
+  test('Video Canvas foreground-exclusive Esc, 0.25x zoom >= 24px targets, keyboard edges/stale badge, 320px FloatingEditor zero-clipping, IME replies, and resize Esc->pointerup rollback', async ({
+    page,
+  }, testInfo) => {
+    const errors = createErrorCollector(page);
+    await page.goto('/');
+    await expect(page.locator('.titlebar')).toBeVisible();
+    const viewport = page.viewportSize();
+    const isMobile = Boolean(viewport && viewport.width <= 768);
+    const leftRail = page.locator('.left-rail');
+
+    // Switch to Video Studio
+    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first().click();
+    await expect(page.locator('.vw-figstage')).toBeVisible();
+
+    // WorkspaceFileTree IME guard + >= 24.0px rename input height (all viewports)
+    if (isMobile) {
+      await page.locator('.vw-cue-strip button', { hasText: '项目文件' }).click();
+      await expect(page.locator('.vw-drawer-left')).toBeVisible();
+    }
+    const fileRow = page.locator('.vw-drawer-left .vw-tree-row:has(.vw-tree-acts)').first();
+    await expect(fileRow).toBeVisible();
+    await fileRow.focus();
+    await page.keyboard.press('F2');
+    const renameInput = page.locator('.vw-drawer-left input[aria-label="重命名文件"]');
+    await expect(renameInput).toBeVisible();
+    const renameBox = await renameInput.boundingBox();
+    expect(renameBox?.height ?? 0).toBeGreaterThanOrEqual(24.0);
+    await dispatchImeComposingEnter(renameInput);
+    await expect(renameInput).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(renameInput).toHaveCount(0);
+    if (isMobile) {
+      await page.locator('.vw-drawer-left button[aria-label="收起工程文件"]').click();
+      await expect(page.locator('.vw-drawer-left')).toHaveCount(0);
+    }
+
+    // GroupFrame IME guard (all viewports)
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
+    await page.waitForTimeout(280);
+    const glabel = page.locator('.vw-glabel').first();
+    await expect(glabel).toBeVisible();
+    await glabel.dblclick();
+    const grpInput = page.locator('input[aria-label="重命名分组"]');
+    await expect(grpInput).toBeVisible();
+    await dispatchImeComposingEnter(grpInput);
+    await expect(grpInput).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(grpInput).toHaveCount(0);
+
+    const docNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).first();
+    const secondNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).nth(1);
+    await expect(docNode).toBeVisible();
+    await expect(secondNode).toBeVisible();
+
+    // 1. 0.25x canvas zoom: fit stage first so all nodes remain in bounds, then zoom to 25% and verify strict >= 24.0x24.0px targets + non-overlapping East port & East handle
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
+    await docNode.click();
+    await expect(docNode).toHaveClass(/is-sel/);
+    const zoomOutBtn = page.locator('.vw-canvas-hud-bottom button[aria-label="缩小画布"]');
+    for (let i = 0; i < 12; i += 1) {
+      await zoomOutBtn.click();
+    }
+    await expect(page.locator('.vw-canvas-hud-bottom button', { hasText: '25%' })).toBeVisible();
+    await assertMin24HitTarget(docNode.locator('.vw-port'), '0.25x-vw-port');
+    await assertMin24HitTarget(docNode.locator('.vw-handle.is-e'), '0.25x-vw-handle-e');
+    await assertMin24HitTarget(docNode.locator('.vw-handle.is-se'), '0.25x-vw-handle-se');
+    await assertMin24HitTarget(page.locator('.vw-actbar button').first(), '0.25x-vw-actbar-btn');
+    await assertMin24HitTarget(page.locator('.vw-pin').first(), '0.25x-vw-pin');
+    await assertMin24HitTarget(page.locator('.vw-stale-badge').first(), '0.25x-vw-stale-badge');
+
+    const portBoxAt25 = await docNode.locator('.vw-port').boundingBox();
+    const eastHandleBoxAt25 = await docNode.locator('.vw-handle.is-e').boundingBox();
+    expect(portBoxAt25).not.toBeNull();
+    expect(eastHandleBoxAt25).not.toBeNull();
+    const portEastOverlap =
+      Math.min(portBoxAt25!.x + portBoxAt25!.width, eastHandleBoxAt25!.x + eastHandleBoxAt25!.width) >
+        Math.max(portBoxAt25!.x, eastHandleBoxAt25!.x) &&
+      Math.min(portBoxAt25!.y + portBoxAt25!.height, eastHandleBoxAt25!.y + eastHandleBoxAt25!.height) >
+        Math.max(portBoxAt25!.y, eastHandleBoxAt25!.y);
+    expect(portEastOverlap, 'East port and East resize handle hitboxes must not overlap at 0.25x').toBe(false);
+
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '25%' }).click();
+    await expect(page.locator('.vw-canvas-hud-bottom button', { hasText: '100%' })).toBeVisible();
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
+    await page.waitForTimeout(260);
+    await page.keyboard.press('Escape');
+    await expect(docNode).not.toHaveClass(/is-sel/);
+
+    // 1b. Space multi-select, Tab-focus vs selection isolation, and group command
+    await docNode.focus();
+    await page.keyboard.press('Space');
+    await expect(docNode).toHaveClass(/is-sel/);
+    await secondNode.focus();
+    await expect(secondNode).not.toHaveClass(/is-sel/);
+    const docPosBeforeTabMove = await docNode.boundingBox();
+    const docWorldXBefore = await docNode.evaluate((el) => parseFloat((el as HTMLElement).style.left));
+    const nodeCountBeforeKeyTest = await page.locator('.vw-node').count();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Delete');
+    await expect(page.locator('.vw-node')).toHaveCount(nodeCountBeforeKeyTest);
+    const docWorldXAfter = await docNode.evaluate((el) => parseFloat((el as HTMLElement).style.left));
+    expect(docWorldXAfter).toBe(docWorldXBefore);
+    const docPosAfterTabMove = await docNode.boundingBox();
+    expect(Math.abs((docPosAfterTabMove?.x ?? 0) - (docPosBeforeTabMove?.x ?? 0))).toBeLessThanOrEqual(1);
+
+    await page.keyboard.press('Space');
+    await expect(docNode).toHaveClass(/is-sel/);
+    await expect(secondNode).toHaveClass(/is-sel/);
+    const groupBtn = page.locator('.vw-canvas-hud-bottom button', { hasText: '合并分组' });
+    await expect(groupBtn).toBeVisible();
+    const groupsBefore = await page.locator('.vw-groupframe').count();
+    await groupBtn.click();
+    await expect(page.locator('.vw-groupframe')).toHaveCount(groupsBefore + 1);
+    await page.locator('.vw-canvas-hud-bottom button[aria-label="撤销"]').click();
+    await expect(page.locator('.vw-groupframe')).toHaveCount(groupsBefore);
+    await page.keyboard.press('Escape');
+    await expect(docNode).not.toHaveClass(/is-sel/);
+
+    // 2. CanvasNodeCard child button ("确认现版") receives Enter/Space without parent swallowing
+    const staleBadge = page.locator('.vw-stale-badge').first();
+    await staleBadge.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.vw-stale-badge')).toHaveCount(0);
+    await expect(page.locator('.vw-floating-editor[role="dialog"]')).toHaveCount(0);
+
+    // 3. Link-mode pointerdown -> Esc -> pointerup cancels cleanly, then valid link + edge menu arrow nav & foreground-exclusive Esc behind Settings
+    const edgesBefore = await page.locator('.vw-edges path.vw-edge').count();
+    await docNode.focus();
+    await page.keyboard.press('Space');
+    await expect(docNode).toHaveClass(/is-sel/);
+    const portBtn = docNode.locator('.vw-port');
+    await portBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.vw-figstage')).toHaveClass(/is-linking/);
+    const secondBoxForCancel = await secondNode.boundingBox();
+    expect(secondBoxForCancel).not.toBeNull();
+    await page.mouse.move(secondBoxForCancel!.x + 30, secondBoxForCancel!.y + 20);
+    await page.mouse.down();
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await expect(page.locator('.vw-figstage')).not.toHaveClass(/is-linking/);
+    await expect(page.locator('.vw-edges path.vw-edge')).toHaveCount(edgesBefore);
+
+    await portBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.vw-figstage')).toHaveClass(/is-linking/);
+    await secondNode.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.vw-figstage')).not.toHaveClass(/is-linking/);
+    await expect(page.locator('.vw-edges path.vw-edge')).toHaveCount(edgesBefore + 1);
+
+    const unannotatedEdgeBtn = page.locator('.vw-edge-note.is-unannotated').first();
+    await expect(unannotatedEdgeBtn).toBeVisible();
+    await unannotatedEdgeBtn.focus();
+    await page.keyboard.press('Enter');
+    const edgeMenu = page.locator('.vw-pop [role="menu"]');
+    await expect(edgeMenu).toBeVisible();
+
+    // Arrow-key navigation inside edge menu
+    const firstMenuItem = edgeMenu.locator('[role="menuitem"]').first();
+    await firstMenuItem.focus();
+    await page.keyboard.press('ArrowDown');
+    const movedInEdgeMenu = await edgeMenu.evaluate(
+      (menu) => Boolean(document.activeElement && menu.contains(document.activeElement) && document.activeElement !== menu.querySelector('[role="menuitem"]')),
+    );
+    expect(movedInEdgeMenu).toBe(true);
+    await page.keyboard.press('End');
+    await page.keyboard.press('Home');
+    await expect(firstMenuItem).toBeFocused();
+
+    // Background portaled edgeMenu inside inert center-stage MUST NOT close on Esc while foreground Settings overlay is active
+    await page.keyboard.press('Control+k');
+    const cmdInputFromCanvas = page.locator('.cmd-palette[role="dialog"] .cmd-palette-input');
+    await expect(cmdInputFromCanvas).toBeVisible();
+    await cmdInputFromCanvas.fill('偏好设置');
+    await cmdInputFromCanvas.press('Enter');
+    const settingsFromEdge = page.getByTestId('settings-stage');
+    await expect(settingsFromEdge).toBeVisible();
+    await expect(edgeMenu).toBeVisible();
+    const edgeMenuInInertHost = await edgeMenu.evaluate((el) => Boolean(el.closest('[inert]')));
+    expect(edgeMenuInInertHost).toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(settingsFromEdge).toHaveCount(0);
+    await expect(edgeMenu).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(edgeMenu).toHaveCount(0);
+
+    // Re-open edgeMenu and apply annotation via keyboard
+    await unannotatedEdgeBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(edgeMenu).toBeVisible();
+    await edgeMenu.getByRole('menuitem', { name: '依赖关系' }).press('Enter');
+    await expect(edgeMenu).toHaveCount(0);
+
+    // 4. CanvasAnnotations IME reply guard
+    const firstPin = page.locator('.vw-pin').first();
+    await firstPin.click();
+    const replyInput = page.locator('input[placeholder="补充批注回复…"]');
+    await expect(replyInput).toBeVisible();
+    await replyInput.fill('审片补充中文回复');
+    await dispatchImeComposingEnter(replyInput);
+    await expect(replyInput).toHaveValue('审片补充中文回复');
+    await replyInput.press('Enter');
+    await expect(replyInput).toHaveValue('');
+    await page.keyboard.press('Escape');
+    await expect(replyInput).toHaveCount(0);
+
+    // 5. Tier 3 Esc -> pointerup rollback on node drag AND resize handle (with clean undo/redo invariant)
+    await docNode.click();
+    await expect(docNode).toHaveClass(/is-sel/);
+    const undoBtn = page.locator('.vw-canvas-hud-bottom button[aria-label="撤销"]');
+    const redoBtn = page.locator('.vw-canvas-hud-bottom button[aria-label="重做"]');
+    const undoWasDisabledBeforeResize = await undoBtn.isDisabled();
+    const redoWasDisabledBeforeResize = await redoBtn.isDisabled();
+
+    const boxBeforeDrag = await docNode.boundingBox();
+    expect(boxBeforeDrag).not.toBeNull();
+    await page.mouse.move(boxBeforeDrag!.x + 40, boxBeforeDrag!.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(boxBeforeDrag!.x + 120, boxBeforeDrag!.y + 70, { steps: 4 });
+    const boxDuringDrag = await docNode.boundingBox();
+    expect(boxDuringDrag).not.toBeNull();
+    expect(
+      Math.abs((boxDuringDrag?.x ?? 0) - (boxBeforeDrag?.x ?? 0)) > 20 ||
+        Math.abs((boxDuringDrag?.y ?? 0) - (boxBeforeDrag?.y ?? 0)) > 20,
+    ).toBe(true);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    const boxAfterEscDrag = await docNode.boundingBox();
+    expect(Math.abs((boxAfterEscDrag?.x ?? 0) - (boxBeforeDrag?.x ?? 0))).toBeLessThanOrEqual(2);
+    await expect(docNode).toHaveClass(/is-sel/);
+
+    const seHandle = docNode.locator('.vw-handle.is-se');
+    await expect(seHandle).toBeVisible();
+    const boxBeforeResize = await docNode.boundingBox();
+    const seBox = await seHandle.boundingBox();
+    expect(boxBeforeResize).not.toBeNull();
+    expect(seBox).not.toBeNull();
+    await page.mouse.move(seBox!.x + seBox!.width / 2, seBox!.y + seBox!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(seBox!.x + 70, seBox!.y + 50, { steps: 4 });
+    const boxDuringResize = await docNode.boundingBox();
+    expect((boxDuringResize?.width ?? 0) - (boxBeforeResize?.width ?? 0)).toBeGreaterThan(20);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    const boxAfterEscResize = await docNode.boundingBox();
+    expect(Math.abs((boxAfterEscResize?.width ?? 0) - (boxBeforeResize?.width ?? 0))).toBeLessThanOrEqual(2);
+    expect(Math.abs((boxAfterEscResize?.height ?? 0) - (boxBeforeResize?.height ?? 0))).toBeLessThanOrEqual(2);
+    expect(await undoBtn.isDisabled()).toBe(undoWasDisabledBeforeResize);
+    expect(await redoBtn.isDisabled()).toBe(redoWasDisabledBeforeResize);
+    await expect(docNode).toHaveClass(/is-sel/);
+
+    // Tier 4 Esc resets active Space pan tool without clearing selection
+    await page.locator('.vw-figstage').focus();
+    await page.keyboard.down('Space');
+    await expect(page.locator('.vw-figstage')).toHaveClass(/is-panning/);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.vw-figstage')).not.toHaveClass(/is-panning/);
+    await page.keyboard.up('Space');
+    await expect(docNode).toHaveClass(/is-sel/);
+
+    // Tier 5 Esc clears selection
+    await page.keyboard.press('Escape');
+    await expect(docNode).not.toHaveClass(/is-sel/);
+
+    // 6. FloatingEditor (media, text zero-clipping & failed-save draft preservation, foreground-exclusive Esc behind plugin overlay, subtitle, voice)
+    await docNode.dblclick();
+    const floatingEditor = page.locator('.vw-floating-editor[role="dialog"]');
+    await expect(floatingEditor).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-media');
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
+
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
+    const scriptNode = page.locator('.vw-node', { hasText: '定稿脚本' }).first();
+    await expect(scriptNode).toBeVisible();
+    await scriptNode.dblclick();
+    await expect(floatingEditor).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-text');
+
+    // Verify FloatingEditor close & save buttons remain inside viewport (zero clipping at 320px and desktop)
+    const feBox = await floatingEditor.boundingBox();
+    const closeBtn = floatingEditor.getByRole('button', { name: '关闭编辑器' });
+    const saveBtn = floatingEditor.getByRole('button', { name: '保存更改' });
+    const closeBox = await closeBtn.boundingBox();
+    const saveBox = await saveBtn.boundingBox();
+    expect(feBox).not.toBeNull();
+    expect(closeBox).not.toBeNull();
+    expect(saveBox).not.toBeNull();
+    expect(feBox!.x).toBeGreaterThanOrEqual(-0.5);
+    expect(feBox!.x + feBox!.width).toBeLessThanOrEqual((viewport?.width ?? 1440) + 1);
+    expect(closeBox!.x + closeBox!.width).toBeLessThanOrEqual((viewport?.width ?? 1440) + 1);
+    expect(saveBox!.x + saveBox!.width).toBeLessThanOrEqual((viewport?.width ?? 1440) + 1);
+    await expect(closeBtn).toBeVisible();
+    await expect(saveBtn).toBeVisible();
+
+    // Foreground-exclusive Esc: open plugin overlay above FloatingEditor; 1st Esc closes ONLY plugin, keeps FloatingEditor open
+    await leftRail.getByRole('button', { name: '偏好设置' }).click();
+    const pluginOverlay = page.locator('.plugin-overlay-layer[role="dialog"]');
+    await expect(pluginOverlay).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(pluginOverlay).toHaveCount(0);
+    await expect(floatingEditor).toBeVisible();
+
+    // Failed save preserves edited draft and keeps FloatingEditor open with alert
+    const docTextarea = floatingEditor.locator('textarea');
+    await expect(docTextarea).toBeVisible();
+    const originalDocText = await docTextarea.inputValue();
+    const draftDocText = `${originalDocText}\n\n[草稿保留校验]`;
+    await docTextarea.fill(draftDocText);
+    await page.evaluate(() => {
+      const subtleObj = window.crypto?.subtle as unknown as {
+        digest: (...args: unknown[]) => Promise<ArrayBuffer>;
+        __origDigest?: (...args: unknown[]) => Promise<ArrayBuffer>;
+      };
+      if (subtleObj && !subtleObj.__origDigest) {
+        subtleObj.__origDigest = subtleObj.digest.bind(subtleObj);
+        subtleObj.digest = async () => {
+          throw new Error('模拟写入校验失败');
+        };
+      }
+    });
+    await saveBtn.click();
+    await expect(floatingEditor.locator('[role="alert"]')).toContainText('模拟写入校验失败');
+    await expect(floatingEditor).toBeVisible();
+    await expect(docTextarea).toHaveValue(draftDocText);
+    await page.evaluate(() => {
+      const subtleObj = window.crypto?.subtle as unknown as {
+        digest: (...args: unknown[]) => Promise<ArrayBuffer>;
+        __origDigest?: (...args: unknown[]) => Promise<ArrayBuffer>;
+      };
+      if (subtleObj && subtleObj.__origDigest) {
+        subtleObj.digest = subtleObj.__origDigest;
+        delete subtleObj.__origDigest;
+      }
+    });
+    await closeBtn.click();
+    await expect(floatingEditor).toHaveCount(0);
+    await scriptNode.dblclick();
+    await expect(floatingEditor).toBeVisible();
+    await expect(floatingEditor.locator('textarea')).toHaveValue(draftDocText);
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
+
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
+    await page.waitForTimeout(280);
+    const subNode = page.locator('.vw-node', { hasText: '字幕' }).first();
+    await expect(subNode).toBeVisible();
+    await subNode.dblclick();
+    await expect(floatingEditor).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-subtitle');
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
+
+    const voiceNode = page.locator('.vw-node', { hasText: '旁白配音' }).first();
+    await expect(voiceNode).toBeVisible();
+    await voiceNode.dblclick();
+    const voiceEditor = page.locator('.vw-voice-ed');
+    await expect(voiceEditor).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'voice-studio-editor');
+    await voiceEditor.getByRole('button', { name: '+ 新增句' }).click();
+    await voiceEditor.locator('.vw-voice-row').last().getByRole('button', { name: '试听' }).click();
+    await expect(floatingEditor.locator('[role="alert"]')).toContainText('尚未合成真实音频文件');
+
+    const timbreTrigger = voiceEditor.locator('button.dk-select-btn[aria-haspopup="listbox"]').first();
+    await timbreTrigger.click();
+    const timbreMenu = voiceEditor.locator('.dk-select-menu[role="listbox"]').first();
+    await expect(timbreMenu).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(timbreMenu).toHaveCount(0);
+    await expect(floatingEditor).toBeVisible();
+    await expect(timbreTrigger).toBeFocused();
+
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
+
+    expect(errors).toEqual([]);
+  });
+});
