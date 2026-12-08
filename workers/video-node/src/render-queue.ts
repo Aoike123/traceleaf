@@ -38,8 +38,8 @@ import {
   parseComposition,
   type Composition,
   type CompositionLayer,
-} from '../nodes/composition/shared/document.ts';
-import { compositionFrames } from '../nodes/composition/shared/clock.ts';
+} from './remotion/document.ts';
+import { compositionFrames } from './remotion/clock.ts';
 
 export type RenderJobExecutor = (job: RenderJobRecord) => Promise<{ outputPath: string }>;
 
