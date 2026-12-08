@@ -797,8 +797,8 @@ fn open_at_read_only_preflight_rejects_overlap_before_creating_wal() {
     .unwrap();
     drop(db);
 
-    let wal = base.join("meridian.sqlite-wal");
-    let shm = base.join("meridian.sqlite-shm");
+    let wal = data.join("meridian.sqlite-wal");
+    let shm = data.join("meridian.sqlite-shm");
     let _ = std::fs::remove_file(&wal);
     let _ = std::fs::remove_file(&shm);
 
@@ -904,4 +904,587 @@ fn media_job_telemetry_view_serialization_covers_all_status_values() {
             Some(format!("job_{status}").as_str())
         );
     }
+}
+
+#[tokio::test]
+async fn upsert_employee_holds_thread_lock_across_commit_and_cache_sync() {
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct CaptureTransport {
+        requests: Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    struct OkBody(VecDeque<Vec<u8>>);
+
+    #[async_trait]
+    impl WireBody for OkBody {
+        async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, WireError> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    #[async_trait]
+    impl WireTransport for CaptureTransport {
+        async fn send(&self, request: WireRequest) -> Result<Box<dyn WireBody>, WireError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((request.url, request.body));
+            Ok(Box::new(OkBody(VecDeque::from(vec![
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_vec(),
+            ]))))
+        }
+    }
+
+    let data = temp_dir("upsert-lock-race-data");
+    let ws_root = temp_dir("upsert-lock-race-ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let transport = Arc::new(CaptureTransport::default());
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            transport: Some(transport.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.upsert_pool_endpoint(crate::dto::UpsertPoolEndpointRequest {
+        id: "ep_1".into(),
+        pool_id: "pool_1".into(),
+        endpoint_kind: EndpointKind::LlmApi {
+            protocol: LlmProtocol::OpenaiCompletions,
+            base_url: "https://p1.example.invalid".into(),
+        },
+        credential_ref: String::new(),
+        models: vec!["gpt-5.4".into()],
+        weight: Some(100),
+        max_concurrency: Some(2),
+        enabled: Some(true),
+        secret: None,
+    })
+    .await
+    .unwrap();
+    let ws = app
+        .register_workspace("code", &ws_root.to_string_lossy(), None)
+        .await
+        .unwrap();
+    let dept = app
+        .upsert_department(UpsertDepartmentRequest {
+            id: None,
+            name: "Eng".into(),
+            description: String::new(),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    let emp = app
+        .upsert_employee(UpsertEmployeeRequest {
+            id: Some("emp_lock_race".into()),
+            department_id: dept.id.clone(),
+            name: "Coder".into(),
+            persona_prompt: String::new(),
+            avatar_kind: "orb".into(),
+            role_id: "coder".into(),
+            method_id: None,
+            combo_hub_id: None,
+            model_hub: None,
+            workspace_id: Some(ws.id.clone()),
+            view_kind: EmployeeViewKind::from("code"),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    let thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws.id,
+            studio_id: "code".into(),
+            role_id: "coder".into(),
+            title: "Lock Order".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "pool_1".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+            parent_thread_id: None,
+            employee_id: Some(emp.id.clone()),
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap();
+
+    // Warm the runtime cache with the old `coder` role.
+    app.runtime().cancel(&thr.thread_id).await.unwrap();
+    assert!(app.runtime().is_thread_cached(&thr.thread_id));
+
+    let (gate, mut ctrl) = crate::TestPauseGate::pair();
+    *app.post_commit_pause.lock().unwrap() = Some(gate);
+
+    let app_upsert = app.clone();
+    let emp_id = emp.id.clone();
+    let dept_id = dept.id.clone();
+    let ws_id = app
+        .db()
+        .thread(&thr.thread_id)
+        .unwrap()
+        .unwrap()
+        .workspace_id;
+    let upsert_handle = tokio::spawn(async move {
+        app_upsert
+            .upsert_employee(UpsertEmployeeRequest {
+                id: Some(emp_id),
+                department_id: dept_id,
+                name: "Coder".into(),
+                persona_prompt: String::new(),
+                avatar_kind: "orb".into(),
+                role_id: "reviewer".into(),
+                method_id: None,
+                combo_hub_id: None,
+                model_hub: None,
+                workspace_id: Some(ws_id),
+                view_kind: EmployeeViewKind::from("code"),
+                sort_order: Some(0),
+            })
+            .await
+    });
+
+    ctrl.wait_entered().await;
+    // DB commit already happened, but cache sync has not run yet and the thread lock is still held.
+    assert_eq!(
+        app.db().thread(&thr.thread_id).unwrap().unwrap().role_id,
+        "reviewer"
+    );
+
+    let mut rx = app.runtime().subscribe();
+    let app_send = app.clone();
+    let tid_send = thr.thread_id.clone();
+    let send_handle = tokio::spawn(async move {
+        app_send
+            .send_turn(
+                &tid_send,
+                TurnInput {
+                    text: "check tools".into(),
+                    image_paths: vec![],
+                    focus_json: None,
+                },
+            )
+            .await
+    });
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !send_handle.is_finished(),
+        "send_turn must block on thread_config_lock until cache sync completes"
+    );
+    assert!(
+        transport.requests.lock().unwrap().is_empty(),
+        "send_turn must not dispatch with stale cached role between DB commit and cache sync"
+    );
+
+    ctrl.release();
+    upsert_handle.await.unwrap().unwrap();
+    let sent = send_handle.await.unwrap().unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let os_runtime::RuntimeEvent::TurnCompleted {
+                turn_id, status, ..
+            } = rx.recv().await.unwrap()
+                && turn_id == sent.turn_id
+            {
+                assert_eq!(
+                    status,
+                    TurnFinishStatus::Completed,
+                    "turn failed: {:?}, db_track: {:?}",
+                    app.runtime().turn_error(&thr.thread_id, &sent.turn_id),
+                    app.db().thread(&thr.thread_id).unwrap().unwrap().track_json
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    {
+        let reqs = transport.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let tool_names: Vec<&str> = reqs[0]
+            .1
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.pointer("/function/name").and_then(|n| n.as_str()))
+            .collect();
+        assert!(
+            !tool_names.contains(&"code_write"),
+            "synced reviewer role must not expose coder write tool: {tool_names:?}"
+        );
+        assert!(tool_names.contains(&"code_read"));
+    }
+
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
+async fn delete_combo_hub_holds_thread_lock_across_commit_and_cache_sync() {
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct UrlTransport {
+        seen_urls: Mutex<Vec<String>>,
+    }
+
+    struct OkBody(VecDeque<Vec<u8>>);
+
+    #[async_trait]
+    impl WireBody for OkBody {
+        async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, WireError> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    #[async_trait]
+    impl WireTransport for UrlTransport {
+        async fn send(&self, request: WireRequest) -> Result<Box<dyn WireBody>, WireError> {
+            self.seen_urls.lock().unwrap().push(request.url);
+            Ok(Box::new(OkBody(VecDeque::from(vec![
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_vec(),
+            ]))))
+        }
+    }
+
+    let data = temp_dir("del-hub-lock-race-data");
+    let ws_root = temp_dir("del-hub-lock-race-ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let transport = Arc::new(UrlTransport::default());
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            transport: Some(transport.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (id, pool, url) in [
+        ("ep_hub", "pool_hub", "https://hub-pool.example.invalid"),
+        (
+            "ep_fallback",
+            "pool_fallback",
+            "https://fallback-pool.example.invalid",
+        ),
+    ] {
+        app.upsert_pool_endpoint(crate::dto::UpsertPoolEndpointRequest {
+            id: id.into(),
+            pool_id: pool.into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiCompletions,
+                base_url: url.into(),
+            },
+            credential_ref: String::new(),
+            models: vec!["gpt-5.4".into()],
+            weight: Some(100),
+            max_concurrency: Some(2),
+            enabled: Some(true),
+            secret: None,
+        })
+        .await
+        .unwrap();
+    }
+    app.set_role_route(crate::dto::SetRoleRouteRequest {
+        role_id: "director".into(),
+        studio_id: "video".into(),
+        primary_pool_id: "pool_fallback".into(),
+        fallback_pool_ids: vec![],
+        primary_track: Some(ExecutionTrack::Native {
+            pool_id: "pool_fallback".into(),
+            model: "gpt-5.4".into(),
+            reasoning_effort: None,
+        }),
+    })
+    .await
+    .unwrap();
+    let hub = app
+        .upsert_combo_hub(UpsertComboHubRequest {
+            id: Some("hub_lock_race".into()),
+            name: "Lock Race".into(),
+            description: String::new(),
+            primary_track: Some(ExecutionTrack::Native {
+                pool_id: "pool_hub".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            }),
+            step_assignments: vec![],
+            param_priority: ParamPriority::Role,
+        })
+        .await
+        .unwrap();
+    let ws = app
+        .register_workspace("video", &ws_root.to_string_lossy(), None)
+        .await
+        .unwrap();
+    let thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: ws.id,
+            studio_id: "video".into(),
+            role_id: "director".into(),
+            title: "Hub Lock Race".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "pool_hub".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+            parent_thread_id: None,
+            employee_id: None,
+            combo_hub_id: Some(hub.id.clone()),
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap();
+
+    // Warm runtime cache with the hub's track (`pool_hub`).
+    app.runtime().cancel(&thr.thread_id).await.unwrap();
+    assert!(app.runtime().is_thread_cached(&thr.thread_id));
+
+    let (gate, mut ctrl) = crate::TestPauseGate::pair();
+    *app.post_commit_pause.lock().unwrap() = Some(gate);
+
+    let app_del = app.clone();
+    let hub_id = hub.id.clone();
+    let del_handle = tokio::spawn(async move { app_del.delete_combo_hub(&hub_id).await });
+
+    ctrl.wait_entered().await;
+    assert!(app.db().combo_hub(&hub.id).unwrap().is_none());
+
+    let mut rx = app.runtime().subscribe();
+    let app_send = app.clone();
+    let tid_send = thr.thread_id.clone();
+    let send_handle = tokio::spawn(async move {
+        app_send
+            .send_turn(
+                &tid_send,
+                TurnInput {
+                    text: "after hub delete".into(),
+                    image_paths: vec![],
+                    focus_json: None,
+                },
+            )
+            .await
+    });
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !send_handle.is_finished(),
+        "send_turn must block on thread_config_lock until hub cache sync/eviction completes"
+    );
+    assert!(transport.seen_urls.lock().unwrap().is_empty());
+
+    ctrl.release();
+    del_handle.await.unwrap().unwrap();
+    let sent = send_handle.await.unwrap().unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let os_runtime::RuntimeEvent::TurnCompleted {
+                turn_id, status, ..
+            } = rx.recv().await.unwrap()
+                && turn_id == sent.turn_id
+            {
+                assert_eq!(
+                    status,
+                    TurnFinishStatus::Completed,
+                    "turn failed: {:?}, db_track: {:?}",
+                    app.runtime().turn_error(&thr.thread_id, &sent.turn_id),
+                    app.db().thread(&thr.thread_id).unwrap().unwrap().track_json
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    {
+        let urls = transport.seen_urls.lock().unwrap();
+        assert_eq!(urls.len(), 1);
+        assert!(
+            urls[0].starts_with("https://fallback-pool.example.invalid"),
+            "send_turn must use recomputed fallback track, got: {:?}",
+            urls[0]
+        );
+    }
+
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
+async fn create_thread_atomically_rejects_concurrent_employee_or_hub_mutation_before_insert() {
+    let data = temp_dir("create-thread-atomic-data");
+    let ws_root = temp_dir("create-thread-atomic-ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let app = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ws = app
+        .register_workspace("code", &ws_root.to_string_lossy(), None)
+        .await
+        .unwrap();
+    let dept = app
+        .upsert_department(UpsertDepartmentRequest {
+            id: None,
+            name: "Eng".into(),
+            description: String::new(),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    let emp = app
+        .upsert_employee(UpsertEmployeeRequest {
+            id: Some("emp_toctou".into()),
+            department_id: dept.id.clone(),
+            name: "Worker".into(),
+            persona_prompt: String::new(),
+            avatar_kind: "orb".into(),
+            role_id: "coder".into(),
+            method_id: None,
+            combo_hub_id: None,
+            model_hub: None,
+            workspace_id: Some(ws.id.clone()),
+            view_kind: EmployeeViewKind::from("code"),
+            sort_order: Some(0),
+        })
+        .await
+        .unwrap();
+    let hub = app
+        .upsert_combo_hub(UpsertComboHubRequest {
+            id: Some("hub_toctou".into()),
+            name: "Transient Hub".into(),
+            description: String::new(),
+            primary_track: None,
+            step_assignments: vec![],
+            param_priority: ParamPriority::Role,
+        })
+        .await
+        .unwrap();
+
+    // Case 1: employee role changes between preflight and INSERT INTO threads.
+    let (gate_role, mut ctrl_role) = crate::TestPauseGate::pair();
+    *app.pre_create_thread_pause.lock().unwrap() = Some(gate_role);
+    let app_create = app.clone();
+    let ws_id = ws.id.clone();
+    let emp_id = emp.id.clone();
+    let create_handle = tokio::spawn(async move {
+        app_create
+            .create_thread(CreateThreadSpec {
+                workspace_id: ws_id,
+                studio_id: "code".into(),
+                role_id: String::new(),
+                title: "Race Role".into(),
+                track: ExecutionTrack::Native {
+                    pool_id: "api".into(),
+                    model: "gpt-5.4".into(),
+                    reasoning_effort: None,
+                },
+                parent_thread_id: None,
+                employee_id: Some(emp_id),
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
+            })
+            .await
+    });
+    ctrl_role.wait_entered().await;
+    app.upsert_employee(UpsertEmployeeRequest {
+        id: Some(emp.id.clone()),
+        department_id: dept.id.clone(),
+        name: "Worker".into(),
+        persona_prompt: String::new(),
+        avatar_kind: "orb".into(),
+        role_id: "reviewer".into(),
+        method_id: None,
+        combo_hub_id: None,
+        model_hub: None,
+        workspace_id: Some(ws.id.clone()),
+        view_kind: EmployeeViewKind::from("code"),
+        sort_order: Some(0),
+    })
+    .await
+    .unwrap();
+    ctrl_role.release();
+    let role_err = create_handle.await.unwrap().unwrap_err();
+    assert!(
+        matches!(role_err, AppError::Conflict(_)),
+        "expected Conflict when employee role changed before INSERT, got: {role_err:?}"
+    );
+
+    // Case 2: combo_hub is deleted between preflight and INSERT INTO threads.
+    let (gate_hub, mut ctrl_hub) = crate::TestPauseGate::pair();
+    *app.pre_create_thread_pause.lock().unwrap() = Some(gate_hub);
+    let app_create_hub = app.clone();
+    let ws_id = ws.id.clone();
+    let emp_id = emp.id.clone();
+    let hub_id = hub.id.clone();
+    let create_hub_handle = tokio::spawn(async move {
+        app_create_hub
+            .create_thread(CreateThreadSpec {
+                workspace_id: ws_id,
+                studio_id: "code".into(),
+                role_id: "reviewer".into(),
+                title: "Race Hub".into(),
+                track: ExecutionTrack::Native {
+                    pool_id: "api".into(),
+                    model: "gpt-5.4".into(),
+                    reasoning_effort: None,
+                },
+                parent_thread_id: None,
+                employee_id: Some(emp_id),
+                combo_hub_id: Some(hub_id),
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
+            })
+            .await
+    });
+    ctrl_hub.wait_entered().await;
+    app.delete_combo_hub(&hub.id).await.unwrap();
+    ctrl_hub.release();
+    let hub_err = create_hub_handle.await.unwrap().unwrap_err();
+    assert!(
+        matches!(hub_err, AppError::Conflict(_)),
+        "expected Conflict when combo_hub was deleted before INSERT, got: {hub_err:?}"
+    );
+
+    let count: i64 = app
+        .db()
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(count, 0, "no threads may be committed on atomic rejection");
+
+    let _ = app.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws_root);
 }

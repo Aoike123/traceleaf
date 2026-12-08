@@ -818,3 +818,114 @@ async fn scoped_mcp_gate_rejects_unsupported_tool_schema_keyword() {
         "expected schema validation error for exclusiveMinimum, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn scoped_mcp_gate_list_tools_rejects_unsupported_tool_schema_keyword() {
+    struct BadSchemaListStudio;
+
+    #[async_trait]
+    impl StudioPlugin for BadSchemaListStudio {
+        fn manifest(&self) -> StudioManifest {
+            StudioManifest {
+                id: "studio".into(),
+                label: "BadSchemaList".into(),
+                icon: "code".into(),
+                concurrency_mode: ConcurrencyMode::ResourceLease,
+                cost_unit_label: None,
+            }
+        }
+        async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+            Ok(vec![
+                ToolDef {
+                    name: "good_tool".into(),
+                    description: "good".into(),
+                    parameters_schema: json!({"type": "object"}),
+                    is_write: false,
+                    is_concurrency_safe: true,
+                },
+                ToolDef {
+                    name: "bad_uncalled_tool".into(),
+                    description: "bad".into(),
+                    parameters_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "items": { "type": "array", "uniqueItems": true }
+                        }
+                    }),
+                    is_write: false,
+                    is_concurrency_safe: true,
+                },
+            ])
+        }
+        fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+            Vec::new()
+        }
+        async fn call_tool(
+            &self,
+            _: &StudioSessionCtx,
+            _: ToolCall,
+        ) -> Result<ToolResult, StudioError> {
+            unreachable!("list_tools must reject before call_tool")
+        }
+        async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+        async fn render_context(
+            &self,
+            _: &StudioSessionCtx,
+        ) -> Result<StudioContextBlock, StudioError> {
+            unreachable!()
+        }
+        async fn verify_edits(
+            &self,
+            _: &StudioSessionCtx,
+            _: &[String],
+        ) -> Result<Vec<String>, StudioError> {
+            Ok(vec![])
+        }
+        async fn prepare_workspace(
+            &self,
+            _: PrepareWorkspaceReq,
+        ) -> Result<WorkspaceHandle, StudioError> {
+            unreachable!()
+        }
+        async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+    }
+
+    let (events_tx, _) = broadcast::channel(8);
+    let mut gate = ScopedMcpGate::new(
+        ScopedMcpGateConfig {
+            session_token: "tok".into(),
+            thread_id: "thread".into(),
+            studio_id: "studio".into(),
+            workspace_id: "ws".into(),
+            max_verify_steer_retries: 1,
+        },
+        ctx(),
+        Arc::new(BadSchemaListStudio),
+        Arc::new(Leases::default()),
+        Some(["good_tool".into()].into_iter().collect()),
+        events_tx,
+        "turn_bad_schema_list".into(),
+        4,
+    )
+    .unwrap();
+    gate.authenticate("tok").unwrap();
+
+    let err = gate.list_tools().await.unwrap_err();
+    assert!(
+        err.to_string().contains("uniqueItems"),
+        "expected list_tools schema validation error for uniqueItems, got: {err}"
+    );
+
+    let mutex_gate = tokio::sync::Mutex::new(gate);
+    let mutex_err = ScopedMcpGate::list_tools_from_mutex(&mutex_gate, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        mutex_err.to_string().contains("uniqueItems"),
+        "expected list_tools_from_mutex schema validation error for uniqueItems, got: {mutex_err}"
+    );
+}

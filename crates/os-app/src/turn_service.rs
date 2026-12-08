@@ -186,6 +186,8 @@ impl MeridianApp {
             ));
         }
         crate::sync_track_quota_guard(&self.quota_guards, &spec.track);
+        #[cfg(test)]
+        self.maybe_pause_before_create_thread().await;
         Ok(self.runtime.create_thread(spec).await?)
     }
 

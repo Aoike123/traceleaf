@@ -3,7 +3,13 @@
 //! Organization service (`#58–#69`): dynamic departments, employees (bots),
 //! N:M `sop_methods <-> combo_hubs`, and zero-restart thread `ComboHub` / `UsagePriority` switching.
 
+use std::collections::HashSet;
+
 use os_core::time::now_ms;
+
+/// Bounded retry cap when concurrent thread creation/binding expands the set of
+/// per-thread config locks needed before committing an employee or combo-hub mutation.
+const MAX_THREAD_LOCK_RETRIES: usize = 32;
 use os_db::{
     ComboHub, Department, Employee, MethodComboBindingRow, rusqlite::OptionalExtension,
     rusqlite::params,
@@ -226,6 +232,39 @@ impl MeridianApp {
                 "unknown studio `{view_kind}` for employee view_kind"
             )));
         }
+        let request_id = request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let combo_hub_id = request
+            .combo_hub_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let method_id = request
+            .method_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let workspace_id = request
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let avatar_kind = if request.avatar_kind.trim().is_empty() {
+            "orb".to_string()
+        } else {
+            request.avatar_kind.trim().to_string()
+        };
+        let persona_prompt = request.persona_prompt;
+        let model_hub_override = request.model_hub;
+        let sort_order = request.sort_order;
+
         let endpoints: Vec<os_pool::PoolEndpoint> = self
             .pool_router
             .statuses()
@@ -235,221 +274,289 @@ impl MeridianApp {
             .collect();
         let healthy_endpoints =
             crate::config_resolver::preload_healthy_endpoints(&endpoints, Some(&self.pool_router))?;
-        let quota_guards = self.quota_guards.clone();
-        let db = self.db.clone();
-        let (record, updated_threads) = tokio::task::spawn_blocking(move || {
-            let mut tx_app_err: Option<AppError> = None;
-            let res = db.write_transaction(|tx| {
-                let dept_exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM departments WHERE id = ?1)",
-                    [&dept_id],
-                    |r| r.get(0),
-                )?;
-                if !dept_exists {
-                    tx_app_err = Some(AppError::NotFound(format!("department `{dept_id}` not found")));
-                    return Err(os_db::DbError::InvalidData("not found".into()));
-                }
-                let combo_hub_id = request
-                    .combo_hub_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if let Some(ref cid) = combo_hub_id {
-                    let hub_exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM combo_hubs WHERE id = ?1)",
-                        [cid],
-                        |r| r.get(0),
-                    )?;
-                    if !hub_exists {
-                        tx_app_err = Some(AppError::NotFound(format!("combo_hub `{cid}` not found")));
-                        return Err(os_db::DbError::InvalidData("not found".into()));
-                    }
-                }
-                let method_id = request
-                    .method_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if let Some(ref mid) = method_id {
-                    let method_exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sop_methods WHERE id = ?1)",
-                        [mid],
-                        |r| r.get(0),
-                    )?;
-                    if !method_exists {
-                        tx_app_err = Some(AppError::NotFound(format!("method `{mid}` not found")));
-                        return Err(os_db::DbError::InvalidData("not found".into()));
-                    }
-                }
-                let workspace_id = request
-                    .workspace_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if let Some(ref wid) = workspace_id {
-                    let ws = tx
+
+        let mut locked_tids: Vec<String> = if let Some(ref eid) = request_id {
+            let db = self.db.clone();
+            let eid_q = eid.clone();
+            let next_role = role_id.clone();
+            tokio::task::spawn_blocking(move || {
+                db.with_conn(|conn| {
+                    let cur_role: Option<String> = conn
                         .query_row(
-                            "SELECT studio_id FROM workspaces WHERE id = ?1",
-                            [wid],
-                            |r| r.get::<_, String>(0),
+                            "SELECT role_id FROM employees WHERE id = ?1",
+                            [&eid_q],
+                            |r| r.get(0),
                         )
                         .optional()?;
-                    let Some(ws_studio_id) = ws else {
-                        tx_app_err = Some(AppError::NotFound(format!("workspace `{wid}` not found")));
-                        return Err(os_db::DbError::InvalidData("not found".into()));
-                    };
-                    if ws_studio_id != view_kind {
-                        tx_app_err = Some(AppError::InvalidArgument(format!(
-                            "workspace `{wid}` studio `{ws_studio_id}` does not match employee view_kind `{view_kind}`"
-                        )));
-                        return Err(os_db::DbError::InvalidData("studio mismatch".into()));
+                    if cur_role.as_deref().is_some_and(|r| r != next_role) {
+                        let mut stmt = conn.prepare(
+                            "SELECT id FROM threads WHERE employee_id = ?1 AND archived = 0 ORDER BY id ASC",
+                        )?;
+                        let rows = stmt.query_map([&eid_q], |r| r.get::<_, String>(0))?;
+                        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                    } else {
+                        Ok(Vec::new())
                     }
-                }
+                })
+            })
+            .await
+            .map_err(|e| AppError::Runtime(format!("query employee threads failed: {e}")))??
+        } else {
+            Vec::new()
+        };
 
-                let now = now_ms();
-                let id = request
-                    .id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("emp_{}", Uuid::new_v4().simple()));
-                let existing = tx
-                    .query_row("SELECT * FROM employees WHERE id = ?1", [&id], Employee::read)
-                    .optional()?;
-                let role_changed = existing
-                    .as_ref()
-                    .is_some_and(|e| e.role_id != role_id);
+        for attempt in 0..MAX_THREAD_LOCK_RETRIES {
+            locked_tids.sort();
+            locked_tids.dedup();
+            let mut thread_locks = Vec::with_capacity(locked_tids.len());
+            for tid in &locked_tids {
+                thread_locks.push(self.lock_thread_config(tid).await);
+            }
 
-                let model_hub = match request.model_hub {
-                    Some(hub) => hub,
-                    None => match existing.as_ref() {
-                        Some(e) => serde_json::from_str(&e.model_hub_json).map_err(|err| {
-                            tx_app_err = Some(AppError::Database(format!(
-                                "corrupt employee `{}` model_hub_json: {err}",
-                                e.id
+            let db = self.db.clone();
+            let quota_guards = self.quota_guards.clone();
+            let endpoints_q = endpoints.clone();
+            let healthy_q = healthy_endpoints.clone();
+            let dept_id_q = dept_id.clone();
+            let name_q = name.clone();
+            let role_id_q = role_id.clone();
+            let view_kind_q = view_kind.clone();
+            let request_id_q = request_id.clone();
+            let combo_hub_id_q = combo_hub_id.clone();
+            let method_id_q = method_id.clone();
+            let workspace_id_q = workspace_id.clone();
+            let avatar_kind_q = avatar_kind.clone();
+            let persona_prompt_q = persona_prompt.clone();
+            let model_hub_q = model_hub_override.clone();
+            let locked_set_owned = locked_tids.clone();
+
+            enum UpsertTxOutcome {
+                Committed(Box<EmployeeRecord>, Vec<(String, String, ExecutionTrack)>),
+                RetryWithLocks(Vec<String>),
+            }
+
+            let outcome = tokio::task::spawn_blocking(move || {
+                let locked_set: HashSet<&str> =
+                    locked_set_owned.iter().map(String::as_str).collect();
+                let mut tx_app_err: Option<AppError> = None;
+                let mut retry_tids: Option<Vec<String>> = None;
+                let res = db.write_transaction(|tx| {
+                    let dept_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM departments WHERE id = ?1)",
+                        [&dept_id_q],
+                        |r| r.get(0),
+                    )?;
+                    if !dept_exists {
+                        tx_app_err = Some(AppError::NotFound(format!(
+                            "department `{dept_id_q}` not found"
+                        )));
+                        return Err(os_db::DbError::InvalidData("not found".into()));
+                    }
+                    if let Some(ref cid) = combo_hub_id_q {
+                        let hub_exists: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM combo_hubs WHERE id = ?1)",
+                            [cid],
+                            |r| r.get(0),
+                        )?;
+                        if !hub_exists {
+                            tx_app_err =
+                                Some(AppError::NotFound(format!("combo_hub `{cid}` not found")));
+                            return Err(os_db::DbError::InvalidData("not found".into()));
+                        }
+                    }
+                    if let Some(ref mid) = method_id_q {
+                        let method_exists: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sop_methods WHERE id = ?1)",
+                            [mid],
+                            |r| r.get(0),
+                        )?;
+                        if !method_exists {
+                            tx_app_err =
+                                Some(AppError::NotFound(format!("method `{mid}` not found")));
+                            return Err(os_db::DbError::InvalidData("not found".into()));
+                        }
+                    }
+                    if let Some(ref wid) = workspace_id_q {
+                        let ws = tx
+                            .query_row(
+                                "SELECT studio_id FROM workspaces WHERE id = ?1",
+                                [wid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?;
+                        let Some(ws_studio_id) = ws else {
+                            tx_app_err =
+                                Some(AppError::NotFound(format!("workspace `{wid}` not found")));
+                            return Err(os_db::DbError::InvalidData("not found".into()));
+                        };
+                        if ws_studio_id != view_kind_q {
+                            tx_app_err = Some(AppError::InvalidArgument(format!(
+                                "workspace `{wid}` studio `{ws_studio_id}` does not match employee view_kind `{view_kind_q}`"
                             )));
-                            os_db::DbError::InvalidData("corrupt model_hub_json".into())
-                        })?,
-                        None => ModelCombinationHub::default(),
-                    },
-                };
-                let model_hub_json = serde_json::to_string(&model_hub).map_err(|e| {
-                    tx_app_err = Some(AppError::InvalidArgument(e.to_string()));
-                    os_db::DbError::InvalidData(e.to_string())
-                })?;
+                            return Err(os_db::DbError::InvalidData("studio mismatch".into()));
+                        }
+                    }
 
-                let avatar_kind = if request.avatar_kind.trim().is_empty() {
-                    "orb".to_string()
-                } else {
-                    request.avatar_kind.trim().to_string()
-                };
-                let row = Employee {
-                    id: id.clone(),
-                    department_id: dept_id,
-                    name,
-                    persona_prompt: request.persona_prompt,
-                    avatar_kind,
-                    role_id: role_id.clone(),
-                    method_id,
-                    combo_hub_id,
-                    model_hub_json,
-                    workspace_id,
-                    view_kind,
-                    status: existing
+                    let now = now_ms();
+                    let id = request_id_q
+                        .clone()
+                        .unwrap_or_else(|| format!("emp_{}", Uuid::new_v4().simple()));
+                    let existing = tx
+                        .query_row("SELECT * FROM employees WHERE id = ?1", [&id], Employee::read)
+                        .optional()?;
+                    let role_changed = existing
                         .as_ref()
-                        .map(|e| e.status.clone())
-                        .unwrap_or_else(|| "idle".to_string()),
-                    sort_order: request
-                        .sort_order
-                        .map(i64::from)
-                        .unwrap_or_else(|| existing.as_ref().map_or(0, |e| e.sort_order)),
-                    created_at_ms: existing.as_ref().map_or(now, |e| e.created_at_ms),
-                    updated_at_ms: now,
-                };
+                        .is_some_and(|e| e.role_id != role_id_q);
 
-                os_db::OsDb::save_employee_tx(tx, &row)?;
-                if row.combo_hub_id.is_some() {
-                    os_db::OsDb::clear_config_notice_conn(tx, "employee", &row.id)?;
-                }
-
-                let mut synced_threads = Vec::new();
-                if role_changed {
-                    let emp_threads: Vec<(String, String)> = {
+                    let emp_threads: Vec<(String, String)> = if role_changed {
                         let mut stmt = tx.prepare(
                             "SELECT id, status FROM threads WHERE employee_id = ?1 AND archived = 0",
                         )?;
-                        let rows = stmt.query_map([&row.id], |r| {
+                        let rows = stmt.query_map([&id], |r| {
                             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                         })?;
-                        rows.collect::<Result<Vec<_>, _>>()?
+                        let list = rows.collect::<Result<Vec<_>, _>>()?;
+                        if let Some((active_tid, active_status)) = list
+                            .iter()
+                            .find(|(_, st)| matches!(st.as_str(), "running" | "blocked"))
+                        {
+                            tx_app_err = Some(AppError::Conflict(format!(
+                                "cannot change role_id for employee `{id}` while thread `{active_tid}` is `{active_status}`"
+                            )));
+                            return Err(os_db::DbError::Conflict("active employee thread".into()));
+                        }
+                        if list.iter().any(|(tid, _)| !locked_set.contains(tid.as_str())) {
+                            retry_tids = Some(list.into_iter().map(|(tid, _)| tid).collect());
+                            return Err(os_db::DbError::Conflict("retry thread locks".into()));
+                        }
+                        list
+                    } else {
+                        Vec::new()
                     };
-                    if let Some((active_tid, active_status)) = emp_threads
-                        .iter()
-                        .find(|(_, st)| matches!(st.as_str(), "running" | "blocked"))
-                    {
-                        tx_app_err = Some(AppError::Conflict(format!(
-                            "cannot change role_id for employee `{}` while thread `{active_tid}` is `{active_status}`",
-                            row.id
-                        )));
-                        return Err(os_db::DbError::Conflict("active employee thread".into()));
+
+                    let model_hub = match model_hub_q {
+                        Some(hub) => hub,
+                        None => match existing.as_ref() {
+                            Some(e) => serde_json::from_str(&e.model_hub_json).map_err(|err| {
+                                tx_app_err = Some(AppError::Database(format!(
+                                    "corrupt employee `{}` model_hub_json: {err}",
+                                    e.id
+                                )));
+                                os_db::DbError::InvalidData("corrupt model_hub_json".into())
+                            })?,
+                            None => ModelCombinationHub::default(),
+                        },
+                    };
+                    let model_hub_json = serde_json::to_string(&model_hub).map_err(|e| {
+                        tx_app_err = Some(AppError::InvalidArgument(e.to_string()));
+                        os_db::DbError::InvalidData(e.to_string())
+                    })?;
+
+                    let row = Employee {
+                        id: id.clone(),
+                        department_id: dept_id_q,
+                        name: name_q,
+                        persona_prompt: persona_prompt_q,
+                        avatar_kind: avatar_kind_q,
+                        role_id: role_id_q.clone(),
+                        method_id: method_id_q,
+                        combo_hub_id: combo_hub_id_q,
+                        model_hub_json,
+                        workspace_id: workspace_id_q,
+                        view_kind: view_kind_q,
+                        status: existing
+                            .as_ref()
+                            .map(|e| e.status.clone())
+                            .unwrap_or_else(|| "idle".to_string()),
+                        sort_order: sort_order
+                            .map(i64::from)
+                            .unwrap_or_else(|| existing.as_ref().map_or(0, |e| e.sort_order)),
+                        created_at_ms: existing.as_ref().map_or(now, |e| e.created_at_ms),
+                        updated_at_ms: now,
+                    };
+
+                    os_db::OsDb::save_employee_tx(tx, &row)?;
+                    if row.combo_hub_id.is_some() {
+                        os_db::OsDb::clear_config_notice_conn(tx, "employee", &row.id)?;
                     }
-                    tx.execute(
-                        "UPDATE threads SET role_id = ?1, updated_at_ms = max(updated_at_ms, ?2)
-                         WHERE employee_id = ?3 AND archived = 0",
-                        params![&row.role_id, now, &row.id],
-                    )?;
-                    for (tid, _) in emp_threads {
-                        let plan = crate::config_resolver::resolve_thread_effective_track_tx(
-                            tx,
-                            &endpoints,
-                            healthy_endpoints.clone(),
-                            Some(&quota_guards),
-                            &tid,
-                        )
-                        .map_err(|e| {
-                            tx_app_err = Some(AppError::Runtime(e.to_string()));
-                            os_db::DbError::InvalidData("resolve track failed".into())
-                        })?;
-                        let encoded_track = serde_json::to_string(&plan.track).map_err(|e| {
-                            os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
-                                Box::new(e),
-                            ))
-                        })?;
+
+                    let mut synced_threads = Vec::new();
+                    if role_changed {
                         tx.execute(
-                            "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
-                            params![encoded_track, now, &tid],
+                            "UPDATE threads SET role_id = ?1, updated_at_ms = max(updated_at_ms, ?2)
+                             WHERE employee_id = ?3 AND archived = 0",
+                            params![&row.role_id, now, &row.id],
                         )?;
-                        synced_threads.push((tid, row.role_id.clone(), plan.track));
+                        for (tid, _) in emp_threads {
+                            let plan = crate::config_resolver::resolve_thread_effective_track_tx(
+                                tx,
+                                &endpoints_q,
+                                healthy_q.clone(),
+                                Some(&quota_guards),
+                                &tid,
+                            )
+                            .map_err(|e| {
+                                tx_app_err = Some(AppError::Runtime(e.to_string()));
+                                os_db::DbError::InvalidData("resolve track failed".into())
+                            })?;
+                            let encoded_track = serde_json::to_string(&plan.track).map_err(|e| {
+                                os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
+                                    Box::new(e),
+                                ))
+                            })?;
+                            tx.execute(
+                                "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
+                                params![encoded_track, now, &tid],
+                            )?;
+                            synced_threads.push((tid, row.role_id.clone(), plan.track));
+                        }
+                    }
+
+                    let missing = os_db::OsDb::get_config_notice_conn(tx, "employee", &row.id)?;
+                    let rec = employee_to_record(row, missing).map_err(|e| {
+                        tx_app_err = Some(e);
+                        os_db::DbError::InvalidData("employee record decode".into())
+                    })?;
+                    Ok((rec, synced_threads))
+                });
+                if let Some(next_tids) = retry_tids {
+                    return Ok::<_, AppError>(UpsertTxOutcome::RetryWithLocks(next_tids));
+                }
+                match res {
+                    Ok((rec, synced)) => Ok(UpsertTxOutcome::Committed(Box::new(rec), synced)),
+                    Err(err) => Err(tx_app_err.unwrap_or_else(|| AppError::from(err))),
+                }
+            })
+            .await
+            .map_err(|e| AppError::Runtime(format!("upsert employee failed: {e}")))??;
+
+            match outcome {
+                UpsertTxOutcome::RetryWithLocks(next_tids) => {
+                    drop(thread_locks);
+                    locked_tids = next_tids;
+                    if attempt + 1 >= MAX_THREAD_LOCK_RETRIES {
+                        return Err(AppError::Conflict(
+                            "upsert_employee exceeded thread lock retry limit under concurrent thread creation".into(),
+                        ));
                     }
                 }
-
-                let missing = os_db::OsDb::get_config_notice_conn(tx, "employee", &row.id)?;
-                let rec = employee_to_record(row, missing).map_err(|e| {
-                    tx_app_err = Some(e);
-                    os_db::DbError::InvalidData("employee record decode".into())
-                })?;
-                Ok((rec, synced_threads))
-            });
-            match res {
-                Ok(ok) => Ok::<_, AppError>(ok),
-                Err(err) => Err(tx_app_err.unwrap_or_else(|| AppError::from(err))),
+                UpsertTxOutcome::Committed(record, updated_threads) => {
+                    if !updated_threads.is_empty() {
+                        #[cfg(test)]
+                        self.maybe_pause_after_commit().await;
+                    }
+                    for (tid, next_role, next_track) in updated_threads {
+                        crate::sync_track_quota_guard(&self.quota_guards, &next_track);
+                        self.runtime
+                            .sync_cached_role_and_track(&tid, next_role, next_track)
+                            .await?;
+                    }
+                    drop(thread_locks);
+                    return Ok(*record);
+                }
             }
-        })
-        .await
-        .map_err(|e| AppError::Runtime(format!("upsert employee failed: {e}")))??;
-
-        for (tid, next_role, next_track) in updated_threads {
-            let _lock = self.lock_thread_config(&tid).await;
-            crate::sync_track_quota_guard(&self.quota_guards, &next_track);
-            self.runtime
-                .sync_cached_role_and_track(&tid, next_role, next_track)
-                .await?;
         }
-        Ok(record)
+        unreachable!("loop returns on commit or retry cap")
     }
 
     /// IPC #63: `delete_employee`
@@ -606,20 +713,6 @@ impl MeridianApp {
                 "combo hub id must not be empty".into(),
             ));
         }
-        let db = self.db.clone();
-        let affected_threads = tokio::task::spawn_blocking(move || {
-            match db.delete_custom_combo_hub_with_threads(&hub_id) {
-                Ok(Some(thread_ids)) => Ok(thread_ids),
-                Ok(None) => Err(AppError::NotFound(format!(
-                    "combo_hub `{hub_id}` not found"
-                ))),
-                Err(os_db::DbError::Conflict(msg)) => Err(AppError::InvalidArgument(msg)),
-                Err(err) => Err(AppError::from(err)),
-            }
-        })
-        .await
-        .map_err(|e| AppError::Runtime(format!("delete combo hub failed: {e}")))??;
-
         let endpoints: Vec<os_pool::PoolEndpoint> = self
             .pool_router
             .statuses()
@@ -630,20 +723,76 @@ impl MeridianApp {
         let healthy =
             crate::config_resolver::preload_healthy_endpoints(&endpoints, Some(&self.pool_router))?;
 
-        for tid in affected_threads {
-            let _lock = self.lock_thread_config(&tid).await;
-            let plan = {
-                let db = self.db.clone();
-                let eps = endpoints.clone();
-                let healthy_ref = healthy.clone();
-                let qg = self.quota_guards.clone();
-                let tid_q = tid.clone();
-                tokio::task::spawn_blocking(move || {
-                    db.write_transaction(|tx| {
+        let mut locked_tids: Vec<String> = {
+            let db = self.db.clone();
+            let hid = hub_id.clone();
+            tokio::task::spawn_blocking(move || {
+                db.with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT id FROM threads WHERE combo_hub_id = ?1 ORDER BY id ASC",
+                    )?;
+                    let rows = stmt.query_map([&hid], |r| r.get::<_, String>(0))?;
+                    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                })
+            })
+            .await
+            .map_err(|e| AppError::Runtime(format!("query hub threads failed: {e}")))??
+        };
+
+        for attempt in 0..MAX_THREAD_LOCK_RETRIES {
+            locked_tids.sort();
+            locked_tids.dedup();
+            let mut thread_locks = Vec::with_capacity(locked_tids.len());
+            for tid in &locked_tids {
+                thread_locks.push(self.lock_thread_config(tid).await);
+            }
+
+            let db = self.db.clone();
+            let hid = hub_id.clone();
+            let eps = endpoints.clone();
+            let healthy_ref = healthy.clone();
+            let qg = self.quota_guards.clone();
+            let locked_set_owned = locked_tids.clone();
+
+            enum DeleteHubOutcome {
+                Committed(Vec<(String, ExecutionTrack)>),
+                RetryWithLocks(Vec<String>),
+            }
+
+            let outcome = tokio::task::spawn_blocking(move || {
+                let locked_set: HashSet<&str> =
+                    locked_set_owned.iter().map(String::as_str).collect();
+                let mut tx_app_err: Option<AppError> = None;
+                let mut retry_tids: Option<Vec<String>> = None;
+                let res = db.write_transaction(|tx| {
+                    let current_affected: Vec<String> = {
+                        let mut stmt =
+                            tx.prepare("SELECT id FROM threads WHERE combo_hub_id = ?1")?;
+                        let rows = stmt.query_map([&hid], |r| r.get::<_, String>(0))?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+                    if current_affected
+                        .iter()
+                        .any(|tid| !locked_set.contains(tid.as_str()))
+                    {
+                        retry_tids = Some(current_affected);
+                        return Err(os_db::DbError::Conflict("retry thread locks".into()));
+                    }
+
+                    let Some(affected_threads) =
+                        os_db::OsDb::delete_custom_combo_hub_tx(tx, &hid)?
+                    else {
+                        tx_app_err =
+                            Some(AppError::NotFound(format!("combo_hub `{hid}` not found")));
+                        return Err(os_db::DbError::InvalidData("not found".into()));
+                    };
+
+                    let mut updated = Vec::with_capacity(affected_threads.len());
+                    for tid_q in affected_threads {
                         let plan = crate::config_resolver::resolve_thread_effective_track_tx(
                             tx,
                             &eps,
-                            healthy_ref,
+                            healthy_ref.clone(),
                             Some(&qg),
                             &tid_q,
                         )
@@ -657,18 +806,51 @@ impl MeridianApp {
                             "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
                             params![encoded, now_ms(), &tid_q],
                         )?;
-                        Ok(plan.track)
-                    })
-                })
-                .await
-                .map_err(|e| AppError::Runtime(format!("recompute degraded thread failed: {e}")))??
-            };
-            crate::sync_track_quota_guard(&self.quota_guards, &plan);
-            if !self.runtime.evict_thread(&tid).await {
-                self.runtime.sync_cached_track(&tid, plan).await?;
+                        updated.push((tid_q, plan.track));
+                    }
+                    Ok(updated)
+                });
+                if let Some(next_tids) = retry_tids {
+                    return Ok::<_, AppError>(DeleteHubOutcome::RetryWithLocks(next_tids));
+                }
+                match res {
+                    Ok(updated) => Ok(DeleteHubOutcome::Committed(updated)),
+                    Err(os_db::DbError::Conflict(msg)) => {
+                        Err(tx_app_err.unwrap_or(AppError::InvalidArgument(msg)))
+                    }
+                    Err(err) => Err(tx_app_err.unwrap_or_else(|| AppError::from(err))),
+                }
+            })
+            .await
+            .map_err(|e| AppError::Runtime(format!("delete combo hub failed: {e}")))??;
+
+            match outcome {
+                DeleteHubOutcome::RetryWithLocks(next_tids) => {
+                    drop(thread_locks);
+                    locked_tids = next_tids;
+                    if attempt + 1 >= MAX_THREAD_LOCK_RETRIES {
+                        return Err(AppError::Conflict(
+                            "delete_combo_hub exceeded thread lock retry limit under concurrent thread binding".into(),
+                        ));
+                    }
+                }
+                DeleteHubOutcome::Committed(updated_tracks) => {
+                    if !updated_tracks.is_empty() {
+                        #[cfg(test)]
+                        self.maybe_pause_after_commit().await;
+                    }
+                    for (tid, plan) in updated_tracks {
+                        crate::sync_track_quota_guard(&self.quota_guards, &plan);
+                        if !self.runtime.evict_thread(&tid).await {
+                            self.runtime.sync_cached_track(&tid, plan).await?;
+                        }
+                    }
+                    drop(thread_locks);
+                    return Ok(());
+                }
             }
         }
-        Ok(())
+        unreachable!("loop returns on commit or retry cap")
     }
 
     /// IPC #68: `link_method_combo_hub`

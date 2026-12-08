@@ -1,5 +1,7 @@
 use os_db::rusqlite::OptionalExtension;
-use os_studio_sdk::{StudioSessionCtx, ToolCall, ToolResult, validate_tool_arguments};
+use os_studio_sdk::{
+    StudioSessionCtx, ToolCall, ToolResult, validate_tool_arguments, validate_tool_schema,
+};
 
 use crate::{MeridianApp, error::AppError, turn_service::registered_root};
 
@@ -77,9 +79,12 @@ impl MeridianApp {
             )));
         }
 
-        let def = studio
-            .list_tools(&ctx)
-            .await?
+        let tools = studio.list_tools(&ctx).await?;
+        for tool in &tools {
+            validate_tool_schema(&tool.parameters_schema)
+                .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
+        }
+        let def = tools
             .into_iter()
             .find(|t| t.name == call.name)
             .ok_or_else(|| {

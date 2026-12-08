@@ -205,58 +205,67 @@ impl OsDb {
         Ok(self.delete_custom_combo_hub_with_threads(id)?.is_some())
     }
 
+    /// Deletes a non-built-in combo hub inside an existing write transaction, persists degradation
+    /// notices, and returns the `thread_id`s whose `combo_hub_id` was set (`None` if no row exists).
+    ///
+    /// # Errors
+    /// Returns [`DbError::Conflict`] for built-in hubs or [`DbError::Sqlite`] on failure.
+    pub fn delete_custom_combo_hub_tx(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+    ) -> Result<Option<Vec<String>>, DbError> {
+        let builtin: Option<bool> = tx
+            .query_row(
+                "SELECT is_builtin FROM combo_hubs WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match builtin {
+            None => Ok(None),
+            Some(true) => Err(DbError::Conflict(format!(
+                "built-in combo hub `{id}` cannot be deleted"
+            ))),
+            Some(false) => {
+                let affected_threads = {
+                    let mut stmt = tx.prepare("SELECT id FROM threads WHERE combo_hub_id = ?1")?;
+                    let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let now_ms: i64 = tx.query_row(
+                    "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
+                     SELECT 'thread', id, ?1, ?2 FROM threads WHERE combo_hub_id = ?1
+                     ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+                         missing_combo_hub_id = excluded.missing_combo_hub_id,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![id, now_ms],
+                )?;
+                tx.execute(
+                    "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
+                     SELECT 'employee', id, ?1, ?2 FROM employees WHERE combo_hub_id = ?1
+                     ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+                         missing_combo_hub_id = excluded.missing_combo_hub_id,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![id, now_ms],
+                )?;
+                tx.execute("DELETE FROM combo_hubs WHERE id = ?1", [id])?;
+                Ok(Some(affected_threads))
+            }
+        }
+    }
+
     /// Deletes a non-built-in combo hub, persists degradation notices, and returns the
     /// `thread_id`s whose `combo_hub_id` was cleared (`None` if no row exists).
     pub fn delete_custom_combo_hub_with_threads(
         &self,
         id: &str,
     ) -> Result<Option<Vec<String>>, DbError> {
-        self.write_transaction(|tx| {
-            let builtin: Option<bool> = tx
-                .query_row(
-                    "SELECT is_builtin FROM combo_hubs WHERE id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match builtin {
-                None => Ok(None),
-                Some(true) => Err(DbError::Conflict(format!(
-                    "built-in combo hub `{id}` cannot be deleted"
-                ))),
-                Some(false) => {
-                    let affected_threads = {
-                        let mut stmt =
-                            tx.prepare("SELECT id FROM threads WHERE combo_hub_id = ?1")?;
-                        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
-                        rows.collect::<Result<Vec<_>, _>>()?
-                    };
-                    let now_ms: i64 = tx.query_row(
-                        "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    tx.execute(
-                        "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
-                         SELECT 'thread', id, ?1, ?2 FROM threads WHERE combo_hub_id = ?1
-                         ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
-                             missing_combo_hub_id = excluded.missing_combo_hub_id,
-                             updated_at_ms = excluded.updated_at_ms",
-                        params![id, now_ms],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
-                         SELECT 'employee', id, ?1, ?2 FROM employees WHERE combo_hub_id = ?1
-                         ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
-                             missing_combo_hub_id = excluded.missing_combo_hub_id,
-                             updated_at_ms = excluded.updated_at_ms",
-                        params![id, now_ms],
-                    )?;
-                    tx.execute("DELETE FROM combo_hubs WHERE id = ?1", [id])?;
-                    Ok(Some(affected_threads))
-                }
-            }
-        })
+        self.write_transaction(|tx| Self::delete_custom_combo_hub_tx(tx, id))
     }
 
     /// Lists all N:M bindings between `sop_methods` and `combo_hubs`.

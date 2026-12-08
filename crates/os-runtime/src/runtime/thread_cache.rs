@@ -266,10 +266,68 @@ impl AgentRuntimeImpl {
                 Some(crate::UsagePriority::Pinned { pool_id }) => Some(pool_id.clone()),
                 _ => None,
             });
+        let employee_id = spec
+            .employee_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let combo_hub_id = spec
+            .combo_hub_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let at = now_ms();
         self.inner
             .db
             .write_async(move |tx| {
+                if let Some(ref eid) = employee_id {
+                    let emp_row: Option<(String, Option<String>, String)> = tx
+                        .query_row(
+                            "SELECT view_kind, workspace_id, role_id FROM employees WHERE id = ?1",
+                            [eid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let Some((emp_studio, emp_workspace, emp_role)) = emp_row else {
+                        return Err(os_db::DbError::Conflict(format!(
+                            "employee `{eid}` not found"
+                        )));
+                    };
+                    if emp_studio != spec.studio_id {
+                        return Err(os_db::DbError::Conflict(format!(
+                            "employee `{eid}` studio `{emp_studio}` does not match thread studio `{}`",
+                            spec.studio_id
+                        )));
+                    }
+                    if emp_workspace
+                        .as_deref()
+                        .is_some_and(|w| w != spec.workspace_id)
+                    {
+                        return Err(os_db::DbError::Conflict(format!(
+                            "employee `{eid}` belongs to a different workspace than thread"
+                        )));
+                    }
+                    if emp_role != spec.role_id {
+                        return Err(os_db::DbError::Conflict(format!(
+                            "employee `{eid}` role `{emp_role}` does not match thread role `{}`",
+                            spec.role_id
+                        )));
+                    }
+                }
+                if let Some(ref cid) = combo_hub_id {
+                    let hub_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM combo_hubs WHERE id = ?1)",
+                        [cid],
+                        |r| r.get(0),
+                    )?;
+                    if !hub_exists {
+                        return Err(os_db::DbError::Conflict(format!(
+                            "combo_hub `{cid}` not found"
+                        )));
+                    }
+                }
                 tx.execute(
                     "INSERT INTO workspaces(id,studio_id,root_path,display_name,created_at_ms,last_opened_ms)
                  VALUES (?1,?2,?3,?1,?4,?4) ON CONFLICT(id) DO NOTHING",
@@ -286,8 +344,8 @@ impl AgentRuntimeImpl {
                         &spec.role_id,
                         &spec.title,
                         &track_json,
-                        &spec.employee_id,
-                        &spec.combo_hub_id,
+                        &employee_id,
+                        &combo_hub_id,
                         &usage_priority_json,
                         usage_priority_explicit,
                         &pinned_pool_id,
@@ -297,7 +355,10 @@ impl AgentRuntimeImpl {
                 Ok(())
             })
             .await
-            .map_err(error)?;
+            .map_err(|err| match err {
+                os_db::DbError::Conflict(msg) => RuntimeError::Conflict(msg),
+                other => error(other),
+            })?;
         Ok(handle)
     }
 }

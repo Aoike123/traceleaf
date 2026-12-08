@@ -23,6 +23,13 @@ pub(crate) fn validate_arguments(
     os_studio_sdk::validate_tool_arguments(def, args).map_err(error)
 }
 
+fn validate_tool_schemas(tools: &[ToolDef]) -> Result<(), RuntimeError> {
+    for def in tools {
+        os_studio_sdk::validate_tool_schema(&def.parameters_schema).map_err(error)?;
+    }
+    Ok(())
+}
+
 pub struct LoopGuard {
     max_steps: usize,
     steps: usize,
@@ -310,6 +317,7 @@ impl ScopedMcpGate {
             return Ok(Vec::new());
         };
         let mut tools = self.studio.list_tools(&self.ctx).await.map_err(error)?;
+        validate_tool_schemas(&tools)?;
         tools.retain(|t| allowed.contains(&t.name));
         Ok(tools)
     }
@@ -559,6 +567,7 @@ impl ScopedMcpGate {
             (g.studio.clone(), g.ctx.clone(), allowed)
         };
         let mut tools = crate::native_loop::interruptible(cancel, studio.list_tools(&ctx)).await?;
+        validate_tool_schemas(&tools)?;
         tools.retain(|t| allowed.contains(&t.name));
         Ok(tools)
     }
@@ -588,8 +597,9 @@ impl ScopedMcpGate {
             (g.studio.clone(), g.ctx.clone(), allowed)
         };
 
-        let def = crate::native_loop::interruptible(cancel, studio.list_tools(&ctx))
-            .await?
+        let tools = crate::native_loop::interruptible(cancel, studio.list_tools(&ctx)).await?;
+        validate_tool_schemas(&tools)?;
+        let def = tools
             .into_iter()
             .find(|d| d.name == call.name && allowed.contains(&d.name))
             .ok_or_else(|| error("tool outside session allowlist"))?;

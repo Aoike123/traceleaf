@@ -32,12 +32,17 @@ pub(crate) struct ActiveCallLease {
 
 pub(crate) type ActiveCallLeaseMap = Arc<StdMutex<HashMap<(String, String), ActiveCallLease>>>;
 
+#[cfg(test)]
+type AcquireHookSlot = Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 pub(crate) struct StudioLeases {
     sqlite: Arc<SqliteLeaseManager>,
     studios: Arc<StudioRegistry>,
     runtime_leases: Arc<StdMutex<HashMap<(String, String), TrackedLease>>>,
     active_call_leases: ActiveCallLeaseMap,
     next_generation: Arc<AtomicU64>,
+    #[cfg(test)]
+    acquire_hook: AcquireHookSlot,
 }
 
 fn domain_lease(lease: os_db::ResourceLease) -> ResourceLease {
@@ -76,7 +81,14 @@ impl StudioLeases {
             runtime_leases: Arc::new(StdMutex::new(HashMap::new())),
             active_call_leases: Arc::new(StdMutex::new(HashMap::new())),
             next_generation: Arc::new(AtomicU64::new(1)),
+            #[cfg(test)]
+            acquire_hook: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_acquire_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *lock_state(&self.acquire_hook) = Some(Arc::new(hook));
     }
 
     pub(crate) fn db(&self) -> &OsDb {
@@ -298,6 +310,8 @@ impl LeaseManager for StudioLeases {
         let studio_owned = studio.to_owned();
 
         let (tx, rx) = oneshot::channel();
+        #[cfg(test)]
+        let acquire_hook = self.acquire_hook.clone();
         tokio::spawn(async move {
             let now = os_governance::now_ms();
             let db_for_claim = db.clone();
@@ -305,7 +319,7 @@ impl LeaseManager for StudioLeases {
             let holder_for_claim = holder_owned.clone();
             let studio_for_claim = studio_owned.clone();
             let claimed = tokio::task::spawn_blocking(move || {
-                claim_single_lease_sync(
+                let res = claim_single_lease_sync(
                     &db_for_claim,
                     &scoped_for_claim,
                     &holder_for_claim,
@@ -313,7 +327,15 @@ impl LeaseManager for StudioLeases {
                     now,
                     ttl,
                     true,
-                )
+                );
+                #[cfg(test)]
+                if res.is_ok() {
+                    let hook = lock_state(&acquire_hook).take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                res
             })
             .await
             .map_err(|e| OsError::Internal(format!("lease acquire task failed: {e}")))
@@ -1073,20 +1095,50 @@ mod tests {
         })
         .unwrap();
 
+        let mut registry = StudioRegistry::new();
+        registry.register(Arc::new(OkWriteStudio));
         let leases = Arc::new(StudioLeases::new(
             Arc::new(SqliteLeaseManager::new(db.clone())),
-            Arc::new(StudioRegistry::new()),
+            Arc::new(registry),
         ));
 
-        // Drop the caller future immediately via biased select! while the inner supervised task finishes.
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let entered_tx = StdMutex::new(Some(entered_tx));
+        let release_rx = StdMutex::new(Some(release_rx));
+        leases.set_acquire_hook(move || {
+            if let Some(tx) = lock_state(&entered_tx).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock_state(&release_rx).take() {
+                let _ = rx.blocking_recv();
+            }
+        });
+
+        // Poll acquire() through resolve_resource_key and claim_single_lease_sync until it hits the
+        // blocking hook, then cancel the caller future mid-flight before releasing the hook.
         let leases_bg = leases.clone();
         tokio::select! {
-            biased;
-            () = std::future::ready(()) => {}
-            _ = leases_bg.acquire("k1", "thr_c", "block", 30_000) => {
-                panic!("ready branch should win first");
+            _ = entered_rx => {}
+            res = leases_bg.acquire("k1", "thr_c", "block", 30_000) => {
+                panic!("acquire should remain blocked at in-flight hook until cancelled, got: {res:?}");
             }
         }
+
+        let mid_flight_db_count: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM resource_leases WHERE holder_thread = 'thr_c'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            mid_flight_db_count, 1,
+            "lease must be committed in SQLite before caller cancellation triggers rollback"
+        );
+        let _ = release_tx.send(());
 
         // Wait until background rollback runs and confirm zero leaked leases remain in DB or memory.
         for _ in 0..50 {

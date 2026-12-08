@@ -214,8 +214,12 @@ impl NativeLoopDriver {
         for step in 0..self.max_steps {
             turn.drain_steers(history);
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
-            let tools: Vec<ToolDef> = interruptible(&turn.cancel, studio.list_tools(&turn.ctx))
-                .await?
+            let loaded_tools = interruptible(&turn.cancel, studio.list_tools(&turn.ctx)).await?;
+            for def in &loaded_tools {
+                os_studio_sdk::validate_tool_schema(&def.parameters_schema)
+                    .map_err(|e| DriverFailure::Terminal(error(e)))?;
+            }
+            let tools: Vec<ToolDef> = loaded_tools
                 .into_iter()
                 .filter(|d| turn.allowed(&d.name))
                 .collect();

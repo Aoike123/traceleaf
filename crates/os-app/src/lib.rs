@@ -320,6 +320,59 @@ pub struct MeridianApp {
     pub(crate) code_studio: Arc<CodeStudio>,
     pub(crate) browser_driver: Arc<dyn BrowserDriver>,
     pub(crate) runtime: AgentRuntimeImpl,
+    #[cfg(test)]
+    pub(crate) post_commit_pause: Arc<StdMutex<Option<TestPauseGate>>>,
+    #[cfg(test)]
+    pub(crate) pre_create_thread_pause: Arc<StdMutex<Option<TestPauseGate>>>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestPauseGate {
+    entered_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+impl TestPauseGate {
+    pub(crate) fn pair() -> (Self, TestPauseController) {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                entered_tx: Arc::new(entered_tx),
+                release_rx,
+            },
+            TestPauseController {
+                entered_rx,
+                release_tx: Arc::new(release_tx),
+            },
+        )
+    }
+
+    pub(crate) async fn pause(&self) {
+        let _ = self.entered_tx.send(true);
+        let mut rx = self.release_rx.clone();
+        let _ = rx.wait_for(|released| *released).await;
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestPauseController {
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+#[cfg(test)]
+impl TestPauseController {
+    pub(crate) async fn wait_entered(&mut self) {
+        let _ = self.entered_rx.wait_for(|entered| *entered).await;
+    }
+
+    pub(crate) fn release(&self) {
+        let _ = self.release_tx.send(true);
+    }
 }
 
 impl MeridianApp {
@@ -707,6 +760,10 @@ impl MeridianApp {
             code_studio,
             browser_driver,
             runtime,
+            #[cfg(test)]
+            post_commit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            pre_create_thread_pause: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -748,6 +805,30 @@ impl MeridianApp {
                 .clone()
         };
         lock.lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn maybe_pause_after_commit(&self) {
+        let gate = self
+            .post_commit_pause
+            .lock()
+            .expect("post_commit_pause poisoned")
+            .take();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn maybe_pause_before_create_thread(&self) {
+        let gate = self
+            .pre_create_thread_pause
+            .lock()
+            .expect("pre_create_thread_pause poisoned")
+            .take();
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
     }
 
     pub fn studio(&self, studio_id: &str) -> Option<Arc<dyn StudioPlugin>> {

@@ -276,6 +276,97 @@ async fn create_thread_persists_overrides_and_sync_cached_role_updates_runtime()
     assert!(!f.rt.is_thread_cached(&handle.thread_id));
 }
 
+#[tokio::test]
+async fn runtime_create_thread_atomically_rejects_stale_employee_or_missing_combo_hub() {
+    let f = Fixture::new(vec![], false);
+    f.db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO departments(id, name, description, sort_order, created_at_ms, updated_at_ms)
+             VALUES ('dept_atomic', 'Atomic Dept', '', 0, 10, 10)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO employees(id, department_id, name, persona_prompt, avatar_kind, role_id, model_hub_json, view_kind, status, sort_order, created_at_ms, updated_at_ms)
+             VALUES ('emp_atomic', 'dept_atomic', 'Atomic', '', 'orb', 'reviewer', '{}', 'studio', 'idle', 0, 10, 10)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Stale role_id vs persisted employee role_id must fail inside the INSERT TX.
+    let role_err =
+        f.rt.create_thread(CreateThreadSpec {
+            workspace_id: "ws".into(),
+            studio_id: "studio".into(),
+            role_id: "editor".into(),
+            title: "stale role".into(),
+            track: native(),
+            parent_thread_id: None,
+            employee_id: Some("emp_atomic".into()),
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(role_err, RuntimeError::Conflict(_)),
+        "expected Conflict for stale employee role, got: {role_err:?}"
+    );
+
+    // Missing employee_id must fail inside the INSERT TX.
+    let missing_emp_err =
+        f.rt.create_thread(CreateThreadSpec {
+            workspace_id: "ws".into(),
+            studio_id: "studio".into(),
+            role_id: "reviewer".into(),
+            title: "missing emp".into(),
+            track: native(),
+            parent_thread_id: None,
+            employee_id: Some("emp_missing".into()),
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing_emp_err, RuntimeError::Conflict(_)),
+        "expected Conflict for missing employee, got: {missing_emp_err:?}"
+    );
+
+    // Missing combo_hub_id must fail inside the INSERT TX.
+    let missing_hub_err =
+        f.rt.create_thread(CreateThreadSpec {
+            workspace_id: "ws".into(),
+            studio_id: "studio".into(),
+            role_id: "reviewer".into(),
+            title: "missing hub".into(),
+            track: native(),
+            parent_thread_id: None,
+            employee_id: Some("emp_atomic".into()),
+            combo_hub_id: Some("hub_deleted".into()),
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing_hub_err, RuntimeError::Conflict(_)),
+        "expected Conflict for missing combo_hub, got: {missing_hub_err:?}"
+    );
+
+    let thread_count: i64 = f
+        .db
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(thread_count, 0);
+}
+
 #[test]
 fn unknown_protocol_rejected_explicitly_at_wire_and_sse_dispatch() {
     let unknown = LlmProtocol::Unknown("custom_proto_x".into());
