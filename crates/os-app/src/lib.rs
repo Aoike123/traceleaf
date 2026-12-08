@@ -1011,9 +1011,9 @@ impl MeridianApp {
 }
 
 #[cfg(test)]
-mod tests;
+mod extensibility_tests;
 #[cfg(test)]
-mod tests_extensibility;
+mod tests;
 
 struct AppVoiceAssetResolver {
     db: OsDb,
