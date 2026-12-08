@@ -46,16 +46,13 @@ pub(crate) fn sync_cli_account(
     else {
         return Ok(());
     };
-    if registry.contains(&account_id) {
-        return Ok(());
-    }
     let home = isolated_home.unwrap_or_else(|| {
         data_dir
             .join("cli-homes")
             .join(safe_endpoint_dir_segment(&endpoint.id))
     });
     registry
-        .import_account(&account_id, home, &endpoint.credential_ref)
+        .upsert_isolated_home(&account_id, home, &endpoint.credential_ref)
         .map(|_| ())
         .map_err(|err| match err {
             os_pool::RegistryError::DuplicateAccount(_)

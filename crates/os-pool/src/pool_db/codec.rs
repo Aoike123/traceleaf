@@ -171,9 +171,11 @@ pub(super) fn endpoint_from_row(row: &Row<'_>) -> rusqlite::Result<PoolEndpoint>
         _ => {
             let mut map = parse_config_object(&config_json)?;
             let models = extract_models_from_map(&mut map)?;
+            let parsed_protocol =
+                LlmProtocol::from_wire_str(&protocol).map_err(invalid_config_err)?;
             (
                 EndpointKind::LlmApi {
-                    protocol: parse_llm_protocol(&protocol),
+                    protocol: parsed_protocol,
                     base_url: base_url.unwrap_or_default(),
                 },
                 models,
@@ -321,16 +323,6 @@ pub(super) fn health_columns(
 
 fn llm_protocol_str(protocol: &LlmProtocol) -> &str {
     protocol.as_str()
-}
-
-fn parse_llm_protocol(value: &str) -> LlmProtocol {
-    match value.trim() {
-        "openai_completions" => LlmProtocol::OpenaiCompletions,
-        "openai_responses" => LlmProtocol::OpenaiResponses,
-        "anthropic_messages" => LlmProtocol::AnthropicMessages,
-        "google_generative_ai" => LlmProtocol::GoogleGenerativeAi,
-        other => LlmProtocol::Unknown(other.to_owned()),
-    }
 }
 
 fn cli_backend_str(backend: &CliBackend) -> &str {

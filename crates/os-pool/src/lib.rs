@@ -10,7 +10,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LlmProtocol {
     OpenaiCompletions,
     OpenaiResponses,
@@ -64,13 +64,294 @@ impl<'de> Deserialize<'de> for LlmProtocol {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CliProtocol {
     Acp,
     CodexAppServer,
     DshHeadlessJson,
     DshRpc,
+    Custom(String),
+}
+
+impl CliProtocol {
+    /// Returns the wire identifier string for this CLI protocol.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Acp => "acp",
+            Self::CodexAppServer => "codex_app_server",
+            Self::DshHeadlessJson => "dsh_headless_json",
+            Self::DshRpc => "dsh_rpc",
+            Self::Custom(raw) => raw.as_str(),
+        }
+    }
+
+    /// Returns `true` when this protocol is one of the built-in frame protocols.
+    #[must_use]
+    pub fn is_builtin(&self) -> bool {
+        !matches!(self, Self::Custom(_))
+    }
+
+    /// Parses a wire protocol identifier, preserving unknown non-empty values as `Custom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `raw` is empty or whitespace-only.
+    pub fn from_wire_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("cli protocol must not be empty".to_owned());
+        }
+        Ok(match trimmed {
+            "acp" => Self::Acp,
+            "codex_app_server" => Self::CodexAppServer,
+            "dsh_headless_json" => Self::DshHeadlessJson,
+            "dsh_rpc" => Self::DshRpc,
+            other => Self::Custom(other.to_owned()),
+        })
+    }
+}
+
+impl Serialize for CliProtocol {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CliProtocol {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_wire_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Extensible metadata descriptor for an LLM API wire protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmProtocolDescriptor {
+    pub id: String,
+    pub display_name: String,
+    pub wire_family: String,
+    pub supports_responses: bool,
+    pub is_builtin: bool,
+}
+
+/// Extensible metadata descriptor for a CLI framing protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliProtocolDescriptor {
+    pub id: String,
+    pub display_name: String,
+    pub transport: String,
+    pub is_builtin: bool,
+}
+
+/// Returns the built-in LLM API wire protocol descriptors.
+#[must_use]
+pub fn builtin_llm_protocol_descriptors() -> Vec<LlmProtocolDescriptor> {
+    vec![
+        LlmProtocolDescriptor {
+            id: "openai_completions".into(),
+            display_name: "OpenAI Chat Completions".into(),
+            wire_family: "openai_completions".into(),
+            supports_responses: false,
+            is_builtin: true,
+        },
+        LlmProtocolDescriptor {
+            id: "openai_responses".into(),
+            display_name: "OpenAI Responses".into(),
+            wire_family: "openai_responses".into(),
+            supports_responses: true,
+            is_builtin: true,
+        },
+        LlmProtocolDescriptor {
+            id: "anthropic_messages".into(),
+            display_name: "Anthropic Messages".into(),
+            wire_family: "anthropic_messages".into(),
+            supports_responses: false,
+            is_builtin: true,
+        },
+        LlmProtocolDescriptor {
+            id: "google_generative_ai".into(),
+            display_name: "Google Generative AI".into(),
+            wire_family: "google_generative_ai".into(),
+            supports_responses: false,
+            is_builtin: true,
+        },
+    ]
+}
+
+/// Returns the built-in CLI framing protocol descriptors.
+#[must_use]
+pub fn builtin_cli_protocol_descriptors() -> Vec<CliProtocolDescriptor> {
+    vec![
+        CliProtocolDescriptor {
+            id: "acp".into(),
+            display_name: "ACP (Stdio JSON-RPC)".into(),
+            transport: "stdio_jsonrpc".into(),
+            is_builtin: true,
+        },
+        CliProtocolDescriptor {
+            id: "codex_app_server".into(),
+            display_name: "Codex App Server".into(),
+            transport: "stdio_jsonrpc".into(),
+            is_builtin: true,
+        },
+        CliProtocolDescriptor {
+            id: "dsh_headless_json".into(),
+            display_name: "DSH Headless JSON".into(),
+            transport: "stdio_jsonl".into(),
+            is_builtin: true,
+        },
+        CliProtocolDescriptor {
+            id: "dsh_rpc".into(),
+            display_name: "DSH RPC".into(),
+            transport: "stdio_jsonrpc".into(),
+            is_builtin: true,
+        },
+    ]
+}
+
+/// Host-extensible registry of [`LlmProtocolDescriptor`] entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmProtocolRegistry {
+    descriptors: Vec<LlmProtocolDescriptor>,
+}
+
+impl LlmProtocolRegistry {
+    /// Creates an empty LLM protocol registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            descriptors: Vec::new(),
+        }
+    }
+
+    /// Creates a registry seeded with all built-in LLM protocols.
+    #[must_use]
+    pub fn with_builtins() -> Self {
+        Self {
+            descriptors: builtin_llm_protocol_descriptors(),
+        }
+    }
+
+    /// Registers a new LLM protocol descriptor, rejecting empty or duplicate IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::UnsupportedProtocol`] if `descriptor.id` or `wire_family` is empty,
+    /// or [`PoolError::Storage`] if an entry with the same ID already exists.
+    pub fn try_register(&mut self, descriptor: LlmProtocolDescriptor) -> Result<(), PoolError> {
+        let id = descriptor.id.trim();
+        if id.is_empty() || descriptor.wire_family.trim().is_empty() {
+            return Err(PoolError::UnsupportedProtocol(descriptor.id));
+        }
+        if self.descriptors.iter().any(|existing| existing.id == id) {
+            return Err(PoolError::Storage(format!(
+                "duplicate LLM protocol descriptor `{id}`"
+            )));
+        }
+        self.descriptors.push(LlmProtocolDescriptor {
+            id: id.to_owned(),
+            ..descriptor
+        });
+        Ok(())
+    }
+
+    /// Looks up a registered LLM protocol descriptor by ID.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&LlmProtocolDescriptor> {
+        let trimmed = id.trim();
+        self.descriptors.iter().find(|d| d.id == trimmed)
+    }
+
+    /// Returns whether an LLM protocol ID is registered.
+    #[must_use]
+    pub fn contains(&self, id: &str) -> bool {
+        self.get(id).is_some()
+    }
+
+    /// Returns all registered descriptors in registration order.
+    #[must_use]
+    pub fn descriptors(&self) -> &[LlmProtocolDescriptor] {
+        &self.descriptors
+    }
+}
+
+impl Default for LlmProtocolRegistry {
+    fn default() -> Self {
+        Self::with_builtins()
+    }
+}
+
+/// Host-extensible registry of [`CliProtocolDescriptor`] entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliProtocolRegistry {
+    descriptors: Vec<CliProtocolDescriptor>,
+}
+
+impl CliProtocolRegistry {
+    /// Creates an empty CLI protocol registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            descriptors: Vec::new(),
+        }
+    }
+
+    /// Creates a registry seeded with all built-in CLI protocols.
+    #[must_use]
+    pub fn with_builtins() -> Self {
+        Self {
+            descriptors: builtin_cli_protocol_descriptors(),
+        }
+    }
+
+    /// Registers a new CLI protocol descriptor, rejecting empty or duplicate IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::UnsupportedProtocol`] if `descriptor.id` or `transport` is empty,
+    /// or [`PoolError::Storage`] if an entry with the same ID already exists.
+    pub fn try_register(&mut self, descriptor: CliProtocolDescriptor) -> Result<(), PoolError> {
+        let id = descriptor.id.trim();
+        if id.is_empty() || descriptor.transport.trim().is_empty() {
+            return Err(PoolError::UnsupportedProtocol(descriptor.id));
+        }
+        if self.descriptors.iter().any(|existing| existing.id == id) {
+            return Err(PoolError::Storage(format!(
+                "duplicate CLI protocol descriptor `{id}`"
+            )));
+        }
+        self.descriptors.push(CliProtocolDescriptor {
+            id: id.to_owned(),
+            ..descriptor
+        });
+        Ok(())
+    }
+
+    /// Looks up a registered CLI protocol descriptor by ID.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&CliProtocolDescriptor> {
+        let trimmed = id.trim();
+        self.descriptors.iter().find(|d| d.id == trimmed)
+    }
+
+    /// Returns whether a CLI protocol ID is registered.
+    #[must_use]
+    pub fn contains(&self, id: &str) -> bool {
+        self.get(id).is_some()
+    }
+
+    /// Returns all registered descriptors in registration order.
+    #[must_use]
+    pub fn descriptors(&self) -> &[CliProtocolDescriptor] {
+        &self.descriptors
+    }
+}
+
+impl Default for CliProtocolRegistry {
+    fn default() -> Self {
+        Self::with_builtins()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -183,7 +464,7 @@ pub fn builtin_cli_presets() -> Vec<CliDriverSpec> {
             protocol: CliProtocol::Acp,
             command: "agy".into(),
             args: vec!["acp".into(), "--stdio".into()],
-            auth_mode: CliAuthMode::HostAuth,
+            auth_mode: CliAuthMode::IsolatedHome,
             api_key_env: None,
             base_url: None,
             api_protocol: None,
@@ -557,7 +838,45 @@ pub struct PoolLease {
 }
 
 impl PoolLease {
+    /// Constructs a [`PoolLease`] with computed credential digest and canonical origin,
+    /// validating identity invariants (`endpoint.id`, `endpoint.pool_id`, `generation >= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Storage`] when `endpoint.id` or `endpoint.pool_id` is empty or
+    /// `generation == 0`.
+    pub fn try_new(
+        endpoint: PoolEndpoint,
+        secret: Option<Zeroizing<String>>,
+        permit: OwnedSemaphorePermit,
+        generation: u64,
+        attempt_id: u64,
+    ) -> Result<Self, PoolError> {
+        if endpoint.id.trim().is_empty() || endpoint.pool_id.trim().is_empty() {
+            return Err(PoolError::Storage(
+                "pool lease requires non-empty endpoint id and pool_id".into(),
+            ));
+        }
+        if generation == 0 {
+            return Err(PoolError::Storage(
+                "pool lease requires generation >= 1".into(),
+            ));
+        }
+        let credential_digest = compute_credential_digest(secret.as_deref().map(String::as_str));
+        let origin = canonical_endpoint_origin(&endpoint.endpoint_kind);
+        Ok(Self {
+            endpoint,
+            secret,
+            permit,
+            generation,
+            attempt_id,
+            credential_digest,
+            origin,
+        })
+    }
+
     /// Constructs a [`PoolLease`] with computed credential digest and canonical origin.
+    #[must_use]
     pub fn new(
         endpoint: PoolEndpoint,
         secret: Option<Zeroizing<String>>,
@@ -579,7 +898,7 @@ impl PoolLease {
     /// Attaches an explicit endpoint generation to this lease.
     #[must_use]
     pub fn with_generation(mut self, generation: u64) -> Self {
-        self.generation = generation;
+        self.generation = generation.max(1);
         self
     }
 
@@ -588,6 +907,42 @@ impl PoolLease {
     pub fn with_attempt_id(mut self, attempt_id: u64) -> Self {
         self.attempt_id = attempt_id;
         self
+    }
+
+    /// Returns the leased endpoint configuration.
+    #[must_use]
+    pub fn endpoint(&self) -> &PoolEndpoint {
+        &self.endpoint
+    }
+
+    /// Returns the resolved credential secret, if any.
+    #[must_use]
+    pub fn secret(&self) -> Option<&Zeroizing<String>> {
+        self.secret.as_ref()
+    }
+
+    /// Returns the resolved credential secret as a string slice, if any.
+    #[must_use]
+    pub fn secret_str(&self) -> Option<&str> {
+        self.secret.as_deref().map(String::as_str)
+    }
+
+    /// Returns the SHA-256 digest of the leased credential, or empty when unauthenticated.
+    #[must_use]
+    pub fn credential_digest(&self) -> &str {
+        &self.credential_digest
+    }
+
+    /// Returns the canonical origin (`scheme://host[:port]`) of the leased endpoint, if HTTP(S).
+    #[must_use]
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+
+    /// Returns the endpoint configuration generation observed at acquire time.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Returns the actual acquired endpoint identifier.
@@ -606,6 +961,33 @@ impl PoolLease {
     #[must_use]
     pub fn attempt_id(&self) -> u64 {
         self.attempt_id
+    }
+}
+
+/// Decision returned when reporting an [`EndpointOutcome`] to a router.
+///
+/// Downstream callers (such as [`QuotaGuardRegistry`]) use [`OutcomeDecision::accepted`]
+/// so stale generations or superseded out-of-order reports never mutate pool-level state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutcomeDecision {
+    pub accepted: bool,
+    pub pool_id: Option<String>,
+    pub endpoint_id: String,
+    pub quota_exhausted: bool,
+    pub resets_at_ms: Option<i64>,
+    pub window: Option<QuotaWindowKind>,
+}
+
+impl OutcomeDecision {
+    pub(crate) fn rejected(endpoint_id: &str) -> Self {
+        Self {
+            accepted: false,
+            pool_id: None,
+            endpoint_id: endpoint_id.to_owned(),
+            quota_exhausted: false,
+            resets_at_ms: None,
+            window: None,
+        }
     }
 }
 
@@ -860,7 +1242,31 @@ pub trait PoolRouter: Send + Sync {
 
     /// Reports an outcome tagged with the acquired lease's generation and attempt id.
     fn report_for_lease(&self, lease: &PoolLease, outcome: EndpointOutcome) {
-        self.report(&lease.endpoint.id, outcome);
+        self.report(lease.endpoint_id(), outcome);
+    }
+
+    /// Reports a lease-scoped outcome and updates `quota_guards` strictly when accepted.
+    ///
+    /// Returns `true` when the outcome report was accepted for the endpoint's active generation
+    /// and attempt ordering, or `false` when the report was rejected as stale/superseded.
+    fn report_for_lease_with_guard(
+        &self,
+        lease: &PoolLease,
+        outcome: EndpointOutcome,
+        quota_guards: Option<&QuotaGuardRegistry>,
+    ) -> bool {
+        let quota_payload = match &outcome {
+            EndpointOutcome::QuotaExhausted {
+                resets_at_ms,
+                window,
+            } => Some((*resets_at_ms, *window)),
+            _ => None,
+        };
+        self.report_for_lease(lease, outcome);
+        if let (Some(guards), Some((resets_at_ms, window))) = (quota_guards, quota_payload) {
+            guards.mark_exhausted(&lease.endpoint().pool_id, resets_at_ms, window);
+        }
+        true
     }
 }
 
@@ -896,3 +1302,125 @@ pub use registry::{
     CodexAccount, CodexAccountRegistry, RateLimitSnapshot, RegistryError, prepare_isolated_home,
 };
 pub use router::{AmbiguousAlert, EndpointHealth, EndpointStatus, ManagedPoolRouter};
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pool_lease_try_new_validates_invariants_and_exposes_accessors() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let valid_ep = PoolEndpoint {
+            id: "ep-1".into(),
+            pool_id: "pool-1".into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiResponses,
+                base_url: "https://api.example.invalid:8443/v1".into(),
+            },
+            credential_ref: "vault:k".into(),
+            models: vec!["gpt-5".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        };
+
+        let mut bad_id = valid_ep.clone();
+        bad_id.id = "  ".into();
+        let p_bad_id = sem.clone().acquire_owned().await.unwrap();
+        assert!(PoolLease::try_new(bad_id, None, p_bad_id, 1, 1).is_err());
+
+        let p_bad_gen = sem.clone().acquire_owned().await.unwrap();
+        assert!(PoolLease::try_new(valid_ep.clone(), None, p_bad_gen, 0, 1).is_err());
+
+        let lease = PoolLease::try_new(
+            valid_ep,
+            Some(Zeroizing::new("secret-xyz".into())),
+            permit,
+            3,
+            7,
+        )
+        .unwrap();
+        assert_eq!(lease.endpoint_id(), "ep-1");
+        assert_eq!(lease.endpoint().pool_id, "pool-1");
+        assert_eq!(lease.generation(), 3);
+        assert_eq!(lease.endpoint_generation(), 3);
+        assert_eq!(lease.attempt_id(), 7);
+        assert_eq!(lease.secret_str(), Some("secret-xyz"));
+        assert_eq!(lease.secret().map(|s| s.as_str()), Some("secret-xyz"));
+        assert_eq!(lease.origin(), Some("https://api.example.invalid:8443"));
+        assert!(lease.credential_digest().starts_with("sha256:"));
+        assert!(!lease.credential_digest().contains("secret-xyz"));
+    }
+
+    #[test]
+    fn extensible_protocols_and_agy_isolated_home_preset_contract() {
+        let custom = CliProtocol::Custom("vendor_rpc_v2".into());
+        let wire = serde_json::to_string(&custom).unwrap();
+        assert_eq!(wire, "\"vendor_rpc_v2\"");
+        let parsed: CliProtocol = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed, custom);
+        assert!(!parsed.is_builtin());
+        assert_eq!(CliProtocol::from_wire_str("acp").unwrap(), CliProtocol::Acp);
+        assert!(CliProtocol::from_wire_str("   ").is_err());
+
+        let mut llm_reg = LlmProtocolRegistry::with_builtins();
+        assert_eq!(
+            llm_reg.descriptors(),
+            builtin_llm_protocol_descriptors().as_slice()
+        );
+        llm_reg
+            .try_register(LlmProtocolDescriptor {
+                id: "custom_llm".into(),
+                display_name: "Custom LLM".into(),
+                wire_family: "openai_completions".into(),
+                supports_responses: false,
+                is_builtin: false,
+            })
+            .unwrap();
+        assert!(llm_reg.contains("custom_llm"));
+        assert!(
+            llm_reg
+                .try_register(LlmProtocolDescriptor {
+                    id: "custom_llm".into(),
+                    display_name: "Dup".into(),
+                    wire_family: "openai_completions".into(),
+                    supports_responses: false,
+                    is_builtin: false,
+                })
+                .is_err()
+        );
+
+        let mut cli_reg = CliProtocolRegistry::with_builtins();
+        assert_eq!(
+            cli_reg.descriptors(),
+            builtin_cli_protocol_descriptors().as_slice()
+        );
+        cli_reg
+            .try_register(CliProtocolDescriptor {
+                id: "vendor_rpc_v2".into(),
+                display_name: "Vendor RPC".into(),
+                transport: "stdio_jsonrpc".into(),
+                is_builtin: false,
+            })
+            .unwrap();
+        assert!(cli_reg.contains("vendor_rpc_v2"));
+        assert!(
+            cli_reg
+                .try_register(CliProtocolDescriptor {
+                    id: "".into(),
+                    display_name: "Bad".into(),
+                    transport: "stdio".into(),
+                    is_builtin: false,
+                })
+                .is_err()
+        );
+
+        let presets = builtin_cli_presets();
+        let agy = presets
+            .iter()
+            .find(|p| p.driver_id == "agy")
+            .expect("agy preset must exist");
+        assert_eq!(agy.auth_mode, CliAuthMode::IsolatedHome);
+    }
+}

@@ -4,10 +4,7 @@ use os_pool::{CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol};
 use serde_json::Value;
 
 fn parse_llm_protocol(raw: &str) -> Result<LlmProtocol, String> {
-    match LlmProtocol::from_wire_str(raw)? {
-        LlmProtocol::Unknown(other) => Err(format!("unknown llm protocol `{other}`")),
-        known => Ok(known),
-    }
+    LlmProtocol::from_wire_str(raw)
 }
 
 fn parse_cli_backend(raw: &str) -> CliBackend {
@@ -15,13 +12,7 @@ fn parse_cli_backend(raw: &str) -> CliBackend {
 }
 
 fn parse_cli_protocol(raw: &str) -> Result<CliProtocol, String> {
-    match raw {
-        "acp" => Ok(CliProtocol::Acp),
-        "codex_app_server" => Ok(CliProtocol::CodexAppServer),
-        "dsh_headless_json" => Ok(CliProtocol::DshHeadlessJson),
-        "dsh_rpc" => Ok(CliProtocol::DshRpc),
-        other => Err(format!("unknown cli protocol `{other}`")),
-    }
+    CliProtocol::from_wire_str(raw)
 }
 
 fn parse_cli_auth_mode(raw: &str) -> Result<CliAuthMode, String> {

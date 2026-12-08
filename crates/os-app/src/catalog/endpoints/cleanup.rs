@@ -310,6 +310,7 @@ pub(super) fn delete_endpoint_tx(
         };
 
         tx.execute("DELETE FROM pool_endpoints WHERE id = ?1", [&eid])?;
+        super::store::bump_config_version_if_present_tx(tx)?;
 
         let remaining_in_pool: i64 = tx.query_row(
             "SELECT COUNT(*) FROM pool_endpoints WHERE pool_id = ?1",

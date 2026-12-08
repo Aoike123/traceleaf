@@ -29,6 +29,9 @@ pub(crate) use dispatch::{
     record_dispatch_intent_with_options,
 };
 pub use endpoints::PoolEndpointStore;
+pub(crate) use endpoints::{
+    bump_or_adopt_endpoint_generation, retire_endpoint_generation, sync_router_endpoint_generations,
+};
 
 pub(super) fn storage(error: DbError) -> PoolError {
     PoolError::Storage(error.to_string())
