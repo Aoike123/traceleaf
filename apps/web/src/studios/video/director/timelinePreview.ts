@@ -37,6 +37,20 @@ export interface ClipTimeValues {
   in?: number;
 }
 
+/** Layer time stores the effective media rate for this timeline segment. */
+export function mediaTimeAt(time: { in?: number; rate?: number }, elapsed: number): number {
+  return Math.max(0, (time.in ?? 0) + elapsed * (time.rate ?? 1));
+}
+
+export function splitLayerTime<T extends ClipTimeValues & { rate?: number }>(time: T, atSec: number) {
+  const cut = atSec - time.start;
+  if (cut <= 0.25 || cut >= time.duration - 0.25) return null;
+  return {
+    left: { ...time, duration: cut },
+    right: { ...time, start: atSec, duration: time.duration - cut, in: mediaTimeAt(time, cut) },
+  };
+}
+
 export function normalizeLayerTimePatch(
   current: ClipTimeValues,
   patch: Partial<ClipTimeValues>,
@@ -212,6 +226,7 @@ export function computeClipTrimPreview({
   origStart,
   origDuration,
   origIn,
+  rate = 1,
   deltaX,
   pxPerSec,
   minDurationSec = MIN_CLIP_DURATION_SEC,
@@ -221,6 +236,7 @@ export function computeClipTrimPreview({
   origStart: number;
   origDuration: number;
   origIn: number;
+  rate?: number;
   deltaX: number;
   pxPerSec: number;
   minDurationSec?: number;
@@ -229,11 +245,11 @@ export function computeClipTrimPreview({
   const baseWidthPx = Math.max(minWidthPx, origDuration * pxPerSec);
   const dt = deltaX / pxPerSec;
   if (side === 'right') {
-    const committedTime = normalizeLayerTimePatch(
-      { start: origStart, duration: origDuration, in: origIn },
-      { duration: origDuration + dt },
-      minDurationSec,
-    );
+    const committedTime = {
+      start: origStart,
+      duration: Math.max(minDurationSec, origDuration + dt),
+      in: origIn,
+    };
     const nextWidthPx = Math.max(minWidthPx, committedTime.duration * pxPerSec);
     return {
       dxPx: 0,
@@ -242,16 +258,15 @@ export function computeClipTrimPreview({
       committedTime,
     };
   }
-  const clampedDt = Math.max(-origStart, Math.min(origDuration - minDurationSec, dt));
-  const committedTime = normalizeLayerTimePatch(
-    { start: origStart, duration: origDuration, in: origIn },
-    {
-      start: origStart + clampedDt,
-      duration: origDuration - clampedDt,
-      in: origIn + clampedDt,
-    },
-    minDurationSec,
-  );
+  // Both ends of the retained interval must remain on the same source frames.
+  const earliest = rate > 0 ? Math.max(-origStart, -origIn / rate) : -origStart;
+  const latest = rate < 0 ? Math.min(origDuration - minDurationSec, -origIn / rate) : origDuration - minDurationSec;
+  const clampedDt = Math.max(earliest, Math.min(latest, dt));
+  const committedTime = {
+    start: origStart + clampedDt,
+    duration: origDuration - clampedDt,
+    in: mediaTimeAt({ in: origIn, rate }, clampedDt),
+  };
   const nextWidthPx = Math.max(minWidthPx, committedTime.duration * pxPerSec);
   return {
     dxPx: (committedTime.start - origStart) * pxPerSec,

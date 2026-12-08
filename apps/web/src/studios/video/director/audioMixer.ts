@@ -1,3 +1,4 @@
+import { mediaTimeAt } from './timelinePreview.ts';
 /**
  * Lightweight synchronized Web/HTML5 audio mixer for Director playback.
  * Handles voice & audio layer sync, fade-in/fade-out gain, mute/solo, and playback rate.
@@ -41,7 +42,7 @@ export class DirectorAudioMixer {
       if (t < start || t >= end) continue;
 
       activeIds.add(layer.id);
-      const localTime = Math.max(0, (t - start) * (layer.time.rate ?? 1) + (layer.time.in ?? 0));
+      const localTime = mediaTimeAt(layer.time, t - start);
       const gain = computeLayerGain(layer, t - start, masterMuted ? 0 : masterVolume);
 
       let ch = this.channels.get(layer.id);
@@ -54,7 +55,8 @@ export class DirectorAudioMixer {
       }
       const el = ch.audio;
       el.volume = Math.max(0, Math.min(1, gain));
-      const targetRate = Math.max(0.25, Math.min(4, rate * (layer.time.rate ?? 1)));
+      const sourceRate = rate * (layer.time.rate ?? 1);
+      const targetRate = Math.max(0.25, Math.min(4, sourceRate));
       if (Math.abs(el.playbackRate - targetRate) > 0.02) {
         el.playbackRate = targetRate;
       }
@@ -63,7 +65,7 @@ export class DirectorAudioMixer {
           el.currentTime = localTime;
         }
       }
-      if (playing && rate > 0) {
+      if (playing && sourceRate > 0) {
         if (el.paused) void el.play().catch(() => {});
       } else if (!el.paused) {
         el.pause();

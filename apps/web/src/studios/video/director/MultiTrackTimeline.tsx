@@ -1,3 +1,4 @@
+import { TimelineShortClips } from './TimelineShortClips.tsx';
 /**
  * Multi-Track Timeline (`164px–640px` resizable split):
  * - Zoomable `MM:SS` ruler & Signal Vermilion playhead needle + snap guides
@@ -11,7 +12,6 @@ import {
   useRef,
   useState,
   type DragEvent,
-  type PointerEvent,
 } from 'react';
 import {
   useEscapeLayer,
@@ -23,13 +23,11 @@ import type {
   CompositionTrack,
   VideoNodeKind,
 } from '../../../contracts/video-studio.ts';
-import { MuteIcon, VolumeIcon } from '../../../shell/Icons.tsx';
+import { AudioWaveform } from '../components/AudioWaveform.tsx';
+import { TimelineTrackHeader } from './TimelineTrackHeader.tsx';
+import { useTimelineGestures } from './useTimelineGestures.ts';
 import { handleMenuKeyboardNav } from '../../../shell/shellTelemetryHelpers.ts';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
-import {
-  createScrubGestureSession,
-  createTimelineSplitSession,
-} from '../canvas/useCanvasGestures.ts';
 import {
   clampTimelineHeight,
   computeClipDragPreview,
@@ -63,6 +61,7 @@ export {
 
 export interface MultiTrackTimelineProps {
   doc: CompositionDocument;
+  resolvedMedia?: Record<string, string>;
   t: number;
   selectedLayerId: string | null;
   heightPx: number;
@@ -78,7 +77,7 @@ export interface MultiTrackTimelineProps {
   onUpdateLayerTime: (layerId: string, time: { start: number; duration: number; in?: number }) => void;
   onSplitLayer: (layerId: string, atSec: number) => void;
   onDeleteLayer: (layerId: string) => void;
-  onToggleTrackFlag: (trackId: string, flag: 'muted' | 'hidden' | 'locked') => void;
+  onToggleTrackFlag: (trackId: string, flag: 'muted' | 'hidden' | 'locked' | 'solo') => void;
   onOpenSubComposition: (compPath: string, label: string) => void;
   onDropAssetToTrack: (
     trackId: string,
@@ -89,6 +88,7 @@ export interface MultiTrackTimelineProps {
 
 export function MultiTrackTimeline({
   doc,
+  resolvedMedia,
   t,
   selectedLayerId,
   heightPx,
@@ -109,7 +109,6 @@ export function MultiTrackTimeline({
   onDropAssetToTrack,
 }: MultiTrackTimelineProps) {
   const [pxPerSec, setPxPerSec] = useState(26);
-  const [snapSec, setSnapSec] = useState<number | null>(null);
   const [tlMenu, setTlMenu] = useState<{
     x: number;
     y: number;
@@ -117,116 +116,6 @@ export function MultiTrackTimeline({
     track?: CompositionTrack;
   } | null>(null);
   const hasShellNav = Boolean(useOptionalShellNavigation());
-  const dragRafRef = useRef<number | null>(null);
-  const pendingDragRef = useRef<(() => void) | null>(null);
-  const clipRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const splitHandleRef = useRef<HTMLDivElement | null>(null);
-  const playheadRef = useRef<HTMLDivElement | null>(null);
-  const activeGestureCleanupRef = useRef<(() => void) | null>(null);
-  const timelineContainerRef = useRef<HTMLDivElement | null>(null);
-  const suppressTrackClickRef = useRef(false);
-  const trackClickSuppressionCleanupRef = useRef<(() => void) | null>(null);
-  const [gestureActive, setGestureActive] = useState(false);
-
-  /**
-   * `Escape` can cancel a clip move/trim while the pointer is still down. The browser
-   * only emits the trailing `click` after `pointerup`, so resetting suppression from a
-   * `setTimeout(0)` scheduled during cancel would re-enable `.vw-dir-track` background
-   * click deselection before the user actually releases the button. Hold the flag until
-   * `pointerup`, then clear it on the next task (after that trailing click) so releasing
-   * the pointer after `Escape` never clears the selected clip.
-   */
-  const suppressTrackClickUntilPointerUp = () => {
-    trackClickSuppressionCleanupRef.current?.();
-    suppressTrackClickRef.current = true;
-    let fallbackTimer: number | null = null;
-
-    function cleanup() {
-      window.removeEventListener('pointerup', onRelease);
-      window.removeEventListener('pointercancel', onRelease);
-      if (fallbackTimer !== null) {
-        window.clearTimeout(fallbackTimer);
-        fallbackTimer = null;
-      }
-      if (trackClickSuppressionCleanupRef.current === cleanup) {
-        trackClickSuppressionCleanupRef.current = null;
-      }
-    }
-
-    function onRelease() {
-      window.removeEventListener('pointerup', onRelease);
-      window.removeEventListener('pointercancel', onRelease);
-      // `click` (if any) is dispatched before this next timer task runs.
-      fallbackTimer = window.setTimeout(() => {
-        fallbackTimer = null;
-        suppressTrackClickRef.current = false;
-        cleanup();
-      }, 0);
-    }
-
-    window.addEventListener('pointerup', onRelease, { once: true });
-    window.addEventListener('pointercancel', onRelease, { once: true });
-    trackClickSuppressionCleanupRef.current = cleanup;
-  };
-
-  useEscapeLayer(
-    2,
-    Boolean(tlMenu),
-    () => {
-      setTlMenu(null);
-      return true;
-    },
-    'timeline-menu',
-    timelineContainerRef,
-  );
-
-  useEscapeLayer(
-    3,
-    gestureActive,
-    () => {
-      activeGestureCleanupRef.current?.();
-      return true;
-    },
-    'timeline-gesture',
-    timelineContainerRef,
-  );
-
-  useEffect(() => {
-    if (!gestureActive || hasShellNav) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        activeGestureCleanupRef.current?.();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [gestureActive, hasShellNav]);
-
-  useEffect(() => {
-    return () => {
-      activeGestureCleanupRef.current?.();
-      trackClickSuppressionCleanupRef.current?.();
-      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!tlMenu) return;
-    const close = () => setTlMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (!hasShellNav && e.key === 'Escape') setTlMenu(null);
-    };
-    window.addEventListener('click', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('click', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [hasShellNav, tlMenu]);
-  const tracksScrollRef = useRef<HTMLDivElement | null>(null);
-
   const sortedTracks = useMemo(
     () => [...doc.tracks].sort((a, b) => a.order - b.order),
     [doc.tracks],
@@ -257,351 +146,42 @@ export function MultiTrackTimeline({
     [doc.layers, pxPerSec],
   );
 
-  /* Split divider resize (150px - 640px): GPU transform preview, commit height once on pointerup */
-  const handleSplitDown = (e: PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    activeGestureCleanupRef.current?.();
-    const pointerId = e.pointerId;
-    setGestureActive(true);
-
-    const cleanupListeners = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onCancel);
-      window.removeEventListener('blur', onCancel);
-      setGestureActive(false);
-      if (activeGestureCleanupRef.current === onCancel) {
-        activeGestureCleanupRef.current = null;
-      }
-    };
-
-    const session = createTimelineSplitSession({
-      pointerId,
-      startY: e.clientY,
-      origHeightPx: effectiveHeightPx,
-      minHeightPx,
-      maxHeightPx,
-      handleEl: splitHandleRef.current ?? e.currentTarget,
-      onCommitHeight: onResizeHeight,
-      onCleanup: cleanupListeners,
-    });
-
-    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
-    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
-    const onCancel = () => session.onCancel();
-    activeGestureCleanupRef.current = onCancel;
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onCancel);
-    window.addEventListener('blur', onCancel);
+  const { snapSec, timelineContainerRef, splitHandleRef, playheadRef, tracksScrollRef,
+    suppressTrackClickRef, clipRefs, handleSplitDown, handleRulerDown, handleClipPointerDown, handleTrimDown
+  } = useTimelineGestures({ doc, t, onSelectLayer, onUpdateLayerTime, onSeek, onResizeHeight,
+    pxPerSec, effectiveHeightPx, minHeightPx, maxHeightPx });
+  const menuTrigger = useRef<HTMLElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const closeMenu = () => {
+    setTlMenu(null);
+    menuTrigger.current?.focus({ preventScroll: true });
+    menuTrigger.current = null;
   };
+  useEscapeLayer(
+    2,
+    Boolean(tlMenu),
+    () => {
+      closeMenu();
+      return true;
+    },
+    'timeline-menu',
+    timelineContainerRef,
+  );
 
-  /* Ruler click/drag scrub (Tier 3 gesture lifecycle, rAF-batched, Esc restores starting playhead) */
-  const handleRulerDown = (e: PointerEvent<HTMLDivElement>) => {
-    activeGestureCleanupRef.current?.();
-    const pointerId = e.pointerId;
-    const origT = t;
-    setGestureActive(true);
-    const computeSec = (clientX: number) => {
-      const el = tracksScrollRef.current;
-      if (!el) return null;
-      const rect = el.getBoundingClientRect();
-      const x = clientX - rect.left + el.scrollLeft - RULER_LEAD_IN;
-      return Math.max(0, Math.min(doc.duration, x / pxPerSec));
+  useEffect(() => {
+    if (!tlMenu) return;
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const close = () => setTlMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (!hasShellNav && e.key === 'Escape') closeMenu();
     };
-
-    const cleanupListeners = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onCancel);
-      window.removeEventListener('blur', onCancel);
-      setGestureActive(false);
-      if (activeGestureCleanupRef.current === onCancel) {
-        activeGestureCleanupRef.current = null;
-      }
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
     };
-
-    const session = createScrubGestureSession({
-      pointerId,
-      origSec: origT,
-      initialClientX: e.clientX,
-      computeSec,
-      onPreviewSec: (sec) => {
-        if (playheadRef.current) {
-          playheadRef.current.style.transform = computePlayheadTransform(sec, pxPerSec, RULER_LEAD_IN);
-        }
-      },
-      onSeek,
-      onCleanup: cleanupListeners,
-    });
-
-    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
-    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
-    const onCancel = () => session.onCancel();
-    activeGestureCleanupRef.current = onCancel;
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onCancel);
-    window.addEventListener('blur', onCancel);
-  };
-
-  /* Clip drag move: GPU transform preview per frame, commit persistent state once on pointerup */
-  const handleClipPointerDown = (
-    e: PointerEvent<HTMLDivElement>,
-    layer: CompositionLayer,
-    track?: CompositionTrack,
-  ) => {
-    if (e.button !== 0) return;
-    e.stopPropagation();
-    onSelectLayer(layer);
-    if (track?.locked || layer.locked) return;
-
-    activeGestureCleanupRef.current?.();
-    suppressTrackClickRef.current = false;
-    const pointerId = e.pointerId;
-    const startX = e.clientX;
-    const origStart = layer.time.start;
-    const clipEl = e.currentTarget;
-    const snapTargets = [0, t];
-    for (const other of doc.layers) {
-      if (other.id !== layer.id) {
-        snapTargets.push(other.time.start, other.time.start + other.time.duration);
-      }
-    }
-
-    let latestPreview: ClipTransformPreview | null = null;
-    let lastSnap: number | null = null;
-    let hasMoved = false;
-    let cancelled = false;
-    let lastClientX = e.clientX;
-    setGestureActive(true);
-
-    const applyMovePreview = (clientX: number) => {
-      if (cancelled) return;
-      if (!hasMoved && Math.abs(clientX - startX) < 1) return;
-      hasMoved = true;
-      const preview = computeClipDragPreview({
-        origStart,
-        duration: layer.time.duration,
-        inTime: layer.time.in,
-        deltaX: clientX - startX,
-        pxPerSec,
-        snapTargets,
-      });
-      latestPreview = preview;
-      clipEl.style.transformOrigin = 'left center';
-      clipEl.style.transform = formatClipPreviewTransform(preview.dxPx, preview.scaleX);
-      clipEl.classList.add('is-dragging');
-      if (preview.snapSec !== lastSnap) {
-        lastSnap = preview.snapSec;
-        setSnapSec(preview.snapSec);
-      }
-    };
-
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      pendingDragRef.current = () => applyMovePreview(lastClientX);
-      if (dragRafRef.current === null) {
-        dragRafRef.current = requestAnimationFrame(() => {
-          dragRafRef.current = null;
-          if (!cancelled) {
-            pendingDragRef.current?.();
-          }
-          pendingDragRef.current = null;
-        });
-      }
-    };
-
-    const teardown = (commit: boolean) => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onCancel);
-      window.removeEventListener('blur', onCancel);
-      if (dragRafRef.current !== null) {
-        cancelAnimationFrame(dragRafRef.current);
-        dragRafRef.current = null;
-      }
-      pendingDragRef.current = null;
-      const shouldCommit = commit && !cancelled;
-      if (shouldCommit) {
-        applyMovePreview(lastClientX);
-      }
-      clipEl.style.transform = '';
-      clipEl.style.transformOrigin = '';
-      clipEl.classList.remove('is-dragging');
-      setSnapSec(null);
-      setGestureActive(false);
-      if (hasMoved || cancelled) {
-        if (cancelled) {
-          // The pointer is still down: wait for its `pointerup` before re-enabling
-          // background track clicks, otherwise the trailing click deselects the clip.
-          suppressTrackClickUntilPointerUp();
-        } else {
-          suppressTrackClickRef.current = true;
-          window.setTimeout(() => {
-            suppressTrackClickRef.current = false;
-          }, 0);
-        }
-      }
-      if (shouldCommit && hasMoved && latestPreview) {
-        onUpdateLayerTime(layer.id, latestPreview.committedTime);
-      }
-      latestPreview = null;
-      if (activeGestureCleanupRef.current === onCancel) {
-        activeGestureCleanupRef.current = null;
-      }
-    };
-
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      teardown(true);
-    };
-    const onCancel = () => {
-      if (cancelled) return;
-      cancelled = true;
-      suppressTrackClickRef.current = true;
-      teardown(false);
-    };
-
-    activeGestureCleanupRef.current = onCancel;
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onCancel);
-    window.addEventListener('blur', onCancel);
-  };
-
-  /* Trim left or right edge: GPU transform preview per frame, commit persistent state once on pointerup */
-  const handleTrimDown = (
-    e: PointerEvent<HTMLDivElement>,
-    layer: CompositionLayer,
-    side: 'left' | 'right',
-    track?: CompositionTrack,
-  ) => {
-    e.stopPropagation();
-    e.preventDefault();
-    if (track?.locked || layer.locked) return;
-
-    activeGestureCleanupRef.current?.();
-    suppressTrackClickRef.current = false;
-    const pointerId = e.pointerId;
-    const startX = e.clientX;
-    const origStart = layer.time.start;
-    const origDur = layer.time.duration;
-    const origIn = layer.time.in ?? 0;
-    const clipEl = clipRefs.current.get(layer.id) ?? (e.currentTarget.parentElement as HTMLDivElement | null);
-    const clipInnerEl = clipEl?.querySelector<HTMLElement>('.vw-dir-clip-inner') ?? null;
-
-    let latestPreview: ClipTransformPreview | null = null;
-    let hasMoved = false;
-    let cancelled = false;
-    let lastClientX = e.clientX;
-    setGestureActive(true);
-
-    const applyTrimPreview = (clientX: number) => {
-      if (cancelled) return;
-      if (!hasMoved && Math.abs(clientX - startX) < 1) return;
-      hasMoved = true;
-      const preview = computeClipTrimPreview({
-        side,
-        origStart,
-        origDuration: origDur,
-        origIn,
-        deltaX: clientX - startX,
-        pxPerSec,
-      });
-      latestPreview = preview;
-      if (clipEl) {
-        clipEl.style.transformOrigin = 'left center';
-        clipEl.style.transform = `translateX(${preview.dxPx}px)`;
-        clipEl.classList.add('is-dragging');
-      }
-      if (clipInnerEl) {
-        clipInnerEl.style.transformOrigin = 'left center';
-        clipInnerEl.style.transform = `scaleX(${preview.scaleX})`;
-      }
-    };
-
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      pendingDragRef.current = () => applyTrimPreview(lastClientX);
-      if (dragRafRef.current === null) {
-        dragRafRef.current = requestAnimationFrame(() => {
-          dragRafRef.current = null;
-          if (!cancelled) {
-            pendingDragRef.current?.();
-          }
-          pendingDragRef.current = null;
-        });
-      }
-    };
-
-    const teardown = (commit: boolean) => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onCancel);
-      window.removeEventListener('blur', onCancel);
-      if (dragRafRef.current !== null) {
-        cancelAnimationFrame(dragRafRef.current);
-        dragRafRef.current = null;
-      }
-      pendingDragRef.current = null;
-      const shouldCommit = commit && !cancelled;
-      if (shouldCommit) {
-        applyTrimPreview(lastClientX);
-      }
-      if (clipEl) {
-        clipEl.style.transform = '';
-        clipEl.style.transformOrigin = '';
-        clipEl.classList.remove('is-dragging');
-      }
-      if (clipInnerEl) {
-        clipInnerEl.style.transform = '';
-        clipInnerEl.style.transformOrigin = '';
-      }
-      setGestureActive(false);
-      if (hasMoved || cancelled) {
-        if (cancelled) {
-          // The pointer is still down: wait for its `pointerup` before re-enabling
-          // background track clicks, otherwise the trailing click deselects the clip.
-          suppressTrackClickUntilPointerUp();
-        } else {
-          suppressTrackClickRef.current = true;
-          window.setTimeout(() => {
-            suppressTrackClickRef.current = false;
-          }, 0);
-        }
-      }
-      if (shouldCommit && hasMoved && latestPreview) {
-        onUpdateLayerTime(layer.id, latestPreview.committedTime);
-      }
-      latestPreview = null;
-      if (activeGestureCleanupRef.current === onCancel) {
-        activeGestureCleanupRef.current = null;
-      }
-    };
-
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      teardown(true);
-    };
-    const onCancel = () => {
-      if (cancelled) return;
-      cancelled = true;
-      suppressTrackClickRef.current = true;
-      teardown(false);
-    };
-
-    activeGestureCleanupRef.current = onCancel;
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onCancel);
-    window.addEventListener('blur', onCancel);
-  };
-
+  }, [hasShellNav, tlMenu]);
   const handleTrackDrop = (e: DragEvent<HTMLDivElement>, trackId: string) => {
     e.preventDefault();
     const raw = e.dataTransfer.getData('application/x-meridian-asset');
@@ -729,71 +309,8 @@ export function MultiTrackTimeline({
         </div>
       </div>
 
-      {shortClips.length > 0 && (
-        <div className="vw-dir-short-strip" role="group" aria-label="短片段快速选择与修剪">
-          <span className="dim" style={{ fontSize: 11, flex: 'none' }}>
-            短片段入口：
-          </span>
-          {shortClips.map((clip) => {
-            const isSel = clip.id === selectedLayerId;
-            return (
-              <button
-                key={clip.id}
-                type="button"
-                className={`vw-btn vw-btn-ghost vw-dir-short-chip${isSel ? ' is-active' : ''}`}
-                aria-pressed={isSel}
-                aria-label={`编辑短片段：${clip.name} · ${clip.time.duration.toFixed(1)}s`}
-                onClick={() => {
-                  onSelectLayer(clip);
-                  clipRefs.current.get(clip.id)?.focus({ preventScroll: true });
-                }}
-              >
-                {clip.name} · {clip.time.duration.toFixed(1)}s
-              </button>
-            );
-          })}
-          {selectedLayer && Math.max(22, selectedLayer.time.duration * pxPerSec) < 56 && (
-            <div className="vw-dir-short-steppers" role="group" aria-label={`${selectedLayer.name} 修剪步进`}>
-              <button
-                type="button"
-                className="vw-btn vw-btn-ghost"
-                aria-label={`入点+0.2s（左修剪缩短 ${selectedLayer.name}）`}
-                onClick={() => {
-                  const preview = computeClipTrimPreview({
-                    side: 'left',
-                    origStart: selectedLayer.time.start,
-                    origDuration: selectedLayer.time.duration,
-                    origIn: selectedLayer.time.in ?? 0,
-                    deltaX: 0.2 * pxPerSec,
-                    pxPerSec,
-                  });
-                  onUpdateLayerTime(selectedLayer.id, preview.committedTime);
-                }}
-              >
-                入点+0.2s
-              </button>
-              <button
-                type="button"
-                className="vw-btn vw-btn-ghost"
-                aria-label={`时长+0.2s（右修剪延长 ${selectedLayer.name}）`}
-                onClick={() => {
-                  const preview = computeClipTrimPreview({
-                    side: 'right',
-                    origStart: selectedLayer.time.start,
-                    origDuration: selectedLayer.time.duration,
-                    origIn: selectedLayer.time.in ?? 0,
-                    deltaX: 0.2 * pxPerSec,
-                    pxPerSec,
-                  });
-                  onUpdateLayerTime(selectedLayer.id, preview.committedTime);
-                }}
-              >
-                时长+0.2s
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+      <TimelineShortClips shortClips={shortClips} selectedLayer={selectedLayer} pxPerSec={pxPerSec}
+        onSelectLayer={onSelectLayer} onUpdateLayerTime={onUpdateLayerTime} clipRefs={clipRefs} />
 
       <div ref={timelineContainerRef} className="vw-dir-tl" style={{ height: effectiveHeightPx }}>
         {/* Left Track Headers */}
@@ -803,96 +320,12 @@ export function MultiTrackTimeline({
             <span className="vw-mono">{doc.layers.length} 片段</span>
           </div>
           {sortedTracks.map((track) => (
-            <div
-              key={track.id}
-              className={`vw-dir-th${track.hidden || track.muted ? ' is-off' : ''}`}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setTlMenu({ x: e.clientX, y: e.clientY, track });
-              }}
-            >
-              <span
-                className="vw-dir-th-bar"
-                style={{ background: track.color ?? 'var(--vw-text-3)' }}
-              />
-              <span
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontSize: 12,
-                  color: track.hidden ? 'var(--vw-text-3)' : 'var(--vw-text)',
-                }}
-              >
-                {track.label}
-              </span>
-              <button
-                type="button"
-                className={`vw-btn vw-btn-ghost${track.muted ? ' is-active' : ''}`}
-                style={{
-                  minWidth: 24,
-                  height: 24,
-                  padding: '0 4px',
-                  fontSize: 11,
-                  color: track.muted ? 'var(--vw-err)' : undefined,
-                }}
-                aria-label="轨道静音"
-                aria-pressed={Boolean(track.muted)}
-                title="轨道静音"
-                onClick={() => onToggleTrackFlag(track.id, 'muted')}
-              >
-                {track.muted ? <MuteIcon size={12} /> : <VolumeIcon size={12} />}
-              </button>
-              <button
-                type="button"
-                className={`vw-btn vw-btn-ghost${track.hidden ? ' is-active' : ''}`}
-                style={{
-                  minWidth: 24,
-                  height: 24,
-                  padding: '0 4px',
-                  fontSize: 11,
-                  color: track.hidden ? 'var(--vw-warn)' : undefined,
-                }}
-                aria-label="隐藏轨道画面"
-                aria-pressed={Boolean(track.hidden)}
-                title="隐藏轨道画面"
-                onClick={() => onToggleTrackFlag(track.id, 'hidden')}
-              >
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path
-                    d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4-6.5-4-6.5-4Z"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                  />
-                  <circle cx="8" cy="8" r="1.8" fill="currentColor" />
-                  {track.hidden && (
-                    <path d="M2.5 13.5 13.5 2.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                  )}
-                </svg>
-              </button>
-              <button
-                type="button"
-                className={`vw-btn vw-btn-ghost${track.locked ? ' is-active' : ''}`}
-                style={{
-                  minWidth: 24,
-                  height: 24,
-                  padding: '0 4px',
-                  fontSize: 11,
-                  color: track.locked ? 'var(--vw-sel-2)' : undefined,
-                }}
-                aria-label="锁定轨道防止误拖"
-                aria-pressed={Boolean(track.locked)}
-                title="锁定轨道防止误拖"
-                onClick={() => onToggleTrackFlag(track.id, 'locked')}
-              >
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
-                  <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" strokeWidth="1.4" />
-                </svg>
-              </button>
-            </div>
+            <TimelineTrackHeader key={track.id} track={track} onToggleTrackFlag={onToggleTrackFlag}
+              menuOpen={tlMenu?.track?.id === track.id}
+              onMenu={(x, y, trigger) => {
+                menuTrigger.current = trigger;
+                setTlMenu({ x, y, track });
+              }} />
           ))}
         </div>
 
@@ -1029,6 +462,7 @@ export function MultiTrackTimeline({
                           e.preventDefault();
                           e.stopPropagation();
                           onSelectLayer(layer);
+                          menuTrigger.current = e.currentTarget;
                           setTlMenu({ x: e.clientX, y: e.clientY, layer, track });
                         }}
                         onPointerDown={(e) => handleClipPointerDown(e, layer, track)}
@@ -1041,35 +475,7 @@ export function MultiTrackTimeline({
                       >
                         <div className="vw-dir-clip-inner">
                           {(src?.kind === 'voice' || src?.kind === 'audio') && (
-                            <div
-                              aria-hidden="true"
-                              style={{
-                                position: 'absolute',
-                                left: 6,
-                                right: 6,
-                                bottom: 2,
-                                height: 5,
-                                display: 'flex',
-                                alignItems: 'flex-end',
-                                gap: 2,
-                                pointerEvents: 'none',
-                                overflow: 'hidden',
-                              }}
-                            >
-                              {Array.from({ length: Math.min(36, Math.max(6, Math.floor(width / 6))) }).map(
-                                (_, bi) => (
-                                  <span
-                                    key={bi}
-                                    style={{
-                                      flex: '0 0 3px',
-                                      height: `${35 + ((bi * 19 + layer.id.charCodeAt(0)) % 65)}%`,
-                                      borderRadius: 'var(--vw-r-hair)',
-                                      background: 'var(--vw-ok)',
-                                    }}
-                                  />
-                                ),
-                              )}
-                            </div>
+                            <AudioWaveform url={resolvedMedia?.[src.path]} time={layer.time} compact />
                           )}
                           {(src?.kind === 'video' || src?.kind === 'image' || src?.kind === 'composition') && (
                             <div
@@ -1140,6 +546,7 @@ export function MultiTrackTimeline({
                                   origStart: layer.time.start,
                                   origDuration: layer.time.duration,
                                   origIn: layer.time.in ?? 0,
+                                  rate: layer.time.rate,
                                   deltaX: deltaSec * pxPerSec,
                                   pxPerSec,
                                 });
@@ -1167,6 +574,7 @@ export function MultiTrackTimeline({
                                   origStart: layer.time.start,
                                   origDuration: layer.time.duration,
                                   origIn: layer.time.in ?? 0,
+                                  rate: layer.time.rate,
                                   deltaX: deltaSec * pxPerSec,
                                   pxPerSec,
                                 });
@@ -1201,14 +609,15 @@ export function MultiTrackTimeline({
       </div>
       {tlMenu && (
         <div
+          ref={menuRef}
           className="vw-context-menu"
           role="menu"
           style={{
             left: Math.min(tlMenu.x, window.innerWidth - 180),
-            top: Math.min(tlMenu.y, window.innerHeight - 130),
+            top: Math.min(tlMenu.y, window.innerHeight - (tlMenu.layer ? 212 : 148)),
           }}
           onClick={(e) => e.stopPropagation()}
-          onKeyDown={(e) => handleMenuKeyboardNav(e, () => setTlMenu(null))}
+          onKeyDown={(e) => handleMenuKeyboardNav(e, closeMenu)}
         >
           {tlMenu.layer && (
             <>
@@ -1238,34 +647,18 @@ export function MultiTrackTimeline({
               </button>
             </>
           )}
-          {tlMenu.track && (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                className="vw-context-menu-item"
-                onClick={() => {
-                  const id = tlMenu.track!.id;
-                  setTlMenu(null);
-                  onToggleTrackFlag(id, 'muted');
-                }}
-              >
-                {tlMenu.track.muted ? '取消轨道静音' : '静音此轨道'}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="vw-context-menu-item"
-                onClick={() => {
-                  const id = tlMenu.track!.id;
-                  setTlMenu(null);
-                  onToggleTrackFlag(id, 'locked');
-                }}
-              >
-                {tlMenu.track.locked ? '解锁轨道' : '锁定轨道'}
-              </button>
-            </>
-          )}
+          {tlMenu.track && ([
+            ['muted', '取消轨道静音', '静音此轨道'],
+            ['hidden', '显示轨道画面', '隐藏轨道画面'],
+            ['solo', '取消独奏', '独奏此轨道'],
+            ['locked', '解锁轨道', '锁定轨道'],
+          ] as const).map(([flag, off, on]) => (
+            <button key={flag} type="button" role="menuitem" className="vw-context-menu-item"
+              onClick={() => {
+                onToggleTrackFlag(tlMenu.track!.id, flag);
+                closeMenu();
+              }}>{tlMenu.track![flag] ? off : on}</button>
+          ))}
         </div>
       )}
     </>

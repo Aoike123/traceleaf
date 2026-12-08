@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import type { HistoryPeriodId, HistoryPeriodStatsModel } from '../../../lib/telemetry-models.ts';
 import { formatCompact } from '../formatters.ts';
 
@@ -22,8 +21,6 @@ export function HistoryStatsSummary({
   stats,
   isTauriMode,
 }: HistoryStatsSummaryProps) {
-  const [priceSynced, setPriceSynced] = useState(false);
-
   return (
     <section className="lens-sec history-body">
       <div
@@ -46,81 +43,81 @@ export function HistoryStatsSummary({
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          className="quiet-btn"
-          style={{ fontSize: 11 }}
-          onClick={() => setPriceSynced(true)}
-        >
-          {priceSynced ? '官网价已同步' : '同步官网价'}
-        </button>
+        <span className="lbl" title="官网实时价格未经确认">内置价目表</span>
       </div>
 
-      <div style={{ marginTop: 12 }}>
-        <div className="fig num" style={{ fontSize: 30, lineHeight: '34px' }}>
-          {formatCompact(stats.tokens)}
-          <span className="unit">tokens</span>
-        </div>
-        <div className="lbl" style={{ marginTop: 3 }}>
-          不含缓存读取 · {stats.conversations} 个对话
-        </div>
-      </div>
+      {stats.coverage === 'unavailable' ? (
+        <p className="dim" role="status">尚无此周期的已确认用量</p>
+      ) : (
+        <>
+          <div style={{ marginTop: 12 }}>
+            {stats.coverage === 'observed' && <p className="lbl">仅统计本次运行收到的调用，周期总量未经确认</p>}
+            <div className="fig num" style={{ fontSize: 30, lineHeight: '34px' }}>
+              {formatCompact(stats.tokens)}
+              <span className="unit">tokens</span>
+            </div>
+            <div className="lbl" style={{ marginTop: 3 }}>
+              不含缓存读取 · {stats.conversations} 个对话
+            </div>
+          </div>
 
-      <div className="stats-3" style={{ marginTop: 12 }}>
-        <div>
-          <div className="lbl">输入</div>
-          <div className="v num">{formatCompact(stats.inputTokens)}</div>
-        </div>
-        <div>
-          <div className="lbl">输出正文</div>
-          <div className="v num">{formatCompact(stats.outputTokens)}</div>
-        </div>
-        <div>
-          <div className="lbl">思考</div>
-          <div className="v num">{formatCompact(stats.reasoningTokens)}</div>
-        </div>
-        <div>
-          <div className="lbl">缓存读取</div>
-          <div className="v num">{formatCompact(stats.cacheReadTokens)}</div>
-        </div>
-        <div>
-          <div className="lbl">调用</div>
-          <div className="v num">{stats.calls.toLocaleString()}</div>
-        </div>
-        <div>
-          <div className="lbl">{isTauriMode ? '累计费用' : '估算费用'}</div>
-          <div className="v num">${stats.costUsd.toFixed(2)}</div>
-        </div>
-      </div>
+          <div className="stats-3" style={{ marginTop: 12 }}>
+            <div>
+              <div className="lbl">输入</div>
+              <div className="v num">{formatCompact(stats.inputTokens)}</div>
+            </div>
+            <div>
+              <div className="lbl">输出正文</div>
+              <div className="v num">{formatCompact(stats.outputTokens)}</div>
+            </div>
+            <div>
+              <div className="lbl">思考</div>
+              <div className="v num">{formatCompact(stats.reasoningTokens)}</div>
+            </div>
+            <div>
+              <div className="lbl">缓存读取</div>
+              <div className="v num">{formatCompact(stats.cacheReadTokens)}</div>
+            </div>
+            <div>
+              <div className="lbl">调用</div>
+              <div className="v num">{stats.calls.toLocaleString()}</div>
+            </div>
+            <div>
+              <div className="lbl">{stats.coverage === 'observed' ? '已计价调用费用' : isTauriMode ? '累计费用' : '估算费用'}</div>
+              <div className="v num">${stats.costUsd.toFixed(2)}</div>
+            </div>
+          </div>
 
-      <div
-        className="num"
-        style={{
-          marginTop: 10,
-          paddingTop: 8,
-          borderTop: '1px solid var(--line)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          fontSize: 11.5,
-          color: 'var(--dim)',
-        }}
-      >
-        <span>各池周额度</span>
-        <span>
-          {stats.poolQuota.length === 0 ? (
-            <span>暂无周期数据</span>
-          ) : (
-            stats.poolQuota.map((p, i) => (
-              <span key={p.label}>
-                {i > 0 && ' · '}
-                <strong style={{ color: 'var(--fg)' }}>
-                  {p.label} ≈ {p.pct}%
-                </strong>
-              </span>
-            ))
-          )}
-        </span>
-      </div>
+          {stats.coverage === 'ledger' && <div
+            className="num"
+            style={{
+              marginTop: 10,
+              paddingTop: 8,
+              borderTop: '1px solid var(--line)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              fontSize: 11.5,
+              color: 'var(--dim)',
+            }}
+          >
+            <span>各池周额度</span>
+            <span>
+              {stats.poolQuota.length === 0 ? (
+                <span>暂无周期数据</span>
+              ) : (
+                stats.poolQuota.map((p, i) => (
+                  <span key={p.label}>
+                    {i > 0 && ' · '}
+                    <strong style={{ color: 'var(--fg)' }}>
+                      {p.label} ≈ {p.pct}%
+                    </strong>
+                  </span>
+                ))
+              )}
+            </span>
+          </div>}
+        </>
+      )}
     </section>
   );
 }

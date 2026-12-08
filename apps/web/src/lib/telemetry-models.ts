@@ -153,42 +153,9 @@ export interface QuotaTelemetryModel {
 export type HistoryViewId = 'totals' | 'sessions' | 'list';
 export type HistoryPeriodId = 'today' | '7d' | '30d' | 'all';
 
-export interface HistoryModelRow {
-  id: string;
-  model: string;
-  tokens: number;
-  weeklyQuotaPct: number;
-  costUsd: number;
-  inputPct: number;
-  cachePct: number;
-  outputPct: number;
-  reasoningPct: number;
-}
-
-export interface HistoryPeriodStatsModel {
-  tokens: number;
-  conversations: number;
-  inputTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  cacheReadTokens: number;
-  calls: number;
-  costUsd: number;
-  weeklyQuotaPct: number;
-  poolQuota: Array<{ label: string; pct: number }>;
-  activeDays: number;
-}
-
-export interface HistoryTelemetryModel {
-  periods: Record<HistoryPeriodId, HistoryPeriodStatsModel>;
-  heat: {
-    weekdays: string[];
-    weeks: string[];
-    levels: number[][];
-  };
-  models: HistoryModelRow[];
-  sessionList: Array<{ id: string; title: string; meta: string; tokens: number; costUsd: number }>;
-}
+export type { HistoryModelRow } from '../contracts/workbenchViews.ts';
+export type HistoryTelemetryModel = import('../contracts/workbenchViews.ts').HistoryFixture;
+export type HistoryPeriodStatsModel = HistoryTelemetryModel['periods']['all'];
 
 export type LiveScopeId = 'session' | 'project' | 'all';
 export type LiveSourceId = 'all' | 'codex' | 'dsh' | 'team';
@@ -251,6 +218,7 @@ export const EMPTY_QUOTA_MODEL: QuotaTelemetryModel = {
 };
 
 const EMPTY_PERIOD_STATS: HistoryPeriodStatsModel = {
+  coverage: 'unavailable',
   tokens: 0,
   conversations: 0,
   inputTokens: 0,
@@ -271,10 +239,11 @@ export const EMPTY_HISTORY_MODEL: HistoryTelemetryModel = {
     '30d': { ...EMPTY_PERIOD_STATS },
     all: { ...EMPTY_PERIOD_STATS },
   },
-  heat: {
-    weekdays: ['日', '一', '二', '三', '四', '五', '六'],
-    weeks: ['近5周', '近4周', '近3周', '近2周', '本周'],
-    levels: Array.from({ length: 5 }, () => Array.from({ length: 7 }, () => 0)),
+  activity: { today: [], '7d': [], '30d': [], all: [] },
+  breakdown: {
+    today: { models: [], sessionList: [] },
+    '7d': { models: [], sessionList: [] },
+    '30d': { models: [], sessionList: [] },
   },
   models: [],
   sessionList: [],

@@ -265,10 +265,16 @@ export interface HistoryModelRow {
   reasoningPct: number;
 }
 
-export interface HistoryFixture {
+export interface HistoryBreakdown {
+  models: HistoryModelRow[];
+  sessionList: Array<{ id: string; title: string; meta: string; tokens: number; costUsd: number }>;
+}
+
+export interface HistoryFixture extends HistoryBreakdown {
   periods: Record<
     HistoryPeriodId,
     {
+      coverage: 'ledger' | 'observed' | 'unavailable';
       tokens: number;
       conversations: number;
       inputTokens: number;
@@ -282,11 +288,6 @@ export interface HistoryFixture {
       activeDays: number;
     }
   >;
-  heat: {
-    weekdays: string[];
-    weeks: string[];
-    levels: number[][];
-  };
-  models: HistoryModelRow[];
-  sessionList: Array<{ id: string; title: string; meta: string; tokens: number; costUsd: number }>;
+  activity: Record<HistoryPeriodId, Array<{ label: string; calls: number }>>;
+  breakdown: Record<Exclude<HistoryPeriodId, 'all'>, HistoryBreakdown>;
 }

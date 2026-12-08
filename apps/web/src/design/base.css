@@ -543,6 +543,7 @@ textarea.dk-input,
 }
 .dk-switch-track[aria-checked='true']::after,
 .dk-switch-track.is-on::after {
+  background: var(--surface);
   transform: translateX(10px);
 }
 

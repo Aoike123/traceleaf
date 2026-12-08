@@ -307,3 +307,21 @@ test('AssetHub narrow <= 640px renders single-column master/detail with Back nav
     ['片头纹理 A', '旁白配音 B'],
   );
 });
+
+test('active quota switch and floating editor grip meet 3:1 against their painted surfaces', () => {
+  const tokens = parseTokenMap(readSrc('design/tokens.css') + readSrc('design/video-canvas.css'));
+  const base = readSrc('design/base.css');
+  const editor = readSrc('design/video-editors.css');
+  function color(css: string, rule: RegExp) {
+    const expression = css.match(rule)?.[1];
+    assert.ok(expression);
+    return resolveColorToRgb(expression, tokens, [0, 0, 0]);
+  }
+  const knob = color(base, /\.dk-switch-track\.is-on::after\s*\{[^}]*background: ([^;]+);/);
+  const amber = color(base, /\.dk-switch-track\.is-on\s*\{[^}]*background: ([^;]+);/);
+  assert.ok(wcagContrast(knob, amber) >= 3);
+  const grip = color(editor, /\.vw-floating-editor-resize::after\s*\{[^}]*border-right: 2px solid ([^;]+);/);
+  const footer = color(editor, /\.vw-portal-dialog-foot\s*\{[^}]*background: ([^;]+);/);
+  const opacity = editor.match(/\.vw-floating-editor-resize\s*\{[^}]*opacity: ([^;]+);/)?.[1] ?? '1';
+  assert.ok(wcagContrast(blendRgbaOver(grip, Number(opacity), footer), footer) >= 3);
+});

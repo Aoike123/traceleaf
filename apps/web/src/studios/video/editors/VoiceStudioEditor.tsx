@@ -18,6 +18,7 @@ import {
   AmbiguousMediaAlertCards,
   collectAmbiguousMediaAlerts,
 } from '../components/AmbiguousMediaAlerts.tsx';
+import { SentenceWaveform } from '../components/AudioWaveform.tsx';
 import { FloatingEditor } from '../components/FloatingEditor.tsx';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 
@@ -64,7 +65,6 @@ export function VoiceStudioEditor({
   const [error, setError] = useState('');
   const [playingId, setPlayingId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cancelSynthRef = useRef(false);
   const editSessionRef = useRef<VoiceEditSession | null>(null);
 
@@ -116,32 +116,6 @@ export function VoiceStudioEditor({
     const last = timedSentences[timedSentences.length - 1];
     return last ? last.end : 0;
   }, [timedSentences]);
-
-  /* Draw waveform canvas */
-  useEffect(() => {
-    const canvas = waveCanvasRef.current;
-    if (!canvas) return;
-    const c2d = canvas.getContext('2d');
-    if (!c2d) return;
-    const w = canvas.width;
-    const h = canvas.height;
-    const cs = getComputedStyle(canvas);
-    const monitorColor = cs.getPropertyValue('--surface-monitor').trim() || 'rgb(10, 11, 14)';
-    const activeWaveColor = cs.getPropertyValue('--ok').trim() || 'rgb(56, 163, 157)';
-    c2d.clearRect(0, 0, w, h);
-    c2d.fillStyle = monitorColor;
-    c2d.fillRect(0, 0, w, h);
-
-    const bars = 64;
-    const gap = w / bars;
-    for (let i = 0; i < bars; i += 1) {
-      const seed = (i * 17 + (activeSentenceId?.charCodeAt(0) ?? 31)) % 29;
-      const amp = 0.2 + (seed / 29) * 0.72;
-      const bh = Math.max(4, amp * (h - 12));
-      c2d.fillStyle = i < bars * 0.62 ? activeWaveColor : 'rgba(159, 203, 200, 0.36)';
-      c2d.fillRect(i * gap + 1, (h - bh) / 2, Math.max(2, gap - 2), bh);
-    }
-  }, [activeSentenceId, doc?.sentences]);
 
   const saveVoice = async (): Promise<boolean> => {
     const session = editSessionRef.current;
@@ -682,17 +656,7 @@ export function VoiceStudioEditor({
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <span style={{ fontSize: 12, fontWeight: 600 }}>语音波形预览</span>
-                <canvas
-                  ref={waveCanvasRef}
-                  width={320}
-                  height={76}
-                  style={{
-                    width: '100%',
-                    height: 76,
-                    borderRadius: 'var(--vw-r)',
-                    border: '1px solid var(--vw-line)',
-                  }}
-                />
+                <SentenceWaveform port={port} ctx={ctx} audio={doc.sentences.find(s => s.id === activeSentenceId)?.audio} />
               </div>
 
               <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>

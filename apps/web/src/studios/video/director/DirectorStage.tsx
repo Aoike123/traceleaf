@@ -18,13 +18,13 @@ import type {
   VideoNodeKind,
 } from '../../../contracts/video-studio.ts';
 import { DirectorAudioMixer } from './audioMixer.ts';
-import { MonitorViewport, type SubtitleCuePreview } from './MonitorViewport.tsx';
+import { MonitorViewport } from './MonitorViewport.tsx';
 import { MultiTrackTimeline } from './MultiTrackTimeline.tsx';
 import {
   clampTimelineHeight,
   computeDynamicMaxTimelineHeight,
   MONITOR_MIN_STAGE_HEIGHT_PX,
-  normalizeLayerTimePatch,
+  splitLayerTime,
   normalizeLayerTransformPatch,
   TIMELINE_MAX_HEIGHT_PX,
   TIMELINE_MIN_HEIGHT_COMPACT_PX,
@@ -38,7 +38,8 @@ import {
   type CompositionHistoryMap,
 } from './timelineHistory.ts';
 
-import { parseSrtCues, type DirectorStageProps } from './directorStageModel.ts';
+import { useDirectorMedia } from './useDirectorMedia.ts';
+import type { DirectorStageProps } from './directorStageModel.ts';
 export type { DirectorStageProps } from './directorStageModel.ts';
 export function DirectorStage({
   leftDrawer,
@@ -80,8 +81,6 @@ export function DirectorStage({
     max: TIMELINE_MAX_HEIGHT_PX,
   });
 
-  const [resolvedMedia, setResolvedMedia] = useState<Record<string, string>>({});
-  const [subtitleCues, setSubtitleCues] = useState<Record<string, SubtitleCuePreview[]>>({});
   const [historyByComp, setHistoryByComp] = useState<CompositionHistoryMap>({});
   const mixerRef = useRef<DirectorAudioMixer | null>(null);
   const directorRef = useRef<HTMLDivElement | null>(null);
@@ -96,53 +95,13 @@ export function DirectorStage({
     setSafeGuide(activeDoc.height > activeDoc.width ? '9:16' : '16:9');
   }, [activeDoc?.id, activeDoc?.width, activeDoc?.height]);
 
-  /* Load active composition + referenced sub-compositions, media URLs, and subtitles */
   useEffect(() => {
-    let alive = true;
-    void onLoadComposition(activeEntry.path).then((doc) => {
-      if (!alive || !doc) return;
-      for (const src of Object.values(doc.sources)) {
-        if (src.kind === 'composition') {
-          void onLoadComposition(src.path);
-        } else if (src.kind === 'image' || src.kind === 'video' || src.kind === 'audio') {
-          if (!resolvedMedia[src.path]) {
-            void port.resolveMediaUrl(ctx, src.path).then((res) => {
-              if (alive && res.ok) {
-                setResolvedMedia((prev) => ({ ...prev, [src.path]: res.url }));
-              }
-            });
-          }
-        } else if (src.kind === 'voice') {
-          void port
-            .readVoice(ctx, src.path)
-            .then(({ doc: vdoc }) => {
-              const firstFile = vdoc.sentences.find((s) => s.audio?.file)?.audio?.file;
-              if (firstFile && !resolvedMedia[src.path]) {
-                return port.resolveMediaUrl(ctx, firstFile).then((res) => {
-                  if (alive && res.ok) {
-                    setResolvedMedia((prev) => ({ ...prev, [src.path]: res.url }));
-                  }
-                });
-              }
-              return undefined;
-            })
-            .catch(() => {});
-        } else if (src.kind === 'subtitle' && !subtitleCues[src.path]) {
-          void port
-            .readFile(ctx, src.path)
-            .then((res) => {
-              if (alive) {
-                setSubtitleCues((prev) => ({ ...prev, [src.path]: parseSrtCues(res.text) }));
-              }
-            })
-            .catch(() => {});
-        }
-      }
-    });
-    return () => {
-      alive = false;
-    };
-  }, [activeEntry.path, onLoadComposition, port, ctx.workspace_id, ctx.root_path]);
+    void onLoadComposition(activeEntry.path);
+  }, [activeEntry.path, onLoadComposition]);
+
+  const { resolvedMedia, subtitleCues } = useDirectorMedia(
+    activeDoc?.sources, port, ctx, onLoadComposition,
+  );
 
   /* Playback RAF loop */
   const playheadRef = useRef(playheadSec);
@@ -290,23 +249,18 @@ export function DirectorStage({
       mutateActiveDoc((doc) => {
         const target = doc.layers.find((l) => l.id === layerId);
         if (!target) return doc;
-        const localCut = atSec - target.time.start;
-        if (localCut <= 0.25 || localCut >= target.time.duration - 0.25) return doc;
+        const split = splitLayerTime(target.time, atSec);
+        if (!split) return doc;
 
         const firstHalf: CompositionLayer = {
           ...target,
-          time: { ...target.time, duration: Number(localCut.toFixed(2)) },
+          time: split.left,
         };
         const secondHalf: CompositionLayer = {
           ...structuredClone(target),
           id: `${target.id}_split_${Date.now().toString(36)}`,
           name: copy('director.0Continued', target.name),
-          time: {
-            ...target.time,
-            start: Number(atSec.toFixed(2)),
-            duration: Number((target.time.duration - localCut).toFixed(2)),
-            in: Number(((target.time.in ?? 0) + localCut).toFixed(2)),
-          },
+          time: split.right,
         };
         return {
           ...doc,
@@ -609,6 +563,7 @@ export function DirectorStage({
 
       {/* Multi-Track Timeline */}
       <MultiTrackTimeline
+        resolvedMedia={resolvedMedia}
         doc={activeDoc}
         t={playheadSec}
         selectedLayerId={selectedLayerId}
@@ -627,14 +582,13 @@ export function DirectorStage({
         onSeek={onPlayheadChange}
         onSelectLayer={(layer) => onSelectLayer(layer, activeDoc, activeEntry.path)}
         onUpdateLayerTime={(layerId, time) => {
-          mutateActiveDoc((doc) => ({
-            ...doc,
-            layers: doc.layers.map((l) =>
-              l.id === layerId
-                ? { ...l, time: { ...l.time, ...normalizeLayerTimePatch(l.time, time) } }
-                : l,
-            ),
-          }));
+          mutateActiveDoc((doc) => {
+            const layer = doc.layers.find(item => item.id === layerId);
+            if (!layer || (layer.time.start === time.start && layer.time.duration === time.duration &&
+              (layer.time.in ?? 0) === (time.in ?? 0))) return doc;
+            return { ...doc, layers: doc.layers.map(item => item === layer
+              ? { ...layer, time: { ...layer.time, ...time } } : item) };
+          });
         }}
         onSplitLayer={handleSplitLayer}
         onDeleteLayer={handleDeleteLayer}

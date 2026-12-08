@@ -27,49 +27,16 @@ import {
   shouldRestoreFocusForInstance,
   syncInertState,
 } from '../popoverFocus.ts';
+import { QuotaDrillDetails } from './QuotaDrillDetails.tsx';
 import { formatCompact, quotaRampColor } from './formatters.ts';
 
 export interface QuotaPaneProps {
   data: QuotaTelemetryModel;
 }
 
-type CycleSegmentKind = CycleDrillView['segments'][number]['kind'];
-
-const SEGMENT_KIND_LABELS: Record<CycleSegmentKind, string> = {
-  normal: '常规',
-  surge: '尖峰',
-  slow: '缓升',
-  external: '外部调用',
-  unvalued: '未计价',
-  idle: '空档',
-};
-
-const SEGMENT_KIND_COLORS: Record<CycleSegmentKind, string> = {
-  normal: 'var(--t-tool)',
-  surge: 'var(--crit)',
-  slow: 'var(--q-medium)',
-  external: 'var(--t-agent)',
-  unvalued: 'var(--t-system)',
-  idle: 'var(--cell-empty)',
-};
-
-function segmentLabel(kind: CycleSegmentKind): string {
-  return SEGMENT_KIND_LABELS[kind] ?? '分段';
-}
-
-function segmentColor(kind: CycleSegmentKind): string {
-  return SEGMENT_KIND_COLORS[kind] ?? 'var(--t-system)';
-}
-
 function formatCycleDay(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '未记录';
   return new Date(ms).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
-}
-
-function formatWindowKind(kind: string): string {
-  if (kind === 'five_hour') return '5 小时周期';
-  if (kind === 'weekly' || kind === 'week') return '每周周期';
-  return kind || '周期';
 }
 
 function formatRemainPct(fraction: number): string {
@@ -93,10 +60,9 @@ export function QuotaPane({ data }: QuotaPaneProps) {
   const [drillColumnId, setDrillColumnId] = useState<string | null>(null);
   const [renderedDrillId, setRenderedDrillId] = useState<string | null>(null);
   const [drillOriginX, setDrillOriginX] = useState('50%');
-  const [selectedSegId, setSelectedSegId] = useState<string | null>(null);
   const [cycleDrill, setCycleDrill] = useState<CycleDrillView | null>(null);
-  const [cycleDrillLoading, setCycleDrillLoading] = useState(false);
   const [cycleDrillError, setCycleDrillError] = useState<string | null>(null);
+  const [settledDrillId, setSettledDrillId] = useState<string | null>(null);
   const drillRequestRef = useRef(0);
   const drillInstanceTokenRef = useRef(0);
   const drillOpenRef = useRef(false);
@@ -239,32 +205,15 @@ export function QuotaPane({ data }: QuotaPaneProps) {
     cycleDrill && cycleDrill.cycle_id === displayDrillColumnId ? cycleDrill : null;
 
   useEffect(() => {
-    if (cycleDrillView && cycleDrillView.segments.length > 0) {
-      const peak = cycleDrillView.segments.reduce((best, seg) =>
-        seg.used_delta > best.used_delta ? seg : best,
-      );
-      setSelectedSegId(peak.id);
-    } else if (drill && drill.segments.length > 0) {
-      const peak = drill.segments.reduce((best, seg) =>
-        seg.heightPx > best.heightPx ? seg : best,
-      );
-      setSelectedSegId(peak.id);
-    } else {
-      setSelectedSegId(null);
-    }
-  }, [cycleDrillView, drill]);
-
-  useEffect(() => {
+    setSettledDrillId(null);
     if (!drillColumnId) {
       setCycleDrill(null);
       setCycleDrillError(null);
-      setCycleDrillLoading(false);
       return;
     }
     const requestId = drillRequestRef.current + 1;
     drillRequestRef.current = requestId;
     setCycleDrill(null);
-    setCycleDrillLoading(true);
     setCycleDrillError(null);
     getQuotaCycleDrill(drillColumnId)
       .then((result) => {
@@ -277,7 +226,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
       })
       .finally(() => {
         if (drillRequestRef.current !== requestId) return;
-        setCycleDrillLoading(false);
+        setSettledDrillId(drillColumnId);
       });
     return () => {
       drillRequestRef.current += 1;
@@ -294,17 +243,6 @@ export function QuotaPane({ data }: QuotaPaneProps) {
       .filter(Boolean)
       .join(' · ');
   }, [cycleDrillView, data.accounts]);
-
-  const cycleSegmentTotals = useMemo(() => {
-    if (!cycleDrillView) return { tokens: 0, costUsd: 0 };
-    return cycleDrillView.segments.reduce(
-      (acc, segment) => ({
-        tokens: acc.tokens + Math.max(0, segment.used_delta),
-        costUsd: acc.costUsd + Math.max(0, segment.cost_usd),
-      }),
-      { tokens: 0, costUsd: 0 },
-    );
-  }, [cycleDrillView]);
 
   return (
     <>
@@ -554,7 +492,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
                 </span>
               </button>
               <span className="dim num">
-                {cycleDrillLoading
+                {settledDrillId !== displayDrillColumn.id
                   ? '读取周期账本…'
                   : cycleDrillView
                     ? '段级计费账本'
@@ -562,153 +500,9 @@ export function QuotaPane({ data }: QuotaPaneProps) {
               </span>
             </div>
 
-            {cycleDrillError && (
-              <div className="lbl" role="alert" style={{ color: 'var(--crit-soft)' }}>
-                {cycleDrillError}
-              </div>
-            )}
-
-            {cycleDrillView ? (
-              <>
-                <div className="cy-drill-meta">
-                  <span className="ellipsis" title={cycleModelLabel}>
-                    模型 · {cycleModelLabel || humanizePoolId(cycleDrillView.pool_id)}
-                  </span>
-                  <span className="num">{formatWindowKind(cycleDrillView.window_kind)}</span>
-                </div>
-                <div className="cy-drill-stats num">
-                  <div>
-                    <span className="lbl">周期花费</span>
-                    <strong>${cycleDrillView.spent_usd.toFixed(2)}</strong>
-                  </div>
-                  <div>
-                    <span className="lbl">已用量</span>
-                    <strong>{Math.round(cycleDrillView.usage_fraction * 100)}%</strong>
-                  </div>
-                  <div>
-                    <span className="lbl">峰值用量</span>
-                    <strong>{Math.round(cycleDrillView.peak_used_fraction * 100)}%</strong>
-                  </div>
-                  <div>
-                    <span className="lbl">分段 Token</span>
-                    <strong>{formatCompact(cycleSegmentTotals.tokens)}</strong>
-                  </div>
-                  <div>
-                    <span className="lbl">分段费用</span>
-                    <strong>${cycleSegmentTotals.costUsd.toFixed(2)}</strong>
-                  </div>
-                  <div>
-                    <span className="lbl">基线 / 均值</span>
-                    <strong>
-                      ${cycleDrillView.baseline_usd.toFixed(2)} / $
-                      {cycleDrillView.mean_usd.toFixed(2)}
-                    </strong>
-                  </div>
-                </div>
-                <div className="seg-plot" role="img" aria-label="周期分段用量柱图">
-                  <div className="seg-ref" />
-                  {cycleDrillView.segments.map((segment) => (
-                    <div
-                      key={segment.id}
-                      aria-hidden="true"
-                      className={`seg-bar ${segment.surge ? 'is-surge' : ''} ${selectedSegId === segment.id ? 'is-selected' : ''}`}
-                      style={{
-                        height: `${Math.max(2, Math.min(66, segment.height_px))}px`,
-                        background: segmentColor(segment.kind),
-                      }}
-                      title={`${segmentLabel(segment.kind)} · ${formatCompact(
-                        segment.used_delta,
-                      )} tok · $${segment.cost_usd.toFixed(2)}`}
-                    />
-                  ))}
-                </div>
-                <ul className="cy-seg-list" aria-label="周期分段明细">
-                  {cycleDrillView.segments.map((segment) => {
-                    const isSelected = selectedSegId === segment.id;
-                    return (
-                      <li key={segment.id}>
-                        <button
-                          type="button"
-                          className={`cy-seg-row${isSelected ? ' is-selected' : ''}`}
-                          aria-pressed={isSelected}
-                          aria-current={isSelected ? 'true' : undefined}
-                          onClick={() => setSelectedSegId(segment.id)}
-                        >
-                          <i
-                            className="cy-seg-mark"
-                            style={{ background: segmentColor(segment.kind) }}
-                            aria-hidden="true"
-                          />
-                          <span>{segmentLabel(segment.kind)}</span>
-                          <span className="num">{formatCompact(segment.used_delta)} tok</span>
-                          <span className="num">${segment.cost_usd.toFixed(2)}</span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-                <div className="seg-foot num">
-                  <span>
-                    {formatWindowKind(cycleDrillView.window_kind)} · 尖峰 ×
-                    {cycleDrillView.surge_factor.toFixed(2)}
-                  </span>
-                  <span className="ellipsis" title={cycleDrillView.endpoint_id}>
-                    端点 {cycleDrillView.endpoint_id || '未记录'}
-                  </span>
-                </div>
-              </>
-            ) : drill ? (
-              <>
-                <div className="seg-plot" role="img" aria-label="本地采样周期分段柱图">
-                  <div className="seg-ref" />
-                  {drill.segments.map((seg) => (
-                    <div
-                      key={seg.id}
-                      aria-hidden="true"
-                      className={`seg-bar ${seg.surge ? 'is-surge' : ''} ${selectedSegId === seg.id ? 'is-selected' : ''}`}
-                      style={{ height: `${seg.heightPx}px` }}
-                    />
-                  ))}
-                </div>
-                <ul className="cy-seg-list" aria-label="采样分段明细">
-                  {drill.segments.map((seg) => {
-                    const isSelected = selectedSegId === seg.id;
-                    return (
-                      <li key={seg.id}>
-                        <button
-                          type="button"
-                          className={`cy-seg-row${isSelected ? ' is-selected' : ''}`}
-                          aria-pressed={isSelected}
-                          aria-current={isSelected ? 'true' : undefined}
-                          onClick={() => setSelectedSegId(seg.id)}
-                        >
-                          <i
-                            className="cy-seg-mark"
-                            style={{ background: seg.surge ? 'var(--crit)' : 'var(--t-tool)' }}
-                            aria-hidden="true"
-                          />
-                          <span>分段 {seg.id}</span>
-                          <span className="num">{seg.surge ? '尖峰' : '常规'}</span>
-                          <span className="num">{seg.heightPx}px</span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-                <div className="seg-foot num">
-                  <span>
-                    {drill.window} · 尖峰 {drill.surgeFactor}
-                  </span>
-                  <span>
-                    已花 ${drill.spentUsd.toFixed(2)} · 用量 {drill.usagePct}%
-                  </span>
-                </div>
-              </>
-            ) : !cycleDrillLoading && !cycleDrillError ? (
-              <div className="dim" style={{ fontSize: 11.5, padding: '6px 0' }}>
-                未获取到该周期的段级账本
-              </div>
-            ) : null}
+            <QuotaDrillDetails key={displayDrillColumn.id} ledger={cycleDrillView} sample={drill}
+              modelLabel={cycleModelLabel} pending={settledDrillId !== displayDrillColumn.id}
+              error={cycleDrillError} />
               </>
             )}
           </div>

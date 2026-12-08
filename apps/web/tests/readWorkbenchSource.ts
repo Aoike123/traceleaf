@@ -4,6 +4,9 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../src/', import.meta.url));
 const related: Record<string, string[]> = {
+  'design/telemetry.css': ['telemetry-panes.css', 'telemetry-history.css'],
+  'design/video-director.css': ['video-monitor.css'],
+  'studios/video/director/MultiTrackTimeline.tsx': ['useTimelineGestures.ts', 'TimelineShortClips.tsx', 'TimelineTrackHeader.tsx'],
   'design/shell.css': ['shell-inspectors.css', 'composer.css', 'shell-overlays.css'],
   'design/stages.css': ['stage-preferences.css', 'stage-forms.css'],
   'shell/Composer.tsx': ['ComposerPopover.tsx', 'useComposerControls.ts', 'useComposerState.ts', 'composerTypes.ts'],

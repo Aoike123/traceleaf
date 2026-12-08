@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { TauriHistoryFixture } from '../../../lib/bridge.ts';
 import type {
   HistoryPeriodId,
-  HistoryPeriodStatsModel,
   HistoryTelemetryModel,
   HistoryViewId,
 } from '../../../lib/telemetry-models.ts';
@@ -12,16 +11,7 @@ export interface HistoryActivitySectionProps {
   view: HistoryViewId;
   period: HistoryPeriodId;
   data: HistoryTelemetryModel | TauriHistoryFixture;
-  stats: HistoryPeriodStatsModel;
 }
-
-const HEAT_SWATCH_COLORS = [
-  'var(--cell-empty)',
-  'color-mix(in srgb, var(--accent) 32%, transparent)',
-  'color-mix(in srgb, var(--accent) 55%, transparent)',
-  'color-mix(in srgb, var(--accent) 78%, transparent)',
-  'var(--accent)',
-] as const;
 
 const SESSION_INITIAL = 8;
 const SESSION_STEP = 16;
@@ -31,7 +21,6 @@ export function HistoryActivitySection({
   view,
   period,
   data,
-  stats,
 }: HistoryActivitySectionProps) {
   const [sessionLimit, setSessionLimit] = useState(SESSION_INITIAL);
   const [showAllModels, setShowAllModels] = useState(false);
@@ -41,33 +30,23 @@ export function HistoryActivitySection({
     setShowAllModels(false);
   }, [view, period]);
 
-  const todayCells = useMemo(() => {
-    const flat = data.heat.levels.flat().filter((lv) => lv >= 0);
-    return Array.from({ length: 24 }, (_, hour) => {
-      if (flat.length === 0) return 0;
-      return flat[hour % flat.length] ?? 0;
-    });
-  }, [data.heat.levels]);
-
-  const sevenDayRow = useMemo(() => {
-    const lastWeek = data.heat.levels[data.heat.levels.length - 1] ?? [];
-    return Array.from({ length: 7 }, (_, i) => Math.max(0, lastWeek[i] ?? 0));
-  }, [data.heat.levels]);
-
+  const buckets = data.activity[period];
+  const peak = Math.max(1, ...buckets.map(bucket => bucket.calls));
+  const { sessionList, models } = period === 'all' ? data : data.breakdown[period];
   if (view === 'list') {
-    const visibleSessions = data.sessionList.slice(0, sessionLimit);
-    const remaining = Math.max(0, data.sessionList.length - visibleSessions.length);
+    const visibleSessions = sessionList.slice(0, sessionLimit);
+    const remaining = Math.max(0, sessionList.length - visibleSessions.length);
     return (
       <section className="lens-sec">
         <div className="lens-h2">
-          <span>会话列表</span>
-          <span className="num">{data.sessionList.length} 项</span>
+          <span>会话列表 · 本次运行观测用量</span>
+          <span className="num">{sessionList.length} 项</span>
         </div>
         <ul className="session-list">
-          {data.sessionList.length === 0 && (
+          {sessionList.length === 0 && (
             <li className="session-item">
               <div className="session-row" style={{ cursor: 'default' }}>
-                <span className="dim">暂无会话记录</span>
+                <span className="dim">暂无此周期的会话记录</span>
               </div>
             </li>
           )}
@@ -101,8 +80,8 @@ export function HistoryActivitySection({
     );
   }
 
-  const visibleModels = showAllModels ? data.models : data.models.slice(0, MODEL_INITIAL);
-  const hiddenModelCount = Math.max(0, data.models.length - visibleModels.length);
+  const visibleModels = showAllModels ? models : models.slice(0, MODEL_INITIAL);
+  const hiddenModelCount = Math.max(0, models.length - visibleModels.length);
 
   return (
     <>
@@ -110,92 +89,23 @@ export function HistoryActivitySection({
         <div className="lens-h2">
           <span>活跃度</span>
           <span className="dim num">
-            {period === 'today' ? '24 小时' : period === '7d' ? '近 7 天' : period === 'all' ? '全周期' : '近 30 天'}
+            {period === 'today' ? '今天' : period === '7d' ? '近 7 天' : '近 30 天'} · 本次运行观测
           </span>
         </div>
-
-        {period === 'today' ? (
-          <div className="heat-today" role="img" aria-label="今日 24 小时活跃度热力图">
-            {todayCells.map((lv, hour) => (
-              <span
-                key={hour}
-                className={`cell l${lv}`}
-                title={`${String(hour).padStart(2, '0')}:00`}
-              />
-            ))}
+        {buckets.length ? (
+          <div className="heat-today" style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
+            role="img" aria-label={`观测到的调用：${buckets.map(b => `${b.label} ${b.calls}`).join('，')}`}>
+            {buckets.map(b => <span key={b.label}
+              className={`cell l${Math.ceil(4 * b.calls / peak)}`}
+              title={`${b.label} · ${b.calls} 次调用`} />)}
           </div>
-        ) : period === '7d' ? (
-          <div className="heat-7d" role="img" aria-label="近 7 天活跃度热力图">
-            {data.heat.weekdays.map((w) => (
-              <span className="ax" key={w} style={{ fontFamily: 'var(--mono)', fontSize: 9.5, color: 'var(--dim)', textAlign: 'center' }}>
-                {w}
-              </span>
-            ))}
-            {sevenDayRow.map((lv, idx) => (
-              <span key={idx} className={`cell l${lv}`} />
-            ))}
-          </div>
-        ) : (
-          <div className={period === 'all' ? 'heat-all' : 'heat-d30'} role="img" aria-label="活跃度热力图">
-            <span />
-            {data.heat.weekdays.map((w) => (
-              <span className="ax" key={w}>
-                {w}
-              </span>
-            ))}
-            {data.heat.weeks.map((wk, wi) => (
-              <span key={wk} style={{ display: 'contents' }}>
-                <span className="ax">{wk}</span>
-                {(data.heat.levels[wi] ?? []).map((lv, di) => (
-                  <span
-                    key={`${wk}-${di}`}
-                    className={`cell ${lv < 0 ? 'is-void' : `l${lv}`}`}
-                  />
-                ))}
-              </span>
-            ))}
-          </div>
-        )}
-
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginTop: 8,
-            fontSize: 11,
-            color: 'var(--dim)',
-          }}
-        >
-          <span>
-            {period === 'today'
-              ? `今日调用 ${stats.calls} 次`
-              : `活跃 ${stats.activeDays} 天`}
-            {view === 'sessions' ? ' · 按会话归并' : ''}
-          </span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-            少
-            {HEAT_SWATCH_COLORS.map((bg) => (
-              <i
-                key={bg}
-                style={{
-                  width: 9,
-                  height: 9,
-                  borderRadius: 'var(--r-hair)',
-                  background: bg,
-                  display: 'inline-block',
-                }}
-              />
-            ))}
-            多
-          </span>
-        </div>
+        ) : <p className="dim">暂无带时间戳的调用记录</p>}
       </section>
 
       <section className="lens-sec">
         <div className="lens-h2">
           <span>按模型</span>
-          <span>Tokens · 周额度</span>
+          <span>本次运行观测</span>
         </div>
         <div className="legend-row">
           <span>
@@ -217,7 +127,7 @@ export function HistoryActivitySection({
             输出（含思考）
           </span>
         </div>
-        {data.models.length === 0 && (
+        {models.length === 0 && (
           <div className="dim" style={{ fontSize: 11.5, padding: '6px 0' }}>
             暂无模型用量记录
           </div>
@@ -232,7 +142,7 @@ export function HistoryActivitySection({
               </div>
               <div className="model-row-sub num">
                 <span>
-                  ≈ 周额度 {m.weeklyQuotaPct}% · 思考 {m.reasoningPct.toFixed(0)}%
+                  思考 {m.reasoningPct.toFixed(0)}%
                 </span>
                 <span>${m.costUsd.toFixed(2)}</span>
               </div>

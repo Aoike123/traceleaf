@@ -120,7 +120,6 @@ export function HistoryPane({
             view={view}
             period={period}
             data={data}
-            stats={stats}
           />
         </>
       )}

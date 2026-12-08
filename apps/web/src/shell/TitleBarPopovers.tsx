@@ -6,6 +6,7 @@
  *    expanding downward into the 4-tab floating popover (`实时 | 成本与额度 | 额度 | 历史与清理`).
  */
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { usePopoverPresence } from './usePopoverPresence.ts';
 import { createPortal } from 'react-dom';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import type {
@@ -20,9 +21,7 @@ import type { RightTabId } from '../contracts/os.ts';
 import { t } from '../lib/i18n.ts';
 import { ChevronIcon, CloseIcon, RefreshIcon, TelemetryIcon } from './Icons.tsx';
 import {
-  derivePopoverPresenceState,
   restoreFocusIfScoped,
-  shouldCommitExitCleanup,
   syncInertState,
 } from './popoverFocus.ts';
 import { HistoryPane } from './right-rail/history/HistoryPane.tsx';
@@ -59,69 +58,6 @@ const CATEGORY_LABELS: Record<
   task: { zh: '活跃任务', en: 'Task' },
   artifact: { zh: '生成产物', en: 'Artifact' },
 };
-
-function usePopoverPresence(open: boolean, exitMs = 150) {
-  const [rendered, setRendered] = useState(open);
-  const instanceTokenRef = useRef(open ? 1 : 0);
-  const wasOpenRef = useRef(open);
-  const exitTimerRef = useRef<number | null>(null);
-
-  if (open && !wasOpenRef.current) {
-    instanceTokenRef.current += 1;
-    if (exitTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearTimeout(exitTimerRef.current);
-      exitTimerRef.current = null;
-    }
-  }
-  wasOpenRef.current = open;
-
-  const reduced =
-    typeof window !== 'undefined' &&
-    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-  const presence = derivePopoverPresenceState({
-    open,
-    rendered,
-    reducedMotion: reduced,
-  });
-
-  useEffect(() => {
-    if (open) {
-      if (exitTimerRef.current !== null) {
-        window.clearTimeout(exitTimerRef.current);
-        exitTimerRef.current = null;
-      }
-      setRendered(true);
-      return;
-    }
-    if (!rendered) return;
-    if (reduced) {
-      setRendered(false);
-      return;
-    }
-    const closingToken = instanceTokenRef.current;
-    const timer = window.setTimeout(() => {
-      if (exitTimerRef.current === timer) {
-        exitTimerRef.current = null;
-      }
-      if (shouldCommitExitCleanup(instanceTokenRef.current, closingToken, wasOpenRef.current)) {
-        setRendered(false);
-      }
-    }, exitMs);
-    exitTimerRef.current = timer;
-    return () => {
-      window.clearTimeout(timer);
-      if (exitTimerRef.current === timer) {
-        exitTimerRef.current = null;
-      }
-    };
-  }, [exitMs, open, reduced, rendered]);
-
-  return {
-    rendered: presence.rendered,
-    state: presence.state,
-    inert: presence.inert,
-  } as const;
-}
 
 export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
   summary,
@@ -174,7 +110,13 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
   );
 
   useLayoutEffect(() => {
-    syncInertState(popoverRef.current, presence.rendered && presence.inert);
+    const node = popoverRef.current;
+    syncInertState(node, presence.rendered && presence.inert);
+
+  }, [presence.inert, presence.rendered]);
+
+  useEffect(() => {
+    if (presence.rendered && !presence.inert) popoverRef.current?.focus({ preventScroll: true });
   }, [presence.inert, presence.rendered]);
 
   const closeAndRestoreFocus = useCallback(() => {
@@ -183,7 +125,7 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
       triggerEl &&
       triggerEl.isConnected &&
       typeof getComputedStyle === 'function' &&
-      getComputedStyle(triggerEl).display !== 'none'
+      triggerEl.getClientRects().length > 0
         ? triggerEl
         : typeof document !== 'undefined'
           ? document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn')
@@ -213,7 +155,7 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
-      nav.setOverviewPopoverOpen(false);
+      closeAndRestoreFocus();
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
@@ -228,7 +170,7 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
         triggerEl &&
         triggerEl.isConnected &&
         typeof getComputedStyle === 'function' &&
-        getComputedStyle(triggerEl).display !== 'none';
+        triggerEl.getClientRects().length > 0;
       const anchorEl = useTrigger
         ? triggerEl
         : document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn');
@@ -259,6 +201,7 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
       }}
       data-state={presence.state}
       aria-hidden={presence.inert ? true : undefined}
+      tabIndex={-1}
       role="dialog"
       aria-label={isEn ? 'Workspace Activity' : '工作区活动'}
     >
@@ -347,7 +290,7 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
                   type="button"
                   className="btn-ghost is-compact"
                   onClick={() => {
-                    nav.setOverviewPopoverOpen(false);
+                    closeAndRestoreFocus();
                     item.onAction?.();
                   }}
                 >
@@ -388,7 +331,6 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
         aria-haspopup="dialog"
         aria-controls={presence.rendered ? dialogId : undefined}
         onClick={() => {
-          nav.setLensPopoverOpen(false);
           nav.setOverviewPopoverOpen((v) => !v);
         }}
         title={isEn ? 'Workspace Activity' : '工作区活动'}
@@ -465,7 +407,13 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
   );
 
   useLayoutEffect(() => {
-    syncInertState(popoverRef.current, presence.rendered && presence.inert);
+    const node = popoverRef.current;
+    syncInertState(node, presence.rendered && presence.inert);
+
+  }, [presence.inert, presence.rendered]);
+
+  useEffect(() => {
+    if (presence.rendered && !presence.inert) popoverRef.current?.focus({ preventScroll: true });
   }, [presence.inert, presence.rendered]);
 
   const ov = session.derived.overviewMetrics;
@@ -489,7 +437,7 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
       triggerEl &&
       triggerEl.isConnected &&
       typeof getComputedStyle === 'function' &&
-      getComputedStyle(triggerEl).display !== 'none'
+      triggerEl.getClientRects().length > 0
         ? triggerEl
         : typeof document !== 'undefined'
           ? document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn')
@@ -519,7 +467,7 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
-      nav.setLensPopoverOpen(false);
+      closeAndRestoreFocus();
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
@@ -534,7 +482,7 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
         triggerEl &&
         triggerEl.isConnected &&
         typeof getComputedStyle === 'function' &&
-        getComputedStyle(triggerEl).display !== 'none';
+        triggerEl.getClientRects().length > 0;
       const anchorEl = useTrigger
         ? triggerEl
         : document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn');
@@ -565,6 +513,7 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
       }}
       data-state={presence.state}
       aria-hidden={presence.inert ? true : undefined}
+      tabIndex={-1}
       role="dialog"
       aria-label={isEn ? 'agy-lens Telemetry Panel' : 'agy-lens 遥测面板'}
     >
@@ -666,7 +615,7 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
                   activeThreadId={session.activeThreadId}
                   onOpenSpace={nav.selectSpace}
                   onSelectThread={(threadId, space) => {
-                    nav.setLensPopoverOpen(false);
+                    closeAndRestoreFocus();
                     const matched =
                       session.threads.find((th) => th.id === threadId) ??
                       session.tauriThreads?.find((th) => th.id === threadId);
@@ -708,7 +657,6 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
         aria-haspopup="dialog"
         aria-controls={presence.rendered ? lensDialogId : undefined}
         onClick={() => {
-          nav.setOverviewPopoverOpen(false);
           nav.setLensPopoverOpen((v) => !v);
         }}
         title={isEn ? 'Open agy-lens compute & cost telemetry' : '打开 agy-lens 算力与费用监测'}

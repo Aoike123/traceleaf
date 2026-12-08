@@ -1,4 +1,4 @@
-import { expect, test } from './tauri-fixture';
+import { expect, test } from './tauri-fixture.ts';
 import {
   assertSpaceA11yAndGeometry,
   createErrorCollector,
@@ -6,7 +6,7 @@ import {
   dispatchInternalImeEscape,
   dispatchRepeatEscape,
   openTitleBarAction,
-} from './a11y-helpers';
+} from './a11y-helpers.ts';
 
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command surfaces', () => {
   test('studios and dual TitleBar popovers pass strict WCAG 2.2 AA axe-core scan, zero overflow, and >= 24x24px target sizes', async ({
@@ -53,16 +53,24 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
       await expect(overflowBtn).toBeFocused();
     }
 
-    await openTitleBarAction(page, isMobile, 'overview');
+    const overviewTrigger = await openTitleBarAction(page, isMobile, 'overview');
+    await expect(page.locator('.tb-popover-card.is-overview')).toBeFocused();
     await assertSpaceA11yAndGeometry(page, testInfo, 'titlebar-overview', {
       requiredSelectors: ['.tb-popover-card.is-overview button'],
     });
+    await page.keyboard.press('Control+k');
+    await expect(page.locator('.cmd-palette-input')).toBeFocused();
+    await expect(page.locator('.tb-popover-card[data-state="open"]')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(overviewTrigger).toBeFocused();
+    await openTitleBarAction(page, isMobile, 'overview');
     await page.keyboard.press('Escape');
     await expect(page.locator('.tb-popover-card.is-overview')).toHaveCount(0);
 
     await openTitleBarAction(page, isMobile, 'lens');
     const lensPopover = page.locator('.tb-popover-card.is-lens');
     await expect(lensPopover).toBeVisible();
+    await expect(lensPopover).toBeFocused();
     await assertSpaceA11yAndGeometry(page, testInfo, 'agy-lens-overview', {
       requiredSelectors: ['.tb-popover-card.is-lens [role="tab"]'],
     });
@@ -495,6 +503,15 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
       cyStage.evaluate((el) => {
         let cls = 0;
         const heights: number[] = [el.getBoundingClientRect().height];
+        const slots = new Map<string, number[]>();
+        const sampleSlots = () => {
+          for (const selector of ['.cy-drill-head', '.cy-drill-meta', '.cy-drill-stats', '.seg-plot', '.cy-seg-list', '.seg-foot']) {
+            const slot = el.querySelector<HTMLElement>(`.cy-drill ${selector}`);
+            if (slot) slots.set(selector, [...(slots.get(selector) ?? []), slot.offsetTop]);
+          }
+        };
+        const mutations = new MutationObserver(sampleSlots);
+        mutations.observe(el, { subtree: true, childList: true, characterData: true });
         let running = true;
         let obs: PerformanceObserver | null = null;
         try {
@@ -515,13 +532,14 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
         (window as unknown as Record<string, unknown>).__meridianStageProbeStop = () => {
           running = false;
           obs?.disconnect();
-          return { heights, cls };
+          mutations.disconnect();
+          return { heights, cls, slots: Object.fromEntries(slots) };
         };
       });
     const stopStageProbe = async () =>
       page.evaluate(() => {
-        const stop = (window as unknown as Record<string, (() => { heights: number[]; cls: number }) | undefined>).__meridianStageProbeStop;
-        return stop ? stop() : { heights: [], cls: 0 };
+        const stop = (window as unknown as Record<string, (() => { heights: number[]; cls: number; slots: Record<string, number[]> }) | undefined>).__meridianStageProbeStop;
+        return stop ? stop() : { heights: [], cls: 0, slots: {} as Record<string, number[]> };
       });
 
     await startStageProbe();
@@ -529,6 +547,11 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
     await expect(cyStage).toHaveClass(/is-drill/);
     await page.waitForTimeout(260);
     const openProbe = await stopStageProbe();
+    expect(Object.keys(openProbe.slots)).toHaveLength(6);
+    for (const positions of Object.values(openProbe.slots)) {
+      expect(Math.max(...positions) - Math.min(...positions)).toBeLessThanOrEqual(1);
+    }
+    await expect(cyStage.locator('.cy-drill-head button')).toBeFocused();
     expect(openProbe.cls).toBeLessThanOrEqual(0.01);
     for (const h of openProbe.heights) {
       expect(Math.abs(h - (beforeBox?.height ?? h))).toBeLessThanOrEqual(1);

@@ -300,10 +300,8 @@ test('tracked source modules fit the constitutional 1,000-line ceiling', () => {
   // Temporary exceptions for the remaining C4-2/C4-3 splits. Remove in C4-3.
   const repo = path.resolve(WEB_ROOT, '../..');
   const pending = new Set([
-    'apps/web/src/studios/video/director/MultiTrackTimeline.tsx',
     'apps/web/src/studios/video/canvas/useCanvasGestures.ts',
     'apps/web/scripts/check-ui-feel.mjs',
-    'apps/web/src/design/telemetry.css',
     'apps/web/src/design/video-canvas.css',
   ]);
   const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],

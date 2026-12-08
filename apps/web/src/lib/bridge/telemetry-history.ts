@@ -22,52 +22,7 @@ export function dedupeLlmCalls(calls: LlmCallTelemetry[]): LlmCallTelemetry[] {
   return out;
 }
 
-export function buildTauriHistoryFixture(
-  telemetry: TelemetryOverview | null | undefined,
-  options?: {
-    threads?: ThreadSummary[] | null;
-    calls?: LlmCallTelemetry[];
-  },
-): TauriHistoryFixture {
-  const t = telemetry ?? EMPTY_TELEMETRY_OVERVIEW;
-  const inputTokens = Math.max(0, t.total_input_tokens);
-  // Exit Gate #3: outputTokens and reasoningTokens are strictly separated.
-  const outputTokens = Math.max(0, t.total_output_tokens);
-  const reasoningTokens = Math.max(0, t.total_reasoning_tokens);
-  const cacheReadTokens = Math.max(0, t.total_cache_read_tokens);
-  const cacheWriteTokens = Math.max(0, t.total_cache_write_tokens);
-  const tokens = inputTokens + outputTokens + reasoningTokens + cacheWriteTokens;
-  const calls = Math.max(0, t.llm_call_count);
-  const costUsd = Math.max(0, t.total_cost_usd);
-
-  const activeThreads = (options?.threads ?? []).filter((th) => !th.archived);
-  const conversations = activeThreads.length;
-
-  const poolQuota: Array<{ label: string; pct: number }> = [];
-  let weeklyQuotaPct = 0;
-  for (const cycle of t.quota_cycles) {
-    if (cycle.window_kind !== 'weekly') continue;
-    const pct = Math.round(Math.max(0, cycle.peak_used_fraction) * 100);
-    poolQuota.push({ label: cycle.pool_id, pct });
-    if (pct > weeklyQuotaPct) weeklyQuotaPct = pct;
-  }
-  const activeDays = calls > 0 || costUsd > 0 || conversations > 0 ? 1 : 0;
-
-  const periodStats: TauriHistoryPeriodStats = {
-    tokens,
-    conversations,
-    inputTokens,
-    outputTokens,
-    reasoningTokens,
-    cacheReadTokens,
-    calls,
-    costUsd,
-    weeklyQuotaPct,
-    poolQuota,
-    activeDays,
-  };
-
-  const uniqueCalls = dedupeLlmCalls(options?.calls ?? []);
+function callBreakdown(calls: LlmCallTelemetry[], activeThreads: ThreadSummary[], observedOnly: boolean) {
   const modelMap = new Map<
     string,
     { input: number; cache: number; output: number; reasoning: number; costUsd: number }
@@ -75,7 +30,7 @@ export function buildTauriHistoryFixture(
   const callsByThread = new Map<string, { tokens: number; costUsd: number }>();
 
   // Single O(n) pass accumulating both per-model shares and per-thread session totals.
-  for (const c of uniqueCalls) {
+  for (const c of calls) {
     const inTok = Math.max(0, c.input_tokens);
     const cacheTok = Math.max(0, c.cache_read_tokens);
     const outTok = Math.max(0, c.output_tokens);
@@ -119,7 +74,8 @@ export function buildTauriHistoryFixture(
     };
   });
 
-  const sessionList = activeThreads.map((th) => {
+  const threads = observedOnly ? activeThreads.filter(th => callsByThread.has(th.id)) : activeThreads;
+  const sessionList = threads.map((th) => {
     const agg = callsByThread.get(th.id);
     return {
       id: th.id,
@@ -130,19 +86,99 @@ export function buildTauriHistoryFixture(
     };
   });
 
+  return { models, sessionList };
+}
+
+export function buildTauriHistoryFixture(
+  telemetry: TelemetryOverview | null | undefined,
+  options?: {
+    threads?: ThreadSummary[] | null;
+    calls?: LlmCallTelemetry[];
+  },
+): TauriHistoryFixture {
+  const t = telemetry ?? EMPTY_TELEMETRY_OVERVIEW;
+  const inputTokens = Math.max(0, t.total_input_tokens);
+  // Exit Gate #3: outputTokens and reasoningTokens are strictly separated.
+  const outputTokens = Math.max(0, t.total_output_tokens);
+  const reasoningTokens = Math.max(0, t.total_reasoning_tokens);
+  const cacheReadTokens = Math.max(0, t.total_cache_read_tokens);
+  const cacheWriteTokens = Math.max(0, t.total_cache_write_tokens);
+  const tokens = inputTokens + outputTokens + reasoningTokens + cacheWriteTokens;
+  const calls = Math.max(0, t.llm_call_count);
+  const costUsd = Math.max(0, t.total_cost_usd);
+
+  const activeThreads = (options?.threads ?? []).filter((th) => !th.archived);
+  const conversations = activeThreads.length;
+
+  const poolQuota: Array<{ label: string; pct: number }> = [];
+  let weeklyQuotaPct = 0;
+  for (const cycle of t.quota_cycles) {
+    if (cycle.window_kind !== 'weekly') continue;
+    const pct = Math.round(Math.max(0, cycle.peak_used_fraction) * 100);
+    poolQuota.push({ label: cycle.pool_id, pct });
+    if (pct > weeklyQuotaPct) weeklyQuotaPct = pct;
+  }
+  const uniqueCalls = dedupeLlmCalls(options?.calls ?? []);
+  const now = Date.now();
+  const dated = uniqueCalls.filter(c => Number.isFinite(c.created_at_ms) && c.created_at_ms > 0 &&
+    c.created_at_ms <= now);
+  const activeDays = new Set(dated.map(c => new Date(c.created_at_ms).toDateString())).size;
+  const periodStats: TauriHistoryPeriodStats = {
+    coverage: telemetry ? 'ledger' : 'unavailable',
+    tokens,
+    conversations,
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    cacheReadTokens,
+    calls,
+    costUsd,
+    weeklyQuotaPct,
+    poolQuota,
+    activeDays,
+  };
+
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  function observedPeriod(days: number) {
+    const start = new Date(today);
+    start.setDate(start.getDate() - days + 1);
+    const rows = dated.filter(c => c.created_at_ms >= start.getTime());
+    const daily = new Map<string, number>();
+    const hourly = Array.from({ length: 24 }, (_, hour) => ({ label: `${hour}:00`, calls: 0 }));
+    const stats: TauriHistoryPeriodStats = {
+      coverage: rows.length ? 'observed' : 'unavailable', tokens: 0, inputTokens: 0,
+      cacheReadTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0,
+      conversations: new Set(rows.map(c => c.thread_id)).size, calls: rows.length,
+      activeDays: 0, weeklyQuotaPct: 0, poolQuota: [],
+    };
+    for (const c of rows) {
+      const time = new Date(c.created_at_ms);
+      const day = time.toDateString();
+      daily.set(day, (daily.get(day) ?? 0) + 1);
+      hourly[time.getHours()]!.calls++;
+      stats.inputTokens += c.input_tokens;
+      stats.outputTokens += c.output_tokens;
+      stats.reasoningTokens += c.reasoning_tokens;
+      stats.cacheReadTokens += c.cache_read_tokens;
+      stats.tokens += c.input_tokens + c.output_tokens + c.reasoning_tokens + c.cache_write_tokens;
+      stats.costUsd += c.cost_usd ?? 0;
+    }
+    stats.activeDays = daily.size;
+    const buckets = days === 1 ? hourly : Array.from({ length: days }, (_, index) => {
+      const day = new Date(start);
+      day.setDate(day.getDate() + index);
+      return { label: day.toLocaleDateString(), calls: daily.get(day.toDateString()) ?? 0 };
+    });
+    return { stats, buckets: rows.length ? buckets : [], breakdown: callBreakdown(rows, activeThreads, true) };
+  }
+  const day = observedPeriod(1);
+  const week = observedPeriod(7);
+  const month = observedPeriod(30);
   return {
-    periods: {
-      today: { ...periodStats },
-      '7d': { ...periodStats },
-      '30d': { ...periodStats },
-      all: { ...periodStats },
-    },
-    heat: {
-      weekdays: ['日', '一', '二', '三', '四', '五', '六'],
-      weeks: ['近5周', '近4周', '近3周', '近2周', '本周'],
-      levels: Array.from({ length: 5 }, () => Array.from({ length: 7 }, () => 0)),
-    },
-    models,
-    sessionList,
+    periods: { today: day.stats, '7d': week.stats, '30d': month.stats, all: periodStats },
+    activity: { today: day.buckets, '7d': week.buckets, '30d': month.buckets, all: month.buckets },
+    breakdown: { today: day.breakdown, '7d': week.breakdown, '30d': month.breakdown },
+    ...callBreakdown(uniqueCalls, activeThreads, false),
   };
 }

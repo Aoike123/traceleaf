@@ -116,7 +116,21 @@ export function useShellNavigationState() {
     },
     [setPrefRightCollapsed],
   );
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  type TitleSurface = 'palette' | 'overview' | 'lens';
+  const [titleSurface, setTitleSurface] = useState<TitleSurface | null>(null);
+  const updateSurface = useCallback((surface: TitleSurface, change: SetStateAction<boolean>) => {
+    setTitleSurface(current => {
+      const active = current === surface;
+      const open = typeof change === 'function' ? change(active) : change;
+      return open ? surface : active ? null : current;
+    });
+  }, []);
+  const paletteOpen = titleSurface === 'palette';
+  const overviewPopoverOpen = titleSurface === 'overview';
+  const lensPopoverOpen = titleSurface === 'lens';
+  const setPaletteOpen = useCallback((change: SetStateAction<boolean>) => updateSurface('palette', change), [updateSurface]);
+  const setOverviewPopoverOpen = useCallback((change: SetStateAction<boolean>) => updateSurface('overview', change), [updateSurface]);
+  const setLensPopoverOpen = useCallback((change: SetStateAction<boolean>) => updateSurface('lens', change), [updateSurface]);
   const [pendingDrawerOpen, setPendingDrawerOpen] = useState(false);
   const [modalInertCount, setModalInertCount] = useState(0);
   const [portalOverlays, setPortalOverlays] = useState<PortalOverlayEntry[]>([]);
@@ -183,8 +197,6 @@ export function useShellNavigationState() {
     'activeEmployeeId',
     null,
   );
-  const [lensPopoverOpen, setLensPopoverOpen] = useState(false);
-  const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
   const [runningTaskIds, setRunningTaskIds] = useState<string[]>([]);
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState(DEFAULT_EFFORT);

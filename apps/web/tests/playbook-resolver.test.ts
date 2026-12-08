@@ -221,6 +221,22 @@ test('history model attribution never reports reasoning as output, even for repe
     model: 'test-model', cache_write_tokens: 0, ttft_ms: null, stream_duration_ms: null,
     stream_tok_per_sec: null, context: null, cost_usd: null, cost_source: 'list_price', created_at_ms: 1,
     input_tokens: 0, cache_read_tokens: 0, output_tokens: 10, reasoning_tokens: 90 };
+  const stamp = new Date();
+  stamp.setHours(0, 0, 0, 0);
+  const previousWeek = new Date(stamp);
+  previousWeek.setDate(stamp.getDate() - 8);
+  const call = { ...sample, created_at_ms: stamp.getTime() };
+  const history = ipc.buildTauriHistoryFixture(null, { calls: [call, call,
+    { ...sample, created_at_ms: previousWeek.getTime(), dedupe_key: 'older' }] });
+  assert.equal(history.periods.today.coverage, 'observed');
+  assert.equal(history.periods.today.tokens, 100);
+  assert.equal(history.periods['7d'].calls, 1);
+  assert.equal(history.breakdown['7d'].models[0]?.tokens, 100);
+  assert.equal(history.breakdown['30d'].models[0]?.tokens, 200);
+  assert.equal(history.periods['30d'].calls, 2);
+  assert.equal(history.activity.today[0]?.calls, 1);
+  assert.equal(history.activity['30d'].reduce((n, bucket) => n + bucket.calls, 0), 2);
+  assert.equal(history.periods.all.coverage, 'unavailable');
   const [row] = ipc.buildTauriHistoryFixture(null, { calls: [sample, sample] }).models;
   assert.equal(row.tokens, 100);
   assert.equal(row.outputPct, 10);

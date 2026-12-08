@@ -55,10 +55,28 @@ export function CommandPalette() {
     'command-palette',
   );
 
+  // Capture the return target while it is still mounted, including reduced-motion
+  // handoffs that remove the old dialog in the same commit that opens the palette.
+  useEffect(() => {
+    if (nav.paletteOpen) return;
+    const rememberFocus = () => {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || active === document.body || active.closest('.cmd-palette')) return;
+      const dialog = active.closest('.tb-popover-card');
+      const menu = active.closest('.tb-overflow-menu');
+      const owner = dialog ?? menu;
+      const trigger = owner && document.querySelector<HTMLElement>(`[aria-controls="${CSS.escape(owner.id)}"]`);
+      prevFocusRef.current = trigger && !trigger.getClientRects().length
+        ? document.querySelector('.titlebar .tb-overflow-btn') : trigger ?? active;
+    };
+    if (!wasOpenRef.current) rememberFocus();
+    document.addEventListener('focusin', rememberFocus);
+    return () => document.removeEventListener('focusin', rememberFocus);
+  }, [nav.paletteOpen]);
+
   useLayoutEffect(() => {
     if (nav.paletteOpen) {
       wasOpenRef.current = true;
-      prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setQuery('');
       setCursor(0);
       inputRef.current?.focus();
@@ -78,7 +96,7 @@ export function CommandPalette() {
         active.tagName === 'HTML' ||
         Boolean(paletteRef.current && paletteRef.current.contains(active));
       if (focusOwnedByPalette) {
-        if (target && target.isConnected && getComputedStyle(target).display !== 'none') {
+        if (target && target.isConnected && target.getClientRects().length > 0 && !target.closest('[inert]')) {
           target.focus();
         } else {
           document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn, .center-stage')?.focus();

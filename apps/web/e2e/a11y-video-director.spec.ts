@@ -1,10 +1,10 @@
-import { expect, test } from './tauri-fixture';
+import { expect, test } from './tauri-fixture.ts';
 import {
   assertMin24HitTarget,
   assertSpaceA11yAndGeometry,
   createErrorCollector,
   dispatchImeComposingEnter,
-} from './a11y-helpers';
+} from './a11y-helpers.ts';
 
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video director', () => {
   test('Video Director timeline 22px clip non-overlapping >=24px trim hitzones, >=3:1 contrast, Esc->pointerup rollback, splitter keyboard height, MonitorViewport IME, and ExportDialog', async ({
@@ -349,7 +349,25 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video director', () => {
 
     // 6. Muted track contrast: opacity === 1, explicit mute badge visible, zero axe color-contrast violations
     const muteBtn = page.locator('.vw-dir-th button[title="轨道静音"]').first();
-    await muteBtn.click();
+    if (isMobile) {
+      const trigger = page.locator('.vw-track-menu-trigger').first();
+      const header = page.locator('.vw-dir-th').first();
+      for (const width of [320, 390, 420, 768]) {
+        await page.setViewportSize({ width, height: viewport!.height });
+        const nameWidth = await header.locator('span[title]').evaluate(el => el.getBoundingClientRect().width);
+        expect(nameWidth).toBeGreaterThanOrEqual(44);
+        expect(await header.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await expect(trigger).toBeVisible();
+      }
+      await page.setViewportSize(viewport!);
+      await trigger.click();
+      const muteItem = page.getByRole('menuitem', { name: '静音此轨道' });
+      await expect(muteItem).toBeFocused();
+      await muteItem.click();
+      await expect(trigger).toBeFocused();
+    } else {
+      await muteBtn.click();
+    }
     const offTrack = page.locator('.vw-dir-track.is-off').first();
     await expect(offTrack).toBeVisible();
     const offOpacity = await offTrack.evaluate((el) => getComputedStyle(el).opacity);
