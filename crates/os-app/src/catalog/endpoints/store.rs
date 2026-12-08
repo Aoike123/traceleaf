@@ -12,7 +12,8 @@ use os_db::{
     rusqlite::{OptionalExtension, params, types::Type},
 };
 use os_pool::{
-    EndpointKind, PoolEndpoint, PoolEndpointStore, RoutingStrategy, builtin_cli_presets,
+    CliAuthMode, CliProtocol, EndpointKind, LlmProtocol, PoolEndpoint, PoolEndpointStore,
+    RoutingStrategy, builtin_cli_presets,
 };
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -170,7 +171,108 @@ fn validate_cli_home_path(db: &OsDb, home: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+pub(super) fn bump_config_version_if_present_tx(
+    tx: &os_db::rusqlite::Transaction<'_>,
+) -> Result<(), os_db::DbError> {
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_table {
+        tx.execute(
+            "INSERT INTO runtime_meta (key, value) VALUES ('config_version', '2')
+             ON CONFLICT(key) DO UPDATE SET
+               value = CAST(CAST(runtime_meta.value AS INTEGER) + 1 AS TEXT)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_endpoint_request(req: &UpsertPoolEndpointRequest) -> Result<(), AppError> {
+    if req.id.trim().is_empty() || req.pool_id.trim().is_empty() {
+        return Err(AppError::InvalidArgument(
+            "endpoint id and pool_id must not be empty".to_string(),
+        ));
+    }
+    match &req.endpoint_kind {
+        EndpointKind::LlmApi { protocol, .. } => {
+            if let LlmProtocol::Unknown(proto) = protocol {
+                return Err(AppError::InvalidArgument(format!(
+                    "unsupported LLM protocol `{proto}`"
+                )));
+            }
+        }
+        EndpointKind::CliOAuth { account_id, .. } => {
+            if account_id.trim().is_empty() {
+                return Err(AppError::InvalidArgument(
+                    "cli_oauth requires non-empty account_id".to_string(),
+                ));
+            }
+        }
+        EndpointKind::CliDriver {
+            driver_id,
+            protocol,
+            command,
+            auth_mode,
+            api_protocol,
+            ..
+        } => {
+            if driver_id.trim().is_empty() || command.trim().is_empty() {
+                return Err(AppError::InvalidArgument(
+                    "cli_driver requires non-empty driver_id and command".to_string(),
+                ));
+            }
+            if driver_id.trim().eq_ignore_ascii_case("agy")
+                && matches!(auth_mode, CliAuthMode::HostAuth)
+            {
+                return Err(AppError::InvalidArgument(
+                    "built-in `agy` CLI preset must use isolated_home or api_key_isolated auth_mode; host_auth is forbidden".to_string(),
+                ));
+            }
+            if let CliProtocol::Custom(proto) = protocol
+                && proto.trim().is_empty()
+            {
+                return Err(AppError::InvalidArgument(
+                    "cli_driver custom protocol must not be empty".to_string(),
+                ));
+            }
+            if let Some(LlmProtocol::Unknown(proto)) = api_protocol {
+                return Err(AppError::InvalidArgument(format!(
+                    "unsupported LLM api_protocol `{proto}`"
+                )));
+            }
+        }
+        EndpointKind::MediaDriver { driver_id, .. } => {
+            if driver_id.trim().is_empty() {
+                return Err(AppError::InvalidArgument(
+                    "media_driver requires non-empty driver_id".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl MeridianApp {
+    async fn invalidate_idle_thread_cache(&self) {
+        let db = self.db.clone();
+        let thread_ids = tokio::task::spawn_blocking(move || {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT id FROM threads")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        for tid in thread_ids {
+            self.runtime.evict_thread(&tid).await;
+        }
+    }
     pub async fn list_pool_endpoints(&self) -> Result<Vec<PoolEndpointView>, AppError> {
         let db = self.db.clone();
         let data_dir = self.data_dir.clone();
@@ -219,20 +321,7 @@ impl MeridianApp {
         &self,
         req: UpsertPoolEndpointRequest,
     ) -> Result<PoolEndpointView, AppError> {
-        if req.id.trim().is_empty() || req.pool_id.trim().is_empty() {
-            return Err(AppError::InvalidArgument(
-                "endpoint id and pool_id must not be empty".to_string(),
-            ));
-        }
-        if let EndpointKind::CliDriver {
-            driver_id, command, ..
-        } = &req.endpoint_kind
-            && (driver_id.trim().is_empty() || command.trim().is_empty())
-        {
-            return Err(AppError::InvalidArgument(
-                "cli_driver requires non-empty driver_id and command".to_string(),
-            ));
-        }
+        validate_endpoint_request(&req)?;
 
         if let Some(isolated_home) = match &req.endpoint_kind {
             EndpointKind::CliOAuth { isolated_home, .. } => Some(isolated_home),
@@ -293,7 +382,12 @@ impl MeridianApp {
         let ep_for_db = endpoint.clone();
         let db = self.db.clone();
         let db_res = tokio::task::spawn_blocking(move || {
-            PoolEndpointStore::upsert_endpoint(&db, &ep_for_db)
+            db.write_transaction(|tx| {
+                PoolEndpointStore::upsert_endpoint_conn(tx, &ep_for_db)
+                    .map_err(|e| os_db::DbError::InvalidData(e.to_string()))?;
+                bump_config_version_if_present_tx(tx)?;
+                Ok(())
+            })
         })
         .await
         .map_err(|e| AppError::Runtime(format!("upsert endpoint failed: {e}")));
@@ -330,11 +424,18 @@ impl MeridianApp {
                 let eid_rb = endpoint.id.clone();
                 let prev_rb = prev_endpoint.clone();
                 let db_rb_res = tokio::task::spawn_blocking(move || match prev_rb {
-                    Some(old) => PoolEndpointStore::upsert_endpoint(&db_rollback, &old)
+                    Some(old) => db_rollback
+                        .write_transaction(|tx| {
+                            PoolEndpointStore::upsert_endpoint_conn(tx, &old)
+                                .map_err(|e| os_db::DbError::InvalidData(e.to_string()))?;
+                            bump_config_version_if_present_tx(tx)?;
+                            Ok(())
+                        })
                         .map_err(AppError::from),
                     None => db_rollback
                         .write_transaction(|tx| {
                             tx.execute("DELETE FROM pool_endpoints WHERE id = ?1", [&eid_rb])?;
+                            bump_config_version_if_present_tx(tx)?;
                             Ok(())
                         })
                         .map_err(AppError::from),
@@ -356,6 +457,7 @@ impl MeridianApp {
 
         // Update in-place so existing semaphore permits remain intact and generation bumps cleanly.
         self.pool_router.upsert_endpoint(endpoint.clone());
+        self.invalidate_idle_thread_cache().await;
 
         let id = endpoint.id;
         let db = self.db.clone();
@@ -424,6 +526,7 @@ impl MeridianApp {
                     "UPDATE pool_endpoints SET enabled=?1, updated_at_ms=?2 WHERE id=?3",
                     params![if enabled { 1i64 } else { 0i64 }, now, &ep_id],
                 )?;
+                bump_config_version_if_present_tx(tx)?;
                 Ok(Some(prev_flag != 0))
             })
         })
@@ -457,6 +560,7 @@ impl MeridianApp {
                 comp_failures,
             ));
         }
+        self.invalidate_idle_thread_cache().await;
         let db = self.db.clone();
         let data_dir = self.data_dir.clone();
         let id_owned = id.to_owned();
@@ -495,6 +599,7 @@ impl MeridianApp {
             .ok_or_else(|| AppError::NotFound(format!("endpoint `{eid}` not found")))?;
 
         self.pool_router.remove_endpoint(&eid);
+        self.invalidate_idle_thread_cache().await;
         if let Some(cred_ref) = orphaned_cred_ref {
             let _ = self.vault.unset(&cred_ref).await;
         }

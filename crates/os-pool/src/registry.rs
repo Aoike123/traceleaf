@@ -293,6 +293,41 @@ impl CodexAccountRegistry {
         )
     }
 
+    /// Inserts or updates an account's isolated home directory and credential reference.
+    ///
+    /// When `account_id` already exists, its `isolated_home` is canonicalized, verified unique
+    /// against all other accounts, and updated in place instead of failing or skipping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::InvalidAccountId`] when `account_id` is invalid,
+    /// [`RegistryError::DuplicateHome`] when `isolated_home` is already owned by another account,
+    /// or [`RegistryError::Io`] if directory creation or canonicalization fails.
+    pub fn upsert_isolated_home(
+        &self,
+        account_id: &str,
+        isolated_home: impl AsRef<Path>,
+        credential_ref: impl Into<String>,
+    ) -> Result<CodexAccount, RegistryError> {
+        let account_id = validate_account_id(account_id)?.to_string();
+        let isolated_home = isolated_home.as_ref().to_path_buf();
+        std::fs::create_dir_all(&isolated_home)
+            .map_err(|error| RegistryError::Io(error.to_string()))?;
+        let credential_ref = credential_ref.into();
+        let mut state = lock(&self.inner.state);
+        let canonical = state.unique_home(&account_id, &isolated_home)?;
+        if let Some(existing) = state.accounts.get_mut(&account_id) {
+            existing.isolated_home = canonical;
+            existing.credential_ref = credential_ref;
+            return Ok(existing.clone());
+        }
+        let stored =
+            CodexAccount::new(account_id.clone(), canonical).with_credential_ref(credential_ref);
+        state.order.push(account_id.clone());
+        state.accounts.insert(account_id, stored.clone());
+        Ok(stored)
+    }
+
     pub fn import(
         &self,
         account_id: &str,

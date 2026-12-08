@@ -25,11 +25,15 @@ pub(super) struct EndpointState {
 
 impl EndpointState {
     pub(super) fn new(endpoint: PoolEndpoint) -> Self {
+        Self::new_with_generation(endpoint, 1)
+    }
+
+    pub(super) fn new_with_generation(endpoint: PoolEndpoint, generation: u64) -> Self {
         let permits = endpoint.max_concurrency.max(1);
         let permit_count = usize::try_from(permits).unwrap_or(usize::MAX);
         Self {
             endpoint,
-            generation: 1,
+            generation: generation.max(1),
             semaphore: Arc::new(Semaphore::new(permit_count)),
             semaphore_capacity: permits,
             permits_per_acquire: watch::Sender::new(1),

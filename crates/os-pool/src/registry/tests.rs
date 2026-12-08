@@ -166,3 +166,58 @@ async fn invalid_account_id_is_rejected_before_touching_paths() {
     assert!(matches!(result, Err(RegistryError::InvalidAccountId(_))));
     assert!(registry.is_empty());
 }
+
+#[test]
+fn upsert_isolated_home_updates_existing_account_and_rejects_collisions() {
+    let base = temp_base();
+    let home_a = base.join("home-a");
+    let home_b = base.join("home-b");
+    let home_other = base.join("home-other");
+    let registry = CodexAccountRegistry::new();
+
+    let first = registry
+        .upsert_isolated_home("acct-up", &home_a, "vault:a")
+        .unwrap();
+    assert_eq!(
+        first.isolated_home.canonicalize().unwrap(),
+        home_a.canonicalize().unwrap()
+    );
+
+    registry
+        .upsert_isolated_home("acct-other", &home_other, "vault:other")
+        .unwrap();
+
+    // Updating existing account to a fresh unique home succeeds and updates credential_ref.
+    let updated = registry
+        .upsert_isolated_home("acct-up", &home_b, "vault:b")
+        .unwrap();
+    assert_eq!(
+        updated.isolated_home.canonicalize().unwrap(),
+        home_b.canonicalize().unwrap()
+    );
+    assert_eq!(updated.credential_ref, "vault:b");
+    assert_eq!(
+        registry
+            .verify_isolated_home_unique("acct-up")
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        home_b.canonicalize().unwrap()
+    );
+
+    // Colliding with another account's home must fail while preserving `acct-up`'s previous path.
+    let err = registry
+        .upsert_isolated_home("acct-up", &home_other, "vault:c")
+        .unwrap_err();
+    assert!(matches!(err, RegistryError::DuplicateHome(ref owner) if owner == "acct-other"));
+    assert_eq!(
+        registry
+            .verify_isolated_home_unique("acct-up")
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        home_b.canonicalize().unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

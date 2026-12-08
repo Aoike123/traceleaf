@@ -672,17 +672,50 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
 
     let presets = ipc.call("list_cli_driver_presets", json!({})).unwrap();
     let preset_arr = presets.as_array().unwrap();
-    assert!(preset_arr.iter().any(|p| p["driver_id"] == "agy"));
+    let agy_preset = preset_arr
+        .iter()
+        .find(|p| p["driver_id"] == "agy")
+        .expect("agy preset must be registered");
+    assert_eq!(agy_preset["auth_mode"], "isolated_home");
     assert!(preset_arr.iter().any(|p| p["driver_id"] == "codex"));
     assert!(preset_arr.iter().any(|p| p["driver_id"] == "gemini"));
     assert!(preset_arr.iter().any(|p| p["driver_id"] == "dsh"));
+
+    // Built-in `agy` preset must reject `host_auth` at upsert time.
+    let host_auth_rejected = ipc.call(
+        "upsert_pool_endpoint",
+        json!({
+            "request": {
+                "id": "cli:agy-host-rejected",
+                "pool_id": "pool_cli_agy",
+                "endpoint_kind": {
+                    "kind": "cli_driver",
+                    "driver_id": "agy",
+                    "protocol": "acp",
+                    "command": "agy",
+                    "args": ["acp", "--stdio"],
+                    "auth_mode": "host_auth",
+                    "sandbox_args": ["--sandbox"]
+                },
+                "credential_ref": "",
+                "models": ["gemini-4-neon-high"],
+                "weight": 100,
+                "max_concurrency": 2,
+                "enabled": true
+            }
+        }),
+    );
+    assert!(
+        host_auth_rejected.is_err(),
+        "agy with host_auth must be rejected"
+    );
 
     let created = ipc
         .call(
             "upsert_pool_endpoint",
             json!({
                 "request": {
-                    "id": "cli:agy-host",
+                    "id": "cli:agy-isolated",
                     "pool_id": "pool_cli_agy",
                     "endpoint_kind": {
                         "kind": "cli_driver",
@@ -690,7 +723,7 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
                         "protocol": "acp",
                         "command": "agy",
                         "args": ["acp", "--stdio"],
-                        "auth_mode": "host_auth",
+                        "auth_mode": "isolated_home",
                         "sandbox_args": ["--sandbox"]
                     },
                     "credential_ref": "",
@@ -702,10 +735,10 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
             }),
         )
         .unwrap();
-    assert_eq!(created["id"], "cli:agy-host");
+    assert_eq!(created["id"], "cli:agy-isolated");
     assert_eq!(created["endpoint_kind"]["kind"], "cli_driver");
     assert_eq!(created["endpoint_kind"]["driver_id"], "agy");
-    assert_eq!(created["endpoint_kind"]["auth_mode"], "host_auth");
+    assert_eq!(created["endpoint_kind"]["auth_mode"], "isolated_home");
 
     let endpoints = ipc.call("list_pool_endpoints", json!({})).unwrap();
     assert!(
@@ -713,7 +746,7 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["id"] == "cli:agy-host" && e["pool_id"] == "pool_cli_agy")
+            .any(|e| e["id"] == "cli:agy-isolated" && e["pool_id"] == "pool_cli_agy")
     );
 
     let track = json!({
@@ -762,7 +795,7 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
     let disabled = ipc
         .call(
             "toggle_pool_endpoint",
-            json!({ "id": "cli:agy-host", "enabled": false }),
+            json!({ "id": "cli:agy-isolated", "enabled": false }),
         )
         .unwrap();
     assert_eq!(disabled["enabled"], false);
@@ -770,7 +803,7 @@ fn ipc_cli_driver_presets_upsert_toggle_and_role_route_round_trip() {
     let reenabled = ipc
         .call(
             "toggle_pool_endpoint",
-            json!({ "id": "cli:agy-host", "enabled": true }),
+            json!({ "id": "cli:agy-isolated", "enabled": true }),
         )
         .unwrap();
     assert_eq!(reenabled["enabled"], true);
