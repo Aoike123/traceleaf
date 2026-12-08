@@ -298,7 +298,7 @@ export function ExportDialog({
       role="dialog"
       aria-labelledby={titleId}
       tabIndex={-1}
-      style={{ flex: '0 0 min(360px, 42%)', minWidth: 0, padding: 0, gap: 0, borderLeft: '1px solid var(--vw-line)' }}
+      style={{ padding: 0, gap: 0, borderLeft: '1px solid var(--vw-line)' }}
     >
       <header className="vw-portal-dialog-head">
         <div className="ellipsis">

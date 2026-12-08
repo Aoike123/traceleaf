@@ -4,6 +4,7 @@ import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatal
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
+  usePortalModalInert,
 } from '../../app/contexts/ShellNavigationContext.tsx';
 import type { VideoProjectEntry } from '../../contracts/os.ts';
 import { detectBridgeMode } from '../../lib/bridge/core.ts';
@@ -74,6 +75,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   const ops = useOptionalOperationsCatalog();
   const hasShellNav = Boolean(useOptionalShellNavigation());
   const inTrash = tab === 'trash';
+  usePortalModalInert(Boolean(emptyTrashModal || confirmPermanentDelete));
 
   useEscapeLayer(
     2,
@@ -120,10 +122,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
       const cancelBtn = permDialogRef.current?.querySelector<HTMLButtonElement>('button.btn-ghost');
       (cancelBtn ?? permDialogRef.current)?.focus({ preventScroll: true });
     });
-    const portalTarget =
-    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
-
-  return () => cancelAnimationFrame(raf);
+    return () => cancelAnimationFrame(raf);
   }, [confirmPermanentDelete]);
 
   useEffect(() => {
@@ -134,10 +133,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
-    const portalTarget =
-    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
-
-  return () => {
+    return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
@@ -151,10 +147,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
       .then((items) => { if (current) setRecords(items); })
       .catch((error) => { if (current) setLoadError(String(error)); })
       .finally(() => { if (current) setLoading(false); });
-    const portalTarget =
-    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
-
-  return () => { current = false; };
+    return () => { current = false; };
   }, [inTrash, reload]);
 
   const needle = query.trim().toLowerCase();
@@ -406,10 +399,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           <div className="asset-hub-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 210px), 260px))' }}>
             {!loading && !loadError && visible.map((asset) => {
               const kind = getAssetKind(asset);
-              const portalTarget =
-    emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
-
-  return (
+              return (
                 <button
                   key={asset.id}
                   type="button"

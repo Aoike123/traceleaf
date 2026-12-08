@@ -3,6 +3,7 @@
  * and keyboard Escape / outside-click dismissal.
  */
 import { useEffect, useId, useRef, useState } from 'react';
+import { isImeComposingEvent } from '../app/contexts/shellLayoutState.ts';
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
@@ -54,6 +55,7 @@ export function DarkroomSelect({
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const composingRef = useRef(false);
   const listId = useId();
   const active = options.find((opt) => opt.value === value);
   const hasShellNav = Boolean(useOptionalShellNavigation());
@@ -129,6 +131,7 @@ export function DarkroomSelect({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e, composingRef.current)) return;
       if (!hasShellNav && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -171,6 +174,7 @@ export function DarkroomSelect({
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e) => {
+          if (isImeComposingEvent(e, composingRef.current)) return;
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
             e.preventDefault();
             setOpen(true);
@@ -187,7 +191,14 @@ export function DarkroomSelect({
           id={listId}
           role="listbox"
           aria-label={ariaLabel}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e, composingRef.current)) return;
             if (e.key === 'ArrowDown') {
               e.preventDefault();
               moveFocus(focusIdx + 1);

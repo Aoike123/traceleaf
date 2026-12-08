@@ -6,12 +6,13 @@ import {
 } from '../../../app/contexts/ShellNavigationContext.tsx';
 import { CloseIcon } from '../../../shell/Icons.tsx';
 
-interface Frame {
+export interface FloatingEditorFrame {
   x: number;
   y: number;
   width: number;
   height: number;
 }
+type Frame = FloatingEditorFrame;
 
 interface FloatingEditorProps {
   title: string;
@@ -25,15 +26,29 @@ interface FloatingEditorProps {
 const minWidth = 320;
 const minHeight = 240;
 
-function fit(frame: Frame, host: HTMLElement): Frame {
-  const width = Math.max(minWidth, Math.min(frame.width, host.clientWidth));
-  const height = Math.max(minHeight, Math.min(frame.height, host.clientHeight));
+export function fitFloatingFrame(
+  frame: FloatingEditorFrame,
+  hostSize: { clientWidth: number; clientHeight: number },
+): FloatingEditorFrame {
+  const hostW = Math.max(1, hostSize.clientWidth);
+  const hostH = Math.max(1, hostSize.clientHeight);
+  const effectiveMinW = Math.min(minWidth, hostW);
+  const effectiveMinH = Math.min(minHeight, hostH);
+  const width = Math.max(effectiveMinW, Math.min(frame.width, hostW));
+  const height = Math.max(effectiveMinH, Math.min(frame.height, hostH));
   return {
     width,
     height,
-    x: Math.max(0, Math.min(frame.x, host.clientWidth - width)),
-    y: Math.max(0, Math.min(frame.y, host.clientHeight - height)),
+    x: Math.max(0, Math.min(frame.x, hostW - width)),
+    y: Math.max(0, Math.min(frame.y, hostH - height)),
   };
+}
+
+function fit(frame: Frame, host: HTMLElement): Frame {
+  return fitFloatingFrame(frame, {
+    clientWidth: host.clientWidth,
+    clientHeight: host.clientHeight,
+  });
 }
 
 export function FloatingEditor({ title, subtitle, busy, onClose, children, footer }: FloatingEditorProps) {
@@ -48,21 +63,50 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
   const shellNav = useOptionalShellNavigation();
   const hasShellNav = Boolean(shellNav);
 
+  const isForegroundForEscape = () => {
+    const panelEl = panel.current;
+    if (!panelEl || panelEl.closest('[inert], [aria-hidden="true"]')) {
+      return false;
+    }
+    if (
+      shellNav?.paletteOpen ||
+      shellNav?.pendingDrawerOpen ||
+      shellNav?.activeOverlay ||
+      shellNav?.lensPopoverOpen ||
+      shellNav?.overviewPopoverOpen
+    ) {
+      return false;
+    }
+    if (
+      document.querySelector(
+        '.dk-select-menu, .vw-context-menu, .vw-pop, .cmd-palette, .pending-drawer, .plugin-overlay-layer, .vw-modal-scrim, .composer-popover:not([inert]), .tb-popover-card:not([inert])',
+      )
+    ) {
+      return false;
+    }
+    const rightSheet = document.querySelector('.vw-right-sheet');
+    if (
+      rightSheet &&
+      document.activeElement instanceof Element &&
+      rightSheet.contains(document.activeElement)
+    ) {
+      return false;
+    }
+    return true;
+  };
+
   useEscapeLayer(
     1,
     true,
     () => {
-      if (
-        document.querySelector(
-          '.dk-select-menu, .vw-context-menu, .vw-pop[role="listbox"], .cmd-palette',
-        )
-      ) {
+      if (!isForegroundForEscape()) {
         return false;
       }
       if (!busy) onClose();
       return true;
     },
     'floating-editor',
+    panel,
   );
 
   useEffect(() => {
@@ -121,8 +165,9 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (
+        panel.current?.closest('[inert], [aria-hidden="true"]') ||
         document.querySelector(
-          '.dk-select-menu, .vw-context-menu, .vw-pop[role="listbox"], .cmd-palette',
+          '.dk-select-menu, .vw-context-menu, .vw-pop, .cmd-palette, .pending-drawer, .plugin-overlay-layer, .vw-modal-scrim, .composer-popover:not([inert]), .tb-popover-card:not([inert])',
         )
       ) {
         return;

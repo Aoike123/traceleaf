@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
 
 const WCAG22_AA_TAGS = [
   'wcag2a',
@@ -40,9 +40,39 @@ async function assertSpaceA11yAndGeometry(
   testInfo: TestInfo,
   label: string,
 ): Promise<void> {
+  await page.waitForFunction(() => {
+    const els = document.querySelectorAll<HTMLElement>(
+      '.plugin-overlay-layer, .tb-popover-card, .composer-popover, .pending-drawer, .vw-pop',
+    );
+    for (const el of els) {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (parseFloat(cs.opacity) < 0.99) return false;
+    }
+    return true;
+  });
+
   const results = await new AxeBuilder({ page })
     .withTags(WCAG22_AA_TAGS)
     .analyze();
+
+  if (results.incomplete.length > 0) {
+    await testInfo.attach(`axe-${label}-incomplete.json`, {
+      body: JSON.stringify(
+        results.incomplete.map((item) => ({
+          id: item.id,
+          impact: item.impact,
+          nodes: item.nodes.slice(0, 4).map((n) => ({
+            target: n.target,
+            failureSummary: n.failureSummary,
+          })),
+        })),
+        null,
+        2,
+      ),
+      contentType: 'application/json',
+    });
+  }
 
   if (results.violations.length > 0) {
     await testInfo.attach(`axe-${label}.json`, {
@@ -73,6 +103,7 @@ async function assertSpaceA11yAndGeometry(
       '.vw-dir-th button',
       '.vw-dir-tlbar button',
       '.vw-hud button',
+      '.vw-cue-strip button',
       '.asset-hub-topbar button',
       '.workshop-topbar button',
       '.vw-tree-acts button',
@@ -85,6 +116,9 @@ async function assertSpaceA11yAndGeometry(
       '.vw-cue-lock-close',
       '.vw-dir-clip-trim',
       '.vw-port',
+      '.vw-pin',
+      '.vw-edge-note',
+      '.vw-stale-badge',
       '.org-dept-section button',
       '.endpoint-card button',
       '.fallback-chain button',
@@ -120,16 +154,52 @@ async function assertSpaceA11yAndGeometry(
   ).toEqual([]);
 }
 
+async function dispatchImeComposingEnter(locator: Locator): Promise<void> {
+  await locator.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  });
+}
+
+async function assertMin24HitTarget(locator: Locator, label: string): Promise<void> {
+  await locator.scrollIntoViewIfNeeded();
+  await expect(locator).toBeVisible();
+  const box = await locator.boundingBox();
+  expect(box, `[${label}] missing boundingBox`).not.toBeNull();
+  expect(box?.width ?? 0, `[${label}] width < 24px`).toBeGreaterThanOrEqual(23.5);
+  expect(box?.height ?? 0, `[${label}] height < 24px`).toBeGreaterThanOrEqual(23.5);
+  const hitMatches = await locator.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const topEl = document.elementFromPoint(cx, cy);
+    return Boolean(topEl && (topEl === el || el.contains(topEl)));
+  });
+  expect(hitMatches, `[${label}] center point hit did not resolve to control`).toBe(true);
+}
+
+function createErrorCollector(page: Page): string[] {
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+  });
+  return errors;
+}
+
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
   test('studios and dual TitleBar popovers pass strict WCAG 2.2 AA axe-core scan, zero overflow, and >= 24x24px target sizes', async ({
     page,
   }, testInfo) => {
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
-    });
-
+    const errors = createErrorCollector(page);
     await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
 
@@ -142,17 +212,18 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(page.locator('.detail-bottom-inner .composer-input')).toBeVisible();
     if (isMobile) {
       const centerBox = await page.locator('.center-stage').boundingBox();
-      expect(centerBox?.width ?? 0).toBeGreaterThanOrEqual(300);
+      const minCenterW = viewport && viewport.width <= 340 ? 240 : 300;
+      expect(centerBox?.width ?? 0).toBeGreaterThanOrEqual(minCenterW);
     }
     await assertSpaceA11yAndGeometry(page, testInfo, 'code');
 
-    // 2. TitleBar `工作区活动` & `agy-lens` floating popovers (`实时`, `成本与额度`, `额度`, `历史与清理`)
+    // 2. TitleBar `工作区活动` & `agy-lens` floating popovers (`实时`, `额度`, `历史与清理`)
     const overviewBtn = page.locator('.titlebar button', { hasText: '工作区活动' });
-    if ((await overviewBtn.count()) > 0) {
-      await overviewBtn.click();
-      await assertSpaceA11yAndGeometry(page, testInfo, 'titlebar-overview');
-      await page.keyboard.press('Escape');
-    }
+    await expect(overviewBtn).toBeVisible();
+    await overviewBtn.click();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'titlebar-overview');
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.tb-popover-card.is-overview')).toHaveCount(0);
 
     await page.locator('.titlebar .tb-lens-pill').click();
     const lensPopover = page.locator('.tb-popover-card.is-lens');
@@ -165,6 +236,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await lensPopover.getByRole('tab', { name: '历史与清理', exact: true }).click();
     await assertSpaceA11yAndGeometry(page, testInfo, 'agy-lens-history');
     await page.keyboard.press('Escape');
+    await expect(lensPopover).toHaveCount(0);
 
     // 3. Switch to Video Studio (`canvas` & `director`) via `部门/员工切换`
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
@@ -173,9 +245,8 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(page.locator('.vw-figstage')).toBeVisible();
     if (!isMobile) {
       const treeFileRow = page.locator('.vw-drawer-left .vw-tree-row:has(.vw-tree-acts)').first();
-      if ((await treeFileRow.count()) > 0) {
-        await treeFileRow.hover();
-      }
+      await expect(treeFileRow).toBeVisible();
+      await treeFileRow.hover();
     }
     await assertSpaceA11yAndGeometry(page, testInfo, 'video-canvas');
 
@@ -187,15 +258,10 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     expect(errors).toEqual([]);
   });
 
-  test('all 5 left-rail plugin overlays, MediaTtsProvidersPane, and GuardrailsPanel pass strict WCAG 2.2 AA scan', async ({
+  test('all 5 left-rail plugin overlays, MediaTtsProvidersPane, GuardrailsPanel, and Engines context menu pass strict WCAG 2.2 AA scan & single-consumer Esc', async ({
     page,
   }, testInfo) => {
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
-    });
-
+    const errors = createErrorCollector(page);
     await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
     const leftRail = page.locator('.left-rail');
@@ -215,13 +281,11 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     const assetHub = page.getByTestId('asset-hub-stage');
     await expect(assetHub).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-assets');
+    await assetHub.getByRole('button', { name: '+ 录入资产' }).click();
+    await assetHub.locator('input[name="title"]').fill('暗房片头纹理');
+    await assetHub.locator('input[name="pack"]').fill('公共视觉');
+    await assetHub.getByRole('button', { name: '保存资产' }).click();
     const firstAsset = assetHub.locator('.asset-card').first();
-    if ((await firstAsset.count()) === 0) {
-      await assetHub.getByRole('button', { name: '+ 录入资产' }).click();
-      await assetHub.locator('input[name="title"]').fill('暗房片头纹理');
-      await assetHub.locator('input[name="pack"]').fill('公共视觉');
-      await assetHub.getByRole('button', { name: '保存资产' }).click();
-    }
     await expect(firstAsset).toBeVisible();
     await firstAsset.click({ button: 'right' });
     await expect(page.locator('.vw-context-menu[role="menu"]')).toBeVisible();
@@ -245,13 +309,11 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await candidateBtn.click();
     await expect(strategy.getByText('有未应用的草稿')).toBeVisible();
     const firstMoveDown = strategy.locator('button[aria-label^="下移 "]').first();
-    if ((await firstMoveDown.count()) > 0 && (await firstMoveDown.isEnabled())) {
-      await firstMoveDown.click();
-    }
+    await expect(firstMoveDown).toBeEnabled();
+    await firstMoveDown.click();
     const secondMoveUp = strategy.locator('button[aria-label^="上移 "]').nth(1);
-    if ((await secondMoveUp.count()) > 0 && (await secondMoveUp.isEnabled())) {
-      await secondMoveUp.click();
-    }
+    await expect(secondMoveUp).toBeEnabled();
+    await secondMoveUp.click();
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-routing-edited');
     const firstRemoveFallback = strategy.locator('button[aria-label^="移除 "]').first();
     await expect(firstRemoveFallback).toBeVisible();
@@ -267,16 +329,10 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-combo-guardrails');
     const timeoutInput = strategy.locator('input[type="number"]').first();
     await timeoutInput.fill('999');
-    await timeoutInput.evaluate((el) => {
-      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-      el.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
-      );
-      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-    });
+    await dispatchImeComposingEnter(timeoutInput);
     await expect(timeoutInput).toHaveValue('999');
 
-    // 4. `引擎接入` (`对话引擎与账号池` + `媒体与配音生成服务` validation & configure)
+    // 4. `引擎接入` (`对话引擎与账号池`, unified overlay context menu Esc, & `媒体与配音生成服务` validation)
     await leftRail.getByRole('button', { name: '引擎接入' }).click();
     const engines = page.getByTestId('engines-stage');
     await expect(engines).toBeVisible();
@@ -284,6 +340,14 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
 
     const firstCard = engines.locator('.endpoint-card').first();
     await expect(firstCard).toBeVisible();
+    await firstCard.click({ button: 'right' });
+    const enginesCtxMenu = page.locator('.vw-context-menu[role="menu"]');
+    await expect(enginesCtxMenu).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-engines-context-menu');
+    await page.keyboard.press('Escape');
+    await expect(enginesCtxMenu).toHaveCount(0);
+    await expect(engines).toBeVisible();
+
     await firstCard.getByRole('button', { name: '测速' }).click();
     await expect(firstCard.locator('[role="status"]')).toBeVisible();
 
@@ -308,7 +372,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await assertSpaceA11yAndGeometry(page, testInfo, 'plugin-engines-media-editing');
     await engines.getByRole('button', { name: '取消' }).click();
 
-    // 5. `偏好设置` + DarkroomSelect keyboard navigation + Esc return to viewport
+    // 5. `偏好设置` + DarkroomSelect keyboard navigation & IME composing guard + Esc return
     await leftRail.getByRole('button', { name: '偏好设置' }).click();
     const settings = page.getByTestId('settings-stage');
     await expect(settings).toBeVisible();
@@ -319,6 +383,8 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await dkBtn.focus();
     await page.keyboard.press('ArrowDown');
     const dkMenu = settings.locator('.dk-select-menu[role="listbox"]').first();
+    await expect(dkMenu).toBeVisible();
+    await dispatchImeComposingEnter(dkMenu);
     await expect(dkMenu).toBeVisible();
     await page.keyboard.press('End');
     await page.keyboard.press('Home');
@@ -338,15 +404,10 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     expect(errors).toEqual([]);
   });
 
-  test('verifies C-P0-05 focus/shortcut isolation, 5-level single-consumer Esc, Shift+\\ snapshot, Combobox + IME, keyboard scrub/trim/connect, >=24px zoom ports, and muted contrast', async ({
+  test('CommandPalette, PendingAttentionDrawer focus trap + rail shortcut isolation, Composer, cy-drill zero-jump, and Shift+\\ ephemeral focus mode', async ({
     page,
   }, testInfo) => {
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
-    });
-
+    const errors = createErrorCollector(page);
     await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
     const viewport = page.viewportSize();
@@ -380,29 +441,28 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(hubPopover).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'composer-hub-popover');
     const altHubItem = hubPopover.locator('.composer-popover-item:not(.is-active)').first();
-    if ((await altHubItem.count()) > 0) {
-      await altHubItem.click();
-      await expect(hubPopover).toHaveCount(0);
-      await hubBtn.click();
-      await expect(hubPopover).toBeVisible();
-      const revertBtn = hubPopover.locator('.composer-revert-btn');
-      await expect(revertBtn).toBeVisible();
-      const revertBox = await revertBtn.boundingBox();
-      expect(revertBox).not.toBeNull();
-      expect(revertBox?.width ?? 0).toBeGreaterThanOrEqual(23.5);
-      expect(revertBox?.height ?? 0).toBeGreaterThanOrEqual(23.5);
-      await assertSpaceA11yAndGeometry(page, testInfo, 'composer-hub-popover-overridden');
-      await revertBtn.click();
-      await expect(hubPopover).toHaveCount(0);
-      await hubBtn.click();
-      await expect(hubPopover).toBeVisible();
-    }
+    await expect(altHubItem).toBeVisible();
+    await altHubItem.click();
+    await expect(hubPopover).toHaveCount(0);
+    await hubBtn.click();
+    await expect(hubPopover).toBeVisible();
+    const revertBtn = hubPopover.locator('.composer-revert-btn');
+    await expect(revertBtn).toBeVisible();
+    const revertBox = await revertBtn.boundingBox();
+    expect(revertBox).not.toBeNull();
+    expect(revertBox?.width ?? 0).toBeGreaterThanOrEqual(23.5);
+    expect(revertBox?.height ?? 0).toBeGreaterThanOrEqual(23.5);
+    await assertSpaceA11yAndGeometry(page, testInfo, 'composer-hub-popover-overridden');
+    await revertBtn.click();
+    await expect(hubPopover).toHaveCount(0);
+    await hubBtn.click();
+    await expect(hubPopover).toBeVisible();
     await hubPopover.locator('button:not(:disabled)').first().focus();
     await page.keyboard.press('Escape');
     await expect(hubPopover).toHaveCount(0);
     await expect(hubBtn).toBeFocused();
 
-    // C. CommandPalette (Ctrl+K): inert shell, z-index > 70, combobox ARIA, full Tab wrap, IME guard, Esc focus return
+    // C. CommandPalette (Ctrl+K): strict WCAG 2.2 AA axe scan, inert shell, z-index > 70, combobox ARIA, bidirectional Tab wrap, IME guard, Esc focus return
     const quickJumpBtn = page.locator('.titlebar .tb-chip').first();
     await quickJumpBtn.focus();
     await page.keyboard.press('Control+k');
@@ -410,6 +470,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     const paletteDialog = page.locator('.cmd-palette[role="dialog"]');
     await expect(paletteDialog).toBeVisible();
     await expect(page.locator('.app-shell-root')).toHaveAttribute('inert', '');
+    await assertSpaceA11yAndGeometry(page, testInfo, 'command-palette');
     const paletteZ = await backdrop.evaluate((el) => Number(getComputedStyle(el).zIndex));
     expect(paletteZ).toBeGreaterThan(70);
 
@@ -425,17 +486,9 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     expect(secondActiveDesc).toBeTruthy();
     expect(secondActiveDesc).not.toEqual(firstActiveDesc);
 
-    // IME isComposing Enter inside CommandPalette does NOT execute/close palette
-    await paletteInput.evaluate((el) => {
-      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-      el.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
-      );
-      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-    });
+    await dispatchImeComposingEnter(paletteInput);
     await expect(paletteDialog).toBeVisible();
 
-    // Full Tab wrap from last item back to input and Shift+Tab wrap back to last item
     await page.keyboard.press('Shift+Tab');
     const lastOptionId = await paletteDialog.locator('[role="option"]').last().getAttribute('id');
     const activeOnWrapBack = await page.evaluate(() => document.activeElement?.id ?? '');
@@ -448,24 +501,71 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(page.locator('.app-shell-root')).not.toHaveAttribute('inert', '');
     await expect(quickJumpBtn).toBeFocused();
 
-    // D. Composer IME isComposing Enter guard & sequential queue banner
+    // D. PendingAttentionDrawer: initial focus, strict axe scan, inert background shell, bidirectional Tab wrap, rail shortcut blocking, Esc focus return
+    const pendingBtn = page.locator('.titlebar button[title="打开待审批与核实队列"]');
+    await expect(pendingBtn).toBeVisible();
+    await pendingBtn.focus();
+    await pendingBtn.click();
+    const pendingDrawer = page.locator('.pending-drawer[role="dialog"]');
+    await expect(pendingDrawer).toBeVisible();
+    await expect(page.locator('.app-shell-root')).toHaveAttribute('inert', '');
+    await assertSpaceA11yAndGeometry(page, testInfo, 'pending-attention-drawer');
+
+    const initialInsideDrawer = await page.evaluate(() =>
+      Boolean(document.activeElement?.closest('.pending-drawer[role="dialog"]')),
+    );
+    expect(initialInsideDrawer).toBe(true);
+
+    // Bidirectional Tab focus trap wrap inside drawer
+    const drawerFirstSelector =
+      'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const focusInfo = await pendingDrawer.evaluate((el, sel) => {
+      const items = Array.from(el.querySelectorAll<HTMLElement>(sel)).filter((n) => {
+        const cs = getComputedStyle(n);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      });
+      return { count: items.length, firstLabel: items[0]?.getAttribute('aria-label') || items[0]?.textContent?.trim() };
+    }, drawerFirstSelector);
+    expect(focusInfo.count).toBeGreaterThanOrEqual(2);
+    await pendingDrawer.locator(drawerFirstSelector).first().focus();
+    await page.keyboard.press('Shift+Tab');
+    const wrappedToLast = await pendingDrawer.evaluate((el, sel) => {
+      const items = Array.from(el.querySelectorAll<HTMLElement>(sel)).filter((n) => {
+        const cs = getComputedStyle(n);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      });
+      return document.activeElement === items[items.length - 1];
+    }, drawerFirstSelector);
+    expect(wrappedToLast).toBe(true);
+    await page.keyboard.press('Tab');
+    const wrappedToFirst = await pendingDrawer.evaluate((el, sel) => {
+      const items = Array.from(el.querySelectorAll<HTMLElement>(sel)).filter((n) => {
+        const cs = getComputedStyle(n);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      });
+      return document.activeElement === items[0];
+    }, drawerFirstSelector);
+    expect(wrappedToFirst).toBe(true);
+
+    // Global rail shortcuts MUST be blocked while focused inside modal drawer
+    const gridClassesBeforeShortcuts = await page.locator('.workspace-grid').getAttribute('class');
+    await page.keyboard.press('Shift+Backslash');
+    await page.keyboard.press('Control+b');
+    await page.keyboard.press('Control+Backslash');
+    await expect(page.locator('.workspace-grid')).toHaveAttribute('class', gridClassesBeforeShortcuts ?? '');
+
+    await page.keyboard.press('Escape');
+    await expect(pendingDrawer).toHaveCount(0);
+    await expect(page.locator('.app-shell-root')).not.toHaveAttribute('inert', '');
+    await expect(pendingBtn).toBeFocused();
+
+    // E. Composer IME isComposing Enter guard
     const composerInput = page.locator('.detail-bottom-inner .composer-input');
     await composerInput.fill('测试中文输入法不误发送');
-    await composerInput.evaluate((el) => {
-      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-      el.dispatchEvent(
-        new KeyboardEvent('keydown', {
-          key: 'Enter',
-          isComposing: true,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-    });
+    await dispatchImeComposingEnter(composerInput);
     await expect(composerInput).toHaveValue('测试中文输入法不误发送');
 
-    // E. agy-lens QuotaPane: no interactive buttons inside role="img", keyboard-operable cy-seg-row, cy-drill frame-by-frame zero-jump
+    // F. agy-lens QuotaPane: cy-drill frame-by-frame pre-open -> open -> close zero-jump + reduced-motion transition/transform check
     await page.locator('.titlebar .tb-lens-pill').click();
     const lensPopover = page.locator('.tb-popover-card.is-lens');
     await lensPopover.getByRole('tab', { name: '额度', exact: true }).click();
@@ -479,52 +579,111 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(cyStage).toHaveClass(/is-drill/);
     await expect(lensPopover.locator('.seg-plot[role="img"] button')).toHaveCount(0);
     const segRows = lensPopover.locator('.cy-seg-row');
-    if ((await segRows.count()) > 0) {
-      await segRows.first().focus();
-      await page.keyboard.press('Enter');
-      await expect(segRows.first()).toHaveAttribute('aria-pressed', 'true');
-    }
-    const frameHeights = await cyStage.evaluate(
-      (el) =>
-        new Promise<number[]>((resolve) => {
-          const heights: number[] = [];
-          let count = 0;
-          const step = () => {
-            heights.push(el.getBoundingClientRect().height);
-            count += 1;
-            if (count >= 12) resolve(heights);
-            else requestAnimationFrame(step);
-          };
-          requestAnimationFrame(step);
-        }),
-    );
-    for (const h of frameHeights) {
+    await expect(segRows.first()).toBeVisible();
+    await segRows.first().focus();
+    await page.keyboard.press('Enter');
+    await expect(segRows.first()).toHaveAttribute('aria-pressed', 'true');
+
+    const sampleFrames = async () =>
+      cyStage.evaluate(
+        (el) =>
+          new Promise<number[]>((resolve) => {
+            const heights: number[] = [];
+            let count = 0;
+            const step = () => {
+              heights.push(el.getBoundingClientRect().height);
+              count += 1;
+              if (count >= 12) resolve(heights);
+              else requestAnimationFrame(step);
+            };
+            requestAnimationFrame(step);
+          }),
+      );
+    for (const h of await sampleFrames()) {
       expect(Math.abs(h - (beforeBox?.height ?? h))).toBeLessThanOrEqual(1);
     }
     await page.keyboard.press('Escape');
     await expect(cyStage).not.toHaveClass(/is-drill/);
+    for (const h of await sampleFrames()) {
+      expect(Math.abs(h - (beforeBox?.height ?? h))).toBeLessThanOrEqual(1);
+    }
     await expect(firstCbar).toBeFocused();
+
+    // Verify prefers-reduced-motion: reduce collapses cy-drill transition & transform
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await firstCbar.click();
+    await expect(cyStage).toHaveClass(/is-drill/);
+    const reducedDrillStyle = await cyStage.locator('.cy-drill').evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { transitionDuration: cs.transitionDuration, transform: cs.transform };
+    });
+    for (const dur of reducedDrillStyle.transitionDuration.split(',')) {
+      const sec = parseFloat(dur);
+      expect(Number.isNaN(sec) ? 0 : sec).toBeLessThanOrEqual(0.01);
+    }
+    expect(['none', 'matrix(1, 0, 0, 1, 0, 0)']).toContain(reducedDrillStyle.transform);
+    await page.keyboard.press('Escape');
+    await expect(cyStage).not.toHaveClass(/is-drill/);
     await page.keyboard.press('Escape');
     await expect(lensPopover).toHaveCount(0);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
 
-    // F. Shift+\ explicit focus mode snapshot (desktop & video studio)
-    const leftRail = page.locator('.left-rail');
+    // G. Shift+\ pure ephemeral override across breakpoint resize (`1440 -> 390 -> 1440`), Studio switch, & page reload
     if (!isMobile) {
       const toggleRightBtn = page.locator('.titlebar button[aria-label="展开 / 收起右栏"]');
-      await toggleRightBtn.click(); // rightCollapsed = true, leftCompact = false
+      await toggleRightBtn.click(); // persisted rightCollapsed = true
       await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
       await page.locator('.worktree-strip').click();
-      await page.keyboard.press('Shift+Backslash'); // false -> true: captures [false, true]
+
+      // Enter ephemeral focus mode via Shift+\
+      await page.keyboard.press('Shift+Backslash');
       await expect(page.locator('.workspace-grid')).toHaveClass(/left-collapsed/);
       await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
-      // Manual panel toggle while in focus mode must NOT overwrite snapshot
+
+      // Resize across mobile breakpoint and back: persisted preference must NOT be corrupted
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
+      await page.setViewportSize({ width: 1440, height: 900 });
+
+      // Manual toggle inside focus mode + Shift+\ exit restores pre-focus snapshot
       await toggleRightBtn.click();
       await expect(page.locator('.workspace-grid')).not.toHaveClass(/right-collapsed/);
-      await page.keyboard.press('Shift+Backslash'); // true -> false: restores [false, true]
+      await page.keyboard.press('Shift+Backslash');
       await expect(page.locator('.workspace-grid')).not.toHaveClass(/left-collapsed/);
       await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
-      await toggleRightBtn.click(); // restore right expanded
+
+      // Re-enter focus mode, switch to Video Studio & test video file drawer Shift+\ without corrupting persistence
+      await page.keyboard.press('Shift+Backslash');
+      await expect(page.locator('.workspace-grid')).toHaveClass(/left-collapsed/);
+      const leftRail = page.locator('.left-rail');
+      await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+      await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first().click();
+      await expect(page.locator('.vw-figstage')).toBeVisible();
+      await page.keyboard.press('Shift+Backslash');
+      await expect(page.locator('.workspace-grid')).not.toHaveClass(/left-collapsed/);
+      await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
+
+      // Reload verifies persisted rightCollapsed=true was preserved intact (Shift+\ never persisted focus override)
+      await page.setViewportSize(viewport!);
+      await page.reload();
+      await expect(page.locator('.titlebar')).toBeVisible();
+      await expect(page.locator('.workspace-grid')).toHaveClass(/right-collapsed/);
+      await page.locator('.titlebar button[aria-label="展开 / 收起右栏"]').click();
+      await expect(page.locator('.workspace-grid')).not.toHaveClass(/right-collapsed/);
     }
+
+    expect(errors).toEqual([]);
+  });
+
+  test('Video Canvas foreground-exclusive Esc, 0.25x zoom >= 24px targets, keyboard edges/stale badge, 320px FloatingEditor zero-clipping, IME replies, and resize Esc->pointerup rollback', async ({
+    page,
+  }, testInfo) => {
+    const errors = createErrorCollector(page);
+    await page.goto('/');
+    await expect(page.locator('.titlebar')).toBeVisible();
+    const viewport = page.viewportSize();
+    const isMobile = Boolean(viewport && viewport.width <= 768);
+    const leftRail = page.locator('.left-rail');
 
     // Switch to Video Studio
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
@@ -537,46 +696,33 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
       await fileRow.focus();
       await page.keyboard.press('F2');
       const renameInput = page.locator('.vw-drawer-left input[aria-label="重命名文件"]');
-      if ((await renameInput.count()) > 0) {
-        const renameBox = await renameInput.boundingBox();
-        expect(renameBox?.height ?? 0).toBeGreaterThanOrEqual(23.5);
-        await renameInput.evaluate((el) => {
-          el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-          el.dispatchEvent(
-            new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
-          );
-          el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-        });
-        await expect(renameInput).toBeVisible();
-        await page.keyboard.press('Escape'); // Tier 3 Esc cancels inline rename
-        await expect(renameInput).toHaveCount(0);
-      }
+      await expect(renameInput).toBeVisible();
+      const renameBox = await renameInput.boundingBox();
+      expect(renameBox?.height ?? 0).toBeGreaterThanOrEqual(23.5);
+      await dispatchImeComposingEnter(renameInput);
+      await expect(renameInput).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(renameInput).toHaveCount(0);
 
       // GroupFrame IME guard
       const glabel = page.locator('.vw-glabel').first();
-      if ((await glabel.count()) > 0) {
-        await glabel.dblclick();
-        const grpInput = page.locator('input[aria-label="重命名分组"]');
-        await expect(grpInput).toBeVisible();
-        await grpInput.evaluate((el) => {
-          el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-          el.dispatchEvent(
-            new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
-          );
-          el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-        });
-        await expect(grpInput).toBeVisible();
-        await page.keyboard.press('Escape');
-        await expect(grpInput).toHaveCount(0);
-      }
+      await expect(glabel).toBeVisible();
+      await glabel.dblclick();
+      const grpInput = page.locator('input[aria-label="重命名分组"]');
+      await expect(grpInput).toBeVisible();
+      await dispatchImeComposingEnter(grpInput);
+      await expect(grpInput).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(grpInput).toHaveCount(0);
     }
 
-    // G. Canvas: 5-tier Esc (Tier 1..5), Tier 3 node drag cancel, 0.25x zoom >= 24px .vw-port, keyboard edge connection
     const docNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).first();
     const secondNode = page.locator('.vw-node').filter({ hasNotText: '主成片' }).nth(1);
     await expect(docNode).toBeVisible();
+    await expect(secondNode).toBeVisible();
 
-    // Zoom out to 0.25x and verify .vw-port stays >= 24x24px
+    // 1. 0.25x canvas zoom: fit stage first so all nodes remain in bounds at 320px, then zoom to 25% and verify >= 24x24px targets
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
     await docNode.click();
     await expect(docNode).toHaveClass(/is-sel/);
     const zoomOutBtn = page.locator('.vw-canvas-hud-bottom button[aria-label="缩小画布"]');
@@ -584,28 +730,56 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
       await zoomOutBtn.click();
     }
     await expect(page.locator('.vw-canvas-hud-bottom button', { hasText: '25%' })).toBeVisible();
-    const zoomedPortBox = await docNode.locator('.vw-port').boundingBox();
-    expect(zoomedPortBox).not.toBeNull();
-    expect(zoomedPortBox?.width ?? 0).toBeGreaterThanOrEqual(23.5);
-    expect(zoomedPortBox?.height ?? 0).toBeGreaterThanOrEqual(23.5);
+    await assertMin24HitTarget(docNode.locator('.vw-port'), '0.25x-vw-port');
+    await assertMin24HitTarget(page.locator('.vw-pin').first(), '0.25x-vw-pin');
+    await assertMin24HitTarget(page.locator('.vw-stale-badge').first(), '0.25x-vw-stale-badge');
     await page.locator('.vw-canvas-hud-bottom button', { hasText: '25%' }).click();
     await expect(page.locator('.vw-canvas-hud-bottom button', { hasText: '100%' })).toBeVisible();
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
 
-    // Keyboard edge connection via .vw-port
-    if ((await secondNode.count()) > 0) {
-      const edgesBefore = await page.locator('.vw-edges path.vw-edge').count();
-      const portBtn = docNode.locator('.vw-port');
-      await portBtn.focus();
-      await page.keyboard.press('Enter');
-      await expect(page.locator('.vw-figstage')).toHaveClass(/is-linking/);
-      await secondNode.focus();
-      await page.keyboard.press('Enter');
-      await expect(page.locator('.vw-figstage')).not.toHaveClass(/is-linking/);
-      await expect(page.locator('.vw-edges path.vw-edge')).toHaveCount(edgesBefore + 1);
-    }
+    // 2. CanvasNodeCard child button ("确认现版") receives Enter/Space without parent swallowing
+    const staleBadge = page.locator('.vw-stale-badge').first();
+    await staleBadge.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.vw-stale-badge')).toHaveCount(0);
+    await expect(page.locator('.vw-floating-editor[role="dialog"]')).toHaveCount(0);
 
-    // Tier 3 Esc cancels active node drag & reverts position
+    // 3. Keyboard edge connection creates unannotated edge, then keyboard Enter opens edge menu
+    const edgesBefore = await page.locator('.vw-edges path.vw-edge').count();
+    const portBtn = docNode.locator('.vw-port');
+    await portBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.vw-figstage')).toHaveClass(/is-linking/);
+    await secondNode.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.vw-figstage')).not.toHaveClass(/is-linking/);
+    await expect(page.locator('.vw-edges path.vw-edge')).toHaveCount(edgesBefore + 1);
+
+    const unannotatedEdgeBtn = page.locator('.vw-edge-note.is-unannotated').first();
+    await expect(unannotatedEdgeBtn).toBeVisible();
+    await unannotatedEdgeBtn.focus();
+    await page.keyboard.press('Enter');
+    const edgeMenu = page.locator('.vw-pop [role="menu"]');
+    await expect(edgeMenu).toBeVisible();
+    await edgeMenu.getByRole('menuitem', { name: '依赖关系' }).press('Enter');
+    await expect(edgeMenu).toHaveCount(0);
+
+    // 4. CanvasAnnotations IME reply guard
+    const firstPin = page.locator('.vw-pin').first();
+    await firstPin.click();
+    const replyInput = page.locator('input[placeholder="补充批注回复…"]');
+    await expect(replyInput).toBeVisible();
+    await replyInput.fill('审片补充中文回复');
+    await dispatchImeComposingEnter(replyInput);
+    await expect(replyInput).toHaveValue('审片补充中文回复');
+    await replyInput.press('Enter');
+    await expect(replyInput).toHaveValue('');
+    await page.keyboard.press('Escape');
+    await expect(replyInput).toHaveCount(0);
+
+    // 5. Tier 3 Esc -> pointerup rollback on node drag AND resize handle
     await docNode.click();
+    await expect(docNode).toHaveClass(/is-sel/);
     const boxBeforeDrag = await docNode.boundingBox();
     expect(boxBeforeDrag).not.toBeNull();
     await page.mouse.move(boxBeforeDrag!.x + 40, boxBeforeDrag!.y + 20);
@@ -623,6 +797,24 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     expect(Math.abs((boxAfterEscDrag?.x ?? 0) - (boxBeforeDrag?.x ?? 0))).toBeLessThanOrEqual(2);
     await expect(docNode).toHaveClass(/is-sel/);
 
+    const seHandle = docNode.locator('.vw-handle.is-se');
+    await expect(seHandle).toBeVisible();
+    const boxBeforeResize = await docNode.boundingBox();
+    const seBox = await seHandle.boundingBox();
+    expect(boxBeforeResize).not.toBeNull();
+    expect(seBox).not.toBeNull();
+    await page.mouse.move(seBox!.x + seBox!.width / 2, seBox!.y + seBox!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(seBox!.x + 70, seBox!.y + 50, { steps: 4 });
+    const boxDuringResize = await docNode.boundingBox();
+    expect((boxDuringResize?.width ?? 0) - (boxBeforeResize?.width ?? 0)).toBeGreaterThan(20);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    const boxAfterEscResize = await docNode.boundingBox();
+    expect(Math.abs((boxAfterEscResize?.width ?? 0) - (boxBeforeResize?.width ?? 0))).toBeLessThanOrEqual(2);
+    expect(Math.abs((boxAfterEscResize?.height ?? 0) - (boxBeforeResize?.height ?? 0))).toBeLessThanOrEqual(2);
+    await expect(docNode).toHaveClass(/is-sel/);
+
     // Tier 4 Esc resets active Space pan tool without clearing selection
     await page.locator('.vw-figstage').focus();
     await page.keyboard.down('Space');
@@ -636,7 +828,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(docNode).not.toHaveClass(/is-sel/);
 
-    // Tier 1 Esc closes FloatingEditor (NodeDocumentModal media + text failed-save draft preservation + subtitle + VoiceStudioEditor)
+    // 6. FloatingEditor (media, text zero-clipping & failed-save draft preservation, foreground-exclusive Esc behind plugin overlay, subtitle, voice)
     await docNode.dblclick();
     const floatingEditor = page.locator('.vw-floating-editor[role="dialog"]');
     await expect(floatingEditor).toBeVisible();
@@ -644,11 +836,36 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
     const scriptNode = page.locator('.vw-node', { hasText: '定稿脚本' }).first();
     await expect(scriptNode).toBeVisible();
     await scriptNode.dblclick();
     await expect(floatingEditor).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-text');
+
+    // Verify FloatingEditor close & save buttons remain inside viewport (zero clipping at 320px and desktop)
+    const feBox = await floatingEditor.boundingBox();
+    const closeBtn = floatingEditor.getByRole('button', { name: '关闭编辑器' });
+    const saveBtn = floatingEditor.getByRole('button', { name: '保存更改' });
+    const closeBox = await closeBtn.boundingBox();
+    const saveBox = await saveBtn.boundingBox();
+    expect(feBox).not.toBeNull();
+    expect(closeBox).not.toBeNull();
+    expect(saveBox).not.toBeNull();
+    expect(feBox!.x).toBeGreaterThanOrEqual(-0.5);
+    expect(feBox!.x + feBox!.width).toBeLessThanOrEqual((viewport?.width ?? 1440) + 1);
+    expect(closeBox!.x + closeBox!.width).toBeLessThanOrEqual((viewport?.width ?? 1440) + 1);
+    expect(saveBox!.x + saveBox!.width).toBeLessThanOrEqual((viewport?.width ?? 1440) + 1);
+    await expect(closeBtn).toBeVisible();
+    await expect(saveBtn).toBeVisible();
+
+    // Foreground-exclusive Esc: open plugin overlay above FloatingEditor; 1st Esc closes ONLY plugin, keeps FloatingEditor open
+    await leftRail.getByRole('button', { name: '偏好设置' }).click();
+    const pluginOverlay = page.locator('.plugin-overlay-layer[role="dialog"]');
+    await expect(pluginOverlay).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(pluginOverlay).toHaveCount(0);
+    await expect(floatingEditor).toBeVisible();
 
     // Failed save preserves edited draft and keeps FloatingEditor open with alert
     const docTextarea = floatingEditor.locator('textarea');
@@ -668,7 +885,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
         };
       }
     });
-    await floatingEditor.getByRole('button', { name: '保存更改' }).click();
+    await saveBtn.click();
     await expect(floatingEditor.locator('[role="alert"]')).toContainText('模拟写入校验失败');
     await expect(floatingEditor).toBeVisible();
     await expect(docTextarea).toHaveValue(draftDocText);
@@ -682,7 +899,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
         delete subtleObj.__origDigest;
       }
     });
-    await page.keyboard.press('Escape');
+    await closeBtn.click();
     await expect(floatingEditor).toHaveCount(0);
     await scriptNode.dblclick();
     await expect(floatingEditor).toBeVisible();
@@ -690,14 +907,14 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 
+    await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
     const subNode = page.locator('.vw-node', { hasText: '字幕' }).first();
-    if ((await subNode.count()) > 0) {
-      await subNode.dblclick();
-      await expect(floatingEditor).toBeVisible();
-      await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-subtitle');
-      await page.keyboard.press('Escape');
-      await expect(floatingEditor).toHaveCount(0);
-    }
+    await expect(subNode).toBeVisible();
+    await subNode.dblclick();
+    await expect(floatingEditor).toBeVisible();
+    await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-subtitle');
+    await page.keyboard.press('Escape');
+    await expect(floatingEditor).toHaveCount(0);
 
     const voiceNode = page.locator('.vw-node', { hasText: '旁白配音' }).first();
     await expect(voiceNode).toBeVisible();
@@ -709,7 +926,6 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await voiceEditor.locator('.vw-voice-row').last().getByRole('button', { name: '试听' }).click();
     await expect(floatingEditor.locator('[role="alert"]')).toContainText('尚未合成真实音频文件');
 
-    // Open DarkroomSelect inside VoiceStudioEditor: 1st Esc dismisses ONLY the dropdown; 2nd Esc closes VoiceStudioEditor
     const timbreTrigger = voiceEditor.locator('button.dk-select-btn[aria-haspopup="listbox"]').first();
     await timbreTrigger.click();
     const timbreMenu = voiceEditor.locator('.dk-select-menu[role="listbox"]').first();
@@ -722,18 +938,31 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 
-    // H. DirectorStage: C-P0-05 shortcut isolation, keyboard scrub & trim, muted track contrast, ExportDialog focus lifecycle
+    expect(errors).toEqual([]);
+  });
+
+  test('Video Director timeline 22px clip non-overlapping >=24px trim hitzones, >=3:1 contrast, Esc->pointerup rollback, splitter keyboard height, MonitorViewport IME, and ExportDialog', async ({
+    page,
+  }, testInfo) => {
+    const errors = createErrorCollector(page);
+    await page.goto('/');
+    await expect(page.locator('.titlebar')).toBeVisible();
+    const leftRail = page.locator('.left-rail');
+    await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first().click();
     await page.locator('.titlebar [role="tab"]', { hasText: '导演台' }).click();
+
     const director = page.locator('.vw-director');
     await expect(director).toBeVisible();
     const firstClip = page.locator('.vw-dir-clip').first();
     await expect(firstClip).toBeVisible();
     const clipsCount = await page.locator('.vw-dir-clip').count();
 
-    // Select clip, then open CommandPalette and press Delete/Space/Ctrl+S -> background DirectorStage MUST ignore all of them
+    // 1. Shortcut isolation inside CommandPalette & unrelated TitleBar button
     await firstClip.click();
     await expect(firstClip).toHaveClass(/is-sel/);
     await page.keyboard.press('Control+k');
+    const paletteDialog = page.locator('.cmd-palette[role="dialog"]');
     await expect(paletteDialog).toBeVisible();
     await page.keyboard.press('Delete');
     await page.keyboard.press('Space');
@@ -743,12 +972,11 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await expect(page.locator('.vw-dir-clip')).toHaveCount(clipsCount);
     await expect(page.locator('.vw-dir-tp-primary')).not.toHaveClass(/is-playing/);
 
-    // Focus unrelated TitleBar button and press Delete -> DirectorStage clip MUST NOT be deleted
     await page.locator('.titlebar .tb-lens-pill').focus();
     await page.keyboard.press('Delete');
     await expect(page.locator('.vw-dir-clip')).toHaveCount(clipsCount);
 
-    // Keyboard scrub on MonitorViewport slider
+    // 2. MonitorViewport keyboard scrub + IME frame annotation guard
     const jogSlider = page.locator('.vw-dir-jog[role="slider"]');
     await jogSlider.focus();
     const t0 = Number(await jogSlider.getAttribute('aria-valuenow'));
@@ -761,20 +989,147 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Home');
     expect(Number(await jogSlider.getAttribute('aria-valuenow'))).toBe(0);
 
-    // Keyboard clip nudge & trim handle >= 24px + arrow adjustment
-    await firstClip.focus();
+    await director.getByRole('button', { name: '帧批注' }).click();
+    const pinInput = director.locator('input[placeholder="针对当前画面帧写下批注意见…"]');
+    await expect(pinInput).toBeVisible();
+    await pinInput.fill('画面帧中文批注');
+    await dispatchImeComposingEnter(pinInput);
+    await expect(pinInput).toHaveValue('画面帧中文批注');
+    await expect(pinInput).toBeVisible();
+    await pinInput.press('Enter');
+    await expect(pinInput).toHaveCount(0);
+
+    // 3. Keyboard splitter height adjustment
+    const timelineEl = page.locator('.vw-dir-tl');
+    const heightBeforeStep = (await timelineEl.boundingBox())?.height ?? 0;
+    const growHeightBtn = director.getByRole('button', { name: '增大时间线高度' });
+    const shrinkHeightBtn = director.getByRole('button', { name: '减小时间线高度' });
+    await growHeightBtn.focus();
     await page.keyboard.press('Enter');
-    const trimRight = firstClip.locator('.vw-dir-clip-trim.is-r');
+    const heightAfterGrow = (await timelineEl.boundingBox())?.height ?? 0;
+    expect(heightAfterGrow).toBeGreaterThan(heightBeforeStep);
+    await shrinkHeightBtn.focus();
+    await page.keyboard.press('Enter');
+    const heightAfterShrink = (await timelineEl.boundingBox())?.height ?? 0;
+    expect(heightAfterShrink).toBeLessThan(heightAfterGrow);
+
+    // 4. Short 22px clip: non-overlapping >=24px trim handles & >= 3.0:1 static trim marker contrast
+    await jogSlider.focus();
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight'); // playhead = 2.0s (20px -> clamped 22px at 10px/s)
+    await firstClip.click();
+    await director.getByRole('button', { name: '分割片段' }).click();
+    await expect(page.locator('.vw-dir-clip')).toHaveCount(clipsCount + 1);
+    const zoomRange = director.locator('input[aria-label="时间轴缩放比例"]');
+    await zoomRange.fill('10');
+
+    const shortClip = page.locator('.vw-dir-clip').first();
+    const shortClipBox = await shortClip.boundingBox();
+    expect(shortClipBox).not.toBeNull();
+    expect(shortClipBox!.width).toBeGreaterThanOrEqual(21);
+    expect(shortClipBox!.width).toBeLessThanOrEqual(24);
+    await shortClip.click();
+    const shortLeftTrim = shortClip.locator('.vw-dir-clip-trim.is-l');
+    const shortRightTrim = shortClip.locator('.vw-dir-clip-trim.is-r');
+    const leftTrimBox = await shortLeftTrim.boundingBox();
+    const rightTrimBox = await shortRightTrim.boundingBox();
+    expect(leftTrimBox).not.toBeNull();
+    expect(rightTrimBox).not.toBeNull();
+    expect(leftTrimBox!.width).toBeGreaterThanOrEqual(23.5);
+    expect(leftTrimBox!.height).toBeGreaterThanOrEqual(23.5);
+    expect(rightTrimBox!.width).toBeGreaterThanOrEqual(23.5);
+    expect(rightTrimBox!.height).toBeGreaterThanOrEqual(23.5);
+    expect(leftTrimBox!.x + leftTrimBox!.width).toBeLessThanOrEqual(rightTrimBox!.x + 0.5);
+
+    const trimMarkerContrast = await shortClip.evaluate((clipEl) => {
+      const parseRgba = (cssColor: string): [number, number, number, number] => {
+        const match = cssColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+        if (!match) return [0, 0, 0, 1];
+        return [
+          Number(match[1]),
+          Number(match[2]),
+          Number(match[3]),
+          match[4] !== undefined ? Number(match[4]) : 1,
+        ];
+      };
+      const compositeOver = (
+        fg: [number, number, number, number],
+        bg: [number, number, number, number],
+      ): [number, number, number] => {
+        const a = fg[3];
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+        ];
+      };
+      const luminance = ([r, g, b]: [number, number, number]) => {
+        const toLinear = (c: number) => {
+          const s = c / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+      };
+      const trimEl = clipEl.querySelector('.vw-dir-clip-trim.is-r');
+      const tlEl = clipEl.closest('.vw-dir-tl');
+      if (!trimEl || !tlEl) return 0;
+      const stageBg = parseRgba(getComputedStyle(tlEl).backgroundColor);
+      const clipBg = compositeOver(parseRgba(getComputedStyle(clipEl).backgroundColor), stageBg);
+      const markerFg = compositeOver(parseRgba(getComputedStyle(trimEl, '::after').backgroundColor), [
+        clipBg[0],
+        clipBg[1],
+        clipBg[2],
+        1,
+      ]);
+      const l1 = luminance(markerFg);
+      const l2 = luminance(clipBg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    });
+    expect(trimMarkerContrast).toBeGreaterThanOrEqual(3.0);
+
+    // Restore zoom so normal clip drag & trim handles are comfortably separated
+    await zoomRange.fill('26');
+
+    // 5. Tier 3 Esc -> pointerup rollback on clip drag and trim gesture
+    const targetClip = page.locator('.vw-dir-clip').nth(1);
+    await targetClip.click();
+    await expect(targetClip).toHaveClass(/is-sel/);
+    const clipDragBefore = await targetClip.boundingBox();
+    expect(clipDragBefore).not.toBeNull();
+    await page.mouse.move(clipDragBefore!.x + clipDragBefore!.width / 2, clipDragBefore!.y + clipDragBefore!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(clipDragBefore!.x + clipDragBefore!.width / 2 + 78, clipDragBefore!.y + clipDragBefore!.height / 2, {
+      steps: 4,
+    });
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    const clipDragAfter = await targetClip.boundingBox();
+    expect(Math.abs((clipDragAfter?.x ?? 0) - (clipDragBefore?.x ?? 0))).toBeLessThanOrEqual(2);
+    await expect(targetClip).toHaveClass(/is-sel/);
+
+    const trimRight = targetClip.locator('.vw-dir-clip-trim.is-r');
     const trimBox = await trimRight.boundingBox();
     expect(trimBox?.width ?? 0).toBeGreaterThanOrEqual(23.5);
     expect(trimBox?.height ?? 0).toBeGreaterThanOrEqual(23.5);
-    const durBefore = Number(await trimRight.getAttribute('aria-valuenow'));
+    const durBeforeEscTrim = Number(await trimRight.getAttribute('aria-valuenow'));
+    await page.mouse.move(trimBox!.x + trimBox!.width / 2, trimBox!.y + trimBox!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(trimBox!.x + 60, trimBox!.y + trimBox!.height / 2, { steps: 4 });
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    const durAfterEscTrim = Number(await trimRight.getAttribute('aria-valuenow'));
+    expect(durAfterEscTrim).toBe(durBeforeEscTrim);
+
+    // Keyboard trim arrow adjustment
     await trimRight.focus();
     await page.keyboard.press('ArrowRight');
-    const durAfter = Number(await trimRight.getAttribute('aria-valuenow'));
-    expect(durAfter).toBeGreaterThan(durBefore);
+    const durAfterArrow = Number(await trimRight.getAttribute('aria-valuenow'));
+    expect(durAfterArrow).toBeGreaterThan(durBeforeEscTrim);
 
-    // Muted track contrast: opacity === 1, explicit mute badge visible, zero axe color-contrast violations
+    // 6. Muted track contrast: opacity === 1, explicit mute badge visible, zero axe color-contrast violations
     const muteBtn = page.locator('.vw-dir-th button[title="轨道静音"]').first();
     await muteBtn.click();
     const offTrack = page.locator('.vw-dir-track.is-off').first();
@@ -785,13 +1140,14 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await assertSpaceA11yAndGeometry(page, testInfo, 'director-muted-track');
 
     // Positive control: Delete removes selected clip when DirectorStage is focused
+    const clipCountNow = await page.locator('.vw-dir-clip').count();
     const lastClip = page.locator('.vw-dir-clip').last();
     await lastClip.click();
     await expect(lastClip).toHaveClass(/is-sel/);
     await page.keyboard.press('Delete');
-    await expect(page.locator('.vw-dir-clip')).toHaveCount(clipsCount - 1);
+    await expect(page.locator('.vw-dir-clip')).toHaveCount(clipCountNow - 1);
 
-    // ExportDialog focus-in, strict axe, and Esc focus restore
+    // 7. ExportDialog focus-in, strict axe, and Esc focus restore
     const exportBtn = page.locator('.titlebar button', { hasText: '导出成片' });
     await exportBtn.click();
     const exportSheet = page.locator('aside.vw-right-sheet[role="dialog"]');
@@ -804,13 +1160,6 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics', () => {
     await page.keyboard.press('Escape');
     await expect(exportSheet).toHaveCount(0);
     await expect(exportBtn).toBeFocused();
-
-    // Reduced motion emulation
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    await page.locator('.titlebar .tb-lens-pill').click();
-    await expect(lensPopover).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(lensPopover).toHaveCount(0);
 
     expect(errors).toEqual([]);
   });

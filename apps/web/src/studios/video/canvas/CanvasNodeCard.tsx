@@ -76,6 +76,7 @@ export function CanvasNodeCard({
         onOpenNode();
       }}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter') {
           e.preventDefault();
           onOpenNode();
@@ -107,7 +108,7 @@ export function CanvasNodeCard({
             onResolveStale();
           }}
         >
-          上游已更新 · 确认现版
+          <span className="vw-stale-badge-pill">上游已更新 · 确认现版</span>
         </button>
       )}
 

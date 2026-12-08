@@ -6,7 +6,7 @@
   display: flex;
   flex-direction: column;
   background: var(--vw-stage);
-  overflow: hidden;
+  overflow: clip;
   user-select: none;
 }
 
@@ -14,7 +14,7 @@
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .vw-dir-monitor-col {
@@ -23,7 +23,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .vw-dir-vhead {
@@ -344,7 +344,7 @@
   top: 0;
   z-index: 4;
   height: 30px;
-  padding-left: 12px;
+  padding-left: 16px;
   background: var(--vw-panel);
   border-bottom: 1px solid var(--vw-line-1);
   cursor: ew-resize;
@@ -421,6 +421,7 @@
   position: absolute;
   top: 4px;
   height: 36px;
+  z-index: 1;
   border-radius: var(--vw-r-sm);
   background: var(--vw-card);
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -451,7 +452,7 @@
 
 .vw-dir-clip.is-sel {
   border: 1.5px solid var(--vw-sel);
-  z-index: 3;
+  z-index: 6;
 }
 
 .vw-dir-clip.is-voice,
@@ -480,7 +481,7 @@
   bottom: 6px;
   width: 3px;
   border-radius: 2px;
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--muted);
   pointer-events: none;
 }
 .vw-dir-clip-trim:hover::after,
@@ -489,17 +490,17 @@
 }
 
 .vw-dir-clip-trim.is-l {
-  left: -10px;
+  left: -16px;
 }
 .vw-dir-clip-trim.is-l::after {
-  left: 10px;
+  left: 16px;
 }
 
 .vw-dir-clip-trim.is-r {
-  right: -10px;
+  right: -16px;
 }
 .vw-dir-clip-trim.is-r::after {
-  right: 10px;
+  right: 16px;
 }
 
 .vw-dir-ph {
@@ -557,6 +558,13 @@
   .vw-cue-hint {
     display: none;
   }
+  .vw-dir-stage {
+    min-height: 96px;
+    padding: 6px;
+  }
+  .vw-dir-tl {
+    min-height: 112px;
+  }
   .vw-dir-tlbar {
     height: auto;
     min-height: 32px;
@@ -565,6 +573,11 @@
   }
   .vw-dir-heads {
     width: 124px;
+  }
+}
+@media (max-width: 420px) {
+  .vw-dir-heads {
+    width: 108px;
   }
 }
 

@@ -367,19 +367,24 @@ export function Composer({
     };
   }, [exitingPopover, openPopover, reducedMotion]);
 
+  const portalModalObscured = Boolean(
+    wb?.paletteOpen || wb?.pendingDrawerOpen || wb?.hasPortalModalInert,
+  );
+  const popoverInert = isClosingPopover || portalModalObscured;
+
   const setPopoverRef = useCallback(
     (node: HTMLDivElement | null) => {
       popoverRef.current = node;
       if (node) {
-        syncInertState(node, isClosingPopover);
+        syncInertState(node, popoverInert);
       }
     },
-    [isClosingPopover],
+    [popoverInert],
   );
 
   useLayoutEffect(() => {
-    syncInertState(popoverRef.current, isClosingPopover);
-  }, [isClosingPopover, renderedPopover]);
+    syncInertState(popoverRef.current, popoverInert);
+  }, [popoverInert, renderedPopover]);
 
   const closePopoverScoped = useCallback(
     (closingId: QuickPopoverId) => {
@@ -404,6 +409,7 @@ export function Composer({
       return true;
     },
     'composer-popover',
+    popoverRef,
   );
 
   useEffect(() => {
@@ -1315,7 +1321,7 @@ export function Composer({
             placeholder="添加到下一步待办…"
             onChange={(e) => setQueueDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 submitQueue();
               }
@@ -1340,7 +1346,7 @@ export function Composer({
         aria-label={placeholder}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             void submit();
           }

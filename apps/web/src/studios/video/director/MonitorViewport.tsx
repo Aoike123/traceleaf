@@ -13,6 +13,7 @@ import {
   type MutableRefObject,
   type PointerEvent,
 } from 'react';
+import { isImeComposingEvent } from '../../../app/contexts/shellLayoutState.ts';
 import type {
   CanvasComment,
   CompositionDocument,
@@ -354,6 +355,7 @@ export function MonitorViewport({
   const suppressStageClickRef = useRef(false);
   const [pinDraft, setPinDraft] = useState('');
   const [showPinComposer, setShowPinComposer] = useState(false);
+  const pinComposingRef = useRef(false);
 
   useEffect(() => {
     const trackEl = jogTrackRef.current;
@@ -903,8 +905,15 @@ export function MonitorViewport({
             style={{ flex: 1, height: 24, fontSize: 12 }}
             value={pinDraft}
             placeholder="针对当前画面帧写下批注意见…"
+            onCompositionStart={() => {
+              pinComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              pinComposingRef.current = false;
+            }}
             onChange={(e) => setPinDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeComposingEvent(e, pinComposingRef.current)) return;
               if (e.key === 'Enter' && pinDraft.trim()) {
                 onAddFrameComment(t, pinDraft);
                 setPinDraft('');

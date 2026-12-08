@@ -116,6 +116,7 @@ export function InfiniteCanvas({
       return true;
     },
     'canvas-context-menu',
+    stageRef,
   );
   useEscapeLayer(
     2,
@@ -125,6 +126,7 @@ export function InfiniteCanvas({
       return true;
     },
     'canvas-edge-menu',
+    stageRef,
   );
   useEscapeLayer(
     2,
@@ -134,6 +136,7 @@ export function InfiniteCanvas({
       return true;
     },
     'canvas-comment-composer',
+    stageRef,
   );
   useEscapeLayer(
     2,
@@ -143,6 +146,7 @@ export function InfiniteCanvas({
       return true;
     },
     'canvas-comment-popover',
+    stageRef,
   );
   useEscapeLayer(
     3,
@@ -152,6 +156,7 @@ export function InfiniteCanvas({
       return true;
     },
     'canvas-link-mode',
+    stageRef,
   );
 
   useEffect(() => {
@@ -229,6 +234,7 @@ export function InfiniteCanvas({
       return true;
     },
     'canvas-gesture',
+    stageRef,
   );
 
   useEscapeLayer(
@@ -239,6 +245,7 @@ export function InfiniteCanvas({
       return true;
     },
     'canvas-tool',
+    stageRef,
   );
 
   const collapsedGroupHiddenIds = useMemo(() => {
@@ -264,7 +271,10 @@ export function InfiniteCanvas({
       ref={stageRef}
       tabIndex={-1}
       className={`vw-figstage${gridClass}${lodClass}${gestures.spaceDown || gestures.activeTool === 'pan' ? ' is-panning' : ''}${gestures.draftLink || pendingLinkFromId ? ' is-linking' : ''}${gestures.dropActive ? ' is-drop' : ''}`}
-      style={{ '--k': vp.k } as CSSProperties}
+      style={{
+        '--k': vp.k,
+        '--inv-zoom': 1 / Math.max(0.25, vp.k),
+      } as CSSProperties}
       onKeyDown={gestures.handleStageKeyDown}
       onKeyUp={gestures.handleStageKeyUp}
       onBlur={gestures.handleStageBlur}

@@ -52,6 +52,7 @@ export function CenterStageRouter() {
       return true;
     },
     'plugin-overlay',
+    overlayRef,
   );
 
   useLayoutEffect(() => {

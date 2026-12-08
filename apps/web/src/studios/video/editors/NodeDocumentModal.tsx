@@ -289,7 +289,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
                 border: '1px solid var(--vw-line)',
                 background: 'var(--vw-card)',
                 display: 'grid',
-                gridTemplateColumns: '130px 130px 1fr auto',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 104px), 1fr))',
                 gap: 8,
                 alignItems: 'center',
               }}

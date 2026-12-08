@@ -17,6 +17,7 @@ import { CommandPalette } from './shell/CommandPalette.tsx';
 import { LeftRail } from './shell/LeftRail.tsx';
 import { PendingAttentionDrawer } from './shell/PendingAttentionDrawer.tsx';
 import { syncInertState } from './shell/popoverFocus.ts';
+import { DARKROOM_PORTAL_ROOT_ID } from './shell/shellTelemetryHelpers.ts';
 import { TitleBar } from './shell/TitleBar.tsx';
 import { AgyLensTitleCapsule, OverviewTitleTrigger } from './shell/TitleBarPopovers.tsx';
 
@@ -46,11 +47,16 @@ function WorkbenchShell() {
   const hasRightSlot = Boolean(slots.rightSlot) && !wb.activeOverlay;
   const showRightColumn = hasRightSlot && !wb.rightCollapsed;
   const shellRootRef = useRef<HTMLDivElement | null>(null);
-  const modalBlocking = Boolean(wb.paletteOpen || wb.pendingDrawerOpen);
+  const overlayRootRef = useRef<HTMLDivElement | null>(null);
+  const modalBlocking = Boolean(
+    wb.paletteOpen || wb.pendingDrawerOpen || wb.hasPortalModalInert,
+  );
+  const portalRootBlocked = Boolean(wb.paletteOpen);
 
   useLayoutEffect(() => {
     syncInertState(shellRootRef.current, modalBlocking);
-  }, [modalBlocking]);
+    syncInertState(overlayRootRef.current, portalRootBlocked);
+  }, [modalBlocking, portalRootBlocked]);
 
   return (
     <div className="app-frame">
@@ -121,6 +127,12 @@ function WorkbenchShell() {
         </div>
       </div>
 
+      <div
+        id={DARKROOM_PORTAL_ROOT_ID}
+        ref={overlayRootRef}
+        className="vw-overlay-root"
+        aria-hidden={portalRootBlocked || undefined}
+      />
       <CommandPalette />
       <PendingAttentionDrawer />
 

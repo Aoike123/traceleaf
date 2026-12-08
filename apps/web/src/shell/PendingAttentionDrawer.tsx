@@ -1,4 +1,11 @@
-import { useMemo, useState } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import {
@@ -19,6 +26,10 @@ export function PendingAttentionDrawer() {
     Record<string, { message: string; decision: string; payload?: Record<string, unknown> }>
   >({});
 
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
   useEscapeLayer(
     2,
     nav.pendingDrawerOpen,
@@ -27,7 +38,73 @@ export function PendingAttentionDrawer() {
       return true;
     },
     'pending-drawer',
+    drawerRef,
   );
+
+  useLayoutEffect(() => {
+    if (nav.pendingDrawerOpen && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      openerRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const container = drawerRef.current;
+      if (container) {
+        const firstFocusable = container.querySelector<HTMLElement>(
+          'button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        (firstFocusable ?? container).focus({ preventScroll: true });
+      }
+    }
+  }, [nav.pendingDrawerOpen]);
+
+  // Runs after App.tsx's useLayoutEffect clears `inert` on `.app-shell-root`.
+  useEffect(() => {
+    if (!nav.pendingDrawerOpen && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const target = openerRef.current;
+      openerRef.current = null;
+      if (nav.paletteOpen) return;
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      const ownedByDrawer =
+        active === null ||
+        active.tagName === 'BODY' ||
+        active.tagName === 'HTML' ||
+        Boolean(drawerRef.current?.contains(active));
+      if (ownedByDrawer && target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }, [nav.paletteOpen, nav.pendingDrawerOpen]);
+
+  const handleDrawerKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (e.key !== 'Tab') return;
+    const container = drawerRef.current;
+    if (!container) return;
+    const focusables = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => {
+      const style = window.getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    });
+    if (focusables.length === 0) {
+      e.preventDefault();
+      container.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || active === container || !container.contains(active)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !container.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
 
   const pendingCards = useMemo(
     () =>
@@ -137,10 +214,13 @@ export function PendingAttentionDrawer() {
       }}
     >
       <aside
+        ref={drawerRef}
         className="pending-drawer"
         role="dialog"
         aria-modal="true"
         aria-label="待审批与核实队列"
+        tabIndex={-1}
+        onKeyDown={handleDrawerKeyDown}
       >
         <header className="pending-drawer-head">
           <div>

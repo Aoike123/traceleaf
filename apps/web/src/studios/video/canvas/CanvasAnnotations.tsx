@@ -1,7 +1,8 @@
 /**
  * Canvas Comment / Review Annotation Pins + Threaded Popover Replies.
  */
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { isImeComposingEvent } from '../../../app/contexts/shellLayoutState.ts';
 import type { CanvasComment, CanvasNode } from '../../../contracts/video-studio.ts';
 import { PortalPopover } from '../components/OverlayPortal.tsx';
 
@@ -27,6 +28,7 @@ export function CanvasAnnotations({
   onToggleResolve,
 }: CanvasAnnotationsProps) {
   const [replyDraft, setReplyDraft] = useState('');
+  const replyComposingRef = useRef(false);
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const staggerStep = 26 / Math.max(0.25, viewportK);
   const perNodeCount = new Map<string, number>();
@@ -59,9 +61,15 @@ export function CanvasAnnotations({
             style={{ left: x, top: y }}
             title={cm.text}
             aria-label={`审片批注 ${index + 1}：${cm.resolved ? '已解决' : '待处理'}`}
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
-              onSelectComment(isSel ? null : cm.id, { x: e.clientX + 12, y: e.clientY + 12 });
+              const rect = e.currentTarget.getBoundingClientRect();
+              const anchor =
+                e.clientX === 0 && e.clientY === 0
+                  ? { x: rect.left + rect.width / 2, y: rect.bottom + 4 }
+                  : { x: e.clientX + 12, y: e.clientY + 12 };
+              onSelectComment(isSel ? null : cm.id, anchor);
             }}
           >
             <span className="vw-pin-dot">{index + 1}</span>
@@ -116,8 +124,15 @@ export function CanvasAnnotations({
                 style={{ flex: 1, height: 26, fontSize: 12 }}
                 value={replyDraft}
                 placeholder="补充批注回复…"
+                onCompositionStart={() => {
+                  replyComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  replyComposingRef.current = false;
+                }}
                 onChange={(e) => setReplyDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposingEvent(e, replyComposingRef.current)) return;
                   if (e.key === 'Enter' && replyDraft.trim()) {
                     onReply(activeComment.id, replyDraft);
                     setReplyDraft('');

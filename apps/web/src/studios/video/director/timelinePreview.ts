@@ -1,4 +1,4 @@
-export const RULER_LEAD_IN = 12;
+export const RULER_LEAD_IN = 16;
 export const TIMELINE_MIN_HEIGHT_PX = 150;
 export const TIMELINE_MAX_HEIGHT_PX = 640;
 

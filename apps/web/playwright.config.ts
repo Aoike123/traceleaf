@@ -30,5 +30,9 @@ export default defineConfig({
       name: 'mobile-390',
       use: { viewport: { width: 390, height: 844 } },
     },
+    {
+      name: 'narrow-320',
+      use: { viewport: { width: 320, height: 720 } },
+    },
   ],
 });

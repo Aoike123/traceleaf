@@ -5,6 +5,7 @@
  * - `credential_bound` badge & fixed `.vw-context-menu-item` classes
  */
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -14,6 +15,10 @@ import {
   type MouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../app/contexts/ShellNavigationContext.tsx';
 import type {
   CliDriverPreset,
   DriverDescriptor,
@@ -32,6 +37,7 @@ import {
 import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
 import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
 import { PlusIcon } from '../../shell/Icons.tsx';
+import { restoreFocusIfScoped, syncInertState } from '../../shell/popoverFocus.ts';
 import {
   clampContextMenuPosition,
   getOrCreateDarkroomPortalRoot,
@@ -101,12 +107,53 @@ export function EnginesStage({
   const tabId = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const ctxOpenerRef = useRef<HTMLElement | null>(null);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+  const ctxMenuInert = Boolean(
+    wb?.paletteOpen || wb?.pendingDrawerOpen || wb?.hasPortalModalInert,
+  );
+
+  const closeCtxMenuScoped = useCallback(() => {
+    restoreFocusIfScoped({
+      trigger: ctxOpenerRef.current,
+      popover: ctxMenuRef.current,
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+      competingUiOpen: Boolean(wb?.paletteOpen || wb?.pendingDrawerOpen),
+    });
+    ctxOpenerRef.current = null;
+    setCtxMenu(null);
+  }, [wb?.paletteOpen, wb?.pendingDrawerOpen]);
+
+  useEscapeLayer(
+    2,
+    Boolean(ctxMenu),
+    () => {
+      closeCtxMenuScoped();
+      return true;
+    },
+    'engines-context-menu',
+    ctxMenuRef,
+  );
+
+  useLayoutEffect(() => {
+    syncInertState(ctxMenuRef.current, ctxMenuInert);
+  }, [ctxMenu, ctxMenuInert]);
 
   useEffect(() => {
     if (!ctxMenu) return;
+    const raf = requestAnimationFrame(() => {
+      const firstItem = ctxMenuRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])',
+      );
+      firstItem?.focus({ preventScroll: true });
+    });
     const close = () => setCtxMenu(null);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCtxMenu(null);
+      if (!hasShellNav && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeCtxMenuScoped();
+      }
     };
     const onResize = () => {
       setCtxMenu((prev) => {
@@ -128,11 +175,12 @@ export function EnginesStage({
     window.addEventListener('keydown', onKey);
     window.addEventListener('resize', onResize);
     return () => {
+      cancelAnimationFrame(raf);
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('resize', onResize);
     };
-  }, [ctxMenu]);
+  }, [closeCtxMenuScoped, ctxMenu, hasShellNav]);
 
   useLayoutEffect(() => {
     if (!ctxMenu || !ctxMenuRef.current || typeof window === 'undefined') return;
@@ -248,6 +296,10 @@ export function EnginesStage({
 
   const handleContextMenu = (ep: PoolEndpoint, event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
+    ctxOpenerRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : (event.currentTarget as HTMLElement);
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
     const clamped = clampContextMenuPosition({
@@ -489,8 +541,29 @@ export function EnginesStage({
               ref={ctxMenuRef}
               className="vw-context-menu"
               role="menu"
+              aria-hidden={ctxMenuInert ? true : undefined}
               style={{ left: ctxMenu.x, top: ctxMenu.y }}
               onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                const items = Array.from(
+                  ctxMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ?? [],
+                );
+                if (items.length === 0) return;
+                const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  items[(idx + 1) % items.length]?.focus();
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  items[(idx - 1 + items.length) % items.length]?.focus();
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  items[0]?.focus();
+                } else if (e.key === 'End') {
+                  e.preventDefault();
+                  items[items.length - 1]?.focus();
+                }
+              }}
             >
               <button
                 type="button"

@@ -131,20 +131,28 @@ export function CanvasEdges({
       </svg>
 
       {edges.map((edge) => {
-        if (!edge.note) return null;
         const from = nodeMap.get(edge.from);
         const to = nodeMap.get(edge.to);
         if (!from || !to) return null;
         const { midX, midY } = edgePathPoints(from, to);
+        const kindLabel = EDGE_KIND_LABELS[edge.kind];
+        const edgeAriaLabel = `${kindLabel}${edge.note ? ` ${edge.note}` : ''} · 连线：${from.label} → ${to.label}`;
         return (
           <button
-            key={`${edge.id}-note`}
+            key={`${edge.id}-control`}
             type="button"
-            className="vw-edge-note"
+            className={`vw-edge-note${edge.note ? '' : ' is-unannotated'}${edge.id === selectedEdgeId ? ' is-sel' : ''}`}
+            aria-label={edgeAriaLabel}
             style={{ left: midX, top: midY }}
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
-              onSelectEdge(edge, { x: e.clientX, y: e.clientY });
+              const rect = e.currentTarget.getBoundingClientRect();
+              const anchor =
+                e.clientX === 0 && e.clientY === 0
+                  ? { x: rect.left + rect.width / 2, y: rect.bottom + 4 }
+                  : { x: e.clientX, y: e.clientY };
+              onSelectEdge(edge, anchor);
             }}
           >
             <span
@@ -155,12 +163,12 @@ export function CanvasEdges({
                     : edge.kind === 'reference'
                       ? 'var(--vw-ok-soft)'
                       : 'var(--vw-text-3)',
-                marginRight: 4,
+                marginRight: edge.note ? 4 : 0,
               }}
             >
-              {EDGE_KIND_LABELS[edge.kind]}
+              {kindLabel}
             </span>
-            {edge.note}
+            {edge.note ? ` ${edge.note}` : ''}
           </button>
         );
       })}

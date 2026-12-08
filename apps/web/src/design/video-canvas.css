@@ -137,6 +137,7 @@
 /* ---------- 2. Base Studio Frame & Topbar (40px) & Cue Strip (26px) ---------- */
 .vw-root {
   position: relative;
+  z-index: 1;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -194,9 +195,11 @@
 
 /* 26px Optical Cue Strip */
 .vw-cue-strip {
+  position: relative;
+  z-index: 2;
   flex: none;
   min-height: 28px;
-  padding: 2px 12px;
+  padding: 4px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -207,6 +210,10 @@
   font-size: var(--vw-fs-4);
   line-height: var(--vw-lh-4);
   color: var(--vw-text-3);
+}
+
+.vw-cue-strip button {
+  min-height: 24px;
 }
 
 .vw-cue-left {
@@ -487,7 +494,8 @@
   min-height: 0;
   display: flex;
   position: relative;
-  overflow: hidden;
+  z-index: 1;
+  overflow: clip;
 }
 
 .vw-drawer-left {
@@ -673,7 +681,7 @@
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   touch-action: none;
   user-select: none;
   background-color: var(--vw-stage);
@@ -809,8 +817,8 @@
 .vw-edge-note {
   position: absolute;
   transform: translate(-50%, -50%);
-  min-width: 28px;
-  min-height: 28px;
+  min-width: max(24px, calc(24px * var(--inv-zoom, 1)));
+  min-height: max(24px, calc(24px * var(--inv-zoom, 1)));
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -824,6 +832,13 @@
   z-index: 3;
   cursor: pointer;
 }
+.vw-edge-note.is-unannotated {
+  padding: 2px 6px;
+}
+.vw-edge-note.is-sel {
+  border-color: var(--vw-sel);
+  color: var(--vw-sel-2);
+}
 
 /* Canvas Specimen Cards (Flat-by-default, closed 1px hairline, 1.5px concentric tungsten reticle) */
 .vw-node {
@@ -831,7 +846,7 @@
   z-index: 3;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: visible;
   border-radius: var(--vw-r-lg);
   border: 1px solid var(--vw-line);
   background: var(--vw-card-grad);
@@ -902,6 +917,7 @@
   align-items: center;
   justify-content: center;
   background: var(--vw-monitor);
+  border-radius: calc(var(--vw-r-lg) - 1px) calc(var(--vw-r-lg) - 1px) 0 0;
   overflow: hidden;
 }
 
@@ -937,6 +953,7 @@
   gap: 6px;
   background: rgba(10, 11, 14, 0.86);
   border-top: 1px solid var(--vw-line-1);
+  border-radius: 0 0 calc(var(--vw-r-lg) - 1px) calc(var(--vw-r-lg) - 1px);
   font-size: var(--vw-fs-4);
   color: var(--vw-text-3);
 }
@@ -1050,8 +1067,8 @@
 
 .vw-pin {
   position: absolute;
-  width: calc(26px / var(--k, 1));
-  height: calc(26px / var(--k, 1));
+  width: max(24px, calc(26px * var(--inv-zoom, 1)));
+  height: max(24px, calc(26px * var(--inv-zoom, 1)));
   min-width: 24px;
   min-height: 24px;
   transform: translate(-50%, -50%);
@@ -1078,6 +1095,7 @@
   justify-content: center;
   font-size: var(--vw-fs-4);
   font-weight: var(--vw-fw-bold);
+  pointer-events: none;
 }
 
 .vw-pin.is-done .vw-pin-dot {
@@ -1176,7 +1194,10 @@
   bottom: 14px;
   transform: translateX(-50%);
   z-index: var(--vw-z-canvas-ui);
+  max-width: calc(100% - 16px);
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 4px;
   padding: 4px;
@@ -1214,8 +1235,19 @@
 .vw-stale-badge {
   position: absolute;
   right: 8px;
-  bottom: 32px;
+  bottom: 28px;
   z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: max(24px, calc(26px * var(--inv-zoom, 1)));
+  min-height: max(24px, calc(26px * var(--inv-zoom, 1)));
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.vw-stale-badge-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1227,7 +1259,8 @@
   color: var(--vw-sel-2);
   font-size: var(--vw-fs-4);
   font-weight: var(--vw-fw-strong);
-  cursor: pointer;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .vw-toast {
@@ -1281,6 +1314,18 @@
   }
   .vw-toast {
     transform: translateX(-50%);
+  }
+}
+
+@media (max-width: 480px) {
+  .vw-cue-strip {
+    padding: 4px 8px;
+  }
+  .vw-cue-left {
+    gap: 5px;
+  }
+  .vw-cue-lock {
+    max-width: 104px;
   }
 }
 

@@ -12,8 +12,20 @@ import {
   useState,
   type Dispatch,
   type ReactNode,
+  type RefObject,
   type SetStateAction,
 } from 'react';
+import {
+  applyLeftCompactChange,
+  applyRightCollapsedChange,
+  applyVideoDrawerChange,
+  applyViewportBreakpoints,
+  createInitialResponsiveLayoutState,
+  isImeComposingEvent,
+  resolveEffectiveLayout,
+  toggleFocusModeState,
+  type ResponsiveLayoutState,
+} from './shellLayoutState.ts';
 import type {
   CliBackend,
   ExecutionBaseline,
@@ -60,6 +72,7 @@ const ESCAPE_LAYER_RANKS: Record<string, number> = {
   'portal-dialog': 80,
   'export-dialog': 78,
   'asset-card-menu': 72,
+  'engines-context-menu': 72,
   'canvas-context-menu': 72,
   'timeline-menu': 72,
   'diff-menu': 72,
@@ -76,17 +89,23 @@ const ESCAPE_LAYER_RANKS: Record<string, number> = {
   'plugin-overlay': 10,
   'canvas-link-mode': 40,
   'canvas-gesture': 35,
+  'timeline-gesture': 35,
   'inline-rename': 30,
   'group-rename': 30,
   'canvas-tool': 20,
   'video-selection': 10,
 };
 
+export type EscapeScopeTarget =
+  | RefObject<Element | null>
+  | (() => Element | null);
+
 interface EscapeEntry {
   id: number;
   tier: EscapeTier;
   rank: number;
   layerId?: string;
+  scopeTarget?: EscapeScopeTarget;
   handler: EscapeHandler;
 }
 
@@ -118,7 +137,10 @@ export interface ShellNavigationContextValue {
     tier: EscapeTier,
     handler: EscapeHandler,
     layerId?: string,
+    scopeTarget?: EscapeScopeTarget,
   ) => () => void;
+  registerModalInert: () => () => void;
+  hasPortalModalInert: boolean;
   videoAutoCompact: boolean;
   setVideoAutoCompact: (next: boolean | ((prev: boolean) => boolean)) => void;
   paletteOpen: boolean;
@@ -175,7 +197,10 @@ const ShellNavigationContext = createContext<ShellNavigationContextValue | null>
 
 export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [lang, setLang] = useLocalPreference<Locale>('lang', 'zh');
-  const [rightCollapsed, setRightCollapsed] = useLocalPreference<boolean>('rightCollapsed', false);
+  const [prefRightCollapsed, setPrefRightCollapsed] = useLocalPreference<boolean>(
+    'rightCollapsed',
+    false,
+  );
   const [videoAutoCompact, setVideoAutoCompact] = useLocalPreference<boolean>(
     'videoAutoCompact',
     false,
@@ -188,15 +213,68 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [space, setSpace] = useState<SpaceId>(DEFAULT_SPACE);
   const [rtab, setRtab] = useState<RightTabId>(DEFAULT_RIGHT_TAB);
   const [videoRightMode, setVideoRightMode] = useState<'creation' | 'telemetry'>('creation');
-  const [leftCompact, setLeftCompact] = useState(() =>
-    typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches,
+  const [layoutState, setLayoutState] = useState<ResponsiveLayoutState>(() => {
+    const narrow =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 1040px)').matches;
+    const mobile =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 768px)').matches;
+    return createInitialResponsiveLayoutState(narrow, mobile);
+  });
+  const effectiveLayout = useMemo(
+    () => resolveEffectiveLayout(layoutState, prefRightCollapsed),
+    [layoutState, prefRightCollapsed],
   );
-  const [videoDrawerCollapsed, setVideoDrawerCollapsed] = useState(() =>
-    typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches,
+  const leftCompact = effectiveLayout.leftCompact;
+  const rightCollapsed = effectiveLayout.rightCollapsed;
+  const videoDrawerCollapsed = effectiveLayout.videoDrawerCollapsed;
+  const isFocusMode = layoutState.isFocusMode;
+  const layoutStateRef = useRef(layoutState);
+  layoutStateRef.current = layoutState;
+  const prefRightCollapsedRef = useRef(prefRightCollapsed);
+  prefRightCollapsedRef.current = prefRightCollapsed;
+
+  const setLeftCompact = useCallback<Dispatch<SetStateAction<boolean>>>((next) => {
+    setLayoutState((prev) =>
+      applyLeftCompactChange(prev, prefRightCollapsedRef.current, next),
+    );
+  }, []);
+
+  const setVideoDrawerCollapsed = useCallback<Dispatch<SetStateAction<boolean>>>((next) => {
+    setLayoutState((prev) =>
+      applyVideoDrawerChange(prev, prefRightCollapsedRef.current, next),
+    );
+  }, []);
+
+  const setRightCollapsed = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const outcome = applyRightCollapsedChange(
+        layoutStateRef.current,
+        prefRightCollapsedRef.current,
+        next,
+      );
+      layoutStateRef.current = outcome.state;
+      setLayoutState(outcome.state);
+      if (outcome.persistPrefRightCollapsed !== null) {
+        prefRightCollapsedRef.current = outcome.persistPrefRightCollapsed;
+        setPrefRightCollapsed(outcome.persistPrefRightCollapsed);
+      }
+    },
+    [setPrefRightCollapsed],
   );
-  const [isFocusMode, setIsFocusMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pendingDrawerOpen, setPendingDrawerOpen] = useState(false);
+  const [modalInertCount, setModalInertCount] = useState(0);
+  const registerModalInert = useCallback(() => {
+    setModalInertCount((c) => c + 1);
+    return () => {
+      setModalInertCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
+  const hasPortalModalInert = modalInertCount > 0;
   const [lastStudio, setLastStudio] = useState<StudioId>('code');
   const [activeOverlay, setActiveOverlay] = useState<PluginOverlayId | null>(null);
   const [deepLinkTarget, setDeepLinkTarget] = useState<DeepLinkTarget | null>(null);
@@ -335,13 +413,12 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     const narrowMql = window.matchMedia('(max-width: 1040px)');
     const mobileMql = window.matchMedia('(max-width: 768px)');
     const applyYield = () => {
-      if (narrowMql.matches) {
-        setRightCollapsed(true);
-        setVideoDrawerCollapsed(true);
-      }
-      if (mobileMql.matches) {
-        setLeftCompact(true);
-      }
+      setLayoutState((prev) =>
+        applyViewportBreakpoints(prev, {
+          narrowViewport: narrowMql.matches,
+          mobileViewport: mobileMql.matches,
+        }),
+      );
     };
     applyYield();
     narrowMql.addEventListener('change', applyYield);
@@ -350,41 +427,36 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       narrowMql.removeEventListener('change', applyYield);
       mobileMql.removeEventListener('change', applyYield);
     };
-  }, [setRightCollapsed]);
+  }, []);
 
   const prevSpaceRef = useRef<SpaceId>(DEFAULT_SPACE);
   const leftBeforeVideoRef = useRef<boolean | null>(null);
-  const isFocusModeRef = useRef(false);
-  isFocusModeRef.current = isFocusMode;
-  const focusSnapshotRef = useRef<{
-    leftCompact: boolean;
-    rightCollapsed: boolean;
-    videoDrawerCollapsed: boolean;
-  } | null>(null);
-  const latestLayoutRef = useRef({
-    space: DEFAULT_SPACE as SpaceId,
-    leftCompact: false,
-    rightCollapsed: false,
-    videoDrawerCollapsed: false,
-  });
-  latestLayoutRef.current = {
-    space,
-    leftCompact,
-    rightCollapsed,
-    videoDrawerCollapsed,
-  };
+  const paletteOpenRef = useRef(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
+  const pendingDrawerOpenRef = useRef(pendingDrawerOpen);
+  pendingDrawerOpenRef.current = pendingDrawerOpen;
+  const activeOverlayRef = useRef(activeOverlay);
+  activeOverlayRef.current = activeOverlay;
 
   const escapeEntriesRef = useRef<EscapeEntry[]>([]);
   const nextEscapeIdRef = useRef(1);
 
   const registerEscapeLayer = useCallback(
-    (tier: EscapeTier, handler: EscapeHandler, layerId?: string) => {
+    (
+      tier: EscapeTier,
+      handler: EscapeHandler,
+      layerId?: string,
+      scopeTarget?: EscapeScopeTarget,
+    ) => {
       const id = nextEscapeIdRef.current++;
       const rank = layerId ? (ESCAPE_LAYER_RANKS[layerId] ?? 50) : 50;
       const filtered = layerId
         ? escapeEntriesRef.current.filter((entry) => entry.layerId !== layerId)
         : escapeEntriesRef.current;
-      escapeEntriesRef.current = [...filtered, { id, tier, rank, layerId, handler }];
+      escapeEntriesRef.current = [
+        ...filtered,
+        { id, tier, rank, layerId, scopeTarget, handler },
+      ];
       return () => {
         escapeEntriesRef.current = escapeEntriesRef.current.filter((entry) => entry.id !== id);
       };
@@ -393,29 +465,12 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   );
 
   const toggleFocusMode = useCallback(() => {
-    const cur = latestLayoutRef.current;
-    if (!isFocusModeRef.current) {
-      focusSnapshotRef.current = {
-        leftCompact: cur.leftCompact,
-        rightCollapsed: cur.rightCollapsed,
-        videoDrawerCollapsed: cur.videoDrawerCollapsed,
-      };
-      isFocusModeRef.current = true;
-      setIsFocusMode(true);
-      setLeftCompact(true);
-      setRightCollapsed(true);
-      setVideoDrawerCollapsed(true);
-      return;
-    }
-
-    const snap = focusSnapshotRef.current;
-    focusSnapshotRef.current = null;
-    isFocusModeRef.current = false;
-    setIsFocusMode(false);
-    setLeftCompact(snap?.leftCompact ?? false);
-    setRightCollapsed(snap?.rightCollapsed ?? false);
-    setVideoDrawerCollapsed(snap?.videoDrawerCollapsed ?? false);
-  }, [setRightCollapsed]);
+    setLayoutState((prev) => {
+      const next = toggleFocusModeState(prev);
+      layoutStateRef.current = next;
+      return next;
+    });
+  }, []);
 
   const selectSpace = useCallback(
     (next: SpaceId) => {
@@ -433,11 +488,12 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       }
       if (videoAutoCompact) {
         if (next === 'video' && prev !== 'video') {
-          leftBeforeVideoRef.current = leftCompact;
-          setLeftCompact(true);
+          leftBeforeVideoRef.current = layoutStateRef.current.desktopLeftCompact;
+          setLayoutState((s) => ({ ...s, desktopLeftCompact: true }));
         } else if (next !== 'video' && prev === 'video' && leftBeforeVideoRef.current !== null) {
-          setLeftCompact(leftBeforeVideoRef.current);
+          const restore = leftBeforeVideoRef.current;
           leftBeforeVideoRef.current = null;
+          setLayoutState((s) => ({ ...s, desktopLeftCompact: restore }));
         }
       }
       if (next === 'video') {
@@ -447,7 +503,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
         setRtab((p) => (p === 'assistant' || p === 'inspector' ? 'overview' : p));
       }
     },
-    [leftCompact, videoAutoCompact],
+    [videoAutoCompact],
   );
 
   const openRightTab = useCallback(
@@ -475,10 +531,114 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
 
   /* Global keyboard shortcuts: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+\, Shift+\, 5-tier Esc stack */
   useEffect(() => {
+    const resolveScopeEl = (entry: EscapeEntry): Element | null => {
+      if (!entry.scopeTarget) return null;
+      if (typeof entry.scopeTarget === 'function') return entry.scopeTarget();
+      return entry.scopeTarget.current ?? null;
+    };
+
+    const isEntryForegroundEligible = (entry: EscapeEntry): boolean => {
+      const scopeEl = resolveScopeEl(entry);
+      if (scopeEl && scopeEl.closest('[inert], [aria-hidden="true"]')) {
+        return false;
+      }
+
+      const paletteActive =
+        paletteOpenRef.current || Boolean(document.querySelector('.cmd-palette-backdrop'));
+      if (paletteActive) {
+        return (
+          entry.layerId === 'command-palette' ||
+          Boolean(scopeEl?.closest('.cmd-palette-backdrop'))
+        );
+      }
+
+      const pendingActive =
+        pendingDrawerOpenRef.current || Boolean(document.querySelector('.pending-drawer'));
+      if (pendingActive) {
+        return (
+          entry.layerId === 'pending-drawer' ||
+          Boolean(scopeEl?.closest('.pending-drawer, .vw-modal-scrim'))
+        );
+      }
+
+      const activePortalScrim = document.querySelector('.vw-overlay-root .vw-modal-scrim');
+      if (activePortalScrim) {
+        const portalModalLayers = new Set([
+          'asset-empty-trash',
+          'asset-perm-delete',
+          'export-impact',
+          'portal-dialog',
+          'portal-select',
+          'darkroom-select',
+          'portal-popover',
+        ]);
+        return (
+          Boolean(scopeEl?.closest('.vw-overlay-root')) ||
+          (entry.layerId !== undefined && portalModalLayers.has(entry.layerId))
+        );
+      }
+
+      const pluginOverlayActive =
+        activeOverlayRef.current !== null ||
+        Boolean(document.querySelector('.plugin-overlay-layer'));
+      if (pluginOverlayActive) {
+        if (entry.layerId === 'floating-editor') return false;
+        if (scopeEl && scopeEl.closest('.center-stage-host')) return false;
+        const backgroundStudioLayers = new Set([
+          'floating-editor',
+          'export-dialog',
+          'export-impact',
+          'canvas-context-menu',
+          'canvas-edge-menu',
+          'canvas-comment-composer',
+          'canvas-comment-popover',
+          'canvas-link-mode',
+          'canvas-gesture',
+          'canvas-tool',
+          'timeline-menu',
+          'timeline-gesture',
+          'diff-menu',
+          'strip-menu',
+          'inline-rename',
+          'group-rename',
+          'right-sheet',
+          'read-preview',
+          'video-selection',
+        ]);
+        if (entry.layerId && backgroundStudioLayers.has(entry.layerId)) {
+          return false;
+        }
+      }
+
+      if (entry.tier === 1) {
+        const blockingForegroundPopover = document.querySelector(
+          '.dk-select-menu, .vw-context-menu, .vw-pop, .composer-popover:not([inert]), .tb-popover-card:not([inert]), .vw-modal-scrim, .plugin-overlay-layer, .cmd-palette, .pending-drawer',
+        );
+        if (blockingForegroundPopover) return false;
+        const rightSheet = document.querySelector('.vw-right-sheet');
+        if (
+          rightSheet &&
+          document.activeElement instanceof Element &&
+          rightSheet.contains(document.activeElement)
+        ) {
+          return false;
+        }
+      }
+
+      return true;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposingEvent(e)) return;
       const mod = e.metaKey || e.ctrlKey;
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const modalScrimOpen = Boolean(
+        pendingDrawerOpenRef.current ||
+          document.querySelector('.vw-overlay-root .vw-modal-scrim'),
+      );
+
       if (mod && e.key.toLowerCase() === 'k') {
+        if (modalScrimOpen && !paletteOpenRef.current) return;
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
@@ -486,13 +646,15 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
 
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
-        const ordered = [...escapeEntriesRef.current].sort((a, b) =>
-          a.tier !== b.tier
-            ? a.tier - b.tier
-            : a.rank !== b.rank
-              ? b.rank - a.rank
-              : b.id - a.id,
-        );
+        const ordered = [...escapeEntriesRef.current]
+          .filter(isEntryForegroundEligible)
+          .sort((a, b) =>
+            a.tier !== b.tier
+              ? a.tier - b.tier
+              : a.rank !== b.rank
+                ? b.rank - a.rank
+                : b.id - a.id,
+          );
         const runTier = (tier: EscapeTier): boolean => {
           for (const entry of ordered) {
             if (entry.tier !== tier) continue;
@@ -501,7 +663,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
           return false;
         };
 
-        // Tier 1: FloatingEditor (auto-save & close)
+        // Tier 1: FloatingEditor (auto-save & close when foreground)
         if (runTier(1)) {
           e.preventDefault();
           e.stopPropagation();
@@ -513,21 +675,27 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
           e.stopPropagation();
           return;
         }
-        const readPreviewClose = document.querySelector<HTMLButtonElement>('.read-preview-sheet button');
-        if (readPreviewClose) {
+        const canRunStudioFallback =
+          !paletteOpenRef.current &&
+          !pendingDrawerOpenRef.current &&
+          activeOverlayRef.current === null &&
+          !document.querySelector('.vw-modal-scrim, .plugin-overlay-layer, .cmd-palette-backdrop');
+        const readPreviewClose = canRunStudioFallback
+          ? document.querySelector<HTMLButtonElement>('.read-preview-sheet button')
+          : null;
+        if (readPreviewClose && !readPreviewClose.closest('[inert], [aria-hidden="true"]')) {
           e.preventDefault();
           e.stopPropagation();
           readPreviewClose.click();
           return;
         }
 
-        // Tier 3: Active page gestures (marquee, draftLink, node drag/resize, inline create/rename)
+        // Tier 3: Active page gestures (marquee, draftLink, node drag/resize, timeline drag/trim, inline rename)
         if (runTier(3)) {
           e.preventDefault();
           e.stopPropagation();
           return;
         }
-        const targetEl = e.target instanceof Element ? e.target : null;
         if (targetEl?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
           return;
         }
@@ -547,9 +715,20 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      const targetEl = e.target instanceof Element ? e.target : null;
       const typing = targetEl?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
       if (typing) return;
+
+      const overlayBlockingGlobalShortcuts =
+        paletteOpenRef.current ||
+        pendingDrawerOpenRef.current ||
+        activeOverlayRef.current !== null ||
+        Boolean(
+          targetEl?.closest(
+            '.vw-overlay-root, .cmd-palette-backdrop, .plugin-overlay-layer, .vw-modal-scrim',
+          ),
+        ) ||
+        Boolean(document.querySelector('.vw-modal-scrim, .cmd-palette-backdrop, .plugin-overlay-layer'));
+      if (overlayBlockingGlobalShortcuts) return;
 
       if (
         e.shiftKey &&
@@ -570,7 +749,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [setRightCollapsed, toggleFocusMode]);
+  }, [setLeftCompact, setRightCollapsed, toggleFocusMode]);
 
   const effortOptions = useMemo(() => [...EFFORT_OPTIONS], []);
 
@@ -594,6 +773,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       isFocusMode,
       toggleFocusMode,
       registerEscapeLayer,
+      registerModalInert,
+      hasPortalModalInert,
       videoAutoCompact,
       setVideoAutoCompact,
       paletteOpen,
@@ -655,6 +836,8 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       isFocusMode,
       toggleFocusMode,
       registerEscapeLayer,
+      registerModalInert,
+      hasPortalModalInert,
       videoAutoCompact,
       setVideoAutoCompact,
       paletteOpen,
@@ -716,13 +899,35 @@ export function useEscapeLayer(
   active: boolean,
   handler: EscapeHandler,
   layerId?: string,
+  scopeTarget?: EscapeScopeTarget,
 ): void {
   const nav = useOptionalShellNavigation();
   const handlerRef = useRef(handler);
   handlerRef.current = handler;
+  const scopeRef = useRef(scopeTarget);
+  scopeRef.current = scopeTarget;
 
   useEffect(() => {
     if (!nav || !active) return;
-    return nav.registerEscapeLayer(tier, () => handlerRef.current(), layerId);
+    return nav.registerEscapeLayer(
+      tier,
+      () => handlerRef.current(),
+      layerId,
+      scopeRef.current
+        ? () => {
+            const target = scopeRef.current;
+            if (!target) return null;
+            return typeof target === 'function' ? target() : (target.current ?? null);
+          }
+        : undefined,
+    );
   }, [nav, tier, active, layerId]);
+}
+
+export function usePortalModalInert(active: boolean): void {
+  const nav = useOptionalShellNavigation();
+  useEffect(() => {
+    if (!nav || !active) return;
+    return nav.registerModalInert();
+  }, [nav, active]);
 }

@@ -51,7 +51,8 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     }
     if (isMobile) {
       const centerBox = await page.locator('.center-stage').boundingBox();
-      expect(centerBox?.width ?? 0).toBeGreaterThanOrEqual(300);
+      const minCenterW = viewport && viewport.width <= 340 ? 240 : 300;
+      expect(centerBox?.width ?? 0).toBeGreaterThanOrEqual(minCenterW);
     } else {
       await expect(leftRail.locator('.left-stack-divider')).toBeVisible();
       await expect(leftRail.locator('.wt-row').first()).toBeVisible();
@@ -256,12 +257,11 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     expect(feLeftStyle).toBe('0px');
     const feHead = floatingEditor.locator('.vw-floating-editor-head');
     const feHeadBox = await feHead.boundingBox();
-    if (feHeadBox) {
-      await page.mouse.move(feHeadBox.x + 60, feHeadBox.y + 16);
-      await page.mouse.down();
-      await page.mouse.move(feHeadBox.x + 110, feHeadBox.y + 46, { steps: 4 });
-      await page.mouse.up();
-    }
+    expect(feHeadBox).not.toBeNull();
+    await page.mouse.move(feHeadBox!.x + 60, feHeadBox!.y + 16);
+    await page.mouse.down();
+    await page.mouse.move(feHeadBox!.x + 110, feHeadBox!.y + 46, { steps: 4 });
+    await page.mouse.up();
     const feAfter = await floatingEditor.boundingBox();
     expect(feAfter).not.toBeNull();
     expect(

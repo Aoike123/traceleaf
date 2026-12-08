@@ -700,6 +700,7 @@ export function useCanvasGestures({
       }
     }
     let moved = false;
+    let cancelled = false;
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
     let lastAltKey = e.altKey;
@@ -764,7 +765,7 @@ export function useCanvasGestures({
     });
 
     const onMove = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
+      if (cancelled || ev.pointerId !== pointerId) return;
       lastClientX = ev.clientX;
       lastClientY = ev.clientY;
       lastAltKey = ev.altKey;
@@ -791,11 +792,12 @@ export function useCanvasGestures({
     };
 
     const onCancel = () => {
+      cancelled = true;
       latestPositions = null;
       teardown();
     };
     const onUp = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
+      if (cancelled || ev.pointerId !== pointerId) return;
       if (hasPendingMove) {
         hasPendingMove = false;
         applyMove(ev.clientX, ev.clientY, ev.altKey);
@@ -825,11 +827,13 @@ export function useCanvasGestures({
     const orig = { x: node.x, y: node.y, w: node.w, h: node.h };
     let recorded = false;
     let resizeMoved = false;
+    let cancelled = false;
     let resizeRaf: number | null = null;
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
 
     const applyResize = (clientX: number, clientY: number) => {
+      if (cancelled) return;
       resizeMoved = true;
       const cur = clientToWorld(clientX, clientY);
       const dx = cur.x - start.x;
@@ -852,7 +856,7 @@ export function useCanvasGestures({
     };
 
     const onMove = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
+      if (cancelled || ev.pointerId !== pointerId) return;
       lastClientX = ev.clientX;
       lastClientY = ev.clientY;
       if (resizeRaf === null) {
@@ -863,22 +867,27 @@ export function useCanvasGestures({
       }
     };
     const cleanup = () => {
-      if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+      if (resizeRaf !== null) {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = null;
+      }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
       setActiveGesture(null);
-      if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
+      if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
     };
     const onCancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      cleanup();
       if (resizeMoved) {
         onResizeNode(node.id, orig, false);
       }
-      cleanup();
     };
     const onUp = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
+      if (cancelled || ev.pointerId !== pointerId) return;
       if (resizeRaf !== null) {
         cancelAnimationFrame(resizeRaf);
         resizeRaf = null;
@@ -886,7 +895,7 @@ export function useCanvasGestures({
       }
       cleanup();
     };
-    activeGestureCleanupRef.current = cleanup;
+    activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);

@@ -129,12 +129,13 @@ export function CanvasHudAndPopovers({
 
       <PortalPopover open={Boolean(edgeMenu)} anchor={edgeMenu?.anchor ?? null} width={220} onClose={onCloseEdgeMenu}>
         {edgeMenu && (
-          <div style={{ padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div role="menu" aria-label="调整关系连线类型" style={{ padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
             <div style={{ fontSize: 11, color: 'var(--vw-text-3)', padding: '2px 6px' }}>调整关系连线类型</div>
             {(['derive', 'reference', 'depend'] as const satisfies readonly EdgeKind[]).map((kind) => (
               <button
                 key={kind}
                 type="button"
+                role="menuitem"
                 className={`vw-menu-item${edgeMenu.edge.kind === kind ? ' is-selected' : ''}`}
                 onClick={() => {
                   onUpdateEdge(edgeMenu.edge.id, { kind });
@@ -146,6 +147,7 @@ export function CanvasHudAndPopovers({
             ))}
             <button
               type="button"
+              role="menuitem"
               className="vw-menu-item is-danger"
               onClick={() => {
                 onRemoveEdge(edgeMenu.edge.id);

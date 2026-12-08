@@ -172,6 +172,8 @@
 
 /* ---------- Left Rail (Fixed Vertical Plugin Stack + Dynamic leftSlot) ---------- */
 .left-rail {
+  position: relative;
+  z-index: 12;
   min-width: 0;
   min-height: 0;
   display: flex;

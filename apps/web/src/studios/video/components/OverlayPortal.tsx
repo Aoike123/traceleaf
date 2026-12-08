@@ -14,26 +14,17 @@ import { createPortal } from 'react-dom';
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
+  usePortalModalInert,
 } from '../../../app/contexts/ShellNavigationContext.tsx';
 import { CheckIcon, ChevronIcon, CloseIcon } from '../../../shell/Icons.tsx';
-
-function getOrCreateOverlayRoot(): HTMLElement | null {
-  if (typeof document === 'undefined') return null;
-  let root = document.getElementById('vw-overlay-portal-root');
-  if (!root) {
-    root = document.createElement('div');
-    root.id = 'vw-overlay-portal-root';
-    root.className = 'vw-overlay-root';
-    document.body.appendChild(root);
-  }
-  return root;
-}
+import { restoreFocusIfScoped } from '../../../shell/popoverFocus.ts';
+import { getOrCreateDarkroomPortalRoot } from '../../../shell/shellTelemetryHelpers.ts';
 
 export function OverlayPortal({ children }: { children: ReactNode }) {
   const [mountNode, setMountNode] = useState<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
-    setMountNode(getOrCreateOverlayRoot());
+    setMountNode(getOrCreateDarkroomPortalRoot());
   }, []);
 
   if (!mountNode) return null;
@@ -65,6 +56,7 @@ export function PortalDialog({
   const scrimMouseDownRef = useRef(false);
   const openerRef = useRef<HTMLElement | null>(null);
   const hasShellNav = Boolean(useOptionalShellNavigation());
+  usePortalModalInert(open);
 
   useEscapeLayer(
     2,
@@ -332,17 +324,62 @@ export function PortalPopover({
   children,
 }: PortalPopoverProps) {
   const popRef = useRef<HTMLDivElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  const closeScoped = () => {
+    restoreFocusIfScoped({
+      trigger: openerRef.current,
+      popover: popRef.current,
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+    });
+    openerRef.current = null;
+    onClose();
+  };
 
   useEscapeLayer(
     2,
     open,
     () => {
-      onClose();
+      closeScoped();
       return true;
     },
     'portal-popover',
+    popRef,
   );
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      openerRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const raf = requestAnimationFrame(() => {
+        const container = popRef.current;
+        if (!container || container.contains(document.activeElement)) return;
+        const firstFocusable = container.querySelector<HTMLElement>(
+          'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        (firstFocusable ?? container).focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const target = openerRef.current;
+      openerRef.current = null;
+      const active = document.activeElement;
+      const ownedByPop =
+        active === null ||
+        active.tagName === 'BODY' ||
+        active.tagName === 'HTML' ||
+        Boolean(popRef.current?.contains(active));
+      if (ownedByPop && target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    }
+    return undefined;
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -353,7 +390,7 @@ export function PortalPopover({
     const onKey = (e: KeyboardEvent) => {
       if (!hasShellNav && e.key === 'Escape') {
         e.stopPropagation();
-        onClose();
+        closeScoped();
       }
     };
     window.addEventListener('pointerdown', onDown, true);
@@ -368,7 +405,7 @@ export function PortalPopover({
 
   const left =
     typeof window !== 'undefined'
-      ? Math.max(8, Math.min(anchor.x, window.innerWidth - width - 12))
+      ? Math.max(8, Math.min(anchor.x, window.innerWidth - Math.min(width, window.innerWidth - 16) - 8))
       : anchor.x;
   const top =
     typeof window !== 'undefined'
@@ -380,7 +417,13 @@ export function PortalPopover({
       <div
         ref={popRef}
         className="vw-pop"
-        style={{ left, top, minWidth: width, maxWidth: Math.max(width, 320) }}
+        tabIndex={-1}
+        style={{
+          left,
+          top,
+          minWidth: Math.min(width, typeof window !== 'undefined' ? Math.max(180, window.innerWidth - 16) : width),
+          maxWidth: typeof window !== 'undefined' ? Math.min(Math.max(width, 320), window.innerWidth - 16) : Math.max(width, 320),
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         {children}
