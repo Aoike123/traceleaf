@@ -25,9 +25,14 @@ import {
   assertLoopbackServeUrl,
   chromeExecutable,
   chromiumAttempts,
+  createChromiumLauncherWrapper,
   getBundle,
+  launchIsolatedBrowser,
   rendererFingerprint,
+  startLoopbackIsolationProxy,
   type ChromiumOptions,
+  type IsolatedBrowserInstance,
+  type IsolatedBrowserLaunchResult,
 } from './host/export/remotion/runtime.ts';
 import {
   parseComposition,
@@ -54,6 +59,7 @@ export interface RemotionRendererModule {
     inputProps?: Record<string, unknown>;
     chromiumOptions?: ChromiumOptions;
     browserExecutable?: string;
+    puppeteerInstance?: IsolatedBrowserInstance;
   }) => Promise<RemotionCompositionInfo>;
   renderMedia: (opts: {
     composition: RemotionCompositionInfo;
@@ -63,14 +69,43 @@ export interface RemotionRendererModule {
     inputProps?: Record<string, unknown>;
     chromiumOptions?: ChromiumOptions;
     browserExecutable?: string;
+    puppeteerInstance?: IsolatedBrowserInstance;
   }) => Promise<unknown>;
+  RenderInternals?: {
+    HeadlessBrowser?: {
+      create: (args: {
+        defaultViewport: { width: number; height: number; deviceScaleFactor: number };
+        timeout: number;
+        userDataDir: string;
+        args: string[];
+        executablePath: string;
+        logLevel: string;
+        indent: boolean;
+      }) => Promise<IsolatedBrowserInstance>;
+    };
+    internalEnsureBrowser?: (opts: {
+      browserExecutable: string | null;
+      logLevel: string;
+      indent: boolean;
+      onBrowserDownload: () => { onProgress: () => void; version: null };
+      chromeMode: string;
+    }) => Promise<{ path?: string }>;
+  };
 }
 
 export interface RemotionExecutorDeps {
   loadRenderer?: () => Promise<Partial<RemotionRendererModule>>;
   resolveBundle?: (entry?: string, sources?: string[]) => Promise<string>;
   allowUntrustedProjectBundles?: boolean;
+  maxAssetBytes?: number;
+  maxJobStagingBytes?: number;
+  copyChunkBytes?: number;
+  signal?: AbortSignal;
 }
+
+export const MAX_ASSET_FILE_BYTES = 256 * 1024 * 1024;
+export const MAX_JOB_STAGING_BYTES = 512 * 1024 * 1024;
+export const ASSET_COPY_CHUNK_BYTES = 64 * 1024;
 
 export class RenderOutputConflictError extends Error {
   readonly code = 'RENDER_OUTPUT_CONFLICT';
@@ -325,12 +360,144 @@ async function validateRenderedContainer(
   }
 }
 
+export async function copyFileChunkedCancellable(
+  srcHandle: fs.promises.FileHandle,
+  destPath: string,
+  options: {
+    signal?: AbortSignal;
+    maxFileBytes: number;
+    remainingJobBytes: number;
+    chunkBytes?: number;
+  },
+): Promise<number> {
+  const { signal, maxFileBytes, remainingJobBytes } = options;
+  const chunkSize = Math.max(1, options.chunkBytes ?? ASSET_COPY_CHUNK_BYTES);
+  const srcStat = await srcHandle.stat();
+  if (srcStat.size > maxFileBytes) {
+    throw new Error(`render asset exceeds per-file byte cap (${srcStat.size} > ${maxFileBytes})`);
+  }
+  if (srcStat.size > remainingJobBytes) {
+    throw new Error(
+      `render assets exceed per-job staging byte cap (${srcStat.size} > ${remainingJobBytes})`,
+    );
+  }
+
+  let dstHandle: fs.promises.FileHandle | undefined;
+  let totalCopied = 0;
+  let completed = false;
+  try {
+    dstHandle = await fs.promises.open(
+      destPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+      0o600,
+    );
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      if (signal?.aborted) {
+        throw new Error('render asset staging cancelled');
+      }
+      const { bytesRead } = await srcHandle.read(buffer, 0, chunkSize, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalCopied += bytesRead;
+      if (totalCopied > maxFileBytes) {
+        throw new Error(
+          `render asset exceeds per-file byte cap (${totalCopied} > ${maxFileBytes})`,
+        );
+      }
+      if (totalCopied > remainingJobBytes) {
+        throw new Error(
+          `render assets exceed per-job staging byte cap (${totalCopied} > ${remainingJobBytes})`,
+        );
+      }
+      if (signal?.aborted) {
+        throw new Error('render asset staging cancelled');
+      }
+      let offset = 0;
+      while (offset < bytesRead) {
+        const { bytesWritten } = await dstHandle.write(buffer, offset, bytesRead - offset, null);
+        if (bytesWritten <= 0) {
+          throw new Error('short write while staging render asset');
+        }
+        offset += bytesWritten;
+      }
+    }
+    await dstHandle.sync();
+    completed = true;
+    return totalCopied;
+  } finally {
+    await dstHandle?.close().catch(() => {});
+    if (!completed) {
+      fs.rmSync(destPath, { force: true });
+    }
+  }
+}
+
+function syncDirBestEffort(dirPath: string): void {
+  try {
+    const fd = fs.openSync(dirPath, fs.constants.O_RDONLY);
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EISDIR')) {
+      return;
+    }
+    throw err;
+  }
+}
+
+function publishDirectOutputDurable(
+  renderPath: string,
+  outAbs: string,
+  rootPath: string,
+  outputRelPath: string,
+): void {
+  const intentPath = `${outAbs}.publish-intent.json`;
+  const writeIntent = (state: 'staging' | 'replacing' | 'synced') => {
+    const tmp = `${intentPath}.${process.pid}.tmp`;
+    const payload = JSON.stringify({
+      version: 1,
+      state,
+      staging_path: renderPath,
+      target_path: outAbs,
+      updated_at_ms: Date.now(),
+    });
+    const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600);
+    try {
+      fs.writeSync(fd, payload);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, intentPath);
+  };
+
+  writeIntent('staging');
+  verifyExportParentBeforeWrite(rootPath, outputRelPath, outAbs);
+  writeIntent('replacing');
+  fs.renameSync(renderPath, outAbs);
+  syncDirBestEffort(path.dirname(outAbs));
+  writeIntent('synced');
+  fs.rmSync(intentPath, { force: true });
+}
+
 // Remotion serves a bundle directory over HTTP. Give this job a private copy
 // containing only the media it uses, even when the installed bundle is read-only.
 async function withDocumentAssets<T>(
   bundle: string,
   doc: Composition | undefined,
   root: string,
+  options: {
+    maxAssetBytes: number;
+    maxJobStagingBytes: number;
+    copyChunkBytes: number;
+    signal?: AbortSignal;
+  },
   render: (serveUrl: string, inputProps?: Record<string, unknown>) => Promise<T>,
 ): Promise<T> {
   if (!doc) return render(bundle);
@@ -360,21 +527,20 @@ async function withDocumentAssets<T>(
     const media = fs.mkdtempSync(path.join(dir, 'media-'));
     const assets: Record<string, string> = Object.create(null);
     let index = 0;
+    let remainingJobBytes = options.maxJobStagingBytes;
     for (const rel of paths) {
       const opened = await openVerifiedRegularFile(root, rel);
       const name = `${index++}${path.extname(rel)}`;
       const destPath = path.join(media, name);
-      let dstHandle: fs.promises.FileHandle | undefined;
       try {
-        const bytes = await opened.handle.readFile();
-        dstHandle = await fs.promises.open(
-          destPath,
-          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-          0o600,
-        );
-        await dstHandle.writeFile(bytes);
+        const copied = await copyFileChunkedCancellable(opened.handle, destPath, {
+          signal: options.signal,
+          maxFileBytes: options.maxAssetBytes,
+          remainingJobBytes,
+          chunkBytes: options.copyChunkBytes,
+        });
+        remainingJobBytes -= copied;
       } finally {
-        await dstHandle?.close().catch(() => {});
         await opened.handle.close().catch(() => {});
       }
       assets[rel] = `/${path.basename(media)}/${encodeURIComponent(name)}`;
@@ -388,6 +554,9 @@ async function withDocumentAssets<T>(
 export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJobExecutor {
   const resolveBundle = deps.resolveBundle ?? getBundle;
   const allowUntrusted = deps.allowUntrustedProjectBundles === true;
+  const maxAssetBytes = deps.maxAssetBytes ?? MAX_ASSET_FILE_BYTES;
+  const maxJobStagingBytes = deps.maxJobStagingBytes ?? MAX_JOB_STAGING_BYTES;
+  const copyChunkBytes = deps.copyChunkBytes ?? ASSET_COPY_CHUNK_BYTES;
   const loadRenderer =
     deps.loadRenderer ??
     (async () => {
@@ -476,91 +645,137 @@ export function createRemotionExecutor(deps: RemotionExecutorDeps = {}): RenderJ
       verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
     }
 
-    const browserExecutable = chromeExecutable();
+    const rawBrowserExecutable = chromeExecutable();
     const attempts = chromiumAttempts(validatedOrigin ? validatedOrigin.origin : undefined);
 
-    return withDocumentAssets(serveUrl, doc, job.root_path, async (serveUrl, inputProps) => {
-      assertLoopbackServeUrl(serveUrl);
-      // Older hosts pass a .tmp staging path. FFmpeg needs the actual container
-      // extension; publish back to exactly the path specified in the request.
-      const temp =
-        path.extname(outAbs).toLowerCase() === `.${format}`
-          ? undefined
-          : fs.mkdtempSync(path.join(path.dirname(outAbs), '.render-'));
-      const renderPath = temp ? path.join(temp, `output.${format}`) : outAbs;
-      try {
-        let lastError: unknown;
-        for (const opts of attempts) {
-          try {
-            const selected = await selectComposition({
-              serveUrl,
-              id: targetCompositionId,
-              ...(inputProps ? { inputProps } : {}),
-              chromiumOptions: opts,
-              ...(browserExecutable ? { browserExecutable } : {}),
-            });
-            // Re-verify resolved parent & output path immediately before invoking renderer.renderMedia
-            verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
-            const fps = doc?.fps ?? job.fps ?? selected.fps;
-            let durationInFrames = selected.durationInFrames;
-            if (doc) durationInFrames = compositionFrames(doc);
-            else if (job.fps !== undefined) {
-              durationInFrames = Math.max(
-                1,
-                Math.round((selected.durationInFrames * fps) / selected.fps),
-              );
-            }
-            const composition = {
-              ...selected,
-              width: doc?.width ?? job.width ?? selected.width,
-              height: doc?.height ?? job.height ?? selected.height,
-              fps,
-              durationInFrames,
-            };
-            await renderMedia({
-              composition,
-              serveUrl,
-              codec,
-              outputLocation: renderPath,
-              ...(inputProps ? { inputProps } : {}),
-              chromiumOptions: opts,
-              ...(browserExecutable ? { browserExecutable } : {}),
-            });
-            const rawOutStat = fs.lstatSync(renderPath, { throwIfNoEntry: false });
-            if (!rawOutStat || rawOutStat.isSymbolicLink() || !rawOutStat.isFile()) {
-              throw new Error(`Rendered output missing or unsafe at "${job.output_rel_path}"`);
-            }
-            if (rawOutStat.size === 0) {
-              throw new Error(`Rendered output is empty at "${job.output_rel_path}"`);
-            }
-            const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-            const outHandle = await fs.promises.open(renderPath, fs.constants.O_RDONLY | noFollow);
+    return withDocumentAssets(
+      serveUrl,
+      doc,
+      job.root_path,
+      {
+        maxAssetBytes,
+        maxJobStagingBytes,
+        copyChunkBytes,
+        signal: deps.signal,
+      },
+      async (serveUrl, inputProps) => {
+        assertLoopbackServeUrl(serveUrl);
+        // Older hosts pass a .tmp staging path. FFmpeg needs the actual container
+        // extension; publish back to exactly the path specified in the request.
+        const temp =
+          path.extname(outAbs).toLowerCase() === `.${format}`
+            ? undefined
+            : fs.mkdtempSync(path.join(path.dirname(outAbs), '.render-'));
+        const renderPath = temp ? path.join(temp, `output.${format}`) : outAbs;
+        const proxy = await startLoopbackIsolationProxy(
+          validatedOrigin ? validatedOrigin.origin : undefined,
+        );
+        const wrapperScratch = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-chrome-wrap-'));
+        const wrappedBrowserExecutable = rawBrowserExecutable
+          ? (createChromiumLauncherWrapper({
+              targetExecutable: rawBrowserExecutable,
+              allowedOriginUrl: validatedOrigin ? validatedOrigin.origin : undefined,
+              proxyUrl: proxy.proxyUrl,
+              scratchDir: wrapperScratch,
+            }) ?? rawBrowserExecutable)
+          : undefined;
+        try {
+          let lastError: unknown;
+          for (const opts of attempts) {
+            let isolatedBrowser: IsolatedBrowserLaunchResult | undefined;
             try {
-              const handleStat = await outHandle.stat();
-              if (!handleStat.isFile() || handleStat.size === 0) {
-                throw new Error(`Rendered output invalid at "${job.output_rel_path}"`);
+              if (renderer.RenderInternals?.HeadlessBrowser?.create) {
+                isolatedBrowser = await launchIsolatedBrowser({
+                  rendererModule: renderer,
+                  chromiumOptions: opts,
+                  browserExecutable: rawBrowserExecutable,
+                  allowedOriginUrl: validatedOrigin ? validatedOrigin.origin : undefined,
+                  proxyUrl: proxy.proxyUrl,
+                  width: doc?.width ?? job.width,
+                  height: doc?.height ?? job.height,
+                });
               }
-              await validateRenderedContainer(outHandle, format, job.output_rel_path);
-            } finally {
-              await outHandle.close().catch(() => {});
-            }
-            if (temp) {
+              const effectiveExecutable = isolatedBrowser?.executablePath ?? wrappedBrowserExecutable;
+              const selected = await selectComposition({
+                serveUrl,
+                id: targetCompositionId,
+                ...(inputProps ? { inputProps } : {}),
+                chromiumOptions: opts,
+                ...(effectiveExecutable ? { browserExecutable: effectiveExecutable } : {}),
+                ...(isolatedBrowser ? { puppeteerInstance: isolatedBrowser.browser } : {}),
+              });
+              // Re-verify resolved parent & output path immediately before invoking renderer.renderMedia
               verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
-              fs.renameSync(renderPath, outAbs);
+              const fps = doc?.fps ?? job.fps ?? selected.fps;
+              let durationInFrames = selected.durationInFrames;
+              if (doc) durationInFrames = compositionFrames(doc);
+              else if (job.fps !== undefined) {
+                durationInFrames = Math.max(
+                  1,
+                  Math.round((selected.durationInFrames * fps) / selected.fps),
+                );
+              }
+              const composition = {
+                ...selected,
+                width: doc?.width ?? job.width ?? selected.width,
+                height: doc?.height ?? job.height ?? selected.height,
+                fps,
+                durationInFrames,
+              };
+              await renderMedia({
+                composition,
+                serveUrl,
+                codec,
+                outputLocation: renderPath,
+                ...(inputProps ? { inputProps } : {}),
+                chromiumOptions: opts,
+                ...(effectiveExecutable ? { browserExecutable: effectiveExecutable } : {}),
+                ...(isolatedBrowser ? { puppeteerInstance: isolatedBrowser.browser } : {}),
+              });
+              const rawOutStat = fs.lstatSync(renderPath, { throwIfNoEntry: false });
+              if (!rawOutStat || rawOutStat.isSymbolicLink() || !rawOutStat.isFile()) {
+                throw new Error(`Rendered output missing or unsafe at "${job.output_rel_path}"`);
+              }
+              if (rawOutStat.size === 0) {
+                throw new Error(`Rendered output is empty at "${job.output_rel_path}"`);
+              }
+              const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+              const outHandle = await fs.promises.open(renderPath, fs.constants.O_RDONLY | noFollow);
+              try {
+                const handleStat = await outHandle.stat();
+                if (!handleStat.isFile() || handleStat.size === 0) {
+                  throw new Error(`Rendered output invalid at "${job.output_rel_path}"`);
+                }
+                await validateRenderedContainer(outHandle, format, job.output_rel_path);
+              } finally {
+                await outHandle.close().catch(() => {});
+              }
+              if (temp) {
+                if (stagingAbs) {
+                  verifyExportParentBeforeWrite(job.root_path, job.output_rel_path, finalAbs);
+                  fs.renameSync(renderPath, outAbs);
+                } else {
+                  publishDirectOutputDurable(renderPath, outAbs, job.root_path, job.output_rel_path);
+                }
+              }
+              return { outputPath: outAbs };
+            } catch (err) {
+              if (err instanceof PathGuardError) {
+                throw err;
+              }
+              lastError = err;
+            } finally {
+              await isolatedBrowser?.close();
             }
-            return { outputPath: outAbs };
-          } catch (err) {
-            if (err instanceof PathGuardError) {
-              throw err;
-            }
-            lastError = err;
           }
+          throw lastError instanceof Error ? lastError : new Error(String(lastError));
+        } finally {
+          await proxy.close();
+          fs.rmSync(wrapperScratch, { recursive: true, force: true });
+          if (temp) fs.rmSync(temp, { recursive: true, force: true });
         }
-        throw lastError instanceof Error ? lastError : new Error(String(lastError));
-      } finally {
-        if (temp) fs.rmSync(temp, { recursive: true, force: true });
-      }
-    });
+      },
+    );
   };
 }
 

@@ -40,6 +40,10 @@ pub const WRITE_TOOLS: [&str; 5] = [
 
 /// Default read cap (bytes).
 pub const DEFAULT_MAX_READ_BYTES: usize = 512 * 1024;
+/// Hard ceiling for `code_read` `max_bytes` (bytes).
+pub const HARD_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
+/// Hard ceiling on total bytes scanned during line-range `code_read` calls.
+pub const MAX_READ_SCAN_BYTES: usize = 4 * 1024 * 1024;
 /// Default shell timeout (seconds).
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 120;
 /// Hard ceiling for a caller-supplied shell timeout (seconds).
@@ -280,7 +284,8 @@ impl ReadOutcome {
 
 /// Reads a UTF-8 file (optionally sliced by line range and capped by bytes).
 ///
-/// Enforces `max_bytes` during streaming reads before allocating full-file buffers.
+/// Enforces `max_bytes` (clamped at [`HARD_MAX_READ_BYTES`]) and a bounded scan budget
+/// ([`MAX_READ_SCAN_BYTES`]) during streaming reads before allocating full-file buffers.
 pub fn read_file(
     root: &Path,
     rel: &str,
@@ -294,7 +299,9 @@ pub fn read_file(
                 "max_bytes must be at least 1".into(),
             ));
         }
-        Some(b) => usize::try_from(b).unwrap_or(usize::MAX),
+        Some(b) => usize::try_from(b)
+            .unwrap_or(usize::MAX)
+            .min(HARD_MAX_READ_BYTES),
         None => DEFAULT_MAX_READ_BYTES,
     };
 
@@ -347,7 +354,7 @@ pub fn read_file(
     let mut first_selected = true;
     let mut last_selected_line = 0usize;
     let mut total_scanned = 0usize;
-    let scan_budget = cap.max(DEFAULT_MAX_READ_BYTES);
+    let scan_budget = MAX_READ_SCAN_BYTES;
 
     loop {
         let buf = reader.fill_buf()?;
@@ -411,8 +418,19 @@ pub fn read_file(
         }
         reader.consume(consume_len);
 
+        if total_scanned >= scan_budget {
+            if current_line < start_line {
+                return Err(CodeError::InvalidArgument(format!(
+                    "code_read scan budget ({scan_budget} bytes) exceeded before reaching start_line {start_line} in {rel}"
+                )));
+            }
+            if end_line_opt.is_none_or(|end| current_line < end) {
+                truncated = true;
+            }
+            break;
+        }
         if (truncated || end_line_opt.is_some_and(|end| current_line >= end && ended_line))
-            && total_scanned > scan_budget
+            && total_scanned >= DEFAULT_MAX_READ_BYTES
         {
             break;
         }

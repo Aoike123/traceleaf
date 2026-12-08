@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
-use os_core::locks::{HostFileLock, acquire_file_lock, sha256_hex, try_acquire_file_lock};
+use os_core::locks::{
+    HostFileLock, PhysicalDirId, acquire_file_lock, physical_dir_id, sha256_hex,
+    try_acquire_file_lock,
+};
 use os_studio_sdk::{PrepareWorkspaceReq, WorkspaceHandle};
 
 use crate::attention::{AttentionPort, NullAttention};
@@ -58,6 +62,7 @@ pub struct WorktreeSupervisor {
     pub(super) attention: Arc<dyn AttentionPort>,
     records: Mutex<BTreeMap<String, WorktreeRecord>>,
     wt_locks: Mutex<BTreeMap<String, HostFileLock>>,
+    dir_ids: Mutex<BTreeMap<String, (PhysicalDirId, PhysicalDirId)>>,
     op_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repo_locks: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
 }
@@ -91,6 +96,7 @@ impl WorktreeSupervisor {
             attention: Arc::new(NullAttention),
             records: Mutex::new(BTreeMap::new()),
             wt_locks: Mutex::new(BTreeMap::new()),
+            dir_ids: Mutex::new(BTreeMap::new()),
             op_locks: Mutex::new(BTreeMap::new()),
             repo_locks: Mutex::new(BTreeMap::new()),
         }
@@ -106,7 +112,7 @@ impl WorktreeSupervisor {
         self.locks_dir().join("worktrees")
     }
 
-    pub(super) fn canonical_common_dir(&self, repo_root: &Path) -> CodeResult<PathBuf> {
+    pub(crate) fn canonical_common_dir(&self, repo_root: &Path) -> CodeResult<PathBuf> {
         let canonical_repo = resolve_real_root(repo_root)?;
         if let Ok(common) = self.git.run_ok(
             &canonical_repo,
@@ -140,15 +146,69 @@ impl WorktreeSupervisor {
         )
     }
 
-    fn repo_lock_path(&self, common_dir: &Path) -> PathBuf {
+    pub(crate) fn repo_lock_path(&self, common_dir: &Path) -> PathBuf {
         let key = sha256_hex(normalize_lock_path_key(common_dir).as_bytes());
         self.worktree_locks_dir().join(format!("repo-{key}.lock"))
     }
 
     pub(super) fn acquire_repo_file_lock(&self, repo_root: &Path) -> CodeResult<HostFileLock> {
+        self.acquire_repo_file_lock_with_deadline(repo_root, None)
+    }
+
+    pub(super) fn acquire_repo_file_lock_with_deadline(
+        &self,
+        repo_root: &Path,
+        deadline: Option<Instant>,
+    ) -> CodeResult<HostFileLock> {
         let common_dir = self.canonical_common_dir(repo_root)?;
         let lock_path = self.repo_lock_path(&common_dir);
-        acquire_file_lock(&lock_path).map_err(|e| CodeError::Io(e.to_string()))
+        let Some(dl) = deadline else {
+            return acquire_file_lock(&lock_path).map_err(|e| CodeError::Io(e.to_string()));
+        };
+        let mut backoff_ms = 2u64;
+        loop {
+            if let Some(guard) =
+                try_acquire_file_lock(&lock_path).map_err(|e| CodeError::Io(e.to_string()))?
+            {
+                return Ok(guard);
+            }
+            let now = Instant::now();
+            if now >= dl {
+                return Err(CodeError::Conflict(format!(
+                    "timed out waiting for repository file lock `{}` before shutdown deadline",
+                    lock_path.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(backoff_ms).min(dl - now));
+            backoff_ms = (backoff_ms * 2).min(20);
+        }
+    }
+
+    fn lock_mutex_with_deadline<'a>(
+        mutex: &'a Mutex<()>,
+        deadline: Option<Instant>,
+        label: &str,
+    ) -> CodeResult<MutexGuard<'a, ()>> {
+        let Some(dl) = deadline else {
+            return Ok(mutex.lock().unwrap_or_else(PoisonError::into_inner));
+        };
+        let mut backoff_ms = 2u64;
+        loop {
+            match mutex.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(CodeError::Conflict(format!(
+                            "timed out waiting for {label} before shutdown deadline"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(backoff_ms).min(dl - now));
+                    backoff_ms = (backoff_ms * 2).min(20);
+                }
+            }
+        }
     }
 
     fn read_worktree_meta(meta_path: &Path) -> CodeResult<Option<PersistedWorktreeMeta>> {
@@ -322,7 +382,8 @@ impl WorktreeSupervisor {
         let key = handle_id(&req.thread_id);
         let op_mutex = self.op_lock(&key);
         let _op_guard = op_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(record) = self.lock().get(&key).cloned() {
+        let existing = self.lock().get(&key).cloned();
+        if let Some(record) = existing {
             if !paths_same_identity(&record.repo_root, &repo_root)
                 || record.workspace_id != req.workspace_id
             {
@@ -330,7 +391,8 @@ impl WorktreeSupervisor {
                     "thread is bound to another workspace".into(),
                 ));
             }
-            resolve_real_root(&record.worktree_path)?;
+            drop(_op_guard);
+            self.verify_dispatch_worktree(&key)?;
             return Ok(handle_from_record(&record));
         }
 
@@ -426,6 +488,9 @@ impl WorktreeSupervisor {
             true
         };
 
+        let repo_dir_id = physical_dir_id(&repo_root).map_err(|e| CodeError::Io(e.to_string()))?;
+        let wt_dir_id =
+            physical_dir_id(&worktree_path).map_err(|e| CodeError::Io(e.to_string()))?;
         let record = WorktreeRecord {
             handle_id: key.clone(),
             isolation_ref,
@@ -445,6 +510,10 @@ impl WorktreeSupervisor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), wt_host_lock);
+        self.dir_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), (repo_dir_id, wt_dir_id));
         self.lock().insert(key, record);
         Ok(handle)
     }
@@ -495,11 +564,20 @@ impl WorktreeSupervisor {
         )))
     }
 
-    fn registered_worktree(&self, repo: &Path, path: &Path) -> bool {
+    pub(super) fn registered_worktree(&self, repo: &Path, path: &Path) -> bool {
         self.check_registration(repo, path).unwrap_or(false)
     }
 
     fn check_registration(&self, repo: &Path, path: &Path) -> CodeResult<bool> {
+        self.check_registration_with_branch(repo, path, None)
+    }
+
+    fn check_registration_with_branch(
+        &self,
+        repo: &Path,
+        path: &Path,
+        expected_branch: Option<&str>,
+    ) -> CodeResult<bool> {
         let real = resolve_real_root(path)?;
         if resolve_real_root(&self.git.repo_root(path)?)? != real {
             return Ok(false);
@@ -522,7 +600,95 @@ impl WorktreeSupervisor {
         // Verify the reverse link too. A stale registration at this path can
         // coexist with a completely different repository on disk.
         let back = std::fs::read_to_string(admin.join("gitdir"))?;
-        Ok(admin.join(back.trim_end()).canonicalize()? == gitfile.canonicalize()?)
+        if admin.join(back.trim_end()).canonicalize()? != gitfile.canonicalize()? {
+            return Ok(false);
+        }
+
+        // Also confirm bidirectional registration in `git worktree list --porcelain -z`.
+        let list_out = self
+            .git
+            .run_ok(repo, ["worktree", "list", "--porcelain", "-z"])?;
+        let expected_branch_ref = expected_branch.map(|b| format!("refs/heads/{b}"));
+        let mut current_wt: Option<PathBuf> = None;
+        let mut current_branch: Option<String> = None;
+        let mut matched_porcelain = false;
+        let mut finish_stanza = |wt: Option<PathBuf>, branch: Option<String>| {
+            if let Some(wt_path) = wt
+                && let Ok(wt_real) = resolve_real_root(&wt_path)
+                && paths_same_identity(&wt_real, &real)
+            {
+                let branch_ok = expected_branch_ref
+                    .as_deref()
+                    .is_none_or(|exp| branch.as_deref() == Some(exp));
+                if branch_ok {
+                    matched_porcelain = true;
+                }
+            }
+        };
+        for token in list_out.split('\0') {
+            if token.is_empty() {
+                finish_stanza(current_wt.take(), current_branch.take());
+                continue;
+            }
+            if let Some(wt) = token.strip_prefix("worktree ") {
+                current_wt = Some(PathBuf::from(wt));
+            } else if let Some(branch) = token.strip_prefix("branch ") {
+                current_branch = Some(branch.to_string());
+            }
+        }
+        finish_stanza(current_wt.take(), current_branch.take());
+        Ok(matched_porcelain)
+    }
+
+    /// Verifies physical directory identity and bidirectional Git worktree registration
+    /// before executing any write or shell dispatch against a prepared worktree.
+    pub fn verify_dispatch_worktree(&self, handle_id: &str) -> CodeResult<PathBuf> {
+        let record = self
+            .record(handle_id)
+            .ok_or_else(|| CodeError::InvalidArgument("workspace is not prepared".into()))?;
+        let expected_ids = self
+            .dir_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(handle_id)
+            .copied()
+            .ok_or_else(|| {
+                CodeError::Conflict("worktree physical identity is no longer registered".into())
+            })?;
+
+        let real_repo = resolve_real_root(&record.repo_root)?;
+        let real_wt = resolve_real_root(&record.worktree_path)?;
+        let actual_repo_id =
+            physical_dir_id(&real_repo).map_err(|e| CodeError::Io(e.to_string()))?;
+        let actual_wt_id = physical_dir_id(&real_wt).map_err(|e| CodeError::Io(e.to_string()))?;
+        if actual_repo_id != expected_ids.0 || actual_wt_id != expected_ids.1 {
+            return Err(CodeError::Conflict(
+                "worktree or repository physical directory identity changed since prepare".into(),
+            ));
+        }
+
+        if record.git_worktree {
+            if !self
+                .check_registration_with_branch(&real_repo, &real_wt, Some(&record.branch))
+                .unwrap_or(false)
+            {
+                return Err(CodeError::Conflict(
+                    "worktree bidirectional git registration verification failed".into(),
+                ));
+            }
+        } else {
+            if real_wt.join(".git").exists() {
+                return Err(CodeError::Conflict(
+                    "unborn worktree unexpectedly gained a .git entry".into(),
+                ));
+            }
+            if !self.git.is_unborn(&real_repo) {
+                return Err(CodeError::Conflict(
+                    "unborn repository state changed before dispatch".into(),
+                ));
+            }
+        }
+        Ok(real_wt)
     }
 
     /// Looks up a live record by handle id.
@@ -562,8 +728,18 @@ impl WorktreeSupervisor {
 
     /// Releases a worktree: prunes git metadata and (optionally) deletes the directory.
     pub fn release(&self, handle_id: &str) -> CodeResult<ReleaseOutcome> {
+        self.release_with_deadline(handle_id, None)
+    }
+
+    /// Releases a worktree within `deadline`, returning a timeout conflict if lock
+    /// acquisition or git cleanup cannot finish in time (leaving locks intact for retry).
+    pub fn release_with_deadline(
+        &self,
+        handle_id: &str,
+        deadline: Option<Instant>,
+    ) -> CodeResult<ReleaseOutcome> {
         let op_mutex = self.op_lock(handle_id);
-        let _op_guard = op_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        let _op_guard = Self::lock_mutex_with_deadline(&op_mutex, deadline, "worktree op lock")?;
         let Some(record) = self.lock().get(handle_id).cloned() else {
             return Ok(ReleaseOutcome::NotFound);
         };
@@ -591,8 +767,10 @@ impl WorktreeSupervisor {
             match status {
                 Ok(s) if s.is_empty() || !self.config.keep_dirty_on_release => {
                     let repo_mutex = self.repo_lock(&record.repo_root)?;
-                    let _repo_guard = repo_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _repo_file_lock = self.acquire_repo_file_lock(&record.repo_root)?;
+                    let _repo_guard =
+                        Self::lock_mutex_with_deadline(&repo_mutex, deadline, "repo mutex")?;
+                    let _repo_file_lock =
+                        self.acquire_repo_file_lock_with_deadline(&record.repo_root, deadline)?;
                     let mut args = vec![std::ffi::OsStr::new("worktree"), "remove".as_ref()];
                     if !self.config.keep_dirty_on_release {
                         args.push("--force".as_ref());
@@ -614,6 +792,10 @@ impl WorktreeSupervisor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(handle_id);
+        self.dir_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(handle_id);
         self.prune_op_lock(handle_id);
         self.prune_repo_lock(&common_dir);
         Ok(outcome)
@@ -629,6 +811,26 @@ impl WorktreeSupervisor {
                 (h, outcome)
             })
             .collect()
+    }
+
+    /// Releases every live worktree within a shared `deadline`, failing closed on timeout
+    /// so un-released locks remain held for subsequent shutdown retries.
+    pub fn release_all_with_deadline(
+        &self,
+        deadline: Instant,
+    ) -> CodeResult<Vec<(String, ReleaseOutcome)>> {
+        let handles: Vec<String> = self.lock().keys().cloned().collect();
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if Instant::now() >= deadline {
+                return Err(CodeError::Conflict(format!(
+                    "worktree release timed out before releasing `{handle}`"
+                )));
+            }
+            let outcome = self.release_with_deadline(&handle, Some(deadline))?;
+            results.push((handle, outcome));
+        }
+        Ok(results)
     }
 
     /// Inspects the live git state of a worktree (branch, cleanliness, unmerged paths).

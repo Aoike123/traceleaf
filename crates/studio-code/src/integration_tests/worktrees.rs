@@ -419,3 +419,65 @@ fn release_preserves_a_foreign_repository_replacing_a_registered_worktree() {
         "initial"
     );
 }
+
+#[test]
+fn write_and_shell_dispatch_reject_swapped_or_unregistered_worktree() {
+    let repo = TempRepo::new("swap-dispatch");
+    repo.write("a.txt", "initial\n");
+    repo.commit_all("init");
+    let wt_root = TempDir::new("swap-dispatch-root");
+
+    let studio = studio(wt_root.path());
+    let ctx = session_ctx(repo.path(), "thr-swap");
+    let handle =
+        block_on(studio.prepare_workspace(prepare_req(repo.path(), "thr-swap"))).expect("prepare");
+    let wt_path = handle.effective_cwd.clone();
+
+    // Swap the worktree directory on disk with a separate unrelated git repository.
+    let backup_path = wt_root.path().join("backup-wt");
+    std::fs::rename(&wt_path, &backup_path).unwrap();
+    std::fs::create_dir_all(&wt_path).unwrap();
+    repo.git.run_ok(&wt_path, ["init"]).unwrap();
+    std::fs::write(wt_path.join("a.txt"), "foreign\n").unwrap();
+
+    for (name, args) in [
+        ("code_write", json!({ "path": "pwn.txt", "content": "bad" })),
+        (
+            "code_edit",
+            json!({ "path": "a.txt", "old_string": "foreign", "new_string": "x" }),
+        ),
+        ("code_revert", json!({ "path": "a.txt" })),
+        ("code_shell", json!({ "command": "echo nope" })),
+    ] {
+        let err = block_on(studio.call_tool(&ctx, call(name, args)))
+            .expect_err(&format!("{name} must fail closed on swapped worktree"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("identity") || msg.contains("registration"),
+            "unexpected error for {name}: {msg}"
+        );
+    }
+    assert!(!wt_path.join("pwn.txt").exists());
+
+    // Restore original directory, then unregister from git (`worktree remove` or delete `.git` backlink).
+    std::fs::remove_dir_all(&wt_path).unwrap();
+    std::fs::rename(&backup_path, &wt_path).unwrap();
+    let admin_dir = repo
+        .git
+        .run_ok(&wt_path, ["rev-parse", "--absolute-git-dir"])
+        .unwrap();
+    std::fs::remove_dir_all(admin_dir.trim()).unwrap();
+
+    let err_unreg = block_on(studio.call_tool(
+        &ctx,
+        call(
+            "code_write",
+            json!({ "path": "unreg.txt", "content": "bad" }),
+        ),
+    ))
+    .expect_err("write must fail when git worktree registration is removed");
+    assert!(
+        err_unreg.to_string().contains("registration"),
+        "unexpected error: {err_unreg}"
+    );
+}

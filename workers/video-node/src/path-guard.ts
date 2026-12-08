@@ -153,12 +153,18 @@ export function resolveCanonicalPath(rawTarget: string): string {
   return path.join(realAncestor, ...trailing);
 }
 
+function normalizeNtfsSegment(segment: string): string {
+  const beforeAds = segment.split(':')[0] ?? segment;
+  return beforeAds.replace(/[.\s]+$/g, '').toLowerCase();
+}
+
 export function assertNoHiddenMetadataSegments(relPath: string): void {
   const parts = relPath.replaceAll('\\', '/').split('/');
   for (const seg of parts) {
-    const lower = seg.toLowerCase();
-    if (lower === '.meridian' || lower === '.vw') {
-      throw new PathGuardError(`hidden metadata directory forbidden inside workspace: ${relPath}`);
+    if (!seg || seg === '.') continue;
+    const norm = normalizeNtfsSegment(seg);
+    if (norm === '.meridian' || norm === '.vw' || norm === '.git') {
+      throw new PathGuardError(`reserved workspace directory forbidden: ${relPath}`);
     }
   }
 }

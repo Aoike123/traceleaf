@@ -240,16 +240,20 @@ pub trait PtyBackend: Send + Sync {
 /// Default bounded reap/pipe-drain deadline after terminating a child process tree.
 const DEFAULT_PTY_REAP_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn join_until(handle: JoinHandle<()>, deadline: Instant) -> bool {
+fn try_join_until(handle: JoinHandle<()>, deadline: Instant) -> Result<(), JoinHandle<()>> {
     while !handle.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     if handle.is_finished() {
         let _ = handle.join();
-        true
+        Ok(())
     } else {
-        false
+        Err(handle)
     }
+}
+
+fn join_until(handle: JoinHandle<()>, deadline: Instant) -> bool {
+    try_join_until(handle, deadline).is_ok()
 }
 
 /// Pipes-based backend built on `std::process::Command`.
@@ -491,6 +495,9 @@ impl CommandPtyRunner {
 
     /// Terminates all active sessions and joins reader/waiter threads up to `timeout`.
     ///
+    /// Any un-reaped sessions or unfinished waiter threads are retained so subsequent
+    /// shutdown retries can finish reaping them.
+    ///
     /// # Errors
     ///
     /// Returns [`CodeError::Process`] listing any un-reaped session IDs/PIDs if `timeout`
@@ -507,21 +514,32 @@ impl CommandPtyRunner {
             proc_guard.terminate();
         }
         let mut un_reaped: Vec<String> = Vec::new();
-        for entry in entries {
-            let drained = if let Some(waiter) = entry.waiter {
-                join_until(waiter, deadline)
-            } else {
-                true
-            };
-            if !drained {
+        let mut retained_entries: BTreeMap<String, SessionEntry> = BTreeMap::new();
+        for mut entry in entries {
+            let waiter_remaining = entry
+                .waiter
+                .take()
+                .and_then(|waiter| try_join_until(waiter, deadline).err());
+            if let Some(pending_waiter) = waiter_remaining {
+                entry.waiter = Some(pending_waiter);
                 un_reaped.push(format!("{} (pid={})", entry.id, entry.pid));
+                retained_entries.insert(entry.id.clone(), entry);
             } else {
                 let mut proc_guard = entry.process.lock().unwrap_or_else(PoisonError::into_inner);
                 if !proc_guard.reaped && !matches!(proc_guard.try_wait(), Ok(Some(_))) {
+                    drop(proc_guard);
                     un_reaped.push(format!("{} (pid={})", entry.id, entry.pid));
+                    retained_entries.insert(entry.id.clone(), entry);
                 }
             }
         }
+        if !retained_entries.is_empty() {
+            let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            for (id, entry) in retained_entries {
+                guard.entry(id).or_insert(entry);
+            }
+        }
+
         let finished: Vec<JoinHandle<()>> = {
             let mut guard = self
                 .finished_waiters
@@ -529,11 +547,20 @@ impl CommandPtyRunner {
                 .unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
+        let mut retained_waiters: Vec<JoinHandle<()>> = Vec::new();
         for waiter in finished {
-            if !join_until(waiter, deadline) {
+            if let Err(pending_waiter) = try_join_until(waiter, deadline) {
                 un_reaped.push("finished-waiter".to_string());
+                retained_waiters.push(pending_waiter);
             }
         }
+        if !retained_waiters.is_empty() {
+            self.finished_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(retained_waiters);
+        }
+
         if !un_reaped.is_empty() {
             return Err(CodeError::Process(format!(
                 "pty shutdown timed out draining pipes/reaping processes: {}",

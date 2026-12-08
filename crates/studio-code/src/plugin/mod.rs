@@ -129,7 +129,8 @@ impl CodeStudio {
         run_blocking("code shutdown task", move || {
             let deadline = Instant::now() + timeout;
             cancel_all_registered(&shells)?;
-            if let Err(remaining) = gate.wait_all_drained_timeout(timeout) {
+            let gate_budget = deadline.saturating_duration_since(Instant::now());
+            if let Err(remaining) = gate.wait_all_drained_timeout(gate_budget) {
                 let active = active_shell_summary(&shells);
                 return Err(StudioError::Message(format!(
                     "code studio shutdown timed out draining {remaining} in-flight call(s); worktree locks retained; active shells: [{}]",
@@ -142,7 +143,11 @@ impl CodeStudio {
                     "code studio shutdown timed out draining PTY sessions; worktree locks retained: {err}"
                 )));
             }
-            supervisor.release_all();
+            if let Err(err) = supervisor.release_all_with_deadline(deadline) {
+                return Err(StudioError::Message(format!(
+                    "code studio shutdown timed out releasing worktrees; locks retained: {err}"
+                )));
+            }
             Ok::<(), StudioError>(())
         })
         .await??;
@@ -905,6 +910,78 @@ mod tests {
             .shutdown_with_timeout(std::time::Duration::from_secs(10))
             .await;
         let _ = shell_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_threads_deadline_into_repo_lock_release_and_retries_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "meridian-code-repo-lock-deadline-{}-{}",
+            std::process::id(),
+            crate::worktree::now_ms()
+        ));
+        let repo_dir = dir.join("repo");
+        let wt_root = dir.join("wt-root");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let git = GitRunner::default();
+        git.run_ok(&repo_dir, ["init"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "user.email", "t@example.invalid"])
+            .unwrap();
+        git.run_ok(&repo_dir, ["config", "user.name", "T"]).unwrap();
+        git.run_ok(&repo_dir, ["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+        git.run_ok(&repo_dir, ["add", "-A"]).unwrap();
+        git.run_ok(&repo_dir, ["commit", "-m", "init"]).unwrap();
+
+        let studio = CodeStudio::with_config(
+            git,
+            WorktreeConfig {
+                root: wt_root,
+                data_dir: Some(data_dir),
+                ..Default::default()
+            },
+        );
+        let handle = studio
+            .prepare_workspace(PrepareWorkspaceReq {
+                workspace_id: "ws-lock-dl".into(),
+                root_path: repo_dir.clone(),
+                thread_id: "thr-lock-dl".into(),
+                role_id: "architect".into(),
+            })
+            .await
+            .unwrap();
+
+        // Hold the repository file lock externally to force `release_all_with_deadline` timeout.
+        let common_dir = studio.supervisor.canonical_common_dir(&repo_dir).unwrap();
+        let repo_lock_path = studio.supervisor.repo_lock_path(&common_dir);
+        let external_repo_lock = os_core::locks::acquire_file_lock(&repo_lock_path).unwrap();
+
+        let started = Instant::now();
+        let err = studio
+            .shutdown_with_timeout(Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "shutdown must respect bounded deadline while repo lock is held (elapsed: {:?})",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("releasing worktrees"));
+        assert!(studio.supervisor.has_active_lock(&handle.handle_id));
+
+        drop(external_repo_lock);
+        studio
+            .shutdown_with_timeout(Duration::from_secs(5))
+            .await
+            .expect("retry shutdown after repo lock release must succeed");
+        assert!(!studio.supervisor.has_active_lock(&handle.handle_id));
+        assert!(studio.supervisor.records().is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

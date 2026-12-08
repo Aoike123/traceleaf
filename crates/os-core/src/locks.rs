@@ -92,6 +92,9 @@ fn open_lock_file(lock_path: &Path) -> Result<File, OsError> {
 /// Exclusive cross-process OS advisory file lock (`LockFileEx` on Windows, `flock` on Unix).
 ///
 /// The underlying OS lock is released automatically when dropped.
+///
+/// Callers must keep the backing lockfile persistent on disk and never unlink it after
+/// unlocking; unlinking a lockfile on Unix breaks inode continuity for concurrent waiters.
 #[derive(Debug)]
 pub struct HostFileLock {
     path: PathBuf,
@@ -123,6 +126,30 @@ impl Drop for HostFileLock {
     }
 }
 
+#[cfg(unix)]
+fn locked_file_matches_path(file: &File, lock_path: &Path) -> Result<bool, OsError> {
+    use std::os::unix::fs::MetadataExt;
+    let fd_meta = file.metadata().map_err(storage)?;
+    match fs::symlink_metadata(lock_path) {
+        Ok(path_meta) => {
+            if is_reparse_or_symlink(&path_meta) || !path_meta.is_file() {
+                return Err(OsError::InvalidArgument(format!(
+                    "lock file target is not a regular file: {}",
+                    lock_path.display()
+                )));
+            }
+            Ok(fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(storage(err)),
+    }
+}
+
+#[cfg(not(unix))]
+fn locked_file_matches_path(_file: &File, _lock_path: &Path) -> Result<bool, OsError> {
+    Ok(true)
+}
+
 /// Acquires an exclusive cross-process OS file lock at `lock_path`, blocking until available.
 ///
 /// # Errors
@@ -130,18 +157,22 @@ impl Drop for HostFileLock {
 /// Returns [`OsError::InvalidArgument`] if `lock_path` is empty or points to a symlink/directory,
 /// or [`OsError::Storage`] if opening or locking the file fails.
 pub fn acquire_file_lock(lock_path: &Path) -> Result<HostFileLock, OsError> {
-    let file = open_lock_file(lock_path)?;
     loop {
-        match file.lock() {
-            Ok(()) => {
-                return Ok(HostFileLock {
-                    path: lock_path.to_path_buf(),
-                    file,
-                });
+        let file = open_lock_file(lock_path)?;
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(storage(err)),
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(storage(err)),
         }
+        if locked_file_matches_path(&file, lock_path)? {
+            return Ok(HostFileLock {
+                path: lock_path.to_path_buf(),
+                file,
+            });
+        }
+        let _ = file.unlock();
     }
 }
 
@@ -154,21 +185,25 @@ pub fn acquire_file_lock(lock_path: &Path) -> Result<HostFileLock, OsError> {
 /// Returns [`OsError::InvalidArgument`] if `lock_path` is invalid, or [`OsError::Storage`]
 /// if opening or probing the lock fails.
 pub fn try_acquire_file_lock(lock_path: &Path) -> Result<Option<HostFileLock>, OsError> {
-    let file = open_lock_file(lock_path)?;
     loop {
-        match file.try_lock() {
-            Ok(()) => {
-                return Ok(Some(HostFileLock {
-                    path: lock_path.to_path_buf(),
-                    file,
-                }));
+        let file = open_lock_file(lock_path)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(err)) if err.kind() == ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(storage(err)),
             }
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::fs::TryLockError::Error(err)) if err.kind() == ErrorKind::Interrupted => {
-                continue;
-            }
-            Err(std::fs::TryLockError::Error(err)) => return Err(storage(err)),
         }
+        if locked_file_matches_path(&file, lock_path)? {
+            return Ok(Some(HostFileLock {
+                path: lock_path.to_path_buf(),
+                file,
+            }));
+        }
+        let _ = file.unlock();
     }
 }
 
@@ -640,6 +675,69 @@ mod tests {
                 let mut buf = Vec::new();
                 let _ = std::io::stdin().read_to_end(&mut buf);
             }
+            "handoff" => {
+                let lock_path = PathBuf::from(
+                    std::env::var_os("MERIDIAN_LOCK_PATH").expect("MERIDIAN_LOCK_PATH"),
+                );
+                let state_path = PathBuf::from(
+                    std::env::var_os("MERIDIAN_LOCK_STATE").expect("MERIDIAN_LOCK_STATE"),
+                );
+                let log_path = PathBuf::from(
+                    std::env::var_os("MERIDIAN_LOCK_LOG").expect("MERIDIAN_LOCK_LOG"),
+                );
+                let go_path =
+                    PathBuf::from(std::env::var_os("MERIDIAN_LOCK_GO").expect("MERIDIAN_LOCK_GO"));
+                let worker_id =
+                    std::env::var("MERIDIAN_LOCK_WORKER").expect("MERIDIAN_LOCK_WORKER");
+                let rounds: usize = std::env::var("MERIDIAN_LOCK_ROUNDS")
+                    .expect("MERIDIAN_LOCK_ROUNDS")
+                    .parse()
+                    .expect("parse rounds");
+
+                println!("READY:{worker_id}");
+                let _ = std::io::stdout().flush();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !go_path.exists() {
+                    assert!(Instant::now() < deadline, "timed out waiting for go signal");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+
+                for round in 0..rounds {
+                    let guard = acquire_file_lock(&lock_path).expect("acquire persistent lock");
+                    let prev = fs::read_to_string(&state_path).unwrap_or_default();
+                    assert!(
+                        prev.trim().is_empty(),
+                        "concurrent holder observed in {worker_id} round {round}: `{prev}`"
+                    );
+                    fs::write(&state_path, &worker_id).expect("write active holder");
+                    {
+                        let mut log = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&log_path)
+                            .expect("open log");
+                        writeln!(log, "ENTER {worker_id} {round}").expect("write enter");
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                    let observed = fs::read_to_string(&state_path).expect("read active holder");
+                    assert_eq!(
+                        observed.trim(),
+                        worker_id,
+                        "active holder overwritten mid-critical-section"
+                    );
+                    fs::write(&state_path, "").expect("clear active holder");
+                    {
+                        let mut log = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&log_path)
+                            .expect("open log");
+                        writeln!(log, "EXIT {worker_id} {round}").expect("write exit");
+                    }
+                    guard.unlock().expect("unlock persistent lock");
+                    std::thread::yield_now();
+                }
+            }
             other => panic!("unexpected MERIDIAN_LOCK_CHILD_MODE: {other}"),
         }
     }
@@ -747,6 +845,93 @@ mod tests {
         drop(c2.stdin.take());
         assert!(c2.wait().unwrap().success());
         drop(r2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_process_lock_handoff_preserves_mutual_exclusion() {
+        let dir = scratch_dir("xproc-handoff-3");
+        let lock_path = dir.join("locks").join("persistent.lock");
+        let state_path = dir.join("state.txt");
+        let log_path = dir.join("handoff.log");
+        let go_path = dir.join("go");
+        fs::write(&state_path, "").unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        let rounds = 5usize;
+        let mut children = Vec::new();
+        for idx in 0..3 {
+            let worker = format!("w{idx}");
+            let mut child = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "locks::tests::cross_process_helper_entry",
+                    "--nocapture",
+                ])
+                .env("MERIDIAN_LOCK_CHILD_MODE", "handoff")
+                .env("MERIDIAN_LOCK_PATH", &lock_path)
+                .env("MERIDIAN_LOCK_STATE", &state_path)
+                .env("MERIDIAN_LOCK_LOG", &log_path)
+                .env("MERIDIAN_LOCK_GO", &go_path)
+                .env("MERIDIAN_LOCK_WORKER", &worker)
+                .env("MERIDIAN_LOCK_ROUNDS", rounds.to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "worker {worker} exited before READY");
+                if line.trim() == format!("READY:{worker}") {
+                    break;
+                }
+            }
+            children.push((worker, child, reader));
+        }
+
+        fs::write(&go_path, b"go").unwrap();
+        for (worker, mut child, reader) in children {
+            let status = child.wait().unwrap();
+            drop(reader);
+            assert!(status.success(), "worker {worker} failed: {status}");
+        }
+
+        assert!(
+            lock_path.is_file(),
+            "persistent lockfile must remain on disk across handoffs"
+        );
+        let log = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 3 * rounds * 2);
+        let mut active: Option<String> = None;
+        for line in lines {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(parts.len(), 3, "unexpected log line: {line}");
+            match parts[0] {
+                "ENTER" => {
+                    assert!(
+                        active.is_none(),
+                        "mutual exclusion violated: {:?} entered while {:?} held lock",
+                        parts[1],
+                        active
+                    );
+                    active = Some(format!("{}:{}", parts[1], parts[2]));
+                }
+                "EXIT" => {
+                    assert_eq!(
+                        active.as_deref(),
+                        Some(format!("{}:{}", parts[1], parts[2]).as_str()),
+                        "mismatched exit for {line}"
+                    );
+                    active = None;
+                }
+                other => panic!("unexpected event {other}"),
+            }
+        }
+        assert!(active.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
