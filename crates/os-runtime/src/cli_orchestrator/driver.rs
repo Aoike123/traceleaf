@@ -106,6 +106,7 @@ pub type CliFrameDriver = dyn CliProtocolDriver;
 #[derive(Clone)]
 pub struct CliDriverRegistry {
     drivers: Vec<(CliProtocol, Arc<CliFrameDriver>)>,
+    driver_overrides: Vec<(String, Arc<CliFrameDriver>)>,
 }
 
 impl Default for CliDriverRegistry {
@@ -123,6 +124,7 @@ impl Default for CliDriverRegistry {
                     Arc::new(super::dsh::DshHeadlessDriver),
                 ),
             ],
+            driver_overrides: Vec::new(),
         }
     }
 }
@@ -137,11 +139,36 @@ impl CliDriverRegistry {
         }
     }
 
+    /// Install a frame driver keyed by explicit `driver_id` (superseding protocol defaults).
+    pub fn register_for_driver_id(
+        &mut self,
+        driver_id: impl Into<String>,
+        driver: Arc<CliFrameDriver>,
+    ) {
+        let id = driver_id.into();
+        if let Some((_, slot)) = self.driver_overrides.iter_mut().find(|(d, _)| *d == id) {
+            *slot = driver;
+        } else {
+            self.driver_overrides.push((id, driver));
+        }
+    }
+
+    #[must_use]
     pub fn get(&self, protocol: &CliProtocol) -> Option<&CliFrameDriver> {
         self.drivers
             .iter()
             .find(|(p, _)| p == protocol)
             .map(|(_, d)| d.as_ref())
+    }
+
+    /// Resolve a frame driver for `(protocol, driver_id)`, preferring explicit driver overrides.
+    #[must_use]
+    pub fn resolve(&self, protocol: &CliProtocol, driver_id: &str) -> Option<&CliFrameDriver> {
+        self.driver_overrides
+            .iter()
+            .find(|(id, _)| id == driver_id)
+            .map(|(_, d)| d.as_ref())
+            .or_else(|| self.get(protocol))
     }
 }
 

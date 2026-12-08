@@ -38,9 +38,11 @@ use os_governance::{SqliteAttentionQueue, SqliteLeaseManager};
 use os_pool::{CodexAccountRegistry, ManagedPoolRouter, QuotaGuardRegistry};
 use os_runtime::{
     AgentRuntimeImpl, DelegationPolicy, ExecutionTrack, RuntimeConfig,
-    cli_orchestrator::{CliLauncher, CliOrchestrator, ProcessCliLauncher},
+    cli_orchestrator::{
+        CliDriverRegistry, CliFrameDriver, CliLauncher, CliOrchestrator, ProcessCliLauncher,
+    },
     native_loop::{ByteEstimator, NativeLoopDriver},
-    wire::{ReqwestWireTransport, WireTransport},
+    wire::{ReqwestWireTransport, WireFamily, WireProtocolRegistry, WireTransport},
 };
 use os_scheduler::SqliteScheduler;
 use os_studio_sdk::{StudioError, StudioPlugin, StudioRegistry};
@@ -184,6 +186,10 @@ pub struct AppOptions {
     pub extra_role_tools: HashMap<(String, String), HashSet<String>>,
     /// Additional media drivers registered after the built-in media drivers.
     pub extra_media_drivers: Vec<Arc<dyn studio_video_drivers::MediaDriver>>,
+    /// Additional custom LLM wire protocol adapters registered alongside built-ins.
+    pub extra_llm_protocols: Vec<(String, WireFamily)>,
+    /// Additional custom CLI frame drivers registered by `driver_id`.
+    pub extra_cli_protocols: Vec<(String, Arc<CliFrameDriver>)>,
 }
 
 pub(crate) fn default_role_tools() -> HashMap<(String, String), HashSet<String>> {
@@ -648,7 +654,9 @@ impl MeridianApp {
         });
         let mut media_registry = studio_video_drivers::MediaDriverRegistry::with_builtins();
         for driver in options.extra_media_drivers {
-            media_registry.register(driver);
+            media_registry
+                .try_register(driver)
+                .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
         }
         let media_drivers = Arc::new(media_registry);
 
@@ -722,8 +730,17 @@ impl MeridianApp {
         for (key, tools) in options.extra_role_tools {
             role_tools.entry(key).or_default().extend(tools);
         }
+        let mut wire_protocols = WireProtocolRegistry::new();
+        for (name, family) in options.extra_llm_protocols {
+            wire_protocols.register(name, family);
+        }
+        let mut cli_drivers = CliDriverRegistry::default();
+        for (driver_id, frame_driver) in options.extra_cli_protocols {
+            cli_drivers.register_for_driver_id(driver_id, frame_driver);
+        }
         let config = RuntimeConfig {
             studios: studios.as_map().clone(),
+            cli_drivers,
             role_tools: role_tools.clone(),
             delegation_resolver: Some(Arc::new(AppDelegationResolver {
                 db: db.clone(),
@@ -734,7 +751,8 @@ impl MeridianApp {
             data_dir: Some(data_dir.clone()),
             ..Default::default()
         };
-        let runtime = AgentRuntimeImpl::new(config, native, cli, db.clone());
+        let runtime = AgentRuntimeImpl::new(config, native, cli, db.clone())
+            .with_wire_protocols(wire_protocols);
 
         Ok(Self {
             app_version,
@@ -868,18 +886,53 @@ impl MeridianApp {
     }
 
     pub async fn shutdown(&self) -> Vec<(String, os_studio_sdk::StudioError)> {
-        // Bound each studio plugin and pending telemetry drain so one hung plugin cannot hang exit.
-        const STUDIO_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-        const TELEMETRY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+        const APP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+        self.shutdown_with_timeout(APP_SHUTDOWN_TIMEOUT).await
+    }
 
-        self.runtime.shutdown().await;
-        let report = self
-            .studios
-            .shutdown_all_with_timeout(STUDIO_SHUTDOWN_TIMEOUT)
-            .await;
-        for (plugin_id, err) in &report.errors {
-            self.record_background_error("studio_shutdown", format!("{plugin_id}: {err}"));
-        }
+    pub async fn shutdown_with_timeout(
+        &self,
+        total_timeout: Duration,
+    ) -> Vec<(String, os_studio_sdk::StudioError)> {
+        // Enforce a single bounded remaining deadline across runtime, studio plugins, and telemetry.
+        let deadline = tokio::time::Instant::now() + total_timeout;
+        let rem_rt = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.runtime.shutdown_with_timeout(rem_rt).await;
+
+        let rem_studios = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let studios = self.studios.clone();
+        let mut studio_task =
+            tokio::spawn(async move { studios.shutdown_all_with_timeout(rem_studios).await });
+        let errors = match tokio::time::timeout(rem_studios, &mut studio_task).await {
+            Ok(Ok(report)) => {
+                for (plugin_id, err) in &report.errors {
+                    self.record_background_error("studio_shutdown", format!("{plugin_id}: {err}"));
+                }
+                for plugin_id in &report.timed_out_plugins {
+                    self.record_background_error(
+                        "studio_shutdown",
+                        format!("studio `{plugin_id}` shutdown timed out"),
+                    );
+                }
+                report.errors
+            }
+            Ok(Err(join_err)) => {
+                self.record_background_error("studio_shutdown", format!("join failed: {join_err}"));
+                Vec::new()
+            }
+            Err(_) => {
+                studio_task.abort();
+                self.record_background_error(
+                    "studio_shutdown",
+                    format!(
+                        "studio registry shutdown timed out after {}ms",
+                        rem_studios.as_millis()
+                    ),
+                );
+                Vec::new()
+            }
+        };
+
         let mut pending = std::mem::take(
             &mut *self
                 .pending_telemetry
@@ -887,15 +940,20 @@ impl MeridianApp {
                 .expect("pending telemetry lock poisoned"),
         );
         if !pending.is_empty() {
-            let drain = async {
-                for handle in pending.drain(..) {
-                    let _ = handle.await;
-                }
-            };
-            if tokio::time::timeout(TELEMETRY_DRAIN_TIMEOUT, drain)
+            let rem_tel = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let timed_out = if rem_tel.is_zero() {
+                true
+            } else {
+                let handles = &mut pending;
+                tokio::time::timeout(rem_tel, async {
+                    for handle in handles.iter_mut() {
+                        let _ = handle.await;
+                    }
+                })
                 .await
                 .is_err()
-            {
+            };
+            if timed_out {
                 for handle in pending {
                     handle.abort();
                 }
@@ -903,17 +961,19 @@ impl MeridianApp {
                     "telemetry_shutdown",
                     format!(
                         "pending telemetry drain timed out after {}ms",
-                        TELEMETRY_DRAIN_TIMEOUT.as_millis()
+                        rem_tel.as_millis()
                     ),
                 );
             }
         }
-        report.errors
+        errors
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_extensibility;
 
 struct AppVoiceAssetResolver {
     db: OsDb,

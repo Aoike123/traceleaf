@@ -71,7 +71,12 @@ impl CliLaunch {
     }
 
     /// Validate or prepare the execution home directory according to `auth_mode`.
-    pub(super) fn verified_home(&self) -> Result<Option<PathBuf>, RuntimeError> {
+    pub(crate) fn verified_home(&self) -> Result<Option<PathBuf>, RuntimeError> {
+        if self.driver.driver_id == "agy" && self.driver.auth_mode == CliAuthMode::HostAuth {
+            return Err(RuntimeError::InvalidArgument(
+                "agy CLI driver must use isolated_home auth_mode (host_auth is forbidden)".into(),
+            ));
+        }
         match self.driver.auth_mode {
             CliAuthMode::HostAuth => Ok(None),
             CliAuthMode::ApiKeyIsolated => verify_probe_home(&self.home).map(Some),
@@ -560,9 +565,21 @@ mcpName = "studio"
 decision = "allow"
 priority = 999
 "#;
-                    let mut policy_file = create_workspace_file(dir, &name).map_err(error)?;
-                    policy = Some(PolicyFile(path.clone()));
-                    std::io::Write::write_all(&mut policy_file, rules.as_bytes()).map_err(error)?;
+                    let dir_owned = dir.clone();
+                    let name_owned = name.clone();
+                    let path_for_write = path.clone();
+                    let rules_bytes = rules.as_bytes().to_vec();
+                    let written_policy = tokio::task::spawn_blocking(move || {
+                        let mut policy_file = create_workspace_file(&dir_owned, &name_owned)?;
+                        let guard = PolicyFile(path_for_write);
+                        std::io::Write::write_all(&mut policy_file, &rules_bytes)
+                            .map_err(|e| os_core::OsError::Storage(e.to_string()))?;
+                        Ok::<_, os_core::OsError>(guard)
+                    })
+                    .await
+                    .map_err(error)?
+                    .map_err(RuntimeError::from)?;
+                    policy = Some(written_policy);
                     cmd.args(["--allowed-mcp-server-names", "studio", "--admin-policy"])
                         .arg(&path);
                     if let Some(m) = &c.model {
@@ -604,9 +621,21 @@ priority = 999
                     c,
                     c.api_secret.as_ref().and(driver.api_key_env.as_deref()),
                 )?;
-                let mut patch_file = create_workspace_file(dir, &name).map_err(error)?;
-                policy = Some(PolicyFile(path.clone()));
-                std::io::Write::write_all(&mut patch_file, yaml.as_bytes()).map_err(error)?;
+                let dir_owned = dir.clone();
+                let name_owned = name.clone();
+                let path_for_write = path.clone();
+                let yaml_bytes = yaml.into_bytes();
+                let written_policy = tokio::task::spawn_blocking(move || {
+                    let mut patch_file = create_workspace_file(&dir_owned, &name_owned)?;
+                    let guard = PolicyFile(path_for_write);
+                    std::io::Write::write_all(&mut patch_file, &yaml_bytes)
+                        .map_err(|e| os_core::OsError::Storage(e.to_string()))?;
+                    Ok::<_, os_core::OsError>(guard)
+                })
+                .await
+                .map_err(error)?
+                .map_err(RuntimeError::from)?;
+                policy = Some(written_policy);
                 env.insert("DSH_PERMISSION_MODE".into(), "read-only".into());
                 env.insert("DSH_TELEMETRY_DISABLED".into(), "1".into());
                 if driver.args.is_empty() {

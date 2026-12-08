@@ -270,10 +270,19 @@ impl Job {
         members: io::Result<Vec<(u32, OwnedHandle)>>,
         launcher: Option<u32>,
     ) -> io::Result<()> {
-        use std::time::{Duration, Instant};
+        self.wait_terminated_with_timeout(members, launcher, std::time::Duration::from_secs(2))
+    }
+
+    pub(super) fn wait_terminated_with_timeout(
+        self,
+        members: io::Result<Vec<(u32, OwnedHandle)>>,
+        launcher: Option<u32>,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        use std::time::Instant;
 
         let _taskkill = launcher.and_then(Taskkill::start);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + timeout;
         for (_, member) in members? {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);

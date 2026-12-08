@@ -100,6 +100,74 @@ impl AsyncProcessTree {
         Ok(status)
     }
 
+    /// Terminates the process tree and waits up to `timeout` for child exit.
+    ///
+    /// Returns `Ok(None)` if `timeout` elapses before the child finishes exiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if issuing termination fails.
+    pub async fn kill_and_wait_with_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            let launcher_pid = self.child.id();
+            let members = job.member_handles();
+            let terminate_res = job.terminate_immediate();
+            let _ = self.child.start_kill();
+            let wait_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let mut wait_handle = tokio::task::spawn_blocking(move || {
+                job.wait_terminated_with_timeout(members, launcher_pid, wait_budget)
+            });
+            match tokio::time::timeout(wait_budget, &mut wait_handle).await {
+                Ok(join_res) => {
+                    let wait_res = join_res.map_err(io::Error::other)?;
+                    terminate_res?;
+                    wait_res?;
+                }
+                Err(_) => {
+                    terminate_res?;
+                    return Ok(None);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            return match tokio::time::timeout(remaining, self.child.wait()).await {
+                Ok(res) => res.map(Some),
+                Err(_) => Ok(None),
+            };
+        }
+        #[cfg(unix)]
+        let pgid_kill_res = if let Some(pgid) = self.pgid.take() {
+            // SAFETY: Kills only the child process group created in `spawn`.
+            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if self.child.id().is_some() {
+            let _ = self.child.start_kill();
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let status = match tokio::time::timeout(remaining, self.child.wait()).await {
+            Ok(res) => Some(res?),
+            Err(_) => None,
+        };
+        #[cfg(unix)]
+        pgid_kill_res?;
+        Ok(status)
+    }
+
     /// Initiates tree termination without blocking the calling thread.
     ///
     /// Safe to invoke inside `Drop` and during Tokio runtime shutdown without panicking.

@@ -52,4 +52,11 @@ The thread streaming hook (`useThreadStreaming.ts` `<= 450` lines) SHALL delegat
 
 #### Scenario: Pinned track switch requires explicit unpin_pool
 - **WHEN** a thread pinned to `pool-a` calls `switch_track` targeting `pool-b` with `unpin_pool = None` or `Some(false)`
-- **THEN** `switch_track` returns `Conflict` without altering `pinned_pool_id` or `track_json`, whereas calling with `unpin_pool = Some(true)` atomically clears the pin and updates both SQLite and runtime cache
+- **THEN** `switch_track` returns `Conflict` without altering `pinned_pool_id` or `track_json`, whereas calling with `unpin_pool = Some(true)` atomically clears the pin, resets `usage_priority` to `Matrix` (`usage_priority_explicit = true`), and updates both SQLite and runtime cache (and `unpin_pool = Some(true)` also clears the pin on compatible targets)
+
+### Requirement: Typed Adaptive Failure Classification
+`os-runtime` SHALL distinguish pre-claim candidate rejection (`DriverFailure::ClaimFailed`) from executed endpoint failures (`DriverFailure::Attempted`) so a CLI claim miss never excludes a previously healthy API endpoint during adaptive failover.
+
+#### Scenario: CLI pre-claim miss leaves prior healthy API endpoint eligible
+- **WHEN** an adaptive pool chain proposes a CLI candidate whose `PoolRouter::acquire` rejects pre-claim with `NoHealthyEndpoint`
+- **THEN** failover excludes only the rejected CLI endpoint and leaves healthy API endpoints in the pool chain eligible for rotation

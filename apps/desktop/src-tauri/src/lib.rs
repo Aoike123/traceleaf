@@ -65,7 +65,7 @@ impl BackgroundForwarders {
         }
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown_with_timeout(&self, timeout: std::time::Duration) {
         let _ = self.stop_tx.send(true);
         let mut handles = self
             .handles
@@ -80,14 +80,16 @@ impl BackgroundForwarders {
                 let _ = handle.await;
             }
         };
-        if tokio::time::timeout(FORWARDER_SHUTDOWN_TIMEOUT, drain)
-            .await
-            .is_err()
-        {
+        if timeout.is_zero() || tokio::time::timeout(timeout, drain).await.is_err() {
             for handle in handles {
                 handle.abort();
             }
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn shutdown(&self) {
+        self.shutdown_with_timeout(FORWARDER_SHUTDOWN_TIMEOUT).await;
     }
 }
 
@@ -266,13 +268,51 @@ async fn forward_runtime_events<R: tauri::Runtime>(
     let _ = tokio::time::timeout(FORWARDER_SHUTDOWN_TIMEOUT, telemetry_task).await;
 }
 
-/// Builds and runs the Meridian Tauri desktop shell, returning any startup error.
+const DESKTOP_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+async fn shutdown_desktop_resources(
+    forwarders: Option<&BackgroundForwarders>,
+    state: Option<&AppState>,
+    total_timeout: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    if let Some(forwarders) = forwarders {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        forwarders.shutdown_with_timeout(remaining).await;
+    }
+    if let Some(state) = state {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let errors = state.app.shutdown_with_timeout(remaining).await;
+        for (studio_id, err) in errors {
+            state
+                .app
+                .record_background_error(&format!("studio_shutdown:{studio_id}"), err.to_string());
+        }
+    }
+}
+
+/// Builds and runs the Meridian Tauri desktop shell with default options, returning any startup error.
 ///
 /// # Errors
 /// Returns [`tauri::Error`] if Tauri context initialization or application setup fails.
 pub fn try_run() -> tauri::Result<()> {
+    try_run_with_options(os_app::AppOptions::default())
+}
+
+/// Builds and runs the Meridian Tauri desktop shell with custom host options, returning any startup error.
+///
+/// # Errors
+/// Returns [`tauri::Error`] if Tauri context initialization or application setup fails.
+pub fn try_run_with_options(options: os_app::AppOptions) -> tauri::Result<()> {
+    let options = std::sync::Mutex::new(Some(options));
     let app = tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
+            let options = options
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .unwrap_or_default();
+            let _ = &options;
             let fallback = app.path().app_data_dir().ok();
             let app_state = AppState::open_default(fallback, &app.path().resource_dir()?)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
@@ -358,18 +398,13 @@ pub fn try_run() -> tauri::Result<()> {
 
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
-            if let Some(forwarders) = app.try_state::<BackgroundForwarders>() {
-                tauri::async_runtime::block_on(forwarders.shutdown());
-            }
-            if let Some(state) = app.try_state::<AppState>() {
-                let errors = tauri::async_runtime::block_on(state.app.shutdown());
-                for (studio_id, err) in errors {
-                    state.app.record_background_error(
-                        &format!("studio_shutdown:{studio_id}"),
-                        err.to_string(),
-                    );
-                }
-            }
+            let forwarders = app.try_state::<BackgroundForwarders>();
+            let state = app.try_state::<AppState>();
+            tauri::async_runtime::block_on(shutdown_desktop_resources(
+                forwarders.as_deref(),
+                state.as_deref(),
+                DESKTOP_SHUTDOWN_TIMEOUT,
+            ));
         }
     });
     Ok(())
@@ -761,23 +796,148 @@ mod tests {
 
     #[tokio::test]
     async fn background_forwarders_and_hung_plugin_shutdown_is_bounded() {
+        use os_studio_sdk::{
+            ConcurrencyMode, PrepareWorkspaceReq, StudioContextBlock, StudioError, StudioManifest,
+            StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult, WorkspaceHandle,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ShutdownTestPlugin {
+            id: &'static str,
+            hang: bool,
+            entered: Option<Arc<tokio::sync::Notify>>,
+            completed: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl StudioPlugin for ShutdownTestPlugin {
+            fn manifest(&self) -> StudioManifest {
+                StudioManifest {
+                    id: self.id.into(),
+                    label: self.id.into(),
+                    icon: String::new(),
+                    concurrency_mode: ConcurrencyMode::ResourceLease,
+                    cost_unit_label: None,
+                }
+            }
+            async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+                Ok(vec![])
+            }
+            async fn call_tool(
+                &self,
+                _: &StudioSessionCtx,
+                _: ToolCall,
+            ) -> Result<ToolResult, StudioError> {
+                unreachable!()
+            }
+            async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+                Ok(())
+            }
+            async fn render_context(
+                &self,
+                _: &StudioSessionCtx,
+            ) -> Result<StudioContextBlock, StudioError> {
+                unreachable!()
+            }
+            fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+                vec![]
+            }
+            async fn verify_edits(
+                &self,
+                _: &StudioSessionCtx,
+                _: &[String],
+            ) -> Result<Vec<String>, StudioError> {
+                Ok(vec![])
+            }
+            async fn prepare_workspace(
+                &self,
+                _: PrepareWorkspaceReq,
+            ) -> Result<WorkspaceHandle, StudioError> {
+                unreachable!()
+            }
+            async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), StudioError> {
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
+                }
+                if self.hang {
+                    std::future::pending::<()>().await;
+                }
+                self.completed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let coop_studio_done = Arc::new(AtomicBool::new(false));
+        let hung_studio_done = Arc::new(AtomicBool::new(false));
+        let hung_entered = Arc::new(tokio::sync::Notify::new());
+        let app = Arc::new(
+            os_app::MeridianApp::in_memory_with_options(
+                VideoWorkerConfig::default(),
+                AppOptions {
+                    extra_studios: vec![
+                        Arc::new(ShutdownTestPlugin {
+                            id: "hung-studio",
+                            hang: true,
+                            entered: Some(hung_entered.clone()),
+                            completed: hung_studio_done.clone(),
+                        }),
+                        Arc::new(ShutdownTestPlugin {
+                            id: "coop-studio",
+                            hang: false,
+                            entered: None,
+                            completed: coop_studio_done.clone(),
+                        }),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let state = AppState { app: app.clone() };
+
         let (forwarders, mut stop_rx) = BackgroundForwarders::new();
-        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let exited_flag = exited.clone();
         forwarders.track(tauri::async_runtime::spawn(async move {
             let _ = stop_rx.changed().await;
-            exited_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            exited_flag.store(true, Ordering::SeqCst);
         }));
         forwarders.track(tauri::async_runtime::spawn(async {
             std::future::pending::<()>().await;
         }));
 
-        tokio::time::timeout(std::time::Duration::from_secs(4), forwarders.shutdown())
-            .await
-            .expect("BackgroundForwarders::shutdown must complete within bounded timeout");
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            shutdown_desktop_resources(
+                Some(&forwarders),
+                Some(&state),
+                std::time::Duration::from_millis(250),
+            ),
+        )
+        .await
+        .expect("shutdown_desktop_resources must complete within single bounded deadline");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(
-            exited.load(std::sync::atomic::Ordering::SeqCst),
+            exited.load(Ordering::SeqCst),
             "cooperative forwarder task must exit on shutdown signal"
+        );
+        assert!(
+            coop_studio_done.load(Ordering::SeqCst),
+            "cooperative studio plugin must finish concurrently with hung sibling"
+        );
+        assert!(
+            !hung_studio_done.load(Ordering::SeqCst),
+            "hung studio must remain cancelled/timed out rather than completing"
+        );
+        assert!(
+            app.background_errors()
+                .iter()
+                .any(|e| e.source == "studio_shutdown"),
+            "hung studio timeout should be recorded in background errors"
         );
     }
 }

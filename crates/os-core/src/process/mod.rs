@@ -83,11 +83,15 @@ pub async fn run_command_in_job(
             })
         }
         Ok(Err(err)) => {
-            let _ = tree.kill_and_wait().await;
+            let _ = tree
+                .kill_and_wait_with_timeout(std::time::Duration::from_secs(2))
+                .await;
             Err(err)
         }
         Err(_) => {
-            let _ = tree.kill_and_wait().await;
+            let _ = tree
+                .kill_and_wait_with_timeout(std::time::Duration::from_secs(2))
+                .await;
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "command execution timed out",

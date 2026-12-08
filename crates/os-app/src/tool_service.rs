@@ -1,7 +1,5 @@
 use os_db::rusqlite::OptionalExtension;
-use os_studio_sdk::{
-    StudioSessionCtx, ToolCall, ToolResult, validate_tool_arguments, validate_tool_schema,
-};
+use os_studio_sdk::{CompiledToolSchema, StudioSessionCtx, ToolCall, ToolResult};
 
 use crate::{MeridianApp, error::AppError, turn_service::registered_root};
 
@@ -80,9 +78,13 @@ impl MeridianApp {
         }
 
         let tools = studio.list_tools(&ctx).await?;
+        let mut compiled_target = None;
         for tool in &tools {
-            validate_tool_schema(&tool.parameters_schema)
+            let compiled = CompiledToolSchema::compile(&tool.parameters_schema)
                 .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
+            if tool.name == call.name && compiled_target.is_none() {
+                compiled_target = Some(compiled);
+            }
         }
         let def = tools
             .into_iter()
@@ -90,8 +92,11 @@ impl MeridianApp {
             .ok_or_else(|| {
                 AppError::InvalidArgument(format!("unknown studio tool {}", call.name))
             })?;
-
-        validate_tool_arguments(&def, &call.arguments)
+        let compiled = compiled_target.ok_or_else(|| {
+            AppError::InvalidArgument(format!("unknown studio tool {}", call.name))
+        })?;
+        compiled
+            .validate_arguments(&call.arguments)
             .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
 
         if def.is_write {

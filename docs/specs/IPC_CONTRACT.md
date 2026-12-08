@@ -1,7 +1,7 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
 > 状态：LOCKED（Phase 0 最终产品架构对齐 · 对应 Constitution v2.1.0）  
-> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0008` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **8 个** SQLite 迁移文件实现 100% 三方对齐。
+> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0012` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **12 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---
 
@@ -11,7 +11,7 @@
 > **UI 边界注记**：前端已破坏性删除特权 `ceo` 空间与全局财务/日报页面，运行时审批、`ambiguous_alert` 与人工确认均在触发员工的视窗/对话流内通过 `list_attention_queue` + `resolve_attention_item` + `os://attention-updated` 行内闭环；后端 `os-governance` / `os-scheduler` 安全闸门与基线命令完整保留零降级。
 
 - **引导、注意力队列与调度（8 条）**：
-  1. `get_bootstrap_state() -> BootstrapState`（已扩展包含 `departments`、`employees`、`combo_hubs`、`method_combo_bindings`、`recent_media_jobs`、`studio_descriptors`、`media_driver_descriptors` 与 `cli_presets`，`#[serde(default)]` 向后兼容）
+  1. `get_bootstrap_state() -> BootstrapState`（已扩展包含 `departments`、`employees`、`combo_hubs`、`method_combo_bindings`、`recent_media_jobs`、`studio_descriptors`、`media_driver_descriptors`、`cli_presets`、`llm_protocol_descriptors` 与 `cli_protocol_descriptors`，`#[serde(default)]` 向后兼容）
   2. `list_attention_queue(include_resolved: Option<bool>) -> Vec<AttentionItem>`（`AttentionItem.thread_id: Option<String>` 支持无线程工作区告警）
   3. `resolve_attention_item(id: String, resolution: Value) -> AttentionItem`
   4. `list_dept_tickets() -> Vec<TicketView>`
@@ -614,6 +614,10 @@ pub struct BootstrapState {
     pub media_driver_descriptors: Vec<DriverDescriptor>,
     #[serde(default)]
     pub cli_presets: Vec<CliDriverPresetView>,
+    #[serde(default)]
+    pub llm_protocol_descriptors: Vec<LlmProtocolDescriptor>,
+    #[serde(default)]
+    pub cli_protocol_descriptors: Vec<CliProtocolDescriptor>,
 }
 
 Tauri Commands（58–69）：
@@ -628,7 +632,7 @@ Tauri Commands（58–69）：
 66. `upsert_combo_hub(request: UpsertComboHubRequest) -> ComboHubRecord`
 67. `delete_combo_hub(id: String) -> ()`（拒绝删除 `is_builtin == true` 的内置组合 Hub 并返回错误；仅允许删除自定义组合 Hub，清理 `method_combo_bindings` 与外键引用并刷新或驱逐受影响会话的运行时缓存；已引用会话自动触发 `missing_combo_hub` 降级提示）
 68. `link_method_combo_hub(method_id: String, combo_hub_id: String, is_recommended: Option<bool>, sort_order: Option<i32>, unlink: Option<bool>) -> Vec<MethodComboBinding>`（维护做法与组合 Hub 的 N:M 关联 `method_combo_bindings`）
-69. `switch_thread_combo_hub(thread_id: String, combo_hub_id: Option<String>, persist_for_employee_id: Option<String>, usage_priority: Option<UsagePriority>, pinned_pool_id: Option<String>) -> ThreadSummary`（会话内免重启热切换 `ComboHub` 与 Layer-5 `UsagePriority` / `pinned_pool_id`；`usage_priority` 与 `pinned_pool_id` 缺省等价于 `#[serde(default)] None`，现有 3 参数调用无缝兼容：即使 `hub.primary_track` 为 `None` 也**始终持久化更新** `threads.combo_hub_id`，不覆写既有 `threads.track_json`；当 `hub.primary_track` 非 `None` 时同步调用 `switch_track`；提供 `usage_priority` / `pinned_pool_id` 时同步持久化 `threads.usage_priority_json` / `threads.pinned_pool_id`，并在传入 `persist_for_employee_id` 时同步更新对应员工的默认 `combo_hub_id` 与 `model_hub_json.usage_priority`）
+69. `switch_thread_combo_hub(thread_id: String, combo_hub_id: Option<String>, persist_for_employee_id: Option<String>, usage_priority: Option<UsagePriority>, pinned_pool_id: Option<String>) -> ThreadSummary`（在单个按 `thread_id` 加锁的 SQLite 写事务内原子切换 `ComboHub` 与 Layer-5 `UsagePriority` / `pinned_pool_id`；`usage_priority` 与 `pinned_pool_id` 缺省等价于 `#[serde(default)] None`，现有 3 参数调用无缝兼容：仅当与现有目标轨道兼容或显式解除固定时才允许提交，若固定池与目标轨道冲突则整体回滚事务并返回 `Conflict`、零部分写入；当 `hub.primary_track` 为 `None` 且未传入优先级/固定覆盖时仅更新 `threads.combo_hub_id` 并保留 `threads.track_json`；当需要切换轨道时在同一事务内更新 `track_json`、`usage_priority_json`、`pinned_pool_id`、清理相关 `config_notices` 并在提交后同步调用 `sync_cached_track`，且在传入 `persist_for_employee_id` 时同事务更新对应员工默认配置）
 
 ---
 

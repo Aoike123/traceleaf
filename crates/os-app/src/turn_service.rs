@@ -185,6 +185,29 @@ impl MeridianApp {
                 "role_id must not be empty".into(),
             ));
         }
+        validate_execution_track(&spec.track)?;
+        if let Some(ref pinned) = spec.pinned_pool_id
+            && !pinned.trim().is_empty()
+            && !track_compatible_with_pin(&spec.track, pinned.trim())
+        {
+            return Err(AppError::Conflict(format!(
+                "pinned_pool_conflict: track does not match pinned_pool_id `{}`",
+                pinned.trim()
+            )));
+        }
+        if let Some(UsagePriority::Pinned { ref pool_id }) = spec.usage_priority {
+            if pool_id.trim().is_empty() {
+                return Err(AppError::InvalidArgument(
+                    "usage_priority.pinned pool_id must not be empty".into(),
+                ));
+            }
+            if !track_compatible_with_pin(&spec.track, pool_id.trim()) {
+                return Err(AppError::Conflict(format!(
+                    "pinned_pool_conflict: track does not match usage_priority pinned `{}`",
+                    pool_id.trim()
+                )));
+            }
+        }
         crate::sync_track_quota_guard(&self.quota_guards, &spec.track);
         #[cfg(test)]
         self.maybe_pause_before_create_thread().await;
@@ -362,15 +385,8 @@ impl MeridianApp {
         validate_execution_track(&track)?;
         let tid = thread_id.trim().to_owned();
         let _thread_lock = self.lock_thread_config(&tid).await;
+        validate_execution_track(&track)?;
         crate::sync_track_quota_guard(&self.quota_guards, &track);
-
-        let track_compatible_with_pin = |target: &ExecutionTrack, pinned: &str| match target {
-            ExecutionTrack::Native { pool_id, .. }
-            | ExecutionTrack::ExternalCli { pool_id, .. } => pool_id == pinned,
-            ExecutionTrack::Adaptive { pool_chain, .. } => {
-                pool_chain.len() == 1 && pool_chain[0] == pinned
-            }
-        };
 
         let db = self.db.clone();
         let tid_q = tid.clone();
@@ -400,30 +416,36 @@ impl MeridianApp {
 
                 if let Some(ref pinned) = existing.pinned_pool_id
                     && !pinned.trim().is_empty()
-                    && !track_compatible_with_pin(&track_clone, pinned.trim())
                 {
-                    if !unpin {
+                    if unpin {
+                        let matrix_json =
+                            serde_json::to_string(&UsagePriority::Matrix).map_err(|e| {
+                                os_db::DbError::Sqlite(
+                                    os_db::rusqlite::Error::ToSqlConversionFailure(Box::new(e)),
+                                )
+                            })?;
+                        tx.execute(
+                            "UPDATE threads
+                             SET track_json = ?1,
+                                 pinned_pool_id = NULL,
+                                 usage_priority_json = ?2,
+                                 usage_priority_explicit = 1,
+                                 updated_at_ms = max(updated_at_ms, ?3)
+                             WHERE id = ?4",
+                            os_db::rusqlite::params![encoded_track, matrix_json, now, &tid_q],
+                        )?;
+                    } else if !track_compatible_with_pin(&track_clone, pinned.trim()) {
                         tx_app_err = Some(AppError::Conflict(format!(
                             "pinned_pool_conflict: thread `{tid_q}` is pinned to `{}`",
                             pinned.trim()
                         )));
                         return Err(os_db::DbError::Conflict("pinned_pool_conflict".into()));
+                    } else {
+                        tx.execute(
+                            "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
+                            os_db::rusqlite::params![encoded_track, now, &tid_q],
+                        )?;
                     }
-                    let matrix_json = serde_json::to_string(&UsagePriority::Matrix).map_err(|e| {
-                        os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
-                            Box::new(e),
-                        ))
-                    })?;
-                    tx.execute(
-                        "UPDATE threads
-                         SET track_json = ?1,
-                             pinned_pool_id = NULL,
-                             usage_priority_json = ?2,
-                             usage_priority_explicit = 1,
-                             updated_at_ms = max(updated_at_ms, ?3)
-                         WHERE id = ?4",
-                        os_db::rusqlite::params![encoded_track, matrix_json, now, &tid_q],
-                    )?;
                 } else {
                     tx.execute(
                         "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
@@ -549,5 +571,16 @@ impl MeridianApp {
         let updated =
             updated.ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))?;
         thread_summary_from_db(updated, missing)
+    }
+}
+
+fn track_compatible_with_pin(target: &ExecutionTrack, pinned: &str) -> bool {
+    match target {
+        ExecutionTrack::Native { pool_id, .. } | ExecutionTrack::ExternalCli { pool_id, .. } => {
+            pool_id == pinned
+        }
+        ExecutionTrack::Adaptive { pool_chain, .. } => {
+            pool_chain.len() == 1 && pool_chain[0] == pinned
+        }
     }
 }
