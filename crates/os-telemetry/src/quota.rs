@@ -141,8 +141,6 @@ impl QuotaCycle {
     fn insert_observation(&mut self, mut observation: QuotaObservation, ordered: bool) -> bool {
         observation.used_fraction = clamp_unit_fraction(observation.used_fraction);
         observation.is_saturated |= observation.used_fraction >= 1.0;
-        self.peak_used_fraction =
-            clamp_unit_fraction(self.peak_used_fraction).max(observation.used_fraction);
         let at = observation.observed_at_ms;
         let slot = if ordered {
             // Only the freezer owns this vector. Monotonic arrivals append in amortized O(1).
@@ -151,6 +149,8 @@ impl QuotaCycle {
                 .last()
                 .is_none_or(|p| p.observed_at_ms < at)
             {
+                self.peak_used_fraction =
+                    clamp_unit_fraction(self.peak_used_fraction).max(observation.used_fraction);
                 self.observations.push(observation);
                 return true;
             }
@@ -175,6 +175,12 @@ impl QuotaCycle {
             }
             Err(index) => self.observations.insert(index, observation),
         }
+        self.peak_used_fraction = self
+            .observations
+            .iter()
+            .fold(clamp_unit_fraction(self.peak_used_fraction), |acc, obs| {
+                acc.max(obs.used_fraction)
+            });
         if !ordered {
             self.observations.sort_by_key(|p| p.observed_at_ms);
         }
@@ -422,8 +428,25 @@ impl QuotaCycleFreezer {
     }
 }
 
+fn escape_cycle_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub(crate) fn cycle_id(pool: &str, endpoint: &str, kind: &str, reset: i64) -> String {
-    format!("cycle:{pool}:{endpoint}:{kind}:{reset}")
+    format!(
+        "cycle:{}:{}:{}:{reset}",
+        escape_cycle_component(pool),
+        escape_cycle_component(endpoint),
+        escape_cycle_component(kind),
+    )
 }
 
 pub(crate) fn default_cycle_start(window_kind: &str, resets_at_ms: i64) -> Option<i64> {

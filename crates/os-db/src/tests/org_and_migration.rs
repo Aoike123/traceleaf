@@ -167,7 +167,7 @@ fn migration_0005_upgrades_preexisting_0004_db_and_preserves_data() -> Result<()
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(versions.starts_with(&[1, 2, 3, 4, 5, 6, 7, 8]));
 
     // Pre-existing thread received 0005 column defaults and decodes cleanly.
     let legacy_thread = db.thread("thr-old")?.expect("legacy thread survives 0005");
@@ -605,7 +605,7 @@ fn migration_0008_upgrades_preexisting_0007_db_and_creates_cleanup_jobs() -> Res
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(versions.starts_with(&[1, 2, 3, 4, 5, 6, 7, 8]));
 
     let fk_violations: i64 = db.with_conn(|conn| {
         let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;

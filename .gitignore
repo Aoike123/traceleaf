@@ -29,6 +29,7 @@ playwright-report/
 .tmp/
 .meridian/
 .meridian-data/
+.vw/
 *.db
 *.db-wal
 *.db-shm

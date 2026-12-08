@@ -79,6 +79,89 @@ impl OsDb {
         })
     }
 
+    /// Peeks pending outbox rows in ascending sequence order without deleting them.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the connection lock is poisoned or the SQLite query/decoding fails.
+    pub fn peek_attention_outbox(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, Option<AttentionItem>)>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT o.seq AS outbox_seq, o.attention_id AS outbox_attention_id,
+                        a.id, a.studio_id, a.workspace_id, a.thread_id, a.kind,
+                        a.priority, a.summary, a.payload_json, a.status,
+                        a.created_at_ms, a.resolved_at_ms
+                 FROM attention_outbox o
+                 LEFT JOIN attention_queue a ON a.id = o.attention_id
+                 ORDER BY o.seq ASC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit_i64], |row| {
+                let seq: i64 = row.get("outbox_seq")?;
+                let attention_id: String = row.get("outbox_attention_id")?;
+                let item_id: Option<String> = row.get("id")?;
+                let item = if item_id.is_some() {
+                    Some(AttentionItem::read(row)?)
+                } else {
+                    None
+                };
+                Ok((seq, attention_id, item))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Deletes strictly the acknowledged outbox sequence numbers inside an immediate transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the transaction fails or the connection lock is poisoned.
+    pub fn ack_attention_outbox(&self, seqs: &[i64]) -> Result<usize, DbError> {
+        if seqs.is_empty() {
+            return Ok(0);
+        }
+        self.write_transaction(|tx| {
+            let mut stmt = tx.prepare("DELETE FROM attention_outbox WHERE seq = ?1")?;
+            let mut deleted = 0_usize;
+            for &seq in seqs {
+                deleted = deleted.saturating_add(stmt.execute([seq])?);
+            }
+            Ok(deleted)
+        })
+    }
+
+    /// Moves a poisoned outbox entry into `attention_outbox_quarantine` and removes it from `attention_outbox`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the immediate transaction fails or the connection lock is poisoned.
+    pub fn quarantine_attention_outbox(
+        &self,
+        seq: i64,
+        attention_id: &str,
+        error_message: &str,
+        now_ms: i64,
+    ) -> Result<(), DbError> {
+        self.write_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO attention_outbox_quarantine (
+                     seq, attention_id, error_message, quarantined_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(seq) DO UPDATE SET
+                     attention_id = excluded.attention_id,
+                     error_message = excluded.error_message,
+                     quarantined_at_ms = excluded.quarantined_at_ms",
+                params![seq, attention_id, error_message, now_ms],
+            )?;
+            tx.execute("DELETE FROM attention_outbox WHERE seq = ?1", [seq])?;
+            Ok(())
+        })
+    }
+
     pub fn pending_attention(&self, studio_id: &str) -> Result<Vec<AttentionItem>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

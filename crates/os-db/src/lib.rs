@@ -45,6 +45,8 @@ pub const RUNTIME_DISPATCH_AND_SCHEDULER_LEDGER_SQL: &str =
     include_str!("../migrations/0007_runtime_dispatch_and_scheduler_ledger.sql");
 pub const DISPATCH_LEASE_AND_CLEANUP_JOBS_SQL: &str =
     include_str!("../migrations/0008_dispatch_lease_and_cleanup_jobs.sql");
+pub const CLEANUP_QUARANTINE_AND_QUOTA_KEYS_SQL: &str =
+    include_str!("../migrations/0009_cleanup_quarantine_and_quota_keys.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -78,6 +80,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         8,
         "0008_dispatch_lease_and_cleanup_jobs.sql",
         DISPATCH_LEASE_AND_CLEANUP_JOBS_SQL,
+    ),
+    (
+        9,
+        "0009_cleanup_quarantine_and_quota_keys.sql",
+        CLEANUP_QUARANTINE_AND_QUOTA_KEYS_SQL,
     ),
 ];
 
@@ -222,6 +229,8 @@ impl OsDb {
     }
 
     pub fn open(config: &DbConfig) -> Result<Self, DbError> {
+        os_core::path_guard::validate_db_path(&config.path)
+            .map_err(|err| DbError::InvalidData(err.to_string()))?;
         if let Some(parent) = config
             .path
             .parent()
@@ -241,6 +250,8 @@ impl OsDb {
     /// Opens an existing on-disk database in strictly read-only mode without creating directories,
     /// opening WAL journals, or executing migrations. Returns `Ok(None)` if `path` does not exist.
     pub fn open_read_only_existing(path: &std::path::Path) -> Result<Option<Connection>, DbError> {
+        os_core::path_guard::validate_db_path(path)
+            .map_err(|err| DbError::InvalidData(err.to_string()))?;
         if !path.exists() {
             return Ok(None);
         }

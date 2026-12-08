@@ -68,11 +68,29 @@ fn resolve_os_local_app_data_dir() -> Result<PathBuf, AppError> {
 }
 
 impl AppState {
+    /// Opens default desktop state with [`AppOptions::default`], validating paths before writing to disk.
+    ///
+    /// # Errors
+    /// Returns [`AppError`] if path resolution, path security checks, or database startup fails.
     pub fn open_default(
         fallback_dir: Option<PathBuf>,
         resource_dir: &Path,
     ) -> Result<Self, AppError> {
-        let data_dir = if let Some(explicit) = env::var_os("MERIDIAN_DATA_DIR")
+        Self::open_default_with_options(fallback_dir, resource_dir, AppOptions::default())
+    }
+
+    /// Opens default desktop state with host-supplied [`AppOptions`], validating paths before creating directories.
+    ///
+    /// # Errors
+    /// Returns [`AppError`] if path resolution, path security checks, or database startup fails.
+    pub fn open_default_with_options(
+        fallback_dir: Option<PathBuf>,
+        resource_dir: &Path,
+        mut options: AppOptions,
+    ) -> Result<Self, AppError> {
+        let data_dir = if let Some(explicit_option) = options.data_dir.clone() {
+            validate_absolute_data_dir(explicit_option, "options.data_dir")?
+        } else if let Some(explicit) = env::var_os("MERIDIAN_DATA_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
         {
@@ -82,11 +100,20 @@ impl AppState {
         } else {
             resolve_os_local_app_data_dir()?
         };
+        let db_path = data_dir.join(DB_FILE_NAME);
+        let worktree_root = options
+            .worktree_root
+            .clone()
+            .unwrap_or_else(|| data_dir.join("worktrees"));
+        MeridianApp::validate_startup_paths(&db_path, &data_dir, &worktree_root)?;
+
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| AppError::Database(format!("creating data dir failed: {e}")))?;
 
         let worker_cfg = resolve_video_worker_config(&data_dir, resource_dir);
-        Self::open_at_with_config(data_dir.join(DB_FILE_NAME), data_dir, worker_cfg)
+        options.data_dir = Some(data_dir.clone());
+        options.worktree_root = Some(worktree_root);
+        Self::open_at_with_config_and_options(db_path, data_dir, worker_cfg, options)
     }
 
     pub fn open_at(db_path: PathBuf, data_dir: PathBuf) -> Result<Self, AppError> {
@@ -102,17 +129,41 @@ impl AppState {
         data_dir: PathBuf,
         video_config: VideoWorkerConfig,
     ) -> Result<Self, AppError> {
-        let worktree_root = data_dir.join("worktrees");
-        let app = MeridianApp::open_at(
+        Self::open_at_with_config_and_options(
             db_path,
+            data_dir,
             video_config,
-            AppOptions {
-                app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-                data_dir: Some(data_dir),
-                worktree_root: Some(worktree_root),
-                ..Default::default()
-            },
+            AppOptions::default(),
+        )
+    }
+
+    /// Opens desktop state at explicit `db_path` and `data_dir` with custom [`VideoWorkerConfig`] and [`AppOptions`].
+    ///
+    /// # Errors
+    /// Returns [`AppError`] if startup path validation or application initialization fails.
+    pub fn open_at_with_config_and_options(
+        db_path: PathBuf,
+        data_dir: PathBuf,
+        video_config: VideoWorkerConfig,
+        mut options: AppOptions,
+    ) -> Result<Self, AppError> {
+        options
+            .app_version
+            .get_or_insert_with(|| env!("CARGO_PKG_VERSION").to_owned());
+        let effective_data_dir = options
+            .data_dir
+            .get_or_insert_with(|| data_dir.clone())
+            .clone();
+        let effective_worktree_root = options
+            .worktree_root
+            .get_or_insert_with(|| effective_data_dir.join("worktrees"))
+            .clone();
+        MeridianApp::validate_startup_paths(
+            &db_path,
+            &effective_data_dir,
+            &effective_worktree_root,
         )?;
+        let app = MeridianApp::open_at(db_path, video_config, options)?;
         Ok(Self { app: Arc::new(app) })
     }
 
@@ -120,21 +171,13 @@ impl AppState {
     pub(crate) fn open_at_with_options(
         db_path: PathBuf,
         data_dir: PathBuf,
-        mut options: AppOptions,
+        options: AppOptions,
     ) -> Result<Self, AppError> {
         let cfg = VideoWorkerConfig {
             data_dir: data_dir.clone(),
             ..Default::default()
         };
-        options
-            .app_version
-            .get_or_insert_with(|| env!("CARGO_PKG_VERSION").to_owned());
-        options.data_dir.get_or_insert_with(|| data_dir.clone());
-        options
-            .worktree_root
-            .get_or_insert_with(|| data_dir.join("worktrees"));
-        let app = MeridianApp::open_at(db_path, cfg, options)?;
-        Ok(Self { app: Arc::new(app) })
+        Self::open_at_with_config_and_options(db_path, data_dir, cfg, options)
     }
 
     pub fn in_memory() -> Result<Self, AppError> {
@@ -229,5 +272,126 @@ mod tests {
             .err()
             .expect("tilde fallback must fail closed");
         assert!(matches!(err, AppError::Database(_)));
+    }
+
+    struct TempStateDir(PathBuf);
+    impl TempStateDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "meridian-state-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempStateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_junction_or_dir_link(target: &Path, link: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        matches!(status, Ok(s) if s.success())
+    }
+
+    #[cfg(unix)]
+    fn create_junction_or_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn open_default_with_options_opens_empty_db_and_rejects_unsafe_paths_without_creating_dirs() {
+        let base = TempStateDir::new("startup");
+
+        // 1. Valid empty DB open via open_default_with_options succeeds.
+        let valid_data = base.0.join("valid_data");
+        let valid_state = AppState::open_default_with_options(
+            None,
+            Path::new("."),
+            AppOptions {
+                data_dir: Some(valid_data.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(valid_data.join(DB_FILE_NAME).is_file());
+        drop(valid_state);
+
+        // 2. Overlapping worktree_root fails BEFORE creating data_dir or DB.
+        let overlap_data = base.0.join("overlap_data");
+        let err = AppState::open_default_with_options(
+            None,
+            Path::new("."),
+            AppOptions {
+                data_dir: Some(overlap_data.clone()),
+                worktree_root: Some(overlap_data.join("vault")),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("overlapping worktree_root must fail");
+        assert!(matches!(err, AppError::InvalidArgument(_)));
+        assert!(
+            !overlap_data.exists(),
+            "failed startup must not create data_dir"
+        );
+
+        // 3. Reparse point on data_dir target & ancestor fails BEFORE creating subdirectories/DB.
+        let real_target = base.0.join("real_target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let junction = base.0.join("junction_root");
+        if create_junction_or_dir_link(&real_target, &junction) {
+            let nested_under_junction = junction.join("nested_data");
+            let err_anc = AppState::open_default_with_options(
+                None,
+                Path::new("."),
+                AppOptions {
+                    data_dir: Some(nested_under_junction.clone()),
+                    worktree_root: Some(base.0.join("safe_wt")),
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("ancestor reparse point must fail");
+            assert!(matches!(err_anc, AppError::InvalidArgument(_)));
+            assert!(
+                !nested_under_junction.exists(),
+                "must not create directory inside reparse ancestor"
+            );
+
+            // Reparse point on -wal sidecar fails cleanly via open_at_with_config_and_options.
+            let wal_dir = base.0.join("wal_data");
+            std::fs::create_dir_all(&wal_dir).unwrap();
+            let wal_link = wal_dir.join("meridian.db-wal");
+            if create_junction_or_dir_link(&real_target, &wal_link) {
+                let db_path = wal_dir.join("meridian.db");
+                let err_wal = AppState::open_at_with_config_and_options(
+                    db_path.clone(),
+                    wal_dir.clone(),
+                    VideoWorkerConfig::default(),
+                    AppOptions {
+                        worktree_root: Some(base.0.join("safe_wt2")),
+                        ..Default::default()
+                    },
+                )
+                .err()
+                .expect("reparse point on -wal sidecar must fail");
+                assert!(matches!(err_wal, AppError::InvalidArgument(_)));
+                assert!(!db_path.exists());
+                let _ = std::fs::remove_dir(&wal_link);
+            }
+            let _ = std::fs::remove_dir(&junction);
+        }
     }
 }

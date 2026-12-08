@@ -139,7 +139,7 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 38);
+    assert_eq!(table_count, 39);
     Ok(())
 }
 
@@ -157,7 +157,7 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     let config = DbConfig::file(temp.0.join("db.sqlite"));
     let db = OsDb::open(&config)?;
     let applied = migrations(&db)?;
-    assert_eq!(applied.len(), 8);
+    assert_eq!(applied.len(), 9);
     assert_eq!(
         (applied[0].0, applied[0].1.as_str()),
         (1, "0001_schema.sql")
@@ -189,6 +189,10 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     assert_eq!(
         (applied[7].0, applied[7].1.as_str()),
         (8, "0008_dispatch_lease_and_cleanup_jobs.sql")
+    );
+    assert_eq!(
+        (applied[8].0, applied[8].1.as_str()),
+        (9, "0009_cleanup_quarantine_and_quota_keys.sql")
     );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
     let fk_violations: Vec<(String, i64, String, i64)> = db.with_conn(|conn| {
@@ -1053,4 +1057,85 @@ async fn write_cancellable_preserves_committed_result_when_cancelled_post_commit
 fn with_conn_rejects_reentrant_call_on_same_instance() {
     let db = database().unwrap();
     let _ = db.with_conn(|_| db.with_conn(|_| Ok(())));
+}
+
+#[test]
+fn attention_outbox_peek_ack_and_quarantine_preserve_siblings() -> Result<(), DbError> {
+    let db = database()?;
+    let first = attention("att-1", 1, 10);
+    let second = attention("att-2", 2, 20);
+    db.insert_attention(&first)?;
+    db.insert_attention(&second)?;
+
+    // Deleted attention row yields None item while preserving outbox sequence entry.
+    let deleted = attention("att-deleted", 1, 30);
+    db.with_conn(|conn| {
+        deleted.write(conn, "")?;
+        conn.execute("DELETE FROM attention_queue WHERE id = 'att-deleted'", [])?;
+        Ok(())
+    })?;
+
+    let peeked = db.peek_attention_outbox(10)?;
+    assert_eq!(peeked.len(), 3);
+    assert_eq!(peeked[0].1, "att-1");
+    assert_eq!(peeked[0].2.as_ref(), Some(&first));
+    assert_eq!(peeked[1].1, "att-2");
+    assert_eq!(peeked[1].2.as_ref(), Some(&second));
+    assert_eq!(peeked[2].1, "att-deleted");
+    assert_eq!(peeked[2].2, None);
+
+    // Non-destructive peek leaves all rows intact.
+    assert_eq!(db.peek_attention_outbox(10)?.len(), 3);
+
+    // Quarantine entry 2 and ack entry 3; entry 1 remains pending for retry.
+    db.quarantine_attention_outbox(peeked[1].0, &peeked[1].1, "simulated corrupt payload", 999)?;
+    assert_eq!(db.ack_attention_outbox(&[peeked[2].0])?, 1);
+
+    let remaining = db.peek_attention_outbox(10)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, peeked[0].0);
+
+    let quarantined: (String, String, i64) = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT attention_id, error_message, quarantined_at_ms FROM attention_outbox_quarantine WHERE seq = ?1",
+            [peeked[1].0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    })?;
+    assert_eq!(
+        quarantined,
+        (
+            "att-2".to_owned(),
+            "simulated corrupt payload".to_owned(),
+            999
+        )
+    );
+
+    assert_eq!(db.ack_attention_outbox(&[peeked[0].0])?, 1);
+    assert!(db.peek_attention_outbox(10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn db_open_and_read_only_reject_unsafe_paths_without_creating_dirs() -> Result<(), DbError> {
+    let temp = TempDb::new()?;
+    let bad_rel = PathBuf::from("relative_dir/os.sqlite");
+    assert!(matches!(
+        OsDb::open(&DbConfig::file(&bad_rel)),
+        Err(DbError::InvalidData(_))
+    ));
+    assert!(!bad_rel.exists());
+
+    assert!(matches!(
+        OsDb::open_read_only_existing(&bad_rel),
+        Err(DbError::InvalidData(_))
+    ));
+
+    let dotdot = temp.0.join("nested").join("..").join("escape.sqlite");
+    assert!(matches!(
+        OsDb::open(&DbConfig::file(&dotdot)),
+        Err(DbError::InvalidData(_))
+    ));
+    assert!(!temp.0.join("nested").exists());
+    Ok(())
 }

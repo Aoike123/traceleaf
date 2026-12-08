@@ -137,6 +137,137 @@ pub fn is_within(root: &Path, candidate: &Path) -> bool {
     }
 }
 
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    let plain = normalize_lexical(path);
+    #[cfg(windows)]
+    {
+        PathBuf::from(plain.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        plain
+    }
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupLeafKind {
+    File,
+    Directory,
+}
+
+fn validate_absolute_no_reparse(path: &Path, leaf_kind: StartupLeafKind) -> Result<(), OsError> {
+    let plain = plain_path(path);
+    if plain.to_string_lossy().trim().is_empty() || has_tilde_prefix(&plain) {
+        return Err(invalid());
+    }
+    check_spelling(&plain)?;
+    if !plain.is_absolute() {
+        return Err(invalid());
+    }
+    let abs = normalize_lexical(&plain);
+    check_spelling(&abs)?;
+
+    let mut ancestors: Vec<&Path> = abs
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+    let last_idx = ancestors.len().saturating_sub(1);
+    for (idx, ancestor) in ancestors.into_iter().enumerate() {
+        match ancestor.symlink_metadata() {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(invalid());
+                }
+                if idx < last_idx {
+                    if !meta.is_dir() {
+                        return Err(invalid());
+                    }
+                } else {
+                    match leaf_kind {
+                        StartupLeafKind::File => {
+                            if meta.is_dir() || !meta.is_file() {
+                                return Err(invalid());
+                            }
+                        }
+                        StartupLeafKind::Directory => {
+                            if !meta.is_dir() {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(storage(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Validates a SQLite database path and its `-wal`/`-shm` sidecars before directory creation or open.
+///
+/// Rejects empty, `~`-prefixed, relative, NUL, UNC, or `..` paths, and rejects symlinks or Windows
+/// reparse points on the target paths, sidecars, or any existing ancestor.
+///
+/// # Errors
+/// Returns [`OsError::InvalidArgument`] when the path or any ancestor/sidecar violates safety rules,
+/// or [`OsError::Storage`] when filesystem metadata inspection fails unexpectedly.
+pub fn validate_db_path(db_path: &Path) -> Result<(), OsError> {
+    validate_absolute_no_reparse(db_path, StartupLeafKind::File)?;
+    let wal_path = sqlite_sidecar_path(db_path, "-wal");
+    let shm_path = sqlite_sidecar_path(db_path, "-shm");
+    validate_absolute_no_reparse(&wal_path, StartupLeafKind::File)?;
+    validate_absolute_no_reparse(&shm_path, StartupLeafKind::File)?;
+    Ok(())
+}
+
+/// Validates startup `db_path`, `data_dir`, and `worktree_root` before directory creation or DB open.
+///
+/// Rejects invalid path spellings, symlinks/junctions/reparse points across all targets, `-wal`/`-shm`
+/// sidecars, and existing ancestors, as well as unsafe mutual containment between `data_dir`,
+/// `worktree_root`, and `db_path` (only `data_dir.join("worktrees")` is allowed inside `data_dir`).
+///
+/// # Errors
+/// Returns [`OsError::InvalidArgument`] when any path or containment rule fails, or
+/// [`OsError::Storage`] if filesystem metadata inspection fails unexpectedly.
+pub fn validate_startup_paths(
+    db_path: &Path,
+    data_dir: &Path,
+    worktree_root: &Path,
+) -> Result<(), OsError> {
+    validate_db_path(db_path)?;
+    validate_absolute_no_reparse(data_dir, StartupLeafKind::Directory)?;
+    validate_absolute_no_reparse(worktree_root, StartupLeafKind::Directory)?;
+
+    let canon_data = normalize_for_compare(&resolve_canonical_or_ancestor(data_dir)?);
+    let canon_wt = normalize_for_compare(&resolve_canonical_or_ancestor(worktree_root)?);
+    let canon_db = normalize_for_compare(&resolve_canonical_or_ancestor(db_path)?);
+
+    let expected_default_wt = canon_data.join("worktrees");
+    if canon_wt == canon_data || is_within(&canon_wt, &canon_data) {
+        return Err(invalid());
+    }
+    if is_within(&canon_data, &canon_wt) && canon_wt != expected_default_wt {
+        return Err(invalid());
+    }
+
+    if canon_db == canon_data
+        || is_within(&canon_db, &canon_data)
+        || is_within(&canon_wt, &canon_db)
+        || is_within(&canon_db, &canon_wt)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn absolute_workspace_root(root: &Path) -> Result<PathBuf, OsError> {
     let plain = plain_path(root);
     if plain.to_string_lossy().trim().is_empty() {
@@ -480,4 +611,142 @@ fn open_pinned_file(_root: &Path, _relative: &Path, _create_new: bool) -> Result
     Err(OsError::Storage(
         "guarded workspace files are unsupported on this platform".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let dir = std::env::temp_dir().join(format!(
+                    "meridian-pg-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp dir: {e}"),
+                }
+            }
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_junction_or_dir_link(target: &Path, link: &Path) -> bool {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        matches!(status, Ok(s) if s.success())
+    }
+
+    #[cfg(unix)]
+    fn create_junction_or_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn validate_startup_paths_allows_canonical_default_and_separate_roots() {
+        let base = TempDir::new();
+        let data_dir = base.0.join("data");
+        let db_path = data_dir.join("meridian.db");
+        let default_wt = data_dir.join("worktrees");
+        let separate_wt = base.0.join("worktrees");
+
+        assert!(validate_startup_paths(&db_path, &data_dir, &default_wt).is_ok());
+        assert!(validate_startup_paths(&db_path, &data_dir, &separate_wt).is_ok());
+    }
+
+    #[test]
+    fn validate_startup_paths_rejects_bad_spellings_and_mutual_containment() {
+        let base = TempDir::new();
+        let data_dir = base.0.join("data");
+        let db_path = data_dir.join("meridian.db");
+        let valid_wt = data_dir.join("worktrees");
+
+        for bad in [
+            Path::new(""),
+            Path::new("   "),
+            Path::new("relative/path"),
+            Path::new("~/meridian"),
+            Path::new(r"\\server\share\meridian"),
+        ] {
+            assert!(validate_startup_paths(bad, &data_dir, &valid_wt).is_err());
+            assert!(validate_startup_paths(&db_path, bad, &valid_wt).is_err());
+            assert!(validate_startup_paths(&db_path, &data_dir, bad).is_err());
+        }
+
+        // Parent traversal in spelling
+        let dotdot = data_dir.join("..").join("escaped");
+        assert!(validate_startup_paths(&db_path, &dotdot, &valid_wt).is_err());
+
+        // Overlapping data_dir and worktree_root (other than data_dir/worktrees)
+        assert!(validate_startup_paths(&db_path, &data_dir, &data_dir).is_err());
+        assert!(validate_startup_paths(&db_path, &data_dir, &data_dir.join("vault")).is_err());
+        assert!(validate_startup_paths(&db_path, &data_dir.join("sub"), &data_dir).is_err());
+        assert!(
+            validate_startup_paths(&valid_wt.join("meridian.db"), &data_dir, &valid_wt).is_err()
+        );
+        assert!(validate_startup_paths(&data_dir, &data_dir, &valid_wt).is_err());
+    }
+
+    #[test]
+    fn validate_startup_paths_rejects_reparse_points_on_targets_ancestors_and_sidecars() {
+        let base = TempDir::new();
+        let real_target = base.0.join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+
+        let junction = base.0.join("junction_root");
+        if !create_junction_or_dir_link(&real_target, &junction) {
+            return;
+        }
+
+        let safe_data = base.0.join("safe_data");
+        let safe_wt = base.0.join("safe_wt");
+        let safe_db = safe_data.join("meridian.db");
+
+        // Reparse point on data_dir target & ancestor
+        assert!(
+            validate_startup_paths(&junction.join("meridian.db"), &junction, &safe_wt).is_err()
+        );
+        assert!(
+            validate_startup_paths(
+                &junction.join("nested/meridian.db"),
+                &junction.join("nested"),
+                &safe_wt
+            )
+            .is_err()
+        );
+
+        // Reparse point on worktree_root target & ancestor
+        assert!(validate_startup_paths(&safe_db, &safe_data, &junction).is_err());
+        assert!(validate_startup_paths(&safe_db, &safe_data, &junction.join("nested_wt")).is_err());
+
+        // Reparse point on db_path or -wal/-shm sidecars (using directory junction at sidecar path)
+        fs::create_dir_all(&safe_data).unwrap();
+        let wal_link = base.0.join("safe_data").join("meridian.db-wal");
+        if create_junction_or_dir_link(&real_target, &wal_link) {
+            assert!(validate_startup_paths(&safe_db, &safe_data, &safe_wt).is_err());
+            let _ = fs::remove_dir(&wal_link);
+        }
+        let shm_link = base.0.join("safe_data").join("meridian.db-shm");
+        if create_junction_or_dir_link(&real_target, &shm_link) {
+            assert!(validate_startup_paths(&safe_db, &safe_data, &safe_wt).is_err());
+            let _ = fs::remove_dir(&shm_link);
+        }
+    }
 }

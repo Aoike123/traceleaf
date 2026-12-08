@@ -227,3 +227,35 @@ fn cycle_drill_and_activity_sanitise_nan_and_negative_inputs() {
     assert_eq!(totals.output_tokens, 10);
     assert_eq!(totals.reasoning_tokens, 20);
 }
+
+#[test]
+fn colon_containing_ids_produce_distinct_cycle_ids_and_duplicate_ts_does_not_inflate_peak() {
+    let mut freezer = QuotaCycleFreezer::new();
+    let c1 = freezer.observe(
+        &QuotaWindow {
+            pool_id: "a:b".into(),
+            endpoint_id: "c".into(),
+            window_kind: "weekly".into(),
+            remaining_fraction: 0.8,
+            resets_at_ms: Some(1_000_000),
+        },
+        100,
+    );
+    let c2 = freezer.observe(
+        &QuotaWindow {
+            pool_id: "a".into(),
+            endpoint_id: "b:c".into(),
+            window_kind: "weekly".into(),
+            remaining_fraction: 0.4,
+            resets_at_ms: Some(1_000_000),
+        },
+        100,
+    );
+    assert_ne!(c1.id, c2.id);
+    assert_eq!(freezer.len(), 2);
+
+    let mut cycle = QuotaCycle::new("c_dup", "p", "e", "weekly", Some(0), 10_000);
+    assert!(cycle.record_observation(QuotaObservation::new(100, 0.2)));
+    assert!(!cycle.record_observation(QuotaObservation::new(100, 0.2)));
+    assert!((cycle.peak_used_fraction - 0.2).abs() < 1e-12);
+}
