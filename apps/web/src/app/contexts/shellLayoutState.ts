@@ -190,11 +190,21 @@ export function isImeComposingEvent(
     nativeEvent?: { isComposing?: boolean } | null;
     isComposing?: boolean;
     keyCode?: number;
+    target?: EventTarget | null;
   },
   composingRefCurrent = false,
 ): boolean {
+  const targetComposing =
+    typeof Element !== 'undefined' &&
+    e.target instanceof Element &&
+    Boolean(e.target.closest('[data-ime-composing="true"]'));
+  const activeComposing =
+    typeof document !== 'undefined' &&
+    Boolean(document.activeElement?.closest?.('[data-ime-composing="true"]'));
   return Boolean(
     composingRefCurrent ||
+      targetComposing ||
+      activeComposing ||
       e.nativeEvent?.isComposing ||
       e.isComposing ||
       e.keyCode === 229,

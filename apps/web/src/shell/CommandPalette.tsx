@@ -4,7 +4,11 @@
  * and workbench actions.
  */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
+import {
+  SurfaceHostProvider,
+  useEscapeLayer,
+} from '../app/contexts/ShellNavigationContext.tsx';
+import { isImeComposingEvent } from '../app/contexts/shellLayoutState.ts';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import {
   useKernelSession,
@@ -34,6 +38,7 @@ export function CommandPalette() {
   const paletteRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [composing, setComposing] = useState(false);
   const composingRef = useRef(false);
   const listboxId = useId();
 
@@ -41,7 +46,7 @@ export function CommandPalette() {
     2,
     nav.paletteOpen,
     () => {
-      if (composingRef.current) return true;
+      if (composingRef.current) return false;
       nav.setPaletteOpen(false);
       return true;
     },
@@ -70,8 +75,12 @@ export function CommandPalette() {
         active.tagName === 'BODY' ||
         active.tagName === 'HTML' ||
         Boolean(paletteRef.current && paletteRef.current.contains(active));
-      if (focusOwnedByPalette && target && target.isConnected) {
-        target.focus();
+      if (focusOwnedByPalette) {
+        if (target && target.isConnected && getComputedStyle(target).display !== 'none') {
+          target.focus();
+        } else {
+          document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn, .center-stage')?.focus();
+        }
       }
     }
   }, [nav.paletteOpen]);
@@ -294,8 +303,9 @@ export function CommandPalette() {
       : undefined;
 
   return (
-    <div
-      className="cmd-palette-backdrop"
+    <SurfaceHostProvider surfaceId="command-palette">
+      <div
+        className="cmd-palette-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) nav.setPaletteOpen(false);
       }}
@@ -339,20 +349,27 @@ export function CommandPalette() {
             aria-controls={listboxId}
             aria-activedescendant={activeOptionId}
             aria-label={t(nav.lang, 'titlebar.quickJump')}
+            data-ime-composing={composing ? 'true' : undefined}
             value={query}
             placeholder={t(nav.lang, 'palette.placeholder')}
             onCompositionStart={() => {
               composingRef.current = true;
+              setComposing(true);
             }}
             onCompositionEnd={() => {
               composingRef.current = false;
+              setComposing(false);
+            }}
+            onBlur={() => {
+              composingRef.current = false;
+              setComposing(false);
             }}
             onChange={(e) => {
               setQuery(e.target.value);
               setCursor(0);
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) {
+              if (isImeComposingEvent(e, composingRef.current)) {
                 return;
               }
               if (e.key === 'ArrowDown') {
@@ -406,5 +423,6 @@ export function CommandPalette() {
         </div>
       </div>
     </div>
+    </SurfaceHostProvider>
   );
 }

@@ -15,6 +15,6 @@
     "test:web": "npm --workspace=apps/web test",
     "typecheck:worker": "npm --workspace=workers/video-node run typecheck",
     "test:worker": "npm --workspace=workers/video-node test",
-    "verify:ts": "npm --workspace=apps/web run check:ui-feel && npm run typecheck:worker && npm run test:worker && npm run typecheck:web && npm run test:web && npm run build:web"
+    "verify:ts": "npm --workspace=apps/web run check:ui-feel && npm run typecheck:worker && npm run test:worker && npm run typecheck:web && npm run test:web && npm run build:web && npm --workspace=apps/web run test:feel"
   }
 }

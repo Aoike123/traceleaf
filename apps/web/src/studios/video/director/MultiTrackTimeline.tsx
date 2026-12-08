@@ -23,6 +23,8 @@ import type {
   CompositionTrack,
   VideoNodeKind,
 } from '../../../contracts/video-studio.ts';
+import { MuteIcon, VolumeIcon } from '../../../shell/Icons.tsx';
+import { handleMenuKeyboardNav } from '../../../shell/shellTelemetryHelpers.ts';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 import {
   createScrubGestureSession,
@@ -32,10 +34,13 @@ import {
   clampTimelineHeight,
   computeClipDragPreview,
   computeClipTrimPreview,
+  computeDynamicMaxTimelineHeight,
   computePlayheadTransform,
   formatClipPreviewTransform,
+  normalizeLayerTimePatch,
   RULER_LEAD_IN,
   TIMELINE_MAX_HEIGHT_PX,
+  TIMELINE_MIN_HEIGHT_COMPACT_PX,
   TIMELINE_MIN_HEIGHT_PX,
   type ClipTimeValues,
   type ClipTransformPreview,
@@ -45,9 +50,12 @@ export {
   clampTimelineHeight,
   computeClipDragPreview,
   computeClipTrimPreview,
+  computeDynamicMaxTimelineHeight,
   computePlayheadTransform,
   formatClipPreviewTransform,
+  normalizeLayerTimePatch,
   TIMELINE_MAX_HEIGHT_PX,
+  TIMELINE_MIN_HEIGHT_COMPACT_PX,
   TIMELINE_MIN_HEIGHT_PX,
   type ClipTimeValues,
   type ClipTransformPreview,
@@ -58,6 +66,8 @@ export interface MultiTrackTimelineProps {
   t: number;
   selectedLayerId: string | null;
   heightPx: number;
+  minHeightPx?: number;
+  maxHeightPx?: number;
   undoCount?: number;
   redoCount?: number;
   onUndo?: () => void;
@@ -82,6 +92,8 @@ export function MultiTrackTimeline({
   t,
   selectedLayerId,
   heightPx,
+  minHeightPx = TIMELINE_MIN_HEIGHT_PX,
+  maxHeightPx = TIMELINE_MAX_HEIGHT_PX,
   undoCount = 0,
   redoCount = 0,
   onUndo,
@@ -195,6 +207,13 @@ export function MultiTrackTimeline({
   );
   const selectedSource = selectedLayer?.source ? doc.sources[selectedLayer.source] : undefined;
 
+  const effectiveHeightPx = clampTimelineHeight(heightPx, maxHeightPx, minHeightPx);
+  const shortClips = useMemo(
+    () =>
+      doc.layers.filter((l) => Math.max(22, l.time.duration * pxPerSec) < 56),
+    [doc.layers, pxPerSec],
+  );
+
   /* Split divider resize (150px - 640px): GPU transform preview, commit height once on pointerup */
   const handleSplitDown = (e: PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -216,7 +235,9 @@ export function MultiTrackTimeline({
     const session = createTimelineSplitSession({
       pointerId,
       startY: e.clientY,
-      origHeightPx: heightPx,
+      origHeightPx: effectiveHeightPx,
+      minHeightPx,
+      maxHeightPx,
       handleEl: splitHandleRef.current ?? e.currentTarget,
       onCommitHeight: onResizeHeight,
       onCleanup: cleanupListeners,
@@ -421,6 +442,7 @@ export function MultiTrackTimeline({
     const origDur = layer.time.duration;
     const origIn = layer.time.in ?? 0;
     const clipEl = clipRefs.current.get(layer.id) ?? (e.currentTarget.parentElement as HTMLDivElement | null);
+    const clipInnerEl = clipEl?.querySelector<HTMLElement>('.vw-dir-clip-inner') ?? null;
 
     let latestPreview: ClipTransformPreview | null = null;
     let hasMoved = false;
@@ -443,8 +465,12 @@ export function MultiTrackTimeline({
       latestPreview = preview;
       if (clipEl) {
         clipEl.style.transformOrigin = 'left center';
-        clipEl.style.transform = formatClipPreviewTransform(preview.dxPx, preview.scaleX);
+        clipEl.style.transform = `translateX(${preview.dxPx}px)`;
         clipEl.classList.add('is-dragging');
+      }
+      if (clipInnerEl) {
+        clipInnerEl.style.transformOrigin = 'left center';
+        clipInnerEl.style.transform = `scaleX(${preview.scaleX})`;
       }
     };
 
@@ -481,6 +507,10 @@ export function MultiTrackTimeline({
         clipEl.style.transform = '';
         clipEl.style.transformOrigin = '';
         clipEl.classList.remove('is-dragging');
+      }
+      if (clipInnerEl) {
+        clipInnerEl.style.transform = '';
+        clipInnerEl.style.transformOrigin = '';
       }
       setGestureActive(false);
       if (hasMoved || cancelled) {
@@ -602,10 +632,14 @@ export function MultiTrackTimeline({
               style={{ minWidth: 24, minHeight: 24, padding: '0 6px' }}
               aria-label="减小时间线高度"
               title="减小时间线高度"
-              disabled={heightPx <= TIMELINE_MIN_HEIGHT_PX}
-              onClick={() => onResizeHeight(clampTimelineHeight(heightPx - 32))}
+              disabled={effectiveHeightPx <= minHeightPx}
+              onClick={() =>
+                onResizeHeight(clampTimelineHeight(effectiveHeightPx - 32, maxHeightPx, minHeightPx))
+              }
             >
-              -
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 6h7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
             </button>
             <button
               type="button"
@@ -613,10 +647,14 @@ export function MultiTrackTimeline({
               style={{ minWidth: 24, minHeight: 24, padding: '0 6px' }}
               aria-label="增大时间线高度"
               title="增大时间线高度"
-              disabled={heightPx >= TIMELINE_MAX_HEIGHT_PX}
-              onClick={() => onResizeHeight(clampTimelineHeight(heightPx + 32))}
+              disabled={effectiveHeightPx >= maxHeightPx}
+              onClick={() =>
+                onResizeHeight(clampTimelineHeight(effectiveHeightPx + 32, maxHeightPx, minHeightPx))
+              }
             >
-              +
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M6 2.5v7M2.5 6h7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
             </button>
           </div>
           <span style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>时间轴缩放</span>
@@ -636,7 +674,73 @@ export function MultiTrackTimeline({
         </div>
       </div>
 
-      <div ref={timelineContainerRef} className="vw-dir-tl" style={{ height: heightPx }}>
+      {shortClips.length > 0 && (
+        <div className="vw-dir-short-strip" role="group" aria-label="短片段快速选择与修剪">
+          <span className="dim" style={{ fontSize: 11, flex: 'none' }}>
+            短片段入口：
+          </span>
+          {shortClips.map((clip) => {
+            const isSel = clip.id === selectedLayerId;
+            return (
+              <button
+                key={clip.id}
+                type="button"
+                className={`vw-btn vw-btn-ghost vw-dir-short-chip${isSel ? ' is-active' : ''}`}
+                aria-pressed={isSel}
+                aria-label={`编辑短片段：${clip.name} · ${clip.time.duration.toFixed(1)}s`}
+                onClick={() => {
+                  onSelectLayer(clip);
+                  clipRefs.current.get(clip.id)?.focus({ preventScroll: true });
+                }}
+              >
+                {clip.name} · {clip.time.duration.toFixed(1)}s
+              </button>
+            );
+          })}
+          {selectedLayer && Math.max(22, selectedLayer.time.duration * pxPerSec) < 56 && (
+            <div className="vw-dir-short-steppers" role="group" aria-label={`${selectedLayer.name} 修剪步进`}>
+              <button
+                type="button"
+                className="vw-btn vw-btn-ghost"
+                aria-label={`左修剪缩短 ${selectedLayer.name}`}
+                onClick={() => {
+                  const preview = computeClipTrimPreview({
+                    side: 'left',
+                    origStart: selectedLayer.time.start,
+                    origDuration: selectedLayer.time.duration,
+                    origIn: selectedLayer.time.in ?? 0,
+                    deltaX: 0.2 * pxPerSec,
+                    pxPerSec,
+                  });
+                  onUpdateLayerTime(selectedLayer.id, preview.committedTime);
+                }}
+              >
+                入点+0.2s
+              </button>
+              <button
+                type="button"
+                className="vw-btn vw-btn-ghost"
+                aria-label={`右修剪延长 ${selectedLayer.name}`}
+                onClick={() => {
+                  const preview = computeClipTrimPreview({
+                    side: 'right',
+                    origStart: selectedLayer.time.start,
+                    origDuration: selectedLayer.time.duration,
+                    origIn: selectedLayer.time.in ?? 0,
+                    deltaX: 0.2 * pxPerSec,
+                    pxPerSec,
+                  });
+                  onUpdateLayerTime(selectedLayer.id, preview.committedTime);
+                }}
+              >
+                时长+0.2s
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div ref={timelineContainerRef} className="vw-dir-tl" style={{ height: effectiveHeightPx }}>
         {/* Left Track Headers */}
         <div className="vw-dir-heads">
           <div className="vw-dir-corner">
@@ -646,7 +750,7 @@ export function MultiTrackTimeline({
           {sortedTracks.map((track) => (
             <div
               key={track.id}
-              className="vw-dir-th"
+              className={`vw-dir-th${track.hidden || track.muted ? ' is-off' : ''}`}
               onContextMenu={(e) => {
                 e.preventDefault();
                 setTlMenu({ x: e.clientX, y: e.clientY, track });
@@ -679,10 +783,12 @@ export function MultiTrackTimeline({
                   fontSize: 11,
                   color: track.muted ? 'var(--vw-err)' : undefined,
                 }}
+                aria-label="轨道静音"
+                aria-pressed={Boolean(track.muted)}
                 title="轨道静音"
                 onClick={() => onToggleTrackFlag(track.id, 'muted')}
               >
-                静
+                {track.muted ? <MuteIcon size={12} /> : <VolumeIcon size={12} />}
               </button>
               <button
                 type="button"
@@ -694,10 +800,22 @@ export function MultiTrackTimeline({
                   fontSize: 11,
                   color: track.hidden ? 'var(--vw-warn)' : undefined,
                 }}
+                aria-label="隐藏轨道画面"
+                aria-pressed={Boolean(track.hidden)}
                 title="隐藏轨道画面"
                 onClick={() => onToggleTrackFlag(track.id, 'hidden')}
               >
-                隐
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4-6.5-4-6.5-4Z"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                  />
+                  <circle cx="8" cy="8" r="1.8" fill="currentColor" />
+                  {track.hidden && (
+                    <path d="M2.5 13.5 13.5 2.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                  )}
+                </svg>
               </button>
               <button
                 type="button"
@@ -709,10 +827,15 @@ export function MultiTrackTimeline({
                   fontSize: 11,
                   color: track.locked ? 'var(--vw-sel-2)' : undefined,
                 }}
+                aria-label="锁定轨道防止误拖"
+                aria-pressed={Boolean(track.locked)}
                 title="锁定轨道防止误拖"
                 onClick={() => onToggleTrackFlag(track.id, 'locked')}
               >
-                锁
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+                  <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" strokeWidth="1.4" />
+                </svg>
               </button>
             </div>
           ))}
@@ -867,11 +990,13 @@ export function MultiTrackTimeline({
                               aria-hidden="true"
                               style={{
                                 position: 'absolute',
-                                inset: '4px 6px',
+                                left: 6,
+                                right: 6,
+                                bottom: 2,
+                                height: 5,
                                 display: 'flex',
                                 alignItems: 'flex-end',
                                 gap: 2,
-                                opacity: 0.24,
                                 pointerEvents: 'none',
                                 overflow: 'hidden',
                               }}
@@ -882,7 +1007,7 @@ export function MultiTrackTimeline({
                                     key={bi}
                                     style={{
                                       flex: '0 0 3px',
-                                      height: `${28 + ((bi * 19 + layer.id.charCodeAt(0)) % 68)}%`,
+                                      height: `${35 + ((bi * 19 + layer.id.charCodeAt(0)) % 65)}%`,
                                       borderRadius: 'var(--vw-r-hair)',
                                       background: 'var(--vw-ok)',
                                     }}
@@ -896,9 +1021,11 @@ export function MultiTrackTimeline({
                               aria-hidden="true"
                               style={{
                                 position: 'absolute',
-                                inset: 0,
-                                backgroundImage:
-                                  'repeating-linear-gradient(90deg, transparent 0 22px, rgba(255,255,255,0.06) 22px 23px)',
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                height: 2,
+                                background: 'var(--vw-line)',
                                 pointerEvents: 'none',
                               }}
                             />
@@ -909,6 +1036,7 @@ export function MultiTrackTimeline({
                               zIndex: 1,
                               flex: 1,
                               minWidth: 0,
+                              paddingBottom: src?.kind === 'voice' || src?.kind === 'audio' ? 5 : 0,
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'space-between',
@@ -934,60 +1062,64 @@ export function MultiTrackTimeline({
                             )}
                           </div>
                         </div>
-                        <div
-                          className="vw-dir-clip-trim is-l"
-                          tabIndex={0}
-                          role="slider"
-                          aria-label={`${layer.name} 左修剪入点`}
-                          aria-valuemin={0}
-                          aria-valuemax={Number((layer.time.start + layer.time.duration - 0.3).toFixed(2))}
-                          aria-valuenow={Number(layer.time.start.toFixed(2))}
-                          aria-valuetext={`${layer.time.start.toFixed(2)}s`}
-                          onPointerDown={(e) => handleTrimDown(e, layer, 'left', track)}
-                          onKeyDown={(e) => {
-                            if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || locked) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const stepSec = e.shiftKey ? 0.5 : 0.1;
-                            const deltaSec = e.key === 'ArrowLeft' ? -stepSec : stepSec;
-                            const preview = computeClipTrimPreview({
-                              side: 'left',
-                              origStart: layer.time.start,
-                              origDuration: layer.time.duration,
-                              origIn: layer.time.in ?? 0,
-                              deltaX: deltaSec * pxPerSec,
-                              pxPerSec,
-                            });
-                            onUpdateLayerTime(layer.id, preview.committedTime);
-                          }}
-                        />
-                        <div
-                          className="vw-dir-clip-trim is-r"
-                          tabIndex={0}
-                          role="slider"
-                          aria-label={`${layer.name} 右修剪出点`}
-                          aria-valuemin={0.3}
-                          aria-valuemax={Math.max(doc.duration, layer.time.duration + 30)}
-                          aria-valuenow={Number(layer.time.duration.toFixed(2))}
-                          aria-valuetext={`${layer.time.duration.toFixed(2)}s`}
-                          onPointerDown={(e) => handleTrimDown(e, layer, 'right', track)}
-                          onKeyDown={(e) => {
-                            if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || locked) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const stepSec = e.shiftKey ? 0.5 : 0.1;
-                            const deltaSec = e.key === 'ArrowLeft' ? -stepSec : stepSec;
-                            const preview = computeClipTrimPreview({
-                              side: 'right',
-                              origStart: layer.time.start,
-                              origDuration: layer.time.duration,
-                              origIn: layer.time.in ?? 0,
-                              deltaX: deltaSec * pxPerSec,
-                              pxPerSec,
-                            });
-                            onUpdateLayerTime(layer.id, preview.committedTime);
-                          }}
-                        />
+                        {(isSel || width >= 56) && (
+                          <>
+                            <div
+                              className="vw-dir-clip-trim is-l"
+                              tabIndex={0}
+                              role="slider"
+                              aria-label={`${layer.name} 左修剪入点`}
+                              aria-valuemin={0}
+                              aria-valuemax={Number((layer.time.start + layer.time.duration - 0.3).toFixed(2))}
+                              aria-valuenow={Number(layer.time.start.toFixed(2))}
+                              aria-valuetext={`${layer.time.start.toFixed(2)}s`}
+                              onPointerDown={(e) => handleTrimDown(e, layer, 'left', track)}
+                              onKeyDown={(e) => {
+                                if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || locked) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const stepSec = e.shiftKey ? 0.5 : 0.1;
+                                const deltaSec = e.key === 'ArrowLeft' ? -stepSec : stepSec;
+                                const preview = computeClipTrimPreview({
+                                  side: 'left',
+                                  origStart: layer.time.start,
+                                  origDuration: layer.time.duration,
+                                  origIn: layer.time.in ?? 0,
+                                  deltaX: deltaSec * pxPerSec,
+                                  pxPerSec,
+                                });
+                                onUpdateLayerTime(layer.id, preview.committedTime);
+                              }}
+                            />
+                            <div
+                              className="vw-dir-clip-trim is-r"
+                              tabIndex={0}
+                              role="slider"
+                              aria-label={`${layer.name} 右修剪出点`}
+                              aria-valuemin={0.3}
+                              aria-valuemax={Math.max(doc.duration, layer.time.duration + 30)}
+                              aria-valuenow={Number(layer.time.duration.toFixed(2))}
+                              aria-valuetext={`${layer.time.duration.toFixed(2)}s`}
+                              onPointerDown={(e) => handleTrimDown(e, layer, 'right', track)}
+                              onKeyDown={(e) => {
+                                if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || locked) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const stepSec = e.shiftKey ? 0.5 : 0.1;
+                                const deltaSec = e.key === 'ArrowLeft' ? -stepSec : stepSec;
+                                const preview = computeClipTrimPreview({
+                                  side: 'right',
+                                  origStart: layer.time.start,
+                                  origDuration: layer.time.duration,
+                                  origIn: layer.time.in ?? 0,
+                                  deltaX: deltaSec * pxPerSec,
+                                  pxPerSec,
+                                });
+                                onUpdateLayerTime(layer.id, preview.committedTime);
+                              }}
+                            />
+                          </>
+                        )}
                       </div>
                     );
                   })}
@@ -1021,6 +1153,7 @@ export function MultiTrackTimeline({
             top: Math.min(tlMenu.y, window.innerHeight - 130),
           }}
           onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => handleMenuKeyboardNav(e, () => setTlMenu(null))}
         >
           {tlMenu.layer && (
             <>

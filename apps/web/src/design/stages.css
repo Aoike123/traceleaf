@@ -609,6 +609,7 @@
 }
 .row-title {
   flex: 1 1 auto;
+  min-width: 0;
   font-size: 13px;
   color: var(--fg);
   font-weight: 500;
@@ -688,20 +689,25 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
 .endpoint-head-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 500;
 }
 .endpoint-head-meta {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .endpoint-subline {
   font-size: 11.5px;
@@ -711,6 +717,7 @@
 .endpoint-meta-line {
   font-size: var(--fs-micro);
   color: var(--dim);
+  overflow-wrap: anywhere;
 }
 .inline-form {
   display: flex;
@@ -839,6 +846,7 @@
   border-radius: var(--r-sm);
   font-size: 11px;
   line-height: 18px;
+  white-space: nowrap;
 }
 button.attribution-pill {
   min-height: 24px;

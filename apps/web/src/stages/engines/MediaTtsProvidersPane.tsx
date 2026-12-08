@@ -226,7 +226,7 @@ export function MediaTtsProvidersPane({
                   ? `服务地址 · ${configuredUrl}`
                   : `未配置（建议 ${preset.defaultUrl}）`}
               </div>
-              <div className="endpoint-meta-line num ellipsis">
+              <div className="endpoint-meta-line num">
                 默认模型：{existing?.models.join(' · ') || preset.defaultModel}
               </div>
 

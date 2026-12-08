@@ -4,7 +4,7 @@
  * center active employee studio + contextual plugin overlays, and zero-gutter dynamic `rightSlot`),
  * with center-right `Overview` & far-right `agy-lens` floating popovers in the 40px TitleBar.
  */
-import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CenterStageRouter } from './app/CenterStageRouter.tsx';
 import { ensureBuiltinStudiosRegistered } from './app/registerBuiltinStudios.tsx';
 import {
@@ -73,16 +73,22 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const hasRightSlot = Boolean(slots.rightSlot) && !nav.activeOverlay;
   const showRightColumn = hasRightSlot && !nav.rightCollapsed;
   const shellRootRef = useRef<HTMLDivElement | null>(null);
+  const workspaceGridRef = useRef<HTMLDivElement | null>(null);
   const overlayRootRef = useRef<HTMLDivElement | null>(null);
+  const [overflowOpen, setOverflowOpen] = useState(false);
   const modalBlocking = Boolean(
     nav.paletteOpen || nav.pendingDrawerOpen || nav.hasPortalModalInert,
+  );
+  const titlebarPopoverBlocking = Boolean(
+    nav.overviewPopoverOpen || nav.lensPopoverOpen || overflowOpen,
   );
   const portalRootBlocked = Boolean(nav.paletteOpen);
 
   useLayoutEffect(() => {
     syncInertState(shellRootRef.current, modalBlocking);
+    syncInertState(workspaceGridRef.current, titlebarPopoverBlocking);
     syncInertState(overlayRootRef.current, portalRootBlocked);
-  }, [modalBlocking, portalRootBlocked]);
+  }, [modalBlocking, portalRootBlocked, titlebarPopoverBlocking]);
 
   const { setLeftCompact, setRightCollapsed, setPendingDrawerOpen, setPaletteOpen } = nav;
   const handleToggleRight = useCallback(() => setRightCollapsed((v) => !v), [setRightCollapsed]);
@@ -117,11 +123,13 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
           onToggleRight={handleToggleRight}
           onOpenPending={handleOpenPending}
           onOpenPalette={handleOpenPalette}
+          onOverflowOpenChange={setOverflowOpen}
           overviewSlot={overviewSlot}
           lensSlot={lensSlot}
         />
 
         <div
+          ref={workspaceGridRef}
           className={[
             'workspace-grid',
             `is-${effectiveStudio}`,

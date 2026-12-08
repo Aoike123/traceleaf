@@ -1,5 +1,6 @@
 import type { CanvasEdge, CanvasNode, EdgeKind, VideoCanvasViewport } from '../../../contracts/video-studio.ts';
 import { RedoIcon, UndoIcon, ZoomInIcon, ZoomOutIcon } from '../../../shell/Icons.tsx';
+import { handleMenuKeyboardNav } from '../../../shell/shellTelemetryHelpers.ts';
 import { PortalPopover } from '../components/OverlayPortal.tsx';
 import { EDGE_KIND_LABELS } from './CanvasEdges.tsx';
 import { clampZoom } from './useCanvasGestures.ts';
@@ -129,7 +130,12 @@ export function CanvasHudAndPopovers({
 
       <PortalPopover open={Boolean(edgeMenu)} anchor={edgeMenu?.anchor ?? null} width={220} onClose={onCloseEdgeMenu}>
         {edgeMenu && (
-          <div role="menu" aria-label="调整关系连线类型" style={{ padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div
+            role="menu"
+            aria-label="调整关系连线类型"
+            style={{ padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}
+            onKeyDown={(e) => handleMenuKeyboardNav(e, onCloseEdgeMenu)}
+          >
             <div style={{ fontSize: 11, color: 'var(--vw-text-3)', padding: '2px 6px' }}>调整关系连线类型</div>
             {(['derive', 'reference', 'depend'] as const satisfies readonly EdgeKind[]).map((kind) => (
               <button
@@ -201,6 +207,7 @@ export function CanvasHudAndPopovers({
             top: Math.min(contextMenu.y, window.innerHeight - 150),
           }}
           onPointerDown={(e) => e.stopPropagation()}
+          onKeyDown={(e) => handleMenuKeyboardNav(e, onCloseContextMenu)}
         >
           {contextMenu.node ? (
             <>

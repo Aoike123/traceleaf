@@ -130,7 +130,7 @@ export function PoolEndpointsList({
                   <div className="endpoint-subline ellipsis">
                     {endpointSummary(ep)}
                   </div>
-                  <div className="endpoint-meta-line num ellipsis">
+                  <div className="endpoint-meta-line num">
                     支持模型：{modelsList.join(' · ')} · 延迟{' '}
                     <span style={{ display: 'inline-block', minWidth: '4ch', textAlign: 'right' }}>
                       {ep.avg_latency_ms ?? '—'}

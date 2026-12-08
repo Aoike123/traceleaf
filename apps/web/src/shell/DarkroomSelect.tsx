@@ -57,6 +57,7 @@ export function DarkroomSelect({
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [composing, setComposing] = useState(false);
   const composingRef = useRef(false);
   const listId = useId();
   const active = options.find((opt) => opt.value === value);
@@ -77,6 +78,7 @@ export function DarkroomSelect({
     2,
     open,
     () => {
+      if (composingRef.current) return false;
       closeAndRestoreFocus();
       return true;
     },
@@ -164,7 +166,15 @@ export function DarkroomSelect({
   };
 
   return (
-    <div className={`dk-select-wrap ${className}`.trim()} ref={rootRef}>
+    <div
+      className={`dk-select-wrap ${className}`.trim()}
+      ref={rootRef}
+      onKeyDown={(e) => {
+        if (open && e.key === 'Tab') {
+          setOpen(false);
+        }
+      }}
+    >
       <button
         ref={btnRef}
         type="button"
@@ -172,7 +182,7 @@ export function DarkroomSelect({
         aria-label={ariaLabel ? `${ariaLabel}：${active?.label ?? placeholder}` : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-controls={listId}
+        aria-controls={open ? listId : undefined}
         disabled={disabled}
         onClick={(e) => {
           setOpenMode(resolveSelectOpenMode({ detail: e.detail }));
@@ -195,14 +205,23 @@ export function DarkroomSelect({
           ref={menuRef}
           className="dk-select-menu"
           data-open-mode={openMode}
+          data-ime-composing={composing ? 'true' : undefined}
           id={listId}
           role="listbox"
           aria-label={ariaLabel}
           onCompositionStart={() => {
             composingRef.current = true;
+            setComposing(true);
           }}
           onCompositionEnd={() => {
             composingRef.current = false;
+            setComposing(false);
+          }}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              composingRef.current = false;
+              setComposing(false);
+            }
           }}
           onKeyDown={(e) => {
             if (isImeComposingEvent(e, composingRef.current)) return;

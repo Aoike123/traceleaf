@@ -376,6 +376,44 @@ export function resolveNextAttentionFocusId(
   return cardsAfter[0]!.id;
 }
 
+export function handleMenuKeyboardNav(
+  e: {
+    key: string;
+    preventDefault: () => void;
+    stopPropagation?: () => void;
+    currentTarget: HTMLElement;
+  },
+  onClose?: () => void,
+): void {
+  const items = Array.from(
+    e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])'),
+  );
+  if (items.length === 0) return;
+  const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+  const currentIdx = active ? items.indexOf(active) : -1;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    e.stopPropagation?.();
+    const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+    items[nextIdx]?.focus({ preventScroll: true });
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    e.stopPropagation?.();
+    const prevIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1;
+    items[prevIdx]?.focus({ preventScroll: true });
+  } else if (e.key === 'Home') {
+    e.preventDefault();
+    e.stopPropagation?.();
+    items[0]?.focus({ preventScroll: true });
+  } else if (e.key === 'End') {
+    e.preventDefault();
+    e.stopPropagation?.();
+    items[items.length - 1]?.focus({ preventScroll: true });
+  } else if (e.key === 'Tab') {
+    onClose?.();
+  }
+}
+
 export function isLiveBrowserSessionVisible(
   session: BrowserSessionSnapshot | null,
   running = false,

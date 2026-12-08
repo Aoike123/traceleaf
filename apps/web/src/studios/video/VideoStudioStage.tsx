@@ -5,11 +5,12 @@
  * - Registers `rightSlot` (`VideoRightInspector`: Properties, AI image/video gen, AssetHub picker, Assistant)
  * - Registers `overviewSummary` (files, stale artifacts, active assistant runs)
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
 } from '../../app/contexts/ShellNavigationContext.tsx';
+import { syncInertState } from '../../shell/popoverFocus.ts';
 import { useOptionalVideoWorkspace } from '../../app/contexts/VideoWorkspaceContext.tsx';
 import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
 import { useRegisterWorkspaceView } from '../../app/WorkspaceViewRegistry.tsx';
@@ -150,6 +151,11 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   const [voiceModalPath, setVoiceModalPath] = useState<string | null>(null);
   const [docModalNode, setDocModalNode] = useState<CanvasNode | null>(null);
   const documentEditor = useRef<NodeDocumentEditorHandle>(null);
+  const workRef = useRef<HTMLDivElement | null>(null);
+  const floatingEditorOpen = Boolean(voiceModalPath || docModalNode || exportOpen);
+  useLayoutEffect(() => {
+    syncInertState(workRef.current, floatingEditorOpen);
+  }, [floatingEditorOpen]);
 
   const wsRef = useRef(ws);
   wsRef.current = ws;
@@ -273,6 +279,26 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     return () => window.removeEventListener('vw:open-export', onOpenExport);
   }, []);
 
+  const handleToggleDrawer = useCallback(() => {
+    if (!shellNav) {
+      setLocalDrawerCollapsed((c) => !c);
+      return;
+    }
+    const isNarrow =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(max-width: 1040px)').matches);
+    const currentlyHidden = drawerCollapsed || shellNav.leftCompact;
+    if (currentlyHidden) {
+      shellNav.setVideoDrawerCollapsed(false);
+      shellNav.setLeftCompact(false);
+    } else {
+      shellNav.setVideoDrawerCollapsed(true);
+      if (isNarrow) {
+        shellNav.setLeftCompact(true);
+      }
+    }
+  }, [drawerCollapsed, shellNav]);
+
   // Register Left Slot: `null` when hidden/collapsed -> renders ZERO blank gutter in LeftRail
   const leftSlot = useMemo(() => {
     if (drawerCollapsed) return null;
@@ -280,7 +306,16 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
       <div className="video-left-slot">
         <WorkspaceFileTree
           collapsed={false}
-          onToggleCollapse={() => setDrawerCollapsed(true)}
+          onToggleCollapse={() => {
+            setDrawerCollapsed(true);
+            if (
+              shellNav &&
+              typeof window !== 'undefined' &&
+              window.matchMedia?.('(max-width: 1040px)').matches
+            ) {
+              shellNav.setLeftCompact(true);
+            }
+          }}
           files={ws.workspaceFiles}
           usedCounts={ws.usedAssetCounts}
           selectedAsset={selectedAsset}
@@ -321,6 +356,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     port,
     selectedAsset,
     setDrawerCollapsed,
+    shellNav,
     wb?.activeDepartment?.name,
     wb?.activeEmployee?.id,
     wb?.activeEmployee?.name,
@@ -432,7 +468,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           dirtyMessage={dirtyMsg}
           statusText={ws.error || undefined}
           drawerCollapsed={drawerCollapsed}
-          onToggleDrawer={() => setDrawerCollapsed((c) => !c)}
+          onToggleDrawer={handleToggleDrawer}
           onClearSelection={() => {
             ws.selectNodes([]);
             ws.selectLayer(null);
@@ -494,7 +530,12 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           </div>
         )}
 
-        <div className="vw-work">
+        <div style={{ position: 'relative', flex: '1 1 auto', minHeight: 0, minWidth: 0, display: 'flex' }}>
+        <div
+          ref={workRef}
+          className="vw-work"
+          aria-hidden={floatingEditorOpen || undefined}
+        >
           {mode === 'canvas' && (
             ws.loading && !ws.canvas ? (
               <div
@@ -575,34 +616,35 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
               onReturnToCanvas={() => onChangeMode('canvas')}
             />
           )}
+        </div>
 
-          {exportOpen && (
-            <ExportDialog
-              open
-              frozen={frozen}
-              projectId={project.id}
-              projectLabel={project.label}
-              compositionPath={rootCompPath}
-              compositionDoc={rootCompDoc}
-              port={port}
-              ctx={editorCtx}
-              onFlushCompositionSaves={ws.flushPendingCompositionSaves}
-              staleNodes={ws.staleNodes}
-              unresolvedComments={ws.unresolvedCommentCount}
-              voicePaths={voicePaths}
-              onResolveStaleNodes={(nodeIds, action) => {
-                for (const id of nodeIds) ws.resolveStaleNode(id, action);
-              }}
-              onInspectVoice={(path) => handleOpenFileEntry({
-                path, name: path.split('/').pop() || path, kind: 'voice', dir: false,
-              })}
-              onLocateNode={(nodeId) => {
-                onChangeMode('canvas');
-                ws.selectNodes([nodeId]);
-              }}
-              onClose={() => setExportOpen(false)}
-            />
-          )}
+        {exportOpen && (
+          <ExportDialog
+            open
+            frozen={frozen}
+            projectId={project.id}
+            projectLabel={project.label}
+            compositionPath={rootCompPath}
+            compositionDoc={rootCompDoc}
+            port={port}
+            ctx={editorCtx}
+            onFlushCompositionSaves={ws.flushPendingCompositionSaves}
+            staleNodes={ws.staleNodes}
+            unresolvedComments={ws.unresolvedCommentCount}
+            voicePaths={voicePaths}
+            onResolveStaleNodes={(nodeIds, action) => {
+              for (const id of nodeIds) ws.resolveStaleNode(id, action);
+            }}
+            onInspectVoice={(path) => handleOpenFileEntry({
+              path, name: path.split('/').pop() || path, kind: 'voice', dir: false,
+            })}
+            onLocateNode={(nodeId) => {
+              onChangeMode('canvas');
+              ws.selectNodes([nodeId]);
+            }}
+            onClose={() => setExportOpen(false)}
+          />
+        )}
         </div>
 
         {voiceModalPath && (

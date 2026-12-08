@@ -38,7 +38,7 @@ import {
   createMonitorTransformSession,
   createScrubGestureSession,
 } from '../canvas/useCanvasGestures.ts';
-import { computeJogProgress } from './timelinePreview.ts';
+import { clampLayerScale, computeJogProgress } from './timelinePreview.ts';
 
 export interface SubtitleCuePreview {
   start: number;
@@ -171,6 +171,7 @@ function CompositeLayerStack({
   rate,
   narrowSubtitle = false,
   depth = 0,
+  layerPass = 'all',
   selectedLayerId,
   selectedLayerElRef,
 }: {
@@ -183,14 +184,22 @@ function CompositeLayerStack({
   rate: number;
   narrowSubtitle?: boolean;
   depth?: number;
+  layerPass?: 'all' | 'media' | 'overlay';
   selectedLayerId?: string | null;
   selectedLayerElRef?: MutableRefObject<HTMLDivElement | null>;
 }) {
   const trackMap = useMemo(() => new Map(doc.tracks.map((tr) => [tr.id, tr])), [doc.tracks]);
+  const orderedLayers = useMemo(
+    () =>
+      [...doc.layers].sort(
+        (a, b) => (trackMap.get(a.trackId)?.order ?? 0) - (trackMap.get(b.trackId)?.order ?? 0),
+      ),
+    [doc.layers, trackMap],
+  );
 
   return (
     <>
-      {doc.layers.map((layer) => {
+      {orderedLayers.map((layer) => {
         if (layer.hidden) return null;
         const track = trackMap.get(layer.trackId);
         if (track?.hidden) return null;
@@ -207,45 +216,61 @@ function CompositeLayerStack({
         const fx = evaluateTransition(layer, localElapsed);
 
         if (src.kind === 'subtitle') {
-          const cues = subtitleCues[src.path] ?? [];
-          const activeCue = cues.find((c) => t >= c.start && t <= c.end);
-          if (!activeCue) return null;
-          return (
-            <div key={layer.id} className={`vw-dir-subtitle-bar${narrowSubtitle ? ' is-narrow' : ''}`} style={{ opacity: fx.opacity }}>
-              {activeCue.text}
-            </div>
-          );
+          return null;
         }
 
+        const tx = (tr.x ?? 0) + fx.translateX;
+        const ty = (tr.y ?? 0) + fx.translateY;
+        const rot = tr.rotation ?? 0;
+        const sx = (tr.scaleX ?? 1) * fx.scale;
+        const sy = (tr.scaleY ?? 1) * fx.scale;
+        const op = (tr.opacity ?? 1) * fx.opacity;
+        const hasTransform = tx !== 0 || ty !== 0 || rot !== 0 || sx !== 1 || sy !== 1;
         const style: CSSProperties = {
           position: 'absolute',
           inset: 0,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          opacity: (tr.opacity ?? 1) * fx.opacity,
-          transform: `translate(${(tr.x ?? 0) + fx.translateX}px, ${(tr.y ?? 0) + fx.translateY}px) rotate(${tr.rotation ?? 0}deg) scale(${(tr.scaleX ?? 1) * fx.scale}, ${(tr.scaleY ?? 1) * fx.scale})`,
+          ...(op !== 1 ? { opacity: op } : {}),
+          ...(hasTransform
+            ? { transform: `translate(${tx}px, ${ty}px) rotate(${rot}deg) scale(${sx}, ${sy})` }
+            : {}),
           ...(fx.clipPath ? { clipPath: fx.clipPath } : {}),
           pointerEvents: 'none',
         };
         const layerRef =
-          depth === 0 && selectedLayerId && layer.id === selectedLayerId ? selectedLayerElRef : undefined;
+          layerPass !== 'overlay' && depth === 0 && selectedLayerId && layer.id === selectedLayerId
+            ? selectedLayerElRef
+            : undefined;
 
         if (src.kind === 'text') {
+          if (layerPass === 'media') return null;
+          const textStyle: CSSProperties = {
+            position: 'absolute',
+            left: '50%',
+            top: '50%',
+            zIndex: 6,
+            maxWidth: '94%',
+            ...(fx.opacity < 0.99 ? { opacity: fx.opacity } : {}),
+            transform: `translate(-50%, -50%) translate(${tx}px, ${ty}px) rotate(${rot}deg) scale(${sx}, ${sy})`,
+            ...(fx.clipPath ? { clipPath: fx.clipPath } : {}),
+            pointerEvents: 'none',
+          };
           return (
-            <div key={layer.id} ref={layerRef} style={style}>
+            <div key={layer.id} ref={layerRef} style={textStyle}>
               <div
                 style={{
-                  padding: '10px 22px',
+                  padding: '6px 14px',
                   borderRadius: 'var(--r-ctrl)',
-                  background: 'rgba(10, 11, 14, 0.72)',
+                  background: 'var(--vw-panel)',
                   border: '1px solid rgba(229, 154, 56, 0.45)',
-                  color: 'var(--fg)',
-                  fontSize: 'clamp(16px, 3.2cqw, 30px)',
+                  color: op < 0.95 ? 'var(--vw-text-2)' : 'var(--fg)',
+                  fontSize: 'clamp(11px, 2.4cqw, 24px)',
                   fontWeight: 600,
                   letterSpacing: '0.02em',
                   textAlign: 'center',
-                  maxWidth: '82%',
+                  whiteSpace: 'nowrap',
                 }}
               >
                 {src.text}
@@ -257,14 +282,16 @@ function CompositeLayerStack({
         if (src.kind === 'composition' && depth < 6) {
           const subDoc = subCompositions[src.path];
           if (!subDoc) {
+            if (layerPass === 'media') return null;
             return (
               <div key={layer.id} style={style}>
                 <span className="vw-badge is-warn">子合成：{layer.name}</span>
               </div>
             );
           }
+          const compStyle = layerPass === 'overlay' ? { ...style, zIndex: 6 } : style;
           return (
-            <div key={layer.id} ref={layerRef} style={style}>
+            <div key={layer.id} ref={layerRef} style={compStyle}>
               <CompositeLayerStack
                 doc={subDoc}
                 subCompositions={subCompositions}
@@ -274,12 +301,14 @@ function CompositeLayerStack({
                 playing={playing}
                 rate={rate * (layer.time.rate ?? 1)}
                 depth={depth + 1}
+                layerPass={layerPass}
               />
             </div>
           );
         }
 
         if (src.kind === 'image' || src.kind === 'video') {
+          if (layerPass === 'overlay') return null;
           const url = resolvedMedia[src.path];
           return (
             <div key={layer.id} ref={layerRef} style={style}>
@@ -301,7 +330,7 @@ function CompositeLayerStack({
                     height: '78%',
                     borderRadius: 'var(--r-ctrl)',
                     border: '1px dashed rgba(255, 255, 255, 0.2)',
-                    background: 'rgba(24, 27, 32, 0.75)',
+                    background: 'var(--vw-panel)',
                     display: 'flex',
                     flexDirection: 'column',
                     alignItems: 'center',
@@ -413,6 +442,27 @@ export function MonitorViewport({
       activeDragCleanupRef.current?.();
     };
   }, []);
+
+  const activeSubtitles = useMemo(() => {
+    const trackMap = new Map(doc.tracks.map((tr) => [tr.id, tr]));
+    const out: { key: string; text: string }[] = [];
+    for (const layer of doc.layers) {
+      if (layer.hidden) continue;
+      const track = trackMap.get(layer.trackId);
+      if (track?.hidden) continue;
+      const start = layer.time.start;
+      const end = start + layer.time.duration;
+      if (t < start || t >= end) continue;
+      const src = layer.source ? doc.sources[layer.source] : undefined;
+      if (!src || src.kind !== 'subtitle') continue;
+      const cues = subtitleCues[src.path] ?? [];
+      const activeCue = cues.find((c) => t >= c.start && t <= c.end);
+      if (activeCue) {
+        out.push({ key: layer.id, text: activeCue.text });
+      }
+    }
+    return out;
+  }, [doc.layers, doc.sources, doc.tracks, subtitleCues, t]);
 
   const selectedLayer = useMemo(
     () => doc.layers.find((l) => l.id === selectedLayerId) ?? null,
@@ -540,8 +590,8 @@ export function MonitorViewport({
       computePreview: (clientX, clientY) => {
         const dx = ((clientX - startX) * signX) / baseW;
         const dy = ((clientY - startY) * signY) / baseH;
-        const nextSX = Math.max(0.15, Math.min(3, Number((origSX + dx).toFixed(2))));
-        const nextSY = Math.max(0.15, Math.min(3, Number((origSY + dy).toFixed(2))));
+        const nextSX = clampLayerScale(origSX + dx);
+        const nextSY = clampLayerScale(origSY + dy);
         return {
           selTransform: `translate3d(${origX * 0.35}px, ${origY * 0.35}px, 0) scale(${nextSX}, ${nextSY})`,
           layerTransform: `translate3d(${origX}px, ${origY}px, 0) rotate(${origRot}deg) scale(${nextSX}, ${nextSY})`,
@@ -650,6 +700,7 @@ export function MonitorViewport({
             playing={playing}
             rate={rate}
             narrowSubtitle={safeGuide === '9:16'}
+            layerPass="media"
             selectedLayerId={selectedLayerId}
             selectedLayerElRef={selectedLayerElRef}
           />
@@ -692,6 +743,20 @@ export function MonitorViewport({
               </div>
             )}
 
+          <CompositeLayerStack
+            doc={doc}
+            subCompositions={subCompositions}
+            resolvedMedia={resolvedMedia}
+            subtitleCues={subtitleCues}
+            t={t}
+            playing={playing}
+            rate={rate}
+            narrowSubtitle={safeGuide === '9:16'}
+            layerPass="overlay"
+            selectedLayerId={selectedLayerId}
+            selectedLayerElRef={selectedLayerElRef}
+          />
+
           {frameComments.map((cm, idx) => (
             <div
               key={cm.id}
@@ -703,6 +768,17 @@ export function MonitorViewport({
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="vw-dir-caption-slot" aria-live="off">
+        {activeSubtitles.map((cue) => (
+          <div
+            key={cue.key}
+            className={`vw-dir-subtitle-bar${safeGuide === '9:16' ? ' is-narrow' : ''}`}
+          >
+            {cue.text}
+          </div>
+        ))}
       </div>
 
       {/* Scrub Jog Bar */}

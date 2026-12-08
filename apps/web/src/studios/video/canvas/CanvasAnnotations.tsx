@@ -43,8 +43,8 @@ export function CanvasAnnotations({
         const targetKey = targetNode?.id ?? 'stage';
         const seen = perNodeCount.get(targetKey) ?? 0;
         perNodeCount.set(targetKey, seen + 1);
-        const x = (primary?.anchor?.x ?? (targetNode ? targetNode.x + targetNode.w - 14 : 120 + index * 32)) - seen * staggerStep;
-        const y = primary?.anchor?.y ?? (targetNode ? targetNode.y + 12 : 90);
+        const x = (primary?.anchor?.x ?? (targetNode ? targetNode.x + targetNode.w + 14 : 120 + index * 32)) - seen * staggerStep;
+        const y = primary?.anchor?.y ?? (targetNode ? targetNode.y + 18 : 90);
         const isSel = cm.id === activeCommentId;
         const layerClass =
           targetNode?.kind === 'voice' || targetNode?.kind === 'audio'
@@ -60,7 +60,7 @@ export function CanvasAnnotations({
             className={`vw-pin${layerClass}${cm.resolved ? ' is-done' : ''}${isSel ? ' is-sel' : ''}`}
             style={{ left: x, top: y }}
             title={cm.text}
-            aria-label={`审片批注 ${index + 1}：${cm.resolved ? '已解决' : '待处理'}`}
+            aria-label={`审片批注 #${index + 1}：${cm.resolved ? '已解决' : '待处理'}`}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
@@ -72,7 +72,7 @@ export function CanvasAnnotations({
               onSelectComment(isSel ? null : cm.id, anchor);
             }}
           >
-            <span className="vw-pin-dot">{index + 1}</span>
+            <span className="vw-pin-dot">#{index + 1}</span>
           </button>
         );
       })}

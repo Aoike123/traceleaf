@@ -62,8 +62,8 @@
   --nav-active-border: rgba(229, 154, 56, 0.34);
 
   /* ---- Four-Tier Button Tokens ---- */
-  --cta-final-bg: linear-gradient(180deg, #f0ad4e 0%, #e09128 100%);
-  --cta-final-bg-h: linear-gradient(180deg, #f5b962 0%, #e89b32 100%);
+  --cta-final-bg: #eb9d32;
+  --cta-final-bg-h: #f4ae49;
   --cta-final-fg: #120e08;
   --ink-bg: #252831;
   --ink-hover: #2d313c;

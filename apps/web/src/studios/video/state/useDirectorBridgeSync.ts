@@ -23,6 +23,10 @@ import {
   type CompositionHistoryMap,
 } from '../director/timelineHistory.ts';
 import {
+  normalizeLayerTimePatch,
+  normalizeLayerTransformPatch,
+} from '../director/timelinePreview.ts';
+import {
   compositionSaveSlot,
   flushSave,
   isCasConflictError,
@@ -99,6 +103,9 @@ export function compositionLayerToFocusSelection(
     params: {
       start: layer.time.start.toFixed(2),
       duration: layer.time.duration.toFixed(2),
+      in: (layer.time.in ?? 0).toFixed(2),
+      scaleX: (layer.transform?.scaleX ?? 1).toFixed(2),
+      scaleY: (layer.transform?.scaleY ?? 1).toFixed(2),
       opacity: String(layer.transform?.opacity ?? 1),
       rotation: String(layer.transform?.rotation ?? 0),
       volume: String(layer.audio?.volume ?? 1),
@@ -469,21 +476,45 @@ export function useDirectorBridgeSync({
               transform: { ...(curLayer.transform ?? {}) },
               audio: { ...(curLayer.audio ?? {}) },
             };
+            const timePatch: { start?: number; duration?: number; in?: number } = {};
+            const transformPatch: {
+              x?: number;
+              y?: number;
+              w?: number;
+              h?: number;
+              scaleX?: number;
+              scaleY?: number;
+              rotation?: number;
+              opacity?: number;
+            } = {};
             for (const [k, v] of entries) {
               const num = Number(v);
               if (!Number.isFinite(num)) continue;
-              if (k === 'start') nextLayer.time.start = Math.max(0, num);
-              else if (k === 'duration') nextLayer.time.duration = Math.max(0.2, num);
-              else if (k === 'opacity') nextLayer.transform!.opacity = Math.max(0, Math.min(1, num));
-              else if (k === 'rotation') nextLayer.transform!.rotation = num;
+              if (k === 'start') timePatch.start = num;
+              else if (k === 'duration') timePatch.duration = num;
+              else if (k === 'in') timePatch.in = num;
+              else if (k === 'opacity') transformPatch.opacity = num;
+              else if (k === 'rotation') transformPatch.rotation = num;
               else if (k === 'volume') nextLayer.audio!.volume = Math.max(0, Math.min(2, num));
-              else if (k === 'x') nextLayer.transform!.x = num;
-              else if (k === 'y') nextLayer.transform!.y = num;
-              else if (k === 'w') {
-                nextLayer.transform!.scaleX = Math.max(0.05, num / Math.max(1, doc.width));
-              } else if (k === 'h') {
-                nextLayer.transform!.scaleY = Math.max(0.05, num / Math.max(1, doc.height));
-              }
+              else if (k === 'x') transformPatch.x = num;
+              else if (k === 'y') transformPatch.y = num;
+              else if (k === 'w') transformPatch.w = num;
+              else if (k === 'h') transformPatch.h = num;
+              else if (k === 'scaleX') transformPatch.scaleX = num;
+              else if (k === 'scaleY') transformPatch.scaleY = num;
+            }
+            if (Object.keys(timePatch).length > 0) {
+              nextLayer.time = {
+                ...nextLayer.time,
+                ...normalizeLayerTimePatch(nextLayer.time, timePatch),
+              };
+            }
+            if (Object.keys(transformPatch).length > 0) {
+              nextLayer.transform = normalizeLayerTransformPatch(
+                nextLayer.transform,
+                { width: doc.width, height: doc.height },
+                transformPatch,
+              );
             }
             updatedLayer = nextLayer;
             updatedDoc = {

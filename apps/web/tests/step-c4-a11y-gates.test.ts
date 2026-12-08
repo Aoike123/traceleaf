@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { lintUiFeelContent } from '../scripts/check-ui-feel.mjs';
+import {
+  REQUIRED_PLAYWRIGHT_PROJECTS,
+  verifyPlaywrightManifest,
+} from '../scripts/run-playwright-zero-skip.mjs';
+import { isImeComposingEvent } from '../src/app/contexts/shellLayoutState.ts';
+import {
+  computeDynamicMaxTimelineHeight,
+  normalizeLayerTimePatch,
+  normalizeLayerTransformPatch,
+} from '../src/studios/video/director/timelinePreview.ts';
 
 test('check-ui-feel AST catches CSS transition shorthand, gap, grid-template-*, transition-property, CSS escapes, and @keyframes layout animations', () => {
   const bypassCases: Array<{ name: string; relPath: string; content: string; expectMatch: RegExp }> = [
@@ -120,4 +130,127 @@ test('check-ui-feel AST allows GPU-composited opacity/transform/border-color tra
   const cleanTernaryTsx = `<div style={{ transition: cond ? 'opacity 150ms ease' : 'none' }} />`;
   const ternaryViolations = lintUiFeelContent({ relPath: 'shell/CleanTernary.tsx', content: cleanTernaryTsx });
   assert.deepEqual(ternaryViolations, []);
+});
+
+test('verifyPlaywrightManifest enforces all 4 projects, matches planned counts, and fails on any skipped or failed test', () => {
+  const mkSuite = (projectName: string, statuses: string[]) => ({
+    title: 'a11y-keyboard.spec.ts',
+    specs: statuses.map((status, idx) => ({
+      title: `spec-${idx}`,
+      tests: [
+        {
+          projectName,
+          expectedStatus: 'passed',
+          status: status === 'passed' ? 'expected' : status === 'skipped' ? 'skipped' : 'unexpected',
+          results: [{ status }],
+        },
+      ],
+    })),
+  });
+
+  const healthyReport = {
+    suites: REQUIRED_PLAYWRIGHT_PROJECTS.map((projectName) =>
+      mkSuite(projectName, ['passed', 'passed', 'passed', 'passed', 'passed']),
+    ),
+  };
+  const healthyResult = verifyPlaywrightManifest(healthyReport);
+  assert.equal(healthyResult.ok, true);
+  assert.deepEqual(healthyResult.errors, []);
+  for (const proj of REQUIRED_PLAYWRIGHT_PROJECTS) {
+    assert.equal(healthyResult.projects[proj].planned, 5);
+    assert.equal(healthyResult.projects[proj].passed, 5);
+    assert.equal(healthyResult.projects[proj].skipped, 0);
+  }
+
+  const skippedReport = {
+    suites: [
+      mkSuite('desktop-1440', ['passed', 'skipped']),
+      mkSuite('desktop-1280', ['passed', 'passed']),
+      mkSuite('mobile-390', ['passed', 'passed']),
+      mkSuite('narrow-320', ['passed', 'passed']),
+    ],
+  };
+  const skippedResult = verifyPlaywrightManifest(skippedReport);
+  assert.equal(skippedResult.ok, false);
+  assert.ok(skippedResult.errors.some((e) => e.includes('1 skipped test')));
+
+  const missingProjReport = {
+    suites: [
+      mkSuite('desktop-1440', ['passed']),
+      mkSuite('desktop-1280', ['passed']),
+      mkSuite('mobile-390', ['passed']),
+    ],
+  };
+  const missingResult = verifyPlaywrightManifest(missingProjReport);
+  assert.equal(missingResult.ok, false);
+  assert.ok(missingResult.errors.some((e) => e.includes('narrow-320')));
+
+  const mismatchPlannedReport = {
+    suites: [
+      mkSuite('desktop-1440', ['passed', 'passed']),
+      mkSuite('desktop-1280', ['passed']),
+      mkSuite('mobile-390', ['passed', 'passed']),
+      mkSuite('narrow-320', ['passed', 'passed']),
+    ],
+  };
+  const mismatchResult = verifyPlaywrightManifest(mismatchPlannedReport);
+  assert.equal(mismatchResult.ok, false);
+  assert.ok(mismatchResult.errors.some((e) => /planned test count mismatch/i.test(e)));
+});
+
+test('isImeComposingEvent detects native composition AND internal data-ime-composing attribute without global Document crash', () => {
+  class FakeElement {
+    private readonly composing: boolean;
+    constructor(composing: boolean) {
+      this.composing = composing;
+    }
+    closest(selector: string) {
+      return selector === '[data-ime-composing="true"]' && this.composing ? this : null;
+    }
+  }
+  const origElement = globalThis.Element;
+  (globalThis as unknown as { Element: unknown }).Element = FakeElement;
+  try {
+    assert.equal(
+      isImeComposingEvent({
+        isComposing: false,
+        keyCode: 27,
+        target: new FakeElement(true) as unknown as EventTarget,
+      }),
+      true,
+    );
+    assert.equal(
+      isImeComposingEvent({
+        isComposing: false,
+        keyCode: 27,
+        target: new FakeElement(false) as unknown as EventTarget,
+      }),
+      false,
+    );
+  } finally {
+    (globalThis as unknown as { Element: unknown }).Element = origElement;
+  }
+  assert.equal(isImeComposingEvent({ isComposing: false, keyCode: 27, target: null }, true), true);
+  assert.equal(isImeComposingEvent({ isComposing: true, keyCode: 27, target: null }), true);
+});
+
+test('Director timeline clamp & Inspector/Monitor normalization share identical validation bounds', () => {
+  assert.equal(computeDynamicMaxTimelineHeight(720, 420, 112), 300);
+  assert.equal(computeDynamicMaxTimelineHeight(340, 260, 112), 112);
+
+  const clampedTime = normalizeLayerTimePatch(
+    { start: 2, duration: 3, in: 0.5 },
+    { start: -1, duration: 0.05, in: -2 },
+  );
+  assert.equal(clampedTime.start, 0);
+  assert.equal(clampedTime.duration, 0.3);
+  assert.equal(clampedTime.in, 0);
+
+  const resizedByWh = normalizeLayerTransformPatch(
+    { x: 10, y: 20, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 },
+    { width: 1920, height: 1080 },
+    { w: 960, h: 10800 },
+  );
+  assert.equal(resizedByWh.scaleX, 0.5);
+  assert.equal(resizedByWh.scaleY, 3);
 });

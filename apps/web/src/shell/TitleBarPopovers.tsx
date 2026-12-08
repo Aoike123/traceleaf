@@ -6,6 +6,7 @@
  *    expanding downward into the 4-tab floating popover (`实时 | 成本与额度 | 额度 | 历史与清理`).
  */
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import type {
   WorkspaceOverviewSummary,
@@ -31,6 +32,7 @@ import { QuotaPane } from './right-rail/QuotaPane.tsx';
 import { RunAttribution } from './right-rail/RunAttributionBar.tsx';
 import {
   deduplicateWorkspaceActivity,
+  getOrCreateDarkroomPortalRoot,
   type DeduplicatedWorkspaceActivity,
 } from './shellTelemetryHelpers.ts';
 
@@ -176,8 +178,18 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
   }, [presence.inert, presence.rendered]);
 
   const closeAndRestoreFocus = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    const fallbackTrigger =
+      triggerEl &&
+      triggerEl.isConnected &&
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(triggerEl).display !== 'none'
+        ? triggerEl
+        : typeof document !== 'undefined'
+          ? document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn')
+          : null;
     restoreFocusIfScoped({
-      trigger: triggerRef.current,
+      trigger: fallbackTrigger,
       popover: popoverRef.current,
       activeElement: typeof document !== 'undefined' ? document.activeElement : null,
       competingUiOpen: nav.paletteOpen || nav.lensPopoverOpen,
@@ -198,13 +210,173 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
   useEffect(() => {
     if (!nav.overviewPopoverOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
-      if (rootRef.current && e.target instanceof Node && !rootRef.current.contains(e.target)) {
-        nav.setOverviewPopoverOpen(false);
-      }
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      nav.setOverviewPopoverOpen(false);
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [nav, nav.overviewPopoverOpen]);
+
+  const [anchorPos, setAnchorPos] = useState<{ top: number; right: number }>({ top: 44, right: 8 });
+  useLayoutEffect(() => {
+    if (!presence.rendered) return;
+    const updatePos = () => {
+      const triggerEl = triggerRef.current;
+      const useTrigger =
+        triggerEl &&
+        triggerEl.isConnected &&
+        typeof getComputedStyle === 'function' &&
+        getComputedStyle(triggerEl).display !== 'none';
+      const anchorEl = useTrigger
+        ? triggerEl
+        : document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn');
+      const rect = anchorEl?.getBoundingClientRect();
+      if (!rect) return;
+      setAnchorPos({
+        top: Math.max(44, Math.round(rect.bottom + 6)),
+        right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+      });
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    return () => window.removeEventListener('resize', updatePos);
+  }, [presence.rendered]);
+
+  const portalRoot = presence.rendered ? getOrCreateDarkroomPortalRoot() : null;
+  const overviewPopoverNode = presence.rendered ? (
+    <div
+      ref={setPopoverRef}
+      id={dialogId}
+      className="tb-popover-card is-overview"
+      style={{
+        position: 'fixed',
+        top: anchorPos.top,
+        right: anchorPos.right,
+        left: 'auto',
+        zIndex: 70,
+      }}
+      data-state={presence.state}
+      aria-hidden={presence.inert ? true : undefined}
+      role="dialog"
+      aria-label={isEn ? 'Workspace Activity' : '工作区活动'}
+    >
+      <div className="tb-popover-head">
+        <strong>{isEn ? 'Workspace Activity' : '工作区活动'}</strong>
+        <div className="tb-popover-head-right">
+          <span className="tb-popover-meta num">
+            {isEn
+              ? `${activeCount} active · ${activity.filesCount} files · ${activity.artifactsCount} outputs`
+              : `${activeCount} 活跃 · ${activity.filesCount} 文件 · ${activity.artifactsCount} 产物`}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={isEn ? 'Close workspace activity' : '关闭工作区活动'}
+            title={isEn ? 'Close' : '关闭'}
+            onClick={closeAndRestoreFocus}
+          >
+            <CloseIcon size={11} />
+          </button>
+        </div>
+      </div>
+
+      {(activity.taskCount > 0 ||
+        activity.subagentsCount > 0 ||
+        activity.reviewTotal > 0 ||
+        activity.filesCount > 0 ||
+        activity.terminalCount > 0 ||
+        activity.artifactsCount > 0) && (
+        <div className="tb-overview-stats">
+          {activity.taskCount > 0 && (
+            <div className="tb-ov-stat">
+              <span>{isEn ? 'Active Tasks' : '活跃任务'}</span>
+              <strong className="num">{activity.taskCount}</strong>
+            </div>
+          )}
+          {activity.subagentsCount > 0 && (
+            <div className="tb-ov-stat">
+              <span>{isEn ? 'Subagents' : '子任务'}</span>
+              <strong className="num">{activity.subagentsCount}</strong>
+            </div>
+          )}
+          {activity.reviewTotal > 0 && (
+            <div className="tb-ov-stat">
+              <span>{isEn ? 'Code Review' : '代码评审'}</span>
+              <strong className="num">
+                <span className="add">+{activity.reviewAdditions}</span>{' '}
+                <span className="del">-{activity.reviewDeletions}</span>
+              </strong>
+            </div>
+          )}
+          {activity.filesCount > 0 && (
+            <div className="tb-ov-stat">
+              <span>{isEn ? 'Active Files' : '活跃文件'}</span>
+              <strong className="num">{activity.filesCount}</strong>
+            </div>
+          )}
+          {activity.terminalCount > 0 && (
+            <div className="tb-ov-stat">
+              <span>{isEn ? 'Terminals' : '终端'}</span>
+              <strong className="num">{activity.terminalCount}</strong>
+            </div>
+          )}
+          {activity.artifactsCount > 0 && (
+            <div className="tb-ov-stat">
+              <span>{isEn ? 'Outputs' : '产物'}</span>
+              <strong className="num">{activity.artifactsCount}</strong>
+            </div>
+          )}
+        </div>
+      )}
+
+      {activity.items.length > 0 ? (
+        <div className="tb-overview-list">
+          {activity.items.map((item) => (
+            <div className="tb-overview-row" key={item.id}>
+              <span className="tb-ov-tag">
+                {isEn ? CATEGORY_LABELS[item.category].en : CATEGORY_LABELS[item.category].zh}
+              </span>
+              <div className="tb-ov-main ellipsis">
+                <span className="ellipsis">{item.title}</span>
+                {item.meta && <span className="dim num">{item.meta}</span>}
+              </div>
+              {item.onAction && (
+                <button
+                  type="button"
+                  className="btn-ghost is-compact"
+                  onClick={() => {
+                    nav.setOverviewPopoverOpen(false);
+                    item.onAction?.();
+                  }}
+                >
+                  {item.actionLabel ?? (isEn ? 'View' : '查看')}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="tb-overview-empty">
+          <span>{isEn ? 'No active tasks or changes in this workspace' : '当前工作区暂无活跃任务或变更明细'}</span>
+          <span className="dim">
+            {isEn
+              ? 'Running tasks, code diffs, or terminal sessions are grouped here by task ID.'
+              : '当有进行中的任务、代码改动或终端会话时，会按任务去重汇总在此。'}
+          </span>
+        </div>
+      )}
+      {activity.crossWorkspaceTaskCount > 0 && (
+        <div className="tb-overview-cross-ws">
+          <span className="dim">{isEn ? 'Parallel in other workspaces (isolated)' : '其他工作区并行中（已隔离）'}</span>
+          <span className="tb-ov-tag num">
+            {isEn ? `${activity.crossWorkspaceTaskCount} items` : `${activity.crossWorkspaceTaskCount} 项`}
+          </span>
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
@@ -265,131 +437,7 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
         <ChevronIcon size={10} />
       </button>
 
-      {presence.rendered && (
-        <div
-          ref={setPopoverRef}
-          id={dialogId}
-          className="tb-popover-card is-overview"
-          data-state={presence.state}
-          aria-hidden={presence.inert ? true : undefined}
-          role="dialog"
-          aria-label={isEn ? 'Workspace Activity' : '工作区活动'}
-        >
-          <div className="tb-popover-head">
-            <strong>{isEn ? 'Workspace Activity' : '工作区活动'}</strong>
-            <div className="tb-popover-head-right">
-              <span className="tb-popover-meta num">
-                {isEn
-                  ? `${activeCount} active · ${activity.filesCount} files · ${activity.artifactsCount} outputs`
-                  : `${activeCount} 活跃 · ${activity.filesCount} 文件 · ${activity.artifactsCount} 产物`}
-              </span>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label={isEn ? 'Close workspace activity' : '关闭工作区活动'}
-                title={isEn ? 'Close' : '关闭'}
-                onClick={closeAndRestoreFocus}
-              >
-                <CloseIcon size={11} />
-              </button>
-            </div>
-          </div>
-
-          {(activity.taskCount > 0 ||
-            activity.subagentsCount > 0 ||
-            activity.reviewTotal > 0 ||
-            activity.filesCount > 0 ||
-            activity.terminalCount > 0 ||
-            activity.artifactsCount > 0) && (
-            <div className="tb-overview-stats">
-              {activity.taskCount > 0 && (
-                <div className="tb-ov-stat">
-                  <span>{isEn ? 'Active Tasks' : '活跃任务'}</span>
-                  <strong className="num">{activity.taskCount}</strong>
-                </div>
-              )}
-              {activity.subagentsCount > 0 && (
-                <div className="tb-ov-stat">
-                  <span>{isEn ? 'Subagents' : '子任务'}</span>
-                  <strong className="num">{activity.subagentsCount}</strong>
-                </div>
-              )}
-              {activity.reviewTotal > 0 && (
-                <div className="tb-ov-stat">
-                  <span>{isEn ? 'Code Review' : '代码评审'}</span>
-                  <strong className="num">
-                    <span className="add">+{activity.reviewAdditions}</span>{' '}
-                    <span className="del">-{activity.reviewDeletions}</span>
-                  </strong>
-                </div>
-              )}
-              {activity.filesCount > 0 && (
-                <div className="tb-ov-stat">
-                  <span>{isEn ? 'Active Files' : '活跃文件'}</span>
-                  <strong className="num">{activity.filesCount}</strong>
-                </div>
-              )}
-              {activity.terminalCount > 0 && (
-                <div className="tb-ov-stat">
-                  <span>{isEn ? 'Terminals' : '终端'}</span>
-                  <strong className="num">{activity.terminalCount}</strong>
-                </div>
-              )}
-              {activity.artifactsCount > 0 && (
-                <div className="tb-ov-stat">
-                  <span>{isEn ? 'Outputs' : '产物'}</span>
-                  <strong className="num">{activity.artifactsCount}</strong>
-                </div>
-              )}
-            </div>
-          )}
-
-          {activity.items.length > 0 ? (
-            <div className="tb-overview-list">
-              {activity.items.map((item) => (
-                <div className="tb-overview-row" key={item.id}>
-                  <span className="tb-ov-tag">
-                    {isEn ? CATEGORY_LABELS[item.category].en : CATEGORY_LABELS[item.category].zh}
-                  </span>
-                  <div className="tb-ov-main ellipsis">
-                    <span className="ellipsis">{item.title}</span>
-                    {item.meta && <span className="dim num">{item.meta}</span>}
-                  </div>
-                  {item.onAction && (
-                    <button
-                      type="button"
-                      className="btn-ghost is-compact"
-                      onClick={() => {
-                        nav.setOverviewPopoverOpen(false);
-                        item.onAction?.();
-                      }}
-                    >
-                      {item.actionLabel ?? (isEn ? 'View' : '查看')}
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="tb-overview-empty">
-              <span>{isEn ? 'No active tasks or changes in this workspace' : '当前工作区暂无活跃任务或变更明细'}</span>
-              <span className="dim">
-                {isEn
-                  ? 'Running tasks, code diffs, or terminal sessions are grouped here by task ID.'
-                  : '当有进行中的任务、代码改动或终端会话时，会按任务去重汇总在此。'}
-              </span>
-            </div>
-          )}
-          {activity.crossWorkspaceTaskCount > 0 && (
-            <div className="tb-overview-cross-ws">
-              <span className="dim">{isEn ? 'Parallel in other workspaces (isolated)' : '其他工作区并行中（已隔离）'}</span>
-              <span className="tb-ov-tag num">
-                {isEn ? `${activity.crossWorkspaceTaskCount} items` : `${activity.crossWorkspaceTaskCount} 项`}
-              </span>
-            </div>
-          )}
-        </div>
-      )}
+      {overviewPopoverNode && (portalRoot ? createPortal(overviewPopoverNode, portalRoot) : overviewPopoverNode)}
     </div>
   );
 });
@@ -436,8 +484,18 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
       : 'overview';
 
   const closeAndRestoreFocus = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    const fallbackTrigger =
+      triggerEl &&
+      triggerEl.isConnected &&
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(triggerEl).display !== 'none'
+        ? triggerEl
+        : typeof document !== 'undefined'
+          ? document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn')
+          : null;
     restoreFocusIfScoped({
-      trigger: triggerRef.current,
+      trigger: fallbackTrigger,
       popover: popoverRef.current,
       activeElement: typeof document !== 'undefined' ? document.activeElement : null,
       competingUiOpen: nav.paletteOpen || nav.overviewPopoverOpen,
@@ -458,47 +516,58 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
   useEffect(() => {
     if (!nav.lensPopoverOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
-      if (rootRef.current && e.target instanceof Node && !rootRef.current.contains(e.target)) {
-        nav.setLensPopoverOpen(false);
-      }
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      nav.setLensPopoverOpen(false);
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [nav, nav.lensPopoverOpen]);
 
-  return (
-    <div className="tb-popover-anchor" ref={rootRef}>
-      <button
-        ref={triggerRef}
-        type="button"
-        className={`tb-chip tb-lens-pill num is-clickable ${nav.lensPopoverOpen ? 'is-open' : ''}`}
-        aria-expanded={nav.lensPopoverOpen}
-        aria-haspopup="dialog"
-        aria-controls={presence.rendered ? lensDialogId : undefined}
-        onClick={() => {
-          nav.setOverviewPopoverOpen(false);
-          nav.setLensPopoverOpen((v) => !v);
-        }}
-        title={isEn ? 'Open agy-lens compute & cost telemetry' : '打开 agy-lens 算力与费用监测'}
-      >
-        <TelemetryIcon size={12} />
-        <span style={{ minWidth: '7.5ch', textAlign: 'right' }}>{tokSecLabel}</span>
-        <span className="dim">·</span>
-        <span style={{ minWidth: '6ch', textAlign: 'right' }}>ctx {ctxPct}%</span>
-        <span className="dim">·</span>
-        <strong style={{ minWidth: '5.2ch', textAlign: 'right' }}>${session.derived.liveCostUsd.toFixed(2)}</strong>
-      </button>
+  const [lensAnchorPos, setLensAnchorPos] = useState<{ top: number; right: number }>({ top: 44, right: 8 });
+  useLayoutEffect(() => {
+    if (!presence.rendered) return;
+    const updatePos = () => {
+      const triggerEl = triggerRef.current;
+      const useTrigger =
+        triggerEl &&
+        triggerEl.isConnected &&
+        typeof getComputedStyle === 'function' &&
+        getComputedStyle(triggerEl).display !== 'none';
+      const anchorEl = useTrigger
+        ? triggerEl
+        : document.querySelector<HTMLElement>('.titlebar .tb-overflow-btn');
+      const rect = anchorEl?.getBoundingClientRect();
+      if (!rect) return;
+      setLensAnchorPos({
+        top: Math.max(44, Math.round(rect.bottom + 6)),
+        right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+      });
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    return () => window.removeEventListener('resize', updatePos);
+  }, [presence.rendered]);
 
-      {presence.rendered && (
-        <div
-          ref={setPopoverRef}
-          id={lensDialogId}
-          className="tb-popover-card is-lens"
-          data-state={presence.state}
-          aria-hidden={presence.inert ? true : undefined}
-          role="dialog"
-          aria-label={isEn ? 'agy-lens Telemetry Panel' : 'agy-lens 遥测面板'}
-        >
+  const lensPortalRoot = presence.rendered ? getOrCreateDarkroomPortalRoot() : null;
+  const lensPopoverNode = presence.rendered ? (
+    <div
+      ref={setPopoverRef}
+      id={lensDialogId}
+      className="tb-popover-card is-lens"
+      style={{
+        position: 'fixed',
+        top: lensAnchorPos.top,
+        right: lensAnchorPos.right,
+        left: 'auto',
+        zIndex: 70,
+      }}
+      data-state={presence.state}
+      aria-hidden={presence.inert ? true : undefined}
+      role="dialog"
+      aria-label={isEn ? 'agy-lens Telemetry Panel' : 'agy-lens 遥测面板'}
+    >
           <header className="bar">
             <nav className="tabs" role="tablist">
               {LENS_TABS.map((tab) => (
@@ -632,7 +701,32 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
             )}
           </div>
         </div>
-      )}
+  ) : null;
+
+  return (
+    <div className="tb-popover-anchor" ref={rootRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`tb-chip tb-lens-pill num is-clickable ${nav.lensPopoverOpen ? 'is-open' : ''}`}
+        aria-expanded={nav.lensPopoverOpen}
+        aria-haspopup="dialog"
+        aria-controls={presence.rendered ? lensDialogId : undefined}
+        onClick={() => {
+          nav.setOverviewPopoverOpen(false);
+          nav.setLensPopoverOpen((v) => !v);
+        }}
+        title={isEn ? 'Open agy-lens compute & cost telemetry' : '打开 agy-lens 算力与费用监测'}
+      >
+        <TelemetryIcon size={12} />
+        <span style={{ minWidth: '7.5ch', textAlign: 'right' }}>{tokSecLabel}</span>
+        <span className="dim">·</span>
+        <span style={{ minWidth: '6ch', textAlign: 'right' }}>ctx {ctxPct}%</span>
+        <span className="dim">·</span>
+        <strong style={{ minWidth: '5.2ch', textAlign: 'right' }}>${session.derived.liveCostUsd.toFixed(2)}</strong>
+      </button>
+
+      {lensPopoverNode && (lensPortalRoot ? createPortal(lensPopoverNode, lensPortalRoot) : lensPopoverNode)}
     </div>
   );
 });

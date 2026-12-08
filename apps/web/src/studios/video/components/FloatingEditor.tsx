@@ -265,7 +265,7 @@ export function FloatingEditor({ title, subtitle, busy, onClose, children, foote
       >
         <div className="ellipsis">
           <strong id={titleId}>{title}</strong>
-          <small style={{ marginInlineStart: 8, color: 'var(--vw-text-3)' }}>{subtitle}</small>
+          <small style={{ marginInlineStart: 8, color: 'var(--vw-text-2)' }}>{subtitle}</small>
         </div>
         <button type="button" className="vw-iconbtn" aria-label="关闭编辑器" disabled={busy} onClick={onClose}>
           <CloseIcon />

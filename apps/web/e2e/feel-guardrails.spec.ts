@@ -89,30 +89,50 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     // 5. TitleBar center-right `Overview` & far-right `agy-lens` floating popovers expanding downward (NO fixed telemetry sidebar)
     await expect(page.locator('.right-rail')).toHaveCount(0);
     const overviewTrigger = page.locator('.titlebar button', { hasText: '工作区活动' });
-    await expect(overviewTrigger).toBeVisible();
-    const ovTriggerBox = await overviewTrigger.boundingBox();
-    await overviewTrigger.click();
+    const overflowBtn = page.locator('.titlebar .tb-overflow-btn');
+    if (isMobile) {
+      await expect(overflowBtn).toBeVisible();
+      await overflowBtn.click();
+      const ovItem = page.locator('.tb-overflow-menu [role="menuitem"]', { hasText: '工作区活动' });
+      await expect(ovItem).toBeVisible();
+      await ovItem.click();
+    } else {
+      await expect(overviewTrigger).toBeVisible();
+      const ovTriggerBox = await overviewTrigger.boundingBox();
+      await overviewTrigger.click();
+      const overviewPopoverCheck = page.locator('.tb-popover-card.is-overview');
+      await expect(overviewPopoverCheck).toBeVisible();
+      const ovCardBox = await overviewPopoverCheck.boundingBox();
+      expect(ovTriggerBox).not.toBeNull();
+      expect(ovCardBox).not.toBeNull();
+      expect(ovCardBox!.y).toBeGreaterThanOrEqual(ovTriggerBox!.y + ovTriggerBox!.height - 2);
+    }
     const overviewPopover = page.locator('.tb-popover-card.is-overview');
     await expect(overviewPopover).toBeVisible();
-    const ovCardBox = await overviewPopover.boundingBox();
-    expect(ovTriggerBox).not.toBeNull();
-    expect(ovCardBox).not.toBeNull();
-    expect(ovCardBox!.y).toBeGreaterThanOrEqual(ovTriggerBox!.y + ovTriggerBox!.height - 2);
     await page.keyboard.press('Escape');
     await expect(overviewPopover).toHaveCount(0);
-    await expect(overviewTrigger).toBeFocused();
+    await expect(isMobile ? overflowBtn : overviewTrigger).toBeFocused();
 
     const lensTrigger = page.locator('.titlebar .tb-lens-pill');
-    await expect(lensTrigger).toBeVisible();
-    const lensTriggerBox = await lensTrigger.boundingBox();
-    await lensTrigger.click();
+    if (isMobile) {
+      await overflowBtn.click();
+      const lensItem = page.locator('.tb-overflow-menu [role="menuitem"]', { hasText: '算力与费用监测' });
+      await expect(lensItem).toBeVisible();
+      await lensItem.click();
+    } else {
+      await expect(lensTrigger).toBeVisible();
+      const lensTriggerBox = await lensTrigger.boundingBox();
+      await lensTrigger.click();
+      const lensBoxCheck = await page.locator('.tb-popover-card.is-lens').boundingBox();
+      expect(lensTriggerBox).not.toBeNull();
+      expect(lensBoxCheck).not.toBeNull();
+      expect(lensBoxCheck!.y).toBeGreaterThanOrEqual(lensTriggerBox!.y + lensTriggerBox!.height - 2);
+    }
     const lensPopover = page.locator('.tb-popover-card.is-lens');
     await expect(lensPopover).toBeVisible();
     const lensOrigin = await lensPopover.evaluate((el) => getComputedStyle(el).transformOrigin);
     const lensBox = await lensPopover.boundingBox();
-    expect(lensTriggerBox).not.toBeNull();
     expect(lensBox).not.toBeNull();
-    expect(lensBox!.y).toBeGreaterThanOrEqual(lensTriggerBox!.y + lensTriggerBox!.height - 2);
     // top-right transform-origin: x near card width, y === 0px
     const [oxStr, oyStr] = lensOrigin.split(' ');
     expect(parseFloat(oxStr)).toBeGreaterThan((lensBox?.width ?? 0) * 0.8);
@@ -124,9 +144,12 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await expect(lensPopover).toContainText('账本');
     await page.keyboard.press('Escape');
     await expect(lensPopover).toHaveCount(0);
-    await expect(lensTrigger).toBeFocused();
+    await expect(isMobile ? overflowBtn : lensTrigger).toBeFocused();
 
     // Composer all 3 quick-switch capsules open upward from bottom-left and return focus on Esc
+    if (viewport && viewport.width <= 640) {
+      await page.locator('.composer .composer-config-toggle').click();
+    }
     const hubTrigger = page.locator('.composer button[title^="切换当前对话组合配置"]');
     await hubTrigger.click();
     const hubPopover = page.locator('.composer-popover[aria-label="组合配置快速切换"]');
@@ -173,6 +196,10 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await assetHub.locator('input[name="title"]').fill('暗房片头纹理');
     await assetHub.locator('input[name="pack"]').fill('公共视觉');
     await assetHub.getByRole('button', { name: '保存资产' }).click();
+    if (viewport && viewport.width <= 640) {
+      await expect(assetHub.locator('.asset-detail-drawer')).toBeVisible();
+      await assetHub.locator('.asset-detail-back').click();
+    }
     const firstCard = assetHub.locator('.asset-card').first();
     await expect(firstCard).toBeVisible();
     await firstCard.click();
@@ -273,7 +300,12 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
 
     // Reduced motion emulation: popovers open/close instantaneously with zero errors
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await lensTrigger.click();
+    if (isMobile) {
+      await overflowBtn.click();
+      await page.locator('.tb-overflow-menu [role="menuitem"]', { hasText: '算力与费用监测' }).click();
+    } else {
+      await lensTrigger.click();
+    }
     await expect(lensPopover).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(lensPopover).toHaveCount(0);

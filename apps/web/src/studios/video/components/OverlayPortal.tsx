@@ -4,6 +4,7 @@
  */
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -15,20 +16,69 @@ import {
   useEscapeLayer,
   useOptionalShellNavigation,
   usePortalModalInert,
+  useSurfaceHostId,
+  type SurfaceHostId,
 } from '../../../app/contexts/ShellNavigationContext.tsx';
 import { CheckIcon, ChevronIcon, CloseIcon } from '../../../shell/Icons.tsx';
-import { restoreFocusIfScoped } from '../../../shell/popoverFocus.ts';
+import { restoreFocusIfScoped, syncInertState } from '../../../shell/popoverFocus.ts';
 import { getOrCreateDarkroomPortalRoot } from '../../../shell/shellTelemetryHelpers.ts';
 
-export function OverlayPortal({ children }: { children: ReactNode }) {
-  const [mountNode, setMountNode] = useState<HTMLElement | null>(null);
+export interface OverlayPortalProps {
+  children: ReactNode;
+  priority?: number;
+  modal?: boolean;
+  hostSurfaceId?: SurfaceHostId;
+}
+
+export function OverlayPortal({
+  children,
+  priority = 80,
+  modal = false,
+  hostSurfaceId,
+}: OverlayPortalProps) {
+  const [mountNode, setMountNode] = useState<HTMLElement | null>(() =>
+    typeof document !== 'undefined' ? getOrCreateDarkroomPortalRoot() : null,
+  );
+  const instanceRef = useRef<HTMLDivElement | null>(null);
+  const overlayId = useId();
+  const inheritedSurfaceId = useSurfaceHostId();
+  const resolvedSurfaceId = hostSurfaceId ?? inheritedSurfaceId;
+  const nav = useOptionalShellNavigation();
+  const registerPortalOverlay = nav?.registerPortalOverlay;
 
   useLayoutEffect(() => {
     setMountNode(getOrCreateDarkroomPortalRoot());
   }, []);
 
+  useLayoutEffect(() => {
+    if (!registerPortalOverlay) return;
+    return registerPortalOverlay({
+      overlayId,
+      hostSurfaceId: resolvedSurfaceId,
+      priority,
+      modal,
+    });
+  }, [modal, overlayId, priority, registerPortalOverlay, resolvedSurfaceId]);
+
+  const isInert = nav ? nav.isPortalOverlayInert(overlayId) : false;
+
+  useLayoutEffect(() => {
+    syncInertState(instanceRef.current, isInert);
+  }, [isInert, mountNode]);
+
   if (!mountNode) return null;
-  return createPortal(children, mountNode);
+  return createPortal(
+    <div
+      ref={instanceRef}
+      className="vw-portal-instance"
+      data-overlay-id={overlayId}
+      data-host-surface={resolvedSurfaceId}
+      aria-hidden={isInert || undefined}
+    >
+      {children}
+    </div>,
+    mountNode,
+  );
 }
 
 export interface PortalDialogProps {
@@ -93,7 +143,7 @@ export function PortalDialog({
   if (!open) return null;
 
   return (
-    <OverlayPortal>
+    <OverlayPortal priority={80} modal>
       <div
         className="vw-modal-scrim"
         onMouseDown={(e) => {
@@ -211,6 +261,7 @@ export function PortalSelect<T extends string = string>({
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current?.closest('[inert], [aria-hidden="true"]')) return;
       const target = e.target as Node | null;
       if (
         menuRef.current?.contains(target) ||
@@ -258,7 +309,7 @@ export function PortalSelect<T extends string = string>({
         </span>
       </button>
       {open && (
-        <OverlayPortal>
+        <OverlayPortal priority={92}>
           <div
             ref={menuRef}
             className="vw-pop"
@@ -384,6 +435,7 @@ export function PortalPopover({
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
+      if (popRef.current?.closest('[inert], [aria-hidden="true"]')) return;
       if (popRef.current?.contains(e.target as Node)) return;
       onClose();
     };
@@ -413,7 +465,7 @@ export function PortalPopover({
       : anchor.y;
 
   return (
-    <OverlayPortal>
+    <OverlayPortal priority={86}>
       <div
         ref={popRef}
         className="vw-pop"

@@ -7,7 +7,10 @@
  *   or clicking "返回工作区" closes the overlay directly back to the active employee viewport.
  */
 import { memo, useCallback, useLayoutEffect, useRef } from 'react';
-import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
+import {
+  SurfaceHostProvider,
+  useEscapeLayer,
+} from '../app/contexts/ShellNavigationContext.tsx';
 import {
   DefaultRegisteredStudioHost,
   ensureBuiltinStudiosRegistered,
@@ -55,9 +58,14 @@ export const CenterStageRouter = memo(function CenterStageRouter() {
     overlayRef,
   );
 
+  const centerOccludedByMobileRail = Boolean(
+    nav.mobileViewport && !nav.leftCompact && !activeOverlay,
+  );
+  const hostBlocked = Boolean(activeOverlay || centerOccludedByMobileRail);
+
   useLayoutEffect(() => {
-    syncInertState(studioHostRef.current, Boolean(activeOverlay));
-  }, [activeOverlay]);
+    syncInertState(studioHostRef.current, hostBlocked);
+  }, [hostBlocked]);
 
   useLayoutEffect(() => {
     const prev = prevOverlayRef.current;
@@ -95,37 +103,40 @@ export const CenterStageRouter = memo(function CenterStageRouter() {
   };
 
   return (
-    <main className="center-stage">
+    <main className={`center-stage${centerOccludedByMobileRail ? ' is-mobile-rail-occluded' : ''}`}>
       <div
         ref={studioHostRef}
         className="center-stage-host"
-        aria-hidden={Boolean(activeOverlay)}
+        aria-hidden={hostBlocked || undefined}
       >
-        {studioDescriptor ? (
-          <>
-            {(studioDescriptor.renderLeftSlot ||
-              studioDescriptor.renderRightSlot ||
-              studioDescriptor.buildOverviewSummary) &&
-              studioDescriptor.id !== 'code' &&
-              studioDescriptor.id !== 'video' && (
-                <RegisteredStudioDescriptorSlotBridge
-                  renderLeftSlot={studioDescriptor.renderLeftSlot}
-                  renderRightSlot={studioDescriptor.renderRightSlot}
-                  buildOverviewSummary={studioDescriptor.buildOverviewSummary}
-                  stageProps={stageProps}
-                />
-              )}
-            {studioDescriptor.renderCenterStage(stageProps)}
-          </>
-        ) : (
-          <DefaultRegisteredStudioHost {...stageProps} />
-        )}
+        <SurfaceHostProvider surfaceId="center-stage">
+          {studioDescriptor ? (
+            <>
+              {(studioDescriptor.renderLeftSlot ||
+                studioDescriptor.renderRightSlot ||
+                studioDescriptor.buildOverviewSummary) &&
+                studioDescriptor.id !== 'code' &&
+                studioDescriptor.id !== 'video' && (
+                  <RegisteredStudioDescriptorSlotBridge
+                    renderLeftSlot={studioDescriptor.renderLeftSlot}
+                    renderRightSlot={studioDescriptor.renderRightSlot}
+                    buildOverviewSummary={studioDescriptor.buildOverviewSummary}
+                    stageProps={stageProps}
+                  />
+                )}
+              {studioDescriptor.renderCenterStage(stageProps)}
+            </>
+          ) : (
+            <DefaultRegisteredStudioHost {...stageProps} />
+          )}
+        </SurfaceHostProvider>
       </div>
 
       {activeOverlay && (
-        <section
-          ref={overlayRef}
-          className="plugin-overlay-layer"
+        <SurfaceHostProvider surfaceId="plugin-overlay">
+          <section
+            ref={overlayRef}
+            className="plugin-overlay-layer"
           role="dialog"
           aria-label={
             nav.lang === 'en'
@@ -213,6 +224,7 @@ export const CenterStageRouter = memo(function CenterStageRouter() {
             )}
           </div>
         </section>
+        </SurfaceHostProvider>
       )}
     </main>
   );

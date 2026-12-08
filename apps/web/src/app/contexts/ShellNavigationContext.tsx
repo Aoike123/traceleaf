@@ -96,6 +96,40 @@ const ESCAPE_LAYER_RANKS: Record<string, number> = {
   'video-selection': 10,
 };
 
+export type SurfaceHostId =
+  | 'root-shell'
+  | 'center-stage'
+  | 'plugin-overlay'
+  | 'command-palette'
+  | 'pending-drawer';
+
+export interface PortalOverlayEntry {
+  overlayId: string;
+  hostSurfaceId: SurfaceHostId;
+  priority: number;
+  modal: boolean;
+}
+
+const SurfaceHostContext = createContext<SurfaceHostId>('root-shell');
+
+export function SurfaceHostProvider({
+  surfaceId,
+  children,
+}: {
+  surfaceId: SurfaceHostId;
+  children: ReactNode;
+}) {
+  return (
+    <SurfaceHostContext.Provider value={surfaceId}>
+      {children}
+    </SurfaceHostContext.Provider>
+  );
+}
+
+export function useSurfaceHostId(): SurfaceHostId {
+  return useContext(SurfaceHostContext);
+}
+
 export type EscapeScopeTarget =
   | RefObject<Element | null>
   | (() => Element | null);
@@ -105,6 +139,7 @@ interface EscapeEntry {
   tier: EscapeTier;
   rank: number;
   layerId?: string;
+  hostSurfaceId?: SurfaceHostId;
   scopeTarget?: EscapeScopeTarget;
   handler: EscapeHandler;
 }
@@ -126,6 +161,7 @@ export interface ShellNavigationContextValue {
   videoRightMode: 'creation' | 'telemetry';
   setVideoRightMode: Dispatch<SetStateAction<'creation' | 'telemetry'>>;
   leftCompact: boolean;
+  mobileViewport: boolean;
   setLeftCompact: Dispatch<SetStateAction<boolean>>;
   rightCollapsed: boolean;
   setRightCollapsed: (next: boolean | ((prev: boolean) => boolean)) => void;
@@ -138,7 +174,11 @@ export interface ShellNavigationContextValue {
     handler: EscapeHandler,
     layerId?: string,
     scopeTarget?: EscapeScopeTarget,
+    hostSurfaceId?: SurfaceHostId,
   ) => () => void;
+  registerPortalOverlay: (entry: PortalOverlayEntry) => () => void;
+  isPortalOverlayInert: (overlayId: string) => boolean;
+  portalOverlays: readonly PortalOverlayEntry[];
   registerModalInert: () => () => void;
   hasPortalModalInert: boolean;
   videoAutoCompact: boolean;
@@ -271,10 +311,22 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pendingDrawerOpen, setPendingDrawerOpen] = useState(false);
   const [modalInertCount, setModalInertCount] = useState(0);
+  const [portalOverlays, setPortalOverlays] = useState<PortalOverlayEntry[]>([]);
+  const portalOverlaysRef = useRef<PortalOverlayEntry[]>([]);
+  portalOverlaysRef.current = portalOverlays;
   const registerModalInert = useCallback(() => {
     setModalInertCount((c) => c + 1);
     return () => {
       setModalInertCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
+  const registerPortalOverlay = useCallback((entry: PortalOverlayEntry) => {
+    setPortalOverlays((prev) => [
+      ...prev.filter((item) => item.overlayId !== entry.overlayId),
+      entry,
+    ]);
+    return () => {
+      setPortalOverlays((prev) => prev.filter((item) => item.overlayId !== entry.overlayId));
     };
   }, []);
   const hasPortalModalInert = modalInertCount > 0;
@@ -471,6 +523,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       handler: EscapeHandler,
       layerId?: string,
       scopeTarget?: EscapeScopeTarget,
+      hostSurfaceId: SurfaceHostId = 'root-shell',
     ) => {
       const id = nextEscapeIdRef.current++;
       const rank = layerId ? (ESCAPE_LAYER_RANKS[layerId] ?? 50) : 50;
@@ -479,13 +532,43 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
         : escapeEntriesRef.current;
       escapeEntriesRef.current = [
         ...filtered,
-        { id, tier, rank, layerId, scopeTarget, handler },
+        { id, tier, rank, layerId, hostSurfaceId, scopeTarget, handler },
       ];
       return () => {
         escapeEntriesRef.current = escapeEntriesRef.current.filter((entry) => entry.id !== id);
       };
     },
     [],
+  );
+
+  const isPortalOverlayInert = useCallback(
+    (overlayId: string): boolean => {
+      const entry = portalOverlaysRef.current.find((item) => item.overlayId === overlayId);
+      if (!entry) return false;
+      if (paletteOpen) {
+        return entry.hostSurfaceId !== 'command-palette';
+      }
+      if (pendingDrawerOpen) {
+        return (
+          entry.hostSurfaceId !== 'pending-drawer' &&
+          !(entry.modal && entry.priority > (ESCAPE_LAYER_RANKS['pending-drawer'] ?? 82))
+        );
+      }
+      const modals = portalOverlaysRef.current.filter((item) => item.modal);
+      if (modals.length > 0) {
+        const topModal = modals.reduce((best, cur) =>
+          cur.priority >= best.priority ? cur : best,
+        );
+        if (entry.overlayId !== topModal.overlayId && entry.priority <= topModal.priority) {
+          return true;
+        }
+      }
+      if (activeOverlay !== null && entry.hostSurfaceId === 'center-stage') {
+        return true;
+      }
+      return false;
+    },
+    [activeOverlay, paletteOpen, pendingDrawerOpen],
   );
 
   const toggleFocusMode = useCallback(() => {
@@ -572,6 +655,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       if (paletteActive) {
         return (
           entry.layerId === 'command-palette' ||
+          entry.hostSurfaceId === 'command-palette' ||
           Boolean(scopeEl?.closest('.cmd-palette-backdrop'))
         );
       }
@@ -581,6 +665,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       if (pendingActive) {
         return (
           entry.layerId === 'pending-drawer' ||
+          entry.hostSurfaceId === 'pending-drawer' ||
           Boolean(scopeEl?.closest('.pending-drawer, .vw-modal-scrim'))
         );
       }
@@ -606,6 +691,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
         activeOverlayRef.current !== null ||
         Boolean(document.querySelector('.plugin-overlay-layer'));
       if (pluginOverlayActive) {
+        if (entry.hostSurfaceId === 'center-stage') return false;
         if (entry.layerId === 'floating-editor') return false;
         if (scopeEl && scopeEl.closest('.center-stage-host')) return false;
         const backgroundStudioLayers = new Set([
@@ -669,7 +755,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       }
 
       if (e.key === 'Escape') {
-        if (e.defaultPrevented) return;
+        if (e.repeat || e.defaultPrevented) return;
         const ordered = [...escapeEntriesRef.current]
           .filter(isEntryForegroundEligible)
           .sort((a, b) =>
@@ -789,6 +875,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       videoRightMode,
       setVideoRightMode,
       leftCompact,
+      mobileViewport: layoutState.mobileViewport,
       setLeftCompact,
       rightCollapsed,
       setRightCollapsed,
@@ -797,6 +884,9 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       isFocusMode,
       toggleFocusMode,
       registerEscapeLayer,
+      registerPortalOverlay,
+      isPortalOverlayInert,
+      portalOverlays,
       registerModalInert,
       hasPortalModalInert,
       videoAutoCompact,
@@ -857,12 +947,16 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       openRightTab,
       videoRightMode,
       leftCompact,
+      layoutState.mobileViewport,
       rightCollapsed,
       setRightCollapsed,
       videoDrawerCollapsed,
       isFocusMode,
       toggleFocusMode,
       registerEscapeLayer,
+      registerPortalOverlay,
+      isPortalOverlayInert,
+      portalOverlays,
       registerModalInert,
       hasPortalModalInert,
       videoAutoCompact,
@@ -932,6 +1026,7 @@ export function useEscapeLayer(
   scopeTarget?: EscapeScopeTarget,
 ): void {
   const nav = useOptionalShellNavigation();
+  const hostSurfaceId = useSurfaceHostId();
   const handlerRef = useRef(handler);
   handlerRef.current = handler;
   const scopeRef = useRef(scopeTarget);
@@ -950,8 +1045,9 @@ export function useEscapeLayer(
             return typeof target === 'function' ? target() : (target.current ?? null);
           }
         : undefined,
+      hostSurfaceId,
     );
-  }, [nav, tier, active, layerId]);
+  }, [nav, tier, active, layerId, hostSurfaceId]);
 }
 
 export function usePortalModalInert(active: boolean): void {

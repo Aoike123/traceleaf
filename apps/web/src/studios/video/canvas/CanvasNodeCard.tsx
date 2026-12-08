@@ -18,6 +18,7 @@ export interface CanvasNodeCardProps {
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   onPointerDown: (e: PointerEvent<HTMLDivElement>) => void;
+  onClick?: (e: MouseEvent<HTMLDivElement>) => void;
   onOpenNode: () => void;
   onFocusSelect: () => void;
   onContextMenu: (e: MouseEvent<HTMLDivElement>) => void;
@@ -41,6 +42,7 @@ export function CanvasNodeCard({
   onMouseEnter,
   onMouseLeave,
   onPointerDown,
+  onClick,
   onOpenNode,
   onFocusSelect,
   onContextMenu,
@@ -56,7 +58,8 @@ export function CanvasNodeCard({
     <div
       tabIndex={0}
       role="group"
-      aria-label={`${node.label}（${VIDEO_NODE_KIND_META[node.kind].label}）`}
+      aria-label={`${node.label}（${VIDEO_NODE_KIND_META[node.kind].label}${selected ? '，已选中' : ''}）`}
+      aria-keyshortcuts="Enter Space"
       data-node-id={node.id}
       data-selected={selected ? 'true' : 'false'}
       className={`vw-node${selected ? ' is-sel' : ''}${stale ? ' is-stale' : ''}${reading ? ' is-reading' : ''}${dragging ? ' is-dragging' : ''}`}
@@ -70,6 +73,7 @@ export function CanvasNodeCard({
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
       onPointerDown={onPointerDown}
+      onClick={onClick}
       onContextMenu={onContextMenu}
       onDoubleClick={(e) => {
         e.stopPropagation();
@@ -123,7 +127,7 @@ export function CanvasNodeCard({
         <button
           type="button"
           className={`vw-port${isLinkSource ? ' is-active' : ''}`}
-          style={{ left: node.w, top: node.h / 2 }}
+          style={{ left: `calc(${node.w}px + 28px * var(--inv-zoom, 1))`, top: node.h / 2 }}
           title={
             isLinkSource
               ? '已选为连线起点（再次点击取消）'

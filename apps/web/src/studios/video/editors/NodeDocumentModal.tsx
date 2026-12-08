@@ -8,6 +8,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 're
 import { useOptionalShellNavigation } from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type { CanvasNode, VideoStudioPort } from '../../../contracts/video-studio.ts';
+import { CloseIcon } from '../../../shell/Icons.tsx';
 import { FloatingEditor } from '../components/FloatingEditor.tsx';
 import { isCasConflictError } from '../state/workspaceSaveQueue.ts';
 
@@ -572,14 +573,15 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
                 type="button"
                 className="vw-btn vw-btn-ghost"
                 aria-label={isEn ? `Delete cue ${idx + 1}` : `删除第 ${idx + 1} 条字幕`}
+                title={isEn ? `Delete cue ${idx + 1}` : `删除第 ${idx + 1} 条字幕`}
                 disabled={!editable || busy}
-                style={{ color: 'var(--vw-err)' }}
+                style={{ minWidth: 24, minHeight: 24, color: 'var(--vw-err)' }}
                 onClick={() => {
                   draftVersionRef.current += 1;
                   setSubtitleBlocks((prev) => prev.filter((block) => block.kind !== 'cue' || block.id !== cue.id));
                 }}
               >
-                {isEn ? 'Del' : '删'}
+                <CloseIcon />
               </button>
             </div>
           ))}

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { VideoFocusSelection } from '../../contracts/video-studio.ts';
 import { humanizeNodeKind } from '../../lib/humanize.ts';
 import { DarkroomSelect } from '../DarkroomSelect.tsx';
@@ -18,6 +18,7 @@ const INSPECTOR_FIELD_LABELS: Record<string, string> = {
   fps: '帧率',
   duration: '时长 (秒)',
   start: '入点时间 (秒)',
+  in: '素材入点 (秒)',
   audio: '声道',
   aspect: '画面比例',
   motion: '镜头运镜',
@@ -39,6 +40,24 @@ const INSPECTOR_FIELD_LABELS: Record<string, string> = {
   rotation: '旋转角度',
   opacity: '不透明度',
   volume: '音量',
+};
+
+const NUMERIC_FIELD_SPECS: Record<
+  string,
+  { step: number; min?: number; max?: number; decimals?: number }
+> = {
+  x: { step: 10, decimals: 0 },
+  y: { step: 10, decimals: 0 },
+  w: { step: 20, min: 1, decimals: 0 },
+  h: { step: 20, min: 1, decimals: 0 },
+  scaleX: { step: 0.1, min: 0.15, max: 3, decimals: 2 },
+  scaleY: { step: 0.1, min: 0.15, max: 3, decimals: 2 },
+  start: { step: 0.1, min: 0, decimals: 2 },
+  duration: { step: 0.1, min: 0.3, decimals: 2 },
+  in: { step: 0.1, min: 0, decimals: 2 },
+  opacity: { step: 0.1, min: 0, max: 1, decimals: 2 },
+  rotation: { step: 5, decimals: 1 },
+  volume: { step: 0.1, min: 0, max: 2, decimals: 2 },
 };
 
 const DEFAULT_KEYS_BY_NODE_KIND: Record<VideoFocusSelection['nodeKind'], string[]> = {
@@ -74,6 +93,7 @@ export function InspectorPane({
   onChangeParam,
   onPatchSelection,
 }: InspectorPaneProps) {
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const fieldKeys = useMemo(() => {
     if (!selection) {
       return ['resolution', 'fps', 'duration', 'audio'];
@@ -86,8 +106,10 @@ export function InspectorPane({
     for (const k of Object.keys(selection.params)) {
       keys.add(k);
     }
-    for (const k of DEFAULT_KEYS_BY_NODE_KIND[selection.nodeKind]) {
-      if (k in selection.params || k in params) keys.add(k);
+    if (selection.kind !== 'layer') {
+      for (const k of DEFAULT_KEYS_BY_NODE_KIND[selection.nodeKind]) {
+        if (k in selection.params || k in params) keys.add(k);
+      }
     }
     return Array.from(keys);
   }, [selection, params]);
@@ -106,6 +128,27 @@ export function InspectorPane({
   const applyField = (key: string, value: string) => {
     onChangeParam(key, value);
     onPatchSelection({ [key]: value });
+  };
+
+  const stepNumericField = (key: string, deltaSign: -1 | 1) => {
+    const spec = NUMERIC_FIELD_SPECS[key];
+    if (!spec) return;
+    const raw = readValue(key);
+    const current = Number(raw);
+    const base = Number.isFinite(current) ? current : 0;
+    let next = base + deltaSign * spec.step;
+    if (spec.min !== undefined) next = Math.max(spec.min, next);
+    if (spec.max !== undefined) next = Math.min(spec.max, next);
+    const decimals = spec.decimals ?? 2;
+    const rounded = Number(next.toFixed(decimals));
+    const draftKey = `${selection?.id ?? 'global'}:${key}`;
+    setDrafts((prev) => {
+      if (!(draftKey in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[draftKey];
+      return copy;
+    });
+    applyField(key, String(rounded));
   };
 
   const selectionKindLabel =
@@ -139,6 +182,73 @@ export function InspectorPane({
                   onChange={(next) => applyField(key, next)}
                   ariaLabel={label}
                 />
+              </div>
+            );
+          }
+          const numericSpec = NUMERIC_FIELD_SPECS[key];
+          if (numericSpec) {
+            const draftKey = `${selection?.id ?? 'global'}:${key}`;
+            const displayValue = draftKey in drafts ? drafts[draftKey]! : value;
+            return (
+              <div className="insp-field" key={key}>
+                <label className="lbl" htmlFor={`insp-num-${key}`}>
+                  {label}
+                </label>
+                <div className="insp-num-group">
+                  <button
+                    type="button"
+                    className="btn-ghost is-compact insp-step-btn"
+                    aria-label={`减小${label}`}
+                    onClick={() => stepNumericField(key, -1)}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path d="M2.5 6h7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                  <input
+                    id={`insp-num-${key}`}
+                    type="number"
+                    className="insp-input dk-input"
+                    aria-label={label}
+                    step={numericSpec.step}
+                    min={numericSpec.min}
+                    max={numericSpec.max}
+                    value={displayValue}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setDrafts((prev) => ({ ...prev, [draftKey]: raw }));
+                      if (raw.trim() !== '' && Number.isFinite(Number(raw))) {
+                        applyField(key, raw);
+                      }
+                    }}
+                    onBlur={() => {
+                      setDrafts((prev) => {
+                        if (!(draftKey in prev)) return prev;
+                        const copy = { ...prev };
+                        delete copy[draftKey];
+                        return copy;
+                      });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        const raw = e.currentTarget.value;
+                        if (raw.trim() !== '' && Number.isFinite(Number(raw))) {
+                          applyField(key, raw);
+                        }
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost is-compact insp-step-btn"
+                    aria-label={`增大${label}`}
+                    onClick={() => stepNumericField(key, 1)}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path d="M6 2.5v7M2.5 6h7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             );
           }

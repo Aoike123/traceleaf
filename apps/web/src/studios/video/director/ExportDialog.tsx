@@ -166,12 +166,14 @@ export function ExportDialog({
     if (active && !sheetRef.current?.contains(active)) {
       openerRef.current = active;
     }
-    const raf = requestAnimationFrame(() => {
+    const focusFirst = () => {
       const closeBtn = sheetRef.current?.querySelector<HTMLElement>(
         'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
       );
       (closeBtn ?? sheetRef.current)?.focus({ preventScroll: true });
-    });
+    };
+    focusFirst();
+    const raf = requestAnimationFrame(focusFirst);
     return () => {
       cancelAnimationFrame(raf);
     };

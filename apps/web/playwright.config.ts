@@ -5,7 +5,10 @@ export default defineConfig({
   timeout: 90_000,
   fullyParallel: false,
   retries: 0,
-  reporter: [['list']],
+  reporter: [
+    ['list'],
+    ['json', { outputFile: 'test-results/playwright-manifest.json' }],
+  ],
   use: {
     baseURL: 'http://127.0.0.1:1420',
     channel: 'chrome',

@@ -17,6 +17,16 @@ import { DirectorAudioMixer } from './audioMixer.ts';
 import { MonitorViewport, type SubtitleCuePreview } from './MonitorViewport.tsx';
 import { MultiTrackTimeline } from './MultiTrackTimeline.tsx';
 import {
+  clampTimelineHeight,
+  computeDynamicMaxTimelineHeight,
+  MONITOR_MIN_STAGE_HEIGHT_PX,
+  normalizeLayerTimePatch,
+  normalizeLayerTransformPatch,
+  TIMELINE_MAX_HEIGHT_PX,
+  TIMELINE_MIN_HEIGHT_COMPACT_PX,
+  TIMELINE_MIN_HEIGHT_PX,
+} from './timelinePreview.ts';
+import {
   getCompositionHistoryCounts,
   pushCompositionHistory,
   redoCompositionHistory,
@@ -100,6 +110,10 @@ export function DirectorStage({
   const [volume, setVolume] = useState(0.85);
   const [safeGuide, setSafeGuide] = useState<'off' | '16:9' | '9:16'>('16:9');
   const [timelineHeight, setTimelineHeight] = useState(236);
+  const [timelineHeightBounds, setTimelineHeightBounds] = useState<{ min: number; max: number }>({
+    min: TIMELINE_MIN_HEIGHT_PX,
+    max: TIMELINE_MAX_HEIGHT_PX,
+  });
 
   const [resolvedMedia, setResolvedMedia] = useState<Record<string, string>>({});
   const [subtitleCues, setSubtitleCues] = useState<Record<string, SubtitleCuePreview[]>>({});
@@ -208,6 +222,45 @@ export function DirectorStage({
     if (!activeDoc) return;
     mixerRef.current.sync(activeDoc, playheadSec, playing, rate, muted, volume, resolvedMedia);
   }, [activeDoc, playheadSec, playing, rate, muted, volume, resolvedMedia]);
+
+  useEffect(() => {
+    const host = directorRef.current;
+    if (!host) return;
+    const measureBounds = () => {
+      const totalH = host.clientHeight;
+      if (totalH <= 0) return;
+      const vheadH = host.querySelector<HTMLElement>('.vw-dir-vhead')?.offsetHeight ?? 36;
+      const jogH = host.querySelector<HTMLElement>('.vw-dir-jog')?.offsetHeight ?? 24;
+      const vctlH = host.querySelector<HTMLElement>('.vw-dir-vctl')?.offsetHeight ?? 44;
+      const tlbarH = host.querySelector<HTMLElement>('.vw-dir-tlbar')?.offsetHeight ?? 32;
+      const shortStripH = host.querySelector<HTMLElement>('.vw-dir-short-strip')?.offsetHeight ?? 0;
+      const compact = host.clientWidth <= 768 || totalH <= 620;
+      const minTimeline = compact ? TIMELINE_MIN_HEIGHT_COMPACT_PX : TIMELINE_MIN_HEIGHT_PX;
+      const minStage = compact ? 96 : MONITOR_MIN_STAGE_HEIGHT_PX;
+      const reserved = vheadH + jogH + vctlH + tlbarH + shortStripH + minStage;
+      const maxTimeline = computeDynamicMaxTimelineHeight(totalH, reserved, minTimeline);
+      setTimelineHeightBounds((prev) =>
+        prev.min === minTimeline && prev.max === maxTimeline
+          ? prev
+          : { min: minTimeline, max: maxTimeline },
+      );
+    };
+    measureBounds();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measureBounds);
+    ro.observe(host);
+    const tlbarEl = host.querySelector<HTMLElement>('.vw-dir-tlbar');
+    const vctlEl = host.querySelector<HTMLElement>('.vw-dir-vctl');
+    if (tlbarEl) ro.observe(tlbarEl);
+    if (vctlEl) ro.observe(vctlEl);
+    return () => ro.disconnect();
+  }, [activeDoc?.id, activeDoc?.layers.length]);
+
+  const effectiveTimelineHeight = clampTimelineHeight(
+    timelineHeight,
+    timelineHeightBounds.max,
+    timelineHeightBounds.min,
+  );
 
   useEffect(() => {
     return () => {
@@ -320,13 +373,20 @@ export function DirectorStage({
   const handleUpdateLayerTransform = useCallback(
     (
       layerId: string,
-      patch: { x?: number; y?: number; scaleX?: number; scaleY?: number },
+      patch: { x?: number; y?: number; w?: number; h?: number; scaleX?: number; scaleY?: number },
     ) => {
       mutateActiveDoc((doc) => ({
         ...doc,
         layers: doc.layers.map((l) =>
           l.id === layerId
-            ? { ...l, transform: { ...(l.transform ?? {}), ...patch } }
+            ? {
+                ...l,
+                transform: normalizeLayerTransformPatch(
+                  l.transform,
+                  { width: doc.width, height: doc.height },
+                  patch,
+                ),
+              }
             : l,
         ),
       }));
@@ -592,19 +652,27 @@ export function DirectorStage({
         doc={activeDoc}
         t={playheadSec}
         selectedLayerId={selectedLayerId}
-        heightPx={timelineHeight}
+        heightPx={effectiveTimelineHeight}
+        minHeightPx={timelineHeightBounds.min}
+        maxHeightPx={timelineHeightBounds.max}
         undoCount={historyCounts.undoCount}
         redoCount={historyCounts.redoCount}
         onUndo={handleUndo}
         onRedo={handleRedo}
-        onResizeHeight={setTimelineHeight}
+        onResizeHeight={(nextPx) =>
+          setTimelineHeight(
+            clampTimelineHeight(nextPx, timelineHeightBounds.max, timelineHeightBounds.min),
+          )
+        }
         onSeek={onPlayheadChange}
         onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
         onUpdateLayerTime={(layerId, time) => {
           mutateActiveDoc((doc) => ({
             ...doc,
             layers: doc.layers.map((l) =>
-              l.id === layerId ? { ...l, time: { ...l.time, ...time } } : l,
+              l.id === layerId
+                ? { ...l, time: { ...l.time, ...normalizeLayerTimePatch(l.time, time) } }
+                : l,
             ),
           }));
         }}

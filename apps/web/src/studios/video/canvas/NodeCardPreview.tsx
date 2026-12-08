@@ -46,7 +46,7 @@ export function NodeCardPreview({ node, mediaUrl, excerpt }: NodeCardPreviewProp
           </span>
           {node.durationSec !== undefined && (
             <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-2)' }}>
-              {node.durationSec.toFixed(1)}s
+              {`${node.durationSec.toFixed(1)}s`}
             </span>
           )}
         </div>
@@ -72,7 +72,7 @@ export function NodeCardPreview({ node, mediaUrl, excerpt }: NodeCardPreviewProp
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
           <span className="vw-badge is-warn">主成片合成</span>
           <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-sel-2)' }}>
-            {(node.durationSec ?? 0).toFixed(1)}s
+            {`${(node.durationSec ?? 0).toFixed(1)}s`}
           </span>
         </div>
         <div
@@ -105,7 +105,7 @@ export function NodeCardPreview({ node, mediaUrl, excerpt }: NodeCardPreviewProp
         <span className="vw-badge">{VIDEO_NODE_KIND_META[node.kind].label}</span>
         {node.wordCount !== undefined && (
           <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
-            {node.wordCount} 字
+            {`${node.wordCount} 字`}
           </span>
         )}
       </div>

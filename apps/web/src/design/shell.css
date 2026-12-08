@@ -22,7 +22,12 @@
   flex-direction: column;
   overflow: hidden;
 }
+.center-stage-host[aria-hidden='true'] {
+  visibility: hidden;
+}
 .titlebar {
+  position: relative;
+  z-index: 65;
   height: var(--titlebar-h, 40px);
   flex: none;
   display: flex;
@@ -47,16 +52,20 @@
   flex: none;
 }
 .tb-crumb {
-  display: inline-flex;
+  display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: 6px;
   font-size: 12px;
   color: var(--dim);
   min-width: 0;
+  overflow: hidden;
 }
 .tb-crumb strong {
   color: var(--fg);
   font-weight: 500;
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -413,7 +422,9 @@
 .nav-meta {
   font-size: 11px;
   color: var(--muted);
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 96px;
 }
 .is-rail-compact .nav-item:has(.project-run-dot) {
   position: relative;
@@ -669,6 +680,9 @@ details[open] > summary .chev {
   flex-direction: column;
   overflow: hidden;
 }
+.center-stage.is-mobile-rail-occluded {
+  visibility: hidden;
+}
 .plugin-overlay-layer {
   position: absolute;
   inset: 0;
@@ -690,6 +704,8 @@ details[open] > summary .chev {
   }
 }
 .plugin-overlay-head {
+  position: relative;
+  z-index: 2;
   flex: none;
   display: flex;
   align-items: center;
@@ -700,10 +716,21 @@ details[open] > summary .chev {
   background: var(--surface-panel);
 }
 .plugin-overlay-crumb {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 10px;
+  gap: 2px 10px;
   min-width: 0;
+  max-width: 100%;
+}
+.plugin-overlay-crumb > strong {
+  white-space: nowrap;
+  flex: none;
+}
+.plugin-overlay-crumb > .dim {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .plugin-overlay-body {
   flex: 1 1 auto;
@@ -1098,9 +1125,9 @@ details[open] > summary .chev {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 24px;
-  min-height: 24px;
-  height: 24px;
+  min-width: 26px;
+  min-height: 26px;
+  height: 26px;
   padding: 0 7px;
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
@@ -1529,7 +1556,11 @@ details[open] > summary .chev {
 /* ---------- Unified Darkroom Overlay Root & Pending Attention Drawer ---------- */
 .vw-overlay-root {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
   z-index: var(--z-modal-dialog, 100);
   pointer-events: none;
   color-scheme: dark;
@@ -1546,6 +1577,18 @@ details[open] > summary .chev {
   --text-muted: var(--muted);
 }
 .vw-overlay-root > * {
+  pointer-events: auto;
+}
+.vw-portal-instance {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.vw-portal-instance > * {
   pointer-events: auto;
 }
 .pending-drawer {
@@ -1693,6 +1736,7 @@ details[open] > summary .chev {
     top: calc(var(--titlebar-h, 40px) + 4px);
     right: 8px;
     left: auto;
+    max-width: calc(100vw - 16px);
   }
   .tb-chip {
     padding: 0 7px;
@@ -1731,6 +1775,21 @@ details[open] > summary .chev {
     padding: 8px 12px;
     flex-wrap: wrap;
   }
+  .plugin-overlay-crumb {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+  }
+  .plugin-overlay-crumb > .dim {
+    display: block;
+    width: 100%;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .detail-scroll {
     padding: 10px 12px 14px;
   }
@@ -1758,10 +1817,18 @@ details[open] > summary .chev {
   .prefs-shell {
     flex-direction: column;
   }
-  .workshop-index,
-  .prefs-nav {
+  .workshop-index {
     width: 100%;
     max-height: 150px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .prefs-nav {
+    width: 100%;
+    max-height: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+    padding: 8px 12px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
@@ -1783,6 +1850,12 @@ details[open] > summary .chev {
     align-items: center;
     gap: 4px;
     width: 100%;
+  }
+}
+
+@media (max-width: 480px) {
+  .left-rail .nav-meta {
+    display: none;
   }
 }
 

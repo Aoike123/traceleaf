@@ -166,7 +166,7 @@ export function OverviewPane({ data, isTauriMode }: OverviewPaneProps) {
           ))}
         </div>
         {dotLegend.length > 0 && (
-          <div className="legend-row dot-legend" aria-label="上下文点阵图例">
+          <div className="legend-row dot-legend" role="group" aria-label="上下文点阵图例">
             {dotLegend.map((item) => (
               <span key={item.key}>
                 <i

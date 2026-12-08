@@ -286,10 +286,12 @@ function GuardrailSwitch({
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <button type="button" className="wake-toggle" role="switch" aria-label={label}
-      aria-checked={checked} onClick={() => onChange(!checked)}>
-      <span>{checked ? '已开启' : '已关闭'}</span>
-      <span className="dk-switch-track" aria-hidden="true" aria-checked={checked} />
-    </button>
+    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <span className="dim" style={{ fontSize: 11 }}>{checked ? '已开启' : '已关闭'}</span>
+      <button type="button" className="wake-toggle" role="switch" aria-label={label}
+        aria-checked={checked} onClick={() => onChange(!checked)}>
+        <span className="dk-switch-track" aria-hidden="true" aria-checked={checked} />
+      </button>
+    </div>
   );
 }

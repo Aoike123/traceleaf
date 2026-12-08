@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test tests/*.test.ts",
     "check:ui-feel": "node scripts/check-ui-feel.mjs",
-    "test:feel": "playwright test"
+    "test:feel": "node scripts/run-playwright-zero-skip.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.487.0",

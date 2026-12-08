@@ -845,6 +845,7 @@ export interface UseCanvasGesturesParams {
   onLiveNodeOffsets?: (offsets: ReadonlyMap<string, LiveNodePreviewOffset>) => void;
   onDropAsset: (asset: { asset: string; label: string; kind?: VideoNodeKind; x: number; y: number }) => void;
   onDeleteSelected: () => void;
+  onCreateGroup?: () => void;
   onAddEdge: (from: string, to: string, kind: EdgeKind) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -866,6 +867,7 @@ export function useCanvasGestures({
   onLiveNodeOffsets,
   onDropAsset,
   onDeleteSelected,
+  onCreateGroup,
   onAddEdge,
   onUndo,
   onRedo,
@@ -967,19 +969,36 @@ export function useCanvasGestures({
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
       if (isInput || target?.closest?.('.vw-context-menu, .vw-pop')) return;
 
-      if (e.code === 'Space' && !target?.closest?.('button, [role="button"], a[href]')) {
+      const focusedNodeEl = target?.closest?.('.vw-node') as HTMLElement | null;
+      const focusedNodeId = focusedNodeEl?.getAttribute('data-node-id') ?? null;
+      const targetIsChildWidget = Boolean(focusedNodeEl && target !== focusedNodeEl);
+      const selectionMatchesFocus =
+        target === stageEl ||
+        (focusedNodeId !== null && !targetIsChildWidget && selectedNodeIds.includes(focusedNodeId));
+
+      if (e.code === 'Space' && !target?.closest?.('button, [role="button"], a[href], .vw-node')) {
         setSpaceDown(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) onRedo();
         else onUndo();
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedNodeIds.length > 0) {
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        onSelectNodes(doc.nodes.map((n) => n.id));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'g' && selectedNodeIds.length > 0) {
+        e.preventDefault();
+        onCreateGroup?.();
+      } else if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        selectedNodeIds.length > 0 &&
+        selectionMatchesFocus
+      ) {
         e.preventDefault();
         onDeleteSelected();
       } else if (
         selectedNodeIds.length > 0 &&
-        (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
-        (target?.closest?.('.vw-node') || target === stageEl)
+        selectionMatchesFocus &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown')
       ) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
@@ -994,7 +1013,7 @@ export function useCanvasGestures({
         if (Object.keys(nextPos).length > 0) onMoveNodes(nextPos, true);
       }
     },
-    [doc.nodes, onDeleteSelected, onMoveNodes, onRedo, onUndo, selectedNodeIds, stageRef],
+    [doc.nodes, onCreateGroup, onDeleteSelected, onMoveNodes, onRedo, onSelectNodes, onUndo, selectedNodeIds, stageRef],
   );
 
   const handleStageKeyUp = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {

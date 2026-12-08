@@ -509,7 +509,7 @@ export function VoiceStudioEditor({
                       className={`vw-voice-row${isActive ? ' is-active' : ''}`}
                       onClick={() => setActiveSentenceId(s.id)}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                           <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
                             #{idx + 1} · {formatTimecode(s.start, 30, 'voice')} – {formatTimecode(s.end, 30, 'voice')}
@@ -521,7 +521,7 @@ export function VoiceStudioEditor({
                           <button
                             type="button"
                             className="vw-btn vw-btn-ghost"
-                            style={{ minWidth: 24, minHeight: 24, height: 24, fontSize: 11 }}
+                            style={{ minWidth: 26, minHeight: 26, height: 26, fontSize: 11 }}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleAuditionSentence(s);
@@ -532,7 +532,7 @@ export function VoiceStudioEditor({
                           <button
                             type="button"
                             className="vw-btn vw-btn-ghost"
-                            style={{ minWidth: 24, minHeight: 24, height: 24, fontSize: 11, color: 'var(--vw-err)' }}
+                            style={{ minWidth: 26, minHeight: 26, height: 26, fontSize: 11, color: 'var(--vw-err)' }}
                             disabled={synthesizing}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -591,7 +591,7 @@ export function VoiceStudioEditor({
                           />
                         </div>
 
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--vw-text-3)' }}>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%', gap: 6, fontSize: 11, color: 'var(--vw-text-3)' }}>
                           <span>句后停顿</span>
                           <input
                             type="range"
@@ -615,7 +615,7 @@ export function VoiceStudioEditor({
                             onKeyUp={() => void saveVoice()}
                             onBlur={() => void saveVoice()}
                           />
-                          <span className="vw-mono" style={{ width: 32, color: 'var(--vw-text-2)' }}>
+                          <span className="vw-mono" style={{ minWidth: 40, color: 'var(--vw-text-2)' }}>
                             {(s.gapAfter ?? 0.2).toFixed(2)}s
                           </span>
                         </label>

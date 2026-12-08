@@ -63,11 +63,13 @@ function PreferenceSwitch({
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <button type="button" className="wake-toggle" role="switch" aria-label={label}
-      aria-checked={checked} onClick={() => onChange(!checked)}>
-      <span>{checked ? t(lang, 'settings.switchOn') : t(lang, 'settings.switchOff')}</span>
-      <span className="dk-switch-track" aria-hidden="true" aria-checked={checked} />
-    </button>
+    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      <span className="dim" style={{ fontSize: 11 }}>{checked ? t(lang, 'settings.switchOn') : t(lang, 'settings.switchOff')}</span>
+      <button type="button" className="wake-toggle" role="switch" aria-label={label}
+        aria-checked={checked} onClick={() => onChange(!checked)}>
+        <span className="dk-switch-track" aria-hidden="true" aria-checked={checked} />
+      </button>
+    </div>
   );
 }
 

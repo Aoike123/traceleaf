@@ -172,8 +172,8 @@
 
 .worktree-strip {
   flex: none;
-  height: 36px;
-  padding: 0 12px;
+  min-height: 36px;
+  padding: 4px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -181,6 +181,30 @@
   border-bottom: 1px solid var(--line);
   background: var(--surface-panel);
   font-size: 12px;
+}
+.wt-strip-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.wt-strip-meta .status-chip {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+@media (max-width: 480px) {
+  .worktree-strip {
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    gap: 6px;
+  }
 }
 .code-dock {
   flex: none;

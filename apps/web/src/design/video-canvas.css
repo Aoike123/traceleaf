@@ -494,7 +494,10 @@
   display: flex;
   position: relative;
   z-index: 1;
-  overflow: clip;
+  overflow: hidden;
+}
+.vw-work[aria-hidden='true'] {
+  visibility: hidden;
 }
 
 .vw-drawer-left {
@@ -515,7 +518,7 @@
   min-width: 0;
   max-width: none;
   border-right: 0;
-  background: transparent;
+  background: var(--surface-left);
 }
 
 .vw-drawer-left.is-collapsed {
@@ -666,21 +669,31 @@
   flex: none;
   padding: 8px 10px;
   border-top: 1px solid var(--vw-line-1);
+  background: var(--vw-panel);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px 8px;
   font-size: var(--vw-fs-4);
   color: var(--vw-text-3);
 }
 
 /* ---------- 5. Infinite Spatial Canvas, Nodes (All 9 Kinds), Edges, Groups & Pins ---------- */
+.vw-canvas-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
 .vw-figstage {
   position: relative;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
-  overflow: clip;
+  overflow: hidden;
   touch-action: none;
   user-select: none;
   background-color: var(--vw-stage);
@@ -744,7 +757,7 @@
   height: 24px;
   padding: 0 8px;
   border-radius: var(--vw-r);
-  background: rgba(18, 20, 23, 0.92);
+  background: var(--vw-panel);
   border: 1px solid var(--vw-line);
   color: var(--vw-text);
   font-size: var(--vw-fs-3);
@@ -816,8 +829,8 @@
 .vw-edge-note {
   position: absolute;
   transform: translate(-50%, -50%);
-  min-width: max(24px, calc(24px * var(--inv-zoom, 1)));
-  min-height: max(24px, calc(24px * var(--inv-zoom, 1)));
+  min-width: max(26px, calc(26px * var(--inv-zoom, 1)));
+  min-height: max(26px, calc(26px * var(--inv-zoom, 1)));
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -828,8 +841,11 @@
   color: var(--vw-text-2);
   font-size: var(--vw-fs-4);
   white-space: nowrap;
-  z-index: 3;
+  z-index: 7;
   cursor: pointer;
+}
+.vw-edge-note > span {
+  display: inline-block;
 }
 .vw-edge-note.is-unannotated {
   padding: 2px 6px;
@@ -848,7 +864,7 @@
   overflow: visible;
   border-radius: var(--vw-r-lg);
   border: 1px solid var(--vw-line);
-  background: var(--vw-card-grad);
+  background: var(--vw-card);
   color: var(--vw-text);
   box-shadow: none;
   cursor: grab;
@@ -858,7 +874,7 @@
   cursor: grabbing;
   will-change: transform;
   transition: none;
-  z-index: 6;
+  z-index: 13;
 }
 
 .vw-node:hover {
@@ -868,7 +884,7 @@
 
 .vw-node.is-sel {
   border: calc(1.5px / var(--k, 1)) solid var(--vw-sel);
-  z-index: 5;
+  z-index: 12;
 }
 
 .vw-node.is-reading {
@@ -893,6 +909,9 @@
   left: 0;
   bottom: calc(100% + 5px);
   max-width: 100%;
+  padding: 1px 4px;
+  border-radius: var(--vw-r-sm);
+  background: var(--vw-stage);
   display: flex;
   align-items: center;
   gap: 5px;
@@ -960,19 +979,27 @@
 /* 8-Way Resize Handles & External Link Ports */
 .vw-handle {
   position: absolute;
+  width: 25px;
+  height: 25px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  transform: translate(-50%, -50%) scale(var(--inv-zoom, 1));
+  z-index: 8;
+}
+.vw-handle::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
   width: 8px;
   height: 8px;
-  margin: -4px 0 0 -4px;
+  transform: translate(-50%, -50%);
   border-radius: 50%;
   background: var(--vw-panel);
   border: 1.5px solid var(--vw-sel);
-  z-index: 8;
-}
-.vw-handle::before {
-  content: '';
-  position: absolute;
-  inset: calc(-10px / var(--k, 1));
-  border-radius: 50%;
+  pointer-events: none;
 }
 
 .vw-handle.is-nw,
@@ -994,11 +1021,11 @@
 
 .vw-port {
   position: absolute;
-  width: max(28px, calc(26px / var(--k, 1)));
-  height: max(28px, calc(26px / var(--k, 1)));
+  width: 26px;
+  height: 26px;
   margin: 0;
   padding: 0;
-  transform: translate(-50%, -50%);
+  transform: translate(-50%, -50%) scale(var(--inv-zoom, 1));
   border: 0;
   border-radius: 50%;
   background: transparent;
@@ -1163,16 +1190,6 @@
   gap: 2px;
   transform-origin: top left;
   opacity: 1;
-  transform: translateY(0) scale(1);
-  transition:
-    opacity var(--vw-dur-fast) var(--vw-ease),
-    transform var(--vw-dur-fast) var(--vw-ease);
-}
-@starting-style {
-  .vw-context-menu {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.985);
-  }
 }
 
 .vw-context-menu-item {
@@ -1240,7 +1257,10 @@
   z-index: var(--vw-z-floating-window);
   transform: translate(-50%, -100%) scale(1);
   transform-origin: bottom center;
+  max-width: calc(100% - 16px);
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 3px;
   padding: 3px;
@@ -1252,6 +1272,10 @@
   transition:
     opacity var(--vw-dur-fast) var(--vw-ease),
     transform var(--vw-dur-fast) var(--vw-ease);
+}
+.vw-actbar button {
+  min-width: 24px;
+  min-height: 24px;
 }
 @starting-style {
   .vw-actbar {
@@ -1268,8 +1292,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  min-width: max(24px, calc(26px * var(--inv-zoom, 1)));
-  min-height: max(24px, calc(26px * var(--inv-zoom, 1)));
+  min-width: max(26px, calc(26px * var(--inv-zoom, 1)));
+  min-height: max(26px, calc(26px * var(--inv-zoom, 1)));
   padding: 0;
   border: 0;
   background: transparent;
@@ -1341,6 +1365,44 @@
   }
   .vw-toast {
     transform: translateX(-50%);
+  }
+}
+
+@media (max-width: 768px) {
+  .vw-cue-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    min-height: 36px;
+  }
+  .vw-cue-left {
+    flex-wrap: nowrap;
+    flex: 1 0 auto;
+  }
+  .vw-canvas-wrap > .vw-actbar {
+    order: 2;
+    position: static;
+    transform: none;
+    left: auto;
+    top: auto;
+    flex: none;
+    max-width: calc(100% - 16px);
+    margin: 4px auto 6px;
+    overflow-x: auto;
+  }
+  .vw-canvas-hud-bottom {
+    order: -1;
+    position: static;
+    transform: none;
+    max-width: none;
+    width: 100%;
+    flex: none;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+    border-top: 0;
+    box-shadow: none;
   }
 }
 

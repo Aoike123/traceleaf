@@ -38,6 +38,7 @@ export interface TitleBarProps {
   onOpenPalette: () => void;
   onOpenOverview?: () => void;
   onOpenLens?: () => void;
+  onOverflowOpenChange?: (open: boolean) => void;
   overviewSlot?: ReactNode;
   lensSlot?: ReactNode;
 }
@@ -61,6 +62,7 @@ export const TitleBar = memo(function TitleBar({
   onOpenPalette,
   onOpenOverview,
   onOpenLens,
+  onOverflowOpenChange,
   overviewSlot,
   lensSlot,
 }: TitleBarProps) {
@@ -69,6 +71,11 @@ export const TitleBar = memo(function TitleBar({
   const isVideo = activeSpace === 'video';
   const quickJumpShortcut = getQuickJumpShortcutLabel();
   const [overflowOpen, setOverflowOpen] = useState(false);
+
+  useEffect(() => {
+    onOverflowOpenChange?.(overflowOpen);
+    return () => onOverflowOpenChange?.(false);
+  }, [onOverflowOpenChange, overflowOpen]);
   const overflowWrapRef = useRef<HTMLDivElement | null>(null);
   const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
   const overflowMenuRef = useRef<HTMLDivElement | null>(null);

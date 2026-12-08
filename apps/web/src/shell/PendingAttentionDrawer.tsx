@@ -6,14 +6,17 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
-import { createPortal } from 'react-dom';
-import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
+import {
+  SurfaceHostProvider,
+  useEscapeLayer,
+} from '../app/contexts/ShellNavigationContext.tsx';
 import {
   useKernelSession,
   useOperationsCatalog,
   useShellNavigation,
 } from '../app/WorkbenchContext.tsx';
 import type { CeoApprovalCard } from '../lib/bridge/types.ts';
+import { OverlayPortal } from '../studios/video/components/OverlayPortal.tsx';
 import { CloseIcon, ExternalIcon } from './Icons.tsx';
 import {
   getOrCreateDarkroomPortalRoot,
@@ -100,8 +103,26 @@ export function PendingAttentionDrawer() {
         active.tagName === 'BODY' ||
         active.tagName === 'HTML' ||
         Boolean(drawerRef.current?.contains(active));
-      if (ownedByDrawer && target && target.isConnected) {
-        target.focus({ preventScroll: true });
+      if (ownedByDrawer) {
+        const isUsableTarget =
+          target &&
+          target !== document.body &&
+          target !== document.documentElement &&
+          target.isConnected &&
+          getComputedStyle(target).display !== 'none' &&
+          getComputedStyle(target).visibility !== 'hidden';
+        if (isUsableTarget) {
+          target.focus({ preventScroll: true });
+        } else {
+          const fallback =
+            Array.from(document.querySelectorAll<HTMLElement>('.titlebar .tb-overflow-btn')).find(
+              (el) => {
+                const s = getComputedStyle(el);
+                return s.display !== 'none' && s.visibility !== 'hidden';
+              },
+            ) ?? document.querySelector<HTMLElement>('.center-stage');
+          fallback?.focus({ preventScroll: true });
+        }
       }
     }
   }, [nav.paletteOpen, nav.pendingDrawerOpen]);
@@ -157,6 +178,41 @@ export function PendingAttentionDrawer() {
       }
     });
   }, [pendingCards]);
+
+  // Generic focus fallback if ANY focused descendant inside the open drawer unmounts unexpectedly
+  useEffect(() => {
+    if (!nav.pendingDrawerOpen || nav.paletteOpen) return;
+    const container = drawerRef.current;
+    if (!container) return;
+
+    const recoverLostFocus = () => {
+      if (!nav.pendingDrawerOpen || nav.paletteOpen) return;
+      const active = document.activeElement;
+      if (active && container.contains(active) && !(active as HTMLButtonElement).disabled) {
+        return;
+      }
+      const nextBtn = container.querySelector<HTMLElement>(
+        '.approval-card button:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (nextBtn ?? closeBtnRef.current ?? container).focus({ preventScroll: true });
+    };
+
+    const observer =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => {
+            queueMicrotask(recoverLostFocus);
+            requestAnimationFrame(recoverLostFocus);
+          })
+        : null;
+    observer?.observe(container, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled'],
+    });
+    recoverLostFocus();
+    return () => observer?.disconnect();
+  }, [nav.paletteOpen, nav.pendingDrawerOpen, pendingCards]);
 
   const portalTarget = nav.pendingDrawerOpen ? getOrCreateDarkroomPortalRoot() : null;
   if (!nav.pendingDrawerOpen || !portalTarget) return null;
@@ -253,15 +309,17 @@ export function PendingAttentionDrawer() {
     return ws?.display_name ?? card.workspaceId;
   };
 
-  return createPortal(
-    <div
-      className="vw-modal-scrim"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) nav.setPendingDrawerOpen(false);
-      }}
-    >
-      <aside
+  return (
+    <OverlayPortal priority={82} modal hostSurfaceId="pending-drawer">
+      <SurfaceHostProvider surfaceId="pending-drawer">
+        <div
+          className="vw-modal-scrim"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) nav.setPendingDrawerOpen(false);
+          }}
+        >
+          <aside
         ref={drawerRef}
         className="pending-drawer"
         role="dialog"
@@ -435,8 +493,9 @@ export function PendingAttentionDrawer() {
             })
           )}
         </div>
-      </aside>
-    </div>,
-    portalTarget,
+          </aside>
+        </div>
+      </SurfaceHostProvider>
+    </OverlayPortal>
   );
 }

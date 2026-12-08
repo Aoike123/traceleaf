@@ -1,15 +1,120 @@
 export const RULER_LEAD_IN = 16;
 export const TIMELINE_MIN_HEIGHT_PX = 150;
+export const TIMELINE_MIN_HEIGHT_COMPACT_PX = 112;
 export const TIMELINE_MAX_HEIGHT_PX = 640;
+export const MONITOR_MIN_STAGE_HEIGHT_PX = 104;
+export const MIN_CLIP_DURATION_SEC = 0.3;
+export const MIN_LAYER_SCALE = 0.15;
+export const MAX_LAYER_SCALE = 3;
 
-export function clampTimelineHeight(heightPx: number): number {
-  return Math.max(TIMELINE_MIN_HEIGHT_PX, Math.min(TIMELINE_MAX_HEIGHT_PX, Math.round(heightPx)));
+export function computeDynamicMaxTimelineHeight(
+  containerHeightPx: number,
+  reservedUpperAndToolbarPx = 220,
+  minHeightPx = TIMELINE_MIN_HEIGHT_PX,
+): number {
+  if (!Number.isFinite(containerHeightPx) || containerHeightPx <= 0) {
+    return TIMELINE_MAX_HEIGHT_PX;
+  }
+  const available = Math.floor(containerHeightPx - Math.max(0, reservedUpperAndToolbarPx));
+  return Math.max(minHeightPx, Math.min(TIMELINE_MAX_HEIGHT_PX, available));
+}
+
+export function clampTimelineHeight(
+  heightPx: number,
+  maxHeightPx = TIMELINE_MAX_HEIGHT_PX,
+  minHeightPx = TIMELINE_MIN_HEIGHT_PX,
+): number {
+  const effectiveMax = Math.max(
+    minHeightPx,
+    Math.min(TIMELINE_MAX_HEIGHT_PX, Math.round(maxHeightPx)),
+  );
+  return Math.max(minHeightPx, Math.min(effectiveMax, Math.round(heightPx)));
 }
 
 export interface ClipTimeValues {
   start: number;
   duration: number;
   in?: number;
+}
+
+export function normalizeLayerTimePatch(
+  current: ClipTimeValues,
+  patch: Partial<ClipTimeValues>,
+  minDurationSec = MIN_CLIP_DURATION_SEC,
+): ClipTimeValues {
+  const origStart = Number.isFinite(current.start) ? Math.max(0, current.start) : 0;
+  const origDur = Number.isFinite(current.duration)
+    ? Math.max(minDurationSec, current.duration)
+    : minDurationSec;
+  const origIn = Number.isFinite(current.in) ? Math.max(0, current.in ?? 0) : 0;
+
+  const nextStart =
+    patch.start !== undefined && Number.isFinite(patch.start)
+      ? Number(Math.max(0, patch.start).toFixed(2))
+      : Number(origStart.toFixed(2));
+  const nextDuration =
+    patch.duration !== undefined && Number.isFinite(patch.duration)
+      ? Number(Math.max(minDurationSec, patch.duration).toFixed(2))
+      : Number(origDur.toFixed(2));
+  const nextIn =
+    patch.in !== undefined && Number.isFinite(patch.in)
+      ? Number(Math.max(0, patch.in).toFixed(2))
+      : Number(origIn.toFixed(2));
+
+  return {
+    start: nextStart,
+    duration: nextDuration,
+    in: nextIn,
+  };
+}
+
+export function clampLayerScale(scale: number): number {
+  if (!Number.isFinite(scale)) return 1;
+  return Number(Math.max(MIN_LAYER_SCALE, Math.min(MAX_LAYER_SCALE, scale)).toFixed(2));
+}
+
+export interface LayerTransformValues {
+  x?: number;
+  y?: number;
+  scaleX?: number;
+  scaleY?: number;
+  rotation?: number;
+  opacity?: number;
+}
+
+export function normalizeLayerTransformPatch(
+  current: LayerTransformValues | undefined,
+  docSize: { width: number; height: number },
+  patch: Partial<LayerTransformValues> & { w?: number; h?: number },
+): LayerTransformValues {
+  const docW = Math.max(1, docSize.width);
+  const docH = Math.max(1, docSize.height);
+  const next: LayerTransformValues = { ...(current ?? {}) };
+  if (patch.x !== undefined && Number.isFinite(patch.x)) {
+    next.x = Math.round(patch.x);
+  }
+  if (patch.y !== undefined && Number.isFinite(patch.y)) {
+    next.y = Math.round(patch.y);
+  }
+  if (patch.w !== undefined && Number.isFinite(patch.w)) {
+    next.scaleX = clampLayerScale(patch.w / docW);
+  }
+  if (patch.h !== undefined && Number.isFinite(patch.h)) {
+    next.scaleY = clampLayerScale(patch.h / docH);
+  }
+  if (patch.scaleX !== undefined && Number.isFinite(patch.scaleX)) {
+    next.scaleX = clampLayerScale(patch.scaleX);
+  }
+  if (patch.scaleY !== undefined && Number.isFinite(patch.scaleY)) {
+    next.scaleY = clampLayerScale(patch.scaleY);
+  }
+  if (patch.rotation !== undefined && Number.isFinite(patch.rotation)) {
+    next.rotation = Number(patch.rotation.toFixed(1));
+  }
+  if (patch.opacity !== undefined && Number.isFinite(patch.opacity)) {
+    next.opacity = Number(Math.max(0, Math.min(1, patch.opacity)).toFixed(2));
+  }
+  return next;
 }
 
 export interface ClipTransformPreview {
@@ -109,7 +214,7 @@ export function computeClipTrimPreview({
   origIn,
   deltaX,
   pxPerSec,
-  minDurationSec = 0.3,
+  minDurationSec = MIN_CLIP_DURATION_SEC,
   minWidthPx = 22,
 }: {
   side: 'left' | 'right';
@@ -124,32 +229,34 @@ export function computeClipTrimPreview({
   const baseWidthPx = Math.max(minWidthPx, origDuration * pxPerSec);
   const dt = deltaX / pxPerSec;
   if (side === 'right') {
-    const nextDuration = Number(Math.max(minDurationSec, origDuration + dt).toFixed(2));
-    const nextWidthPx = Math.max(minWidthPx, nextDuration * pxPerSec);
+    const committedTime = normalizeLayerTimePatch(
+      { start: origStart, duration: origDuration, in: origIn },
+      { duration: origDuration + dt },
+      minDurationSec,
+    );
+    const nextWidthPx = Math.max(minWidthPx, committedTime.duration * pxPerSec);
     return {
       dxPx: 0,
       scaleX: nextWidthPx / baseWidthPx,
       snapSec: null,
-      committedTime: {
-        start: origStart,
-        duration: nextDuration,
-        in: origIn,
-      },
+      committedTime,
     };
   }
   const clampedDt = Math.max(-origStart, Math.min(origDuration - minDurationSec, dt));
-  const nextStart = Number((origStart + clampedDt).toFixed(2));
-  const nextDuration = Number((origDuration - clampedDt).toFixed(2));
-  const nextIn = Number(Math.max(0, origIn + clampedDt).toFixed(2));
-  const nextWidthPx = Math.max(minWidthPx, nextDuration * pxPerSec);
+  const committedTime = normalizeLayerTimePatch(
+    { start: origStart, duration: origDuration, in: origIn },
+    {
+      start: origStart + clampedDt,
+      duration: origDuration - clampedDt,
+      in: origIn + clampedDt,
+    },
+    minDurationSec,
+  );
+  const nextWidthPx = Math.max(minWidthPx, committedTime.duration * pxPerSec);
   return {
-    dxPx: (nextStart - origStart) * pxPerSec,
+    dxPx: (committedTime.start - origStart) * pxPerSec,
     scaleX: nextWidthPx / baseWidthPx,
     snapSec: null,
-    committedTime: {
-      start: nextStart,
-      duration: nextDuration,
-      in: nextIn,
-    },
+    committedTime,
   };
 }

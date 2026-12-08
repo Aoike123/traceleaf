@@ -187,57 +187,125 @@ export function CanvasEdges({
         )}
       </svg>
 
-      {edges.map((edge) => {
-        const from = nodeMap.get(edge.from);
-        const to = nodeMap.get(edge.to);
-        if (!from || !to) return null;
-        const { midX, midY } = computeEdgePathPoints(from, to);
-        const kindLabel = EDGE_KIND_LABELS[edge.kind];
-        const edgeAriaLabel = `${kindLabel}${edge.note ? ` ${edge.note}` : ''} · 连线：${from.label} → ${to.label}`;
-        const noteStyle = (
-          invZoom !== undefined
-            ? { left: midX, top: midY, '--inv-zoom': invZoom }
-            : { left: midX, top: midY }
-        ) as CSSProperties;
-        return (
-          <button
-            key={`${edge.id}-control`}
-            ref={(el) => {
-              if (el) noteRefs.current.set(edge.id, el);
-              else noteRefs.current.delete(edge.id);
-            }}
-            type="button"
-            className={`vw-edge-note${edge.note ? '' : ' is-unannotated'}${edge.id === selectedEdgeId ? ' is-sel' : ''}`}
-            aria-label={edgeAriaLabel}
-            style={noteStyle}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              const rect = e.currentTarget.getBoundingClientRect();
-              const anchor =
-                e.clientX === 0 && e.clientY === 0
-                  ? { x: rect.left + rect.width / 2, y: rect.bottom + 4 }
-                  : { x: e.clientX, y: e.clientY };
-              onSelectEdge(edge, anchor);
-            }}
-          >
-            <span
-              style={{
-                color:
-                  edge.kind === 'derive'
-                    ? 'var(--vw-sel-2)'
-                    : edge.kind === 'reference'
-                      ? 'var(--vw-ok-soft)'
-                      : 'var(--vw-text-3)',
-                marginRight: edge.note ? 4 : 0,
+      {(() => {
+        const scale = invZoom ?? 1;
+        const placedBoxes: Array<{ left: number; top: number; right: number; bottom: number }> = [];
+        const nodeBoxes = Array.from(nodeMap.values()).map((n) => ({
+          left: n.x - 6,
+          top: n.y - 26,
+          right: n.x + n.w + 6,
+          bottom: n.y + n.h + 6,
+        }));
+        const overlapsAny = (l: number, t: number, r: number, b: number) => {
+          for (const nb of nodeBoxes) {
+            if (l < nb.right && r > nb.left && t < nb.bottom && b > nb.top) return true;
+          }
+          for (const pb of placedBoxes) {
+            if (l < pb.right && r > pb.left && t < pb.bottom && b > pb.top) return true;
+          }
+          return false;
+        };
+        const offsets: ReadonlyArray<readonly [number, number]> = [
+          [0, 0],
+          [-28, 0],
+          [28, 0],
+          [0, -32],
+          [0, 32],
+          [-32, -26],
+          [32, -26],
+          [-32, 32],
+          [32, 32],
+          [-64, 0],
+          [64, 0],
+          [-64, -36],
+          [64, -36],
+          [-64, 36],
+          [64, 36],
+          [0, -84],
+          [0, 84],
+          [-48, -84],
+          [48, -84],
+          [-48, 84],
+          [48, 84],
+          [0, -140],
+          [0, 140],
+          [0, 200],
+          [0, -200],
+          [0, 260],
+          [0, -260],
+        ];
+        return edges.map((edge) => {
+          const from = nodeMap.get(edge.from);
+          const to = nodeMap.get(edge.to);
+          if (!from || !to) return null;
+          const base = computeEdgePathPoints(from, to);
+          const textLen = (EDGE_KIND_LABELS[edge.kind]?.length ?? 2) + (edge.note?.length ?? 0) + 1;
+          const halfW = Math.max(24, Math.min(56, textLen * 5.2 + 8)) * scale;
+          const halfH = 14 * scale;
+          let midX = base.midX;
+          let midY = base.midY;
+          for (const [dx, dy] of offsets) {
+            const cx = base.midX + dx * scale;
+            const cy = base.midY + dy * scale;
+            if (!overlapsAny(cx - halfW, cy - halfH, cx + halfW, cy + halfH)) {
+              midX = cx;
+              midY = cy;
+              break;
+            }
+          }
+          placedBoxes.push({
+            left: midX - halfW,
+            top: midY - halfH,
+            right: midX + halfW,
+            bottom: midY + halfH,
+          });
+          const kindLabel = EDGE_KIND_LABELS[edge.kind];
+          const edgeAriaLabel = `${kindLabel}${edge.note ? ` ${edge.note}` : ''} · 连线：${from.label} → ${to.label}`;
+          const noteStyle = (
+            invZoom !== undefined
+              ? { left: midX, top: midY, '--inv-zoom': invZoom }
+              : { left: midX, top: midY }
+          ) as CSSProperties;
+          return (
+            <button
+              key={`${edge.id}-control`}
+              ref={(el) => {
+                if (el) noteRefs.current.set(edge.id, el);
+                else noteRefs.current.delete(edge.id);
+              }}
+              type="button"
+              className={`vw-edge-note${edge.note ? '' : ' is-unannotated'}${edge.id === selectedEdgeId ? ' is-sel' : ''}`}
+              aria-label={edgeAriaLabel}
+              style={noteStyle}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                const anchor =
+                  e.clientX === 0 && e.clientY === 0
+                    ? { x: rect.left + rect.width / 2, y: rect.bottom + 4 }
+                    : { x: e.clientX, y: e.clientY };
+                onSelectEdge(edge, anchor);
               }}
             >
-              {kindLabel}
-            </span>
-            {edge.note ? ` ${edge.note}` : ''}
-          </button>
-        );
-      })}
+              <span
+                style={{
+                  color:
+                    edge.kind === 'derive'
+                      ? 'var(--vw-sel-2)'
+                      : edge.kind === 'reference'
+                        ? 'var(--vw-ok-soft)'
+                        : 'var(--vw-text-3)',
+                  marginRight: edge.note ? 4 : 0,
+                }}
+              >
+                {kindLabel}
+              </span>
+              {edge.note ? ` ${edge.note}` : ''}
+            </button>
+          );
+        });
+      })()}
     </>
   );
 }
