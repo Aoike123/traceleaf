@@ -55,7 +55,7 @@ const CONFIG_KEYS: [&str; 15] = [
     "response_transform",
 ];
 
-const FORBIDDEN_TOOL_ROUTING_KEYS: [&str; 9] = [
+const FORBIDDEN_TOOL_ROUTING_KEYS: [&str; 13] = [
     "allowPrivateHttp",
     "allow_private_http",
     "allowLocalTestEndpoint",
@@ -65,6 +65,10 @@ const FORBIDDEN_TOOL_ROUTING_KEYS: [&str; 9] = [
     "base",
     "baseUrl",
     "base_url",
+    "requestTransform",
+    "request_transform",
+    "responseTransform",
+    "response_transform",
 ];
 
 fn is_forbidden_tool_header(name: &str) -> bool {
@@ -165,18 +169,16 @@ fn parse_tool_options(options: &mut Value) -> Result<CustomDriverConfig, DriverE
             config.custom_headers = map.clone();
         }
     }
-    for key in ["requestTransform", "request_transform"] {
-        if let Some(val) = obj.remove(key) {
-            let parsed: Transform = serde_json::from_value(val)
-                .map_err(|e| DriverError::permanent(format!("invalid {key} configuration: {e}")))?;
-            config.request_transform = Some(parsed);
-        }
-    }
-    for key in ["responseTransform", "response_transform"] {
-        if let Some(val) = obj.remove(key) {
-            let parsed: Transform = serde_json::from_value(val)
-                .map_err(|e| DriverError::permanent(format!("invalid {key} configuration: {e}")))?;
-            config.response_transform = Some(parsed);
+    for key in [
+        "requestTransform",
+        "request_transform",
+        "responseTransform",
+        "response_transform",
+    ] {
+        if obj.contains_key(key) {
+            return Err(DriverError::permanent(format!(
+                "tool option `{key}` cannot override host transform configuration"
+            )));
         }
     }
     for extra in CONFIG_KEYS {
@@ -226,10 +228,9 @@ fn collect_custom_headers(
     override_headers: &Map<String, Value>,
 ) -> Result<Vec<(HeaderName, HeaderValue)>, DriverError> {
     let mut merged: Vec<(HeaderName, HeaderValue)> = Vec::new();
-    for map in base_headers
-        .into_iter()
-        .chain(std::iter::once(override_headers))
-    {
+    let mut host_header_names = std::collections::HashSet::new();
+
+    if let Some(map) = base_headers {
         for (hname, hval) in map {
             let name = HeaderName::from_bytes(hname.as_bytes())
                 .map_err(|_| DriverError::permanent("invalid header name in customHeaders"))?;
@@ -255,9 +256,39 @@ fn collect_custom_headers(
             }
             let value = HeaderValue::from_str(text)
                 .map_err(|_| DriverError::permanent("invalid header value in customHeaders"))?;
+            host_header_names.insert(name.clone());
             merged.retain(|(existing, _)| *existing != name);
             merged.push((name, value));
         }
+    }
+
+    for (hname, hval) in override_headers {
+        let name = HeaderName::from_bytes(hname.as_bytes())
+            .map_err(|_| DriverError::permanent("invalid header name in customHeaders"))?;
+        if is_forbidden_tool_header(name.as_str()) {
+            return Err(DriverError::permanent(format!(
+                "security-sensitive header `{}` is forbidden in customHeaders",
+                name.as_str()
+            )));
+        }
+        if host_header_names.contains(&name) {
+            return Err(DriverError::permanent(format!(
+                "tool customHeaders cannot override host-configured header `{}`",
+                name.as_str()
+            )));
+        }
+        let text = hval
+            .as_str()
+            .ok_or_else(|| DriverError::permanent("customHeaders values must be strings"))?;
+        if text.chars().any(char::is_control) {
+            return Err(DriverError::permanent(
+                "customHeaders values must not contain control characters",
+            ));
+        }
+        let value = HeaderValue::from_str(text)
+            .map_err(|_| DriverError::permanent("invalid header value in customHeaders"))?;
+        merged.retain(|(existing, _)| *existing != name);
+        merged.push((name, value));
     }
     Ok(merged)
 }
@@ -271,6 +302,28 @@ impl CustomDriver {
             response_transform: config.response_transform.clone(),
             config: Some(config),
         }
+    }
+
+    /// Returns a deterministic version identifier for this driver's frozen transform rules.
+    #[must_use]
+    pub fn protocol_transform_version(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        if self.request_transform.is_none() && self.response_transform.is_none() {
+            return "custom:v1:default".to_owned();
+        }
+        let payload = json!({
+            "requestTransform": self.request_transform,
+            "responseTransform": self.response_transform,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let digest = Sha256::digest(&bytes);
+        let mut hex = String::with_capacity(16);
+        for byte in &digest[..8] {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        format!("custom:v1:{hex}")
     }
 
     fn result_with_transform(
@@ -327,6 +380,9 @@ impl MediaDriver for CustomDriver {
     }
     fn default_base_url(&self, _: Operation) -> &str {
         "http://127.0.0.1:18982"
+    }
+    fn protocol_transform_version(&self) -> Option<String> {
+        Some(CustomDriver::protocol_transform_version(self))
     }
 
     async fn submit(
@@ -420,11 +476,7 @@ impl MediaDriver for CustomDriver {
         if let Some(model) = &request.model {
             args["model"] = model.clone().into();
         }
-        if let Some(mapping) = tool_rules
-            .request_transform
-            .as_ref()
-            .or(self.request_transform.as_ref())
-        {
+        if let Some(mapping) = self.request_transform.as_ref() {
             args = mapping
                 .apply(&args)
                 .map_err(|e| DriverError::permanent(e.to_string()))?;
@@ -446,12 +498,7 @@ impl MediaDriver for CustomDriver {
                 &extra_headers,
             )
             .await?;
-        self.result_with_transform(
-            active_http,
-            &response,
-            None,
-            tool_rules.response_transform.as_ref(),
-        )
+        self.result_with_transform(active_http, &response, None, None)
     }
 
     async fn poll(

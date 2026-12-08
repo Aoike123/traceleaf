@@ -35,6 +35,11 @@ pub trait MediaDriver: Send + Sync {
         job: &RemoteJob,
     ) -> Result<MediaDriverResult, DriverError>;
 
+    /// Returns a version identifier for the driver's active protocol/transform mapping, if pinned.
+    fn protocol_transform_version(&self) -> Option<String> {
+        None
+    }
+
     async fn wait(
         &self,
         http: &HttpClient,
@@ -102,6 +107,10 @@ impl MediaDriver for BuiltinDriverRef {
         job: &RemoteJob,
     ) -> Result<MediaDriverResult, DriverError> {
         self.0.poll(http, job).await
+    }
+
+    fn protocol_transform_version(&self) -> Option<String> {
+        self.0.protocol_transform_version()
     }
 
     async fn wait(
@@ -281,4 +290,76 @@ pub fn driver_by_id(id: &str) -> Option<&'static dyn MediaDriver> {
 
 pub fn list_driver_descriptors() -> Vec<DriverDescriptor> {
     registry().descriptors()
+}
+
+/// Resolves the effective TTS output audio format for a speech request.
+///
+/// Considers explicit request `format`, driver-specific `providerOptions`/`options`
+/// overrides (`response_format`, `audio_setting.format`, `audio_params.format`, `format`),
+/// and each driver's default speech format. Returns `None` for non-speech operations.
+#[must_use]
+pub fn resolve_effective_audio_format(
+    request: &MediaDriverRequest,
+    driver: &dyn MediaDriver,
+) -> Option<String> {
+    if request.operation != Operation::Speech {
+        return None;
+    }
+    let driver_id = driver.descriptor().id.as_str();
+    let args = &request.args;
+    let explicit_arg = args
+        .get("format")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let opts = request.options(driver_id).ok();
+    let opt_str = |pointer: &str| -> Option<&str> {
+        opts.as_ref()?
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+
+    let resolved = match driver_id {
+        "openai-compatible" | "openrouter" => explicit_arg
+            .or_else(|| opt_str("/response_format"))
+            .or_else(|| opt_str("/format"))
+            .unwrap_or("mp3"),
+        "minimax" => opt_str("/audio_setting/format")
+            .or(explicit_arg)
+            .or_else(|| opt_str("/format"))
+            .unwrap_or("mp3"),
+        "ark" => {
+            let raw = explicit_arg
+                .or_else(|| opt_str("/format"))
+                .or_else(|| opt_str("/audio_params/format"))
+                .unwrap_or("mp3");
+            if raw.eq_ignore_ascii_case("wav")
+                && args
+                    .get("strictParameters")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+            {
+                "mp3"
+            } else {
+                raw
+            }
+        }
+        "dashscope" => explicit_arg.or_else(|| opt_str("/format")).unwrap_or("mp3"),
+        _ => explicit_arg
+            .or_else(|| opt_str("/response_format"))
+            .or_else(|| opt_str("/audio_setting/format"))
+            .or_else(|| opt_str("/audio_params/format"))
+            .or_else(|| opt_str("/format"))
+            .unwrap_or_else(|| {
+                driver
+                    .descriptor()
+                    .supported_audio_formats()
+                    .first()
+                    .copied()
+                    .unwrap_or("mp3")
+            }),
+    };
+    Some(resolved.to_ascii_lowercase())
 }

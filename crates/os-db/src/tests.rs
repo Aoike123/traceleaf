@@ -157,7 +157,7 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     let config = DbConfig::file(temp.0.join("db.sqlite"));
     let db = OsDb::open(&config)?;
     let applied = migrations(&db)?;
-    assert_eq!(applied.len(), 12);
+    assert_eq!(applied.len(), 13);
     assert_eq!(
         (applied[0].0, applied[0].1.as_str()),
         (1, "0001_schema.sql")
@@ -205,6 +205,10 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     assert_eq!(
         (applied[11].0, applied[11].1.as_str()),
         (12, "0012_lease_generation.sql")
+    );
+    assert_eq!(
+        (applied[12].0, applied[12].1.as_str()),
+        (13, "0013_media_dispatch_idempotency.sql")
     );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
     let fk_violations: Vec<(String, i64, String, i64)> = db.with_conn(|conn| {

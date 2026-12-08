@@ -729,7 +729,7 @@ pub struct DispatchIntentOptions {
 /// Type alias matching downstream media dispatch callers.
 pub type NewDispatchIntent = DispatchIntent;
 
-/// Lease, ambiguity-proof, and request-fingerprint metadata from migration `0008`.
+/// Lease, ambiguity-proof, and request-fingerprint metadata from migrations `0008` and `0013`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchLeaseMeta {
     #[serde(default)]
@@ -744,6 +744,10 @@ pub struct DispatchLeaseMeta {
     pub resolution_proof_json: Option<String>,
     #[serde(default)]
     pub request_fingerprint: Option<String>,
+    #[serde(default)]
+    pub active_request_key: Option<String>,
+    #[serde(default)]
+    pub protocol_transform_version: Option<String>,
 }
 
 /// Durable row stored in `job_dispatch_ledger`.
@@ -801,6 +805,18 @@ impl DispatchLedgerEntry {
     pub fn request_fingerprint(&self) -> Option<&str> {
         self.lease_meta.request_fingerprint.as_deref()
     }
+
+    /// Returns the active logical request key guarding exclusive in-flight dispatch, if held.
+    #[must_use]
+    pub fn active_request_key(&self) -> Option<&str> {
+        self.lease_meta.active_request_key.as_deref()
+    }
+
+    /// Returns the persisted protocol transform version associated with this dispatch, if any.
+    #[must_use]
+    pub fn protocol_transform_version(&self) -> Option<&str> {
+        self.lease_meta.protocol_transform_version.as_deref()
+    }
 }
 
 /// Precedence decision returned when probing all `#rN` dispatch slots under a base request key.
@@ -826,15 +842,56 @@ pub enum DispatchSlotDecision {
     },
 }
 
+/// Atomic slot-claim and intent-persistence decision returned by
+/// [`ManagedPoolRouter::claim_dispatch_slot_and_intent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchClaimDecision {
+    Claimed {
+        entry: DispatchLedgerEntry,
+        attempt_index: usize,
+    },
+    Resume {
+        entry: DispatchLedgerEntry,
+    },
+    Replay {
+        entry: DispatchLedgerEntry,
+    },
+    InProgress {
+        job_id: String,
+        lease_expires_at_ms: i64,
+    },
+    FrozenAmbiguous {
+        job_id: String,
+        reason: String,
+    },
+    ConcurrentTakeover {
+        job_id: String,
+    },
+}
+
+/// Atomic poll/publish lease claim decision returned by
+/// [`ManagedPoolRouter::claim_resume_poll_lease`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResumePollLeaseDecision {
+    Claimed {
+        entry: DispatchLedgerEntry,
+    },
+    InProgress {
+        job_id: String,
+        lease_expires_at_ms: i64,
+    },
+    NotResumable(String),
+}
+
 /// Drop automatically returns the concurrency semaphore permit and zeroes out the secret.
 pub struct PoolLease {
-    pub endpoint: PoolEndpoint,
-    pub secret: Option<Zeroizing<String>>,
-    pub permit: OwnedSemaphorePermit,
-    pub generation: u64,
-    pub attempt_id: u64,
-    pub credential_digest: String,
-    pub origin: Option<String>,
+    pub(crate) endpoint: PoolEndpoint,
+    pub(crate) secret: Option<Zeroizing<String>>,
+    pub(crate) permit: OwnedSemaphorePermit,
+    pub(crate) generation: u64,
+    pub(crate) attempt_id: u64,
+    pub(crate) credential_digest: String,
+    pub(crate) origin: Option<String>,
 }
 
 impl PoolLease {
@@ -962,6 +1019,12 @@ impl PoolLease {
     pub fn attempt_id(&self) -> u64 {
         self.attempt_id
     }
+
+    /// Returns the number of concurrency semaphore permits held by this lease.
+    #[must_use]
+    pub fn permit_count(&self) -> usize {
+        self.permit.num_permits()
+    }
 }
 
 /// Decision returned when reporting an [`EndpointOutcome`] to a router.
@@ -1008,50 +1071,9 @@ pub(crate) fn canonical_endpoint_origin(kind: &EndpointKind) -> Option<String> {
         }
         EndpointKind::CliOAuth { .. } => None,
     }?;
-    let trimmed = raw.trim();
-    let (scheme_raw, rest) = trimmed.split_once("://")?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let (ipv6, tail) = after_open.split_once(']')?;
-        let port = tail.strip_prefix(':').filter(|p| !p.is_empty());
-        let is_default = matches!(
-            (scheme.as_str(), port),
-            ("http", Some("80")) | ("https", Some("443"))
-        );
-        let host_lower = ipv6.to_ascii_lowercase();
-        if let Some(p) = port.filter(|_| !is_default) {
-            Some(format!("{scheme}://[{host_lower}]:{p}"))
-        } else {
-            Some(format!("{scheme}://[{host_lower}]"))
-        }
-    } else {
-        let (host, port) = match authority.split_once(':') {
-            Some((h, p)) if !p.is_empty() => (h, Some(p)),
-            Some((h, _)) => (h, None),
-            None => (authority, None),
-        };
-        if host.is_empty() {
-            return None;
-        }
-        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-        let is_default = matches!(
-            (scheme.as_str(), port),
-            ("http", Some("80")) | ("https", Some("443"))
-        );
-        if let Some(p) = port.filter(|_| !is_default) {
-            Some(format!("{scheme}://{host_lower}:{p}"))
-        } else {
-            Some(format!("{scheme}://{host_lower}"))
-        }
-    }
+    os_core::net::parse_outbound_url(raw)
+        .ok()
+        .map(|parsed| parsed.canonical_origin_url())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

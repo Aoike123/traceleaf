@@ -127,14 +127,15 @@ impl ValidatedTarget {
     }
 }
 
-/// Canonicalizes a host string by stripping optional IPv6 brackets, trimming
-/// trailing DNS root dots, rejecting empty labels, and lowercasing ASCII.
+/// Canonicalizes a host string via [`url::Host::parse`] (IDNA Punycode ASCII),
+/// stripping an optional trailing DNS root dot, rejecting empty labels, and
+/// formatting IPv4/IPv6 literals canonically without brackets.
 ///
 /// # Errors
 ///
 /// Returns [`OsError::InvalidArgument`] if the host is empty, contains invalid
-/// whitespace/control/authority characters, or has an invalid IPv6 literal or
-/// empty DNS label.
+/// whitespace/control/authority characters, fails IDNA/URL host parsing, or has
+/// an invalid IPv6 literal or empty DNS label.
 pub fn canonicalize_hostname(raw_host: &str) -> Result<String, OsError> {
     let trimmed = raw_host.trim();
     if trimmed.is_empty() {
@@ -174,18 +175,27 @@ pub fn canonicalize_hostname(raw_host: &str) -> Result<String, OsError> {
             "outbound host has invalid bracket or colon syntax".into(),
         ));
     }
-    let stripped = trimmed.trim_end_matches('.');
-    if stripped.is_empty() {
-        return Err(OsError::InvalidArgument(
-            "outbound URL has an empty host".into(),
-        ));
+    let parsed_host = url::Host::parse(trimmed).map_err(|_| {
+        OsError::InvalidArgument(format!("outbound URL has an invalid host `{trimmed}`"))
+    })?;
+    match parsed_host {
+        url::Host::Domain(domain) => {
+            let stripped = domain.strip_suffix('.').unwrap_or(&domain);
+            if stripped.is_empty() {
+                return Err(OsError::InvalidArgument(
+                    "outbound URL has an empty host".into(),
+                ));
+            }
+            if stripped.split('.').any(str::is_empty) {
+                return Err(OsError::InvalidArgument(
+                    "outbound URL host contains an empty DNS label".into(),
+                ));
+            }
+            Ok(stripped.to_ascii_lowercase())
+        }
+        url::Host::Ipv4(v4) => Ok(v4.to_string()),
+        url::Host::Ipv6(v6) => Ok(v6.to_string()),
     }
-    if stripped.split('.').any(str::is_empty) {
-        return Err(OsError::InvalidArgument(
-            "outbound URL host contains an empty DNS label".into(),
-        ));
-    }
-    Ok(stripped.to_ascii_lowercase())
 }
 
 /// Parses an outbound HTTP/HTTPS URL without userinfo or control characters.
@@ -523,5 +533,40 @@ mod tests {
 
         assert!(parse_outbound_url("https://./v1").is_err());
         assert!(parse_outbound_url("https://foo..bar/v1").is_err());
+        assert!(parse_outbound_url("https://example.com../v1").is_err());
+    }
+
+    #[test]
+    fn idn_punycode_canonicalization_matches_across_url_origin_and_pin() {
+        let jp_unicode = parse_outbound_url("https://例え.jp/v1/jobs").unwrap();
+        let jp_punycode = parse_outbound_url("https://XN--R8JZ45G.JP.:443/v1/status").unwrap();
+        assert_eq!(jp_unicode.host, "xn--r8jz45g.jp");
+        assert_eq!(jp_punycode.host, "xn--r8jz45g.jp");
+        assert!(jp_unicode.same_origin(&jp_punycode));
+        assert_eq!(jp_unicode.canonical_origin_url(), "https://xn--r8jz45g.jp");
+
+        let de_unicode = parse_outbound_url("https://München.de.:8443/api").unwrap();
+        let de_punycode = parse_outbound_url("https://xn--mnchen-3ya.de:8443/other").unwrap();
+        assert_eq!(de_unicode.host, "xn--mnchen-3ya.de");
+        assert!(de_unicode.same_origin(&de_punycode));
+        assert_eq!(
+            de_unicode.canonical_origin_url(),
+            "https://xn--mnchen-3ya.de:8443"
+        );
+
+        let target = ValidatedTarget {
+            host: jp_unicode.host.clone(),
+            port: jp_unicode.port,
+            addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                443,
+            )],
+        };
+        assert!(target.matches_hostname("例え.jp"));
+        assert!(target.matches_hostname("例え.jp."));
+        assert!(target.matches_hostname("XN--R8JZ45G.JP."));
+        assert!(target.pin_addrs_for_host("例え.jp.").is_some());
+        assert!(target.pin_addrs_for_host("xn--r8jz45g.jp").is_some());
+        assert!(target.pin_addrs_for_host("münchen.de").is_none());
     }
 }

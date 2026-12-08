@@ -2816,6 +2816,20 @@ async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_w
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    struct CleanupGuard {
+        server_task: tokio::task::JoinHandle<()>,
+        root: PathBuf,
+        db_path: PathBuf,
+    }
+
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            self.server_task.abort();
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_file(&self.db_path);
+        }
+    }
+
     let db_path = scratch().with_extension("db");
     let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
     let db = telemetry.db().clone();
@@ -2859,6 +2873,14 @@ async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_w
         }
     });
 
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let _guard = CleanupGuard {
+        server_task,
+        root: root.clone(),
+        db_path: db_path.clone(),
+    };
+
     let router = Arc::new(
         os_pool::ManagedPoolRouter::with_db(
             vec![os_pool::PoolEndpoint {
@@ -2889,8 +2911,6 @@ async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_w
             }),
     );
 
-    let root = scratch();
-    fs::create_dir_all(&root).unwrap();
     let mut session = ctx();
     session.root_path = root.clone();
 
@@ -2904,7 +2924,7 @@ async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_w
     let bridge1 = bridge.clone();
     let session1 = session.clone();
     let args1 = args.clone();
-    let first_task = tokio::spawn(async move {
+    let mut first_task = tokio::spawn(async move {
         bridge1
             .call_tool(
                 &session1,
@@ -2915,22 +2935,33 @@ async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_w
                 },
             )
             .await
-            .unwrap()
     });
 
-    post_entered.notified().await;
+    let entered_fut = post_entered.notified();
+    tokio::pin!(entered_fut);
+    tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(5), &mut entered_fut) => {
+            res.expect("timed out waiting for first task to reach upstream POST");
+        }
+        early = &mut first_task => {
+            panic!("first task exited before reaching upstream POST: {early:?}");
+        }
+    }
 
-    let second = bridge
-        .call_tool(
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        bridge.call_tool(
             &session,
             ToolCall {
                 call_id: "barrier-2".into(),
                 name: "vw_generate_image".into(),
                 arguments: args.clone(),
             },
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("second call timed out")
+    .unwrap();
     assert!(!second.ok, "in-flight duplicate must reject cleanly");
     assert_eq!(post_count.load(Ordering::SeqCst), 1);
     assert!(
@@ -2939,28 +2970,31 @@ async fn media_dispatch_concurrent_duplicate_submit_barrier_issues_single_post_w
     );
 
     post_release.notify_one();
-    let first = first_task.await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), first_task)
+        .await
+        .expect("first task timed out after POST release")
+        .expect("first task panicked")
+        .unwrap();
     assert!(first.ok, "{:?}", first.content);
     assert_eq!(post_count.load(Ordering::SeqCst), 1);
 
-    let replay = bridge
-        .call_tool(
+    let replay = tokio::time::timeout(
+        Duration::from_secs(5),
+        bridge.call_tool(
             &session,
             ToolCall {
                 call_id: "barrier-3".into(),
                 name: "vw_generate_image".into(),
                 arguments: args,
             },
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("replay call timed out")
+    .unwrap();
     assert!(replay.ok, "{:?}", replay.content);
     assert_eq!(replay.content[0]["replayed"], json!(true));
     assert_eq!(post_count.load(Ordering::SeqCst), 1);
-
-    server_task.abort();
-    fs::remove_dir_all(&root).unwrap();
-    let _ = fs::remove_file(&db_path);
 }
 
 #[tokio::test]
@@ -3327,6 +3361,1004 @@ async fn voice_synthesis_validates_capabilities_pre_http_and_versions_audio_on_r
         serde_json::from_str(&fs::read_to_string(root.join("narration.voice.json")).unwrap())
             .unwrap();
     assert_eq!(updated["sentences"][0]["audio"]["file"], json!(rel2));
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn media_dispatch_concurrent_prefail_retry_handoff_emits_at_most_one_post() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct CleanupGuard {
+        server_task: tokio::task::JoinHandle<()>,
+        root: PathBuf,
+        db_path: PathBuf,
+    }
+
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            self.server_task.abort();
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_file(&self.db_path);
+        }
+    }
+
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    // Ephemeral closed port for ep-1 so connect fails pre-write (Retryable) deterministically.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let dead_base_url = format!("http://{closed_addr}/v1");
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let post_entered = Arc::new(tokio::sync::Notify::new());
+    let post_release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_addr = listener.local_addr().unwrap();
+    let live_base_url = format!("http://{live_addr}/v1");
+
+    let post_count_srv = post_count.clone();
+    let post_entered_srv = post_entered.clone();
+    let post_release_srv = post_release.clone();
+    let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+    let png_b64 = studio_video_drivers::base64_util::encode(&png);
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let post_count_req = post_count_srv.clone();
+            let post_entered_req = post_entered_srv.clone();
+            let post_release_req = post_release_srv.clone();
+            let b64 = png_b64.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                post_count_req.fetch_add(1, Ordering::SeqCst);
+                post_entered_req.notify_one();
+                post_release_req.notified().await;
+                let body = serde_json::to_vec(&json!({
+                    "data": [{ "b64_json": b64 }]
+                }))
+                .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let _guard = CleanupGuard {
+        server_task,
+        root: root.clone(),
+        db_path: db_path.clone(),
+    };
+
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![
+                os_pool::PoolEndpoint {
+                    id: "ep-1-dead".into(),
+                    pool_id: "pool_handoff".into(),
+                    endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                        driver_id: "openai-compatible".into(),
+                        base_url: Some(dead_base_url),
+                    },
+                    credential_ref: "cred-1".into(),
+                    models: vec!["gpt-image-1".into()],
+                    weight: 200,
+                    max_concurrency: 4,
+                    enabled: true,
+                },
+                os_pool::PoolEndpoint {
+                    id: "ep-2-live".into(),
+                    pool_id: "pool_handoff".into(),
+                    endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                        driver_id: "openai-compatible".into(),
+                        base_url: Some(live_base_url),
+                    },
+                    credential_ref: "cred-2".into(),
+                    models: vec!["gpt-image-1".into()],
+                    weight: 100,
+                    max_concurrency: 4,
+                    enabled: true,
+                },
+            ],
+            db,
+        )
+        .unwrap(),
+    );
+
+    let bridge = Arc::new(
+        VideoStudioBridge::new(config(1))
+            .with_pool_router(router.clone())
+            .with_telemetry_store(telemetry)
+            .with_http_config(studio_video_drivers::HttpConfig {
+                allow_local_test_endpoint: true,
+                ..Default::default()
+            }),
+    );
+
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let args = json!({
+        "prompt": "handoff race test",
+        "output_rel_path": "assets/handoff.png",
+        "model": "gpt-image-1",
+        "idempotency_key": "idem-handoff-race"
+    });
+
+    // Race two concurrent calls with Barrier while ep-1 fails pre-send and ep-2 holds at POST.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = barrier.clone();
+    let bridge1 = bridge.clone();
+    let s1 = session.clone();
+    let a1 = args.clone();
+    let t1 = tokio::spawn(async move {
+        b1.wait().await;
+        bridge1
+            .call_tool(
+                &s1,
+                ToolCall {
+                    call_id: "handoff-1".into(),
+                    name: "vw_generate_image".into(),
+                    arguments: a1,
+                },
+            )
+            .await
+            .unwrap()
+    });
+
+    let b2 = barrier.clone();
+    let bridge2 = bridge.clone();
+    let s2 = session.clone();
+    let a2 = args.clone();
+    let t2 = tokio::spawn(async move {
+        b2.wait().await;
+        bridge2
+            .call_tool(
+                &s2,
+                ToolCall {
+                    call_id: "handoff-2".into(),
+                    name: "vw_generate_image".into(),
+                    arguments: a2,
+                },
+            )
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), post_entered.notified())
+        .await
+        .expect("one contender must reach ep-2 POST");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        1,
+        "concurrent retry loop must never emit two paid POSTs across #r1 -> #r2 handoff"
+    );
+
+    post_release.notify_one();
+    let r1 = tokio::time::timeout(Duration::from_secs(5), t1)
+        .await
+        .expect("task 1 timed out")
+        .unwrap();
+    let r2 = tokio::time::timeout(Duration::from_secs(5), t2)
+        .await
+        .expect("task 2 timed out")
+        .unwrap();
+
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert!(
+        r1.ok ^ r2.ok
+            || (r1.ok
+                && r2.ok
+                && (r1.content[0]["replayed"] == json!(true)
+                    || r2.content[0]["replayed"] == json!(true))),
+        "at most one call executes paid POST while the other rejects or replays: r1={:?}, r2={:?}",
+        r1.content,
+        r2.content
+    );
+}
+
+#[tokio::test]
+async fn media_dispatch_resume_enforces_fingerprint_target_path_and_exclusive_poll_lease() {
+    use std::sync::atomic::AtomicUsize;
+
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let fail_first_get = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let poll_entered = Arc::new(tokio::sync::Notify::new());
+    let poll_release = Arc::new(tokio::sync::Notify::new());
+
+    let post_count_srv = post_count.clone();
+    let get_count_srv = get_count.clone();
+    let fail_first_get_srv = fail_first_get.clone();
+    let poll_entered_srv = poll_entered.clone();
+    let poll_release_srv = poll_release.clone();
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_srv = base_holder.clone();
+    let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+    let mp4_srv = mp4.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let server_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let post_count_req = post_count_srv.clone();
+            let get_count_req = get_count_srv.clone();
+            let fail_get_req = fail_first_get_srv.clone();
+            let poll_entered_req = poll_entered_srv.clone();
+            let poll_release_req = poll_release_srv.clone();
+            let base_req = base_holder_srv.clone();
+            let mp4_req = mp4_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let (status, ct, body) = if method == "POST" && path.ends_with("/videos") {
+                    post_count_req.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        "application/json",
+                        serde_json::to_vec(
+                            &json!({ "id": "vid_exclusivity_1", "status": "queued" }),
+                        )
+                        .unwrap(),
+                    )
+                } else if method == "GET" && path.ends_with("/videos/vid_exclusivity_1") {
+                    get_count_req.fetch_add(1, Ordering::SeqCst);
+                    if fail_get_req.swap(false, Ordering::SeqCst) {
+                        (500, "text/plain", b"poll timeout".to_vec())
+                    } else {
+                        poll_entered_req.notify_one();
+                        poll_release_req.notified().await;
+                        let base = base_req.lock().unwrap().clone();
+                        (
+                            200,
+                            "application/json",
+                            serde_json::to_vec(&json!({
+                                "id": "vid_exclusivity_1",
+                                "status": "completed",
+                                "url": format!("{base}/assets/exclusivity.mp4")
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else if method == "GET" && path.ends_with("/assets/exclusivity.mp4") {
+                    (200, "video/mp4", mp4_req)
+                } else {
+                    (404, "text/plain", b"not found".to_vec())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-vid-ex".into(),
+                pool_id: "pool_vid_ex".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "openai-compatible".into(),
+                    base_url: Some(base_url.clone()),
+                },
+                credential_ref: "cred-vid-ex".into(),
+                models: vec!["sora-2".into()],
+                weight: 100,
+                max_concurrency: 4,
+                enabled: true,
+            }],
+            db,
+        )
+        .unwrap(),
+    );
+
+    let bridge = Arc::new(
+        VideoStudioBridge::new(config(1))
+            .with_pool_router(router.clone())
+            .with_telemetry_store(telemetry)
+            .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+                expected_prefix: base_url,
+            }))
+            .with_http_config(studio_video_drivers::HttpConfig {
+                allow_local_test_endpoint: true,
+                poll_interval: Duration::from_millis(5),
+                ..Default::default()
+            }),
+    );
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let original_args = json!({
+        "prompt": "exclusive resume test",
+        "output_rel_path": "clips/original.mp4",
+        "model": "sora-2",
+        "idempotency_key": "idem-resume-exclusive"
+    });
+    let initial = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "ex-init".into(),
+                name: "vw_generate_video".into(),
+                arguments: original_args.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!initial.ok);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert!(router.resolve_ambiguous(&alerts[0].job_id));
+
+    // Part A: Resume with a DIFFERENT output_rel_path must be rejected before polling/writing.
+    let hijacked_args = json!({
+        "prompt": "exclusive resume test",
+        "output_rel_path": "clips/other_target.mp4",
+        "model": "sora-2",
+        "idempotency_key": "idem-resume-exclusive"
+    });
+    let hijacked = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "ex-hijack".into(),
+                name: "vw_generate_video".into(),
+                arguments: hijacked_args,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!hijacked.ok, "Resume with mismatched target must fail");
+    assert!(!root.join("clips/other_target.mp4").exists());
+    assert_eq!(get_count.load(Ordering::SeqCst), 1);
+
+    // Part B: Two concurrent resumers race; only exclusive poll lease owner polls & commits.
+    let b_res1 = bridge.clone();
+    let s_res1 = session.clone();
+    let a_res1 = original_args.clone();
+    let mut resumer1 = tokio::spawn(async move {
+        b_res1
+            .call_tool(
+                &s_res1,
+                ToolCall {
+                    call_id: "ex-res-1".into(),
+                    name: "vw_generate_video".into(),
+                    arguments: a_res1,
+                },
+            )
+            .await
+    });
+
+    let entered_fut = poll_entered.notified();
+    tokio::pin!(entered_fut);
+    tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(5), &mut entered_fut) => {
+            res.expect("resumer1 must reach GET poll");
+        }
+        early = &mut resumer1 => {
+            panic!("resumer1 exited before GET poll: {early:?}");
+        }
+    }
+
+    let resumer2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        bridge.call_tool(
+            &session,
+            ToolCall {
+                call_id: "ex-res-2".into(),
+                name: "vw_generate_video".into(),
+                arguments: original_args,
+            },
+        ),
+    )
+    .await
+    .expect("resumer2 timed out")
+    .unwrap();
+    assert!(
+        !resumer2.ok,
+        "concurrent second resumer must be blocked while poll lease is active: {:?}",
+        resumer2.content
+    );
+    assert_eq!(get_count.load(Ordering::SeqCst), 2);
+
+    poll_release.notify_one();
+    let res1 = tokio::time::timeout(Duration::from_secs(5), resumer1)
+        .await
+        .expect("resumer1 timed out")
+        .unwrap()
+        .unwrap();
+    assert!(res1.ok, "{:?}", res1.content);
+    assert_eq!(fs::read(root.join("clips/original.mp4")).unwrap(), mp4);
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn media_dispatch_slow_post_renews_submit_lease_and_preserves_late_remote_job_id() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let post_entered = Arc::new(tokio::sync::Notify::new());
+    let post_release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let post_count_srv = post_count.clone();
+    let post_entered_srv = post_entered.clone();
+    let post_release_srv = post_release.clone();
+    let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 5, 6, 7, 8];
+    let png_b64 = studio_video_drivers::base64_util::encode(&png);
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let n = post_count_srv.fetch_add(1, Ordering::SeqCst);
+            let entered = post_entered_srv.clone();
+            let release = post_release_srv.clone();
+            let b64 = png_b64.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                entered.notify_one();
+                if n == 0 {
+                    // Slow synchronous response > short lease TTL (120ms).
+                    tokio::time::sleep(Duration::from_millis(380)).await;
+                    let body =
+                        serde_json::to_vec(&json!({ "data": [{ "b64_json": b64 }] })).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                } else {
+                    // Wait until test expires the lease, then deliver late async remote_job_id.
+                    release.notified().await;
+                    let body = serde_json::to_vec(&json!({
+                        "id": "late_remote_99",
+                        "status": "queued"
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                }
+            });
+        }
+    });
+
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-slow".into(),
+                pool_id: "pool_slow".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "openai-compatible".into(),
+                    base_url: Some(base_url),
+                },
+                credential_ref: "cred-slow".into(),
+                models: vec!["gpt-image-1".into(), "sora-2".into()],
+                weight: 100,
+                max_concurrency: 4,
+                enabled: true,
+            }],
+            db,
+        )
+        .unwrap(),
+    );
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    let media_ctx = crate::media_gen::MediaGenContext {
+        pool_router: Some(router.clone()),
+        telemetry: Some(telemetry.clone()),
+        http_config: studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        },
+        submit_lease_ttl_override_ms: Some(120),
+        ..Default::default()
+    };
+
+    // Part A: Slow POST (380ms) outlives initial 120ms lease TTL via active heartbeat renewal.
+    let mctx_a = media_ctx.clone();
+    let s_a = session.clone();
+    let slow_task = tokio::spawn(async move {
+        crate::media_gen::execute_media_tool(
+            &s_a,
+            &ToolCall {
+                call_id: "slow-a".into(),
+                name: "vw_generate_image".into(),
+                arguments: json!({
+                    "prompt": "slow post heartbeat",
+                    "output_rel_path": "assets/slow.png",
+                    "model": "gpt-image-1",
+                    "idempotency_key": "idem-slow-a"
+                }),
+            },
+            &mctx_a,
+        )
+        .await
+    });
+
+    post_entered.notified().await;
+    // Wait past the initial 120ms lease TTL; heartbeat keeps lease alive so probe sees InProgress!
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let probe_err = crate::media_gen::execute_media_tool(
+        &session,
+        &ToolCall {
+            call_id: "slow-a-probe".into(),
+            name: "vw_generate_image".into(),
+            arguments: json!({
+                "prompt": "slow post heartbeat",
+                "output_rel_path": "assets/slow.png",
+                "model": "gpt-image-1",
+                "idempotency_key": "idem-slow-a"
+            }),
+        },
+        &media_ctx,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        probe_err.to_string().contains("already submitting"),
+        "heartbeat must keep lease active without premature ambiguity: {probe_err}"
+    );
+    assert!(router.ambiguous_alerts().unwrap().is_empty());
+
+    let slow_ok = slow_task.await.unwrap().unwrap();
+    assert!(slow_ok.ok, "{:?}", slow_ok.content);
+
+    // Part B: If lease WAS expired before late upstream confirmation arrives, remote_job_id is
+    // still preserved in job_dispatch_ledger for reconciliation.
+    let mctx_b = media_ctx.clone();
+    let s_b = session.clone();
+    let late_task = tokio::spawn(async move {
+        crate::media_gen::execute_media_tool(
+            &s_b,
+            &ToolCall {
+                call_id: "late-b".into(),
+                name: "vw_generate_video".into(),
+                arguments: json!({
+                    "prompt": "late remote id test",
+                    "output_rel_path": "clips/late.mp4",
+                    "model": "sora-2",
+                    "idempotency_key": "idem-late-b"
+                }),
+            },
+            &mctx_b,
+        )
+        .await
+    });
+
+    post_entered.notified().await;
+    let entry_b = router
+        .lookup_dispatch_by_request_key(&format!(
+            "idem:{}:{}:{}:generate_video:{}",
+            session.workspace_id,
+            session.studio_id,
+            session.thread_id,
+            studio_video::tools::hash::sha256_hex(b"idem-late-b")
+        ))
+        .unwrap()
+        .expect("late-b ledger row must exist while submitting");
+    assert!(
+        router
+            .expire_submitting_dispatch_lease(
+                &entry_b.job_id,
+                entry_b.dispatch_epoch,
+                entry_b.owner_lease_id(),
+                entry_b.lease_expires_at_ms().unwrap() + 1000,
+            )
+            .unwrap()
+    );
+    post_release.notify_one();
+    let late_err = late_task.await.unwrap().unwrap_err();
+    assert!(late_err.to_string().contains("ambiguous"));
+
+    let persisted = router
+        .lookup_dispatch_by_job_id(&entry_b.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.status, "ambiguous");
+    assert_eq!(
+        persisted.remote_job_id.as_deref(),
+        Some("late_remote_99"),
+        "late upstream remote_job_id must be preserved for reconciliation"
+    );
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn media_dispatch_custom_driver_freezes_transforms_and_records_transform_version() {
+    use std::collections::BTreeMap;
+    use studio_video_drivers::drivers::custom::{CustomDriver, CustomDriverConfig};
+    use studio_video_drivers::transform::Transform;
+
+    let db_path = scratch().with_extension("db");
+    let telemetry = Arc::new(os_telemetry::SqliteTelemetryStore::open(&db_path).unwrap());
+    let db = telemetry.db().clone();
+
+    let mut host_headers = serde_json::Map::new();
+    host_headers.insert("x-tenant-id".into(), json!("host-tenant-pinned"));
+    let mut resp_fields = BTreeMap::new();
+    resp_fields.insert("job_id".into(), Transform::Pointer("/gw_id".into()));
+    resp_fields.insert("state".into(), Transform::Pointer("/gw_state".into()));
+    resp_fields.insert("artifacts".into(), Transform::Pointer("/gw_out".into()));
+
+    let custom = Arc::new(CustomDriver::from_config(CustomDriverConfig {
+        custom_headers: host_headers,
+        response_transform: Some(Transform::Fields(resp_fields)),
+        allow_no_key: true,
+        ..Default::default()
+    }));
+    let expected_version = custom.protocol_transform_version();
+
+    let mut reg = studio_video_drivers::MediaDriverRegistry::new();
+    reg.try_register(custom).unwrap();
+
+    let post_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let get_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_count_srv = post_count.clone();
+    let get_count_srv = get_count.clone();
+    let seen_tenant_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_tenant_srv = seen_tenant_headers.clone();
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let base_holder_srv = base_holder.clone();
+    let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+    let mp4_srv = mp4.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    *base_holder.lock().unwrap() = base_url.clone();
+
+    let server_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let post_req = post_count_srv.clone();
+            let get_req = get_count_srv.clone();
+            let tenants_req = seen_tenant_srv.clone();
+            let base_req = base_holder_srv.clone();
+            let mp4_req = mp4_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                for line in head.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("x-tenant-id")
+                    {
+                        tenants_req.lock().unwrap().push(v.trim().to_owned());
+                    }
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (status, body) = if method == "POST" && path == "/v1/media/jobs" {
+                    post_req.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "gw_id": "gw-custom-7",
+                            "gw_state": "queued",
+                            "gw_out": []
+                        }))
+                        .unwrap(),
+                    )
+                } else if method == "GET" && path.starts_with("/v1/media/jobs/gw-custom-7") {
+                    let g = get_req.fetch_add(1, Ordering::SeqCst);
+                    if g == 0 {
+                        (500, b"{\"error\":\"transient poll failure\"}".to_vec())
+                    } else {
+                        let base = base_req.lock().unwrap().clone();
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "gw_id": "gw-custom-7",
+                                "gw_state": "succeeded",
+                                "gw_out": [{
+                                    "kind": "video",
+                                    "mime_type": "video/mp4",
+                                    "url": format!("{base}/assets/custom.mp4")
+                                }]
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                } else if method == "GET" && path == "/assets/custom.mp4" {
+                    (200, mp4_req)
+                } else {
+                    (404, b"not found".to_vec())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let router = Arc::new(
+        os_pool::ManagedPoolRouter::with_db(
+            vec![os_pool::PoolEndpoint {
+                id: "ep-custom-frozen".into(),
+                pool_id: "pool_custom_frozen".into(),
+                endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                    driver_id: "custom".into(),
+                    base_url: Some(base_url.clone()),
+                },
+                credential_ref: "cred-custom".into(),
+                models: vec!["gw-v1".into()],
+                weight: 100,
+                max_concurrency: 2,
+                enabled: true,
+            }],
+            db,
+        )
+        .unwrap(),
+    );
+
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_driver_registry(Arc::new(reg))
+        .with_pool_router(router.clone())
+        .with_telemetry_store(telemetry)
+        .with_asset_downloader(Arc::new(LocalTestAssetDownloader {
+            expected_prefix: base_url,
+        }))
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    // Request-level override of responseTransform or host tenant header fails before HTTP.
+    for bad_opt in [
+        json!({ "responseTransform": { "pointer": "/bad" } }),
+        json!({ "customHeaders": { "X-Tenant-Id": "evil" } }),
+    ] {
+        let rej = bridge
+            .call_tool(
+                &session,
+                ToolCall {
+                    call_id: "c-bad".into(),
+                    name: "vw_generate_video".into(),
+                    arguments: json!({
+                        "prompt": "frozen custom",
+                        "output_rel_path": "clips/custom.mp4",
+                        "driver_id": "custom",
+                        "provider_options": bad_opt
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!rej.ok);
+    }
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    // Valid call: POST succeeds with frozen transform, first GET fails -> ambiguous, resolved -> Resume GET uses same transform.
+    let valid_args = json!({
+        "prompt": "frozen custom",
+        "output_rel_path": "clips/custom.mp4",
+        "driver_id": "custom",
+        "idempotency_key": "idem-custom-frozen"
+    });
+    let first = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "c-1".into(),
+                name: "vw_generate_video".into(),
+                arguments: valid_args.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!first.ok, "unexpected ok: {:?}", first.content);
+    let alerts = router.ambiguous_alerts().unwrap();
+    assert_eq!(alerts.len(), 1, "first={:?}", first.content);
+    let persisted_entry = router
+        .lookup_dispatch_by_job_id(&alerts[0].job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted_entry.protocol_transform_version(),
+        Some(expected_version.as_str())
+    );
+    assert!(router.resolve_ambiguous(&alerts[0].job_id));
+
+    let resumed = bridge
+        .call_tool(
+            &session,
+            ToolCall {
+                call_id: "c-2".into(),
+                name: "vw_generate_video".into(),
+                arguments: valid_args,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resumed.ok, "{:?}", resumed.content);
+    assert_eq!(fs::read(root.join("clips/custom.mp4")).unwrap(), mp4);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert_eq!(get_count.load(Ordering::SeqCst), 2);
+    let tenants = seen_tenant_headers.lock().unwrap().clone();
+    assert_eq!(tenants.len(), 3);
+    assert!(tenants.iter().all(|h| h == "host-tenant-pinned"));
+
+    server_task.abort();
+    fs::remove_dir_all(&root).unwrap();
+    let _ = fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn voice_synthesis_rejects_unsupported_format_direct_and_via_provider_options_before_http() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_count_srv = hit_count.clone();
+    let (base_url, server_task) = spawn_http_double(move |_method, _path| {
+        hit_count_srv.fetch_add(1, Ordering::SeqCst);
+        (200, "audio/wav", minimal_pcm_wav(16_000, 4000))
+    })
+    .await;
+
+    let router = Arc::new(os_pool::ManagedPoolRouter::new(vec![
+        os_pool::PoolEndpoint {
+            id: "ep-tts-fmt".into(),
+            pool_id: "pool_tts_fmt".into(),
+            endpoint_kind: os_pool::EndpointKind::MediaDriver {
+                driver_id: "openai-compatible".into(),
+                base_url: Some(base_url),
+            },
+            credential_ref: "cred-tts-fmt".into(),
+            models: vec!["gpt-4o-mini-tts".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+    ]));
+
+    let resolver = Arc::new(MockVoiceResolver {
+        sample: VoiceAssetSample {
+            mime: "audio/wav".into(),
+            data: minimal_pcm_wav(16_000, 1_600),
+            transcript: Some("ref".into()),
+            preset_id: None,
+        },
+    });
+    let bridge = VideoStudioBridge::new(config(1))
+        .with_pool_router(router)
+        .with_telemetry_store(Arc::new(MockTelemetryStore::default()))
+        .with_voice_resolver(resolver)
+        .with_http_config(studio_video_drivers::HttpConfig {
+            allow_local_test_endpoint: true,
+            ..Default::default()
+        });
+
+    let root = scratch();
+    fs::create_dir_all(&root).unwrap();
+    let timbre = format!("m_{}", "b".repeat(32));
+    fs::write(
+        root.join("narration.voice.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "title": "Narration",
+            "voice": timbre,
+            "sentences": [
+                { "id": "s1", "text": "Hello world.", "state": "empty" }
+            ],
+            "audio": Value::Null,
+            "updatedAt": "2026-12-07T00:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut session = ctx();
+    session.root_path = root.clone();
+
+    // Direct `flac` and `provider_options` `response_format: flac` must BOTH fail with 0 HTTP POSTs.
+    for (call_id, args) in [
+        (
+            "tts-flac-direct",
+            json!({
+                "path": "narration.voice.json",
+                "sentence_id": "s1",
+                "text": "Hello world.",
+                "format": "flac"
+            }),
+        ),
+        (
+            "tts-flac-provider-opts",
+            json!({
+                "path": "narration.voice.json",
+                "sentence_id": "s1",
+                "text": "Hello world.",
+                "provider_options": { "response_format": "flac" }
+            }),
+        ),
+    ] {
+        let res = bridge
+            .call_tool(
+                &session,
+                ToolCall {
+                    call_id: call_id.into(),
+                    name: "vw_synthesize_voice".into(),
+                    arguments: args,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !res.ok,
+            "{call_id} must fail before billing: {:?}",
+            res.content
+        );
+    }
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        0,
+        "unsupported TTS formats must send 0 HTTP POSTs"
+    );
 
     server_task.abort();
     fs::remove_dir_all(&root).unwrap();
