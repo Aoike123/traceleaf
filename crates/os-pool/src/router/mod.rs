@@ -349,38 +349,37 @@ impl ManagedPoolRouter {
 
     /// Toggles `endpoint.enabled`, bumping the endpoint generation when changed.
     pub fn set_endpoint_enabled(&self, endpoint_id: &str, enabled: bool) -> bool {
-        let toggled_prev_gen = {
-            let mut endpoints = lock(&self.inner.endpoints);
-            match endpoints
-                .iter_mut()
-                .find(|state| state.endpoint.id == endpoint_id)
-            {
-                Some(state) => {
-                    if state.endpoint.enabled != enabled {
-                        let prev = state.generation;
-                        state.endpoint.enabled = enabled;
-                        state.generation = state.generation.saturating_add(1);
-                        Some(prev)
-                    } else {
-                        return true;
-                    }
-                }
-                None => return false,
-            }
+        let (previous, local_change) = {
+            let states = lock(&self.inner.endpoints);
+            let Some(state) = states.iter().find(|s| s.endpoint.id == endpoint_id) else {
+                return false;
+            };
+            (state.generation, state.endpoint.enabled != enabled)
         };
-        if let Some(prev_gen) = toggled_prev_gen
-            && let Some(db) = self.attached_db()
-            && let Ok(Some(db_gen)) =
-                pool_db::bump_or_adopt_endpoint_generation(&db, endpoint_id, prev_gen, true)
-        {
-            let mut endpoints = lock(&self.inner.endpoints);
-            if let Some(state) = endpoints
-                .iter_mut()
-                .find(|state| state.endpoint.id == endpoint_id)
-            {
-                state.generation = state.generation.max(db_gen);
+        let generation = if let Some(db) = self.attached_db() {
+            match pool_db::commit_endpoint_enabled(
+                &db,
+                endpoint_id,
+                enabled,
+                previous,
+                local_change,
+            ) {
+                Ok(value) => value,
+                Err(_) => return false,
             }
-        }
+        } else {
+            None
+        };
+        let mut states = lock(&self.inner.endpoints);
+        let Some(state) = states.iter_mut().find(|s| s.endpoint.id == endpoint_id) else {
+            return false;
+        };
+        let generation = generation.unwrap_or_else(|| {
+            state
+                .generation
+                .saturating_add(u64::from(state.endpoint.enabled != enabled))
+        });
+        state.publish_enabled(enabled, generation);
         true
     }
 

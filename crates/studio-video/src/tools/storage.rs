@@ -112,16 +112,19 @@ pub(super) fn atomic_write(
     // Acquire the canonical `(physical_parent_dir_id, case_folded_leaf_name)` host lock
     // if `ensure_dir` just created `parent` or the caller did not enter via `with_target_lock`.
     with_target_lock(dest, || {
-        atomic_write_locked(dest, parent, check, write, before_publish)
+        atomic_write_locked(dest, parent, check, write, before_publish, |dir| {
+            dir.sync_after_publish()
+        })
     })
 }
 
-fn atomic_write_locked(
+pub(super) fn atomic_write_locked(
     dest: &Path,
     parent: &Path,
     check: impl Fn(&Path) -> Result<()>,
     write: impl FnOnce(&mut File) -> Result<()>,
     before_publish: impl Fn() -> Result<()>,
+    sync: impl FnOnce(VerifiedDir<'_>) -> Result<()>,
 ) -> Result<fs::Metadata> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let dir = VerifiedDir::open(parent)?;
@@ -137,7 +140,7 @@ fn atomic_write_locked(
             Err(e) => return Err(e.into()),
         }
     };
-    let result = (|| {
+    let result: Result<fs::Metadata> = (|| {
         check(&tmp)?;
         verify_open(&tmp, &file)?;
         write(&mut file)?;
@@ -154,16 +157,8 @@ fn atomic_write_locked(
             verify_open(&tmp, &file)?;
             dir.rename(&tmp, dest)
         };
-        #[cfg(windows)]
-        for delay in [10, 20, 40] {
-            match publish() {
-                Err(ToolError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 170)) => {
-                    std::thread::sleep(std::time::Duration::from_millis(delay))
-                }
-                result => return result.map(|()| metadata),
-            }
-        }
-        publish().map(|()| metadata)
+        retry_publish(publish)?;
+        Ok(metadata)
     })();
     if result.is_err()
         && dir.verify().is_ok()
@@ -172,5 +167,20 @@ fn atomic_write_locked(
     {
         let _ = fs::remove_file(&tmp);
     }
-    result
+    let metadata = result?;
+    sync(dir)?;
+    Ok(metadata)
+}
+
+fn retry_publish(publish: impl Fn() -> Result<()>) -> Result<()> {
+    #[cfg(windows)]
+    for delay in [10, 20, 40] {
+        match publish() {
+            Err(ToolError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 170)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay))
+            }
+            result => return result,
+        }
+    }
+    publish()
 }

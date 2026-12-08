@@ -66,10 +66,10 @@ impl LeaseManager for DummyLeases {
     async fn acquire(&self, _: &str, _: &str, _: &str, _: i64) -> Result<ResourceLease, OsError> {
         unreachable!()
     }
-    async fn heartbeat(&self, _: &str, _: &str, _: i64) -> Result<(), OsError> {
+    async fn renew(&self, _: &ResourceLease, _: i64) -> Result<(), OsError> {
         Ok(())
     }
-    async fn release(&self, _: &str, _: &str) -> Result<(), OsError> {
+    async fn release_handle(&self, _: &ResourceLease) -> Result<(), OsError> {
         Ok(())
     }
     async fn release_all_for_thread(&self, _: &str) -> Result<usize, OsError> {
@@ -167,6 +167,7 @@ async fn stalled_client_does_not_block_subsequent_mcp_request_or_close() {
 struct ConcurrentMcpStudio {
     entered_calls: Arc<std::sync::atomic::AtomicUsize>,
     active_writers: Arc<std::sync::atomic::AtomicUsize>,
+    normalized: Arc<tokio::sync::Notify>,
     max_concurrent_writers: Arc<std::sync::atomic::AtomicUsize>,
     entered_notify: Arc<tokio::sync::Notify>,
     release_notify: Arc<tokio::sync::Notify>,
@@ -177,6 +178,7 @@ impl ConcurrentMcpStudio {
         Self {
             entered_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             active_writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            normalized: Default::default(),
             max_concurrent_writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             entered_notify: Arc::new(tokio::sync::Notify::new()),
             release_notify: Arc::new(tokio::sync::Notify::new()),
@@ -231,6 +233,9 @@ impl StudioPlugin for ConcurrentMcpStudio {
         self.release_notify.notified().await;
         self.active_writers
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if call.arguments["a"] == -1 {
+            return Err(StudioError::Message("write result unknown".into()));
+        }
         Ok(ToolResult {
             ok: true,
             content: vec![json!({
@@ -274,6 +279,7 @@ impl StudioPlugin for ConcurrentMcpStudio {
                 other => parts.push(other),
             }
         }
+        self.normalized.notify_one();
         Ok(format!("ws:{}", parts.join("/")))
     }
     async fn verify_edits(
@@ -305,6 +311,7 @@ impl LeaseManager for ConcurrentLeases {
         ttl_ms: i64,
     ) -> Result<ResourceLease, OsError> {
         Ok(ResourceLease {
+            lease_generation: 1,
             lease_key: key.to_owned(),
             holder_thread: holder.to_owned(),
             studio_id: studio.to_owned(),
@@ -313,10 +320,10 @@ impl LeaseManager for ConcurrentLeases {
             expires_at_ms: 1 + ttl_ms,
         })
     }
-    async fn heartbeat(&self, _: &str, _: &str, _: i64) -> Result<(), OsError> {
+    async fn renew(&self, _: &ResourceLease, _: i64) -> Result<(), OsError> {
         Ok(())
     }
-    async fn release(&self, _: &str, _: &str) -> Result<(), OsError> {
+    async fn release_handle(&self, _: &ResourceLease) -> Result<(), OsError> {
         Ok(())
     }
     async fn release_all_for_thread(&self, _: &str) -> Result<usize, OsError> {
@@ -570,5 +577,49 @@ async fn dual_connection_overlapping_normalized_write_targets_serialize() {
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_write_queued_before_uncertain_result_is_denied() {
+    let studio = Arc::new(ConcurrentMcpStudio::new());
+    let (server, session) = start_concurrent_mcp_server(studio.clone()).await;
+    let call = |id, a| {
+        let client = server.test_client.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            client
+                .post(
+                    json!({"jsonrpc":"2.0","method":"tools/call","id":id,
+                "params":{"name":"write_item","arguments":{"path":"same","a":a}}}),
+                    Some(&session),
+                )
+                .await
+                .unwrap()
+                .0
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let first = call(1, -1);
+        studio.entered_notify.notified().await;
+        studio.normalized.notified().await;
+        let second = call(2, 0);
+        studio.normalized.notified().await;
+        studio.release_notify.notify_one();
+        first.await.unwrap();
+        let blocked = second.await.unwrap();
+        assert!(
+            blocked["error"].to_string().contains("uncertain write"),
+            "{blocked}"
+        );
+        assert_eq!(
+            studio
+                .entered_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    })
+    .await
+    .unwrap();
     server.close().await.unwrap();
 }

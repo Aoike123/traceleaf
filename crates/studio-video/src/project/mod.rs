@@ -16,3 +16,19 @@ pub use trash::{
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn workspace_write_lock(
+    root: &std::path::Path,
+) -> Result<os_core::locks::HostFileLock, os_core::OsError> {
+    use os_core::locks::{acquire_file_lock, default_locks_dir, physical_dir_id};
+    let id = physical_dir_id(
+        &root
+            .canonicalize()
+            .map_err(|e| os_core::OsError::Storage(e.to_string()))?,
+    )?;
+    let path = default_locks_dir().join(format!(
+        "video-workspace-{:x}-{:x}.lock",
+        id.device_id, id.file_id
+    ));
+    acquire_file_lock(&path)
+}

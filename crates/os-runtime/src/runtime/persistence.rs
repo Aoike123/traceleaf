@@ -142,6 +142,7 @@ pub(super) fn read_thread(conn: &Connection, tid: &str) -> Result<Thread, Runtim
         depth = depth.saturating_add(1);
     }
     let mut thread = Thread {
+        config_version: OsDb::get_config_version_conn(conn)?,
         spec,
         depth,
         workspace: None,
@@ -304,12 +305,21 @@ pub(super) async fn admit(
     parent: Option<&str>,
     job: &Job,
     redactor: &Redactor,
-) -> Result<(), RuntimeError> {
+    cached_version: i64,
+) -> Result<Option<(i64, crate::CreateThreadSpec)>, RuntimeError> {
     let payload = user_payload(job, redactor);
     let tid = tid.to_owned();
     let parent = parent.map(str::to_owned);
     let user_id = job.user_node_id.clone();
     db.write_async(move |tx| {
+        let version = OsDb::get_config_version_conn(tx)?;
+        let config = if cached_version == version {
+            None
+        } else {
+            let spec = super::thread_cache::read_thread_spec_conn(tx, &tid)
+                .map_err(|err| DbError::InvalidData(err.to_string()))?;
+            Some((version, spec))
+        };
         let seq = tx.query_row(
             "SELECT COALESCE(MAX(turn_seq),0)+1 FROM thread_nodes WHERE thread_id=?1",
             [&tid],
@@ -317,7 +327,8 @@ pub(super) async fn admit(
         )?;
         let at = now_ms();
         insert_message(tx, &tid, &user_id, parent.as_deref(), seq, &payload, at)?;
-        select_leaf(tx, &tid, parent.as_deref(), &user_id, "running", at)
+        select_leaf(tx, &tid, parent.as_deref(), &user_id, "running", at)?;
+        Ok(config)
     })
     .await
     .map_err(|err| match err {

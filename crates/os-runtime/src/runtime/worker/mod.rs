@@ -133,7 +133,18 @@ impl AgentRuntimeImpl {
         input.text = redactor.text(&input.text);
         let job = Job::new(input);
         let turn_id = job.id.clone();
-        persistence::admit(&self.inner.db, tid, t.leaf(), &job, &redactor).await?;
+        if let Some((version, spec)) = persistence::admit(
+            &self.inner.db,
+            tid,
+            t.leaf(),
+            &job,
+            &redactor,
+            t.config_version,
+        )
+        .await?
+        {
+            t.apply_config(version, spec);
+        }
         t.nodes.push(job.user_node());
         let work = if t.active.is_none() {
             Some(self.start_job(tid, &mut t, job)?)

@@ -230,6 +230,7 @@ impl LeaseManager for Leases {
         }
         self.held.lock().unwrap().insert(key.into());
         Ok(ResourceLease {
+            lease_generation: 1,
             lease_key: key.into(),
             holder_thread: holder.into(),
             studio_id: studio.into(),
@@ -238,14 +239,14 @@ impl LeaseManager for Leases {
             expires_at_ms: ttl,
         })
     }
-    async fn heartbeat(&self, _: &str, _: &str, _: i64) -> Result<(), OsError> {
+    async fn renew(&self, _: &ResourceLease, _: i64) -> Result<(), OsError> {
         Ok(())
     }
-    async fn release(&self, k: &str, _: &str) -> Result<(), OsError> {
+    async fn release_handle(&self, lease: &ResourceLease) -> Result<(), OsError> {
         if let Some(check) = self.on_release.lock().unwrap().take() {
             check();
         }
-        self.held.lock().unwrap().remove(k);
+        self.held.lock().unwrap().remove(&lease.lease_key);
         Ok(())
     }
     async fn release_all_for_thread(&self, _: &str) -> Result<usize, OsError> {

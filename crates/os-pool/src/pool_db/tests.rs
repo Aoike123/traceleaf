@@ -457,16 +457,18 @@ fn dispatch_ledger_lease_cas_and_resolved_to_completed_transition() {
             "job-lease-1",
             1,
             Some("wrong-owner"),
+            "unexpected billing",
             10_200,
         )
         .unwrap()
     );
     assert!(
-        !dispatch::expire_submitting_dispatch_lease(
+        !dispatch::expire_dispatch_lease(
             &db,
             "job-lease-1",
             1,
             Some("lease-owner-a"),
+            "submitting",
             10_999,
         )
         .unwrap()
@@ -474,21 +476,23 @@ fn dispatch_ledger_lease_cas_and_resolved_to_completed_transition() {
 
     // Expired lease CAS succeeds only at >= lease_expires_at_ms and sets ambiguous_ever = true.
     assert!(
-        !dispatch::expire_submitting_dispatch_lease(
+        !dispatch::expire_dispatch_lease(
             &db,
             "job-lease-1",
             1,
             Some("wrong-owner"),
+            "submitting",
             11_000,
         )
         .unwrap()
     );
     assert!(
-        dispatch::expire_submitting_dispatch_lease(
+        dispatch::expire_dispatch_lease(
             &db,
             "job-lease-1",
             1,
             Some("lease-owner-a"),
+            "submitting",
             11_000,
         )
         .unwrap()

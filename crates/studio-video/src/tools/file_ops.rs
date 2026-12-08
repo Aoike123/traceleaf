@@ -81,6 +81,7 @@ fn open_trash_store(
 }
 
 fn op_mkdir(root: &Path, args: &Value) -> Result<(Value, Vec<String>)> {
+    let _workspace = crate::project::workspace_write_lock(root)?;
     let raw = string_arg(args, "path")?;
     let initial = resolve_safe_workspace_path(root, raw)?;
     with_target_lock(&initial.abs_path, || {
@@ -116,6 +117,7 @@ fn op_mkdir(root: &Path, args: &Value) -> Result<(Value, Vec<String>)> {
 }
 
 fn op_rename_or_move(root: &Path, action: &str, args: &Value) -> Result<(Value, Vec<String>)> {
+    let _workspace = crate::project::workspace_write_lock(root)?;
     let src_raw = string_arg(args, "path")?;
     let dst_raw = string_arg(args, "target_path")?;
     let src = resolve_safe_workspace_path(root, src_raw)?;

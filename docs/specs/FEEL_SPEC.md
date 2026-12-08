@@ -1,7 +1,7 @@
 # Meridian 三路手感与物理交互参数冻结规范（FEEL_SPEC）
 
 > 状态：LOCKED（Phase 0 最终产品架构对齐 · 对应 Constitution v2.1.0；核心物理动效指标零弱化）  
-> 来源依据：`video-workbench`、`agy-hub`、`agy-lens` 三路源码实测参数，并对齐 **Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot** 四方工业基线与**三栏动态视窗 + 左栏纵向插件列 + 顶栏悬浮 `agy-lens`** 架构。未经 §4.2 宪法修订程序严禁改动任何冻结数值。
+> 来源依据：`video-workbench`、`agy-hub`、`agy-lens` 三路源码实测参数，并对齐 **Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot** 四方工业基线与**三栏动态视窗 + 左栏纵向插件列 + 顶栏悬浮 `agy-lens`** 架构。未经 §4.3 宪法修订程序严禁改动任何冻结数值。
 
 ---
 

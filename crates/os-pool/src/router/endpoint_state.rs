@@ -48,6 +48,13 @@ impl EndpointState {
         }
     }
 
+    pub(super) fn publish_enabled(&mut self, enabled: bool, generation: u64) {
+        if generation >= self.generation {
+            self.endpoint.enabled = enabled;
+            self.generation = generation;
+        }
+    }
+
     pub(super) fn update_endpoint(&mut self, endpoint: PoolEndpoint) {
         let limit = endpoint.max_concurrency.max(1);
         if limit < self.semaphore_capacity {

@@ -276,6 +276,7 @@ async fn release_all_for_thread_retains_active_call_and_stale_entries() {
     decrement_active_call_lease(
         &leases.active_call_leases,
         &("thr_r".into(), busy_lease.lease_key.clone()),
+        busy_gen,
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -333,7 +334,7 @@ async fn acquire_cancelled_during_oneshot_handoff_rolls_back_db_and_runtime_leas
             .acquire("k_handoff", "thr_ho_2", "block", 5_000)
             .await
         {
-            leases.release("k_handoff", "thr_ho_2").await.unwrap();
+            leases.release_handle(&lease).await.unwrap();
             assert_eq!(lease.holder_thread, "thr_ho_2");
             reclaimed = true;
             break;
@@ -426,4 +427,53 @@ async fn failed_lease_release_retries_until_deleted_before_clearing_active_call_
     }
     let _ = std::fs::remove_dir_all(&dir);
     panic!("RetryCleanupQueue did not finish deleting failed lease");
+}
+
+#[tokio::test]
+async fn late_release_and_cleanup_after_same_holder_takeover_preserve_new_generation() {
+    let db = OsDb::open_in_memory().unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch("INSERT INTO workspaces(id,studio_id,root_path,display_name,created_at_ms,last_opened_ms)
+            VALUES('ws','block','.','ws',0,0);
+            INSERT INTO threads(id,workspace_id,studio_id,role_id,title,track_json,status,created_at_ms,updated_at_ms)
+            VALUES('writer','ws','block','editor','writer','{}','idle',0,0)")?;
+        Ok(())
+    }).unwrap();
+    let mut studios = StudioRegistry::new();
+    studios.register(Arc::new(OkWriteStudio));
+    let leases = StudioLeases::new(
+        Arc::new(SqliteLeaseManager::new(db.clone())),
+        Arc::new(studios),
+    );
+    let old = leases
+        .acquire("file", "writer", "block", 30_000)
+        .await
+        .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE resource_leases SET expires_at_ms=0 WHERE lease_key=?1",
+            [&old.lease_key],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let new = leases
+        .acquire("file", "writer", "block", 30_000)
+        .await
+        .unwrap();
+    assert!(old.lease_generation < new.lease_generation);
+    assert!(leases.renew(&old, 30_000).await.is_err());
+    assert!(leases.release_handle(&old).await.is_err());
+    leases.retry_queue.try_cleanup_one(&old).unwrap();
+    leases.renew(&new, 30_000).await.unwrap();
+    assert_eq!(
+        leases
+            .sqlite
+            .get(&new.lease_key)
+            .unwrap()
+            .unwrap()
+            .lease_generation,
+        new.lease_generation
+    );
+    leases.release_handle(&new).await.unwrap();
 }

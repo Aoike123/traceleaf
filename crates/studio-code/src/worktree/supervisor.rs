@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+mod prepare;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -8,35 +8,17 @@ use os_core::locks::{
     HostFileLock, PhysicalDirId, acquire_file_lock, physical_dir_id, sha256_hex,
     try_acquire_file_lock,
 };
-use os_studio_sdk::{PrepareWorkspaceReq, WorkspaceHandle};
 
 use crate::attention::{AttentionPort, NullAttention};
 use crate::diff::DiffEngine;
 use crate::error::{CodeError, CodeResult};
 use crate::git::GitRunner;
-use crate::path_guard::{is_within, local_path, reject_links, resolve_real_root};
+use crate::path_guard::{reject_links, resolve_real_root};
 
-use super::types::{
-    ISOLATION_PREFIX, ReleaseOutcome, WorktreeConfig, WorktreeRecord, handle_from_record,
-    handle_id, now_ms, slugify,
-};
+use super::types::{ReleaseOutcome, WorktreeConfig, WorktreeRecord, handle_id};
 
 /// Directory prefix inside the worktree root.
 const DIR_PREFIX: &str = "wt-";
-
-#[derive(Clone, Debug)]
-struct PersistedWorktreeMeta {
-    handle_id: String,
-    thread_id: String,
-    workspace_id: String,
-    repo_root: PathBuf,
-    common_dir: PathBuf,
-    worktree_path: PathBuf,
-    git_worktree: bool,
-    branch: String,
-    #[expect(dead_code, reason = "persisted in lock metadata JSON for diagnostics")]
-    base_ref: String,
-}
 
 fn normalize_lock_path_key(path: &Path) -> String {
     let raw = crate::path_guard::to_posix(path);
@@ -211,75 +193,6 @@ impl WorktreeSupervisor {
         }
     }
 
-    fn read_worktree_meta(meta_path: &Path) -> CodeResult<Option<PersistedWorktreeMeta>> {
-        let raw = match std::fs::read_to_string(meta_path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let value: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| CodeError::Io(format!("corrupt worktree lock metadata: {e}")))?;
-        let str_field = |key: &str| -> CodeResult<String> {
-            value
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| CodeError::Io(format!("missing `{key}` in worktree lock metadata")))
-        };
-        Ok(Some(PersistedWorktreeMeta {
-            handle_id: str_field("handle_id")?,
-            thread_id: str_field("thread_id")?,
-            workspace_id: str_field("workspace_id")?,
-            repo_root: PathBuf::from(str_field("repo_root")?),
-            common_dir: PathBuf::from(str_field("common_dir")?),
-            worktree_path: PathBuf::from(str_field("worktree_path")?),
-            git_worktree: value
-                .get("git_worktree")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            branch: str_field("branch")?,
-            base_ref: str_field("base_ref")?,
-        }))
-    }
-
-    fn write_worktree_meta(
-        meta_path: &Path,
-        common_dir: &Path,
-        record: &WorktreeRecord,
-    ) -> CodeResult<()> {
-        if let Some(parent) = meta_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let payload = serde_json::json!({
-            "version": 1,
-            "handle_id": record.handle_id,
-            "thread_id": record.thread_id,
-            "workspace_id": record.workspace_id,
-            "role_id": record.role_id,
-            "repo_root": crate::path_guard::to_posix(&record.repo_root),
-            "common_dir": crate::path_guard::to_posix(common_dir),
-            "worktree_path": crate::path_guard::to_posix(&record.worktree_path),
-            "git_worktree": record.git_worktree,
-            "branch": record.branch,
-            "base_ref": record.base_ref,
-            "owner_pid": std::process::id(),
-            "created_at_ms": record.created_at_ms,
-        });
-        let encoded = serde_json::to_vec_pretty(&payload)
-            .map_err(|e| CodeError::Io(format!("serialize worktree metadata: {e}")))?;
-        let tmp = meta_path.with_extension(format!("json.{}.tmp", std::process::id()));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&encoded)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, meta_path)?;
-        Ok(())
-    }
-
     /// Installs a real attention port (returns `self` for chaining).
     pub fn with_attention(mut self, port: Arc<dyn AttentionPort>) -> Self {
         self.attention = port;
@@ -363,159 +276,6 @@ impl WorktreeSupervisor {
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, WorktreeRecord>> {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Creates (or re-uses) an isolated worktree for the request.
-    pub fn prepare(&self, req: &PrepareWorkspaceReq) -> CodeResult<WorkspaceHandle> {
-        if req.thread_id.trim().is_empty() {
-            return Err(CodeError::InvalidArgument(
-                "thread_id must not be empty".into(),
-            ));
-        }
-        if req.root_path.as_os_str().is_empty() {
-            return Err(CodeError::InvalidArgument(
-                "root_path must not be empty".into(),
-            ));
-        }
-        let repo_root = resolve_real_root(&self.git.repo_root(&req.root_path)?)?;
-        let common_dir = self.canonical_common_dir(&repo_root)?;
-        let key = handle_id(&req.thread_id);
-        let op_mutex = self.op_lock(&key);
-        let _op_guard = op_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        let existing = self.lock().get(&key).cloned();
-        if let Some(record) = existing {
-            if !paths_same_identity(&record.repo_root, &repo_root)
-                || record.workspace_id != req.workspace_id
-            {
-                return Err(CodeError::Conflict(
-                    "thread is bound to another workspace".into(),
-                ));
-            }
-            drop(_op_guard);
-            self.verify_dispatch_worktree(&key)?;
-            return Ok(handle_from_record(&record));
-        }
-
-        let root = std::path::absolute(local_path(&self.config.root)?)?;
-        reject_links(&root)?;
-        if root
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            return Err(CodeError::PathViolation(
-                "parent traversal in worktree root".into(),
-            ));
-        }
-        let ancestor = root.ancestors().find(|p| p.exists()).ok_or_else(|| {
-            CodeError::PathViolation("worktree root has no existing ancestor".into())
-        })?;
-        let suffix = root.strip_prefix(ancestor).map_err(|_| {
-            CodeError::PathViolation("worktree root does not share prefix with ancestor".into())
-        })?;
-        let root = resolve_real_root(ancestor)?.join(suffix);
-        if is_within(&repo_root, &root) {
-            return Err(CodeError::PathViolation(
-                "worktree root is inside the user repository".into(),
-            ));
-        }
-        std::fs::create_dir_all(&root)?;
-        let root_real = resolve_real_root(&root)?;
-
-        let slug = slugify(&req.thread_id);
-        let isolation_ref = format!("{ISOLATION_PREFIX}-{}", req.thread_id);
-        let worktree_path = root_real.join(format!("{DIR_PREFIX}{slug}"));
-        let branch = format!("{}/{}", self.config.branch_prefix, slug);
-        let base_ref = self.base_ref_for(&repo_root);
-
-        reject_links(&worktree_path)?;
-        if is_within(&repo_root, &worktree_path) || is_within(&worktree_path, &repo_root) {
-            return Err(CodeError::PathViolation(
-                "worktree overlaps the user repository".into(),
-            ));
-        }
-
-        let (wt_lock_path, wt_meta_path) =
-            self.worktree_lock_and_meta_paths(&common_dir, &worktree_path);
-        let wt_host_lock = try_acquire_file_lock(&wt_lock_path)
-            .map_err(|e| CodeError::Io(e.to_string()))?
-            .ok_or_else(|| {
-                CodeError::Conflict("worktree is actively owned by another host process".into())
-            })?;
-
-        let persisted_meta = Self::read_worktree_meta(&wt_meta_path)?;
-        if let Some(meta) = &persisted_meta
-            && (meta.handle_id != key
-                || meta.thread_id != req.thread_id
-                || meta.workspace_id != req.workspace_id
-                || !paths_same_identity(&meta.repo_root, &repo_root)
-                || !paths_same_identity(&meta.common_dir, &common_dir)
-                || !paths_same_identity(&meta.worktree_path, &worktree_path))
-            && worktree_path.try_exists()?
-        {
-            return Err(CodeError::Conflict(
-                "worktree lock metadata belongs to another thread or repository".into(),
-            ));
-        }
-
-        let git_worktree = if worktree_path.try_exists()? {
-            if self.registered_worktree(&repo_root, &worktree_path)
-                && self.git.current_branch(&worktree_path).as_deref() == Some(&branch)
-            {
-                true
-            } else if persisted_meta.as_ref().is_some_and(|meta| {
-                !meta.git_worktree
-                    && meta.thread_id == req.thread_id
-                    && meta.workspace_id == req.workspace_id
-                    && paths_same_identity(&meta.repo_root, &repo_root)
-                    && meta.branch == branch
-            }) && self.git.is_unborn(&repo_root)
-            {
-                resolve_real_root(&worktree_path)?;
-                false
-            } else {
-                return Err(CodeError::Conflict(
-                    "existing directory is not this thread's worktree".into(),
-                ));
-            }
-        } else if self.git.is_unborn(&repo_root) {
-            std::fs::create_dir(&worktree_path)?;
-            false
-        } else {
-            let repo_mutex = self.repo_lock(&repo_root)?;
-            let _repo_guard = repo_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-            let _repo_file_lock = self.acquire_repo_file_lock(&repo_root)?;
-            self.add_worktree_branch(&repo_root, &worktree_path, &branch, &base_ref)?;
-            true
-        };
-
-        let repo_dir_id = physical_dir_id(&repo_root).map_err(|e| CodeError::Io(e.to_string()))?;
-        let wt_dir_id =
-            physical_dir_id(&worktree_path).map_err(|e| CodeError::Io(e.to_string()))?;
-        let record = WorktreeRecord {
-            handle_id: key.clone(),
-            isolation_ref,
-            thread_id: req.thread_id.clone(),
-            workspace_id: req.workspace_id.clone(),
-            role_id: req.role_id.clone(),
-            repo_root,
-            worktree_path,
-            git_worktree,
-            branch,
-            base_ref,
-            created_at_ms: now_ms(),
-        };
-        Self::write_worktree_meta(&wt_meta_path, &common_dir, &record)?;
-        let handle = handle_from_record(&record);
-        self.wt_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), wt_host_lock);
-        self.dir_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), (repo_dir_id, wt_dir_id));
-        self.lock().insert(key, record);
-        Ok(handle)
     }
 
     fn base_ref_for(&self, repo_root: &Path) -> String {
@@ -677,12 +437,12 @@ impl WorktreeSupervisor {
                 ));
             }
         } else {
-            if real_wt.join(".git").exists() {
+            if prepare::has_git_entry(&real_wt)? {
                 return Err(CodeError::Conflict(
                     "unborn worktree unexpectedly gained a .git entry".into(),
                 ));
             }
-            if !self.git.is_unborn(&real_repo) {
+            if !self.git.check_unborn(&real_repo)? {
                 return Err(CodeError::Conflict(
                     "unborn repository state changed before dispatch".into(),
                 ));

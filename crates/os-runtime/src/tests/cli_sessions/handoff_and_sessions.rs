@@ -340,7 +340,7 @@ async fn sqlite_threads_and_forks_can_write_through_cli_in_their_own_worktrees()
     let target = parent_wt.join("out.txt");
     let leases = os_governance::SqliteLeaseManager::new(f.db.clone());
     let key = "code:file:out.txt";
-    leases.acquire(key, &tid, "code", 30_000).await.unwrap();
+    let lease = leases.acquire(key, &tid, "code", 30_000).await.unwrap();
     let args = json!({"path":target});
     *f.cli.mcp_call.lock().unwrap() = Some(json!({"name":"code_revert","arguments":args}));
     let mut rx = f.rt.subscribe();
@@ -378,7 +378,7 @@ async fn sqlite_threads_and_forks_can_write_through_cli_in_their_own_worktrees()
         TurnFinishStatus::Completed
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "parent");
-    leases.release(key, &tid).await.unwrap();
+    leases.release_handle(&lease).await.unwrap();
     let allowed =
         f.rt.send_turn(&parent.thread_id, input("revert"))
             .await

@@ -7,7 +7,7 @@
 
 ## 一、基础与治理 IPC（33 条基线核心命令）
 
-> 注：`commands.rs` 中 Rust 蛇形参数经 Tauri IPC 自动映射为前端 `camelCase` 键（结构体包装参数 `request`/`spec`/`input`/`message`/`route`/`guardrails`/`ctx`/`call`/`track`/`hub` 保持 serde 字段定义；`evaluate_qa_gate` 直接从 Invoke JSON 根对象反序列化 `EvaluateQaRequest`，支持 `camelCase` 别名）。  
+> 注：`commands.rs` 中 Rust 蛇形参数经 Tauri IPC 自动映射为前端 `camelCase` 键（结构体包装参数 `request`/`spec`/`input`/`message`/`route`/`guardrails`/`ctx`/`call`/`track`/`hub` 保持 serde 字段定义；`evaluate_qa_gate`（`apps/desktop/src-tauri/src/commands.rs:327`）为唯一例外：参数声明为 `request: tauri::ipc::Request`，Rust 从 Invoke JSON **根对象**直接反序列化 `EvaluateQaRequest`，因此前端载荷是顶层 `projectId` / `methodId` / `version`（及可选 `metrics` / `accountId` / `reportId`）键而非 `request: {...}` 包装字段）。  
 > **UI 边界注记**：前端已破坏性删除特权 `ceo` 空间与全局财务/日报页面，运行时审批、`ambiguous_alert` 与人工确认均在触发员工的视窗/对话流内通过 `list_attention_queue` + `resolve_attention_item` + `os://attention-updated` 行内闭环；后端 `os-governance` / `os-scheduler` 安全闸门与基线命令完整保留零降级。
 
 - **引导、注意力队列与调度（8 条）**：
@@ -15,7 +15,7 @@
   2. `list_attention_queue(include_resolved: Option<bool>) -> Vec<AttentionItem>`（`AttentionItem.thread_id: Option<String>` 支持无线程工作区告警）
   3. `resolve_attention_item(id: String, resolution: Value) -> AttentionItem`
   4. `list_dept_tickets() -> Vec<TicketView>`
-  5. `evaluate_qa_gate(request: EvaluateQaRequest) -> QaReportView`
+  5. `evaluate_qa_gate(project_id: String, method_id: String, version: i64, metrics: Option<VideoQaMetrics>, account_id: Option<String>, report_id: Option<String>) -> QaReportView`（**无 `request` 包装**：Rust 侧以 `tauri::ipc::Request` 接收并将 Invoke JSON 根对象整体反序列化为 `EvaluateQaRequest`（`crates/os-app/src/dto.rs`，`Option` 字段缺省为 `None`），支持 `camelCase` 别名 `projectId` / `methodId` / `accountId` / `reportId`；TS Bridge `evaluateQaGate(projectId, methodId, version)`（`apps/web/src/lib/bridge/video.ts`）发送顶层 `projectId` / `methodId` / `version` 三键，与 Rust 反序列化形状一一对应）
   6. `list_ceo_digest() -> Vec<DepartmentDigest>`（后端内部调度摘要保留用于部门统计与兼容性测试，前端不渲染独立 CEO 特权总控页）
   7. `list_accounts() -> Vec<AccountView>`（`calendar[*].run: Option<PlaybookRun>` 允许未绑定运行实例的排期槽位）
   8. `set_account_circuit_breaker(account_id: String, frozen: bool) -> AccountView`
@@ -676,3 +676,8 @@ Tauri Commands（58–69）：
 2. **前端 Bridge 封装边界要求**：
    - `apps/web/src/lib/bridge/` 是全前端唯一允许访问 `window.__TAURI_INTERNALS__`（`invoke`、`convertFileSrc`、`transformCallback`）与 `invokeKernel` 的模块。
    - 全部 69 条命令（含 `switchTrack`、`switchThreadComboHub`、`probePoolEndpoint`、`deletePoolEndpoint`、`listRecentMediaJobs` 与 `departments`/`employees`/`comboHubs`/`linkMethodComboHub` CRUD）及 `convertFileSrc`、`execution_baseline`（`'lean' | 'risk_tested' | 'custom'`）必须通过 `apps/web/src/lib/bridge/` 暴露类型安全的具名封装函数；`apps/web/src/lib/thread-actions.ts` 与 `apps/web/src/studios/*/ports/*` 严禁绕过桥接层直接调用 `invokeKernel` 或 `window.__TAURI_INTERNALS__`。
+3. **逐 API 断连行为契约（`!hasTauriKernel()`，即无 `window.__TAURI_INTERNAL__.invoke` 的浏览器/非 Tauri 环境）**：
+   - **`invokeKernel`-backed 命令封装（全部 69 条命令）**：fail-closed 同步抛出 `TauriRuntimeRequiredError`（`apps/web/src/lib/bridge/core.ts:126`，`name = 'TauriRuntimeRequiredError'`、`code = 'TAURI_RUNTIME_REQUIRED'`、携带 `command` 字段），不存在任何内存预览存储或浏览器降级路径；主壳（`apps/web/src/App.tsx`）据此渲染 D65 断连页。
+   - **`convertFileSrc(filePath, protocol?)`**：返回类型为 `string | null`——`typeof window === 'undefined'` 或 `window.__TAURI_INTERNALS__.convertFileSrc` 非函数时返回 `null`（不抛错、不返回占位 URL）；调用方必须对 `null` 显式分支处理。
+   - **`subscribeKernelEvent(event, handler)`**：在无内核环境返回 **no-op 退订函数**（`return () => {}`，不抛错、不注册任何监听）；有内核时正常注册 `plugin:event|listen` 并在退订时执行 `plugin:event|unlisten` + 回调注销。
+   - 契约断言对应：`apps/web/tests/bridge-ipc.test.ts`（69 命令封装 fail-closed）与 `apps/web/tests/workbench-structure.test.ts`（断连页与 `unconnectedVideoPort` 无内核降级）。

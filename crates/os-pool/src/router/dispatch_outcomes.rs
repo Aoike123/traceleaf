@@ -92,8 +92,20 @@ impl ManagedPoolRouter {
         };
 
         let expected_gen = (endpoint_generation > 0).then_some(endpoint_generation);
-        let is_ambiguous = matches!(&outcome, EndpointOutcome::Ambiguous { .. });
-        let is_ok = matches!(&outcome, EndpointOutcome::Ok { .. });
+        let outcome = match outcome {
+            EndpointOutcome::AuthInvalid { .. }
+            | EndpointOutcome::RateLimited { .. }
+            | EndpointOutcome::QuotaExhausted { .. }
+            | EndpointOutcome::ServerError { .. }
+                if entry_status.as_deref() == Some("submitting") =>
+            {
+                EndpointOutcome::Ambiguous {
+                    job_id: job_id.to_owned(),
+                    detail: format!("upstream did not confirm an unbilled rejection: {outcome:?}"),
+                }
+            }
+            other => other,
+        };
 
         if let EndpointOutcome::Ambiguous {
             job_id: outcome_job_id,
@@ -106,7 +118,13 @@ impl ManagedPoolRouter {
                 )));
             }
             if has_ledger_row {
-                self.mark_dispatch_row_ambiguous(job_id, dispatch_epoch, owner_lease_id, now)?;
+                self.mark_dispatch_row_ambiguous(
+                    job_id,
+                    dispatch_epoch,
+                    owner_lease_id,
+                    &detail,
+                    now,
+                )?;
             }
 
             let (_, _, clear_sticky) = self.apply_in_memory_outcome_with_meta(
@@ -124,6 +142,9 @@ impl ManagedPoolRouter {
                 sticky.retain(|_, id| id.as_str() != endpoint_id.as_str());
             }
 
+            if has_ledger_row && self.attached_db().is_some() {
+                return self.refresh_breakers_sync();
+            }
             let seq = ALERT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
             let record = TrackedAlert {
                 alert: AmbiguousAlert {
@@ -145,15 +166,15 @@ impl ManagedPoolRouter {
             return Ok(());
         }
 
-        if has_ledger_row {
-            self.update_dispatch_row_for_outcome(
+        if has_ledger_row
+            && matches!(outcome, EndpointOutcome::Ok { .. })
+            && entry_status.as_deref() != Some("completed")
+        {
+            self.record_dispatch_completed_with_lease(
                 job_id,
                 dispatch_epoch,
                 owner_lease_id,
-                entry_status.as_deref(),
-                is_ok,
-                is_ambiguous,
-                now,
+                None,
             )?;
         }
 
@@ -171,6 +192,7 @@ impl ManagedPoolRouter {
         job_id: &str,
         dispatch_epoch: i64,
         owner_lease_id: Option<&str>,
+        detail: &str,
         now: i64,
     ) -> Result<(), PoolError> {
         if let Some(db) = self.attached_db() {
@@ -179,6 +201,7 @@ impl ManagedPoolRouter {
                 job_id,
                 dispatch_epoch,
                 owner_lease_id,
+                detail,
                 now,
             )?;
             if !transitioned {
@@ -192,17 +215,21 @@ impl ManagedPoolRouter {
         let Some(entry) = dispatches.get_mut(job_id) else {
             return Err(PoolError::Storage(format!("dispatch `{job_id}` not found")));
         };
-        let can_mark = match owner_lease_id {
-            Some(lid) => match entry.status.as_str() {
-                "submitting" => {
-                    entry.owner_lease_id() == Some(lid)
+        let can_mark = entry.dispatch_epoch == dispatch_epoch
+            && match entry.status.as_str() {
+                "submitting" | "accepted" | "resolved" => {
+                    owner_lease_id.is_none()
+                        || entry.owner_lease_id() == owner_lease_id
                         || entry.lease_expires_at_ms().unwrap_or(0) <= now
                 }
-                "accepted" | "ambiguous" => true,
+                "publishing" => {
+                    owner_lease_id.is_some()
+                        && entry.owner_lease_id() == owner_lease_id
+                        && entry.lease_expires_at_ms().is_some_and(|t| t > now)
+                }
+                "ambiguous" => true,
                 _ => false,
-            },
-            None => true,
-        };
+            };
         if !can_mark {
             return Err(PoolError::Storage(format!(
                 "cannot mark dispatch `{job_id}` (epoch {dispatch_epoch}) ambiguous: active owner lease mismatch"
@@ -213,76 +240,6 @@ impl ManagedPoolRouter {
         entry.lease_meta.owner_lease_id = None;
         entry.lease_meta.lease_expires_at_ms = None;
         entry.updated_at_ms = now;
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper mirrors dispatch state transition arguments"
-    )]
-    fn update_dispatch_row_for_outcome(
-        &self,
-        job_id: &str,
-        dispatch_epoch: i64,
-        owner_lease_id: Option<&str>,
-        entry_status: Option<&str>,
-        is_ok: bool,
-        is_ambiguous: bool,
-        now: i64,
-    ) -> Result<(), PoolError> {
-        if is_ok {
-            if entry_status == Some("completed") {
-                return Ok(());
-            }
-            if let Some(db) = self.attached_db() {
-                pool_db::record_dispatch_completed_with_lease(
-                    &db,
-                    job_id,
-                    dispatch_epoch,
-                    owner_lease_id,
-                    None,
-                    now,
-                )?;
-            } else {
-                let mut dispatches = lock(&self.inner.dispatches);
-                let Some(entry) = dispatches.get_mut(job_id) else {
-                    return Err(PoolError::Storage(format!("dispatch `{job_id}` not found")));
-                };
-                let lease_matches = match entry.status.as_str() {
-                    "resolved" => true,
-                    "submitting" | "accepted" => owner_lease_id.is_none_or(|lid| {
-                        entry.owner_lease_id().is_none() || entry.owner_lease_id() == Some(lid)
-                    }),
-                    _ => false,
-                };
-                if !lease_matches {
-                    return Err(PoolError::Storage(format!(
-                        "cannot complete dispatch `{job_id}` (epoch {dispatch_epoch})"
-                    )));
-                }
-                entry.status = "completed".to_owned();
-                entry.lease_meta.lease_expires_at_ms = None;
-                entry.updated_at_ms = now;
-            }
-        } else if !is_ambiguous {
-            if let Some(db) = self.attached_db() {
-                pool_db::mark_dispatch_failed_if_submitting_with_lease(
-                    &db,
-                    job_id,
-                    dispatch_epoch,
-                    owner_lease_id,
-                    now,
-                )?;
-            } else if let Some(entry) = lock(&self.inner.dispatches).get_mut(job_id)
-                && entry.status == "submitting"
-                && owner_lease_id.is_none_or(|lid| entry.owner_lease_id() == Some(lid))
-            {
-                entry.status = "failed".to_owned();
-                entry.lease_meta.owner_lease_id = None;
-                entry.lease_meta.lease_expires_at_ms = None;
-                entry.updated_at_ms = now;
-            }
-        }
         Ok(())
     }
 }

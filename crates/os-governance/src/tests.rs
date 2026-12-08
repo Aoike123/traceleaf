@@ -117,17 +117,17 @@ fn lease_conflict_expiry_takeover_heartbeat_and_release_all() {
     assert_eq!(takeover.holder_thread, "thread-b");
 
     let before_heartbeat = read_lease_row(&db, "lease:render").expect("takeover row");
-    block_on(manager.heartbeat("lease:render", "thread-b", 20_000)).expect("heartbeat");
+    block_on(manager.renew(&takeover, 20_000)).expect("heartbeat");
     let after_heartbeat = read_lease_row(&db, "lease:render").expect("heartbeat row");
     assert_eq!(after_heartbeat.0, "thread-b");
     assert_eq!(after_heartbeat.2 - after_heartbeat.1, 20_000);
     assert!(after_heartbeat.2 > before_heartbeat.2);
 
-    let wrong_holder = block_on(manager.heartbeat("lease:render", "thread-a", 20_000))
-        .expect_err("old holder must not heartbeat");
+    let wrong_holder =
+        block_on(manager.renew(&first, 20_000)).expect_err("old holder must not heartbeat");
     assert!(matches!(wrong_holder, OsError::Conflict(_)));
 
-    block_on(manager.release("lease:render", "thread-b")).expect("release takeover lease");
+    block_on(manager.release_handle(&takeover)).expect("release takeover lease");
     assert!(
         manager
             .get("lease:render")
@@ -532,7 +532,7 @@ fn lease_exact_expiry_boundary_and_attention_validation() {
 
     // At or past expires_at_ms, heartbeat fails and another thread can take over.
     assert!(matches!(
-        block_on(manager.heartbeat("lease:edge", "thread-a", 5_000)),
+        block_on(manager.renew(&lease, 5_000)),
         Err(OsError::Conflict(_))
     ));
     let reclaimed = block_on(manager.acquire("lease:edge", "thread-b", "studio-boundary", 5_000))

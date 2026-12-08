@@ -263,6 +263,7 @@ pub(super) fn publish_guarded_file(
     allow_sha256_revision: bool,
     edit: impl FnOnce(&WorkspacePath, Option<&str>) -> Result<(String, Value)>,
 ) -> Result<Value> {
+    let _workspace = crate::project::workspace_write_lock(root)?;
     let raw = string_arg(args, "path")?;
     let initial = resolve_safe_workspace_path(root, raw)?;
     let guards = Guards::parse(args)?;

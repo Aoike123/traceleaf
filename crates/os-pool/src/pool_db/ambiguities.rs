@@ -49,26 +49,47 @@ pub(crate) fn save_ambiguity(
     alert: &AmbiguousAlert,
     driver: &str,
 ) -> Result<(), PoolError> {
-    let inserted = write(db, |tx| {
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attention_queue WHERE id=?1 AND kind='ambiguous_alert'
+    let inserted = write(db, |tx| save_ambiguity_tx(tx, alert, driver))?;
+    if inserted {
+        db.notify_attention_wakeup();
+    }
+    Ok(())
+}
+
+fn save_ambiguity_tx(
+    tx: &Connection,
+    alert: &AmbiguousAlert,
+    driver: &str,
+) -> Result<bool, DbError> {
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attention_queue WHERE id=?1 AND kind='ambiguous_alert'
             AND json_extract(payload_json, '$.job_id')=?2)",
-            (&alert.alert_id, &alert.job_id),
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Ok(false);
-        }
-        let updated = tx.execute(
-            "UPDATE telemetry_media_jobs SET status='ambiguous' WHERE job_id=?1",
-            [&alert.job_id],
-        )?;
-        if updated == 0 {
-            tx.execute(
+        (&alert.alert_id, &alert.job_id),
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    ensure_ambiguous_telemetry(tx, alert, driver)?;
+    insert_alert(tx, alert)?;
+    Ok(true)
+}
+
+fn ensure_ambiguous_telemetry(
+    tx: &Connection,
+    alert: &AmbiguousAlert,
+    driver: &str,
+) -> Result<(), DbError> {
+    let updated = tx.execute(
+        "UPDATE telemetry_media_jobs SET status='ambiguous' WHERE job_id=?1",
+        [&alert.job_id],
+    )?;
+    if updated == 0 {
+        tx.execute(
                 "INSERT INTO workspaces (id, studio_id, root_path, display_name, created_at_ms, last_opened_ms)
                  VALUES (?1, 'video', 'pool://media-inbox', 'Media alerts', ?2, ?2) ON CONFLICT(id) DO NOTHING",
                 (MEDIA_INBOX, alert.created_at_ms),
             )?;
-            tx.execute(
+        tx.execute(
                 "INSERT INTO telemetry_media_jobs
                  (job_id, workspace_id, studio_id, pack, operation, pool_id, endpoint_id, driver_id, status, created_at_ms)
                  VALUES (?1, ?2, 'video', 'unknown', 'unknown', ?3, ?4, ?5, 'ambiguous', ?6)",
@@ -81,18 +102,58 @@ pub(crate) fn save_ambiguity(
                     alert.created_at_ms
                 ],
             )?;
-        }
-        insert_alert(tx, alert)?;
-        Ok(true)
-    })?;
-    if inserted {
-        db.notify_attention_wakeup();
+    }
+    Ok(())
+}
+
+/// Called under the same immediate writer transaction that changes the dispatch status.
+pub(super) fn save_dispatch_ambiguity(
+    tx: &Connection,
+    job: &str,
+    detail: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    let already_open = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attention_queue WHERE kind='ambiguous_alert' AND status<>'resolved'
+         AND json_extract(payload_json,'$.job_id')=?1)", [job], |r| r.get::<_, bool>(0))?;
+    let (pool_id, endpoint_id, driver): (String, String, String) = tx.query_row(
+        "SELECT pool_id, endpoint_id, driver_id FROM job_dispatch_ledger WHERE job_id=?1",
+        [job],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let alert = AmbiguousAlert {
+        alert_id: os_core::id::next_id("ambiguous"),
+        job_id: job.into(),
+        pool_id,
+        endpoint_id,
+        detail: detail.into(),
+        created_at_ms: now,
+        resolved: false,
+        resolved_at_ms: None,
+    };
+    ensure_ambiguous_telemetry(tx, &alert, &driver)?;
+    if !already_open {
+        insert_alert(tx, &alert)?;
     }
     Ok(())
 }
 
 pub(crate) fn initialize_ambiguities(db: &OsDb) -> Result<(), PoolError> {
     let inserted = write(db, |tx| {
+        let missing = tx
+            .prepare(
+                "SELECT job_id, updated_at_ms FROM job_dispatch_ledger d
+            WHERE status='ambiguous' AND NOT EXISTS(SELECT 1 FROM attention_queue a
+            WHERE kind='ambiguous_alert' AND a.status<>'resolved'
+            AND json_extract(a.payload_json,'$.job_id')=d.job_id)",
+            )?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (job, at) in &missing {
+            save_dispatch_ambiguity(tx, job, "Unresolved upstream media dispatch", *at)?;
+        }
         // Build the set of open job IDs once per statement. Both inserts share
         // the writer transaction, so an orphan cannot be acknowledged between them.
         const ORPHANS: &str = "WITH orphans AS (
@@ -112,7 +173,7 @@ pub(crate) fn initialize_ambiguities(db: &OsDb) -> Result<(), PoolError> {
                 'pending', created_at_ms FROM orphans ORDER BY ledger_row"
             ),
             [],
-        )?)
+        )? + missing.len())
     })?;
     if inserted > 0 {
         db.notify_attention_wakeup();

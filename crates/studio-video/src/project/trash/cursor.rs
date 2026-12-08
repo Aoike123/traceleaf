@@ -10,11 +10,11 @@ use std::collections::HashSet;
 impl ManagedTrashStore {
     /// Reads the current monotonic deletion cursor (`deletions.json`).
     pub fn read_deletion_cursor(&self) -> Result<DeletionCursor, TrashError> {
-        if self.journal_path().exists() {
+        if self.journal_path().try_exists()? {
             self.recover_pending_journal()?;
         }
         let guard = self.locks.lock_shared(&self.deletion_cursor_path())?;
-        if self.journal_path().exists() {
+        if self.journal_path().try_exists()? {
             drop(guard);
             self.recover_pending_journal()?;
             let _guard = self.locks.lock_shared(&self.deletion_cursor_path())?;
@@ -26,9 +26,6 @@ impl ManagedTrashStore {
     pub(super) fn read_deletion_cursor_unlocked(&self) -> Result<DeletionCursor, TrashError> {
         self.check_storage()?;
         let path = self.deletion_cursor_path();
-        if !path.exists() {
-            return Ok(DeletionCursor::default());
-        }
         let cursor: DeletionCursor = read_json_or_default(&path)?;
         if cursor.deletion_epoch == 0 && !cursor.deleted_paths.is_empty() {
             return Err(TrashError::CorruptLedger(
@@ -85,10 +82,21 @@ impl ManagedTrashStore {
         transaction: &str,
         deleted_paths: &[String],
     ) -> Result<DeletionCursor, TrashError> {
+        Self::advance_cursor(
+            self.read_deletion_cursor_unlocked()?,
+            transaction,
+            deleted_paths,
+        )
+    }
+
+    pub(super) fn advance_cursor(
+        prev: DeletionCursor,
+        transaction: &str,
+        deleted_paths: &[String],
+    ) -> Result<DeletionCursor, TrashError> {
         if deleted_paths.is_empty() {
-            return self.read_deletion_cursor_unlocked();
+            return Ok(prev);
         }
-        let prev = self.read_deletion_cursor_unlocked()?;
         if prev.transaction.as_deref() == Some(transaction) {
             return Ok(prev);
         }
