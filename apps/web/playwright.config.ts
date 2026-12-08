@@ -1,8 +1,16 @@
 import { defineConfig } from '@playwright/test';
 
+/**
+ * Strict Tauri-Kernel-Only E2E configuration.
+ *
+ * There is intentionally no `webServer` and no browser `channel`: tests connect
+ * to the real WebView2 page exposed by `meridian-desktop` through CDP (see
+ * `e2e/tauri-fixture.ts` and `scripts/run-tauri-e2e.mjs`).
+ */
 export default defineConfig({
   testDir: './e2e',
   timeout: 90_000,
+  workers: 1,
   fullyParallel: false,
   retries: 0,
   reporter: [
@@ -10,15 +18,7 @@ export default defineConfig({
     ['json', { outputFile: 'test-results/playwright-manifest.json' }],
   ],
   use: {
-    baseURL: 'http://127.0.0.1:1420',
-    channel: 'chrome',
-    headless: true,
-  },
-  webServer: {
-    command: 'npm run build && npm run preview -- --host 127.0.0.1 --port 1420 --strictPort',
-    url: 'http://127.0.0.1:1420',
-    reuseExistingServer: false,
-    timeout: 120_000,
+    viewport: { width: 1440, height: 900 },
   },
   projects: [
     {

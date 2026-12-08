@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './tauri-fixture';
 import {
   assertSpaceA11yAndGeometry,
   createErrorCollector,
@@ -13,7 +13,6 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
     page,
   }, testInfo) => {
     const errors = createErrorCollector(page);
-    await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
 
     const viewport = page.viewportSize();
@@ -78,7 +77,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
 
     // 3. Switch to Video Studio (`canvas` & `director`) via `部门/员工切换`
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
-    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first().click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频导演' }).first().click();
 
     await expect(page.locator('.vw-figstage')).toBeVisible();
     if (isMobile) {
@@ -112,7 +111,6 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
     page,
   }, testInfo) => {
     const errors = createErrorCollector(page);
-    await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
     const viewport = page.viewportSize();
     const isMobile = Boolean(viewport && viewport.width <= 768);
@@ -296,7 +294,6 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
     page,
   }, testInfo) => {
     const errors = createErrorCollector(page);
-    await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
     const viewport = page.viewportSize();
     const isMobile = Boolean(viewport && viewport.width <= 768);
@@ -603,7 +600,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — shell, overlays & command s
     await expect(page.locator('.workspace-grid')).toHaveClass(/left-collapsed/);
     const leftRail = page.locator('.left-rail');
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
-    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first().click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频导演' }).first().click();
     await expect(page.locator('.vw-figstage')).toBeVisible();
     await page.keyboard.press('Shift+Backslash');
     if (isMobile) {

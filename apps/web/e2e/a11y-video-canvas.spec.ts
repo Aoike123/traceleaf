@@ -1,4 +1,6 @@
-import { expect, test } from '@playwright/test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { expect, test } from './tauri-fixture';
 import {
   assertMin24HitTarget,
   assertSpaceA11yAndGeometry,
@@ -6,12 +8,19 @@ import {
   dispatchImeComposingEnter,
 } from './a11y-helpers';
 
+function videoWorkspacePath(relativePath: string): string {
+  const root = process.env.MERIDIAN_E2E_VIDEO_WS?.trim();
+  if (!root) {
+    throw new Error('MERIDIAN_E2E_VIDEO_WS is required for the real video-demo fixture');
+  }
+  return path.join(root, ...relativePath.split('/'));
+}
+
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
   test('Video Canvas foreground-exclusive Esc, 0.25x zoom >= 24px targets, keyboard edges/stale badge, 320px FloatingEditor zero-clipping, IME replies, and resize Esc->pointerup rollback', async ({
     page,
   }, testInfo) => {
     const errors = createErrorCollector(page);
-    await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
     const viewport = page.viewportSize();
     const isMobile = Boolean(viewport && viewport.width <= 768);
@@ -19,7 +28,7 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
 
     // Switch to Video Studio
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
-    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first().click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频导演' }).first().click();
     await expect(page.locator('.vw-figstage')).toBeVisible();
 
     // WorkspaceFileTree IME guard + >= 24.0px rename input height (all viewports)
@@ -313,38 +322,29 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
     await expect(pluginOverlay).toHaveCount(0);
     await expect(floatingEditor).toBeVisible();
 
-    // Failed save preserves edited draft and keeps FloatingEditor open with alert
+    // Failed save preserves edited draft and keeps FloatingEditor open with alert.
+    // Flip the real workspace document to read-only so the kernel's atomic rename
+    // fails with a genuine non-CAS I/O error; restore it before the retry save.
     const docTextarea = floatingEditor.locator('textarea');
     await expect(docTextarea).toBeVisible();
     const originalDocText = await docTextarea.inputValue();
     const draftDocText = `${originalDocText}\n\n[草稿保留校验]`;
     await docTextarea.fill(draftDocText);
-    await page.evaluate(() => {
-      const subtleObj = window.crypto?.subtle as unknown as {
-        digest: (...args: unknown[]) => Promise<ArrayBuffer>;
-        __origDigest?: (...args: unknown[]) => Promise<ArrayBuffer>;
-      };
-      if (subtleObj && !subtleObj.__origDigest) {
-        subtleObj.__origDigest = subtleObj.digest.bind(subtleObj);
-        subtleObj.digest = async () => {
-          throw new Error('模拟写入校验失败');
-        };
-      }
-    });
-    await saveBtn.click();
-    await expect(floatingEditor.locator('[role="alert"]')).toContainText('模拟写入校验失败');
-    await expect(floatingEditor).toBeVisible();
-    await expect(docTextarea).toHaveValue(draftDocText);
-    await page.evaluate(() => {
-      const subtleObj = window.crypto?.subtle as unknown as {
-        digest: (...args: unknown[]) => Promise<ArrayBuffer>;
-        __origDigest?: (...args: unknown[]) => Promise<ArrayBuffer>;
-      };
-      if (subtleObj && subtleObj.__origDigest) {
-        subtleObj.digest = subtleObj.__origDigest;
-        delete subtleObj.__origDigest;
-      }
-    });
+    const scriptDocPath = videoWorkspacePath('script/intro.md');
+    const originalMode = fs.statSync(scriptDocPath).mode & 0o777;
+    fs.chmodSync(scriptDocPath, 0o444);
+    try {
+      await saveBtn.click();
+      const saveAlert = floatingEditor.locator('[role="alert"]');
+      await expect(saveAlert).toBeVisible();
+      await expect(saveAlert).toContainText(
+        /Access is denied|permission denied|拒绝访问|os error 5|EACCES|EPERM/i,
+      );
+      await expect(floatingEditor).toBeVisible();
+      await expect(docTextarea).toHaveValue(draftDocText);
+    } finally {
+      fs.chmodSync(scriptDocPath, originalMode);
+    }
     await closeBtn.click();
     await expect(floatingEditor).toHaveCount(0);
     await scriptNode.dblclick();
@@ -355,11 +355,14 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
 
     await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
     await page.waitForTimeout(280);
-    const subNode = page.locator('.vw-node', { hasText: '字幕' }).first();
-    await expect(subNode).toBeVisible();
-    await subNode.dblclick();
+    // The real video-demo workspace exposes a single editable markdown document
+    // (script/intro.md); re-open it and verify the FloatingEditor text surface
+    // keeps its measured geometry and a11y contract across remounts.
+    const textDocNode = page.locator('.vw-node', { hasText: '定稿脚本' }).first();
+    await expect(textDocNode).toBeVisible();
+    await textDocNode.dblclick();
     await expect(floatingEditor).toBeVisible();
-    await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-subtitle');
+    await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-text-remount');
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 

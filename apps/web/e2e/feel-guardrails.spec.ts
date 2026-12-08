@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './tauri-fixture';
 
 test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
   test('enforces single darkroom palette, vertical top-left plugin stack, WorkspaceViewRegistry 3-column flow, dual TitleBar popovers, and zero overflow', async ({
@@ -12,7 +12,6 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
       }
     });
 
-    await page.goto('/');
     await expect(page.locator('.titlebar')).toBeVisible();
 
     // 1. Dark-only theme & zero raw <select>
@@ -236,7 +235,7 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
 
     // 10. Switch to Video Employee via `部门/员工切换` overlay -> Video Studio 3-column viewport
     await leftRail.getByRole('button', { name: /部门\/员工切换/ }).click();
-    const videoEmpCard = page.locator('.org-emp-card button.org-emp-main', { hasText: '视频制作' }).first();
+    const videoEmpCard = page.locator('.org-emp-card button.org-emp-main', { hasText: '视频导演' }).first();
     await expect(videoEmpCard).toBeVisible();
     await videoEmpCard.click();
 
