@@ -54,7 +54,17 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
       expect(centerBox?.width ?? 0).toBeGreaterThanOrEqual(minCenterW);
     } else {
       await expect(leftRail.locator('.left-stack-divider')).toBeVisible();
-      await expect(leftRail.locator('.wt-row').first()).toBeVisible();
+      const group = leftRail.locator('.project-group').filter({ hasText: 'code-demo' });
+      const header = group.locator('.project-group-head');
+      const activeRow = group.locator('.wt-row.is-active');
+      await expect(activeRow).toContainText('code-demo · 主分支');
+      await header.click();
+      await expect(header).toHaveAttribute('aria-expanded', 'false');
+      await page.reload();
+      await expect(header).toHaveAttribute('aria-expanded', 'false');
+      await expect(group.locator('.wt-row')).toHaveCount(0);
+      await header.click();
+      await expect(activeRow).toBeVisible();
     }
 
     // 4. Default Code Studio center stream + coupled CodeRightInspector + absent rightSlot toggle + unified Composer quick-switches
@@ -80,6 +90,7 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
 
     await expect(page.locator('[data-testid="inline-browser-card"]')).toHaveCount(0);
     const openBrowserBtn = page.getByRole('button', { name: /查看会话/ }).first();
+    await expect(openBrowserBtn).toBeEnabled();
     await openBrowserBtn.click();
     await expect(page.locator('[data-testid="inline-browser-card"]')).toBeVisible();
     await page.getByRole('button', { name: /收起会话/ }).first().click();

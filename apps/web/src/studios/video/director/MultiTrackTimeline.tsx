@@ -757,7 +757,7 @@ export function MultiTrackTimeline({
               <button
                 type="button"
                 className="vw-btn vw-btn-ghost"
-                aria-label={`左修剪缩短 ${selectedLayer.name}`}
+                aria-label={`入点+0.2s（左修剪缩短 ${selectedLayer.name}）`}
                 onClick={() => {
                   const preview = computeClipTrimPreview({
                     side: 'left',
@@ -775,7 +775,7 @@ export function MultiTrackTimeline({
               <button
                 type="button"
                 className="vw-btn vw-btn-ghost"
-                aria-label={`右修剪延长 ${selectedLayer.name}`}
+                aria-label={`时长+0.2s（右修剪延长 ${selectedLayer.name}）`}
                 onClick={() => {
                   const preview = computeClipTrimPreview({
                     side: 'right',

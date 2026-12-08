@@ -3,7 +3,6 @@ import { RedoIcon, UndoIcon, ZoomInIcon, ZoomOutIcon } from '../../../shell/Icon
 import { handleMenuKeyboardNav } from '../../../shell/shellTelemetryHelpers.ts';
 import { PortalPopover } from '../components/OverlayPortal.tsx';
 import { EDGE_KIND_LABELS } from './CanvasEdges.tsx';
-import { clampZoom } from './useCanvasGestures.ts';
 
 export interface CanvasHudAndPopoversProps {
   vp: VideoCanvasViewport;
@@ -17,7 +16,7 @@ export interface CanvasHudAndPopoversProps {
   contextMenu: { node: CanvasNode | null; x: number; y: number } | null;
   onUndo: () => void;
   onRedo: () => void;
-  onViewportChange: (vp: VideoCanvasViewport) => void;
+  onZoomChange: (zoom: number) => void;
   onFitToScreen: () => void;
   onCycleGridMode: () => void;
   onCreateGroup: () => void;
@@ -45,7 +44,7 @@ export function CanvasHudAndPopovers({
   contextMenu,
   onUndo,
   onRedo,
-  onViewportChange,
+  onZoomChange,
   onFitToScreen,
   onCycleGridMode,
   onCreateGroup,
@@ -92,7 +91,7 @@ export function CanvasHudAndPopovers({
           style={{ width: 26, height: 24 }}
           title="缩小画布"
           aria-label="缩小画布"
-          onClick={() => onViewportChange({ ...vp, k: clampZoom(vp.k * 0.85) })}
+          onClick={() => onZoomChange(vp.k * 0.85)}
         >
           <ZoomOutIcon size={13} />
         </button>
@@ -101,7 +100,7 @@ export function CanvasHudAndPopovers({
           className="vw-btn vw-btn-ghost vw-mono"
           style={{ height: 24, padding: '0 6px', fontSize: 11 }}
           title="重置缩放至 100%"
-          onClick={() => onViewportChange({ ...vp, k: 1 })}
+          onClick={() => onZoomChange(1)}
         >
           {Math.round(vp.k * 100)}%
         </button>
@@ -111,7 +110,7 @@ export function CanvasHudAndPopovers({
           style={{ width: 26, height: 24 }}
           title="放大画布"
           aria-label="放大画布"
-          onClick={() => onViewportChange({ ...vp, k: clampZoom(vp.k * 1.15) })}
+          onClick={() => onZoomChange(vp.k * 1.15)}
         >
           <ZoomInIcon size={13} />
         </button>

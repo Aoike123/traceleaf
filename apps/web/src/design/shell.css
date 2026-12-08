@@ -358,7 +358,7 @@
   height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--accent-weak);
+  background: var(--surface-card);
   color: var(--accent-bright);
   font-size: var(--fs-micro);
   font-weight: 600;
@@ -1795,9 +1795,6 @@ details[open] > summary .chev {
   }
   .detail-bottom-wrap {
     padding: 4px 10px 10px;
-  }
-  .matrix-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
   .asset-hub-topbar {
     height: auto;

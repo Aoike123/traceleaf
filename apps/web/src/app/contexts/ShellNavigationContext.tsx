@@ -250,7 +250,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   );
   const [expandedProjectIds, setExpandedProjectIds] = useLocalPreference<string[]>(
     'expandedProjectIds',
-    ['pg-meridian'],
+    [],
   );
 
   const [space, setSpace] = useState<SpaceId>(DEFAULT_SPACE);

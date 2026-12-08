@@ -457,6 +457,12 @@ export function clampZoom(k: number) {
   return Math.max(0.25, Math.min(2, Number(k.toFixed(3))));
 }
 
+function zoomAt(vp: VideoCanvasViewport, zoom: number, px: number, py: number): VideoCanvasViewport {
+  const k = clampZoom(zoom);
+  const ratio = k / vp.k;
+  return { k, x: px - (px - vp.x) * ratio, y: py - (py - vp.y) * ratio };
+}
+
 /**
  * Solves cubic-bezier(p1x, p1y, p2x, p2y) y-value for normalized time u in [0, 1].
  * Default curve matches FEEL_SPEC frozen spatial easing: cubic-bezier(0.16, 1, 0.3, 1).
@@ -1045,15 +1051,19 @@ export function useCanvasGestures({
     const curVp = latestVpRef.current;
     if (e.ctrlKey || e.metaKey || (Math.abs(e.deltaY) > 0 && e.deltaX === 0 && !e.shiftKey)) {
       const factor = e.deltaY < 0 ? 1.09 : 0.91;
-      const nextK = clampZoom(curVp.k * factor);
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
-      const worldX = (px - curVp.x) / curVp.k;
-      const worldY = (py - curVp.y) / curVp.k;
-      scheduleViewportUpdate({ k: nextK, x: px - worldX * nextK, y: py - worldY * nextK });
+      scheduleViewportUpdate(zoomAt(curVp, curVp.k * factor, px, py));
     } else {
       scheduleViewportUpdate({ ...curVp, x: curVp.x - e.deltaX, y: curVp.y - e.deltaY });
     }
+  };
+
+  const zoomAtCenter = (zoom: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    cancelFitAnimation();
+    commitViewportImmediate(zoomAt(latestVpRef.current, zoom, stage.clientWidth / 2, stage.clientHeight / 2));
   };
 
   const fitToScreen = useCallback(() => {
@@ -1622,6 +1632,7 @@ export function useCanvasGestures({
     handleStageKeyUp,
     handleStageBlur,
     handleWheel,
+    zoomAtCenter,
     fitToScreen,
     handleStagePointerDown,
     handleNodePointerDown,

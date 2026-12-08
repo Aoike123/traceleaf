@@ -105,8 +105,15 @@ export function useCodeWorktreeState({
     setReadPreview(null);
     setPtyHistory([]);
     setPtyError('');
-    void loadWorktreeState();
-  }, [loadWorktreeState, worktree]);
+    // Status and diff reads prepare a kernel worktree and require its bound thread.
+    if (sessionCtx.thread_id) {
+      void loadWorktreeState();
+    } else {
+      setWorktreeStatus(null);
+      setDiffs([]);
+      setDiffError('');
+    }
+  }, [loadWorktreeState, sessionCtx.thread_id, worktree]);
 
   const handlePrepareWorktree = async () => {
     setWorktreeBusy(true);

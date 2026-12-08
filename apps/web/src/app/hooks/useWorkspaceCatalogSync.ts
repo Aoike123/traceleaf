@@ -17,7 +17,8 @@ import { type RuntimeBridgeInfo, type ThreadSummary, type WorkspaceSummary } fro
 import { formatTimecode } from '../../lib/telemetry-math.ts';
 import { readVideoCreationDefaults } from '../../studios/video/ports/videoPortShared.ts';
 import type { VideoWorkspaceStableActions } from '../contexts/VideoWorkspaceContext.tsx';
-import { resolveAtomicJumpBinding } from './threadStreamingReducer.ts';
+import { useLocalPreference } from '../useLocalPreference.ts';
+import { resolveAtomicJumpBinding, selectScopedThread } from './threadStreamingReducer.ts';
 
 export function isSpaceId(value: string): value is SpaceId {
   return value.trim().length > 0;
@@ -77,7 +78,7 @@ export function useWorkspaceCatalogSync({
   setOpsLog,
   setExpandedProjectIds,
   selectSpace,
-  employees = [],
+  employees,
   activeEmployee = null,
   setActiveEmployeeId,
   setActiveDepartmentId,
@@ -90,6 +91,15 @@ export function useWorkspaceCatalogSync({
     clearPendingInspectorPatch,
     setInspectorParams,
   } = video;
+
+  const [knownProjectIds, setKnownProjectIds] = useLocalPreference<string[]>('knownProjectIds', []);
+  useEffect(() => {
+    const discovered = codeProjects.filter((group) => !knownProjectIds.includes(group.id));
+    if (!discovered.length) return;
+    const defaults = discovered.filter((group) => group.defaultExpanded).map((group) => group.id);
+    setExpandedProjectIds((prev) => [...new Set([...prev, ...defaults])]);
+    setKnownProjectIds((prev) => [...new Set([...prev, ...discovered.map((group) => group.id)])]);
+  }, [codeProjects, knownProjectIds, setExpandedProjectIds, setKnownProjectIds]);
 
   useEffect(() => {
     if (bridge.mode !== 'tauri' || tauriWorkspaces.length === 0) return;
@@ -156,26 +166,44 @@ export function useWorkspaceCatalogSync({
         };
       });
       setCodeProjects(projectedGroups);
-      const firstWorktreeId = projectedGroups[0]?.worktrees[0]?.id ?? null;
-      if (firstWorktreeId) {
-        setActiveWorktreeId((prev) => prev ?? firstWorktreeId);
-      }
     }
   }, [
     bridge.mode,
     setActiveVideoProjectId,
-    setActiveWorktreeId,
     setCodeProjects,
     setVideoProjects,
     tauriThreads,
     tauriWorkspaces,
   ]);
 
+  useEffect(() => {
+    if (!codeProjects.length || !tauriThreads) return;
+    const codeEmployee = activeEmployee?.view_kind === 'code' ? activeEmployee : null;
+    const preferredThreadId = activeThreadIdRef.current;
+    setActiveWorktreeId((prev) => {
+      if (codeProjects.some((group) => group.worktrees.some((wt) => wt.id === prev))) return prev;
+      // An empty workspace's main row is replaced when its first thread arrives.
+      const previousWorkspace = codeProjects.find((group) => prev === `wt-${group.id}`);
+      const workspaceId = previousWorkspace?.workspaceId ?? codeEmployee?.workspace_id ?? undefined;
+      const thread = selectScopedThread(tauriThreads, {
+        studioId: 'code',
+        workspaceId,
+        preferredThreadId,
+        employeeId: codeEmployee?.id,
+        roleId: codeEmployee?.role_id,
+        employees,
+      });
+      if (thread) return thread.isolation_ref ?? thread.id;
+      const group = codeProjects.find((g) => g.workspaceId === workspaceId) ?? codeProjects[0];
+      return group?.worktrees[0]?.id ?? null;
+    });
+  }, [activeEmployee, activeThreadIdRef, codeProjects, employees, setActiveWorktreeId, tauriThreads]);
+
   const jumpToTarget = useCallback(
     (target: AtomicJumpTarget) => {
       const bound = resolveAtomicJumpBinding({
         target,
-        employees,
+        employees: employees ?? [],
         activeEmployee: activeEmployee ?? null,
         codeProjects,
         videoProjects,

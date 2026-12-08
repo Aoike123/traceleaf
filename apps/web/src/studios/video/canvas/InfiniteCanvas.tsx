@@ -590,7 +590,7 @@ export function InfiniteCanvas({
         contextMenu={contextMenu}
         onUndo={onUndo}
         onRedo={onRedo}
-        onViewportChange={onViewportChange}
+        onZoomChange={gestures.zoomAtCenter}
         onFitToScreen={gestures.fitToScreen}
         onCycleGridMode={() => setGridMode((m) => (m === 'full' ? 'fade' : m === 'fade' ? 'off' : 'full'))}
         onCreateGroup={onCreateGroup}
