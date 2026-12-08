@@ -86,6 +86,7 @@ export interface PluginEntryMeta {
   labelZh: string;
   labelEn: string;
   descriptionZh: string;
+  descriptionEn: string;
   keywords: string[];
 }
 
@@ -95,6 +96,7 @@ export const LEFT_PLUGIN_STACK: readonly PluginEntryMeta[] = [
     labelZh: '部门/员工切换',
     labelEn: 'Departments & Bots',
     descriptionZh: '按部门管理员工 (Bot)、角色与绑定工作区',
+    descriptionEn: 'Manage departments, AI employees (bots), roles, and bound workspaces',
     keywords: ['department', 'employee', 'bot', 'org', '部门', '员工', '切换', '新建'],
   },
   {
@@ -102,6 +104,7 @@ export const LEFT_PLUGIN_STACK: readonly PluginEntryMeta[] = [
     labelZh: '全局资产库',
     labelEn: 'Global Asset Hub',
     descriptionZh: '跨项目复用画面、镜头、音色与模板，一键用到项目',
+    descriptionEn: 'Reuse shots, clips, voices, and templates across projects',
     keywords: ['assets', 'library', 'voice', 'template', '资产库', '片库', '音色', '模板'],
   },
   {
@@ -109,6 +112,7 @@ export const LEFT_PLUGIN_STACK: readonly PluginEntryMeta[] = [
     labelZh: '做法与模型组合 Hub',
     labelEn: 'Playbook & Combo Hub',
     descriptionZh: '配置 N:M 做法、ComboHub 备用池链与全局执行护栏',
+    descriptionEn: 'Configure N:M playbooks, ComboHub fallback chains, and guardrails',
     keywords: ['combo', 'hub', 'method', 'sop', 'fallback', 'guardrails', '做法', '模型组合', '备用池'],
   },
   {
@@ -116,6 +120,7 @@ export const LEFT_PLUGIN_STACK: readonly PluginEntryMeta[] = [
     labelZh: '引擎接入',
     labelEn: 'Engine Connectors',
     descriptionZh: '管理对话引擎池、CLI 驱动、媒体/TTS 服务与真实测速',
+    descriptionEn: 'Manage dialogue pools, CLI drivers, media/TTS providers, and probes',
     keywords: ['engines', 'pool', 'cli', 'api', 'tts', 'media', '引擎接入', '测速', '密钥'],
   },
   {
@@ -123,6 +128,7 @@ export const LEFT_PLUGIN_STACK: readonly PluginEntryMeta[] = [
     labelZh: '偏好设置',
     labelEn: 'Preferences',
     descriptionZh: 'D65 暗房语言、布局记忆、画幅默认值与系统诊断',
+    descriptionEn: 'Obsidian theme language, layout memory, canvas defaults, and diagnostics',
     keywords: ['settings', 'preferences', 'language', '偏好设置', '快捷键', '诊断'],
   },
 ];

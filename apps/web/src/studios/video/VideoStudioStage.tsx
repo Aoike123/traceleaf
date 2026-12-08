@@ -52,6 +52,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   } = props;
 
   const shellNav = useOptionalShellNavigation();
+  const isEn = shellNav?.lang === 'en';
   const wb = useOptionalWorkbench();
   const wbRef = useRef(wb);
   wbRef.current = wb;
@@ -460,21 +461,34 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
                 disabled={ws.casConflict.comparing}
                 onClick={() => void ws.compareConflictedDocument()}
               >
-                {ws.casConflict.comparing ? '对比中…' : '对比版本'}
+                {ws.casConflict.comparing
+                  ? isEn
+                    ? 'Comparing…'
+                    : '对比中…'
+                  : isEn
+                    ? 'Compare Versions'
+                    : '对比版本'}
               </button>
               <button
                 type="button"
                 className="btn-inst is-compact"
                 onClick={() => void ws.saveConflictedCopy()}
               >
-                另存副本
+                {isEn ? 'Save Copy' : '另存副本'}
               </button>
               <button
                 type="button"
                 className="btn-inst is-compact"
                 onClick={() => void ws.reloadConflictedDocument()}
               >
-                仅重载此文档
+                {isEn ? 'Reload This File' : '仅重载此文档'}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost is-compact"
+                onClick={() => void ws.discardConflictedDocument()}
+              >
+                {isEn ? 'Discard Local Edits' : '放弃本地修改'}
               </button>
             </div>
           </div>
@@ -547,6 +561,10 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
               onSelectLayer={ws.selectLayer}
               onLoadComposition={ws.loadCompositionDoc}
               onSaveComposition={ws.saveCompositionDoc}
+              onMutateComposition={ws.mutateCompositionDoc}
+              getHistoryCounts={ws.getCompHistoryCounts}
+              onUndoComposition={ws.undoCompositionDoc}
+              onRedoComposition={ws.redoCompositionDoc}
               onAddFrameComment={(timeSec, text) =>
                 ws.addComment({
                   targetId: ws.canvas?.nodes.find((n) => n.kind === 'composition')?.id ?? 'root',

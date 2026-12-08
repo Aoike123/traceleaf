@@ -39,6 +39,13 @@ export interface DirectorStageProps {
   onSelectLayer: (layer: CompositionLayer | null, doc?: CompositionDocument) => void;
   onLoadComposition: (path: string, force?: boolean) => Promise<CompositionDocument | null>;
   onSaveComposition: (path: string, doc: CompositionDocument) => Promise<unknown>;
+  onMutateComposition?: (
+    path: string,
+    updater: (doc: CompositionDocument) => CompositionDocument,
+  ) => void;
+  getHistoryCounts?: (path: string) => { undoCount: number; redoCount: number };
+  onUndoComposition?: (path: string) => void;
+  onRedoComposition?: (path: string) => void;
   onAddFrameComment: (timeSec: number, text: string) => void;
   onReturnToCanvas: () => void;
 }
@@ -76,6 +83,10 @@ export function DirectorStage({
   onSelectLayer,
   onLoadComposition,
   onSaveComposition,
+  onMutateComposition,
+  getHistoryCounts: getExternalHistoryCounts,
+  onUndoComposition,
+  onRedoComposition,
   onAddFrameComment,
   onReturnToCanvas,
 }: DirectorStageProps) {
@@ -207,17 +218,27 @@ export function DirectorStage({
   const mutateActiveDoc = useCallback(
     (updater: (doc: CompositionDocument) => CompositionDocument) => {
       if (!activeDoc) return;
+      if (onMutateComposition) {
+        onMutateComposition(activeEntry.path, updater);
+        return;
+      }
       const next = updater(activeDoc);
       if (next === activeDoc) return;
       setHistoryByComp((prev) => pushCompositionHistory(prev, activeEntry.path, activeDoc, next));
       void onSaveComposition(activeEntry.path, next);
     },
-    [activeDoc, activeEntry.path, onSaveComposition],
+    [activeDoc, activeEntry.path, onMutateComposition, onSaveComposition],
   );
 
-  const historyCounts = getCompositionHistoryCounts(historyByComp, activeEntry.path);
+  const historyCounts = getExternalHistoryCounts
+    ? getExternalHistoryCounts(activeEntry.path)
+    : getCompositionHistoryCounts(historyByComp, activeEntry.path);
 
   const handleUndo = useCallback(() => {
+    if (onUndoComposition) {
+      onUndoComposition(activeEntry.path);
+      return;
+    }
     if (!activeDoc) return;
     let targetDoc: CompositionDocument | null = null;
     setHistoryByComp((prev) => {
@@ -231,9 +252,13 @@ export function DirectorStage({
       onSelectLayer(null, resolvedDoc);
     }
     void onSaveComposition(activeEntry.path, resolvedDoc);
-  }, [activeDoc, activeEntry.path, onSaveComposition, onSelectLayer, selectedLayerId]);
+  }, [activeDoc, activeEntry.path, onSaveComposition, onSelectLayer, onUndoComposition, selectedLayerId]);
 
   const handleRedo = useCallback(() => {
+    if (onRedoComposition) {
+      onRedoComposition(activeEntry.path);
+      return;
+    }
     if (!activeDoc) return;
     let targetDoc: CompositionDocument | null = null;
     setHistoryByComp((prev) => {
@@ -247,7 +272,7 @@ export function DirectorStage({
       onSelectLayer(null, resolvedDoc);
     }
     void onSaveComposition(activeEntry.path, resolvedDoc);
-  }, [activeDoc, activeEntry.path, onSaveComposition, onSelectLayer, selectedLayerId]);
+  }, [activeDoc, activeEntry.path, onRedoComposition, onSaveComposition, onSelectLayer, selectedLayerId]);
 
   const handleSplitLayer = useCallback(
     (layerId: string, atSec: number) => {

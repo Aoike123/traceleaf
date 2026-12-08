@@ -9,6 +9,13 @@ export type CompositionHistoryMap = Record<string, CompositionHistoryEntry>;
 
 const EMPTY_HISTORY: CompositionHistoryEntry = { undo: [], redo: [] };
 
+export function buildWorkspaceCompHistoryKey(
+  workspaceId: string | null | undefined,
+  compPath: string,
+): string {
+  return `${workspaceId?.trim() || 'default'}::${compPath}`;
+}
+
 export function getCompositionHistoryCounts(
   map: CompositionHistoryMap,
   compPath: string,

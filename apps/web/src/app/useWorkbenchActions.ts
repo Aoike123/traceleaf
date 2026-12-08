@@ -1,7 +1,7 @@
 /**
  * Workbench command handlers facade composing streaming dispatch and pool/approval actions.
  */
-import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import { useCallback, useMemo, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type {
   AttentionItem,
   CliBackend,
@@ -32,6 +32,7 @@ import type { ThreadTurnMessage } from '../lib/telemetry-models.ts';
 import { registerStudioWorkspace } from '../lib/thread-actions.ts';
 import type { ComposerQueueItem } from '../shell/Composer.tsx';
 import { useApprovalAndPoolActions, upsertRoleRoute } from './hooks/useApprovalAndPoolActions.ts';
+import type { QueueMigrationOwnerMatch } from './hooks/threadStreamingReducer.ts';
 import {
   resolveCodeWorkspaceId,
   selectScopedThread,
@@ -90,45 +91,59 @@ export interface UseWorkbenchActionsParams {
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
-  onThreadCreatedMigrateQueue?: (fromScopeKey: string, threadId: string) => void;
+  onThreadCreatedMigrateQueue?: (
+    fromScopeKey: string,
+    threadId: string,
+    ownerMatch?: QueueMigrationOwnerMatch,
+  ) => void;
   setOpsLog: Dispatch<SetStateAction<string[]>>;
   setCodeLog: Dispatch<SetStateAction<string[]>>;
 }
 
 export function useWorkbenchActions(params: UseWorkbenchActionsParams) {
-  const pushMessage = (target: 'ops' | 'code', text: string) => {
-    const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-    const entry = `${stamp} · ${text}`;
-    if (target === 'ops') params.setOpsLog((prev) => [...prev, entry]);
-    else params.setCodeLog((prev) => [...prev, entry]);
-  };
+  const { setOpsLog, setCodeLog, setTauriWorkspaces } = params;
+  const pushMessage = useCallback(
+    (target: 'ops' | 'code', text: string) => {
+      const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      const entry = `${stamp} · ${text}`;
+      if (target === 'ops') setOpsLog((prev) => [...prev, entry]);
+      else setCodeLog((prev) => [...prev, entry]);
+    },
+    [setCodeLog, setOpsLog],
+  );
 
-  const handleRegisterWorkspace = async (
-    studioId: StudioId,
-    rootPath: string,
-    displayName?: string,
-  ): Promise<WorkspaceSummary | null> => {
-    const target: 'ops' | 'code' = studioId === 'code' ? 'code' : 'ops';
-    try {
-      const ws = await registerStudioWorkspace(studioId, rootPath, displayName);
-      params.setTauriWorkspaces((prev) =>
-        prev.some((w) => w.id === ws.id) ? prev : [...prev, ws],
-      );
-      pushMessage(target, `已注册工作区 ${ws.display_name}`);
-      return ws;
-    } catch (err) {
-      pushMessage(target, `注册工作区失败: ${formatBridgeError(err)}`);
-      return null;
-    }
-  };
+  const handleRegisterWorkspace = useCallback(
+    async (
+      studioId: StudioId,
+      rootPath: string,
+      displayName?: string,
+    ): Promise<WorkspaceSummary | null> => {
+      const target: 'ops' | 'code' = studioId === 'code' ? 'code' : 'ops';
+      try {
+        const ws = await registerStudioWorkspace(studioId, rootPath, displayName);
+        setTauriWorkspaces((prev) =>
+          prev.some((w) => w.id === ws.id) ? prev : [...prev, ws],
+        );
+        pushMessage(target, `已注册工作区 ${ws.display_name}`);
+        return ws;
+      } catch (err) {
+        pushMessage(target, `注册工作区失败: ${formatBridgeError(err)}`);
+        return null;
+      }
+    },
+    [pushMessage, setTauriWorkspaces],
+  );
 
   const streaming = useThreadStreaming({ ...params, pushMessage });
   const admin = useApprovalAndPoolActions({ ...params, pushMessage });
 
-  return {
-    pushMessage,
-    handleRegisterWorkspace,
-    ...streaming,
-    ...admin,
-  };
+  return useMemo(
+    () => ({
+      pushMessage,
+      handleRegisterWorkspace,
+      ...streaming,
+      ...admin,
+    }),
+    [admin, handleRegisterWorkspace, pushMessage, streaming],
+  );
 }

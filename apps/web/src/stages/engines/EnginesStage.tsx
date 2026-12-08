@@ -21,8 +21,10 @@ import {
 } from '../../app/contexts/ShellNavigationContext.tsx';
 import type {
   CliDriverPreset,
+  CliProtocolDescriptor,
   DriverDescriptor,
   LlmProtocol,
+  LlmProtocolDescriptor,
   PoolEndpoint,
   RoutingStrategy,
 } from '../../contracts/os.ts';
@@ -51,6 +53,8 @@ export interface EnginesStageProps {
   strategies: Record<string, RoutingStrategy>;
   cliPresets?: CliDriverPreset[];
   mediaDriverDescriptors?: DriverDescriptor[];
+  llmProtocolDescriptors?: LlmProtocolDescriptor[];
+  cliProtocolDescriptors?: CliProtocolDescriptor[];
   bridgeStatus?: BridgeStatus;
   onToggleEndpoint: (id: string) => Promise<void> | void;
   onDeleteEndpoint?: (id: string) => Promise<void> | void;
@@ -77,6 +81,8 @@ export function EnginesStage({
   strategies,
   cliPresets,
   mediaDriverDescriptors,
+  llmProtocolDescriptors,
+  cliProtocolDescriptors,
   bridgeStatus: bridgeStatusProp,
   onToggleEndpoint,
   onDeleteEndpoint,
@@ -428,6 +434,8 @@ export function EnginesStage({
             <AddServiceDrawer
               endpoints={endpoints}
               cliPresets={cliPresets}
+              llmProtocolDescriptors={llmProtocolDescriptors}
+              cliProtocolDescriptors={cliProtocolDescriptors}
               editingEndpoint={editingEndpoint}
               onCancel={() => {
                 setAddOpen(false);

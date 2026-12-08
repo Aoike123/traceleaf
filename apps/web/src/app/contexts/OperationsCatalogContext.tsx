@@ -17,6 +17,7 @@ import type {
   AttentionItem,
   CleanupItemViewData,
   CliDriverPreset,
+  CliProtocolDescriptor,
   CodeProjectGroup,
   ComboHubRecord,
   DepartmentRecord,
@@ -24,6 +25,7 @@ import type {
   EmployeeRecord,
   LiveSessionViewData,
   LlmCallTelemetry,
+  LlmProtocolDescriptor,
   McnAccount,
   MediaJobTelemetry,
   MethodComboBinding,
@@ -80,6 +82,10 @@ export interface OperationsCatalogContextValue {
   setStudioDescriptors: Dispatch<SetStateAction<StudioDescriptor[]>>;
   mediaDriverDescriptors: DriverDescriptor[];
   setMediaDriverDescriptors: Dispatch<SetStateAction<DriverDescriptor[]>>;
+  llmProtocolDescriptors: LlmProtocolDescriptor[];
+  setLlmProtocolDescriptors: Dispatch<SetStateAction<LlmProtocolDescriptor[]>>;
+  cliProtocolDescriptors: CliProtocolDescriptor[];
+  setCliProtocolDescriptors: Dispatch<SetStateAction<CliProtocolDescriptor[]>>;
   pendingItems: AttentionItem[] | undefined;
   accountError?: string;
   inboxError?: string;
@@ -180,6 +186,8 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   );
   const [studioDescriptors, setStudioDescriptors] = useState<StudioDescriptor[]>([]);
   const [mediaDriverDescriptors, setMediaDriverDescriptors] = useState<DriverDescriptor[]>([]);
+  const [llmProtocolDescriptors, setLlmProtocolDescriptors] = useState<LlmProtocolDescriptor[]>([]);
+  const [cliProtocolDescriptors, setCliProtocolDescriptors] = useState<CliProtocolDescriptor[]>([]);
 
   const [departments, setDepartments] = useState<DepartmentRecord[]>([]);
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
@@ -236,6 +244,10 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       setStudioDescriptors,
       mediaDriverDescriptors,
       setMediaDriverDescriptors,
+      llmProtocolDescriptors,
+      setLlmProtocolDescriptors,
+      cliProtocolDescriptors,
+      setCliProtocolDescriptors,
       pendingItems: pending.data,
       accountError: accounts.error,
       inboxError: pending.error,
@@ -311,6 +323,8 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       cliPresets.data,
       studioDescriptors,
       mediaDriverDescriptors,
+      llmProtocolDescriptors,
+      cliProtocolDescriptors,
       pending.data,
       accounts.error,
       pending.error,

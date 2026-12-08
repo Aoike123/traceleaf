@@ -47,6 +47,8 @@ export function resolveActiveWorkspaceId(
         worktreeLabel: params.worktreeLabel,
         codeProjects: [...params.codeProjects],
         tauriWorkspaces: [...params.tauriWorkspaces],
+        activeEmployeeWorkspaceId:
+          params.activeEmployee?.view_kind === 'code' ? params.activeEmployee.workspace_id : null,
       }) ||
       (params.activeEmployee?.view_kind === 'code' ? params.activeEmployee.workspace_id : null) ||
       null;

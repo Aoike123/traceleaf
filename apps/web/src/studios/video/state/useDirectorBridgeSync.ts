@@ -15,9 +15,18 @@ import type {
 } from '../../../contracts/video-studio.ts';
 import { inferVideoNodeKind } from '../ports/videoStudioPort.ts';
 import {
+  buildWorkspaceCompHistoryKey,
+  getCompositionHistoryCounts,
+  pushCompositionHistory,
+  redoCompositionHistory,
+  undoCompositionHistory,
+  type CompositionHistoryMap,
+} from '../director/timelineHistory.ts';
+import {
   compositionSaveSlot,
   flushSave,
   isCasConflictError,
+  queueSlotPendingWrite,
   stopSaveTimer,
   type DocumentSaveSlot,
   type WorkspaceSaves,
@@ -110,6 +119,8 @@ export interface StaleNodeNotice {
 export interface CasConflictInfo {
   target: 'canvas' | 'composition';
   path?: string;
+  expectedHash?: string;
+  draftVersion?: number;
   message: string;
   localSummary?: string;
   serverSummary?: string;
@@ -145,6 +156,8 @@ export interface UseDirectorBridgeSyncParams {
   pendingInspectorPatch: Record<string, string> | null;
   onFocusSelection: (selection: VideoFocusSelection | null) => void;
   onClearPendingInspectorPatch: () => void;
+  selectedLayerId?: string | null;
+  onSelectLayer?: (layer: CompositionLayer | null, compDoc?: CompositionDocument) => void;
   showToast: (msg: string) => void;
 }
 
@@ -166,9 +179,14 @@ export function useDirectorBridgeSync({
   pendingInspectorPatch,
   onFocusSelection,
   onClearPendingInspectorPatch,
+  selectedLayerId,
+  onSelectLayer,
   showToast,
 }: UseDirectorBridgeSyncParams) {
   const [compositionStates, setCompositionStates] = useState<Record<string, CompositionLoadState>>({});
+  const [timelineHistoryMap, setTimelineHistoryMap] = useState<CompositionHistoryMap>({});
+  const timelineHistoryRef = useRef(timelineHistoryMap);
+  timelineHistoryRef.current = timelineHistoryMap;
   const compositionsRef = useRef(compositions);
   compositionsRef.current = compositions;
   const ctxRef = useRef(ctx);
@@ -278,16 +296,94 @@ export function useDirectorBridgeSync({
   const saveCompositionDoc = useCallback(
     async (path: string, doc: CompositionDocument) => {
       const slot = compositionSaveSlot(saves, path);
+      compositionsRef.current = { ...compositionsRef.current, [path]: doc };
       setCompositions((prev) => ({ ...prev, [path]: doc }));
       setDirtyCompositions((prev) => ({ ...prev, [path]: true }));
       setCompositionNotice(null);
-      slot.pending = { doc, write: (hash) => port.saveComposition(ctx, path, doc, hash) };
+      queueSlotPendingWrite(
+        slot,
+        doc,
+        (hash) => port.saveComposition(ctxRef.current, path, doc, hash),
+        path,
+      );
       stopSaveTimer(slot);
       slot.timer = window.setTimeout(() => {
         void flushCompositionSave(path, slot).catch(() => {});
       }, 250);
     },
-    [ctx, flushCompositionSave, port, saves, setCompositionNotice, setCompositions, setDirtyCompositions],
+    [flushCompositionSave, port, saves, setCompositionNotice, setCompositions, setDirtyCompositions],
+  );
+
+  const mutateCompositionDoc = useCallback(
+    (
+      path: string,
+      updater: (doc: CompositionDocument) => CompositionDocument,
+      options?: { recordUndo?: boolean },
+    ) => {
+      const current = saves.compositions.get(path)?.pending?.doc ?? compositionsRef.current[path];
+      if (!current) return;
+      const next = updater(current);
+      if (next === current) return;
+      if (options?.recordUndo !== false) {
+        const histKey = buildWorkspaceCompHistoryKey(ctxRef.current.workspace_id, path);
+        setTimelineHistoryMap((prev) => pushCompositionHistory(prev, histKey, current, next));
+      }
+      void saveCompositionDoc(path, next);
+    },
+    [saves, saveCompositionDoc],
+  );
+
+  const getCompHistoryCounts = useCallback(
+    (path: string) =>
+      getCompositionHistoryCounts(
+        timelineHistoryMap,
+        buildWorkspaceCompHistoryKey(ctx.workspace_id, path),
+      ),
+    [ctx.workspace_id, timelineHistoryMap],
+  );
+
+  const undoCompositionDoc = useCallback(
+    (path: string) => {
+      const current = saves.compositions.get(path)?.pending?.doc ?? compositionsRef.current[path];
+      if (!current) return;
+      const histKey = buildWorkspaceCompHistoryKey(ctxRef.current.workspace_id, path);
+      const res = undoCompositionHistory(timelineHistoryRef.current, histKey, current);
+      if (!res.nextDoc) return;
+      timelineHistoryRef.current = res.map;
+      setTimelineHistoryMap(res.map);
+      if (selectedLayerId) {
+        const updatedLayer = res.nextDoc.layers.find((l) => l.id === selectedLayerId) ?? null;
+        if (!updatedLayer) {
+          onSelectLayer?.(null, res.nextDoc);
+        } else if (focusedSelection?.kind === 'layer' && focusedSelection.id === selectedLayerId) {
+          onFocusSelection(compositionLayerToFocusSelection(updatedLayer, res.nextDoc));
+        }
+      }
+      void saveCompositionDoc(path, res.nextDoc);
+    },
+    [focusedSelection, onFocusSelection, onSelectLayer, saveCompositionDoc, saves, selectedLayerId],
+  );
+
+  const redoCompositionDoc = useCallback(
+    (path: string) => {
+      const current = saves.compositions.get(path)?.pending?.doc ?? compositionsRef.current[path];
+      if (!current) return;
+      const histKey = buildWorkspaceCompHistoryKey(ctxRef.current.workspace_id, path);
+      const res = redoCompositionHistory(timelineHistoryRef.current, histKey, current);
+      if (!res.nextDoc) return;
+      timelineHistoryRef.current = res.map;
+      setTimelineHistoryMap(res.map);
+      if (selectedLayerId) {
+        const updatedLayer = res.nextDoc.layers.find((l) => l.id === selectedLayerId) ?? null;
+        if (!updatedLayer) {
+          onSelectLayer?.(null, res.nextDoc);
+        } else if (focusedSelection?.kind === 'layer' && focusedSelection.id === selectedLayerId) {
+          onFocusSelection(compositionLayerToFocusSelection(updatedLayer, res.nextDoc));
+        }
+      }
+      void saveCompositionDoc(path, res.nextDoc);
+    },
+    [focusedSelection, onFocusSelection, onSelectLayer, saveCompositionDoc, saves, selectedLayerId],
   );
 
   const runFsOp = useCallback(
@@ -357,33 +453,48 @@ export function useDirectorBridgeSync({
         onFocusSelection(canvasNodeToFocusSelection(nextNode));
       }
     } else if (focusedSelection.kind === 'layer' && canvas?.rootComposition) {
-      const rootDoc = compositions[canvas.rootComposition];
+      const compPath = canvas.rootComposition;
+      const rootDoc = compositions[compPath];
       if (rootDoc) {
         const targetLayer = rootDoc.layers.find((l) => l.id === focusedSelection.id);
         if (targetLayer) {
-          const nextLayer: CompositionLayer = {
-            ...targetLayer,
-            time: { ...targetLayer.time },
-            transform: { ...(targetLayer.transform ?? {}) },
-            audio: { ...(targetLayer.audio ?? {}) },
-          };
-          for (const [k, v] of entries) {
-            const num = Number(v);
-            if (!Number.isFinite(num)) continue;
-            if (k === 'start') nextLayer.time.start = Math.max(0, num);
-            else if (k === 'duration') nextLayer.time.duration = Math.max(0.2, num);
-            else if (k === 'opacity') nextLayer.transform!.opacity = Math.max(0, Math.min(1, num));
-            else if (k === 'rotation') nextLayer.transform!.rotation = num;
-            else if (k === 'volume') nextLayer.audio!.volume = Math.max(0, Math.min(2, num));
-            else if (k === 'x') nextLayer.transform!.x = num;
-            else if (k === 'y') nextLayer.transform!.y = num;
+          let updatedLayer: CompositionLayer | null = null;
+          let updatedDoc: CompositionDocument | null = null;
+          mutateCompositionDoc(compPath, (doc) => {
+            const curLayer = doc.layers.find((l) => l.id === focusedSelection.id);
+            if (!curLayer) return doc;
+            const nextLayer: CompositionLayer = {
+              ...curLayer,
+              time: { ...curLayer.time },
+              transform: { ...(curLayer.transform ?? {}) },
+              audio: { ...(curLayer.audio ?? {}) },
+            };
+            for (const [k, v] of entries) {
+              const num = Number(v);
+              if (!Number.isFinite(num)) continue;
+              if (k === 'start') nextLayer.time.start = Math.max(0, num);
+              else if (k === 'duration') nextLayer.time.duration = Math.max(0.2, num);
+              else if (k === 'opacity') nextLayer.transform!.opacity = Math.max(0, Math.min(1, num));
+              else if (k === 'rotation') nextLayer.transform!.rotation = num;
+              else if (k === 'volume') nextLayer.audio!.volume = Math.max(0, Math.min(2, num));
+              else if (k === 'x') nextLayer.transform!.x = num;
+              else if (k === 'y') nextLayer.transform!.y = num;
+              else if (k === 'w') {
+                nextLayer.transform!.scaleX = Math.max(0.05, num / Math.max(1, doc.width));
+              } else if (k === 'h') {
+                nextLayer.transform!.scaleY = Math.max(0.05, num / Math.max(1, doc.height));
+              }
+            }
+            updatedLayer = nextLayer;
+            updatedDoc = {
+              ...doc,
+              layers: doc.layers.map((l) => (l.id === curLayer.id ? nextLayer : l)),
+            };
+            return updatedDoc;
+          });
+          if (updatedLayer && updatedDoc) {
+            onFocusSelection(compositionLayerToFocusSelection(updatedLayer, updatedDoc));
           }
-          const nextDoc: CompositionDocument = {
-            ...rootDoc,
-            layers: rootDoc.layers.map((l) => (l.id === targetLayer.id ? nextLayer : l)),
-          };
-          void saveCompositionDoc(canvas.rootComposition, nextDoc);
-          onFocusSelection(compositionLayerToFocusSelection(nextLayer, nextDoc));
         }
       }
     }
@@ -394,7 +505,7 @@ export function useDirectorBridgeSync({
     canvas,
     compositions,
     commitCanvas,
-    saveCompositionDoc,
+    mutateCompositionDoc,
     onFocusSelection,
     onClearPendingInspectorPatch,
   ]);
@@ -457,6 +568,10 @@ export function useDirectorBridgeSync({
     compositionStates,
     loadCompositionDoc,
     saveCompositionDoc,
+    mutateCompositionDoc,
+    getCompHistoryCounts,
+    undoCompositionDoc,
+    redoCompositionDoc,
     flushPendingCompositionSaves,
     runFsOp,
     workspaceFiles,

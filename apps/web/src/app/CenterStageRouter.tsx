@@ -6,11 +6,12 @@
  *   is active, mounts a clean contextual overlay panel above the stage; `Esc` (Tier 2)
  *   or clicking "返回工作区" closes the overlay directly back to the active employee viewport.
  */
-import { useLayoutEffect, useRef } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import {
   DefaultRegisteredStudioHost,
   ensureBuiltinStudiosRegistered,
+  RegisteredStudioDescriptorSlotBridge,
 } from '../app/registerBuiltinStudios.tsx';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import {
@@ -28,21 +29,20 @@ import { StrategyStage } from '../stages/strategy/StrategyStage.tsx';
 
 ensureBuiltinStudiosRegistered();
 
-export function CenterStageRouter() {
+export const CenterStageRouter = memo(function CenterStageRouter() {
   const nav = useShellNavigation();
   const ops = useOperationsCatalog();
   const session = useKernelSession();
-  const { space, activeOverlay, setActiveOverlay } = nav;
+  const { space, activeOverlay, setActiveOverlay, requestNavigation } = nav;
   const { derived, actions } = session;
   const studioHostRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const prevOverlayRef = useRef<typeof activeOverlay>(null);
 
-  const requestCloseOverlay = () => {
-    if (!nav.canCloseOverlay()) return;
-    setActiveOverlay(null);
-  };
+  const requestCloseOverlay = useCallback(() => {
+    requestNavigation(() => setActiveOverlay(null));
+  }, [requestNavigation, setActiveOverlay]);
 
   useEscapeLayer(
     2,
@@ -102,7 +102,21 @@ export function CenterStageRouter() {
         aria-hidden={Boolean(activeOverlay)}
       >
         {studioDescriptor ? (
-          studioDescriptor.renderCenterStage(stageProps)
+          <>
+            {(studioDescriptor.renderLeftSlot ||
+              studioDescriptor.renderRightSlot ||
+              studioDescriptor.buildOverviewSummary) &&
+              studioDescriptor.id !== 'code' &&
+              studioDescriptor.id !== 'video' && (
+                <RegisteredStudioDescriptorSlotBridge
+                  renderLeftSlot={studioDescriptor.renderLeftSlot}
+                  renderRightSlot={studioDescriptor.renderRightSlot}
+                  buildOverviewSummary={studioDescriptor.buildOverviewSummary}
+                  stageProps={stageProps}
+                />
+              )}
+            {studioDescriptor.renderCenterStage(stageProps)}
+          </>
         ) : (
           <DefaultRegisteredStudioHost {...stageProps} />
         )}
@@ -113,20 +127,30 @@ export function CenterStageRouter() {
           ref={overlayRef}
           className="plugin-overlay-layer"
           role="dialog"
-          aria-label={activePluginMeta?.labelZh ?? '工作台插件'}
+          aria-label={
+            nav.lang === 'en'
+              ? activePluginMeta?.labelEn ?? 'Workbench Plugin'
+              : activePluginMeta?.labelZh ?? '工作台插件'
+          }
           tabIndex={-1}
         >
           <header className="plugin-overlay-head">
             <div className="plugin-overlay-crumb">
-              <strong>{activePluginMeta?.labelZh}</strong>
-              <span className="dim">{activePluginMeta?.descriptionZh}</span>
+              <strong>
+                {nav.lang === 'en' ? activePluginMeta?.labelEn : activePluginMeta?.labelZh}
+              </strong>
+              <span className="dim">
+                {nav.lang === 'en'
+                  ? activePluginMeta?.descriptionEn
+                  : activePluginMeta?.descriptionZh}
+              </span>
             </div>
             <button
               type="button"
               className="btn-ghost is-compact"
               onClick={requestCloseOverlay}
             >
-              返回当前工作区 · Esc
+              {nav.lang === 'en' ? 'Back to Workspace · Esc' : '返回当前工作区 · Esc'}
             </button>
           </header>
 
@@ -155,6 +179,8 @@ export function CenterStageRouter() {
                 strategies={ops.poolStrategies}
                 cliPresets={ops.cliPresets}
                 mediaDriverDescriptors={ops.mediaDriverDescriptors}
+                llmProtocolDescriptors={ops.llmProtocolDescriptors}
+                cliProtocolDescriptors={ops.cliProtocolDescriptors}
                 bridgeStatus={ops.bridgeStatus}
                 onToggleEndpoint={actions.handleToggleEndpoint}
                 onDeleteEndpoint={actions.handleDeleteEndpoint}
@@ -190,4 +216,4 @@ export function CenterStageRouter() {
       )}
     </main>
   );
-}
+});

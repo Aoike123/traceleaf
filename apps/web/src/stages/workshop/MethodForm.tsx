@@ -14,6 +14,7 @@ import { BUILTIN_ROLE_PROFILES } from '../../lib/playbook-resolver.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { CheckIcon } from '../../shell/Icons.tsx';
 import {
+  buildMethodRoleOverrideFields,
   buildScopeOptions,
   methodSummary,
   scopeLabel,
@@ -79,6 +80,8 @@ export function MethodForm({
   const [gates, setGates] = useState<GateDraft[]>(() =>
     (version?.gates ?? []).map((gate) => ({ id: crypto.randomUUID(), gate, checks: gate.programmatic_checks.join('，') })),
   );
+  const existingRoleOverrides = version?.role_overrides ?? [];
+  const [clearRoleOverrides, setClearRoleOverrides] = useState(false);
   const [error, setError] = useState('');
   const freeStep = steps.find(({ step }) => !gates.some(({ gate }) => gate.after_step === step.id));
 
@@ -147,6 +150,7 @@ export function MethodForm({
         summary: String(fields.get('summary') ?? '').trim(),
         steps_json: stepsJson,
         gates_json: gates.map(({ gate, checks }) => ({ ...gate, programmatic_checks: splitEntries(checks) })),
+        ...buildMethodRoleOverrideFields(existingRoleOverrides, clearRoleOverrides),
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -273,6 +277,32 @@ export function MethodForm({
           })}
           <button type="button" className="btn-inst" disabled={!freeStep} onClick={addGate}>添加门禁</button>
         </section>
+
+        {existingRoleOverrides.length > 0 && (
+          <section className="workshop-fields" aria-label="角色覆写配置">
+            <h3>角色覆写（{existingRoleOverrides.length} 条）</h3>
+            <p className="dim">
+              {clearRoleOverrides
+                ? '保存新版本时将清空已有角色覆写。'
+                : `保存新版本时默认保留现有 ${existingRoleOverrides.length} 条角色覆写：${existingRoleOverrides.map((o) => humanizeRoleId(o.role_id)).join('、')}`}
+            </p>
+            <button
+              type="button"
+              className="chk-box"
+              role="checkbox"
+              aria-checked={clearRoleOverrides}
+              onClick={() => {
+                onDirtyChange?.();
+                setClearRoleOverrides((v) => !v);
+              }}
+            >
+              <span className="chk-box-ind" aria-hidden="true">
+                {clearRoleOverrides ? <CheckIcon size={10} /> : null}
+              </span>
+              <span>保存时清空已有角色覆写</span>
+            </button>
+          </section>
+        )}
       </fieldset>
       {error && <p role="alert" className="workshop-error">{error}</p>}
       <div className="workshop-actions">

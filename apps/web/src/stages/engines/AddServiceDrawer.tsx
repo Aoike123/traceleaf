@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
 import type {
   CliAuthMode,
   CliDriverPreset,
   CliProtocol,
+  CliProtocolDescriptor,
   LlmProtocol,
+  LlmProtocolDescriptor,
   PoolEndpoint,
 } from '../../contracts/os.ts';
 import { formatBridgeError, type UpsertPoolEndpointRequest } from '../../lib/bridge.ts';
@@ -11,22 +14,17 @@ import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import {
   AUTH_MODE_LABEL,
+  buildCliProtocolOptions,
+  buildLlmProtocolOptions,
   CLI_AUTH_MODE_OPTIONS,
   CLI_PILL_SPECS,
-  CLI_PROTOCOL_OPTIONS,
-  PROTOCOL_LABEL,
 } from './cliPresets.ts';
-
-const LLM_PROTOCOL_OPTIONS: readonly { value: LlmProtocol; label: string }[] = [
-  { value: 'openai_completions', label: 'OpenAI Chat Completions' },
-  { value: 'openai_responses', label: 'OpenAI Responses' },
-  { value: 'anthropic_messages', label: 'Anthropic Messages' },
-  { value: 'google_generative_ai', label: 'Google Gemini API' },
-];
 
 export interface AddServiceDrawerProps {
   endpoints: PoolEndpoint[];
   cliPresets?: CliDriverPreset[];
+  llmProtocolDescriptors?: LlmProtocolDescriptor[];
+  cliProtocolDescriptors?: CliProtocolDescriptor[];
   editingEndpoint: PoolEndpoint | null;
   onCancel: () => void;
   onUpsertEndpoint: (request: UpsertPoolEndpointRequest) => Promise<void>;
@@ -52,10 +50,16 @@ function defaultPoolForProtocol(protocol: LlmProtocol, endpoints: PoolEndpoint[]
 export function AddServiceDrawer({
   endpoints,
   cliPresets,
+  llmProtocolDescriptors,
+  cliProtocolDescriptors,
   editingEndpoint,
   onCancel,
   onUpsertEndpoint,
 }: AddServiceDrawerProps) {
+  const ops = useOptionalOperationsCatalog();
+  const effectiveLlmDescriptors = llmProtocolDescriptors ?? ops?.llmProtocolDescriptors;
+  const effectiveCliDescriptors = cliProtocolDescriptors ?? ops?.cliProtocolDescriptors;
+  const effectiveCliPresets = cliPresets ?? ops?.cliPresets;
   const [addMode, setAddMode] = useState<'api' | 'cli'>('api');
   const [baseUrl, setBaseUrl] = useState('');
   const [modelsText, setModelsText] = useState('');
@@ -128,44 +132,25 @@ export function AddServiceDrawer({
     return Array.from(pills.values());
   }, [cliPresets]);
 
-  const effectiveProtocolOptions = useMemo(() => {
-    const seen = new Set<string>(CLI_PROTOCOL_OPTIONS);
-    const list: { value: string; label: string }[] = CLI_PROTOCOL_OPTIONS.map((value) => ({
-      value,
-      label: PROTOCOL_LABEL[value],
-    }));
-    for (const preset of cliPresets ?? []) {
-      if (preset.protocol && !seen.has(preset.protocol)) {
-        seen.add(preset.protocol);
-        list.push({
-          value: preset.protocol,
-          label: PROTOCOL_LABEL[preset.protocol] ?? preset.protocol,
-        });
-      }
-    }
-    if (cliProtocol && !seen.has(cliProtocol)) {
-      list.push({ value: cliProtocol, label: PROTOCOL_LABEL[cliProtocol] ?? cliProtocol });
-    }
-    return list;
-  }, [cliPresets, cliProtocol]);
+  const effectiveProtocolOptions = useMemo(
+    () =>
+      buildCliProtocolOptions({
+        descriptors: effectiveCliDescriptors,
+        cliPresets: effectiveCliPresets,
+        currentProtocol: cliProtocol,
+      }),
+    [effectiveCliDescriptors, effectiveCliPresets, cliProtocol],
+  );
 
-  const effectiveLlmProtocolOptions = useMemo(() => {
-    const seen = new Set<string>(LLM_PROTOCOL_OPTIONS.map((o) => o.value));
-    const list: { value: string; label: string }[] = [...LLM_PROTOCOL_OPTIONS];
-    for (const ep of endpoints) {
-      if (ep.endpoint_kind.kind === 'llm_api' && ep.endpoint_kind.protocol && !seen.has(ep.endpoint_kind.protocol)) {
-        seen.add(ep.endpoint_kind.protocol);
-        list.push({
-          value: ep.endpoint_kind.protocol,
-          label: `自定义 (${ep.endpoint_kind.protocol})`,
-        });
-      }
-    }
-    if (apiProtocol && !seen.has(apiProtocol)) {
-      list.push({ value: apiProtocol, label: `自定义 (${apiProtocol})` });
-    }
-    return list;
-  }, [apiProtocol, endpoints]);
+  const effectiveLlmProtocolOptions = useMemo(
+    () =>
+      buildLlmProtocolOptions({
+        descriptors: effectiveLlmDescriptors,
+        endpoints,
+        currentProtocol: apiProtocol,
+      }),
+    [apiProtocol, effectiveLlmDescriptors, endpoints],
+  );
 
   const apiPoolOptions = useMemo(() => {
     const ids = new Set<string>([defaultPoolForProtocol(apiProtocol, endpoints)]);

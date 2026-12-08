@@ -1142,13 +1142,31 @@ test('Commands #54-#69: preview fallbacks & Tauri IPC forwarding for Adaptive tr
   assert.deepEqual(switchedHubThread.usage_priority, { mode: 'pinned', pool_id: 'pool_codex_oauth' });
   assert.equal(switchedHubThread.pinned_pool_id, 'pool_codex_oauth');
 
-  const switchedTrackThread = await switchTrack('thr_code_wt1', {
-    track: 'adaptive',
-    pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
-    model: 'gpt-6.2-sol',
-    reasoning_effort: 'high',
-  });
+  // Switching to an incompatible multi-pool track while pinned must fail with conflict unless unpinPool=true
+  await assert.rejects(
+    () =>
+      switchTrack('thr_code_wt1', {
+        track: 'adaptive',
+        pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
+        model: 'gpt-6.2-sol',
+        reasoning_effort: 'high',
+      }),
+    /pinned_pool_conflict/,
+  );
+
+  const switchedTrackThread = await switchTrack(
+    'thr_code_wt1',
+    {
+      track: 'adaptive',
+      pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
+      model: 'gpt-6.2-sol',
+      reasoning_effort: 'high',
+    },
+    true,
+  );
   assert.equal(switchedTrackThread.track.track, 'adaptive');
+  assert.equal(switchedTrackThread.pinned_pool_id, null);
+  assert.deepEqual(switchedTrackThread.usage_priority, { mode: 'matrix' });
 
   const probe = await probePoolEndpoint('ep_openai_primary');
   assert.equal(probe.endpoint_id, 'ep_openai_primary');

@@ -2,11 +2,64 @@ import type { CompositionDocument, VideoCanvasDocument } from '../../../contract
 
 export type SaveResult = { hash: string; persisted?: boolean; message?: string };
 
+export interface SaveConflictMeta {
+  docPath?: string;
+  expectedHash?: string;
+  draftVersion: number;
+}
+
+export class TaggedSaveError extends Error {
+  readonly conflictMeta: SaveConflictMeta;
+
+  constructor(message: string, conflictMeta: SaveConflictMeta) {
+    super(message);
+    this.name = 'TaggedSaveError';
+    this.conflictMeta = conflictMeta;
+  }
+}
+
+export function extractSaveConflictMeta(err: unknown): SaveConflictMeta | null {
+  if (err && typeof err === 'object' && 'conflictMeta' in err) {
+    const meta = (err as { conflictMeta?: SaveConflictMeta }).conflictMeta;
+    if (meta && typeof meta === 'object') return meta;
+  }
+  return null;
+}
+
 export interface DocumentSaveSlot<Document> {
+  docPath?: string;
   hash?: string;
-  pending?: { doc: Document; write: (expectedHash?: string) => Promise<SaveResult> };
+  draftVersion?: number;
+  pending?: {
+    doc: Document;
+    docPath?: string;
+    expectedHash?: string;
+    version?: number;
+    write: (expectedHash?: string) => Promise<SaveResult>;
+  };
   inFlight?: Promise<string | undefined>;
   timer?: number;
+}
+
+export function queueSlotPendingWrite<Document>(
+  slot: DocumentSaveSlot<Document>,
+  doc: Document,
+  write: (expectedHash?: string) => Promise<SaveResult>,
+  docPath?: string,
+): number {
+  const nextVersion = (slot.draftVersion ?? 0) + 1;
+  slot.draftVersion = nextVersion;
+  if (docPath !== undefined) {
+    slot.docPath = docPath;
+  }
+  slot.pending = {
+    doc,
+    docPath: docPath ?? slot.docPath,
+    expectedHash: slot.hash,
+    version: nextVersion,
+    write,
+  };
+  return nextVersion;
 }
 
 export interface WorkspaceSaves {
@@ -19,7 +72,7 @@ const workspaceSaves = new Map<string, WorkspaceSaves>();
 export function getWorkspaceSaves(key: string): WorkspaceSaves {
   const existing = workspaceSaves.get(key);
   if (existing) return existing;
-  const saves: WorkspaceSaves = { canvas: {}, compositions: new Map() };
+  const saves: WorkspaceSaves = { canvas: { docPath: 'canvas.json' }, compositions: new Map() };
   workspaceSaves.set(key, saves);
   return saves;
 }
@@ -29,8 +82,11 @@ export function compositionSaveSlot(
   path: string,
 ): DocumentSaveSlot<CompositionDocument> {
   const existing = saves.compositions.get(path);
-  if (existing) return existing;
-  const slot: DocumentSaveSlot<CompositionDocument> = {};
+  if (existing) {
+    if (!existing.docPath) existing.docPath = path;
+    return existing;
+  }
+  const slot: DocumentSaveSlot<CompositionDocument> = { docPath: path };
   saves.compositions.set(path, slot);
   return slot;
 }
@@ -55,13 +111,24 @@ export function flushSave<Document>(slot: DocumentSaveSlot<Document>): Promise<s
     try {
       while (slot.pending) {
         const pending = slot.pending;
-        const result = await pending.write(slot.hash);
-        if (result.persisted === false) {
-          throw new Error(result.message || '修改尚未保存');
+        const expectedHash = pending.expectedHash ?? slot.hash;
+        const docPath = pending.docPath ?? slot.docPath;
+        try {
+          const result = await pending.write(expectedHash);
+          if (result.persisted === false) {
+            throw new Error(result.message || '修改尚未保存');
+          }
+          if (result.hash) slot.hash = result.hash;
+          if (slot.pending === pending) slot.pending = undefined;
+          message = result.message;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new TaggedSaveError(msg, {
+            docPath,
+            expectedHash,
+            draftVersion: pending.version ?? 0,
+          });
         }
-        if (result.hash) slot.hash = result.hash;
-        if (slot.pending === pending) slot.pending = undefined;
-        message = result.message;
       }
       stopSaveTimer(slot);
       return message;

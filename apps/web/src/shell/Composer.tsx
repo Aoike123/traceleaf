@@ -24,7 +24,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
+import { useEscapeLayer, useOptionalShellNavigation } from '../app/contexts/ShellNavigationContext.tsx';
 import {
   EFFORT_LADDER,
   resolveComposerTrackSwitch,
@@ -32,6 +32,7 @@ import {
   type ComposerTrackModeId,
 } from '../app/hooks/trackResolution.ts';
 import {
+  buildComposerDraftKey,
   computeComposerPopoverPosition,
   deriveComposerPillMeta,
   formatCascadeSourceLabel,
@@ -92,6 +93,7 @@ export type ComposerSendResult = void | boolean | { ok: boolean; error?: string 
 export interface ComposerProps {
   placeholder: string;
   draftKey?: string;
+  targetLabel?: string;
   queue: ComposerQueueItem[];
   model: string;
   effort: string;
@@ -116,6 +118,7 @@ export interface ComposerProps {
 type QuickPopoverId = 'hub' | 'track' | 'effort' | null;
 
 export {
+  buildComposerDraftKey,
   computeComposerPopoverPosition,
   deriveComposerPillMeta,
   formatCascadeSourceLabel,
@@ -131,18 +134,20 @@ export {
 const TRACK_MODES: Array<{
   id: 'adaptive' | 'native' | 'codex' | 'dsh' | 'gemini' | 'acp';
   label: string;
+  labelEn: string;
 }> = [
-  { id: 'adaptive', label: '自适应轮转' },
-  { id: 'native', label: 'API 接口' },
-  { id: 'codex', label: 'Codex' },
-  { id: 'dsh', label: 'DSH' },
-  { id: 'gemini', label: 'Gemini' },
-  { id: 'acp', label: 'ACP 代理' },
+  { id: 'adaptive', label: '自适应轮转', labelEn: 'Adaptive' },
+  { id: 'native', label: 'API 接口', labelEn: 'API' },
+  { id: 'codex', label: 'Codex', labelEn: 'Codex' },
+  { id: 'dsh', label: 'DSH', labelEn: 'DSH' },
+  { id: 'gemini', label: 'Gemini', labelEn: 'Gemini' },
+  { id: 'acp', label: 'ACP 代理', labelEn: 'ACP Agent' },
 ];
 
 export function Composer({
   placeholder,
   draftKey = 'meridian:composer-draft',
+  targetLabel,
   queue,
   model,
   effort,
@@ -164,6 +169,8 @@ export function Composer({
   onChangeEffort,
 }: ComposerProps) {
   const wb = useOptionalWorkbench();
+  const shellNav = useOptionalShellNavigation();
+  const isEn = (shellNav?.lang ?? wb?.lang) === 'en';
   const [text, setText] = useState(() => {
     try {
       return sessionStorage.getItem(draftKey) ?? '';
@@ -200,8 +207,41 @@ export function Composer({
   const isClosingPopover = openPopover === null && renderedPopover !== null;
   const [persistEmployeeDefault, setPersistEmployeeDefault] = useState(false);
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState('');
-  const [failedRetry, setFailedRetry] = useState<PinnedSendFailure<ComposerSendResult> | null>(null);
+  const [sendErrorByKey, setSendErrorByKey] = useState<Record<string, string>>({});
+  const [failedRetryByKey, setFailedRetryByKey] = useState<
+    Record<string, PinnedSendFailure<ComposerSendResult>>
+  >({});
+  const [crossSessionConfirmedKey, setCrossSessionConfirmedKey] = useState<string | null>(null);
+  const sendError = sendErrorByKey[draftKey] ?? '';
+  const failedRetry = failedRetryByKey[draftKey] ?? null;
+  const setSendError = useCallback(
+    (msg: string) => {
+      setSendErrorByKey((prev) => {
+        if (!msg) {
+          if (!(draftKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[draftKey];
+          return next;
+        }
+        return { ...prev, [draftKey]: msg };
+      });
+    },
+    [draftKey],
+  );
+  const setFailedRetry = useCallback(
+    (nextRetry: PinnedSendFailure<ComposerSendResult> | null) => {
+      setFailedRetryByKey((prev) => {
+        if (!nextRetry) {
+          if (!(draftKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[draftKey];
+          return next;
+        }
+        return { ...prev, [draftKey]: nextRetry };
+      });
+    },
+    [draftKey],
+  );
   const [trackError, setTrackError] = useState('');
   const [popoverPos, setPopoverPos] = useState<ComputedPopoverPosition | null>(null);
   const inFlight = useRef(false);
@@ -434,8 +474,7 @@ export function Composer({
     } catch {
       setText('');
     }
-    setSendError('');
-    setFailedRetry(null);
+    setCrossSessionConfirmedKey(null);
   }, [draftKey]);
 
   useEffect(() => {
@@ -470,11 +509,20 @@ export function Composer({
         const errorText =
           typeof result === 'object' && result !== null && result.error
             ? result.error
-            : '指令未能送达，草稿已保留';
+            : isEn
+              ? 'Dispatch failed; draft preserved'
+              : '指令未能送达，草稿已保留';
+        const resolvedLabel =
+          targetLabel ??
+          (wb?.activeEmployee?.name
+            ? `${wb.activeEmployee.name}${thread?.title ? ` · ${thread.title}` : ''}`
+            : thread?.title ?? draftKey);
         setSendError(errorText);
         setFailedRetry({
           text: payloadText,
           intent,
+          draftKey,
+          targetLabel: resolvedLabel,
           threadId: thread?.id ?? null,
           workspaceId: thread?.workspace_id ?? wb?.activeWorkspaceId ?? null,
           employeeId: wb?.activeEmployee?.id ?? null,
@@ -485,10 +533,17 @@ export function Composer({
         setText((draft) => (draft.trim() === payloadText ? '' : draft));
       }
     } catch (error) {
+      const resolvedLabel =
+        targetLabel ??
+        (wb?.activeEmployee?.name
+          ? `${wb.activeEmployee.name}${thread?.title ? ` · ${thread.title}` : ''}`
+          : thread?.title ?? draftKey);
       setSendError(error instanceof Error ? error.message : String(error));
       setFailedRetry({
         text: payloadText,
         intent,
+        draftKey,
+        targetLabel: resolvedLabel,
         threadId: thread?.id ?? null,
         workspaceId: thread?.workspace_id ?? wb?.activeWorkspaceId ?? null,
         employeeId: wb?.activeEmployee?.id ?? null,
@@ -507,8 +562,23 @@ export function Composer({
   };
 
   const retryFailedSend = async () => {
-    const dispatch = resolveRetryDispatch(failedRetry, text.trim(), sendIntent, onSend);
+    const dispatch = resolveRetryDispatch(failedRetry, text.trim(), sendIntent, onSend, {
+      draftKey,
+      workspaceId: thread?.workspace_id ?? wb?.activeWorkspaceId ?? null,
+      employeeId: wb?.activeEmployee?.id ?? null,
+      threadId: thread?.id ?? null,
+    });
     if (!dispatch.text) return;
+    if (dispatch.crossSessionMismatch && crossSessionConfirmedKey !== draftKey) {
+      setCrossSessionConfirmedKey(draftKey);
+      setSendError(
+        isEn
+          ? `${dispatch.mismatchReason ?? 'Target session changed'}. Click retry again to confirm sending to original target (${dispatch.targetLabel || dispatch.threadId || 'previous thread'}).`
+          : `${dispatch.mismatchReason ?? '目标会话已切换'}。请再次点击重试确认发送到原目标（${dispatch.targetLabel || dispatch.threadId || '原会话'}）`,
+      );
+      return;
+    }
+    setCrossSessionConfirmedKey(null);
     await executeSend(dispatch.text, dispatch.intent, dispatch.run);
   };
 
@@ -536,13 +606,19 @@ export function Composer({
           : { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null }
       : cascade?.effectiveTrack);
   const activeMode = inferActiveTrackMode(effectiveTrackForMode);
-  const activeModeLabel =
-    TRACK_MODES.find((m) => m.id === activeMode)?.label ?? '自适应轮转';
+  const activeModeObj = TRACK_MODES.find((m) => m.id === activeMode);
+  const activeModeLabel = activeModeObj
+    ? isEn
+      ? activeModeObj.labelEn
+      : activeModeObj.label
+    : isEn
+      ? 'Adaptive'
+      : '自适应轮转';
   const effectiveModelLabel =
     model ||
     cascade?.effectiveTrack.model ||
     modelOptions[0] ||
-    '自动匹配';
+    (isEn ? 'Auto' : '自动匹配');
   const usagePriority: UsagePriority = cascade?.effectiveUsagePriority ?? { mode: 'matrix' };
   const dialoguePools = useMemo(() => {
     const seen = new Set<string>();
@@ -633,7 +709,7 @@ export function Composer({
   ): Promise<boolean> => {
     setTrackError('');
     if (!wb) {
-      if (nextModel && nextModel !== '自动匹配') onChangeModel(nextModel);
+      if (nextModel && nextModel !== '自动匹配' && nextModel !== 'Auto') onChangeModel(nextModel);
       return true;
     }
     const prevModel = model;
@@ -651,7 +727,7 @@ export function Composer({
       roleRoutes: wb.roleRoutes ?? [],
       roleId,
       studioId,
-      requestedModel: nextModel === '自动匹配' ? null : nextModel,
+      requestedModel: nextModel === '自动匹配' || nextModel === 'Auto' ? null : nextModel,
       requestedEffort: effort || null,
       explicitPoolId: cascade?.effectivePinnedPoolId,
       fallbackPoolIds:
@@ -666,9 +742,9 @@ export function Composer({
     }
 
     const chosenModel =
-      resolved.resolvedModel && resolved.resolvedModel !== '自动匹配'
+      resolved.resolvedModel && resolved.resolvedModel !== '自动匹配' && resolved.resolvedModel !== 'Auto'
         ? resolved.resolvedModel
-        : nextModel && nextModel !== '自动匹配'
+        : nextModel && nextModel !== '自动匹配' && nextModel !== 'Auto'
           ? nextModel
           : '';
     if (chosenModel) {
@@ -747,7 +823,10 @@ export function Composer({
       roleRoutes: wb.roleRoutes ?? [],
       roleId,
       studioId,
-      requestedModel: effectiveModelLabel === '自动匹配' ? null : effectiveModelLabel,
+      requestedModel:
+        effectiveModelLabel === '自动匹配' || effectiveModelLabel === 'Auto'
+          ? null
+          : effectiveModelLabel,
       requestedEffort: nextEffort,
       explicitPoolId: cascade?.effectivePinnedPoolId,
       fallbackPoolIds:
@@ -823,7 +902,7 @@ export function Composer({
           data-state={isClosingPopover ? 'closing' : 'open'}
           aria-hidden={isClosingPopover ? true : undefined}
           role="dialog"
-          aria-label="组合配置快速切换"
+          aria-label={isEn ? 'Quick ComboHub switch' : '组合配置快速切换'}
           style={
             popoverPos
               ? {
@@ -838,12 +917,12 @@ export function Composer({
         >
           <div className="composer-popover-head">
             <div className="composer-popover-title-row">
-              <strong>组合配置 Hub</strong>
+              <strong>{isEn ? 'Combo Hub' : '组合配置 Hub'}</strong>
               <span className="composer-source-badge" data-source={pillMeta.hub.source}>
                 {pillMeta.hub.sourceLabel}
               </span>
               {pillMeta.isPendingNewThread && (
-                <span className="composer-pending-badge">待建预览</span>
+                <span className="composer-pending-badge">{isEn ? 'Pending' : '待建预览'}</span>
               )}
             </div>
             <div className="action-row" style={{ flex: 'none' }}>
@@ -857,7 +936,7 @@ export function Composer({
                     });
                   }}
                 >
-                  恢复继承
+                  {isEn ? 'Revert Inherited' : '恢复继承'}
                 </button>
               )}
             </div>
@@ -869,12 +948,18 @@ export function Composer({
               checked={persistEmployeeDefault}
               onChange={(e) => setPersistEmployeeDefault(e.target.checked)}
             />
-            <span>设为该员工默认（Employee Default）</span>
+            <span>{isEn ? 'Set as Employee Default' : '设为该员工默认（Employee Default）'}</span>
             <span
               className="composer-source-badge"
               data-source={persistEmployeeDefault ? 'employee' : 'thread'}
             >
-              {persistEmployeeDefault ? '员工默认' : '本会话'}
+              {persistEmployeeDefault
+                ? isEn
+                  ? 'Employee'
+                  : '员工默认'
+                : isEn
+                  ? 'Session'
+                  : '本会话'}
             </span>
           </label>
 
@@ -886,14 +971,18 @@ export function Composer({
 
           {cascade?.context.missing_combo_hub && (
             <div className="composer-notice">
-              原组合配置已不存在，当前已安全回退
+              {isEn
+                ? 'Original Combo Hub is unavailable; safely reverted'
+                : '原组合配置已不存在，当前已安全回退'}
             </div>
           )}
 
           <div className="composer-popover-list">
             {comboHubs.length === 0 ? (
               <div className="composer-popover-empty">
-                暂无组合配置，请在左侧“做法与模型组合 Hub”创建
+                {isEn
+                  ? 'No Combo Hubs yet — create one in Methods & Combo Hubs'
+                  : '暂无组合配置，请在左侧“做法与模型组合 Hub”创建'}
               </div>
             ) : (
               comboHubs.map((hub) => {
@@ -910,7 +999,7 @@ export function Composer({
                     }}
                   >
                     <span className="ellipsis">{hub.name}</span>
-                    {selected && <span className="dim">当前</span>}
+                    {selected && <span className="dim">{isEn ? 'Current' : '当前'}</span>}
                   </button>
                 );
               })
@@ -918,7 +1007,7 @@ export function Composer({
           </div>
 
           <div className="composer-popover-sec">
-            <span className="composer-popover-sec-label">调度方式</span>
+            <span className="composer-popover-sec-label">{isEn ? 'Scheduling' : '调度方式'}</span>
             <div className="seg-pills">
               <button
                 type="button"
@@ -930,7 +1019,7 @@ export function Composer({
                   }
                 }}
               >
-                智能矩阵轮转
+                {isEn ? 'Matrix Auto' : '智能矩阵轮转'}
               </button>
               <button
                 type="button"
@@ -947,7 +1036,7 @@ export function Composer({
                   }
                 }}
               >
-                指定算力池
+                {isEn ? 'Pinned Pool' : '指定算力池'}
               </button>
             </div>
             {usagePriority.mode === 'pinned' && dialoguePools.length > 0 && activeHub && (
@@ -986,7 +1075,7 @@ export function Composer({
           data-state={isClosingPopover ? 'closing' : 'open'}
           aria-hidden={isClosingPopover ? true : undefined}
           role="dialog"
-          aria-label="主控引擎与模型"
+          aria-label={isEn ? 'Primary Engine & Model' : '主控引擎与模型'}
           style={
             popoverPos
               ? {
@@ -1001,17 +1090,19 @@ export function Composer({
         >
           <div className="composer-popover-head">
             <div className="composer-popover-title-row">
-              <strong>主控引擎与模型</strong>
+              <strong>{isEn ? 'Engine & Model' : '主控引擎与模型'}</strong>
               <span className="composer-source-badge" data-source={pillMeta.track.source}>
                 {pillMeta.track.sourceLabel}
               </span>
               {pillMeta.isPendingNewThread && (
-                <span className="composer-pending-badge">待建预览</span>
+                <span className="composer-pending-badge">{isEn ? 'Pending' : '待建预览'}</span>
               )}
             </div>
             <div className="action-row" style={{ flex: 'none' }}>
               {writeToolLocked && (
-                <span className="attribution-pill">写工具锁：仅允许重跑</span>
+                <span className="attribution-pill">
+                  {isEn ? 'Write Locked: Rerun Only' : '写工具锁：仅允许重跑'}
+                </span>
               )}
               {pillMeta.track.canRevert && !writeToolLocked && (
                 <button
@@ -1023,7 +1114,7 @@ export function Composer({
                     });
                   }}
                 >
-                  恢复继承
+                  {isEn ? 'Revert Inherited' : '恢复继承'}
                 </button>
               )}
             </div>
@@ -1036,7 +1127,7 @@ export function Composer({
           )}
 
           <div className="composer-popover-sec">
-            <span className="composer-popover-sec-label">执行轨道</span>
+            <span className="composer-popover-sec-label">{isEn ? 'Track' : '执行轨道'}</span>
             <div className="seg-pills">
               {TRACK_MODES.map((m) => (
                 <button
@@ -1047,7 +1138,7 @@ export function Composer({
                   aria-pressed={activeMode === m.id}
                   onClick={() => void handleSwitchTrackMode(m.id, effectiveModelLabel)}
                 >
-                  {m.label}
+                  {isEn ? m.labelEn : m.label}
                 </button>
               ))}
             </div>
@@ -1056,7 +1147,9 @@ export function Composer({
           <div className="composer-popover-list">
             {modelOptions.length === 0 ? (
               <div className="composer-popover-empty">
-                尚未探测到可用模型，请在“引擎接入”添加服务
+                {isEn
+                  ? 'No available models detected; add endpoints in Engine Pools'
+                  : '尚未探测到可用模型，请在“引擎接入”添加服务'}
               </div>
             ) : (
               modelOptions.map((m) => (
@@ -1071,7 +1164,9 @@ export function Composer({
                   }}
                 >
                   <span className="mono ellipsis">{m}</span>
-                  {effectiveModelLabel === m && <span className="dim">当前</span>}
+                  {effectiveModelLabel === m && (
+                    <span className="dim">{isEn ? 'Current' : '当前'}</span>
+                  )}
                 </button>
               ))
             )}
@@ -1090,7 +1185,7 @@ export function Composer({
           data-state={isClosingPopover ? 'closing' : 'open'}
           aria-hidden={isClosingPopover ? true : undefined}
           role="dialog"
-          aria-label="思考强度与执行基线"
+          aria-label={isEn ? 'Reasoning Effort & Execution Baseline' : '思考强度与执行基线'}
           style={
             popoverPos
               ? {
@@ -1105,17 +1200,17 @@ export function Composer({
         >
           <div className="composer-popover-head">
             <div className="composer-popover-title-row">
-              <strong>思考强度</strong>
+              <strong>{isEn ? 'Reasoning Effort' : '思考强度'}</strong>
               <span className="composer-source-badge" data-source={pillMeta.effort.source}>
                 {pillMeta.effort.sourceLabel}
               </span>
               {pillMeta.isPendingNewThread && (
-                <span className="composer-pending-badge">待建预览</span>
+                <span className="composer-pending-badge">{isEn ? 'Pending' : '待建预览'}</span>
               )}
             </div>
             <div className="action-row" style={{ flex: 'none' }}>
               {cascade?.context.clamped_effort && (
-                <span className="attribution-pill">已按上限钳位</span>
+                <span className="attribution-pill">{isEn ? 'Clamped' : '已按上限钳位'}</span>
               )}
               {pillMeta.effort.canRevert && (
                 <button
@@ -1127,7 +1222,7 @@ export function Composer({
                     });
                   }}
                 >
-                  恢复继承
+                  {isEn ? 'Revert Inherited' : '恢复继承'}
                 </button>
               )}
             </div>
@@ -1160,10 +1255,16 @@ export function Composer({
               <details className="composer-advanced-sec">
                 <summary className="composer-advanced-summary">
                   <ChevronIcon className="chev" size={10} />
-                  <span>全局执行基线（{humanizeExecutionBaseline(wb.executionBaseline)}）</span>
+                  <span>
+                    {isEn
+                      ? `Global Baseline (${humanizeExecutionBaseline(wb.executionBaseline)})`
+                      : `全局执行基线（${humanizeExecutionBaseline(wb.executionBaseline)}）`}
+                  </span>
                 </summary>
                 <div className="dim" style={{ marginTop: 4, fontSize: 11 }}>
-                  作用域：全局（Global · 影响全部会话与员工）
+                  {isEn
+                    ? 'Scope: Global (applies to all sessions & employees)'
+                    : '作用域：全局（Global · 影响全部会话与员工）'}
                 </div>
                 <div className="seg-pills" style={{ marginTop: 6 }}>
                   {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
@@ -1187,7 +1288,9 @@ export function Composer({
             ) : (
               <div className="composer-popover-sec" style={{ marginTop: 4 }}>
                 <span className="composer-popover-sec-label">
-                  全局执行基线（Global · 影响全部会话）
+                  {isEn
+                    ? 'Global Execution Baseline (Applies to All Sessions)'
+                    : '全局执行基线（Global · 影响全部会话）'}
                 </span>
                 <div className="seg-pills">
                   {(['lean', 'risk_tested', 'custom'] as ExecutionBaseline[]).map((modeId) => (
@@ -1234,13 +1337,21 @@ export function Composer({
                 aria-hidden="true"
                 style={{ marginRight: 6 }}
               />
-              {queue[0]?.status === 'failed'
-                ? `队首发送失败（保留在队首，共 ${queueSummary.totalCount} 条）`
-                : queue[0]?.status === 'dispatching'
-                  ? `正在派发队首待办（共 ${queueSummary.totalCount} 条）`
-                  : thread?.status === 'running'
-                    ? `顺序待办队列（当前轮结束后逐条发送，共 ${queueSummary.totalCount} 条）`
-                    : `待执行队列已就绪（共 ${queueSummary.totalCount} 条，可立即派发）`}
+              {isEn
+                ? queue[0]?.status === 'failed'
+                  ? `Head item failed (kept first, ${queueSummary.totalCount} total)`
+                  : queue[0]?.status === 'dispatching'
+                    ? `Dispatching head follow-up (${queueSummary.totalCount} total)`
+                    : thread?.status === 'running'
+                      ? `Queued follow-ups (sending sequentially after turn, ${queueSummary.totalCount} total)`
+                      : `Queued follow-ups ready (${queueSummary.totalCount} total)`
+                : queue[0]?.status === 'failed'
+                  ? `队首发送失败（保留在队首，共 ${queueSummary.totalCount} 条）`
+                  : queue[0]?.status === 'dispatching'
+                    ? `正在派发队首待办（共 ${queueSummary.totalCount} 条）`
+                    : thread?.status === 'running'
+                      ? `顺序待办队列（当前轮结束后逐条发送，共 ${queueSummary.totalCount} 条）`
+                      : `待执行队列已就绪（共 ${queueSummary.totalCount} 条，可立即派发）`}
             </span>
             <div className="action-row" style={{ flex: 'none' }}>
               {queueSummary.isCollapsible && (
@@ -1250,9 +1361,13 @@ export function Composer({
                   aria-expanded={queueSummary.expanded}
                   onClick={() => setQueueListExpanded((v) => !v)}
                 >
-                  {queueSummary.expanded
-                    ? '收起队列'
-                    : `展开全部 (${queueSummary.totalCount})`}
+                  {isEn
+                    ? queueSummary.expanded
+                      ? 'Collapse Queue'
+                      : `Show All (${queueSummary.totalCount})`
+                    : queueSummary.expanded
+                      ? '收起队列'
+                      : `展开全部 (${queueSummary.totalCount})`}
                 </button>
               )}
               {queue[0]?.status !== 'failed' &&
@@ -1264,7 +1379,7 @@ export function Composer({
                     className="btn-inst is-compact"
                     onClick={onDispatchQueueHead}
                   >
-                    立即派发
+                    {isEn ? 'Dispatch Now' : '立即派发'}
                   </button>
                 )}
             </div>
@@ -1289,15 +1404,15 @@ export function Composer({
                     className="btn-inst is-compact"
                     onClick={onRetryQueueHead}
                   >
-                    重试
+                    {isEn ? 'Retry' : '重试'}
                   </button>
                 )}
                 <button
                   type="button"
                   className="icon-btn"
                   onClick={() => onRemoveQueue(item.id)}
-                  title="移出待办"
-                  aria-label="移出待办"
+                  title={isEn ? 'Remove queued item' : '移出待办'}
+                  aria-label={isEn ? 'Remove queued item' : '移出待办'}
                 >
                   <CloseIcon />
                 </button>
@@ -1306,7 +1421,11 @@ export function Composer({
           </div>
           {queueSummary.hiddenCount > 0 && (
             <div className="composer-queue-collapsed-hint">
-              <span>已折叠其余 {queueSummary.hiddenCount} 条待办（共 {queueSummary.totalCount} 条）</span>
+              <span>
+                {isEn
+                  ? `${queueSummary.hiddenCount} more queued (${queueSummary.totalCount} total)`
+                  : `已折叠其余 ${queueSummary.hiddenCount} 条待办（共 ${queueSummary.totalCount} 条）`}
+              </span>
             </div>
           )}
         </div>
@@ -1315,12 +1434,13 @@ export function Composer({
       {queueOpen && (
         <div id={queuePanelId} className="composer-queue-add">
           <span className="composer-queue-label">
-            新增
+            {isEn ? 'Add' : '新增'}
           </span>
           <input
             type="text"
             value={queueDraft}
-            placeholder="添加到下一步待办…"
+            placeholder={isEn ? 'Add next follow-up prompt…' : '添加到下一步待办…'}
+            aria-label={isEn ? 'Add next follow-up prompt' : '添加到下一步待办'}
             onChange={(e) => setQueueDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
@@ -1334,7 +1454,7 @@ export function Composer({
             className="btn-inst is-compact"
             onClick={submitQueue}
           >
-            加入
+            {isEn ? 'Queue' : '加入'}
           </button>
         </div>
       )}
@@ -1357,18 +1477,35 @@ export function Composer({
 
       {sendError && (
         <div role="alert" className="composer-error-banner">
-          <span className="ellipsis">{sendError}</span>
+          <span className="ellipsis">
+            {sendError}
+            {failedRetry?.targetLabel
+              ? isEn
+                ? ` · Target: ${failedRetry.targetLabel}`
+                : ` · 目标：${failedRetry.targetLabel}`
+              : ''}
+          </span>
           <div className="action-row" style={{ flex: 'none' }}>
             <button
               type="button"
               className="btn-inst is-compact"
               onClick={() => void retryFailedSend()}
             >
-              {failedRetry?.intent === 'steer'
-                ? '重试插话'
-                : failedRetry?.intent === 'method'
-                  ? '重试启动'
-                  : '重试'}
+              {crossSessionConfirmedKey === draftKey
+                ? isEn
+                  ? 'Confirm Retry Target'
+                  : '确认重试原目标'
+                : failedRetry?.intent === 'steer'
+                  ? isEn
+                    ? 'Retry Steer'
+                    : '重试插话'
+                  : failedRetry?.intent === 'method'
+                    ? isEn
+                      ? 'Retry Launch'
+                      : '重试启动'
+                    : isEn
+                      ? 'Retry'
+                      : '重试'}
             </button>
             <button
               type="button"
@@ -1378,7 +1515,7 @@ export function Composer({
                 setFailedRetry(null);
               }}
             >
-              忽略
+              {isEn ? 'Dismiss' : '忽略'}
             </button>
           </div>
         </div>
@@ -1388,7 +1525,7 @@ export function Composer({
         <div role="alert" className="composer-error-banner">
           <span className="ellipsis">{trackError}</span>
           <button type="button" className="btn-ghost is-compact" onClick={() => setTrackError('')}>
-            忽略
+            {isEn ? 'Dismiss' : '忽略'}
           </button>
         </div>
       )}
@@ -1399,8 +1536,8 @@ export function Composer({
             type="button"
             className={`quick-trigger is-icon-only ${queueOpen ? 'is-open' : ''}`}
             onClick={() => setQueueOpen((v) => !v)}
-            title="添加到下一步待办"
-            aria-label="添加到下一步待办"
+            title={isEn ? 'Add to queued follow-ups' : '添加到下一步待办'}
+            aria-label={isEn ? 'Add to queued follow-ups' : '添加到下一步待办'}
             aria-expanded={queueOpen}
             aria-controls={queueOpen ? queuePanelId : undefined}
           >
@@ -1419,7 +1556,11 @@ export function Composer({
                 aria-expanded={openPopover === 'track'}
                 aria-controls={renderedPopover === 'track' ? trackPopoverId : undefined}
                 onClick={() => setOpenPopover((p) => (p === 'track' ? null : 'track'))}
-                title={`切换主控引擎与模型（${pillMeta.track.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`}
+                title={
+                  isEn
+                    ? `Switch engine & model (${pillMeta.track.sourceLabel}${pillMeta.isPendingNewThread ? ' · Pending' : ''})`
+                    : `切换主控引擎与模型（${pillMeta.track.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`
+                }
               >
                 <span className="ellipsis composer-caps-track">
                   {activeModeLabel} · {effectiveModelLabel}
@@ -1428,8 +1569,11 @@ export function Composer({
                   {pillMeta.track.sourceLabel}
                 </span>
                 {writeToolLocked && (
-                  <span className="attribution-pill" title="已执行写入工具，本轮失败仅允许同轨重跑">
-                    锁轨
+                  <span
+                    className="attribution-pill"
+                    title={isEn ? 'Write tool executed; only same-track rerun allowed' : '已执行写入工具，本轮失败仅允许同轨重跑'}
+                  >
+                    {isEn ? 'Locked' : '锁轨'}
                   </span>
                 )}
                 <ChevronIcon size={10} />
@@ -1443,10 +1587,10 @@ export function Composer({
             aria-expanded={secondaryConfigsOpen}
             aria-controls={secondaryConfigsId}
             onClick={() => setSecondaryConfigsOpen((v) => !v)}
-            title="展开或收起组合配置与思考强度"
+            title={isEn ? 'Toggle Combo Hub and reasoning effort' : '展开或收起组合配置与思考强度'}
           >
             <HubIcon size={12} />
-            <span>{secondaryConfigsOpen ? '收起配置' : '配置'}</span>
+            <span>{isEn ? (secondaryConfigsOpen ? 'Less' : 'Config') : secondaryConfigsOpen ? '收起配置' : '配置'}</span>
             <ChevronIcon size={10} />
           </button>
 
@@ -1464,23 +1608,30 @@ export function Composer({
                 aria-expanded={openPopover === 'hub'}
                 aria-controls={renderedPopover === 'hub' ? hubPopoverId : undefined}
                 onClick={() => setOpenPopover((p) => (p === 'hub' ? null : 'hub'))}
-                title={`切换当前对话组合配置（${pillMeta.hub.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`}
+                title={
+                  isEn
+                    ? `Switch Combo Hub (${pillMeta.hub.sourceLabel}${pillMeta.isPendingNewThread ? ' · Pending' : ''})`
+                    : `切换当前对话组合配置（${pillMeta.hub.sourceLabel}${pillMeta.isPendingNewThread ? ' · 待建预览' : ''}）`
+                }
               >
                 <HubIcon size={12} />
                 <span className="ellipsis composer-caps-hub">
-                  {activeHub?.name ?? '默认组合'}
+                  {activeHub?.name ?? (isEn ? 'Default Hub' : '默认组合')}
                 </span>
                 <span className="composer-source-badge" data-source={pillMeta.hub.source}>
                   {pillMeta.hub.sourceLabel}
                 </span>
                 {pillMeta.isPendingNewThread && (
-                  <span className="composer-pending-badge">待建预览</span>
+                  <span className="composer-pending-badge">{isEn ? 'Pending' : '待建预览'}</span>
                 )}
                 {cascade?.substitutedFrom && (
-                  <span className="attribution-pill">↪ 替补</span>
+                  <span className="attribution-pill">{isEn ? '↪ Sub' : '↪ 替补'}</span>
                 )}
                 {cascade?.context.missing_combo_hub && (
-                  <span className="sdot is-warn" title="原组合配置已移除，已回退默认组合" />
+                  <span
+                    className="sdot is-warn"
+                    title={isEn ? 'Original Combo Hub removed; reverted to default' : '原组合配置已移除，已回退默认组合'}
+                  />
                 )}
                 <ChevronIcon size={10} />
               </button>
@@ -1495,7 +1646,7 @@ export function Composer({
                 aria-expanded={openPopover === 'effort'}
                 aria-controls={renderedPopover === 'effort' ? effortPopoverId : undefined}
                 onClick={() => setOpenPopover((p) => (p === 'effort' ? null : 'effort'))}
-                title={`调整思考强度（${pillMeta.effort.sourceLabel}）`}
+                title={isEn ? `Adjust reasoning effort (${pillMeta.effort.sourceLabel})` : `调整思考强度（${pillMeta.effort.sourceLabel}）`}
               >
                 <span>
                   {narrowRail
@@ -1514,13 +1665,13 @@ export function Composer({
         </div>
 
         <div className="composer-send-group">
-          <span className="composer-hint">Enter 发送</span>
+          <span className="composer-hint">{isEn ? 'Enter to send' : 'Enter 发送'}</span>
           <button
             type="button"
             className="btn-ink composer-send"
             onClick={() => void submit()}
-            title="发送"
-            aria-label="发送"
+            title={isEn ? 'Send' : '发送'}
+            aria-label={isEn ? 'Send' : '发送'}
             disabled={!text.trim() || sendDisabled || sending}
           >
             <SendArrowIcon size={15} />

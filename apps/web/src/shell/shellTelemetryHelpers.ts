@@ -278,24 +278,26 @@ export function deduplicateWorkspaceActivity(params: {
 export function describeBridgeStatus(
   status: BridgeStatus,
   bridgeError?: string,
+  lang: 'zh' | 'en' = 'zh',
 ): { dotClass: string; label: string; title?: string } {
+  const isEn = lang === 'en';
   switch (status) {
     case 'connected':
-      return { dotClass: 'is-ok', label: '内核已连接' };
+      return { dotClass: 'is-ok', label: isEn ? 'Kernel connected' : '内核已连接' };
     case 'connecting':
-      return { dotClass: 'is-warn', label: '正在连接内核…' };
+      return { dotClass: 'is-warn', label: isEn ? 'Connecting kernel…' : '正在连接内核…' };
     case 'error':
       return {
         dotClass: 'is-crit',
-        label: '内核连接失败',
-        title: bridgeError || '桌面内核初始化失败',
+        label: isEn ? 'Kernel error' : '内核连接失败',
+        title: bridgeError || (isEn ? 'Desktop kernel failed to initialize' : '桌面内核初始化失败'),
       };
     case 'preview':
     default:
       return {
         dotClass: 'is-idle',
-        label: '预览模式',
-        title: '浏览器预览模式（未连接桌面内核）',
+        label: isEn ? 'Preview mode' : '预览模式',
+        title: isEn ? 'Browser preview mode (desktop kernel disconnected)' : '浏览器预览模式（未连接桌面内核）',
       };
   }
 }
@@ -304,6 +306,24 @@ export type BrowserOpenDecision = 'collapse' | 'inspect_session';
 
 export function resolveBrowserTriggerAction(expanded: boolean): BrowserOpenDecision {
   return expanded ? 'collapse' : 'inspect_session';
+}
+
+export function resolveNextAttentionFocusId(
+  cardsBefore: readonly { id: string }[],
+  resolvedId: string,
+  cardsAfter: readonly { id: string }[],
+): string | null {
+  if (cardsAfter.length === 0) return null;
+  const oldIdx = cardsBefore.findIndex((c) => c.id === resolvedId);
+  if (oldIdx < 0) return cardsAfter[0]!.id;
+  const afterSet = new Set(cardsAfter.map((c) => c.id));
+  for (let i = oldIdx + 1; i < cardsBefore.length; i++) {
+    if (afterSet.has(cardsBefore[i]!.id)) return cardsBefore[i]!.id;
+  }
+  for (let i = oldIdx - 1; i >= 0; i--) {
+    if (afterSet.has(cardsBefore[i]!.id)) return cardsBefore[i]!.id;
+  }
+  return cardsAfter[0]!.id;
 }
 
 export function isLiveBrowserSessionVisible(

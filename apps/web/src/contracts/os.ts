@@ -15,7 +15,8 @@ export type CliProtocol =
   | 'acp'
   | 'codex_app_server'
   | 'dsh_headless_json'
-  | 'dsh_rpc';
+  | 'dsh_rpc'
+  | (string & {});
 
 export type CliAuthMode = 'isolated_home' | 'api_key_isolated' | 'host_auth';
 
@@ -149,6 +150,21 @@ export interface StudioManifest {
 
 export interface StudioDescriptor extends StudioManifest {
   capabilities: StudioCapabilities;
+}
+
+export interface LlmProtocolDescriptor {
+  id: LlmProtocol;
+  display_name: string;
+  wire_family: string;
+  supports_responses: boolean;
+  is_builtin: boolean;
+}
+
+export interface CliProtocolDescriptor {
+  id: CliProtocol;
+  display_name: string;
+  transport: string;
+  is_builtin: boolean;
 }
 
 export interface DriverField {
@@ -483,6 +499,7 @@ export interface WorkflowRecord {
   method_id: string | null;
   active_phase: string;
   high_water_phase: string;
+  flow_version?: number;
   ready_turn_seq: number;
   current_turn_seq: number;
   steps: WorkflowStep[];

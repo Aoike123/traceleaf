@@ -4,10 +4,16 @@
  * center active employee studio + contextual plugin overlays, and zero-gutter dynamic `rightSlot`),
  * with center-right `Overview` & far-right `agy-lens` floating popovers in the 40px TitleBar.
  */
-import { useLayoutEffect, useRef } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { CenterStageRouter } from './app/CenterStageRouter.tsx';
 import { ensureBuiltinStudiosRegistered } from './app/registerBuiltinStudios.tsx';
-import { WorkbenchProvider, useWorkbench } from './app/WorkbenchContext.tsx';
+import {
+  useKernelSession,
+  useOperationsCatalog,
+  useShellNavigation,
+  useVideoWorkspace,
+  WorkbenchProvider,
+} from './app/WorkbenchContext.tsx';
 import {
   useStudioDescriptor,
   useWorkspaceSlots,
@@ -18,45 +24,78 @@ import { LeftRail } from './shell/LeftRail.tsx';
 import { PendingAttentionDrawer } from './shell/PendingAttentionDrawer.tsx';
 import { syncInertState } from './shell/popoverFocus.ts';
 import { DARKROOM_PORTAL_ROOT_ID } from './shell/shellTelemetryHelpers.ts';
-import { TitleBar } from './shell/TitleBar.tsx';
+import { TitleBar, type TitleBarProps } from './shell/TitleBar.tsx';
 import { AgyLensTitleCapsule, OverviewTitleTrigger } from './shell/TitleBarPopovers.tsx';
 
 ensureBuiltinStudiosRegistered();
 
-function WorkbenchShell() {
-  const wb = useWorkbench();
+const WorkbenchTitleBar = memo(function WorkbenchTitleBar(
+  props: Omit<TitleBarProps, 'videoMode' | 'onChangeVideoMode' | 'videoStaleCount' | 'onOpenVideoExport'>,
+) {
+  const video = useVideoWorkspace();
+  const handleOpenExport = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('vw:open-export'));
+  }, []);
+  return (
+    <TitleBar
+      {...props}
+      videoMode={video.videoMode}
+      onChangeVideoMode={video.setVideoMode}
+      videoStaleCount={video.videoStaleCount}
+      onOpenVideoExport={handleOpenExport}
+    />
+  );
+});
+
+export const WorkbenchShell = memo(function WorkbenchShell() {
+  const nav = useShellNavigation();
+  const ops = useOperationsCatalog();
+  const session = useKernelSession();
   const slots = useWorkspaceSlots();
-  const effectiveStudio = wb.activeEmployee?.view_kind ?? wb.lastStudio ?? wb.space;
+  const effectiveStudio = session.activeEmployee?.view_kind ?? nav.lastStudio ?? nav.space;
   const studioDesc = useStudioDescriptor(effectiveStudio);
-  const backendDesc = wb.studioDescriptors.find((s) => s.id === effectiveStudio);
+  const backendDesc = ops.studioDescriptors.find((s) => s.id === effectiveStudio);
 
   const crumbRootFallback =
-    wb.lang === 'zh'
+    nav.lang === 'zh'
       ? (studioDesc?.crumbRootZh ?? backendDesc?.capabilities.crumb_root_zh ?? backendDesc?.label ?? effectiveStudio)
       : (studioDesc?.crumbRootEn ?? backendDesc?.label ?? effectiveStudio);
-  const crumbRoot = wb.activeDepartment?.name ?? crumbRootFallback;
+  const crumbRoot = session.activeDepartment?.name ?? crumbRootFallback;
   const crumbTarget =
     studioDesc?.getCrumbTarget?.({
-      worktree: wb.worktree,
-      activeVideoProjectLabel: wb.derived.activeVideoProject.label,
+      worktree: session.worktree,
+      activeVideoProjectLabel: session.derived.activeVideoProject.label,
     }) ?? effectiveStudio;
-  const crumbCurrent = wb.activeEmployee
-    ? `${wb.activeEmployee.name} · ${crumbTarget}`
+  const crumbCurrent = session.activeEmployee
+    ? `${session.activeEmployee.name} · ${crumbTarget}`
     : crumbTarget;
 
-  const hasRightSlot = Boolean(slots.rightSlot) && !wb.activeOverlay;
-  const showRightColumn = hasRightSlot && !wb.rightCollapsed;
+  const hasRightSlot = Boolean(slots.rightSlot) && !nav.activeOverlay;
+  const showRightColumn = hasRightSlot && !nav.rightCollapsed;
   const shellRootRef = useRef<HTMLDivElement | null>(null);
   const overlayRootRef = useRef<HTMLDivElement | null>(null);
   const modalBlocking = Boolean(
-    wb.paletteOpen || wb.pendingDrawerOpen || wb.hasPortalModalInert,
+    nav.paletteOpen || nav.pendingDrawerOpen || nav.hasPortalModalInert,
   );
-  const portalRootBlocked = Boolean(wb.paletteOpen);
+  const portalRootBlocked = Boolean(nav.paletteOpen);
 
   useLayoutEffect(() => {
     syncInertState(shellRootRef.current, modalBlocking);
     syncInertState(overlayRootRef.current, portalRootBlocked);
   }, [modalBlocking, portalRootBlocked]);
+
+  const { setLeftCompact, setRightCollapsed, setPendingDrawerOpen, setPaletteOpen } = nav;
+  const handleToggleRight = useCallback(() => setRightCollapsed((v) => !v), [setRightCollapsed]);
+  const handleOpenPending = useCallback(() => setPendingDrawerOpen((v) => !v), [setPendingDrawerOpen]);
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
+  const handleToggleLeftCompact = useCallback(() => setLeftCompact((v) => !v), [setLeftCompact]);
+  const handleExpandProjectTree = useCallback(() => setLeftCompact(false), [setLeftCompact]);
+
+  const overviewSlot = useMemo(
+    () => <OverviewTitleTrigger summary={slots.overviewSummary} />,
+    [slots.overviewSummary],
+  );
+  const lensSlot = useMemo(() => <AgyLensTitleCapsule />, []);
 
   return (
     <div className="app-frame">
@@ -65,53 +104,47 @@ function WorkbenchShell() {
         className="app-shell-root"
         aria-hidden={modalBlocking || undefined}
       >
-        <TitleBar
+        <WorkbenchTitleBar
           crumbRoot={crumbRoot}
           crumbCurrent={crumbCurrent}
           activeSpace={effectiveStudio}
-          videoMode={wb.videoMode}
-          onChangeVideoMode={wb.setVideoMode}
-          videoFrozen={!!wb.derived.videoAccount?.frozen}
-          videoStaleCount={wb.videoStaleCount}
-          onOpenVideoExport={() => {
-            window.dispatchEvent(new CustomEvent('vw:open-export'));
-          }}
-          pendingCount={wb.derived.pendingCount}
-          pendingOpen={wb.pendingDrawerOpen}
-          lang={wb.lang}
+          videoFrozen={!!session.derived.videoAccount?.frozen}
+          pendingCount={session.derived.pendingCount}
+          pendingOpen={nav.pendingDrawerOpen}
+          lang={nav.lang}
           hasRightSlot={hasRightSlot}
-          rightCollapsed={wb.rightCollapsed}
-          onToggleRight={() => wb.setRightCollapsed((v) => !v)}
-          onOpenPending={() => wb.setPendingDrawerOpen((v) => !v)}
-          onOpenPalette={() => wb.setPaletteOpen(true)}
-          overviewSlot={<OverviewTitleTrigger summary={slots.overviewSummary} />}
-          lensSlot={<AgyLensTitleCapsule />}
+          rightCollapsed={nav.rightCollapsed}
+          onToggleRight={handleToggleRight}
+          onOpenPending={handleOpenPending}
+          onOpenPalette={handleOpenPalette}
+          overviewSlot={overviewSlot}
+          lensSlot={lensSlot}
         />
 
         <div
           className={[
             'workspace-grid',
             `is-${effectiveStudio}`,
-            wb.leftCompact ? 'left-collapsed' : '',
+            nav.leftCompact ? 'left-collapsed' : '',
             showRightColumn ? 'has-right-slot' : 'right-collapsed',
           ]
             .filter(Boolean)
             .join(' ')}
         >
           <LeftRail
-            lang={wb.lang}
-            compact={wb.leftCompact}
-            activeOverlay={wb.activeOverlay}
-            activeDepartment={wb.activeDepartment}
-            activeEmployee={wb.activeEmployee}
-            pendingCount={wb.derived.pendingCount}
-            kernelConnected={wb.bridge.kernelConnected}
-            bridgeStatus={wb.bridgeStatus}
-            bridgeError={wb.bridgeError}
-            onSelectOverlay={wb.setActiveOverlay}
-            onToggleCompact={() => wb.setLeftCompact((v) => !v)}
-            onExpandProjectTree={() => wb.setLeftCompact(false)}
-            leftSlot={wb.activeOverlay ? null : slots.leftSlot}
+            lang={nav.lang}
+            compact={nav.leftCompact}
+            activeOverlay={nav.activeOverlay}
+            activeDepartment={session.activeDepartment}
+            activeEmployee={session.activeEmployee}
+            pendingCount={session.derived.pendingCount}
+            kernelConnected={ops.bridge.kernelConnected}
+            bridgeStatus={ops.bridgeStatus}
+            bridgeError={ops.bridgeError}
+            onSelectOverlay={nav.setActiveOverlay}
+            onToggleCompact={handleToggleLeftCompact}
+            onExpandProjectTree={handleExpandProjectTree}
+            leftSlot={nav.activeOverlay ? null : slots.leftSlot}
           />
 
           <CenterStageRouter />
@@ -137,17 +170,25 @@ function WorkbenchShell() {
       <PendingAttentionDrawer />
 
       <span className="sr-only" aria-live="polite">
-        {wb.bridgeStatus === 'connected'
-          ? 'Tauri 内核已连接'
-          : wb.bridgeStatus === 'connecting'
-            ? '正在连接 Tauri 内核'
-            : wb.bridgeStatus === 'error'
-              ? `Tauri 内核连接失败：${wb.bridgeError ?? ''}`
-              : '预览模式'}
+        {ops.bridgeStatus === 'connected'
+          ? nav.lang === 'en'
+            ? 'Tauri kernel connected'
+            : 'Tauri 内核已连接'
+          : ops.bridgeStatus === 'connecting'
+            ? nav.lang === 'en'
+              ? 'Connecting to Tauri kernel'
+              : '正在连接 Tauri 内核'
+            : ops.bridgeStatus === 'error'
+              ? nav.lang === 'en'
+                ? `Tauri kernel connection failed: ${ops.bridgeError ?? ''}`
+                : `Tauri 内核连接失败：${ops.bridgeError ?? ''}`
+              : nav.lang === 'en'
+                ? 'Preview mode'
+                : '预览模式'}
       </span>
     </div>
   );
-}
+});
 
 export function App() {
   return (

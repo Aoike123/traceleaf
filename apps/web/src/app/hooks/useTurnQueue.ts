@@ -12,6 +12,7 @@ import {
   migrateThreadQueueScope,
   removeThreadQueueItem,
   type QueueItemPinMeta,
+  type QueueMigrationOwnerMatch,
   type TurnQueueMap,
 } from './threadStreamingReducer.ts';
 
@@ -72,17 +73,32 @@ export function useTurnQueue({
     setTurnQueuesByThread((prev) => removeThreadQueueItem(prev, scopeKey, itemId));
   }, []);
 
-  const migrateQueueScope = useCallback((fromScopeKey: string, toScopeKey: string) => {
-    setTurnQueuesByThread((prev) => migrateThreadQueueScope(prev, fromScopeKey, toScopeKey));
-  }, []);
+  const migrateQueueScope = useCallback(
+    (fromScopeKey: string, toScopeKey: string, ownerMatch?: QueueMigrationOwnerMatch) => {
+      setTurnQueuesByThread((prev) =>
+        migrateThreadQueueScope(prev, fromScopeKey, toScopeKey, ownerMatch),
+      );
+    },
+    [],
+  );
 
   const dispatchQueueHead = useCallback(
     async (scopeKey: string, fallbackStudio: StudioId): Promise<boolean> => {
       const head = queuesRef.current[scopeKey]?.[0];
       if (!head || head.status === 'dispatching') return false;
       const pinnedThread =
-        threadsRef.current.find((t) => t.id === (head.threadId ?? scopeKey)) ??
+        (head.threadId ? threadsRef.current.find((t) => t.id === head.threadId) : undefined) ??
         threadsRef.current.find((t) => t.id === scopeKey);
+      if (
+        pinnedThread &&
+        ((head.employeeId && pinnedThread.employee_id && head.employeeId !== pinnedThread.employee_id) ||
+          (head.workspaceId && pinnedThread.workspace_id && head.workspaceId !== pinnedThread.workspace_id))
+      ) {
+        setTurnQueuesByThread((prev) =>
+          failQueueHeadDispatch(prev, scopeKey, head.id, '队列项归属与目标线程不匹配，已拦截派发'),
+        );
+        return false;
+      }
       if (pinnedThread?.status === 'running' || pinnedThread?.status === 'blocked') {
         return false;
       }

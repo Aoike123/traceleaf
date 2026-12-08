@@ -7,7 +7,10 @@
  *   any fixed height clamp.
  */
 import { useEffect, useState } from 'react';
-import type { AssistantFocusMode } from '../../../app/hooks/threadStreamingReducer.ts';
+import {
+  buildPreThreadQueueKey,
+  type AssistantFocusMode,
+} from '../../../app/hooks/threadStreamingReducer.ts';
 import { useScopedAssistantMessages } from '../../../app/contexts/ThreadMessagesContext.tsx';
 import { useWorkbench } from '../../../app/WorkbenchContext.tsx';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
@@ -437,7 +440,11 @@ export function VideoRightInspector({
         </div>
       )}
 
-      {tab === 'assistant' && (
+      {tab === 'assistant' && (() => {
+        const videoQueueScopeKey =
+          wb.derived.activeVideoThread?.id ??
+          buildPreThreadQueueKey(workspaceId, wb.activeEmployee?.id, null);
+        return (
         <div className="pane is-flex">
           <AssistantPane
             selection={selection}
@@ -447,7 +454,7 @@ export function VideoRightInspector({
             workflow={wb.videoWorkflow}
             suggestions={ASSISTANT_SUGGESTION_TEMPLATES}
             messages={assistantMessages}
-            queue={wb.getTurnQueue(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`)}
+            queue={wb.getTurnQueue(videoQueueScopeKey)}
             onSend={(text, focus, focusMode) => onSendDirectorTurn(text, focus, focusMode)}
             onSteerTurn={
               wb.derived.activeVideoThread
@@ -464,7 +471,7 @@ export function VideoRightInspector({
             onApprovePhaseGate={wb.approveVideoPhaseGate}
             onClearFocus={() => wb.setVideoFocusSelection(null)}
             onSuggestion={(text) =>
-              wb.enqueueTurn(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`, text, {
+              wb.enqueueTurn(videoQueueScopeKey, text, {
                 threadId: wb.derived.activeVideoThread?.id ?? null,
                 workspaceId,
                 employeeId: wb.activeEmployee?.id ?? null,
@@ -472,26 +479,15 @@ export function VideoRightInspector({
                 roleId: wb.activeEmployee?.role_id ?? null,
               })
             }
-            onRemoveQueue={(id) =>
-              wb.removeTurnQueueItem(wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`, id)
-            }
-            onRetryQueueHead={() =>
-              void wb.retryTurnQueueHead(
-                wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`,
-                'video',
-              )
-            }
-            onDispatchQueueHead={() =>
-              void wb.dispatchTurnQueueHead(
-                wb.derived.activeVideoThread?.id ?? `video:${workspaceId}`,
-                'video',
-              )
-            }
+            onRemoveQueue={(id) => wb.removeTurnQueueItem(videoQueueScopeKey, id)}
+            onRetryQueueHead={() => void wb.retryTurnQueueHead(videoQueueScopeKey, 'video')}
+            onDispatchQueueHead={() => void wb.dispatchTurnQueueHead(videoQueueScopeKey, 'video')}
             onClearMessages={() => wb.clearAssistantMessages()}
             onOpenEngines={() => wb.setActiveOverlay('engines')}
           />
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

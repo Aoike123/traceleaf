@@ -5,9 +5,28 @@
  * - `MediaLightbox`: image / video / audio inspection view
  */
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { useOptionalShellNavigation } from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type { CanvasNode, VideoStudioPort } from '../../../contracts/video-studio.ts';
 import { FloatingEditor } from '../components/FloatingEditor.tsx';
+import { isCasConflictError } from '../state/workspaceSaveQueue.ts';
+
+interface DocConflictState {
+  message: string;
+  failedHash?: string;
+  failedPayload: string;
+  diskText?: string;
+  diskHash?: string;
+  comparing?: boolean;
+}
+
+export function buildDocConflictCopyPath(assetPath: string, stamp = Date.now().toString(36)): string {
+  const dot = assetPath.lastIndexOf('.');
+  if (dot > 0) {
+    return `${assetPath.slice(0, dot)}.conflict-${stamp}${assetPath.slice(dot)}`;
+  }
+  return `${assetPath}.conflict-${stamp}`;
+}
 
 export interface NodeDocumentModalProps {
   open: boolean;
@@ -80,6 +99,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
   onSaved,
   onClose,
 }, ref) {
+  const isEn = useOptionalShellNavigation()?.lang === 'en';
   const [text, setText] = useState('');
   const [hash, setHash] = useState<string | undefined>(undefined);
   const [editable, setEditable] = useState(false);
@@ -90,8 +110,10 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
+  const [conflict, setConflict] = useState<DocConflictState | null>(null);
   const savedText = useRef('');
   const saving = useRef(false);
+  const draftVersionRef = useRef(0);
 
   const isMedia = node?.kind === 'image' || node?.kind === 'video' || node?.kind === 'audio';
   const isVtt = /\.vtt$/i.test(node?.asset ?? '');
@@ -99,6 +121,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
   const newline = text.includes('\r\n') ? '\r\n' : text.includes('\r') ? '\r' : '\n';
   const cues = subtitleBlocks.filter((block): block is SubtitleCue => block.kind === 'cue');
   const updateCue = (id: string, patch: Partial<Pick<SubtitleCue, 'start' | 'end' | 'text'>>) => {
+    draftVersionRef.current += 1;
     setSubtitleBlocks((prev) =>
       prev.map((block) => block.kind === 'cue' && block.id === id ? { ...block, ...patch } : block),
     );
@@ -109,8 +132,10 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
     let current = true;
     setError('');
     setSavedMsg('');
+    setConflict(null);
     setMediaUrl(null);
     setMediaHint('');
+    draftVersionRef.current = 0;
 
     const load = async () => {
       if (isMedia) {
@@ -153,11 +178,21 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
       });
       savedText.current = payload;
       setHash(res.hash);
+      setConflict(null);
       setSavedMsg('已保存并更新版本校验');
       onSaved?.(node.asset);
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      if (isCasConflictError(err)) {
+        setConflict((prev) => ({
+          ...(prev ?? {}),
+          message: msg,
+          failedHash: hash,
+          failedPayload: payload,
+        }));
+      }
       return false;
     } finally {
       saving.current = false;
@@ -165,9 +200,112 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
     }
   };
 
+  const handleCompareDisk = async () => {
+    if (!node || busy) return;
+    setConflict((prev) => (prev ? { ...prev, comparing: true } : prev));
+    try {
+      const diskRes = await port.readFile(ctx, node.asset);
+      setConflict((prev) =>
+        prev
+          ? {
+              ...prev,
+              comparing: false,
+              diskText: diskRes.text,
+              diskHash: diskRes.hash,
+            }
+          : prev,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setConflict((prev) => (prev ? { ...prev, comparing: false } : prev));
+    }
+  };
+
+  const handleReloadDisk = async () => {
+    if (!node || busy) return;
+    const versionBeforeRead = draftVersionRef.current;
+    setBusy(true);
+    setError('');
+    try {
+      const diskRes = await port.readFile(ctx, node.asset);
+      const parsed = isCueSubtitle ? parseSubtitle(diskRes.text, isVtt) : [];
+      const sourceNewline = diskRes.text.includes('\r\n') ? '\r\n' : diskRes.text.includes('\r') ? '\r' : '\n';
+      const normalizedDisk = isCueSubtitle ? serializeSubtitle(parsed, isVtt, sourceNewline) : diskRes.text;
+      savedText.current = normalizedDisk;
+      setHash(diskRes.hash);
+      setConflict(null);
+      if (draftVersionRef.current !== versionBeforeRead) {
+        setSavedMsg(
+          isEn
+            ? 'Synced disk hash while keeping your newer edits'
+            : '已同步磁盘版本校验并保留加载期间的本地新增修改',
+        );
+      } else {
+        setText(diskRes.text);
+        setSubtitleBlocks(parsed);
+        setSavedMsg(isEn ? 'Reloaded latest version from disk' : '已重新加载磁盘最新版本');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveCopy = async () => {
+    if (!node || busy) return;
+    const payload = isCueSubtitle ? serializeSubtitle(subtitleBlocks, isVtt, newline) : text;
+    const copyPath = buildDocConflictCopyPath(node.asset);
+    setBusy(true);
+    setError('');
+    try {
+      const res = await port.writeFile(ctx, {
+        path: copyPath,
+        text: payload,
+        create_if_missing: true,
+      });
+      if (!res?.hash) {
+        throw new Error(isEn ? 'Copy write succeeded without verification hash' : '冲突副本未能获得持久化校验摘要');
+      }
+      setSavedMsg(isEn ? `Saved conflict copy: ${copyPath}` : `已另存副本：${copyPath}`);
+      onSaved?.(copyPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDiscardChanges = (closeAfter: boolean) => {
+    draftVersionRef.current += 1;
+    const restored = savedText.current;
+    setText(restored);
+    if (isCueSubtitle) {
+      setSubtitleBlocks(parseSubtitle(restored, isVtt));
+    }
+    setConflict(null);
+    setError('');
+    setSavedMsg(isEn ? 'Discarded unsaved local edits' : '已放弃未保存的本地修改');
+    if (closeAfter) {
+      onClose();
+    }
+  };
+
   useImperativeHandle(ref, () => ({ saveChanges: handleSave }));
 
+  const hasUnsavedChanges =
+    !isMedia &&
+    editable &&
+    (isCueSubtitle ? serializeSubtitle(subtitleBlocks, isVtt, newline) : text) !== savedText.current;
+
   const close = async () => {
+    if (conflict) {
+      return;
+    }
+    if (!hasUnsavedChanges) {
+      onClose();
+      return;
+    }
     if (await handleSave()) onClose();
   };
 
@@ -178,7 +316,13 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
       title={node.label}
       subtitle={node.asset}
       busy={busy}
-      onClose={() => void close()}
+      onClose={() => {
+        if (conflict) {
+          handleDiscardChanges(true);
+        } else {
+          void close();
+        }
+      }}
       footer={
         <>
           {savedMsg && (
@@ -186,9 +330,20 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               {savedMsg}
             </span>
           )}
-          <button type="button" className="vw-btn" disabled={busy} onClick={() => void close()}>
-            关闭
-          </button>
+          {conflict ? (
+            <button
+              type="button"
+              className="vw-btn"
+              disabled={busy}
+              onClick={() => handleDiscardChanges(true)}
+            >
+              {isEn ? 'Discard & Close' : '放弃修改并关闭'}
+            </button>
+          ) : (
+            <button type="button" className="vw-btn" disabled={busy} onClick={() => void close()}>
+              {isEn ? 'Close' : '关闭'}
+            </button>
+          )}
           {!isMedia && editable && (
             <button
               type="button"
@@ -196,13 +351,103 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               disabled={busy}
               onClick={() => void handleSave()}
             >
-              {busy ? '保存中…' : '保存更改'}
+              {busy ? (isEn ? 'Saving…' : '保存中…') : isEn ? 'Save Changes' : '保存更改'}
             </button>
           )}
         </>
       }
     >
-      {error && (
+      {conflict && (
+        <div
+          role="alert"
+          data-testid="doc-conflict-banner"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 'var(--vw-r)',
+            background: 'var(--vw-err-weak)',
+            color: 'var(--vw-err)',
+            fontSize: 12,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            marginBottom: 8,
+          }}
+        >
+          <strong>
+            {isEn ? `Document version conflict: ${conflict.message}` : `文档版本冲突：${conflict.message}`}
+          </strong>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            <button
+              type="button"
+              className="vw-btn"
+              disabled={busy || conflict.comparing}
+              onClick={() => void handleCompareDisk()}
+            >
+              {conflict.comparing
+                ? isEn
+                  ? 'Reading disk…'
+                  : '读取磁盘中…'
+                : isEn
+                  ? 'Compare with Disk'
+                  : '对比磁盘版本'}
+            </button>
+            <button
+              type="button"
+              className="vw-btn"
+              disabled={busy}
+              onClick={() => void handleReloadDisk()}
+            >
+              {isEn ? 'Reload Disk' : '重新加载磁盘'}
+            </button>
+            <button
+              type="button"
+              className="vw-btn"
+              disabled={busy}
+              onClick={() => void handleSaveCopy()}
+            >
+              {isEn ? 'Save Copy' : '另存副本'}
+            </button>
+            <button
+              type="button"
+              className="vw-btn"
+              disabled={busy}
+              onClick={() => handleDiscardChanges(false)}
+            >
+              {isEn ? 'Discard Local Edits' : '放弃本地修改'}
+            </button>
+          </div>
+          {conflict.diskText !== undefined && (
+            <div
+              data-testid="doc-conflict-diff"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: 8,
+                color: 'var(--vw-text-1)',
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 11, color: 'var(--vw-text-3)', marginBottom: 4 }}>
+                  {isEn ? 'Local Unsaved Draft' : '本地未保存版本'}
+                </div>
+                <pre style={{ margin: 0, maxHeight: 120, overflow: 'auto', fontSize: 11, whiteSpace: 'pre-wrap' }}>
+                  {conflict.failedPayload}
+                </pre>
+              </div>
+              <div>
+                <div style={{ fontSize: 11, color: 'var(--vw-text-3)', marginBottom: 4 }}>
+                  {isEn ? 'Latest Disk Version' : '磁盘最新版本'} ({conflict.diskHash?.slice(0, 8) || 'latest'})
+                </div>
+                <pre style={{ margin: 0, maxHeight: 120, overflow: 'auto', fontSize: 11, whiteSpace: 'pre-wrap' }}>
+                  {conflict.diskText}
+                </pre>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {error && !conflict && (
         <div
           role="alert"
           style={{
@@ -246,7 +491,9 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
             )
           ) : (
             <div style={{ textAlign: 'center', color: 'var(--vw-text-2)', fontSize: 13 }}>
-              <p style={{ margin: '0 0 6px' }}>{mediaHint || '暂无法直接预览该二进制媒体'}</p>
+              <p style={{ margin: '0 0 6px' }}>
+                {mediaHint || (isEn ? 'Unable to preview this binary media directly' : '暂无法直接预览该二进制媒体')}
+              </p>
               <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
                 {node.summary || node.asset}
               </span>
@@ -257,7 +504,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: 12, color: 'var(--vw-text-2)' }}>
-              共 {cues.length} 条时间轴字幕
+              {isEn ? `${cues.length} timeline subtitle cues` : `共 ${cues.length} 条时间轴字幕`}
             </span>
             <button
               type="button"
@@ -272,12 +519,12 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
                     id: `cue_${Date.now().toString(36)}`,
                     start: isVtt ? '00:00:20.000' : '00:00:20,000',
                     end: isVtt ? '00:00:24.000' : '00:00:24,000',
-                    text: '新增字幕内容',
+                    text: isEn ? 'New subtitle cue' : '新增字幕内容',
                   },
                 ])
               }
             >
-              + 新增字幕条
+              {isEn ? '+ Add Cue' : '+ 新增字幕条'}
             </button>
           </div>
           {cues.map((cue, idx) => (
@@ -297,7 +544,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               <input
                 type="text"
                 className="vw-input vw-mono"
-                aria-label={`第 ${idx + 1} 条字幕开始时间`}
+                aria-label={isEn ? `Cue ${idx + 1} start time` : `第 ${idx + 1} 条字幕开始时间`}
                 readOnly={!editable || busy}
                 style={{ fontSize: 11 }}
                 value={cue.start}
@@ -306,7 +553,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               <input
                 type="text"
                 className="vw-input vw-mono"
-                aria-label={`第 ${idx + 1} 条字幕结束时间`}
+                aria-label={isEn ? `Cue ${idx + 1} end time` : `第 ${idx + 1} 条字幕结束时间`}
                 readOnly={!editable || busy}
                 style={{ fontSize: 11 }}
                 value={cue.end}
@@ -314,7 +561,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               />
               <textarea
                 className="vw-textarea"
-                aria-label={`第 ${idx + 1} 条字幕正文`}
+                aria-label={isEn ? `Cue ${idx + 1} text` : `第 ${idx + 1} 条字幕正文`}
                 rows={cue.text.includes('\n') ? 2 : 1}
                 readOnly={!editable || busy}
                 style={{ fontSize: 12 }}
@@ -324,12 +571,15 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               <button
                 type="button"
                 className="vw-btn vw-btn-ghost"
-                aria-label={`删除第 ${idx + 1} 条字幕`}
+                aria-label={isEn ? `Delete cue ${idx + 1}` : `删除第 ${idx + 1} 条字幕`}
                 disabled={!editable || busy}
                 style={{ color: 'var(--vw-err)' }}
-                onClick={() => setSubtitleBlocks((prev) => prev.filter((block) => block.kind !== 'cue' || block.id !== cue.id))}
+                onClick={() => {
+                  draftVersionRef.current += 1;
+                  setSubtitleBlocks((prev) => prev.filter((block) => block.kind !== 'cue' || block.id !== cue.id));
+                }}
               >
-                删
+                {isEn ? 'Del' : '删'}
               </button>
             </div>
           ))}
@@ -337,7 +587,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div className="seg is-2col" role="tablist" aria-label="文档视图">
+            <div className="seg is-2col" role="tablist" aria-label={isEn ? 'Document view' : '文档视图'}>
               <button
                 type="button"
                 role="tab"
@@ -345,7 +595,7 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
                 className="seg-btn"
                 onClick={() => setTab('edit')}
               >
-                编辑原文
+                {isEn ? 'Edit Source' : '编辑原文'}
               </button>
               <button
                 type="button"
@@ -354,12 +604,12 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
                 className="seg-btn"
                 onClick={() => setTab('preview')}
               >
-                阅读预览
+                {isEn ? 'Preview' : '阅读预览'}
               </button>
             </div>
             {hash && (
               <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
-                版本校验 {hash.slice(0, 8)}
+                {isEn ? `Version hash ${hash.slice(0, 8)}` : `版本校验 ${hash.slice(0, 8)}`}
               </span>
             )}
           </div>
@@ -371,7 +621,10 @@ export const NodeDocumentModal = forwardRef<NodeDocumentEditorHandle, NodeDocume
               rows={15}
               readOnly={!editable || busy}
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                draftVersionRef.current += 1;
+                setText(e.target.value);
+              }}
             />
           ) : (
             <div

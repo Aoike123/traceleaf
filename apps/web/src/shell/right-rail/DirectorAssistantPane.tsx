@@ -16,7 +16,7 @@ import { filterScopedPendingAttentions } from '../../lib/bridge/attention-cards.
 import { humanizeNodeKind, humanizePhase } from '../../lib/humanize.ts';
 import { ASSISTANT_SUGGESTION_TEMPLATES } from '../../lib/studio-options.ts';
 import { sliceWorkedTail } from '../../studios/code/CodeConversationStream.tsx';
-import { Composer, type ComposerQueueItem } from '../Composer.tsx';
+import { buildComposerDraftKey, Composer, type ComposerQueueItem } from '../Composer.tsx';
 import { ChevronIcon, CloseIcon, ExternalIcon } from '../Icons.tsx';
 import { InlineAttentionCards } from '../InlineAttentionCards.tsx';
 import type { AssistantMessage } from './formatters.ts';
@@ -71,6 +71,7 @@ export function AssistantPane({
   onOpenEngines,
 }: AssistantPaneProps) {
   const wb = useOptionalWorkbench();
+  const isEn = wb?.lang === 'en';
   const [excludeFocus, setExcludeFocus] = useState(false);
   const [phaseGateBusy, setPhaseGateBusy] = useState(false);
   const [phaseGateError, setPhaseGateError] = useState('');
@@ -136,7 +137,7 @@ export function AssistantPane({
   return (
     <div className="assistant-flex-root">
       <div className="assistant-head-row">
-        <span style={{ fontSize: 12.5, fontWeight: 500 }}>导演助手</span>
+        <span style={{ fontSize: 12.5, fontWeight: 500 }}>{isEn ? 'Director Assistant' : '导演助手'}</span>
         <div className="action-row" style={{ flex: 'none' }}>
           {isThreadRunning && onCancelTurn && (
             <button
@@ -144,17 +145,17 @@ export function AssistantPane({
               className="btn-danger is-compact"
               onClick={() => void onCancelTurn()}
             >
-              中断
+              {isEn ? 'Abort' : '中断'}
             </button>
           )}
           {activeThread?.parent_thread_id && (
-            <span className="attribution-pill" title="当前处于分叉分支">
-              分叉分支
+            <span className="attribution-pill" title={isEn ? 'Currently on a forked branch' : '当前处于分叉分支'}>
+              {isEn ? 'Forked' : '分叉分支'}
             </span>
           )}
           {messages.length > 0 && (
             <button type="button" className="btn-ghost is-compact" onClick={onClearMessages}>
-              清空
+              {isEn ? 'Clear' : '清空'}
             </button>
           )}
           {onOpenEngines && (
@@ -162,9 +163,9 @@ export function AssistantPane({
               type="button"
               className="btn-inst is-compact"
               onClick={onOpenEngines}
-              title="前往引擎接入"
+              title={isEn ? 'Open Engine Pools' : '前往引擎接入'}
             >
-              引擎接入
+              {isEn ? 'Engines' : '引擎接入'}
             </button>
           )}
         </div>
@@ -181,10 +182,16 @@ export function AssistantPane({
         <div className="assistant-ctx-top">
           <span className="ellipsis assistant-ctx-label">
             {effectiveSelection
-              ? `附带节点 · ${effectiveSelection.label}`
+              ? isEn
+                ? `Attached Node · ${effectiveSelection.label}`
+                : `附带节点 · ${effectiveSelection.label}`
               : selection
-                ? `已排除节点 · ${selection.label}`
-                : `当前项目 · ${projectLabel || '未选择项目'}`}
+                ? isEn
+                  ? `Excluded Node · ${selection.label}`
+                  : `已排除节点 · ${selection.label}`
+                : isEn
+                  ? `Project · ${projectLabel || 'No Project'}`
+                  : `当前项目 · ${projectLabel || '未选择项目'}`}
           </span>
           <div className="action-row" style={{ flex: 'none' }}>
             {selection && (
@@ -198,7 +205,7 @@ export function AssistantPane({
                   aria-pressed={!excludeFocus}
                   onClick={() => setExcludeFocus((v) => !v)}
                 >
-                  {excludeFocus ? '附带' : '排除'}
+                  {excludeFocus ? (isEn ? 'Attach' : '附带') : isEn ? 'Exclude' : '排除'}
                 </button>
               </>
             )}
@@ -207,8 +214,8 @@ export function AssistantPane({
                 type="button"
                 className="icon-btn"
                 onClick={onClearFocus}
-                title="解除上下文锁定"
-                aria-label="解除上下文锁定"
+                title={isEn ? 'Clear context focus' : '解除上下文锁定'}
+                aria-label={isEn ? 'Clear context focus' : '解除上下文锁定'}
               >
                 <CloseIcon size={10} />
               </button>
@@ -216,7 +223,10 @@ export function AssistantPane({
           </div>
         </div>
         <div className="dim">
-          {effectiveSelection?.summary || '在画布或时间线点选素材/片段，即可带入精确上下文并微调属性。'}
+          {effectiveSelection?.summary ||
+            (isEn
+              ? 'Select a node or timeline clip to attach context and adjust properties.'
+              : '在画布或时间线点选素材/片段，即可带入精确上下文并微调属性。')}
         </div>
       </div>
 
@@ -224,7 +234,9 @@ export function AssistantPane({
         <div className="assistant-ctx">
           <div className="assistant-ctx-top" style={{ marginBottom: 6 }}>
             <span style={{ fontSize: 11.5, fontWeight: 500 }}>
-              当前阶段：{humanizePhase(workflow.active_phase)}
+              {isEn
+                ? `Phase: ${humanizePhase(workflow.active_phase)}`
+                : `当前阶段：${humanizePhase(workflow.active_phase)}`}
             </span>
             {nextGate && onApprovePhaseGate && (
               <button
@@ -238,7 +250,12 @@ export function AssistantPane({
                   void Promise.resolve(onApprovePhaseGate(nextGate))
                     .then((res) => {
                       if (res && typeof res === 'object' && res.ok === false) {
-                        setPhaseGateError(res.error || '当前阶段审批门禁尚未就绪');
+                        setPhaseGateError(
+                          res.error ||
+                            (isEn
+                              ? 'Phase gate approval is not ready yet'
+                              : '当前阶段审批门禁尚未就绪'),
+                        );
                       }
                     })
                     .catch((err) => {
@@ -249,7 +266,13 @@ export function AssistantPane({
                     });
                 }}
               >
-                {phaseGateBusy ? '审批确认中…' : `进入 ${humanizePhase(nextGate)}`}
+                {phaseGateBusy
+                  ? isEn
+                    ? 'Confirming…'
+                    : '审批确认中…'
+                  : isEn
+                    ? `Advance to ${humanizePhase(nextGate)}`
+                    : `进入 ${humanizePhase(nextGate)}`}
               </button>
             )}
           </div>
@@ -280,7 +303,7 @@ export function AssistantPane({
           >
             {m.focusLabel && (
               <div className="assistant-msg-focus">
-                附带：{m.focusLabel}
+                {isEn ? `Attached: ${m.focusLabel}` : `附带：${m.focusLabel}`}
               </div>
             )}
 
@@ -306,8 +329,9 @@ export function AssistantPane({
                     >
                       <ChevronIcon className="chev" size={10} />
                       <span>
-                        已思考与执行 · {m.workedSteps?.length ?? 0} 步
-                        {m.reasoningText ? ` · ${m.reasoningText.length} 字` : ''}
+                        {isEn
+                          ? `Thought & Executed · ${m.workedSteps?.length ?? 0} steps${m.reasoningText ? ` · ${m.reasoningText.length} chars` : ''}`
+                          : `已思考与执行 · ${m.workedSteps?.length ?? 0} 步${m.reasoningText ? ` · ${m.reasoningText.length} 字` : ''}`}
                       </span>
                     </summary>
                     <div className="worked-body">
@@ -318,9 +342,9 @@ export function AssistantPane({
                           style={{ alignSelf: 'flex-start', paddingInline: 0 }}
                           onClick={(e) => handleLoadEarlier(m.id, e)}
                         >
-                          加载更早（剩余
-                          {tail.hiddenStepCount > 0 ? ` ${tail.hiddenStepCount} 步` : ''}
-                          {tail.hiddenReasoningChars > 0 ? ` ${tail.hiddenReasoningChars} 字` : ''}）
+                          {isEn
+                            ? `Load earlier (${tail.hiddenStepCount > 0 ? `${tail.hiddenStepCount} steps` : ''}${tail.hiddenStepCount > 0 && tail.hiddenReasoningChars > 0 ? ', ' : ''}${tail.hiddenReasoningChars > 0 ? `${tail.hiddenReasoningChars} chars` : ''} remaining)`
+                            : `加载更早（剩余${tail.hiddenStepCount > 0 ? ` ${tail.hiddenStepCount} 步` : ''}${tail.hiddenReasoningChars > 0 ? ` ${tail.hiddenReasoningChars} 字` : ''}）`}
                         </button>
                       )}
                       {tail.visibleReasoning && (
@@ -351,7 +375,7 @@ export function AssistantPane({
               })()}
 
             <div style={{ whiteSpace: 'pre-wrap' }}>
-              {m.text || (m.streaming ? '正在生成回复…' : '')}
+              {m.text || (m.streaming ? (isEn ? 'Generating reply…' : '正在生成回复…') : '')}
             </div>
 
             {m.role === 'assistant' && (
@@ -359,7 +383,7 @@ export function AssistantPane({
                 <span className="assistant-msg-meta num">
                   <span>
                     {[
-                      m.streaming ? '实时流式输出中' : m.trackLabel,
+                      m.streaming ? (isEn ? 'Streaming response' : '实时流式输出中') : m.trackLabel,
                       m.tokensSummary,
                       m.costUsd != null ? `$${m.costUsd.toFixed(4)}` : null,
                     ]
@@ -367,8 +391,11 @@ export function AssistantPane({
                       .join(' · ')}
                   </span>
                   {m.costUsd != null && !m.streaming && (
-                    <span className="attribution-pill" title="该轮推理账本凭证已落盘锁定">
-                      已归因
+                    <span
+                      className="attribution-pill"
+                      title={isEn ? 'Ledger attribution recorded for this turn' : '该轮推理账本凭证已落盘锁定'}
+                    >
+                      {isEn ? 'Attributed' : '已归因'}
                     </span>
                   )}
                 </span>
@@ -379,12 +406,12 @@ export function AssistantPane({
                     onClick={() =>
                       void onForkThread(
                         m.nodeId!,
-                        `${selection?.label ?? projectLabel} · 分支`,
+                        `${selection?.label ?? projectLabel} · ${isEn ? 'Branch' : '分支'}`,
                       )
                     }
-                    title="从这条回复分叉新的独立对话分支"
+                    title={isEn ? 'Fork a new conversation branch from this message' : '从这条回复分叉新的独立对话分支'}
                   >
-                    分叉对话
+                    {isEn ? 'Fork Branch' : '分叉对话'}
                   </button>
                 )}
               </div>
@@ -400,7 +427,7 @@ export function AssistantPane({
             type="button"
             className="btn-inst is-compact assistant-suggestion"
             onClick={() => onSuggestion(s)}
-            title="加入待执行指令队列"
+            title={isEn ? 'Add to queued follow-ups' : '加入待执行指令队列'}
           >
             <span className="ellipsis">{s}</span>
             <ExternalIcon />
@@ -410,14 +437,26 @@ export function AssistantPane({
 
       <div style={{ marginTop: 8 }}>
         <Composer
-          draftKey={`video-assistant:${projectLabel}`}
+          draftKey={buildComposerDraftKey({
+            studioId: 'video',
+            workspaceId: workspaceId ?? wb?.activeWorkspaceId ?? activeThread?.workspace_id ?? null,
+            employeeId: wb?.activeEmployee?.id ?? activeThread?.employee_id ?? null,
+            threadId: activeThread?.id ?? null,
+          })}
+          targetLabel={[wb?.activeEmployee?.name, projectLabel, activeThread?.title]
+            .filter(Boolean)
+            .join(' · ')}
           threadId={activeThread?.id ?? null}
           narrowRail
           writeToolLocked={activeThread?.status === 'blocked'}
           placeholder={
-            isThreadRunning && onSteerTurn
-              ? '当前正在执行，发送将实时插话引导…'
-              : '描述你的剪辑想法，选中的画布节点将自动带入上下文…'
+            isEn
+              ? isThreadRunning && onSteerTurn
+                ? 'Running — send a live steer…'
+                : 'Describe your edit idea; selected canvas node is attached automatically…'
+              : isThreadRunning && onSteerTurn
+                ? '当前正在执行，发送将实时插话引导…'
+                : '描述你的剪辑想法，选中的画布节点将自动带入上下文…'
           }
           queue={queue}
           model={wb?.model ?? ''}

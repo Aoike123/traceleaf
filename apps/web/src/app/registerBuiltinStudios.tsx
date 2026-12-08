@@ -11,10 +11,12 @@ import {
   useShellNavigation,
   useVideoWorkspace,
 } from './WorkbenchContext.tsx';
+import { buildPreThreadQueueKey } from './hooks/threadStreamingReducer.ts';
 import { useScopedCodeMessages } from './contexts/ThreadMessagesContext.tsx';
 import {
   getStudioDescriptor,
   registerStudioDescriptor,
+  useRegisterWorkspaceView,
   type StudioStageRenderProps,
 } from './WorkspaceViewRegistry.tsx';
 import { CodeStudioStage } from '../studios/code/CodeStudioStage.tsx';
@@ -26,7 +28,10 @@ function BuiltinCodeStudioStageHost() {
   const session = useKernelSession();
   const { derived, actions } = session;
   const codeMessages = useScopedCodeMessages(derived.activeCodeThread?.id);
-  const queueScopeKey = derived.activeCodeThread?.id ?? `code:${session.worktree}`;
+  const resolvedCodeWorkspaceId = derived.codeScope.id || session.activeWorkspaceId || null;
+  const queueScopeKey =
+    derived.activeCodeThread?.id ??
+    buildPreThreadQueueKey(resolvedCodeWorkspaceId, session.activeEmployee?.id, session.worktree);
 
   return (
     <CodeStudioStage
@@ -112,6 +117,20 @@ function BuiltinVideoStudioStageHost() {
     [activeVideoThreadId, session],
   );
 
+  const sessionCtx = useMemo(
+    () => ({
+      ...session.videoSessionCtx,
+      focus_json: video.videoFocusSelection
+        ? {
+            kind: video.videoFocusSelection.kind,
+            id: video.videoFocusSelection.id,
+            label: video.videoFocusSelection.label,
+          }
+        : null,
+    }),
+    [session.videoSessionCtx, video.videoFocusSelection],
+  );
+
   return (
     <VideoStudioStage
       key={derived.activeVideoProject.id}
@@ -120,7 +139,7 @@ function BuiltinVideoStudioStageHost() {
       mode={video.videoMode}
       frozen={!!derived.videoAccount?.frozen}
       kernelConnected={ops.bridge.kernelConnected}
-      workspaceContext={session.videoSessionCtx}
+      workspaceContext={sessionCtx}
       activeThreadId={activeVideoThreadId}
       run={derived.videoRun}
       method={derived.currentMethod}
@@ -138,15 +157,91 @@ function BuiltinVideoStudioStageHost() {
   );
 }
 
-export function DefaultRegisteredStudioHost({ studioId }: StudioStageRenderProps) {
+export function RegisteredStudioDescriptorSlotBridge({
+  renderLeftSlot,
+  renderRightSlot,
+  buildOverviewSummary,
+  stageProps,
+}: {
+  renderLeftSlot?: (props: StudioStageRenderProps) => React.ReactNode;
+  renderRightSlot?: (props: StudioStageRenderProps) => React.ReactNode;
+  buildOverviewSummary?: (
+    props: StudioStageRenderProps,
+  ) => import('./WorkspaceViewRegistry.tsx').WorkspaceOverviewSummary | null;
+  stageProps: StudioStageRenderProps;
+}) {
+  const slots = useMemo(
+    () => ({
+      leftSlot: renderLeftSlot?.(stageProps),
+      rightSlot: renderRightSlot?.(stageProps),
+      overviewSummary: buildOverviewSummary?.(stageProps) ?? undefined,
+    }),
+    [buildOverviewSummary, renderLeftSlot, renderRightSlot, stageProps],
+  );
+  useRegisterWorkspaceView(slots);
+  return null;
+}
+
+function DefaultRegisteredStudioFallbackSlots(props: StudioStageRenderProps) {
+  const { studioId } = props;
   const ops = useOperationsCatalog();
   const session = useKernelSession();
   const descriptor = useMemo(
     () => ops.studioDescriptors.find((s) => s.id === studioId),
     [ops.studioDescriptors, studioId],
   );
+  const slots = useMemo(
+    () => ({
+      leftSlot: (
+        <div className="rail-section" data-testid={`studio-${studioId}-left-slot`}>
+          <div className="rail-section-label">
+            {descriptor?.capabilities.label_zh || descriptor?.label || studioId}
+          </div>
+          <p className="dim" style={{ fontSize: 11.5, padding: '4px 10px' }}>
+            {descriptor?.concurrency_mode === 'git_worktree'
+              ? 'Git Worktree 隔离'
+              : '资源租约模式'}
+          </p>
+        </div>
+      ),
+      rightSlot: (
+        <div className="inspector-body" data-testid={`studio-${studioId}-right-slot`}>
+          <div className="inspector-section-title">
+            {descriptor?.label || studioId}
+          </div>
+          <p className="dim" style={{ fontSize: 12 }}>
+            {session.activeEmployee ? `当前员工：${session.activeEmployee.name}` : '未绑定员工'}
+          </p>
+        </div>
+      ),
+      overviewSummary: {
+        tasksCount: session.threads.filter((t) => t.studio_id === studioId).length,
+      },
+    }),
+    [descriptor, session.activeEmployee, session.threads, studioId],
+  );
+  useRegisterWorkspaceView(slots);
+  return null;
+}
+
+export function DefaultRegisteredStudioHost(props: StudioStageRenderProps) {
+  const { studioId } = props;
+  const ops = useOperationsCatalog();
+  const session = useKernelSession();
+  const descriptor = useMemo(
+    () => ops.studioDescriptors.find((s) => s.id === studioId),
+    [ops.studioDescriptors, studioId],
+  );
+  const regDescriptor = getStudioDescriptor(studioId);
+  const hasDescriptorSlotHooks = Boolean(
+    regDescriptor?.renderLeftSlot ||
+      regDescriptor?.renderRightSlot ||
+      regDescriptor?.buildOverviewSummary,
+  );
+
   return (
     <section className="space-view" data-testid={`studio-${studioId}`}>
+      {!hasDescriptorSlotHooks && <DefaultRegisteredStudioFallbackSlots {...props} />}
       <div className="detail-scroll">
         <div className="detail-stream-col">
           <div className="stage-head">
@@ -226,6 +321,9 @@ export function syncHostStudioDescriptors(descriptors: readonly StudioDescriptor
       defaultRoleId,
       rightColumnAriaLabel: existing?.rightColumnAriaLabel,
       getCrumbTarget: existing?.getCrumbTarget,
+      renderLeftSlot: existing?.renderLeftSlot,
+      renderRightSlot: existing?.renderRightSlot,
+      buildOverviewSummary: existing?.buildOverviewSummary,
       renderCenterStage:
         existing?.renderCenterStage ??
         ((props) => <DefaultRegisteredStudioHost {...props} studioId={host.id} />),

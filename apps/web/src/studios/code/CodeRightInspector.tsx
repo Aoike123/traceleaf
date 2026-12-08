@@ -4,6 +4,7 @@
  * - Tab 2 (`分支`): Worktree branch & Git readiness check + inline 2-step merge confirmation
  */
 import { useState } from 'react';
+import { useOptionalShellNavigation } from '../../app/contexts/ShellNavigationContext.tsx';
 import type { CodeDiffFile, CodeWorktreeStatus } from '../../contracts/os.ts';
 import type { WorktreeSeedContext } from '../../lib/external-seeds.ts';
 import { BranchIcon, CloseIcon, FolderIcon, RefreshIcon } from '../../shell/Icons.tsx';
@@ -54,6 +55,7 @@ export function CodeRightInspector({
   onDismissMergeProbe,
   onDismissMergeResult,
 }: CodeRightInspectorProps) {
+  const isEn = useOptionalShellNavigation()?.lang === 'en';
   const [tab, setTab] = useState<'files' | 'git'>('files');
   const [confirmRevert, setConfirmRevert] = useState<string | null>(null);
   const [confirmMerge, setConfirmMerge] = useState(false);
@@ -80,7 +82,7 @@ export function CodeRightInspector({
   return (
     <div className="right-slot-panel">
       <header className="bar">
-        <nav className="tabs" role="tablist" aria-label="代码工作区检视">
+        <nav className="tabs" role="tablist" aria-label={isEn ? 'Code Workspace Inspector' : '代码工作区检视'}>
           <button
             type="button"
             role="tab"
@@ -88,7 +90,7 @@ export function CodeRightInspector({
             aria-selected={tab === 'files'}
             onClick={() => setTab('files')}
           >
-            文件 ({projectFiles.length})
+            {isEn ? `Files (${projectFiles.length})` : `文件 (${projectFiles.length})`}
           </button>
           <button
             type="button"
@@ -97,7 +99,7 @@ export function CodeRightInspector({
             aria-selected={tab === 'git'}
             onClick={() => setTab('git')}
           >
-            分支与合入
+            {isEn ? 'Branch & Merge' : '分支与合入'}
           </button>
         </nav>
         <div className="bar-actions">
@@ -106,8 +108,8 @@ export function CodeRightInspector({
             className="icon-btn"
             disabled={diffLoading}
             onClick={onRefresh}
-            title="刷新改动"
-            aria-label="刷新改动"
+            title={isEn ? 'Refresh diffs' : '刷新改动'}
+            aria-label={isEn ? 'Refresh diffs' : '刷新改动'}
           >
             <RefreshIcon />
           </button>
@@ -118,7 +120,7 @@ export function CodeRightInspector({
         {tab === 'files' && (
           <div className="code-right-files">
             <div className="code-right-summary">
-              <span className="dim">变更统计</span>
+              <span className="dim">{isEn ? 'Diff Summary' : '变更统计'}</span>
               <span className="num">
                 <span className="add">+{totals.add}</span>{' '}
                 <span className="del">-{totals.del}</span>
@@ -127,7 +129,9 @@ export function CodeRightInspector({
 
             {projectFiles.length === 0 ? (
               <div className="dim" style={{ fontSize: 12, padding: '8px 0' }}>
-                当前隔离副本暂无未提交的文件改动
+                {isEn
+                  ? 'No uncommitted file changes in this worktree'
+                  : '当前隔离副本暂无未提交的文件改动'}
               </div>
             ) : (
               <div className="code-file-list">
@@ -162,14 +166,14 @@ export function CodeRightInspector({
                                 setConfirmRevert(null);
                               }}
                             >
-                              确认还原
+                              {isEn ? 'Confirm Revert' : '确认还原'}
                             </button>
                             <button
                               type="button"
                               className="btn-ghost is-compact"
                               onClick={() => setConfirmRevert(null)}
                             >
-                              取消
+                              {isEn ? 'Cancel' : '取消'}
                             </button>
                           </div>
                         ) : (
@@ -178,7 +182,7 @@ export function CodeRightInspector({
                             className="btn-ghost is-compact"
                             onClick={() => setConfirmRevert(f.path)}
                           >
-                            还原
+                            {isEn ? 'Revert' : '还原'}
                           </button>
                         )
                       )}
@@ -196,8 +200,8 @@ export function CodeRightInspector({
                     type="button"
                     className="icon-btn"
                     onClick={onClosePreview}
-                    title="关闭文件预览"
-                    aria-label="关闭文件预览"
+                    title={isEn ? 'Close file preview' : '关闭文件预览'}
+                    aria-label={isEn ? 'Close file preview' : '关闭文件预览'}
                   >
                     <CloseIcon />
                   </button>
@@ -214,20 +218,30 @@ export function CodeRightInspector({
           <div className="code-right-git">
             <div className="code-git-card">
               <div className="code-git-row">
-                <span className="dim">当前分支</span>
+                <span className="dim">{isEn ? 'Active Branch' : '当前分支'}</span>
                 <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <BranchIcon size={12} />
                   {branchLabel}
                 </span>
               </div>
               <div className="code-git-row">
-                <span className="dim">隔离副本</span>
-                <span>{worktreeStatus?.prepared ? '已挂载隔离副本' : `工作区 ${worktree}`}</span>
+                <span className="dim">{isEn ? 'Worktree' : '隔离副本'}</span>
+                <span>
+                  {worktreeStatus?.prepared
+                    ? isEn
+                      ? 'Prepared'
+                      : '已挂载隔离副本'
+                    : isEn
+                      ? `Workspace ${worktree}`
+                      : `工作区 ${worktree}`}
+                </span>
               </div>
               {worktreeStatus && (
                 <div className="code-git-row">
-                  <span className="dim">未提交变更</span>
-                  <span className="num">{worktreeStatus.dirty_files} 个文件</span>
+                  <span className="dim">{isEn ? 'Dirty Files' : '未提交变更'}</span>
+                  <span className="num">
+                    {isEn ? `${worktreeStatus.dirty_files} files` : `${worktreeStatus.dirty_files} 个文件`}
+                  </span>
                 </div>
               )}
             </div>
@@ -239,7 +253,7 @@ export function CodeRightInspector({
                 disabled={worktreeBusy}
                 onClick={onMergeCheck}
               >
-                检查可合并性
+                {isEn ? 'Check Merge Readiness' : '检查可合并性'}
               </button>
             </div>
 
@@ -270,14 +284,14 @@ export function CodeRightInspector({
                             onMergeWorktree();
                           }}
                         >
-                          确认合入主分支
+                          {isEn ? 'Confirm Merge' : '确认合入主分支'}
                         </button>
                         <button
                           type="button"
                           className="btn-ghost is-compact"
                           onClick={() => setConfirmMerge(false)}
                         >
-                          取消
+                          {isEn ? 'Cancel' : '取消'}
                         </button>
                       </div>
                     ) : (
@@ -287,7 +301,7 @@ export function CodeRightInspector({
                         disabled={worktreeBusy}
                         onClick={() => setConfirmMerge(true)}
                       >
-                        合入主分支…
+                        {isEn ? 'Merge to Main…' : '合入主分支…'}
                       </button>
                     )
                   )}
@@ -296,7 +310,7 @@ export function CodeRightInspector({
                     className="btn-ghost is-compact"
                     onClick={onDismissMergeProbe}
                   >
-                    收起
+                    {isEn ? 'Dismiss' : '收起'}
                   </button>
                 </div>
               </div>
@@ -313,7 +327,7 @@ export function CodeRightInspector({
                   className="btn-ghost is-compact"
                   onClick={onDismissMergeResult}
                 >
-                  关闭
+                  {isEn ? 'Close' : '关闭'}
                 </button>
               </div>
             )}

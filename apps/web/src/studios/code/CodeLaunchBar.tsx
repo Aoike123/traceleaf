@@ -6,7 +6,9 @@ import type {
   UnifiedMethod,
 } from '../../contracts/os.ts';
 import { versionForLaunch } from '../../lib/playbook-resolver.ts';
-import { Composer, type ComposerQueueItem } from '../../shell/Composer.tsx';
+import { useOptionalShellNavigation } from '../../app/contexts/ShellNavigationContext.tsx';
+import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
+import { Composer, buildComposerDraftKey, type ComposerQueueItem } from '../../shell/Composer.tsx';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { PlaybookSteps } from '../../shell/PlaybookSteps.tsx';
 
@@ -73,12 +75,25 @@ export function CodeLaunchBar({
   onChangeEffort,
   browserTrigger,
 }: CodeLaunchBarProps) {
+  const wb = useOptionalWorkbench();
+  const shellNav = useOptionalShellNavigation();
+  const isEn = (shellNav?.lang ?? wb?.lang) === 'en';
   const errText = launchError || bindingsError || catalogError;
+  const stableDraftKey = buildComposerDraftKey({
+    studioId: 'code',
+    workspaceId: wb?.activeWorkspaceId ?? activeThread?.workspace_id ?? null,
+    employeeId: wb?.activeEmployee?.id ?? activeThread?.employee_id ?? null,
+    threadId: activeThread?.id ?? null,
+    worktreeId: worktree,
+  });
+  const composerTargetLabel = [wb?.activeEmployee?.name, worktree, activeThread?.title]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <div className="detail-bottom-wrap">
       <div className="detail-bottom-inner">
-        <div className="seg is-2col" role="tablist" aria-label="代码启动模式" style={{ maxWidth: 260, marginBottom: 8 }}>
+        <div className="seg is-2col" role="tablist" aria-label={isEn ? 'Code launch mode' : '代码启动模式'} style={{ maxWidth: 260, marginBottom: 8 }}>
           <button
             type="button"
             role="tab"
@@ -86,7 +101,7 @@ export function CodeLaunchBar({
             aria-selected={mode === 'free'}
             onClick={() => onChangeMode('free')}
           >
-            直接沟通
+            {isEn ? 'Direct Chat' : '直接沟通'}
           </button>
           <button
             type="button"
@@ -95,7 +110,7 @@ export function CodeLaunchBar({
             aria-selected={mode === 'method'}
             onClick={() => onChangeMode('method')}
           >
-            按标准流程
+            {isEn ? 'Standard Method' : '按标准流程'}
           </button>
         </div>
 
@@ -105,13 +120,15 @@ export function CodeLaunchBar({
               <>
                 <div className="ops-line">
                   <DarkroomSelect
-                    ariaLabel="选择流程"
+                    ariaLabel={isEn ? 'Select Method' : '选择流程'}
                     value={method.id}
                     options={methods
                       .filter((m) => m.scope === 'code')
                       .map((m) => ({
                         value: m.id,
-                        label: `${m.title} · 第${versionForLaunch(m)}版`,
+                        label: isEn
+                          ? `${m.title} · v${versionForLaunch(m)}`
+                          : `${m.title} · 第${versionForLaunch(m)}版`,
                       }))}
                     onChange={onSelectMethod}
                   />
@@ -121,19 +138,19 @@ export function CodeLaunchBar({
                     disabled={launching || !firstBinding}
                     onClick={() => void onLaunch(method.title)}
                   >
-                    按流程开始
+                    {isEn ? 'Start Method' : '按流程开始'}
                   </button>
                 </div>
                 <PlaybookSteps version={version} bindings={bindingsData} />
               </>
             )}
-            {!method && <p className="dim">暂无可用代码流程</p>}
+            {!method && <p className="dim">{isEn ? 'No code methods available' : '暂无可用代码流程'}</p>}
             {errText && (
               <div className="error-banner" role="alert">
                 <span>{errText}</span>
                 {method && (
                   <button type="button" className="btn-inst is-compact" onClick={() => void onLaunch(method.title)}>
-                    重试启动
+                    {isEn ? 'Retry Launch' : '重试启动'}
                   </button>
                 )}
               </div>
@@ -142,18 +159,29 @@ export function CodeLaunchBar({
         )}
 
         <Composer
-          draftKey={`code:${worktree}`}
+          draftKey={stableDraftKey}
+          targetLabel={composerTargetLabel}
           threadId={activeThread?.id ?? null}
           writeToolLocked={activeThread?.status === 'blocked'}
           placeholder={
-            mode === 'method'
-              ? '描述本次需求，AI 将按选定的标准流程逐步推进…'
-              : activeThread?.status === 'running' && onSteerTurn
-                ? `当前正在执行，发送消息将实时插话引导 ${worktree}…`
-                : `继续向 ${worktree} 提问，或让 AI 补充测试与修复…`
+            isEn
+              ? mode === 'method'
+                ? 'Describe the task to advance along the selected method…'
+                : activeThread?.status === 'running' && onSteerTurn
+                  ? `Running — send a live steer to ${worktree}…`
+                  : `Ask ${worktree} or request tests & fixes…`
+              : mode === 'method'
+                ? '描述本次需求，AI 将按选定的标准流程逐步推进…'
+                : activeThread?.status === 'running' && onSteerTurn
+                  ? `当前正在执行，发送消息将实时插话引导 ${worktree}…`
+                  : `继续向 ${worktree} 提问，或让 AI 补充测试与修复…`
           }
           sendDisabled={mode === 'method' && (!firstBinding || launching)}
-          boundRouteLabel={mode === 'method' ? firstBinding?.model ?? '按岗位配置分配' : undefined}
+          boundRouteLabel={
+            mode === 'method'
+              ? firstBinding?.model ?? (isEn ? 'Assigned by Role' : '按岗位配置分配')
+              : undefined
+          }
           queue={queue}
           model={model}
           effort={effort}

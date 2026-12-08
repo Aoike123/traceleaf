@@ -1,4 +1,4 @@
-import type { MethodVersion, StudioDescriptor, UnifiedMethod } from '../../contracts/os.ts';
+import type { MethodVersion, RoleOverrideSpec, StudioDescriptor, UnifiedMethod } from '../../contracts/os.ts';
 import type { UpsertUnifiedMethodRequest } from '../../lib/bridge/platform.ts';
 
 export type MethodScope = UpsertUnifiedMethodRequest['scope'];
@@ -66,4 +66,19 @@ export function scopeLabel(
     return matched.capabilities.label_zh || matched.label || scope;
   }
   return scopeLabels[scope] ?? (scope || '通用');
+}
+
+export function buildMethodRoleOverrideFields(
+  existingOverrides: readonly RoleOverrideSpec[] | undefined,
+  clearRoleOverrides: boolean,
+): Pick<UpsertUnifiedMethodRequest, 'role_overrides' | 'clear_role_overrides'> {
+  if (clearRoleOverrides) {
+    return { clear_role_overrides: true };
+  }
+  if (existingOverrides && existingOverrides.length > 0) {
+    return {
+      role_overrides: existingOverrides.map((entry) => ({ ...entry })),
+    };
+  }
+  return {};
 }

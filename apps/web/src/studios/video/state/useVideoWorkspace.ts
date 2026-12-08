@@ -26,10 +26,12 @@ import {
 } from './useDirectorBridgeSync.ts';
 import {
   compositionSaveSlot,
+  extractSaveConflictMeta,
   flushSave,
   flushWorkspaceSaves,
   getWorkspaceSaves,
   isCasConflictError,
+  queueSlotPendingWrite,
   stopSaveTimer,
   type WorkspaceSaves,
 } from './workspaceSaveQueue.ts';
@@ -47,38 +49,61 @@ export {
 export interface ScopedConflictReloadResult {
   canvas?: VideoCanvasDocument;
   composition?: { path: string; doc: CompositionDocument; hash: string };
+  preservedNewerPending?: boolean;
 }
 
 /**
- * Pure scoped reload helper (`C-P0-04`): clears ONLY the conflicted target's
- * pending queue slot and reads ONLY that document from `port`, never touching
- * unsaved edits in other compositions or canvas documents.
+ * Pure scoped reload helper (`C-P0-04` + CAS concurrency merge):
+ * snapshots pending draft version before awaiting disk read; if a newer edit
+ * arrived while awaiting disk read, updates expectedHash and merges/preserves
+ * the newer local pending edit instead of discarding it.
  */
 export async function reloadSingleConflictedSlot(params: {
-  conflict: Pick<CasConflictInfo, 'target' | 'path'>;
+  conflict: Pick<CasConflictInfo, 'target' | 'path' | 'draftVersion'>;
   saves: WorkspaceSaves;
   port: Pick<VideoStudioPort, 'readCanvas' | 'readCanvasWithHash' | 'readComposition'>;
   ctx: StudioSessionCtx;
 }): Promise<ScopedConflictReloadResult> {
   const { conflict, saves, port, ctx } = params;
   if (conflict.target === 'canvas') {
-    // Read disk content + CAS hash FIRST; retain pending draft & hash on failure.
+    const initialPending = saves.canvas.pending;
+    const baselineVersion = conflict.draftVersion ?? initialPending?.version ?? 0;
     const next = port.readCanvasWithHash
       ? await port.readCanvasWithHash(ctx)
       : { doc: await port.readCanvas(ctx), hash: undefined };
+    saves.canvas.hash = next.hash;
+    const currentPending = saves.canvas.pending;
+    if (
+      currentPending &&
+      (currentPending !== initialPending || (currentPending.version ?? 0) > baselineVersion)
+    ) {
+      currentPending.expectedHash = next.hash;
+      return { canvas: currentPending.doc, preservedNewerPending: true };
+    }
     stopSaveTimer(saves.canvas);
     saves.canvas.pending = undefined;
-    saves.canvas.hash = next.hash;
     return { canvas: next.doc };
   }
   const targetPath = conflict.path;
   if (!targetPath) return {};
-  // Read disk content + CAS hash FIRST before modifying the queue slot.
-  const res = await port.readComposition(ctx, targetPath);
   const slot = compositionSaveSlot(saves, targetPath);
+  const initialPending = slot.pending;
+  const baselineVersion = conflict.draftVersion ?? initialPending?.version ?? 0;
+  const res = await port.readComposition(ctx, targetPath);
+  slot.hash = res.hash;
+  const currentPending = slot.pending;
+  if (
+    currentPending &&
+    (currentPending !== initialPending || (currentPending.version ?? 0) > baselineVersion)
+  ) {
+    currentPending.expectedHash = res.hash;
+    return {
+      composition: { path: targetPath, doc: currentPending.doc, hash: res.hash },
+      preservedNewerPending: true,
+    };
+  }
   stopSaveTimer(slot);
   slot.pending = undefined;
-  slot.hash = res.hash;
   return { composition: { path: targetPath, doc: res.doc, hash: res.hash } };
 }
 
@@ -134,7 +159,12 @@ export function useVideoWorkspace({
   const schedulePersistCanvas = useCallback(
     (doc: VideoCanvasDocument) => {
       const slot = saves.canvas;
-      slot.pending = { doc, write: (hash) => port.saveCanvas(ctxRef.current, doc, hash) };
+      const draftVersion = queueSlotPendingWrite(
+        slot,
+        doc,
+        (hash) => port.saveCanvas(ctxRef.current, doc, hash),
+        'canvas.json',
+      );
       stopSaveTimer(slot);
       slot.timer = window.setTimeout(() => {
         void flushSave(slot)
@@ -146,9 +176,13 @@ export function useVideoWorkspace({
           .catch((err) => {
             if (mountedSavesRef.current === saves) {
               const message = err instanceof Error ? err.message : '保存画布失败';
+              const meta = extractSaveConflictMeta(err);
               if (isCasConflictError(err)) {
                 setCasConflict({
                   target: 'canvas',
+                  path: meta?.docPath ?? 'canvas.json',
+                  expectedHash: meta?.expectedHash ?? slot.hash,
+                  draftVersion: meta?.draftVersion ?? draftVersion,
                   message: `画布版本冲突：${message}`,
                 });
               }
@@ -182,15 +216,27 @@ export function useVideoWorkspace({
           const message = err instanceof Error ? err.message : String(err);
           setCompositionNotice(message);
           if (isCasConflictError(err)) {
-            const conflictedComp = Array.from(saves.compositions.entries()).find(([, s]) => s.pending);
+            const meta = extractSaveConflictMeta(err);
+            const conflictedComp =
+              meta?.docPath && meta.docPath !== 'canvas.json'
+                ? [meta.docPath, saves.compositions.get(meta.docPath)] as const
+                : Array.from(saves.compositions.entries()).find(([, s]) => s.pending);
             setCasConflict(
               conflictedComp
                 ? {
                     target: 'composition',
                     path: conflictedComp[0],
+                    expectedHash: meta?.expectedHash ?? conflictedComp[1]?.hash,
+                    draftVersion: meta?.draftVersion,
                     message: `合成「${conflictedComp[0]}」版本冲突：${message}`,
                   }
-                : { target: 'canvas', message: `画布版本冲突：${message}` },
+                : {
+                    target: 'canvas',
+                    path: 'canvas.json',
+                    expectedHash: meta?.expectedHash ?? saves.canvas.hash,
+                    draftVersion: meta?.draftVersion,
+                    message: `画布版本冲突：${message}`,
+                  },
             );
           }
           showToast(message);
@@ -244,14 +290,28 @@ export function useVideoWorkspace({
       if (mountedSavesRef.current !== saves) return;
       if (result.canvas) {
         hydrateCanvas(result.canvas);
-        resetHistory();
-        showToast('已重新加载画布最新版本，其余合成暂存未受影响');
+        if (!result.preservedNewerPending) {
+          resetHistory();
+        }
+        showToast(
+          result.preservedNewerPending
+            ? '已刷新磁盘版本校验并保留加载期间的新增画布编辑'
+            : '已重新加载画布最新版本，其余合成暂存未受影响',
+        );
       } else if (result.composition) {
         const { path, doc } = result.composition;
         setCompositions((prev) => ({ ...prev, [path]: doc }));
-        setDirtyCompositions((prev) => ({ ...prev, [path]: false }));
-        setCompositionNotice(`已加载「${path}」最新版本`);
-        showToast(`已加载「${path}」最新版本`);
+        setDirtyCompositions((prev) => ({ ...prev, [path]: Boolean(result.preservedNewerPending) }));
+        setCompositionNotice(
+          result.preservedNewerPending
+            ? `已同步「${path}」磁盘版本并保留并发修改`
+            : `已加载「${path}」最新版本`,
+        );
+        showToast(
+          result.preservedNewerPending
+            ? `已同步「${path}」磁盘版本并保留并发修改`
+            : `已加载「${path}」最新版本`,
+        );
       }
       setCasConflict(null);
     } catch (err) {
@@ -307,22 +367,29 @@ export function useVideoWorkspace({
         if (!localDoc) return;
         const base = srcPath.replace(/\.composition\.json$/i, '');
         const copyPath = `${base}.conflict-${stamp}.composition.json`;
-        await port.saveComposition(ctxRef.current, copyPath, {
+        const copyDoc = {
           ...localDoc,
           id: `${localDoc.id}_copy_${stamp}`,
           name: `${localDoc.name}（冲突副本）`,
-        });
-        setCompositions((prev) => ({ ...prev, [copyPath]: localDoc }));
+        };
+        const res = await port.saveComposition(ctxRef.current, copyPath, copyDoc);
+        if (res.persisted === false || !res.hash) {
+          throw new Error(res.message || '冲突副本未能写入磁盘');
+        }
+        setCompositions((prev) => ({ ...prev, [copyPath]: copyDoc }));
         showToast(`已将本地编辑另存为副本：${copyPath}`);
       } else if (casConflict.target === 'canvas') {
         const localDoc = saves.canvas.pending?.doc ?? canvas;
         if (!localDoc) return;
         const copyPath = `canvas.conflict-${stamp}.json`;
-        await port.writeFile(ctxRef.current, {
+        const res = await port.writeFile(ctxRef.current, {
           path: copyPath,
           text: JSON.stringify(localDoc, null, 2),
           create_if_missing: true,
         });
+        if (!res?.hash) {
+          throw new Error('冲突画布副本未能写入磁盘');
+        }
         showToast(`已将本地画布另存为副本：${copyPath}`);
       }
       await reloadConflictedDocument();
@@ -330,6 +397,21 @@ export function useVideoWorkspace({
       showToast(err instanceof Error ? err.message : '另存冲突副本失败');
     }
   }, [canvas, casConflict, compositions, port, reloadConflictedDocument, saves, showToast]);
+
+  const discardConflictedDocument = useCallback(async () => {
+    if (!casConflict) return;
+    if (casConflict.target === 'canvas') {
+      stopSaveTimer(saves.canvas);
+      saves.canvas.pending = undefined;
+    } else if (casConflict.path) {
+      const slot = saves.compositions.get(casConflict.path);
+      if (slot) {
+        stopSaveTimer(slot);
+        slot.pending = undefined;
+      }
+    }
+    await reloadConflictedDocument();
+  }, [casConflict, reloadConflictedDocument, saves]);
 
   useEffect(() => {
     mountedSavesRef.current = saves;
@@ -390,6 +472,8 @@ export function useVideoWorkspace({
     pendingInspectorPatch,
     onFocusSelection,
     onClearPendingInspectorPatch,
+    selectedLayerId,
+    onSelectLayer: selectLayer,
     showToast,
   });
 
@@ -400,6 +484,7 @@ export function useVideoWorkspace({
     reloadConflictedDocument,
     compareConflictedDocument,
     saveConflictedCopy,
+    discardConflictedDocument,
     scan,
     compositions,
     dirtyCompositions,

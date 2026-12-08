@@ -6,6 +6,7 @@ import type {
   ApprovalCardFixture,
   AttentionKind,
   CliDriverPreset,
+  CliProtocolDescriptor,
   ComboHubRecord,
   ContextBreakdown,
   DepartmentRecord,
@@ -16,6 +17,7 @@ import type {
   HistoryFixture,
   HistoryPeriodId,
   LlmCallTelemetry,
+  LlmProtocolDescriptor,
   MediaJobTelemetry,
   MethodComboBinding,
   OverviewFixture,
@@ -30,6 +32,7 @@ import type {
 
 export type {
   CliDriverPreset,
+  CliProtocolDescriptor,
   ComboHubRecord,
   DepartmentRecord,
   DriverDescriptor,
@@ -37,6 +40,7 @@ export type {
   EmployeeRecord,
   EmployeeViewKind,
   ExecutionBaseline,
+  LlmProtocolDescriptor,
   MediaJobTelemetry,
   MethodComboBinding,
   ModelCombinationHub,
@@ -318,6 +322,8 @@ export interface BootstrapState {
   studio_descriptors?: StudioDescriptor[];
   media_driver_descriptors?: DriverDescriptor[];
   cli_presets?: CliDriverPreset[];
+  llm_protocol_descriptors?: LlmProtocolDescriptor[];
+  cli_protocol_descriptors?: CliProtocolDescriptor[];
 }
 
 export interface CeoApprovalCard extends ApprovalCardFixture {
@@ -385,4 +391,6 @@ export const EMPTY_BOOTSTRAP_STATE: BootstrapState = {
   studio_descriptors: [],
   media_driver_descriptors: [],
   cli_presets: [],
+  llm_protocol_descriptors: [],
+  cli_protocol_descriptors: [],
 };

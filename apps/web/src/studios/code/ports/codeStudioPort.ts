@@ -150,6 +150,14 @@ export class TauriCodeStudioAdapter implements CodeStudioPort {
   }
 
   private async ensureThreadCtx(ctx: StudioSessionCtx): Promise<StudioSessionCtx> {
+    if (!ctx.workspace_id?.trim()) {
+      throw new Error('缺少明确的代码工作区 ID，无法建立 Code 会话或执行 Git 工具');
+    }
+    const focusWs =
+      typeof ctx.focus_json?.workspace_id === 'string' ? ctx.focus_json.workspace_id : undefined;
+    if (focusWs && focusWs !== ctx.workspace_id) {
+      throw new Error(`代码上下文工作区冲突 (${focusWs} !== ${ctx.workspace_id})`);
+    }
     const existingId = ctx.thread_id.trim();
     if (existingId.length > 0) {
       return ctx;

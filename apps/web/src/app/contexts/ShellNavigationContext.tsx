@@ -157,6 +157,9 @@ export interface ShellNavigationContextValue {
   setDeepLinkTarget: Dispatch<SetStateAction<DeepLinkTarget | null>>;
   registerOverlayExitGuard: (guard: () => boolean) => () => void;
   canCloseOverlay: () => boolean;
+  requestNavigation: (action: () => void) => boolean;
+  flushPendingNavigation: () => void;
+  cancelPendingNavigation: () => void;
   activeDepartmentId: string | null;
   setActiveDepartmentId: Dispatch<SetStateAction<string | null>>;
   activeEmployeeId: string | null;
@@ -279,6 +282,7 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
   const [activeOverlay, setActiveOverlay] = useState<PluginOverlayId | null>(null);
   const [deepLinkTarget, setDeepLinkTarget] = useState<DeepLinkTarget | null>(null);
   const overlayExitGuardsRef = useRef<Array<() => boolean>>([]);
+  const pendingNavActionRef = useRef<(() => void) | null>(null);
   const registerOverlayExitGuard = useCallback((guard: () => boolean) => {
     overlayExitGuardsRef.current.push(guard);
     return () => {
@@ -290,6 +294,26 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       if (!guard()) return false;
     }
     return true;
+  }, []);
+  const requestNavigation = useCallback(
+    (action: () => void): boolean => {
+      if (activeOverlayRef.current === null || canCloseOverlay()) {
+        pendingNavActionRef.current = null;
+        action();
+        return true;
+      }
+      pendingNavActionRef.current = action;
+      return false;
+    },
+    [canCloseOverlay],
+  );
+  const flushPendingNavigation = useCallback(() => {
+    const pending = pendingNavActionRef.current;
+    pendingNavActionRef.current = null;
+    pending?.();
+  }, []);
+  const cancelPendingNavigation = useCallback(() => {
+    pendingNavActionRef.current = null;
   }, []);
   const [activeDepartmentId, setActiveDepartmentId] = useLocalPreference<string | null>(
     'activeDepartmentId',
@@ -791,6 +815,9 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       setDeepLinkTarget,
       registerOverlayExitGuard,
       canCloseOverlay,
+      requestNavigation,
+      flushPendingNavigation,
+      cancelPendingNavigation,
       activeDepartmentId,
       setActiveDepartmentId,
       activeEmployeeId,
@@ -850,6 +877,9 @@ export function ShellNavigationProvider({ children }: { children: ReactNode }) {
       deepLinkTarget,
       registerOverlayExitGuard,
       canCloseOverlay,
+      requestNavigation,
+      flushPendingNavigation,
+      cancelPendingNavigation,
       activeDepartmentId,
       setActiveDepartmentId,
       activeEmployeeId,

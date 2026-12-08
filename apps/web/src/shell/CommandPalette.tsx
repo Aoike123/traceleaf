@@ -83,11 +83,12 @@ export function CommandPalette() {
 
     for (const plugin of LEFT_PLUGIN_STACK) {
       const label = nav.lang === 'zh' ? plugin.labelZh : plugin.labelEn;
+      const hint = nav.lang === 'zh' ? plugin.descriptionZh : plugin.descriptionEn;
       list.push({
         id: `plugin:${plugin.id}`,
-        group: '插件面板',
+        group: nav.lang === 'en' ? 'Plugins' : '插件面板',
         label,
-        hint: plugin.descriptionZh,
+        hint,
         searchText: `${label} ${plugin.keywords.join(' ')}`,
         run: () => nav.setActiveOverlay(plugin.id),
       });
@@ -97,9 +98,16 @@ export function CommandPalette() {
       const dept = ops.departments.find((d) => d.id === emp.department_id);
       list.push({
         id: `emp:${emp.id}`,
-        group: '数字员工',
+        group: nav.lang === 'en' ? 'Employees' : '数字员工',
         label: `${dept ? `${dept.name} / ` : ''}${emp.name}`,
-        hint: emp.view_kind === 'video' ? '视频工作区' : '研发工作区',
+        hint:
+          emp.view_kind === 'video'
+            ? nav.lang === 'en'
+              ? 'Video Studio'
+              : '视频工作区'
+            : nav.lang === 'en'
+              ? 'Code Studio'
+              : '研发工作区',
         searchText: `employee dept 部门 员工 ${dept?.name ?? ''} ${emp.name} ${emp.role_id}`,
         run: () => session.selectEmployee(emp.id),
       });
@@ -110,7 +118,9 @@ export function CommandPalette() {
     for (const proj of ops.videoProjects) {
       const crossNote =
         activeStudio !== 'video' && videoEmployee
-          ? ` · 切换至 ${videoEmployee.name}`
+          ? nav.lang === 'en'
+            ? ` · Switch to ${videoEmployee.name}`
+            : ` · 切换至 ${videoEmployee.name}`
           : '';
       list.push({
         id: `video:${proj.id}`,
@@ -132,7 +142,9 @@ export function CommandPalette() {
     for (const grp of ops.codeProjects) {
       const crossNote =
         activeStudio !== 'code' && codeEmployee
-          ? ` · 切换至 ${codeEmployee.name}`
+          ? nav.lang === 'en'
+            ? ` · Switch to ${codeEmployee.name}`
+            : ` · 切换至 ${codeEmployee.name}`
           : '';
       for (const wt of grp.worktrees) {
         list.push({
@@ -181,7 +193,14 @@ export function CommandPalette() {
       {
         id: 'act:left',
         group: t(nav.lang, 'palette.actions'),
-        label: nav.leftCompact ? '展开左侧导航栏' : '收拢左侧导航栏',
+        label:
+          nav.lang === 'en'
+            ? nav.leftCompact
+              ? 'Expand Left Navigation Rail'
+              : 'Collapse Left Navigation Rail'
+            : nav.leftCompact
+              ? '展开左侧导航栏'
+              : '收拢左侧导航栏',
         hint: 'Ctrl+B',
         searchText: 'left rail compact expand 左栏 折叠 展开',
         run: () => nav.setLeftCompact((v) => !v),
@@ -189,7 +208,14 @@ export function CommandPalette() {
       {
         id: 'act:right',
         group: t(nav.lang, 'palette.actions'),
-        label: nav.rightCollapsed ? '展开右侧工作区面板' : '隐藏右侧工作区面板',
+        label:
+          nav.lang === 'en'
+            ? nav.rightCollapsed
+              ? 'Show Right Workspace Panel'
+              : 'Hide Right Workspace Panel'
+            : nav.rightCollapsed
+              ? '展开右侧工作区面板'
+              : '隐藏右侧工作区面板',
         hint: 'Ctrl+\\',
         searchText: 'right slot inspector panel 右栏 面板 折叠 展开',
         run: () => nav.setRightCollapsed((v) => !v),
@@ -197,7 +223,10 @@ export function CommandPalette() {
       {
         id: 'act:lens',
         group: t(nav.lang, 'palette.actions'),
-        label: '切换 agy-lens 算力监控浮窗',
+        label:
+          nav.lang === 'en'
+            ? 'Toggle agy-lens Telemetry Popover'
+            : '切换 agy-lens 算力监控浮窗',
         hint: 'agy-lens',
         searchText: 'agy-lens telemetry quota history 算力 监控 额度',
         run: () => nav.setLensPopoverOpen((v) => !v),
@@ -256,7 +285,7 @@ export function CommandPalette() {
   const execute = (cmd: PaletteCommand | undefined) => {
     if (!cmd) return;
     nav.setPaletteOpen(false);
-    cmd.run();
+    nav.requestNavigation(cmd.run);
   };
 
   const activeOptionId =

@@ -55,7 +55,10 @@ import { useWorkbenchActions } from '../useWorkbenchActions.ts';
 import { useOperationsCatalog } from './OperationsCatalogContext.tsx';
 import { useShellNavigation } from './ShellNavigationContext.tsx';
 import { useThreadMessagesActions } from './ThreadMessagesContext.tsx';
-import { useVideoWorkspace } from './VideoWorkspaceContext.tsx';
+import {
+  useVideoProjectContext,
+  useVideoWorkspaceActions,
+} from './VideoWorkspaceContext.tsx';
 
 export interface KernelSessionContextValue {
   codePort: CodeStudioPort;
@@ -79,7 +82,7 @@ export interface KernelSessionContextValue {
     displayName?: string,
   ) => Promise<WorkspaceSummary | null>;
   handleSelectVideoProject: (project: VideoProjectEntry) => void;
-  handleSelectWorktree: (worktreeId: string, target: SpaceId) => void;
+  handleSelectWorktree: (worktreeId: string, target: SpaceId, workspaceId?: string | null) => void;
   createVideoProject: (label: string) => void;
   createWorktree: (label: string, groupId?: string) => void;
   codeQueue: ComposerQueueItem[];
@@ -146,7 +149,8 @@ const KernelSessionActionsContext = createContext<KernelSessionActionsValue | nu
 export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const nav = useShellNavigation();
   const ops = useOperationsCatalog();
-  const video = useVideoWorkspace();
+  const videoProject = useVideoProjectContext();
+  const videoActions = useVideoWorkspaceActions();
   const { messagesByThreadRef, setMessagesByThread } = useThreadMessagesActions();
 
   const [tauriTelemetry, setTauriTelemetry] = useState<TelemetryOverview | null>(null);
@@ -199,7 +203,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     tauriWorkspaces: ops.tauriWorkspaces,
     videoProjects: ops.videoProjects,
     codeProjects: ops.codeProjects,
-    activeVideoProjectId: video.activeVideoProjectId,
+    activeVideoProjectId: videoProject.activeVideoProjectId,
     activeThreadIdRef,
     setActiveThreadId,
     setActiveWorktreeId,
@@ -215,7 +219,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setActiveEmployeeId: nav.setActiveEmployeeId,
     setActiveDepartmentId: nav.setActiveDepartmentId,
     setActiveOverlay: clearOverlay,
-    video,
+    video: videoActions,
   });
 
   useTauriKernelSync({
@@ -244,6 +248,8 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setRecentMediaJobs: ops.setRecentMediaJobs,
     setStudioDescriptors: ops.setStudioDescriptors,
     setMediaDriverDescriptors: ops.setMediaDriverDescriptors,
+    setLlmProtocolDescriptors: ops.setLlmProtocolDescriptors,
+    setCliProtocolDescriptors: ops.setCliProtocolDescriptors,
     setBootstrapCliPresets: ops.setBootstrapCliPresets,
     setResolvedApprovals: ops.setResolvedApprovals,
     setOperationsRevision: ops.refreshOperations,
@@ -270,10 +276,10 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   );
   const activeVideoProjectForWorkspace = useMemo(
     () =>
-      ops.videoProjects.find((p) => p.id === video.activeVideoProjectId) ??
+      ops.videoProjects.find((p) => p.id === videoProject.activeVideoProjectId) ??
       ops.videoProjects[0] ??
       null,
-    [ops.videoProjects, video.activeVideoProjectId],
+    [ops.videoProjects, videoProject.activeVideoProjectId],
   );
   const activeWorkspaceId = useMemo(
     () =>
@@ -314,9 +320,15 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     };
   }, [activeWorkspaceId, ops.operationsRevision, ops.setProjectMethodBindings]);
 
-  const migrateQueueScopeRef = useRef<(fromScopeKey: string, threadId: string) => void>(() => {});
+  const migrateQueueScopeRef = useRef<
+    (fromScopeKey: string, threadId: string, ownerMatch?: import('../hooks/threadStreamingReducer.ts').QueueMigrationOwnerMatch) => void
+  >(() => {});
   const onThreadCreatedMigrateQueue = useCallback(
-    (fromScopeKey: string, threadId: string) => migrateQueueScopeRef.current(fromScopeKey, threadId),
+    (
+      fromScopeKey: string,
+      threadId: string,
+      ownerMatch?: import('../hooks/threadStreamingReducer.ts').QueueMigrationOwnerMatch,
+    ) => migrateQueueScopeRef.current(fromScopeKey, threadId, ownerMatch),
     [],
   );
 
@@ -360,8 +372,8 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     effort: nav.effort,
     worktree,
     activeWorktreeId,
-    activeVideoProjectId: video.activeVideoProjectId,
-    activeVideoProjectIdRef: video.activeVideoProjectIdRef,
+    activeVideoProjectId: videoProject.activeVideoProjectId,
+    activeVideoProjectIdRef: videoProject.activeVideoProjectIdRef,
     setCodeQueue,
     onThreadCreatedMigrateQueue,
   });
@@ -388,7 +400,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     activeCodeWorkspaceId: activeStudioId === 'code' ? activeWorkspaceId ?? undefined : undefined,
     employees: ops.employees,
     runningTaskIds: nav.runningTaskIds,
-    activeVideoProjectId: video.activeVideoProjectId,
+    activeVideoProjectId: videoProject.activeVideoProjectId,
     worktree,
     lastStudio: nav.lastStudio,
     cleanedIds: nav.cleanedIds,
@@ -537,7 +549,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setMessagesByThread,
     codeProjects: ops.codeProjects,
     tauriWorkspaces: ops.tauriWorkspaces,
-    video,
+    video: videoActions,
     derived,
     handleVideoDirectorSend: baseActions.handleVideoDirectorSend,
     handleResolveApproval: baseActions.handleResolveApproval,

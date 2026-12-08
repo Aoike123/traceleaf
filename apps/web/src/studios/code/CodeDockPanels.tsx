@@ -72,9 +72,11 @@ export function CodeDockPanels({
   onChangePtyInput,
   onRunShell,
 }: CodeDockPanelsProps) {
+  const shellNav = useOptionalShellNavigation();
+  const isEn = shellNav?.lang === 'en';
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
   const [diffMenu, setDiffMenu] = useState<{ x: number; y: number; diff: CodeDiffFile } | null>(null);
-  const hasShellNav = Boolean(useOptionalShellNavigation());
+  const hasShellNav = Boolean(shellNav);
   const lastPty = ptyHistory.at(-1);
 
   useEscapeLayer(2, Boolean(diffMenu), () => {
@@ -99,9 +101,12 @@ export function CodeDockPanels({
   return (
     <>
       {run && bound && boundVersion && (
-        <section className="code-dock is-subagent ops-section" aria-label="子流程与执行进度">
+        <section
+          className="code-dock is-subagent ops-section"
+          aria-label={isEn ? 'Sub-workflow and execution progress' : '子流程与执行进度'}
+        >
           <h3 className="section-title">
-            {bound.title} · v{run.version} <small>进行中</small>
+            {bound.title} · v{run.version} <small>{isEn ? 'Running' : '进行中'}</small>
           </h3>
           <p>{run.instruction}</p>
           <PlaybookSteps version={boundVersion} activeStep={run.step_id} />
@@ -112,13 +117,13 @@ export function CodeDockPanels({
         <div className="code-dock is-diff" style={{ borderBottom: 0, background: 'transparent' }}>
           <div className="diff-summary-bar num">
             <span>
-              待审变更 {diffs.length} 个文件 ·{' '}
+              {isEn ? `Pending diffs (${diffs.length} files)` : `待审变更 ${diffs.length} 个文件`} ·{' '}
               <span style={{ color: 'var(--ok)' }}>+{totals.add}</span>{' '}
               <span style={{ color: 'var(--crit-soft)' }}>-{totals.del}</span>
             </span>
             <div style={{ display: 'inline-flex', gap: 6 }}>
               <button type="button" className="quiet-btn" onClick={onToggleAllDiffs}>
-                {allDiffsCollapsed ? '全部展开' : '全部折叠'}
+                {isEn ? (allDiffsCollapsed ? 'Expand All' : 'Collapse All') : allDiffsCollapsed ? '全部展开' : '全部折叠'}
               </button>
               <button
                 type="button"
@@ -126,7 +131,7 @@ export function CodeDockPanels({
                 disabled={worktreeBusy}
                 onClick={onMergeCheck}
               >
-                合并预检
+                {isEn ? 'Check Merge' : '合并预检'}
               </button>
             </div>
           </div>
@@ -165,7 +170,7 @@ export function CodeDockPanels({
                       {diff.file_path}{' '}
                       <span style={{ color: 'var(--ok)' }}>+{diff.additions}</span>{' '}
                       <span style={{ color: 'var(--crit-soft)' }}>-{diff.deletions}</span>
-                      {reverted && <span className="dim"> · 已还原</span>}
+                      {reverted && <span className="dim"> · {isEn ? 'Reverted' : '已还原'}</span>}
                     </span>
                   </button>
                   <div className="action-row">
@@ -174,7 +179,7 @@ export function CodeDockPanels({
                       className="quiet-btn"
                       onClick={() => onInspectFile(diff.file_path)}
                     >
-                      查看文件
+                      {isEn ? 'Read File' : '查看文件'}
                     </button>
                     {confirmingRevert ? (
                       <>
@@ -187,14 +192,14 @@ export function CodeDockPanels({
                             onRevertFile(diff.file_path);
                           }}
                         >
-                          {isBusy ? '还原中…' : '确认还原'}
+                          {isBusy ? (isEn ? 'Reverting…' : '还原中…') : isEn ? 'Confirm Revert' : '确认还原'}
                         </button>
                         <button
                           type="button"
                           className="quiet-btn"
                           onClick={() => setConfirmRevertPath(null)}
                         >
-                          取消
+                          {isEn ? 'Cancel' : '取消'}
                         </button>
                       </>
                     ) : (
@@ -204,7 +209,7 @@ export function CodeDockPanels({
                         disabled={reverted || isBusy}
                         onClick={() => setConfirmRevertPath(diff.file_path)}
                       >
-                        {reverted ? '已还原' : '还原此文件'}
+                        {reverted ? (isEn ? 'Reverted' : '已还原') : isEn ? 'Revert File' : '还原此文件'}
                       </button>
                     )}
                   </div>
@@ -214,7 +219,7 @@ export function CodeDockPanels({
                     className="diff-lines-scroll"
                     tabIndex={0}
                     role="region"
-                    aria-label={`${diff.file_path} 差异`}
+                    aria-label={isEn ? `${diff.file_path} diff` : `${diff.file_path} 差异`}
                   >
                     {splitHunkLines(diff.hunk).map((line, i) => (
                       <div className={`diff-line ${line.cls}`} key={i}>
@@ -229,7 +234,15 @@ export function CodeDockPanels({
         </div>
       ) : (
         <div className="all-clear-line">
-          <span>{diffLoading ? '正在读取开发副本变更…' : '当前隔离副本暂无未合入文件差异'}</span>
+          <span>
+            {diffLoading
+              ? isEn
+                ? 'Loading worktree diffs…'
+                : '正在读取开发副本变更…'
+              : isEn
+                ? 'No unmerged file differences in this worktree'
+                : '当前隔离副本暂无未合入文件差异'}
+          </span>
         </div>
       )}
 
@@ -237,10 +250,12 @@ export function CodeDockPanels({
         <div className="read-preview-sheet">
           <div className="diff-head" style={{ borderRadius: 'var(--r-seg)', marginBottom: 6 }}>
             <span className="mono" style={{ fontSize: 11.5 }}>
-              {readPreview.path} · 第 {readPreview.start_line}-{readPreview.end_line} 行（共 {readPreview.total_lines} 行）
+              {isEn
+                ? `${readPreview.path} · Lines ${readPreview.start_line}-${readPreview.end_line} (${readPreview.total_lines} total)`
+                : `${readPreview.path} · 第 ${readPreview.start_line}-${readPreview.end_line} 行（共 ${readPreview.total_lines} 行）`}
             </span>
             <button type="button" className="quiet-btn" onClick={onCloseReadPreview}>
-              关闭预览
+              {isEn ? 'Close Preview' : '关闭预览'}
             </button>
           </div>
           <pre tabIndex={0} style={{ margin: 0, overflowX: 'auto' }}>{readPreview.content}</pre>
@@ -256,12 +271,12 @@ export function CodeDockPanels({
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <TerminalIcon />
-            <span>{seedContext?.pty.label ?? '工作区终端'}</span>
+            <span>{seedContext?.pty.label ?? (isEn ? 'Workspace Terminal' : '工作区终端')}</span>
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             {lastPty && (
               <span className="attribution-pill">
-                {lastPty.ptyAllocated ? '交互终端' : '标准输出'}
+                {lastPty.ptyAllocated ? (isEn ? 'PTY' : '交互终端') : isEn ? 'Stdio' : '标准输出'}
               </span>
             )}
             <span
@@ -271,7 +286,7 @@ export function CodeDockPanels({
             >
               {lastPty
                 ? `exit ${lastPty.exitCode ?? '?'} · ${lastPty.durationMs}ms`
-                : seedContext?.pty.status ?? '就绪'}
+                : seedContext?.pty.status ?? (isEn ? 'Ready' : '就绪')}
             </span>
           </span>
         </button>
@@ -295,7 +310,8 @@ export function CodeDockPanels({
                     className="num"
                     style={{ color: entry.exitCode === 0 ? 'var(--ok)' : 'var(--crit-soft)' }}
                   >
-                    [exit {entry.exitCode ?? '?'} · {entry.durationMs}ms · {entry.ptyAllocated ? '交互终端' : '标准输出'}]
+                    [exit {entry.exitCode ?? '?'} · {entry.durationMs}ms ·{' '}
+                    {entry.ptyAllocated ? (isEn ? 'PTY' : '交互终端') : isEn ? 'Stdio' : '标准输出'}]
                   </span>
                 </div>
                 {entry.stdout && <div>{entry.stdout}</div>}
@@ -307,7 +323,7 @@ export function CodeDockPanels({
                 <span>{ptyError}</span>
                 {lastPty && (
                   <button type="button" className="btn-inst is-compact" onClick={() => onRunShell(lastPty.command)}>
-                    重试上一命令
+                    {isEn ? 'Retry Last Command' : '重试上一命令'}
                   </button>
                 )}
               </div>
@@ -323,8 +339,12 @@ export function CodeDockPanels({
               <span style={{ color: 'var(--fg)' }}>$</span>
               <input
                 className="dk-input"
-                aria-label="在隔离副本中运行命令"
-                placeholder="输入要在当前开发副本中执行的命令，按 Enter 运行…"
+                aria-label={isEn ? 'Run command in worktree' : '在隔离副本中运行命令'}
+                placeholder={
+                  isEn
+                    ? 'Run command in current worktree, press Enter…'
+                    : '输入要在当前开发副本中执行的命令，按 Enter 运行…'
+                }
                 value={ptyInput}
                 disabled={ptyRunning}
                 onChange={(e) => onChangePtyInput(e.target.value)}
@@ -335,7 +355,7 @@ export function CodeDockPanels({
                 className="btn-ink is-compact"
                 disabled={ptyRunning || !ptyInput.trim()}
               >
-                {ptyRunning ? '执行中…' : '运行命令'}
+                {ptyRunning ? (isEn ? 'Running…' : '执行中…') : isEn ? 'Run' : '运行命令'}
               </button>
             </form>
           </div>
@@ -361,7 +381,7 @@ export function CodeDockPanels({
               onInspectFile(fp);
             }}
           >
-            查看完整文件
+            {isEn ? 'Inspect Full File' : '查看完整文件'}
           </button>
           <button
             type="button"
@@ -372,7 +392,7 @@ export function CodeDockPanels({
               setDiffMenu(null);
             }}
           >
-            复制相对路径
+            {isEn ? 'Copy Relative Path' : '复制相对路径'}
           </button>
           {diffMenu.diff.status !== 'reverted' && (
             <button
@@ -385,7 +405,7 @@ export function CodeDockPanels({
                 setConfirmRevertPath(fp);
               }}
             >
-              还原此文件
+              {isEn ? 'Revert File' : '还原此文件'}
             </button>
           )}
         </div>

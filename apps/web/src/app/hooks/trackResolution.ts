@@ -200,16 +200,14 @@ export function isDialogueEndpoint(endpoint: PoolEndpoint): boolean {
   return endpoint.endpoint_kind.kind !== 'media_driver';
 }
 
-export function isEndpointHealthy(
+export function isEndpointNotFailClosed(
   endpoint: PoolEndpoint,
-  nowMs: number = Date.now(),
   exhaustedPools?: ReadonlySet<string>,
   blockedAccounts?: ReadonlySet<string>,
 ): boolean {
   if (!endpoint.enabled) return false;
   if (exhaustedPools?.has(endpoint.pool_id)) return false;
   if (endpoint.auth_invalid_at_ms != null) return false;
-  if (endpoint.cooldown_until_ms != null && endpoint.cooldown_until_ms > nowMs) return false;
   if (blockedAccounts && blockedAccounts.size > 0) {
     if (
       (endpoint.endpoint_kind.kind === 'cli_oauth' ||
@@ -220,6 +218,21 @@ export function isEndpointHealthy(
       return false;
     }
   }
+  return true;
+}
+
+export function isEndpointCooling(endpoint: PoolEndpoint, nowMs: number = Date.now()): boolean {
+  return endpoint.cooldown_until_ms != null && endpoint.cooldown_until_ms > nowMs;
+}
+
+export function isEndpointHealthy(
+  endpoint: PoolEndpoint,
+  nowMs: number = Date.now(),
+  exhaustedPools?: ReadonlySet<string>,
+  blockedAccounts?: ReadonlySet<string>,
+): boolean {
+  if (!isEndpointNotFailClosed(endpoint, exhaustedPools, blockedAccounts)) return false;
+  if (isEndpointCooling(endpoint, nowMs)) return false;
   return true;
 }
 
@@ -328,8 +341,8 @@ export function resolveRoute(params: ResolveRouteParams): ResolveRouteResult {
       ep.enabled &&
       isEndpointProtocolCompatible(ep, params.desiredKind, params.desiredBackend),
   );
-  const healthyCompatible = compatibleAll.filter((ep) => isEndpointHealthy(ep, nowMs));
-  const poolCandidates = healthyCompatible.length > 0 ? healthyCompatible : compatibleAll;
+  const nonFailClosed = compatibleAll.filter((ep) => isEndpointNotFailClosed(ep));
+  const poolCandidates = nonFailClosed.length > 0 ? nonFailClosed : compatibleAll;
 
   if (poolCandidates.length === 0) {
     const label =
@@ -439,11 +452,14 @@ export function resolveRoute(params: ResolveRouteParams): ResolveRouteResult {
 
   const primaryPoolId = orderedPoolChain[0] ?? null;
   const primaryPoolEndpoints = poolCandidates.filter((ep) => ep.pool_id === primaryPoolId);
+  const healthyPrimaryEndpoints = primaryPoolEndpoints.filter((ep) => isEndpointHealthy(ep, nowMs));
+  const primarySelectPool =
+    healthyPrimaryEndpoints.length > 0 ? healthyPrimaryEndpoints : primaryPoolEndpoints;
   const selectedEndpoint =
     (desiredModel
-      ? primaryPoolEndpoints.find((ep) => endpointSupportsModel(ep, desiredModel))
+      ? primarySelectPool.find((ep) => endpointSupportsModel(ep, desiredModel))
       : undefined) ??
-    primaryPoolEndpoints[0] ??
+    primarySelectPool[0] ??
     null;
 
   const endpointModels = selectedEndpoint ? getEndpointModels(selectedEndpoint) : [];
@@ -729,6 +745,38 @@ function extractTrackMeta(track: ExecutionTrack | null | undefined): {
   };
 }
 
+function isEndpointNonFailClosedFromInputs(
+  ep: PoolEndpoint,
+  exhaustedPools: ReadonlySet<string>,
+  blockedAccounts: ReadonlySet<string>,
+  modelHint: string | null,
+): boolean {
+  if (!isEndpointNotFailClosed(ep, exhaustedPools, blockedAccounts)) return false;
+  if (!isDialogueEndpoint(ep)) return false;
+  if (modelHint) {
+    const models = getEndpointModels(ep);
+    if (models.length > 0 && !models.includes(modelHint)) return false;
+  }
+  return true;
+}
+
+function firstNonFailClosedEndpointInPool(
+  poolId: string,
+  endpoints: readonly PoolEndpoint[],
+  exhaustedPools: ReadonlySet<string>,
+  blockedAccounts: ReadonlySet<string>,
+  modelHint: string | null,
+): PoolEndpoint | null {
+  if (exhaustedPools.has(poolId)) return null;
+  return (
+    endpoints.find(
+      (ep) =>
+        ep.pool_id === poolId &&
+        isEndpointNonFailClosedFromInputs(ep, exhaustedPools, blockedAccounts, modelHint),
+    ) ?? null
+  );
+}
+
 function isEndpointUsableFromInputs(
   ep: PoolEndpoint,
   nowMs: number,
@@ -786,22 +834,43 @@ function resolveRouteFromInputs(params: {
   for (const pool of candidateIter) {
     const trimmed = pool.trim();
     if (!trimmed || seen.has(trimmed)) continue;
-    if (
-      firstUsableEndpointInPool(
+    const healthyEp = firstUsableEndpointInPool(
+      trimmed,
+      params.endpoints,
+      params.nowMs,
+      params.exhaustedPools,
+      params.blockedAccounts,
+      params.targetModel,
+    );
+    const nonFailClosedEp =
+      healthyEp ??
+      firstNonFailClosedEndpointInPool(
         trimmed,
         params.endpoints,
-        params.nowMs,
         params.exhaustedPools,
         params.blockedAccounts,
         params.targetModel,
-      )
-    ) {
+      );
+    if (nonFailClosedEp) {
       seen.add(trimmed);
       if (
+        healthyEp &&
         firstPreferred &&
-        ordered.length === 0 &&
+        !params.lockedPinned &&
+        !substitutedFrom &&
         !params.preferredPools.some((p) => p.trim() === trimmed) &&
-        params.allowSubstitute
+        params.allowSubstitute &&
+        ordered.every(
+          (prevPool) =>
+            !firstUsableEndpointInPool(
+              prevPool,
+              params.endpoints,
+              params.nowMs,
+              params.exhaustedPools,
+              params.blockedAccounts,
+              params.targetModel,
+            ),
+        )
       ) {
         substitutedFrom = `↪ 替补 ${firstPreferred} -> ${trimmed}`;
       }
@@ -1392,13 +1461,54 @@ export function resolveConfigCascade<
       if (firstEp) break;
     }
   }
+  if (!firstEp) {
+    for (const pid of poolChain) {
+      firstEp =
+        firstNonFailClosedEndpointInPool(
+          pid,
+          params.endpoints,
+          exhaustedSet,
+          blockedSet,
+          selectedModel,
+        ) ??
+        firstNonFailClosedEndpointInPool(
+          pid,
+          params.endpoints,
+          exhaustedSet,
+          blockedSet,
+          null,
+        );
+      if (firstEp) break;
+    }
+  }
+
+  let effectiveSubstitutedFrom = substitutedFrom;
+  if (
+    !effectiveSubstitutedFrom &&
+    allowSub &&
+    !lockedPinned &&
+    firstEp &&
+    poolChain.includes(firstEp.pool_id)
+  ) {
+    const primaryDeclared = preferredPools.map((p) => p.trim()).find(Boolean) ?? null;
+    if (primaryDeclared && primaryDeclared !== firstEp.pool_id && poolChain[0] === primaryDeclared) {
+      effectiveSubstitutedFrom = `↪ 替补 ${primaryDeclared} -> ${firstEp.pool_id}`;
+    }
+  }
+  if (effectiveSubstitutedFrom) {
+    const arrowIdx = effectiveSubstitutedFrom.lastIndexOf('->');
+    const targetPool = arrowIdx >= 0 ? effectiveSubstitutedFrom.slice(arrowIdx + 2).trim() : '';
+    if (!targetPool || !poolChain.includes(targetPool)) {
+      effectiveSubstitutedFrom = null;
+    }
+  }
 
   const epModels = firstEp ? getEndpointModels(firstEp) : [];
   let effectiveModel: string | null = null;
   if (selectedModel) {
     if (epModels.length === 0 || epModels.includes(selectedModel)) {
       effectiveModel = selectedModel;
-    } else if (substitutedFrom) {
+    } else if (effectiveSubstitutedFrom) {
       const patMatch = roleSlot
         ? epModels.find((cand) =>
             (roleSlot.preferred_patterns ?? []).some((pat) => wildcardMatch(pat, cand)),
@@ -1462,7 +1572,7 @@ export function resolveConfigCascade<
       pinned_account_source: pinnedAccountSource,
       missing_combo_hub: missingComboHub,
       overrides_applied: overridesApplied,
-      substituted_from: substitutedFrom,
+      substituted_from: effectiveSubstitutedFrom,
       clamped_effort: clamped.notice ?? (clamped.clamped ? clamped.clampedTo : null),
     },
     activeHub,
@@ -1471,6 +1581,6 @@ export function resolveConfigCascade<
     effectiveParamPriority,
     executionBaseline: params.globalExecutionBaseline ?? 'lean',
     effectiveTrack,
-    substitutedFrom,
+    substitutedFrom: effectiveSubstitutedFrom,
   };
 }

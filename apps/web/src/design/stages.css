@@ -2,6 +2,8 @@
  * Workshop (260px + 72ch), Strategy & Guardrails, Engines & Preferences */
 
 .center-stage {
+  grid-column: 2;
+  grid-row: 1;
   position: relative;
   min-width: 0;
   min-height: 0;

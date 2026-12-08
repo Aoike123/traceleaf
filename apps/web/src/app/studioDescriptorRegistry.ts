@@ -5,6 +5,7 @@
 import { useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import type { StudioId, StudioSessionCtx, ThreadRecord } from '../contracts/os.ts';
 import type { VideoFocusSelection } from '../contracts/video-studio.ts';
+import type { WorkspaceOverviewSummary } from './WorkspaceViewRegistry.tsx';
 
 export interface StudioStageRenderProps {
   studioId: StudioId;
@@ -37,6 +38,9 @@ export interface FrontendStudioDescriptor {
     activeVideoProjectLabel: string;
   }) => string;
   renderCenterStage: (props: StudioStageRenderProps) => ReactNode;
+  renderLeftSlot?: (props: StudioStageRenderProps) => ReactNode;
+  renderRightSlot?: (props: StudioStageRenderProps) => ReactNode;
+  buildOverviewSummary?: (props: StudioStageRenderProps) => WorkspaceOverviewSummary | null;
 }
 
 const studioRegistry = new Map<string, FrontendStudioDescriptor>();

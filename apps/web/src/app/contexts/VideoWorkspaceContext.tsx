@@ -72,7 +72,24 @@ export interface VideoWorkspaceContextValue {
   setVideoStaleCount: Dispatch<SetStateAction<number>>;
 }
 
+export interface VideoProjectContextValue {
+  activeVideoProjectId: string;
+  setActiveVideoProjectId: Dispatch<SetStateAction<string>>;
+  activeVideoProjectIdRef: MutableRefObject<string>;
+}
+
+export interface VideoWorkspaceStableActions {
+  setActiveVideoProjectId: Dispatch<SetStateAction<string>>;
+  setVideoFocusSelection: Dispatch<SetStateAction<VideoFocusSelection | null>>;
+  clearPendingInspectorPatch: () => void;
+  setVideoWorkflow: Dispatch<SetStateAction<WorkflowRecord | null>>;
+  setInspectorParams: Dispatch<SetStateAction<Record<string, string>>>;
+  getLatest: () => VideoWorkspaceContextValue;
+}
+
 const VideoWorkspaceContext = createContext<VideoWorkspaceContextValue | null>(null);
+const VideoProjectContext = createContext<VideoProjectContextValue | null>(null);
+const VideoWorkspaceActionsContext = createContext<VideoWorkspaceStableActions | null>(null);
 
 export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
   const [activeVideoProjectId, setActiveVideoProjectId] = useState<string>('');
@@ -192,11 +209,51 @@ export function VideoWorkspaceProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return (
-    <VideoWorkspaceContext.Provider value={value}>
-      {children}
-    </VideoWorkspaceContext.Provider>
+  const projectValue = useMemo<VideoProjectContextValue>(
+    () => ({
+      activeVideoProjectId,
+      setActiveVideoProjectId,
+      activeVideoProjectIdRef,
+    }),
+    [activeVideoProjectId],
   );
+
+  const latestValueRef = useRef(value);
+  latestValueRef.current = value;
+
+  const stableActions = useMemo<VideoWorkspaceStableActions>(
+    () => ({
+      setActiveVideoProjectId,
+      setVideoFocusSelection,
+      clearPendingInspectorPatch,
+      setVideoWorkflow,
+      setInspectorParams,
+      getLatest: () => latestValueRef.current,
+    }),
+    [clearPendingInspectorPatch],
+  );
+
+  return (
+    <VideoProjectContext.Provider value={projectValue}>
+      <VideoWorkspaceActionsContext.Provider value={stableActions}>
+        <VideoWorkspaceContext.Provider value={value}>
+          {children}
+        </VideoWorkspaceContext.Provider>
+      </VideoWorkspaceActionsContext.Provider>
+    </VideoProjectContext.Provider>
+  );
+}
+
+export function useVideoProjectContext(): VideoProjectContextValue {
+  const ctx = useContext(VideoProjectContext);
+  if (!ctx) throw new Error('useVideoProjectContext must be used inside VideoWorkspaceProvider');
+  return ctx;
+}
+
+export function useVideoWorkspaceActions(): VideoWorkspaceStableActions {
+  const ctx = useContext(VideoWorkspaceActionsContext);
+  if (!ctx) throw new Error('useVideoWorkspaceActions must be used inside VideoWorkspaceProvider');
+  return ctx;
 }
 
 export function useVideoWorkspace(): VideoWorkspaceContextValue {

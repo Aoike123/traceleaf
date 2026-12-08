@@ -21,7 +21,6 @@ import type {
 } from '../../contracts/os.ts';
 import type { VideoFocusSelection } from '../../contracts/video-studio.ts';
 import {
-  formatBridgeError,
   getTelemetryOverview,
   launchPlaybookRun,
   setRunTier,
@@ -34,14 +33,16 @@ import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import type { ComposerQueueItem } from '../../shell/Composer.tsx';
 import type { AssistantMessage } from '../../shell/right-rail/formatters.ts';
 import { createCodeStudioPort } from '../../studios/code/ports/codeStudioPort.ts';
-import type { VideoWorkspaceContextValue } from '../contexts/VideoWorkspaceContext.tsx';
+import type { VideoWorkspaceStableActions } from '../contexts/VideoWorkspaceContext.tsx';
 import {
   approveVideoPhaseGateAction,
   buildCodeSessionCtx,
   buildCodeThreadRecord,
   buildVideoSessionCtx,
   cancelTurnAction,
-  dispatchStudioTurnAction,
+  executeCodeTurnSend,
+  executeQueuedTurnDispatch,
+  executeVideoDirectorTurnSend,
   forkThreadAction,
   resolveAssistantFocus,
   resolveCodeWorkspaceId,
@@ -50,6 +51,7 @@ import {
   switchBranchAction,
   toAssistantMessages,
   type AssistantFocusMode,
+  type QueueMigrationOwnerMatch,
 } from './threadStreamingReducer.ts';
 import type { QueuedDispatchTarget } from './useTurnQueue.ts';
 import {
@@ -102,112 +104,85 @@ export interface UseThreadStreamingParams {
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
-  onThreadCreatedMigrateQueue?: (fromScopeKey: string, threadId: string) => void;
+  onThreadCreatedMigrateQueue?: (
+    fromScopeKey: string,
+    threadId: string,
+    ownerMatch?: QueueMigrationOwnerMatch,
+  ) => void;
   pushMessage: (target: 'ops' | 'code', text: string) => void;
 }
 
 export function useThreadStreaming(p: UseThreadStreamingParams) {
-  const dispatchDeps = {
-    ...p,
-    comboHubs: p.comboHubs ?? [],
-    methodComboBindings: p.methodComboBindings ?? [],
-    projectMethodId: p.projectMethodId ?? null,
-  };
+  const pRef = useRef(p);
+  pRef.current = p;
 
-  const handleForkThread = (threadId: string, fromNodeId: string, title?: string) =>
-    forkThreadAction(p, threadId, fromNodeId, title);
-  const handleSwitchBranch = (threadId: string, leafNodeId: string) =>
-    switchBranchAction(p, threadId, leafNodeId);
-  const handleSteerTurn = (threadId: string, text: string) =>
-    steerTurnAction(p, threadId, text);
-  const handleCancelTurn = (threadId: string) => cancelTurnAction(p, threadId);
+  const handleForkThread = useCallback(
+    (threadId: string, fromNodeId: string, title?: string) =>
+      forkThreadAction(pRef.current, threadId, fromNodeId, title),
+    [],
+  );
+  const handleSwitchBranch = useCallback(
+    (threadId: string, leafNodeId: string) => switchBranchAction(pRef.current, threadId, leafNodeId),
+    [],
+  );
+  const handleSteerTurn = useCallback(
+    (threadId: string, text: string) => steerTurnAction(pRef.current, threadId, text),
+    [],
+  );
+  const handleCancelTurn = useCallback(
+    (threadId: string) => cancelTurnAction(pRef.current, threadId),
+    [],
+  );
 
-  const handleCodeSend = async (text: string) => {
-    const previousRun = p.codeRuns[p.worktree];
-    const worktreeLabel = p.activeWorktreeId ?? p.worktree;
-    const activeThread = (p.tauriThreadsRef.current ?? []).find((t) => t.id === p.activeThreadIdRef.current);
-    const workspaceId = resolveCodeWorkspaceId({ worktreeLabel, codeProjects: p.codeProjects, tauriWorkspaces: p.tauriWorkspaces, activeThread });
-    const sent = await dispatchStudioTurnAction(dispatchDeps, {
-      target: 'code',
-      studioId: 'code',
-      roleId: p.activeEmployee?.view_kind === 'code' ? p.activeEmployee.role_id : 'rust_architect',
-      title: `Code · ${worktreeLabel}`,
-      text,
-      focusJson: { worktree: worktreeLabel, model: p.model, effort: p.effort, source: 'code_studio' },
-      focusLabel: worktreeLabel,
-      isolationRef: worktreeLabel,
-      workspaceId,
-    });
-    if (!sent) return false;
-    if (p.activeThreadIdRef.current) {
-      p.onThreadCreatedMigrateQueue?.(`code:${worktreeLabel}`, p.activeThreadIdRef.current);
-    }
-    p.setCodeRuns((prev) => {
-      if (!previousRun || prev[p.worktree]?.id !== previousRun.id) return prev;
-      const next = { ...prev };
-      delete next[p.worktree];
-      return next;
-    });
-    return true;
-  };
+  const handleCodeSend = useCallback(
+    (text: string) => executeCodeTurnSend(() => pRef.current, text),
+    [],
+  );
 
-  const handleVideoDirectorSend = async (
-    text: string, workspaceId: string | undefined, focusLabel?: string, focusJson?: Record<string, unknown>, preferredThreadId?: string | null,
-  ): Promise<boolean> => {
-    if (!workspaceId) {
-      p.pushMessage('ops', '派发失败: 请先注册当前视频项目的工作区');
-      return false;
-    }
-    try {
-      const sent = await dispatchStudioTurnAction(dispatchDeps, {
-        target: 'ops',
-        studioId: 'video',
-        roleId: p.activeEmployee?.view_kind === 'video' ? p.activeEmployee.role_id : 'video_director',
-        title: `Video · ${p.activeVideoProjectId}`,
+  const handleVideoDirectorSend = useCallback(
+    (
+      text: string,
+      workspaceId: string | undefined,
+      focusLabel?: string,
+      focusJson?: Record<string, unknown>,
+      preferredThreadId?: string | null,
+    ) =>
+      executeVideoDirectorTurnSend(
+        () => pRef.current,
         text,
-        focusJson: { project_id: p.activeVideoProjectId, model: p.model, effort: p.effort, source: 'video_assistant', ...(focusJson ?? {}) },
-        focusLabel,
-        preferredThreadId,
         workspaceId,
-      });
-      if (sent && p.activeThreadIdRef.current) {
-        p.onThreadCreatedMigrateQueue?.(`video:${workspaceId}`, p.activeThreadIdRef.current);
-      }
-      return sent;
-    } catch (err) {
-      p.pushMessage('ops', `派发失败: ${formatBridgeError(err)}`);
-      return false;
-    }
-  };
+        focusLabel,
+        focusJson,
+        preferredThreadId,
+      ),
+    [],
+  );
 
-  const dispatchQueuedTurn = async (target: QueuedDispatchTarget): Promise<boolean> => {
-    const targetTid = target.threadId ?? target.scopeKey;
-    const th = p.threads.find((t) => t.id === targetTid) ?? p.tauriThreadsRef.current?.find((t) => t.id === targetTid);
-    const studioId = target.studioId ?? th?.studio_id ?? 'code';
-    const isolationRef = target.isolationRef ?? th?.isolation_ref ?? null;
-    const workspaceId =
-      target.workspaceId ??
-      th?.workspace_id ??
-      (studioId === 'code'
-        ? resolveCodeWorkspaceId({ worktreeLabel: isolationRef ?? p.worktree, codeProjects: p.codeProjects, tauriWorkspaces: p.tauriWorkspaces })
-        : undefined);
-    const pinnedEmployeeId = target.employeeId ?? th?.employee_id ?? null;
-    return dispatchStudioTurnAction(dispatchDeps, {
-      target: studioId === 'code' ? 'code' : 'ops',
-      studioId,
-      roleId: target.roleId ?? th?.role_id ?? (studioId === 'code' ? 'rust_architect' : 'video_director'),
-      title: th?.title ?? `${studioId} · ${targetTid}`,
-      text: target.text,
-      focusJson: { model: p.model, effort: p.effort, source: 'turn_queue' },
-      preferredThreadId: th ? th.id : null,
-      isolationRef,
-      workspaceId,
-      pinnedEmployeeId,
-      preserveForeground: true,
-    });
-  };
+  const dispatchQueuedTurn = useCallback(
+    (target: QueuedDispatchTarget) => executeQueuedTurnDispatch(() => pRef.current, target),
+    [],
+  );
 
-  return { handleCodeSend, handleVideoDirectorSend, dispatchQueuedTurn, handleForkThread, handleSwitchBranch, handleSteerTurn, handleCancelTurn };
+  return useMemo(
+    () => ({
+      handleCodeSend,
+      handleVideoDirectorSend,
+      dispatchQueuedTurn,
+      handleForkThread,
+      handleSwitchBranch,
+      handleSteerTurn,
+      handleCancelTurn,
+    }),
+    [
+      dispatchQueuedTurn,
+      handleCancelTurn,
+      handleCodeSend,
+      handleForkThread,
+      handleSteerTurn,
+      handleSwitchBranch,
+      handleVideoDirectorSend,
+    ],
+  );
 }
 
 export interface UseKernelRuntimeBindingsParams {
@@ -229,7 +204,7 @@ export interface UseKernelRuntimeBindingsParams {
   messagesByThread?: Record<string, ThreadTurnMessage[]>;
   codeProjects: CodeProjectGroup[];
   tauriWorkspaces: WorkspaceSummary[];
-  video: VideoWorkspaceContextValue;
+  video: VideoWorkspaceStableActions;
   derived: {
     codeWorkspaceId?: string;
     activeCodeThread?: ThreadRecord | ThreadSummary | null;
@@ -326,7 +301,8 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
       focusOverride?: VideoFocusSelection | null,
       focusMode: AssistantFocusMode = 'inherit',
     ): Promise<boolean> => {
-      const focus = resolveAssistantFocus(focusOverride, p.video.videoFocusSelection, focusMode);
+      const latestVideo = p.video.getLatest();
+      const focus = resolveAssistantFocus(focusOverride, latestVideo.videoFocusSelection, focusMode);
       return p.handleVideoDirectorSend(
         text,
         p.derived.activeVideoProject.workspaceId,
@@ -337,22 +313,24 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
         p.derived.activeVideoThread?.id ?? null,
       );
     },
-    [p.derived.activeVideoProject.workspaceId, p.derived.activeVideoThread?.id, p.handleVideoDirectorSend, p.video.videoFocusSelection],
+    [p.derived.activeVideoProject.workspaceId, p.derived.activeVideoThread?.id, p.handleVideoDirectorSend, p.video],
   );
 
   const approveVideoPhaseGate = useCallback(
-    async (nextPhase: string) =>
-      approveVideoPhaseGateAction({
+    async (nextPhase: string) => {
+      const latestVideo = p.video.getLatest();
+      return approveVideoPhaseGateAction({
         nextPhase,
         workspaceId: p.derived.activeVideoProject.workspaceId ?? null,
         threadId: p.derived.activeVideoThread?.id ?? null,
-        workflow: p.video.videoWorkflow,
+        workflow: latestVideo.videoWorkflow,
         pendingItems: p.pendingItems,
         resolvedApprovals: p.resolvedApprovals,
         handleResolveApproval: p.handleResolveApproval,
         setVideoWorkflow: p.video.setVideoWorkflow,
         pushMessage: p.pushMessage,
-      }),
+      });
+    },
     [p.derived.activeVideoProject.workspaceId, p.derived.activeVideoThread?.id, p.handleResolveApproval, p.pendingItems, p.pushMessage, p.resolvedApprovals, p.video],
   );
 
@@ -394,9 +372,9 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
         activeVideoProject: p.derived.activeVideoProject,
         activeVideoThread: p.derived.activeVideoThread,
         tauriWorkspaces: p.tauriWorkspaces,
-        focusSelection: p.video.videoFocusSelection,
+        focusSelection: null,
       }),
-    [p.derived.activeVideoProject, p.derived.activeVideoThread, p.tauriWorkspaces, p.video.videoFocusSelection],
+    [p.derived.activeVideoProject, p.derived.activeVideoThread, p.tauriWorkspaces],
   );
 
   const assistantMessages = useMemo<AssistantMessage[]>(
@@ -417,17 +395,32 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
     [p.derived.activeCodeThread?.id, p.messagesByThread],
   );
 
-  return {
-    codePort,
-    launchCodeRun,
-    changeRunTier,
-    handleAssistantSend,
-    approveVideoPhaseGate,
-    clearAssistantMessages,
-    refreshTelemetry,
-    codeSessionCtx,
-    videoSessionCtx,
-    assistantMessages,
-    codeMessages,
-  };
+  return useMemo(
+    () => ({
+      codePort,
+      launchCodeRun,
+      changeRunTier,
+      handleAssistantSend,
+      approveVideoPhaseGate,
+      clearAssistantMessages,
+      refreshTelemetry,
+      codeSessionCtx,
+      videoSessionCtx,
+      assistantMessages,
+      codeMessages,
+    }),
+    [
+      approveVideoPhaseGate,
+      assistantMessages,
+      changeRunTier,
+      codeMessages,
+      codePort,
+      codeSessionCtx,
+      clearAssistantMessages,
+      handleAssistantSend,
+      launchCodeRun,
+      refreshTelemetry,
+      videoSessionCtx,
+    ],
+  );
 }

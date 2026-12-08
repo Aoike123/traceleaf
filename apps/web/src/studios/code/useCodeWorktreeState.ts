@@ -30,6 +30,29 @@ export function splitHunkLines(hunk: string) {
   });
 }
 
+export function assertCodeSessionCtxSafe(
+  ctx: StudioSessionCtx,
+  expectedWorktree?: string | null,
+  expectedWorkspaceId?: string | null,
+): void {
+  if (!ctx.workspace_id?.trim()) {
+    throw new Error('缺少明确的代码工作区 ID，已拦截 Git/Worktree 操作');
+  }
+  if (expectedWorkspaceId && ctx.workspace_id !== expectedWorkspaceId) {
+    throw new Error(`目标工作区不一致（预期 ${expectedWorkspaceId}，实际 ${ctx.workspace_id}），已拦截 Git 操作`);
+  }
+  const focusWt =
+    typeof ctx.focus_json?.worktree === 'string' ? ctx.focus_json.worktree : undefined;
+  const focusWs =
+    typeof ctx.focus_json?.workspace_id === 'string' ? ctx.focus_json.workspace_id : undefined;
+  if (expectedWorktree && focusWt && focusWt !== expectedWorktree) {
+    throw new Error(`目标 Worktree 不一致（预期 ${expectedWorktree}，实际 ${focusWt}），已拦截 Git 操作`);
+  }
+  if (focusWs && focusWs !== ctx.workspace_id) {
+    throw new Error(`会话上下文工作区冲突（${focusWs} !== ${ctx.workspace_id}），已拦截 Git 操作`);
+  }
+}
+
 export function useCodeWorktreeState({
   worktree,
   codePort,
@@ -89,6 +112,7 @@ export function useCodeWorktreeState({
     setWorktreeBusy(true);
     setDiffError('');
     try {
+      assertCodeSessionCtxSafe(sessionCtx, worktree, sessionCtx.workspace_id);
       const status = await codePort.prepareWorktree(sessionCtx);
       setWorktreeStatus(status);
       const list = await codePort.listWorktrees(sessionCtx).catch(() => []);
@@ -107,6 +131,7 @@ export function useCodeWorktreeState({
     setDiffError('');
     setMergeResult(null);
     try {
+      assertCodeSessionCtxSafe(sessionCtx, worktree, sessionCtx.workspace_id);
       const probe = await codePort.mergeCheck(sessionCtx);
       setMergeProbe(probe);
       onNotify?.(probe.merge_summary ?? `合入预检：${probe.merge_ready ? '无冲突' : '存在冲突'}`);
@@ -122,6 +147,7 @@ export function useCodeWorktreeState({
     setWorktreeBusy(true);
     setDiffError('');
     try {
+      assertCodeSessionCtxSafe(sessionCtx, worktree, sessionCtx.workspace_id);
       const merged = await codePort.mergeWorktree(sessionCtx, mergeProbe.branch);
       setMergeResult(merged);
       setMergeProbe(null);
@@ -138,6 +164,7 @@ export function useCodeWorktreeState({
     setRevertingPath(filePath);
     setDiffError('');
     try {
+      assertCodeSessionCtxSafe(sessionCtx, worktree, sessionCtx.workspace_id);
       const result = await codePort.revertFile(sessionCtx, filePath);
       onNotify?.(`已还原 ${result.path} (${result.outcome})`);
       await loadWorktreeState();
@@ -151,6 +178,7 @@ export function useCodeWorktreeState({
   const handleInspectFile = async (filePath: string) => {
     setDiffError('');
     try {
+      assertCodeSessionCtxSafe(sessionCtx, worktree, sessionCtx.workspace_id);
       const content = await codePort.readFile(sessionCtx, filePath, { startLine: 1, endLine: 120 });
       setReadPreview(content);
     } catch (err) {
@@ -165,6 +193,7 @@ export function useCodeWorktreeState({
     setPtyError('');
     setPtyOpen(true);
     try {
+      assertCodeSessionCtxSafe(sessionCtx, worktree, sessionCtx.workspace_id);
       const res: CodeShellResult = await codePort.runShell(sessionCtx, command);
       setPtyHistory((prev) => [
         ...prev,

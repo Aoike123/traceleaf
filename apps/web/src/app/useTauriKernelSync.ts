@@ -9,12 +9,14 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
   AttentionItem,
   CliDriverPreset,
+  CliProtocolDescriptor,
   ComboHubRecord,
   ContextBreakdown,
   DepartmentRecord,
   DriverDescriptor,
   EmployeeRecord,
   LlmCallTelemetry,
+  LlmProtocolDescriptor,
   MediaJobTelemetry,
   MethodComboBinding,
   PoolEndpoint,
@@ -90,6 +92,8 @@ export interface UseTauriKernelSyncParams {
   setRecentMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
   setStudioDescriptors?: Dispatch<SetStateAction<StudioDescriptor[]>>;
   setMediaDriverDescriptors?: Dispatch<SetStateAction<DriverDescriptor[]>>;
+  setLlmProtocolDescriptors?: Dispatch<SetStateAction<LlmProtocolDescriptor[]>>;
+  setCliProtocolDescriptors?: Dispatch<SetStateAction<CliProtocolDescriptor[]>>;
   setBootstrapCliPresets?: Dispatch<SetStateAction<CliDriverPreset[] | undefined>>;
   setResolvedApprovals: Dispatch<SetStateAction<Record<string, string>>>;
   setOperationsRevision: Dispatch<SetStateAction<number>>;
@@ -126,6 +130,8 @@ export function useTauriKernelSync({
   setRecentMediaJobs,
   setStudioDescriptors,
   setMediaDriverDescriptors,
+  setLlmProtocolDescriptors,
+  setCliProtocolDescriptors,
   setBootstrapCliPresets,
   setResolvedApprovals,
   setOperationsRevision,
@@ -225,6 +231,12 @@ export function useTauriKernelSync({
           if (boot.studio_descriptors) setStudioDescriptors?.(boot.studio_descriptors);
           if (boot.media_driver_descriptors) {
             setMediaDriverDescriptors?.(boot.media_driver_descriptors);
+          }
+          if (boot.llm_protocol_descriptors) {
+            setLlmProtocolDescriptors?.(boot.llm_protocol_descriptors);
+          }
+          if (boot.cli_protocol_descriptors) {
+            setCliProtocolDescriptors?.(boot.cli_protocol_descriptors);
           }
           if (boot.cli_presets?.length) setBootstrapCliPresets?.(boot.cli_presets);
         })

@@ -5,12 +5,16 @@
  * 2. `AgyLensTitleCapsule`: Top-right floating `agy-lens` micro-capsule (`tok/s · ctx% · $`)
  *    expanding downward into the 4-tab floating popover (`实时 | 成本与额度 | 额度 | 历史与清理`).
  */
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import type {
   WorkspaceOverviewSummary,
 } from '../app/WorkspaceViewRegistry.tsx';
-import { useWorkbench } from '../app/WorkbenchContext.tsx';
+import {
+  useKernelSession,
+  useOperationsCatalog,
+  useShellNavigation,
+} from '../app/WorkbenchContext.tsx';
 import type { RightTabId } from '../contracts/os.ts';
 import { t } from '../lib/i18n.ts';
 import { ChevronIcon, CloseIcon, RefreshIcon, TelemetryIcon } from './Icons.tsx';
@@ -44,14 +48,14 @@ const LENS_TABS: Array<{
 
 const CATEGORY_LABELS: Record<
   NonNullable<WorkspaceOverviewSummary['items']>[number]['category'],
-  string
+  { zh: string; en: string }
 > = {
-  subagent: '并行子任务',
-  review: '代码变更',
-  file: '活跃文件',
-  terminal: '终端会话',
-  task: '活跃任务',
-  artifact: '生成产物',
+  subagent: { zh: '并行子任务', en: 'Subagent' },
+  review: { zh: '代码变更', en: 'Review' },
+  file: { zh: '活跃文件', en: 'File' },
+  terminal: { zh: '终端会话', en: 'Terminal' },
+  task: { zh: '活跃任务', en: 'Task' },
+  artifact: { zh: '生成产物', en: 'Artifact' },
 };
 
 function usePopoverPresence(open: boolean, exitMs = 150) {
@@ -117,41 +121,43 @@ function usePopoverPresence(open: boolean, exitMs = 150) {
   } as const;
 }
 
-export function OverviewTitleTrigger({
+export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
   summary,
 }: {
   summary?: WorkspaceOverviewSummary | null;
 }) {
-  const wb = useWorkbench();
+  const nav = useShellNavigation();
+  const session = useKernelSession();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const dialogId = useId();
-  const presence = usePopoverPresence(wb.overviewPopoverOpen, 150);
+  const presence = usePopoverPresence(nav.overviewPopoverOpen, 150);
+  const isEn = nav.lang === 'en';
 
   const threadWorkspaceById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const th of wb.threads) {
+    for (const th of session.threads) {
       if (th.id && th.workspace_id) map.set(th.id, th.workspace_id);
     }
-    for (const th of wb.tauriThreads ?? []) {
+    for (const th of session.tauriThreads ?? []) {
       if (th.id && th.workspace_id && !map.has(th.id)) {
         map.set(th.id, th.workspace_id);
       }
     }
     return map;
-  }, [wb.tauriThreads, wb.threads]);
+  }, [session.tauriThreads, session.threads]);
 
   const activity = useMemo(
     () =>
       deduplicateWorkspaceActivity({
         summary,
-        runningTasks: wb.derived.runningTasks,
-        runningTaskIds: wb.runningTaskIds,
-        activeWorkspaceId: wb.activeWorkspaceId,
+        runningTasks: session.derived.runningTasks,
+        runningTaskIds: nav.runningTaskIds,
+        activeWorkspaceId: session.activeWorkspaceId,
         threadWorkspaceById,
       }),
-    [summary, threadWorkspaceById, wb.activeWorkspaceId, wb.derived.runningTasks, wb.runningTaskIds],
+    [summary, threadWorkspaceById, session.activeWorkspaceId, session.derived.runningTasks, nav.runningTaskIds],
   );
   const activeCount = activity.taskCount + activity.subagentsCount;
 
@@ -174,14 +180,14 @@ export function OverviewTitleTrigger({
       trigger: triggerRef.current,
       popover: popoverRef.current,
       activeElement: typeof document !== 'undefined' ? document.activeElement : null,
-      competingUiOpen: wb.paletteOpen || wb.lensPopoverOpen,
+      competingUiOpen: nav.paletteOpen || nav.lensPopoverOpen,
     });
-    wb.setOverviewPopoverOpen(false);
-  }, [wb]);
+    nav.setOverviewPopoverOpen(false);
+  }, [nav]);
 
   useEscapeLayer(
     2,
-    wb.overviewPopoverOpen,
+    nav.overviewPopoverOpen,
     () => {
       closeAndRestoreFocus();
       return true;
@@ -190,33 +196,33 @@ export function OverviewTitleTrigger({
   );
 
   useEffect(() => {
-    if (!wb.overviewPopoverOpen) return;
+    if (!nav.overviewPopoverOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       if (rootRef.current && e.target instanceof Node && !rootRef.current.contains(e.target)) {
-        wb.setOverviewPopoverOpen(false);
+        nav.setOverviewPopoverOpen(false);
       }
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
-  }, [wb, wb.overviewPopoverOpen]);
+  }, [nav, nav.overviewPopoverOpen]);
 
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
       <button
         ref={triggerRef}
         type="button"
-        className={`tb-chip num is-clickable ${wb.overviewPopoverOpen ? 'is-open' : ''}`}
-        aria-expanded={wb.overviewPopoverOpen}
+        className={`tb-chip num is-clickable ${nav.overviewPopoverOpen ? 'is-open' : ''}`}
+        aria-expanded={nav.overviewPopoverOpen}
         aria-haspopup="dialog"
         aria-controls={presence.rendered ? dialogId : undefined}
         onClick={() => {
-          wb.setLensPopoverOpen(false);
-          wb.setOverviewPopoverOpen((v) => !v);
+          nav.setLensPopoverOpen(false);
+          nav.setOverviewPopoverOpen((v) => !v);
         }}
-        title="工作区活动"
+        title={isEn ? 'Workspace Activity' : '工作区活动'}
       >
         {activeCount > 0 && <span className="ring-pulse" aria-hidden="true" />}
-        <span>工作区活动</span>
+        <span>{isEn ? 'Workspace Activity' : '工作区活动'}</span>
         {activity.reviewTotal > 0 && (
           <span className="tb-overview-diff">
             <span className="add">+{activity.reviewAdditions}</span>{' '}
@@ -235,19 +241,21 @@ export function OverviewTitleTrigger({
           data-state={presence.state}
           aria-hidden={presence.inert ? true : undefined}
           role="dialog"
-          aria-label="工作区活动"
+          aria-label={isEn ? 'Workspace Activity' : '工作区活动'}
         >
           <div className="tb-popover-head">
-            <strong>工作区活动</strong>
+            <strong>{isEn ? 'Workspace Activity' : '工作区活动'}</strong>
             <div className="tb-popover-head-right">
               <span className="tb-popover-meta num">
-                {activeCount} 活跃 · {activity.filesCount} 文件 · {activity.artifactsCount} 产物
+                {isEn
+                  ? `${activeCount} active · ${activity.filesCount} files · ${activity.artifactsCount} outputs`
+                  : `${activeCount} 活跃 · ${activity.filesCount} 文件 · ${activity.artifactsCount} 产物`}
               </span>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="关闭工作区活动"
-                title="关闭"
+                aria-label={isEn ? 'Close workspace activity' : '关闭工作区活动'}
+                title={isEn ? 'Close' : '关闭'}
                 onClick={closeAndRestoreFocus}
               >
                 <CloseIcon size={11} />
@@ -264,19 +272,19 @@ export function OverviewTitleTrigger({
             <div className="tb-overview-stats">
               {activity.taskCount > 0 && (
                 <div className="tb-ov-stat">
-                  <span>活跃任务</span>
+                  <span>{isEn ? 'Active Tasks' : '活跃任务'}</span>
                   <strong className="num">{activity.taskCount}</strong>
                 </div>
               )}
               {activity.subagentsCount > 0 && (
                 <div className="tb-ov-stat">
-                  <span>子任务</span>
+                  <span>{isEn ? 'Subagents' : '子任务'}</span>
                   <strong className="num">{activity.subagentsCount}</strong>
                 </div>
               )}
               {activity.reviewTotal > 0 && (
                 <div className="tb-ov-stat">
-                  <span>代码评审</span>
+                  <span>{isEn ? 'Code Review' : '代码评审'}</span>
                   <strong className="num">
                     <span className="add">+{activity.reviewAdditions}</span>{' '}
                     <span className="del">-{activity.reviewDeletions}</span>
@@ -285,19 +293,19 @@ export function OverviewTitleTrigger({
               )}
               {activity.filesCount > 0 && (
                 <div className="tb-ov-stat">
-                  <span>活跃文件</span>
+                  <span>{isEn ? 'Active Files' : '活跃文件'}</span>
                   <strong className="num">{activity.filesCount}</strong>
                 </div>
               )}
               {activity.terminalCount > 0 && (
                 <div className="tb-ov-stat">
-                  <span>终端</span>
+                  <span>{isEn ? 'Terminals' : '终端'}</span>
                   <strong className="num">{activity.terminalCount}</strong>
                 </div>
               )}
               {activity.artifactsCount > 0 && (
                 <div className="tb-ov-stat">
-                  <span>产物</span>
+                  <span>{isEn ? 'Outputs' : '产物'}</span>
                   <strong className="num">{activity.artifactsCount}</strong>
                 </div>
               )}
@@ -308,7 +316,9 @@ export function OverviewTitleTrigger({
             <div className="tb-overview-list">
               {activity.items.map((item) => (
                 <div className="tb-overview-row" key={item.id}>
-                  <span className="tb-ov-tag">{CATEGORY_LABELS[item.category]}</span>
+                  <span className="tb-ov-tag">
+                    {isEn ? CATEGORY_LABELS[item.category].en : CATEGORY_LABELS[item.category].zh}
+                  </span>
                   <div className="tb-ov-main ellipsis">
                     <span className="ellipsis">{item.title}</span>
                     {item.meta && <span className="dim num">{item.meta}</span>}
@@ -318,11 +328,11 @@ export function OverviewTitleTrigger({
                       type="button"
                       className="btn-ghost is-compact"
                       onClick={() => {
-                        wb.setOverviewPopoverOpen(false);
+                        nav.setOverviewPopoverOpen(false);
                         item.onAction?.();
                       }}
                     >
-                      {item.actionLabel ?? '查看'}
+                      {item.actionLabel ?? (isEn ? 'View' : '查看')}
                     </button>
                   )}
                 </div>
@@ -330,30 +340,39 @@ export function OverviewTitleTrigger({
             </div>
           ) : (
             <div className="tb-overview-empty">
-              <span>当前工作区暂无活跃任务或变更明细</span>
-              <span className="dim">当有进行中的任务、代码改动或终端会话时，会按任务去重汇总在此。</span>
+              <span>{isEn ? 'No active tasks or changes in this workspace' : '当前工作区暂无活跃任务或变更明细'}</span>
+              <span className="dim">
+                {isEn
+                  ? 'Running tasks, code diffs, or terminal sessions are grouped here by task ID.'
+                  : '当有进行中的任务、代码改动或终端会话时，会按任务去重汇总在此。'}
+              </span>
             </div>
           )}
           {activity.crossWorkspaceTaskCount > 0 && (
             <div className="tb-overview-cross-ws">
-              <span className="dim">其他工作区并行中（已隔离）</span>
-              <span className="tb-ov-tag num">{activity.crossWorkspaceTaskCount} 项</span>
+              <span className="dim">{isEn ? 'Parallel in other workspaces (isolated)' : '其他工作区并行中（已隔离）'}</span>
+              <span className="tb-ov-tag num">
+                {isEn ? `${activity.crossWorkspaceTaskCount} items` : `${activity.crossWorkspaceTaskCount} 项`}
+              </span>
             </div>
           )}
         </div>
       )}
     </div>
   );
-}
+});
 
-export function AgyLensTitleCapsule() {
-  const wb = useWorkbench();
+export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
+  const nav = useShellNavigation();
+  const ops = useOperationsCatalog();
+  const session = useKernelSession();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const lensDialogId = useId();
-  const isTauriMode = wb.bridge.mode === 'tauri';
-  const presence = usePopoverPresence(wb.lensPopoverOpen, 150);
+  const isTauriMode = ops.bridge.mode === 'tauri';
+  const presence = usePopoverPresence(nav.lensPopoverOpen, 150);
+  const isEn = nav.lang === 'en';
 
   const setPopoverRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -369,14 +388,19 @@ export function AgyLensTitleCapsule() {
     syncInertState(popoverRef.current, presence.rendered && presence.inert);
   }, [presence.inert, presence.rendered]);
 
-  const ov = wb.derived.overviewMetrics;
+  const ov = session.derived.overviewMetrics;
   const ctxPct =
     ov.contextWindow > 0 ? Math.min(100, Math.round((ov.usedTokens / ov.contextWindow) * 100)) : 0;
-  const tokSecLabel = ov.streamTokPerSec > 0 ? `${ov.streamTokPerSec.toFixed(0)} tok/s` : '待机';
+  const tokSecLabel =
+    ov.streamTokPerSec > 0
+      ? `${ov.streamTokPerSec.toFixed(0)} tok/s`
+      : isEn
+        ? 'Idle'
+        : '待机';
 
   const activeLensTab: RightTabId =
-    wb.rtab === 'live' || wb.rtab === 'overview' || wb.rtab === 'quota' || wb.rtab === 'history'
-      ? wb.rtab
+    nav.rtab === 'live' || nav.rtab === 'overview' || nav.rtab === 'quota' || nav.rtab === 'history'
+      ? nav.rtab
       : 'overview';
 
   const closeAndRestoreFocus = useCallback(() => {
@@ -384,14 +408,14 @@ export function AgyLensTitleCapsule() {
       trigger: triggerRef.current,
       popover: popoverRef.current,
       activeElement: typeof document !== 'undefined' ? document.activeElement : null,
-      competingUiOpen: wb.paletteOpen || wb.overviewPopoverOpen,
+      competingUiOpen: nav.paletteOpen || nav.overviewPopoverOpen,
     });
-    wb.setLensPopoverOpen(false);
-  }, [wb]);
+    nav.setLensPopoverOpen(false);
+  }, [nav]);
 
   useEscapeLayer(
     2,
-    wb.lensPopoverOpen,
+    nav.lensPopoverOpen,
     () => {
       closeAndRestoreFocus();
       return true;
@@ -400,37 +424,37 @@ export function AgyLensTitleCapsule() {
   );
 
   useEffect(() => {
-    if (!wb.lensPopoverOpen) return;
+    if (!nav.lensPopoverOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       if (rootRef.current && e.target instanceof Node && !rootRef.current.contains(e.target)) {
-        wb.setLensPopoverOpen(false);
+        nav.setLensPopoverOpen(false);
       }
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
-  }, [wb, wb.lensPopoverOpen]);
+  }, [nav, nav.lensPopoverOpen]);
 
   return (
     <div className="tb-popover-anchor" ref={rootRef}>
       <button
         ref={triggerRef}
         type="button"
-        className={`tb-chip tb-lens-pill num is-clickable ${wb.lensPopoverOpen ? 'is-open' : ''}`}
-        aria-expanded={wb.lensPopoverOpen}
+        className={`tb-chip tb-lens-pill num is-clickable ${nav.lensPopoverOpen ? 'is-open' : ''}`}
+        aria-expanded={nav.lensPopoverOpen}
         aria-haspopup="dialog"
         aria-controls={presence.rendered ? lensDialogId : undefined}
         onClick={() => {
-          wb.setOverviewPopoverOpen(false);
-          wb.setLensPopoverOpen((v) => !v);
+          nav.setOverviewPopoverOpen(false);
+          nav.setLensPopoverOpen((v) => !v);
         }}
-        title="打开 agy-lens 算力与费用监测"
+        title={isEn ? 'Open agy-lens compute & cost telemetry' : '打开 agy-lens 算力与费用监测'}
       >
         <TelemetryIcon size={12} />
         <span>{tokSecLabel}</span>
         <span className="dim">·</span>
         <span>ctx {ctxPct}%</span>
         <span className="dim">·</span>
-        <strong>${wb.derived.liveCostUsd.toFixed(2)}</strong>
+        <strong>${session.derived.liveCostUsd.toFixed(2)}</strong>
       </button>
 
       {presence.rendered && (
@@ -441,7 +465,7 @@ export function AgyLensTitleCapsule() {
           data-state={presence.state}
           aria-hidden={presence.inert ? true : undefined}
           role="dialog"
-          aria-label="agy-lens 遥测面板"
+          aria-label={isEn ? 'agy-lens Telemetry Panel' : 'agy-lens 遥测面板'}
         >
           <header className="bar">
             <nav className="tabs" role="tablist">
@@ -452,9 +476,9 @@ export function AgyLensTitleCapsule() {
                   role="tab"
                   className="tab"
                   aria-selected={activeLensTab === tab.id}
-                  onClick={() => wb.setRtab(tab.id)}
+                  onClick={() => nav.setRtab(tab.id)}
                 >
-                  {tab.id === 'history' ? '历史与清理' : t(wb.lang, tab.key)}
+                  {tab.id === 'history' ? (isEn ? 'History & Cleanup' : '历史与清理') : t(nav.lang, tab.key)}
                 </button>
               ))}
             </nav>
@@ -462,24 +486,24 @@ export function AgyLensTitleCapsule() {
               <button
                 type="button"
                 className="icon-btn"
-                title={t(wb.lang, 'rtab.refresh')}
-                aria-label={t(wb.lang, 'rtab.refresh')}
-                onClick={wb.refreshTelemetry}
+                title={t(nav.lang, 'rtab.refresh')}
+                aria-label={t(nav.lang, 'rtab.refresh')}
+                onClick={session.refreshTelemetry}
               >
                 <RefreshIcon />
               </button>
               <div className="lang-pill">
                 <button
                   type="button"
-                  aria-pressed={wb.lang === 'en'}
-                  onClick={() => wb.setLang('en')}
+                  aria-pressed={nav.lang === 'en'}
+                  onClick={() => nav.setLang('en')}
                 >
                   EN
                 </button>
                 <button
                   type="button"
-                  aria-pressed={wb.lang === 'zh'}
-                  onClick={() => wb.setLang('zh')}
+                  aria-pressed={nav.lang === 'zh'}
+                  onClick={() => nav.setLang('zh')}
                 >
                   中
                 </button>
@@ -490,28 +514,28 @@ export function AgyLensTitleCapsule() {
           <div className="tb-lens-body">
             {activeLensTab === 'overview' && (
               <div className="pane">
-                <OverviewPane data={wb.derived.overviewMetrics} isTauriMode={isTauriMode} />
+                <OverviewPane data={session.derived.overviewMetrics} isTauriMode={isTauriMode} />
               </div>
             )}
 
             {activeLensTab === 'quota' && (
               <div className="pane">
-                <QuotaPane data={wb.derived.quotaMetrics} />
+                <QuotaPane data={session.derived.quotaMetrics} />
               </div>
             )}
 
             {activeLensTab === 'history' && (
               <div className="pane">
                 <HistoryPane
-                  data={wb.derived.historyMetrics}
+                  data={session.derived.historyMetrics}
                   isTauriMode={isTauriMode}
-                  cleanupItems={wb.cleanupItems}
-                  cleanedIds={wb.cleanedIds}
+                  cleanupItems={ops.cleanupItems}
+                  cleanedIds={nav.cleanedIds}
                   onClean={(ids) =>
-                    wb.setCleanedIds((prev) => Array.from(new Set([...prev, ...ids])))
+                    nav.setCleanedIds((prev) => Array.from(new Set([...prev, ...ids])))
                   }
                   onCleanAll={() =>
-                    wb.setCleanedIds(wb.cleanupItems.map((item) => item.id))
+                    nav.setCleanedIds(ops.cleanupItems.map((item) => item.id))
                   }
                 />
               </div>
@@ -521,42 +545,55 @@ export function AgyLensTitleCapsule() {
               <div className="pane">
                 <RunAttribution
                   key={
-                    wb.derived.currentRun?.id ??
-                    (wb.lastStudio === 'code' ? wb.worktree : wb.derived.activeVideoProject.label)
+                    session.derived.currentRun?.id ??
+                    (nav.lastStudio === 'code' ? session.worktree : session.derived.activeVideoProject.label)
                   }
-                  playbookRun={wb.derived.currentRun}
-                  methodTitle={wb.derived.currentMethod?.title}
-                  stepTitle={wb.derived.currentStep?.title}
-                  binding={wb.derived.currentBinding}
+                  playbookRun={session.derived.currentRun}
+                  methodTitle={session.derived.currentMethod?.title}
+                  stepTitle={session.derived.currentStep?.title}
+                  binding={session.derived.currentBinding}
                   contextLabel={
-                    wb.lastStudio === 'code' ? wb.worktree : wb.derived.activeVideoProject.label
+                    nav.lastStudio === 'code' ? session.worktree : session.derived.activeVideoProject.label
                   }
-                  freeModel={wb.model}
+                  freeModel={nav.model}
                   bindingError={
-                    wb.methodsData.length === 0 ? wb.catalogError : wb.playbookError
+                    ops.methodsData.length === 0 ? ops.catalogError : (ops.methodsError || ops.accountError || session.derived.bindings.error)
                   }
-                  onChangeRunTier={wb.changeRunTier}
+                  onChangeRunTier={session.changeRunTier}
                 />
                 <LivePane
-                  sessions={wb.liveSessions}
-                  threads={wb.threads}
-                  branchLeavesByThread={wb.branchLeavesByThread}
+                  sessions={ops.liveSessions}
+                  threads={session.threads}
+                  branchLeavesByThread={session.branchLeavesByThread}
                   isTauriMode={isTauriMode}
-                  tauriThreads={wb.tauriThreads}
-                  activeThreadId={wb.activeThreadId}
-                  onOpenSpace={wb.selectSpace}
+                  tauriThreads={session.tauriThreads}
+                  activeThreadId={session.activeThreadId}
+                  onOpenSpace={nav.selectSpace}
                   onSelectThread={(threadId, space) => {
-                    wb.setLensPopoverOpen(false);
-                    wb.selectThread(threadId, space);
+                    nav.setLensPopoverOpen(false);
+                    const matched =
+                      session.threads.find((th) => th.id === threadId) ??
+                      session.tauriThreads?.find((th) => th.id === threadId);
+                    if (matched) {
+                      session.jumpToTarget({
+                        studioId: space ?? matched.studio_id,
+                        workspaceId: matched.workspace_id,
+                        worktreeId: matched.isolation_ref ?? null,
+                        employeeId: matched.employee_id ?? null,
+                        threadId: matched.id,
+                      });
+                    } else {
+                      session.selectThread(threadId, space);
+                    }
                   }}
                   onForkThread={(threadId, fromNodeId, title) => {
-                    void wb.forkThread(threadId, fromNodeId, title);
+                    void session.forkThread(threadId, fromNodeId, title);
                   }}
                   onSwitchBranch={(threadId, leafNodeId) => {
-                    void wb.switchBranch(threadId, leafNodeId);
+                    void session.switchBranch(threadId, leafNodeId);
                   }}
                   onCancelTurn={(threadId) => {
-                    void wb.cancelTurn(threadId);
+                    void session.cancelTurn(threadId);
                   }}
                 />
               </div>
@@ -566,4 +603,4 @@ export function AgyLensTitleCapsule() {
       )}
     </div>
   );
-}
+});

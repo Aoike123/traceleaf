@@ -4,6 +4,7 @@
  * far-right `agy-lens` floating popover triggers on the right.
  */
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -13,7 +14,6 @@ import {
   type ReactNode,
 } from 'react';
 import { useEscapeLayer, useOptionalShellNavigation } from '../app/contexts/ShellNavigationContext.tsx';
-import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
 import type { SpaceId } from '../contracts/os.ts';
 import type { VideoModeTab } from '../contracts/video-studio.ts';
 import { getQuickJumpShortcutLabel, t, type Locale } from '../lib/i18n.ts';
@@ -42,7 +42,7 @@ export interface TitleBarProps {
   lensSlot?: ReactNode;
 }
 
-export function TitleBar({
+export const TitleBar = memo(function TitleBar({
   crumbRoot,
   crumbCurrent,
   activeSpace,
@@ -64,8 +64,8 @@ export function TitleBar({
   overviewSlot,
   lensSlot,
 }: TitleBarProps) {
-  const wb = useOptionalWorkbench();
-  const hasShellNav = Boolean(useOptionalShellNavigation());
+  const nav = useOptionalShellNavigation();
+  const hasShellNav = Boolean(nav);
   const isVideo = activeSpace === 'video';
   const quickJumpShortcut = getQuickJumpShortcutLabel();
   const [overflowOpen, setOverflowOpen] = useState(false);
@@ -147,9 +147,9 @@ export function TitleBar({
     setOverflowOpen(false);
     if (onOpenOverview) {
       onOpenOverview();
-    } else if (wb) {
-      wb.setLensPopoverOpen(false);
-      wb.setOverviewPopoverOpen(true);
+    } else if (nav) {
+      nav.setLensPopoverOpen(false);
+      nav.setOverviewPopoverOpen(true);
     }
   };
 
@@ -157,9 +157,9 @@ export function TitleBar({
     setOverflowOpen(false);
     if (onOpenLens) {
       onOpenLens();
-    } else if (wb) {
-      wb.setOverviewPopoverOpen(false);
-      wb.setLensPopoverOpen(true);
+    } else if (nav) {
+      nav.setOverviewPopoverOpen(false);
+      nav.setLensPopoverOpen(true);
     }
   };
 
@@ -372,4 +372,4 @@ export function TitleBar({
       </div>
     </header>
   );
-}
+});

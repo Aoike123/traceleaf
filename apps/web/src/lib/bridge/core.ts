@@ -729,7 +729,7 @@ export function switchTrack(
     if (candidate.track === 'native' || candidate.track === 'external_cli') {
       return candidate.pool_id === pin;
     }
-    return candidate.pool_chain.includes(pin);
+    return candidate.pool_chain.length === 1 && candidate.pool_chain[0] === pin;
   };
   const fallback =
     previewFallback ??
@@ -737,23 +737,27 @@ export function switchTrack(
       const state = getPreviewKernelState();
       const now = Date.now();
       const existing = state.threads.find((t) => t.id === threadId);
-      let nextPinned = existing?.pinned_pool_id ?? null;
-      if (existing?.pinned_pool_id && !trackMatchesPin(track, existing.pinned_pool_id)) {
+      if (!existing) {
+        throw new KernelCommandError(`thread \`${threadId}\` not found`, 'not_found');
+      }
+      let nextPinned = existing.pinned_pool_id ?? null;
+      if (existing.pinned_pool_id && existing.pinned_pool_id.trim()) {
         if (unpinPool === true) {
           existing.pinned_pool_id = null;
+          existing.usage_priority = { mode: 'matrix' };
+          existing.usage_priority_explicit = true;
           nextPinned = null;
-        } else {
+        } else if (!trackMatchesPin(track, existing.pinned_pool_id.trim())) {
           throw new KernelCommandError(
-            'Conflict',
-            `thread \`${threadId}\` is pinned to pool \`${existing.pinned_pool_id}\`; pass unpinPool=true to switch track`,
+            `pinned_pool_conflict: thread \`${threadId}\` is pinned to pool \`${existing.pinned_pool_id.trim()}\`; pass unpinPool=true to switch track`,
+            'conflict',
           );
         }
       }
-      if (existing) {
-        existing.track = structuredClone(track);
-        existing.updated_at_ms = now;
-      }
+      existing.track = structuredClone(track);
+      existing.updated_at_ms = now;
       return buildPreviewThreadSummary(threadId, {
+        ...existing,
         track: structuredClone(track),
         pinned_pool_id: nextPinned,
         updated_at_ms: now,

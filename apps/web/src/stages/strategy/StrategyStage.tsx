@@ -256,6 +256,7 @@ export function StrategyStage({
                 setTabWarnOpen(false);
                 setPendingTab(null);
                 setPendingOverlayClose(false);
+                wb.cancelPendingNavigation?.();
               }}
             >
               留在此页
@@ -272,8 +273,12 @@ export function StrategyStage({
                 setRoutingDirty(false);
                 setWorkshopDirty(false);
                 setCreatingHub(false);
-                if (closeOverlay) wb.setActiveOverlay(null);
-                else if (target !== null) setTab(target);
+                if (closeOverlay) {
+                  wb.setActiveOverlay(null);
+                  wb.flushPendingNavigation?.();
+                } else if (target !== null) {
+                  setTab(target);
+                }
               }}
             >
               {pendingOverlayClose ? '放弃并离开' : '仍然切换'}
@@ -477,7 +482,11 @@ export function StrategyStage({
                               <strong>{binding.title}</strong>
                               <span className="dim num">
                                 {binding.recommended ? '推荐' : '备选'} · 生效顺位 #{binding.rank}
-                                {binding.isActiveEffective ? ' · 当前生效' : ''}
+                                {binding.isActiveEffective
+                                  ? wb.lang === 'en'
+                                    ? ' · Method default'
+                                    : ' · 做法默认组合'
+                                  : ''}
                                 {binding.fallbackReason ? ` (${binding.fallbackReason})` : ''}
                               </span>
                             </div>
@@ -534,23 +543,28 @@ export function StrategyStage({
                                 : '没有匹配的可添加做法'}
                             </span>
                           ) : (
-                            availableMethods.map((method) => (
-                              <button
-                                key={method.id}
-                                type="button"
-                                className="combo-hub-picker-item"
-                                onClick={() => {
-                                  void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
-                                    isRecommended: true,
-                                    sortOrder: linkedMethods.length + 1,
-                                    unlink: false,
-                                  });
-                                }}
-                              >
-                                <span className="ellipsis">{method.title}</span>
-                                <span className="dim">+ 关联</span>
-                              </button>
-                            ))
+                            availableMethods.map((method) => {
+                              const methodBindingCount = wb.methodComboBindings.filter(
+                                (b) => b.method_id === method.id,
+                              ).length;
+                              return (
+                                <button
+                                  key={method.id}
+                                  type="button"
+                                  className="combo-hub-picker-item"
+                                  onClick={() => {
+                                    void wb.actions.handleLinkMethodComboHub(method.id, hub.id, {
+                                      isRecommended: true,
+                                      sortOrder: methodBindingCount + 1,
+                                      unlink: false,
+                                    });
+                                  }}
+                                >
+                                  <span className="ellipsis">{method.title}</span>
+                                  <span className="dim">+ 关联</span>
+                                </button>
+                              );
+                            })
                           )}
                         </div>
                       </div>

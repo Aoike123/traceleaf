@@ -237,9 +237,25 @@ export function deriveComposerPillMeta(params: {
 
 export type ComposerSendIntent = 'send' | 'steer' | 'method';
 
+export function buildComposerDraftKey(params: {
+  studioId?: string | null;
+  workspaceId?: string | null;
+  employeeId?: string | null;
+  threadId?: string | null;
+  worktreeId?: string | null;
+}): string {
+  const studio = params.studioId?.trim() || 'default';
+  const ws = params.workspaceId?.trim() || '';
+  const emp = params.employeeId?.trim() || '';
+  const leaf = params.threadId?.trim() || (params.worktreeId?.trim() ? `wt:${params.worktreeId.trim()}` : '');
+  return `meridian:draft:${studio}:${ws}:${emp}:${leaf}`;
+}
+
 export interface PinnedSendFailure<TResult = unknown> {
   text: string;
   intent: ComposerSendIntent;
+  draftKey?: string;
+  targetLabel?: string;
   threadId?: string | null;
   workspaceId?: string | null;
   employeeId?: string | null;
@@ -251,27 +267,69 @@ export function resolveRetryDispatch<TResult>(
   fallbackText: string,
   fallbackIntent: ComposerSendIntent,
   fallbackRun: (text: string) => TResult | Promise<TResult>,
+  currentContext?: {
+    draftKey?: string;
+    workspaceId?: string | null;
+    employeeId?: string | null;
+    threadId?: string | null;
+  },
 ): {
   text: string;
   intent: ComposerSendIntent;
+  targetLabel?: string;
   threadId?: string | null;
   workspaceId?: string | null;
   employeeId?: string | null;
+  crossSessionMismatch: boolean;
+  mismatchReason?: string;
   run: (text: string) => TResult | Promise<TResult>;
 } {
   if (failedRetry) {
+    let crossSessionMismatch = false;
+    let mismatchReason: string | undefined;
+    if (currentContext) {
+      if (failedRetry.draftKey && currentContext.draftKey && failedRetry.draftKey !== currentContext.draftKey) {
+        crossSessionMismatch = true;
+        mismatchReason = `失败草稿归属 ${failedRetry.targetLabel || failedRetry.draftKey}，与当前会话不一致`;
+      } else if (
+        failedRetry.workspaceId &&
+        currentContext.workspaceId &&
+        failedRetry.workspaceId !== currentContext.workspaceId
+      ) {
+        crossSessionMismatch = true;
+        mismatchReason = `失败草稿归属工作区 ${failedRetry.workspaceId}，当前为 ${currentContext.workspaceId}`;
+      } else if (
+        failedRetry.employeeId &&
+        currentContext.employeeId &&
+        failedRetry.employeeId !== currentContext.employeeId
+      ) {
+        crossSessionMismatch = true;
+        mismatchReason = `失败草稿归属员工 ${failedRetry.employeeId}，当前为 ${currentContext.employeeId}`;
+      } else if (
+        failedRetry.threadId &&
+        currentContext.threadId &&
+        failedRetry.threadId !== currentContext.threadId
+      ) {
+        crossSessionMismatch = true;
+        mismatchReason = `失败草稿归属线程 ${failedRetry.threadId}，当前为 ${currentContext.threadId}`;
+      }
+    }
     return {
       text: failedRetry.text,
       intent: failedRetry.intent,
+      targetLabel: failedRetry.targetLabel,
       threadId: failedRetry.threadId,
       workspaceId: failedRetry.workspaceId,
       employeeId: failedRetry.employeeId,
+      crossSessionMismatch,
+      mismatchReason,
       run: failedRetry.run,
     };
   }
   return {
     text: fallbackText,
     intent: fallbackIntent,
+    crossSessionMismatch: false,
     run: fallbackRun,
   };
 }

@@ -98,6 +98,8 @@ export function CodeStudioStage({
   onNotify,
 }: CodeStudioStageProps) {
   const wb = useOptionalWorkbench();
+  const shellNav = useOptionalShellNavigation();
+  const isEn = (shellNav?.lang ?? wb?.lang) === 'en';
   const [mode, setMode] = useState<'free' | 'method'>('free');
   const [methodId, setMethodId] = useState('');
   const [launchError, setLaunchError] = useState('');
@@ -107,7 +109,7 @@ export function CodeStudioStage({
   const [stripMenu, setStripMenu] = useState<{ x: number; y: number } | null>(null);
   const [confirmStripMerge, setConfirmStripMerge] = useState(false);
   const launchLock = useRef(false);
-  const hasShellNav = Boolean(useOptionalShellNavigation());
+  const hasShellNav = Boolean(shellNav);
 
   useEscapeLayer(
     2,
@@ -225,12 +227,12 @@ export function CodeStudioStage({
     return (
       <div className="code-left-slot">
         <div className="left-sec-head">
-          <span className="left-sec-label">代码分支与会话</span>
+          <span className="left-sec-label">{isEn ? 'Branches & Threads' : '代码分支与会话'}</span>
           <button
             type="button"
             className="left-plus-btn"
-            title="新建分支"
-            aria-label="新建分支"
+            title={isEn ? 'New Worktree' : '新建分支'}
+            aria-label={isEn ? 'New Worktree' : '新建分支'}
             onClick={() => {
               setDraftWtName('');
               setCreatingWt((v) => !v);
@@ -244,9 +246,9 @@ export function CodeStudioStage({
           <div className="rail-inline-create">
             <input
               autoFocus
-              aria-label="新建分支名称"
+              aria-label={isEn ? 'New worktree name' : '新建分支名称'}
               value={draftWtName}
-              placeholder="输入新分支名称，回车创建"
+              placeholder={isEn ? 'New branch name, press Enter' : '输入新分支名称，回车创建'}
               onChange={(e) => setDraftWtName(e.target.value)}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -282,12 +284,19 @@ export function CodeStudioStage({
               </button>
               {expanded && (
                 <div className="project-group-items">
-                  {group.worktrees.map((w) => (
+                  {group.worktrees.map((w) => {
+                    const isSameWorkspace =
+                      !group.workspaceId ||
+                      !curWb.activeWorkspaceId ||
+                      group.workspaceId === curWb.activeWorkspaceId;
+                    return (
                     <button
-                      key={w.id}
+                      key={`${group.id}:${w.id}`}
                       type="button"
-                      className={`wt-row ${curWb.activeWorktreeId === w.id ? 'is-active' : ''}`}
-                      onClick={() => wbRef.current?.handleSelectWorktree(w.id, 'code')}
+                      className={`wt-row ${curWb.activeWorktreeId === w.id && isSameWorkspace ? 'is-active' : ''}`}
+                      onClick={() =>
+                        wbRef.current?.handleSelectWorktree(w.id, 'code', group.workspaceId ?? null)
+                      }
                     >
                       <span
                         className={`sdot ${
@@ -313,7 +322,8 @@ export function CodeStudioStage({
                         )}
                       </span>
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -334,7 +344,7 @@ export function CodeStudioStage({
             <span className="ellipsis" style={{ flex: 1 }}>
               {th.title}
             </span>
-            <span className="wt-stat">分叉</span>
+            <span className="wt-stat">{isEn ? 'Fork' : '分叉'}</span>
           </button>
         ))}
       </div>
@@ -411,8 +421,10 @@ export function CodeStudioStage({
               {
                 id: `task:${activeThread.id}`,
                 category: 'task' as const,
-                title: activeThread.title || `${branchLabel} 对话任务`,
-                meta: '运行中',
+                title:
+                  activeThread.title ||
+                  (isEn ? `${branchLabel} thread task` : `${branchLabel} 对话任务`),
+                meta: isEn ? 'Running' : '运行中',
               },
             ]
           : []),
@@ -421,7 +433,7 @@ export function CodeStudioStage({
           category: 'review' as const,
           title: d.file_path,
           meta: `+${d.additions} -${d.deletions}`,
-          actionLabel: '查看',
+          actionLabel: isEn ? 'View' : '查看',
           onAction: () => void wtRef.current.handleInspectFile(d.file_path),
         })),
         ...(wt.ptyOpen
@@ -429,8 +441,14 @@ export function CodeStudioStage({
               {
                 id: 'pty:active',
                 category: 'terminal' as const,
-                title: `${branchLabel} 隔离终端`,
-                meta: wt.ptyRunning ? '运行中' : '就绪',
+                title: isEn ? `${branchLabel} Terminal` : `${branchLabel} 隔离终端`,
+                meta: wt.ptyRunning
+                  ? isEn
+                    ? 'Running'
+                    : '运行中'
+                  : isEn
+                    ? 'Ready'
+                    : '就绪',
               },
             ]
           : []),
@@ -440,6 +458,7 @@ export function CodeStudioStage({
       activeThread?.id,
       activeThread?.title,
       branchLabel,
+      isEn,
       isRunning,
       wt.diffs,
       wt.ptyOpen,
@@ -467,10 +486,12 @@ export function CodeStudioStage({
       >
         <div className="wt-strip-meta">
           <span className="status-chip mono">{branchLabel}</span>
-          {activeThread?.parent_thread_id && <span className="attribution-pill">分叉分支</span>}
+          {activeThread?.parent_thread_id && (
+            <span className="attribution-pill">{isEn ? 'Forked Branch' : '分叉分支'}</span>
+          )}
           <span className="dim num" style={{ fontSize: 11.5 }}>
             {activeThread ? `${humanizeThreadStatus(activeThread.status)} · ` : ''}
-            {model || '自动匹配'} ·{' '}
+            {model || (isEn ? 'Auto Match' : '自动匹配')} ·{' '}
             <span className="ok-ink">+{wt.totals.add}</span>{' '}
             <span className="crit-ink">-{wt.totals.del}</span>
           </span>
@@ -483,7 +504,7 @@ export function CodeStudioStage({
               disabled={wt.worktreeBusy}
               onClick={() => void wt.handlePrepareWorktree()}
             >
-              准备隔离副本
+              {isEn ? 'Prepare Worktree' : '准备隔离副本'}
             </button>
           )}
           <button
@@ -491,7 +512,7 @@ export function CodeStudioStage({
             className="btn-ghost is-compact"
             onClick={() => wt.setPtyOpen((v) => !v)}
           >
-            {wt.ptyOpen ? '收起终端' : '终端'}
+            {isEn ? (wt.ptyOpen ? 'Hide Terminal' : 'Terminal') : wt.ptyOpen ? '收起终端' : '终端'}
           </button>
           <button
             type="button"
@@ -499,7 +520,7 @@ export function CodeStudioStage({
             disabled={wt.diffLoading}
             onClick={() => void wt.loadWorktreeState()}
           >
-            {wt.diffLoading ? '刷新中…' : '刷新'}
+            {isEn ? (wt.diffLoading ? 'Refreshing…' : 'Refresh') : wt.diffLoading ? '刷新中…' : '刷新'}
           </button>
           {isRunning && onCancelTurn && (
             <button
@@ -507,7 +528,7 @@ export function CodeStudioStage({
               className="btn-danger is-compact"
               onClick={() => void onCancelTurn()}
             >
-              中断本轮
+              {isEn ? 'Abort Turn' : '中断本轮'}
             </button>
           )}
         </div>
@@ -529,7 +550,7 @@ export function CodeStudioStage({
                 className="btn-inst is-compact"
                 onClick={() => void wt.loadWorktreeState()}
               >
-                重试读取
+                {isEn ? 'Retry' : '重试读取'}
               </button>
             </div>
           )}
@@ -545,7 +566,7 @@ export function CodeStudioStage({
                 className="btn-ghost is-compact"
                 onClick={() => wt.setMergeResult(null)}
               >
-                关闭
+                {isEn ? 'Close' : '关闭'}
               </button>
             </div>
           )}
@@ -577,14 +598,14 @@ export function CodeStudioStage({
                           void wt.handleMergeWorktree();
                         }}
                       >
-                        确认合入主分支
+                        {isEn ? 'Confirm Merge' : '确认合入主分支'}
                       </button>
                       <button
                         type="button"
                         className="btn-ghost is-compact"
                         onClick={() => setConfirmStripMerge(false)}
                       >
-                        取消
+                        {isEn ? 'Cancel' : '取消'}
                       </button>
                     </div>
                   ) : (
@@ -594,7 +615,7 @@ export function CodeStudioStage({
                       disabled={wt.worktreeBusy}
                       onClick={() => setConfirmStripMerge(true)}
                     >
-                      合入主分支…
+                      {isEn ? 'Merge to Main…' : '合入主分支…'}
                     </button>
                   )
                 )}
@@ -603,7 +624,7 @@ export function CodeStudioStage({
                   className="btn-ghost is-compact"
                   onClick={() => wt.setMergeProbe(null)}
                 >
-                  关闭
+                  {isEn ? 'Close' : '关闭'}
                 </button>
               </div>
             </div>
@@ -702,7 +723,7 @@ export function CodeStudioStage({
               void wt.loadWorktreeState();
             }}
           >
-            刷新改动对比
+            {isEn ? 'Refresh Diffs' : '刷新改动对比'}
           </button>
           <button
             type="button"
@@ -713,7 +734,7 @@ export function CodeStudioStage({
               void wt.handleMergeCheck();
             }}
           >
-            检查可合并性
+            {isEn ? 'Check Merge Readiness' : '检查可合并性'}
           </button>
           <button
             type="button"
@@ -724,7 +745,13 @@ export function CodeStudioStage({
               wt.setPtyOpen((v) => !v);
             }}
           >
-            {wt.ptyOpen ? '收起工作区终端' : '展开工作区终端'}
+            {isEn
+              ? wt.ptyOpen
+                ? 'Hide Workspace Terminal'
+                : 'Show Workspace Terminal'
+              : wt.ptyOpen
+                ? '收起工作区终端'
+                : '展开工作区终端'}
           </button>
         </div>
       )}

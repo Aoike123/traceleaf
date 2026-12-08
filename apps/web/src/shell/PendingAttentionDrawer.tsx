@@ -15,18 +15,49 @@ import {
 } from '../app/WorkbenchContext.tsx';
 import type { CeoApprovalCard } from '../lib/bridge/types.ts';
 import { CloseIcon, ExternalIcon } from './Icons.tsx';
-import { getOrCreateDarkroomPortalRoot } from './shellTelemetryHelpers.ts';
+import {
+  getOrCreateDarkroomPortalRoot,
+  resolveNextAttentionFocusId,
+} from './shellTelemetryHelpers.ts';
+
+export { resolveNextAttentionFocusId };
+
+const CARD_LABEL_EN: Record<string, string> = {
+  '确认并核实已完成计费': 'Confirm Billed & Completed',
+  '标记未计费/需重试': 'Mark Unbilled / Retry',
+  '确认进入下一阶段': 'Approve Next Phase',
+  '退回继续修改': 'Return for Revision',
+  '确认改动并合并': 'Approve & Merge',
+  '暂缓合并': 'Defer Merge',
+  '批准放行': 'Approve',
+  '暂缓处理': 'Defer',
+  '前往代码工作台': 'Open Code Studio',
+  '前往视频画布': 'Open Video Canvas',
+  '查看做法与门禁': 'Inspect Method & Gates',
+};
+
+function localizeCardLabel(raw: string, isEn: boolean): string {
+  if (!isEn) return raw;
+  return CARD_LABEL_EN[raw] ?? raw;
+}
 
 export function PendingAttentionDrawer() {
   const nav = useShellNavigation();
   const ops = useOperationsCatalog();
   const session = useKernelSession();
+  const isEn = nav.lang === 'en';
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorById, setErrorById] = useState<
     Record<string, { message: string; decision: string; payload?: Record<string, unknown> }>
   >({});
 
   const drawerRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cardPrimaryBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const pendingFocusAdvanceRef = useRef<{
+    resolvedId: string;
+    snapshot: CeoApprovalCard[];
+  } | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
 
@@ -112,6 +143,21 @@ export function PendingAttentionDrawer() {
     [ops.resolvedApprovals, session.derived.approvalCards],
   );
 
+  useEffect(() => {
+    const req = pendingFocusAdvanceRef.current;
+    if (!req) return;
+    if (pendingCards.some((c) => c.id === req.resolvedId)) return;
+    pendingFocusAdvanceRef.current = null;
+    const nextId = resolveNextAttentionFocusId(req.snapshot, req.resolvedId, pendingCards);
+    requestAnimationFrame(() => {
+      if (nextId && cardPrimaryBtnRefs.current[nextId]) {
+        cardPrimaryBtnRefs.current[nextId]?.focus({ preventScroll: true });
+      } else {
+        closeBtnRef.current?.focus({ preventScroll: true });
+      }
+    });
+  }, [pendingCards]);
+
   const portalTarget = nav.pendingDrawerOpen ? getOrCreateDarkroomPortalRoot() : null;
   if (!nav.pendingDrawerOpen || !portalTarget) return null;
 
@@ -165,7 +211,8 @@ export function PendingAttentionDrawer() {
     decision: string,
     payload?: Record<string, unknown>,
   ) => {
-    if (busyId) return;
+    if (busyId !== null) return;
+    const snapshot = [...pendingCards];
     setBusyId(card.id);
     try {
       const res = await session.actions.handleResolveApproval(card.id, decision, payload);
@@ -173,12 +220,13 @@ export function PendingAttentionDrawer() {
         setErrorById((prev) => ({
           ...prev,
           [card.id]: {
-            message: res.error || '提交确认失败，请重试',
+            message: res.error || (isEn ? 'Submission failed, please retry' : '提交确认失败，请重试'),
             decision,
             payload,
           },
         }));
       } else {
+        pendingFocusAdvanceRef.current = { resolvedId: card.id, snapshot };
         setErrorById((prev) => {
           if (!(card.id in prev)) return prev;
           const next = { ...prev };
@@ -218,21 +266,22 @@ export function PendingAttentionDrawer() {
         className="pending-drawer"
         role="dialog"
         aria-modal="true"
-        aria-label="待审批与核实队列"
+        aria-label={isEn ? 'Pending Approvals & Verification Queue' : '待审批与核实队列'}
         tabIndex={-1}
         onKeyDown={handleDrawerKeyDown}
       >
         <header className="pending-drawer-head">
           <div>
-            <strong>待审批与核实队列</strong>
+            <strong>{isEn ? 'Pending Approvals & Verification' : '待审批与核实队列'}</strong>
             <span className="dim num" style={{ marginLeft: 8, fontSize: 12 }}>
-              {pendingCards.length} 项待处理
+              {isEn ? `${pendingCards.length} pending` : `${pendingCards.length} 项待处理`}
             </span>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             className="icon-btn"
-            aria-label="关闭待审批抽屉"
+            aria-label={isEn ? 'Close pending drawer' : '关闭待审批抽屉'}
             onClick={() => nav.setPendingDrawerOpen(false)}
           >
             <CloseIcon />
@@ -242,18 +291,27 @@ export function PendingAttentionDrawer() {
         <div className="pending-drawer-body">
           {pendingCards.length === 0 ? (
             <div className="all-clear-line">
-              <span className="dim">当前没有待人工审批或核实的事项</span>
+              <span className="dim">
+                {isEn
+                  ? 'No pending approvals or verifications'
+                  : '当前没有待人工审批或核实的事项'}
+              </span>
             </div>
           ) : (
             pendingCards.map((card) => {
               const failed = errorById[card.id];
+              const isCardBusy = busyId === card.id;
+              const globalLocked = busyId !== null;
               const originWs = workspaceLabel(card);
               const originThread = card.threadId
                 ? session.threads.find((t) => t.id === card.threadId)?.title ?? card.threadId
-                : '工作区级告警';
+                : isEn
+                  ? 'Workspace Alert'
+                  : '工作区级告警';
               return (
                 <article
                   key={card.id}
+                  aria-busy={isCardBusy || undefined}
                   className={`approval-card ${card.kind === 'ambiguous_alert' ? 'is-ambiguous' : ''}`}
                 >
                   <div className="approval-card-head">
@@ -264,20 +322,32 @@ export function PendingAttentionDrawer() {
                       />
                       <span>{card.title}</span>
                     </span>
-                    <span className="approval-card-ttl">{card.waitedLabel}</span>
+                    <span className="approval-card-ttl">
+                      {isCardBusy ? (isEn ? 'Processing…' : '处理中…') : card.waitedLabel}
+                    </span>
                   </div>
 
                   <div className="pending-origin-row">
                     <span className="attribution-pill">
-                      {card.unverifiedSource ? '来源未核实（Unverified Source）' : `项目：${originWs}`}
+                      {card.unverifiedSource
+                        ? isEn
+                          ? 'Unverified Source'
+                          : '来源未核实（Unverified Source）'
+                        : isEn
+                          ? `Project: ${originWs}`
+                          : `项目：${originWs}`}
                     </span>
-                    <span className="attribution-pill">会话：{originThread}</span>
+                    <span className="attribution-pill">
+                      {isEn ? `Thread: ${originThread}` : `会话：${originThread}`}
+                    </span>
                     {card.mediaJobId && (
-                      <span className="attribution-pill num">任务：{card.mediaJobId}</span>
+                      <span className="attribution-pill num">
+                        {isEn ? `Job: ${card.mediaJobId}` : `任务：${card.mediaJobId}`}
+                      </span>
                     )}
                     {card.methodId && (
                       <span className="attribution-pill num">
-                        做法：{card.methodId}
+                        {isEn ? `Method: ${card.methodId}` : `做法：${card.methodId}`}
                         {card.methodVersion ? ` v${card.methodVersion}` : ''}
                       </span>
                     )}
@@ -288,9 +358,12 @@ export function PendingAttentionDrawer() {
 
                   <div className="approval-card-acts">
                     <button
+                      ref={(el) => {
+                        cardPrimaryBtnRefs.current[card.id] = el;
+                      }}
                       type="button"
                       className="btn-ink is-compact"
-                      disabled={busyId === card.id}
+                      disabled={globalLocked}
                       onClick={() =>
                         void submitResolution(
                           card,
@@ -299,12 +372,16 @@ export function PendingAttentionDrawer() {
                         )
                       }
                     >
-                      {card.primaryLabel}
+                      {isCardBusy
+                        ? isEn
+                          ? 'Submitting…'
+                          : '提交中…'
+                        : localizeCardLabel(card.primaryLabel, isEn)}
                     </button>
                     <button
                       type="button"
                       className="btn-ghost is-compact"
-                      disabled={busyId === card.id}
+                      disabled={globalLocked}
                       onClick={() =>
                         void submitResolution(
                           card,
@@ -313,20 +390,26 @@ export function PendingAttentionDrawer() {
                         )
                       }
                     >
-                      {card.secondaryLabel}
+                      {localizeCardLabel(card.secondaryLabel, isEn)}
                     </button>
                     {card.unverifiedSource && !card.workspaceId && !card.methodId ? (
                       <span className="attribution-pill" style={{ marginLeft: 'auto' }}>
-                        来源未核实
+                        {isEn ? 'Unverified' : '来源未核实'}
                       </span>
                     ) : (
                       <button
                         type="button"
                         className="btn-inst is-compact"
+                        disabled={globalLocked}
                         style={{ marginLeft: 'auto' }}
                         onClick={() => locateOrigin(card)}
                       >
-                        <span>{card.spaceLabel ?? '定位来源'}</span>
+                        <span>
+                          {localizeCardLabel(
+                            card.spaceLabel ?? (isEn ? 'Locate Source' : '定位来源'),
+                            isEn,
+                          )}
+                        </span>
                         <ExternalIcon />
                       </button>
                     )}
@@ -338,12 +421,12 @@ export function PendingAttentionDrawer() {
                       <button
                         type="button"
                         className="btn-inst is-compact"
-                        disabled={busyId === card.id}
+                        disabled={globalLocked}
                         onClick={() =>
                           void submitResolution(card, failed.decision, failed.payload)
                         }
                       >
-                        重试
+                        {isEn ? 'Retry' : '重试'}
                       </button>
                     </div>
                   )}

@@ -6,9 +6,13 @@
  *    (renders ZERO blank gutter when `leftSlot` is `null` or undefined).
  * 3. Compact mode retains a clean, accessible project-tree expand trigger when `leftSlot != null`.
  */
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
+import {
+  useOptionalKernelSession,
+  useOptionalOperationsCatalog,
+  useOptionalShellNavigation,
+} from '../app/WorkbenchContext.tsx';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
-import { useOptionalWorkbench } from '../app/WorkbenchContext.tsx';
 import type { DepartmentRecord, EmployeeRecord, PluginOverlayId } from '../contracts/os.ts';
 import type { BridgeStatus } from '../lib/bridge.ts';
 import { t, type Locale } from '../lib/i18n.ts';
@@ -57,7 +61,7 @@ function pluginIcon(id: PluginOverlayId) {
   }
 }
 
-export function LeftRail({
+export const LeftRail = memo(function LeftRail({
   lang,
   compact,
   activeOverlay,
@@ -73,10 +77,12 @@ export function LeftRail({
   onExpandProjectTree,
   leftSlot,
 }: LeftRailProps) {
-  const wb = useOptionalWorkbench();
+  const nav = useOptionalShellNavigation();
+  const ops = useOptionalOperationsCatalog();
+  const session = useOptionalKernelSession();
   const effectiveStatus: BridgeStatus =
     bridgeStatus ?? (kernelConnected ? 'connected' : 'preview');
-  const statusInfo = describeBridgeStatus(effectiveStatus, bridgeError);
+  const statusInfo = describeBridgeStatus(effectiveStatus, bridgeError, lang);
   const employeeMeta = activeEmployee
     ? activeDepartment?.name
       ? `${activeDepartment.name} · ${activeEmployee.name}`
@@ -84,34 +90,44 @@ export function LeftRail({
     : undefined;
   const activeWorkspaceTitle =
     activeWorkspaceTitleProp ??
-    (wb
-      ? (wb.tauriWorkspaces.find((w) => w.id === wb.activeWorkspaceId)?.display_name ??
-        (wb.lastStudio === 'video'
-          ? wb.derived.activeVideoProject.label
-          : (wb.codeProjects.find((g) => g.workspaceId === wb.activeWorkspaceId)?.label ??
-            wb.worktree)))
+    (ops && session && nav
+      ? (ops.tauriWorkspaces.find((w) => w.id === session.activeWorkspaceId)?.display_name ??
+        (nav.lastStudio === 'video'
+          ? session.derived.activeVideoProject.label
+          : (ops.codeProjects.find((g) => g.workspaceId === session.activeWorkspaceId)?.label ??
+            session.worktree)))
       : undefined);
-  const highRiskPendingCount = wb
-    ? wb.derived.approvalCards.filter(
-        (card) => !wb.resolvedApprovals[card.id] && card.kind === 'ambiguous_alert',
-      ).length
-    : 0;
+  const highRiskPendingCount =
+    session && ops
+      ? session.derived.approvalCards.filter(
+          (card) => !ops.resolvedApprovals[card.id] && card.kind === 'ambiguous_alert',
+        ).length
+      : 0;
 
+  const isEn = lang === 'en';
   return (
-    <aside className={`left-rail ${compact ? 'is-rail-compact' : ''}`} aria-label="主导航">
-      <nav className="left-plugin-stack" aria-label="全局插件栏">
+    <aside
+      className={`left-rail ${compact ? 'is-rail-compact' : ''}`}
+      aria-label={isEn ? 'Primary navigation' : '主导航'}
+    >
+      <nav className="left-plugin-stack" aria-label={isEn ? 'Global plugins' : '全局插件栏'}>
         {LEFT_PLUGIN_STACK.map((plugin) => {
           const label = lang === 'zh' ? plugin.labelZh : plugin.labelEn;
+          const desc = lang === 'zh' ? plugin.descriptionZh : plugin.descriptionEn;
           const isActive = activeOverlay === plugin.id;
           const orgTooltip =
             plugin.id === 'org' && employeeMeta
-              ? `${label}（当前：${employeeMeta}）`
+              ? isEn
+                ? `${label} (Current: ${employeeMeta})`
+                : `${label}（当前：${employeeMeta}）`
               : compact
                 ? label
-                : plugin.descriptionZh;
+                : desc;
           const compactAriaLabel =
             plugin.id === 'org' && pendingCount > 0
-              ? `${orgTooltip} · ${pendingCount} 项待确认`
+              ? isEn
+                ? `${orgTooltip} · ${pendingCount} pending`
+                : `${orgTooltip} · ${pendingCount} 项待确认`
               : orgTooltip;
           return (
             <button
@@ -121,7 +137,14 @@ export function LeftRail({
               aria-pressed={isActive}
               aria-label={compact ? compactAriaLabel : undefined}
               title={orgTooltip}
-              onClick={() => onSelectOverlay(isActive ? null : plugin.id)}
+              onClick={() => {
+                const targetOverlay = isActive ? null : plugin.id;
+                if (nav?.requestNavigation) {
+                  nav.requestNavigation(() => onSelectOverlay(targetOverlay));
+                } else {
+                  onSelectOverlay(targetOverlay);
+                }
+              }}
             >
               {pluginIcon(plugin.id)}
               <span className="nav-lbl ellipsis">{label}</span>
@@ -136,8 +159,12 @@ export function LeftRail({
                     compact
                       ? undefined
                       : highRiskPendingCount > 0
-                        ? `${pendingCount} 项待确认（含 ${highRiskPendingCount} 项高风险告警）`
-                        : `${pendingCount} 项待确认`
+                        ? lang === 'en'
+                          ? `${pendingCount} pending (${highRiskPendingCount} high risk)`
+                          : `${pendingCount} 项待确认（含 ${highRiskPendingCount} 项高风险告警）`
+                        : lang === 'en'
+                          ? `${pendingCount} pending`
+                          : `${pendingCount} 项待确认`
                   }
                 >
                   {pendingCount}
@@ -155,13 +182,21 @@ export function LeftRail({
             className="left-compact-tree-btn"
             aria-label={
               activeWorkspaceTitle
-                ? `展开项目目录（${activeWorkspaceTitle}）`
-                : '展开项目目录'
+                ? isEn
+                  ? `Expand project tree (${activeWorkspaceTitle})`
+                  : `展开项目目录（${activeWorkspaceTitle}）`
+                : isEn
+                  ? 'Expand project tree'
+                  : '展开项目目录'
             }
             title={
               activeWorkspaceTitle
-                ? `展开项目目录（${activeWorkspaceTitle}）`
-                : '展开项目目录'
+                ? isEn
+                  ? `Expand project tree (${activeWorkspaceTitle})`
+                  : `展开项目目录（${activeWorkspaceTitle}）`
+                : isEn
+                  ? 'Expand project tree'
+                  : '展开项目目录'
             }
             onClick={onExpandProjectTree ?? onToggleCompact}
           >
@@ -184,8 +219,12 @@ export function LeftRail({
                     className={`nav-badge num ${highRiskPendingCount > 0 ? 'is-high-risk' : ''}`}
                     title={
                       highRiskPendingCount > 0
-                        ? `${pendingCount} 项待审批/核实（含 ${highRiskPendingCount} 项高风险）`
-                        : `${pendingCount} 项待审批/核实`
+                        ? isEn
+                          ? `${pendingCount} pending (${highRiskPendingCount} high risk)`
+                          : `${pendingCount} 项待审批/核实（含 ${highRiskPendingCount} 项高风险）`
+                        : isEn
+                          ? `${pendingCount} pending approvals`
+                          : `${pendingCount} 项待审批/核实`
                     }
                   >
                     {pendingCount}
@@ -223,4 +262,4 @@ export function LeftRail({
       </div>
     </aside>
   );
-}
+});

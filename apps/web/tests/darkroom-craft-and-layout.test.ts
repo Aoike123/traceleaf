@@ -269,6 +269,6 @@ test('TitleBar workspace activity strictly scopes by activeWorkspaceId and keeps
   assert.equal(emptyScoped.crossWorkspaceTaskCount, 1);
 
   const popoversTsx = readSrc('shell/TitleBarPopovers.tsx');
-  assert.match(popoversTsx, /activeWorkspaceId:\s*wb\.activeWorkspaceId/);
+  assert.match(popoversTsx, /activeWorkspaceId:\s*(?:wb|session)\.activeWorkspaceId/);
   assert.doesNotMatch(popoversTsx, /if\s*\(\s*!activity\.hasContent\s*&&/);
 });

@@ -5,7 +5,13 @@
  * - In-Thread Browser Collaboration Session (`get_browser_session`, `navigate/takeover/resume/capture/approval`)
  * - Session Cleanup (`list_cleanup_candidates`, `execute_session_cleanup`) & Quota Cycle Drill (`get_quota_cycle_drill`)
  */
-import type { BrowserCaptureResult, MethodVersion, StudioId, UnifiedMethod } from '../../contracts/os.ts';
+import type {
+  BrowserCaptureResult,
+  MethodVersion,
+  RoleOverrideSpec,
+  StudioId,
+  UnifiedMethod,
+} from '../../contracts/os.ts';
 import { loadCodeWorkspacesSeed, loadShellTelemetrySeed, loadVideoWorkspacesSeed } from '../external-seeds.ts';
 import { getPreviewSession, invokeKernel } from './core.ts';
 
@@ -61,6 +67,8 @@ export interface UpsertUnifiedMethodRequest {
   summary?: string;
   steps_json: Array<Record<string, unknown>>;
   gates_json?: Array<Record<string, unknown>>;
+  role_overrides?: RoleOverrideSpec[] | Record<string, Partial<RoleOverrideSpec>>;
+  clear_role_overrides?: boolean;
 }
 
 export interface ProjectMethodBinding {
@@ -387,12 +395,30 @@ export function upsertUnifiedMethod(
     const scope = request.scope.trim();
     if (!title || !scope) throw new Error('做法名称或适用范围无效');
     const prev = previewMethodHistory(id);
+    const prevVersionObj =
+      prev?.versions.find((v) => v.version === prev.active_version)
+      ?? prev?.versions[prev.versions.length - 1];
     const nextVersion = (prev?.versions.reduce((max, v) => Math.max(max, v.version), prev.active_version) ?? 0) + 1;
+    let nextRoleOverrides: RoleOverrideSpec[] = [];
+    if (request.clear_role_overrides === true) {
+      nextRoleOverrides = [];
+    } else if (request.role_overrides !== undefined) {
+      if (Array.isArray(request.role_overrides)) {
+        nextRoleOverrides = request.role_overrides.map((entry) => ({ ...entry }));
+      } else if (request.role_overrides && typeof request.role_overrides === 'object') {
+        nextRoleOverrides = Object.entries(request.role_overrides).map(([roleId, entry]) => ({
+          ...entry,
+          role_id: entry.role_id ?? roleId,
+        }));
+      }
+    } else if (prevVersionObj?.role_overrides?.length) {
+      nextRoleOverrides = prevVersionObj.role_overrides.map((entry) => ({ ...entry }));
+    }
     const versionObj = {
       version: nextVersion,
       id, title, scope, summary: request.summary ?? '',
       steps: previewSteps(request.steps_json),
-      role_overrides: [],
+      role_overrides: nextRoleOverrides,
       gates: previewGates(request.gates_json ?? []),
     };
     const next: UnifiedMethod = {
