@@ -614,13 +614,5 @@ fn format_phase_error(failed_phase: &str, err: &AppError, comp_failures: Vec<Str
         format!("; compensation failed: {}", comp_failures.join("; "))
     };
     let detail = format!("phase `{failed_phase}` failed: {err}{comp_suffix}");
-    match err {
-        AppError::Database(_) => AppError::Database(detail),
-        AppError::InvalidArgument(_) => AppError::InvalidArgument(detail),
-        AppError::NotFound(_) => AppError::NotFound(detail),
-        AppError::Unauthorized(_) => AppError::Unauthorized(detail),
-        AppError::Studio(_) => AppError::Studio(detail),
-        AppError::Conflict(_) => AppError::Conflict(detail),
-        AppError::Runtime(_) => AppError::Runtime(detail),
-    }
+    err.with_detail(detail)
 }
