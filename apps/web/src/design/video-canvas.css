@@ -731,6 +731,8 @@
   left: 0;
   top: 0;
   transform-origin: 0 0;
+}
+.vw-cam.is-camera-moving {
   will-change: transform;
 }
 
@@ -766,6 +768,7 @@
   cursor: pointer;
   z-index: 5;
   transform-origin: 0 100%;
+  scale: max(1, var(--inv-zoom, 1));
 }
 
 .vw-glabel:hover {
@@ -1255,8 +1258,7 @@
 .vw-actbar {
   position: absolute;
   z-index: var(--vw-z-floating-window);
-  transform: translate(-50%, -100%) scale(1);
-  transform-origin: bottom center;
+  width: max-content;
   max-width: calc(100% - 16px);
   display: flex;
   flex-wrap: wrap;
@@ -1269,9 +1271,17 @@
   background: var(--vw-card);
   box-shadow: var(--vw-shadow-sm);
   opacity: 1;
-  transition:
-    opacity var(--vw-dur-fast) var(--vw-ease),
-    transform var(--vw-dur-fast) var(--vw-ease);
+  transition: opacity var(--vw-dur-fast) var(--vw-ease);
+}
+.vw-actbar[data-docked] {
+  position: static;
+  flex: none;
+  margin: 4px auto 6px;
+}
+@media (min-width: 769px) {
+  .vw-figstage:has(.vw-cam.is-camera-moving) + .vw-actbar {
+    visibility: hidden;
+  }
 }
 .vw-actbar button {
   min-width: 24px;
@@ -1280,7 +1290,6 @@
 @starting-style {
   .vw-actbar {
     opacity: 0;
-    transform: translate(-50%, calc(-100% + 4px)) scale(0.985);
   }
 }
 
@@ -1359,9 +1368,6 @@
   }
   .vw-context-menu {
     transform: none;
-  }
-  .vw-actbar {
-    transform: translate(-50%, -100%);
   }
   .vw-toast {
     transform: translateX(-50%);

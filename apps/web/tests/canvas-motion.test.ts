@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   clampZoom,
+  cameraPresentation,
+  createCameraMotion,
   computeEdgeAutoPan,
   computeFitViewport,
   computeNodeSnap,
@@ -12,6 +14,22 @@ import {
   MARQUEE_THRESHOLD_PX,
   SNAP_SCREEN_PX,
 } from '../src/studios/video/canvas/useCanvasGestures.ts';
+
+test('camera releases its composited layer 120ms after the last zoom frame', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const vp = { x: 14.6, y: -8.2, k: 1.75 };
+  let camera = cameraPresentation(vp, false);
+  const motion = createCameraMotion(moving => { camera = cameraPresentation(vp, moving); });
+  motion.begin();
+  assert.equal(camera.transform, 'translate3d(14.6px, -8.2px, 0) scale(1.75)');
+  motion.settle();
+  t.mock.timers.tick(100);
+  motion.settle();
+  t.mock.timers.tick(119);
+  assert.equal(camera.className, 'vw-cam is-camera-moving');
+  t.mock.timers.tick(1);
+  assert.deepEqual(camera, { className: 'vw-cam', transform: 'translate(15px, -8px) scale(1.75)' });
+});
 
 test('FEEL_SPEC canvas motion constants stay locked to frozen thresholds', () => {
   assert.equal(MARQUEE_THRESHOLD_PX, 3);

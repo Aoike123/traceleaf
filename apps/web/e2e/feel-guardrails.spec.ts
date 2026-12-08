@@ -175,15 +175,19 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
     await trackTrigger.click();
     const composerPopover = page.locator('.composer-popover[aria-label="主控引擎与模型"]');
     await expect(composerPopover).toBeVisible();
-    const compOrigin = await composerPopover.evaluate((el) => getComputedStyle(el).transformOrigin);
-    const compBox = await composerPopover.boundingBox();
+    // transform-origin is in layout pixels, even mid-way through the opening scale animation.
+    const { origin: compOrigin, width, height } = await composerPopover.evaluate((el: HTMLElement) => ({
+      origin: getComputedStyle(el).transformOrigin,
+      width: el.offsetWidth,
+      height: el.offsetHeight,
+    }));
     const [cxStr, cyStr] = compOrigin.split(' ');
     if (!isMobile) {
       expect(parseFloat(cxStr)).toBeLessThanOrEqual(1);
     } else {
-      expect(parseFloat(cxStr)).toBeLessThanOrEqual(Math.ceil((compBox?.width ?? 320) + 2));
+      expect(parseFloat(cxStr)).toBeLessThanOrEqual(width + 2);
     }
-    expect(parseFloat(cyStr)).toBeGreaterThan((compBox?.height ?? 0) * 0.8);
+    expect(parseFloat(cyStr)).toBeGreaterThan(height * 0.8);
     await page.keyboard.press('Escape');
     await expect(composerPopover).toHaveCount(0);
     await expect(trackTrigger).toBeFocused();

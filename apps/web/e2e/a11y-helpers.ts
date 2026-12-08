@@ -79,7 +79,10 @@ export async function assertSpaceA11yAndGeometry(
     return true;
   });
 
+  // This shell is single-frame. Run axe in its existing WebView2 target so
+  // report generation cannot open an about:blank window.
   const results = await new AxeBuilder({ page })
+    .setLegacyMode()
     .withTags(WCAG22_AA_TAGS)
     .analyze();
 

@@ -308,6 +308,55 @@ export function InfiniteCanvas({
     : null;
 
   const invZoom = 1 / Math.max(0.25, vp.k);
+  const actionBarRef = useRef<HTMLDivElement>(null);
+  const showActionBar = singleSelectedNode && !collapsedGroupHiddenIds.has(singleSelectedNode.id)
+    && !suppressActionBar && gestures.activeGesture !== 'move' && gestures.activeGesture !== 'resize';
+  useLayoutEffect(() => {
+    const bar = actionBarRef.current;
+    const stage = stageRef.current;
+    const wrap = stage?.parentElement;
+    if (!bar || !stage || !wrap || !singleSelectedNode || gestures.isCameraMoving) return;
+    const place = () => {
+      if (window.matchMedia('(max-width: 768px)').matches) return; // CSS reserves a row.
+      const gap = 8;
+      const rect = stage.getBoundingClientRect();
+      const width = bar.offsetWidth;
+      const height = bar.offsetHeight;
+      const center = vp.x + (singleSelectedNode.x + singleSelectedNode.w / 2) * vp.k;
+      const left = Math.max(gap, Math.min(rect.width - width - gap, center - width / 2));
+      const bounds = Array.from(wrap.querySelectorAll('.vw-node-outer-title, .vw-glabel, .vw-canvas-hud-bottom, .vw-edge-legend'))
+        .map(label => label.getBoundingClientRect())
+        .filter(label => label.height && label.right > rect.left + left - gap
+          && label.left < rect.left + left + width + gap);
+      const availableHeight = wrap.clientHeight;
+      const preferred = Math.min(availableHeight - height - gap,
+        vp.y + singleSelectedNode.y * vp.k - height - gap);
+      const candidates = [
+        preferred,
+        ...bounds.map(label => label.top - rect.top - height - gap).sort((a, b) => b - a).filter(y => y < preferred),
+        Math.max(gap, vp.y + (singleSelectedNode.y + singleSelectedNode.h) * vp.k + gap),
+        gap,
+        ...bounds.map(label => label.bottom - rect.top + gap).sort((a, b) => a - b),
+      ];
+      const top = candidates.find(y => y >= gap && y + height <= availableHeight - gap
+        && bounds.every(label => y + height <= label.top - rect.top - gap || y >= label.bottom - rect.top + gap));
+      // If every vertical slot is occupied, reserve a row outside the stage.
+      bar.toggleAttribute('data-docked', top === undefined);
+      bar.style.left = `${left}px`;
+      bar.style.top = `${top ?? 0}px`;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(stage);
+    observer.observe(bar);
+    for (const label of stage.querySelectorAll('.vw-node-outer-title, .vw-glabel')) observer.observe(label);
+    const groupEdits = new MutationObserver(place);
+    for (const head of stage.querySelectorAll('.vw-groupframe-head')) groupEdits.observe(head, { childList: true });
+    return () => {
+      observer.disconnect();
+      groupEdits.disconnect();
+    };
+  }, [showActionBar, singleSelectedNode, doc.groups, doc.nodes, vp, gestures.isCameraMoving]);
 
   return (
     <div className="vw-canvas-wrap">
@@ -350,9 +399,9 @@ export function InfiniteCanvas({
 
       <div
         ref={camRef}
-        className="vw-cam"
+        className={gestures.camera.className}
         style={{
-          transform: `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.k})`,
+          transform: gestures.camera.transform,
           '--k': vp.k,
           '--inv-zoom': invZoom,
         } as CSSProperties}
@@ -510,25 +559,10 @@ export function InfiniteCanvas({
       {toast && !linkSourceNode && <div className="vw-toast">{toast}</div>}
       </div>
 
-      {singleSelectedNode && !suppressActionBar && gestures.activeGesture !== 'move' && gestures.activeGesture !== 'resize' && (
+      {showActionBar && (
         <div
+          ref={actionBarRef}
           className="vw-actbar"
-          style={{
-            left: Math.max(
-              92,
-              Math.min(
-                (stageRef.current?.clientWidth ?? 960) - 92,
-                vp.x + (singleSelectedNode.x + singleSelectedNode.w / 2) * vp.k,
-              ),
-            ),
-            top: Math.max(
-              44,
-              Math.min(
-                (stageRef.current?.clientHeight ?? 600) - 16,
-                vp.y + singleSelectedNode.y * vp.k - 10,
-              ),
-            ),
-          }}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <button

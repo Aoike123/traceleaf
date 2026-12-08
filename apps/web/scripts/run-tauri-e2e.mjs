@@ -55,6 +55,7 @@ function runCommand(command, args, options = {}) {
       cwd: options.cwd ?? REPO_ROOT,
       env: { ...process.env, ...(options.env ?? {}) },
       stdio: 'inherit',
+      windowsHide: true,
     },
   );
   if (result.error) throw result.error;
@@ -68,6 +69,7 @@ function runGit(args, cwd) {
     cwd,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     encoding: 'utf8',
+    windowsHide: true,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
@@ -296,8 +298,20 @@ async function seedKernelThroughCdp(cdpUrl, workspaceRoots, state) {
     await page.waitForFunction(
       () => Boolean(window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke),
       undefined,
-      { timeout: INVOKE_READY_TIMEOUT_MS },
+      { timeout: INVOKE_READY_TIMEOUT_MS, polling: 100 },
     );
+    const geometry = await page.evaluate(async () => {
+      const visible = await window.__TAURI_INTERNALS__.invoke('plugin:window|is_visible', { label: 'main' });
+      if (visible) throw new Error('E2E main window must remain hidden');
+      const rect = document.documentElement.getBoundingClientRect();
+      return `native window hidden, document=${document.visibilityState}, viewport=${rect.width}x${rect.height}`;
+    });
+    await page.waitForFunction(
+      () => new Promise(resolve => requestAnimationFrame(() => resolve(true))),
+      undefined,
+      { timeout: 5000 },
+    ).catch(error => { throw new Error(`WebView2 rAF probe failed (${geometry}): ${error.message}`); });
+    log(`WebView2 rAF ready (${geometry})`);
 
     const seeded = await page.evaluate(async ({ codeRoot, videoRoot }) => {
       const internals = window.__TAURI_INTERNALS__;
@@ -478,6 +492,7 @@ function startDesktop({ exePath, port, tempRoot, dataDir, wv2Dir }) {
   const env = {
     ...process.env,
     MERIDIAN_DATA_DIR: dataDir,
+    MERIDIAN_E2E_OFFSCREEN: '1',
     WEBVIEW2_USER_DATA_FOLDER: wv2Dir,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
     RUST_BACKTRACE: '1',
@@ -487,7 +502,7 @@ function startDesktop({ exePath, port, tempRoot, dataDir, wv2Dir }) {
     env,
     stdio: ['ignore', logFd, logFd],
     detached: !IS_WINDOWS,
-    windowsHide: false,
+    windowsHide: true,
   });
   const state = {
     child,
@@ -509,7 +524,11 @@ function startDesktop({ exePath, port, tempRoot, dataDir, wv2Dir }) {
 function killDesktop(state) {
   if (!state?.child?.pid || state.desktopExit) return;
   if (IS_WINDOWS) {
-    spawnSync('taskkill', ['/F', '/T', '/PID', String(state.child.pid)], { stdio: 'ignore' });
+    const result = spawnSync('taskkill', ['/F', '/T', '/PID', String(state.child.pid)], {
+      stdio: 'ignore', windowsHide: true,
+    });
+    // Restricted Windows sessions can deny taskkill's process-tree lookup.
+    if (result.status !== 0) state.child.kill();
     return;
   }
   try {
@@ -527,6 +546,7 @@ function removeTempRoot(tempRoot) {
   if (!tempRoot) return;
   try {
     fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 });
+    log('cleaned isolated temp dir (zero repository pollution).');
   } catch (error) {
     console.warn(
       `[tauri-e2e] warning: could not fully remove temp dir ${tempRoot}: ${
@@ -593,6 +613,7 @@ function runPlaywright({ project, manifestPath, envOverrides }) {
       [playwrightCli, 'test', '--config=playwright.config.ts', `--project=${project}`],
       {
         cwd: WEB_ROOT,
+        windowsHide: true,
         stdio: 'inherit',
         env: {
           ...process.env,
@@ -759,7 +780,6 @@ function cleanup() {
   if (cleanupState.tempRoot) {
     removeTempRoot(cleanupState.tempRoot);
     cleanupState.tempRoot = null;
-    log('cleaned isolated temp dir (zero repository pollution).');
   }
 }
 

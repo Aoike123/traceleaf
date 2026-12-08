@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type DragEvent,
@@ -837,6 +838,31 @@ export function computeNodeDragPreview(params: {
   return { dx: roundedDx, dy: roundedDy, vGuides, hGuides, positions };
 }
 
+export function cameraPresentation(vp: VideoCanvasViewport, isCameraMoving: boolean) {
+  return {
+    className: isCameraMoving ? 'vw-cam is-camera-moving' : 'vw-cam',
+    transform: isCameraMoving
+      ? `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.k})`
+      : `translate(${Math.round(vp.x)}px, ${Math.round(vp.y)}px) scale(${vp.k})`,
+  };
+}
+
+export function createCameraMotion(setMoving: (moving: boolean) => void) {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const begin = () => {
+    clearTimeout(timeout);
+    setMoving(true);
+  };
+  return {
+    begin,
+    settle() {
+      begin();
+      timeout = setTimeout(() => setMoving(false), 120);
+    },
+    dispose() { clearTimeout(timeout); },
+  };
+}
+
 export interface UseCanvasGesturesParams {
   stageRef: RefObject<HTMLDivElement | null>;
   camRef?: RefObject<HTMLDivElement | null>;
@@ -889,6 +915,8 @@ export function useCanvasGestures({
   const [draftLink, setDraftLink] = useState<DraftLinkLine | null>(null);
 
   const vp = doc.viewport;
+  const [isCameraMoving, setCameraMoving] = useState(false);
+  const motion = useMemo(() => createCameraMotion(setCameraMoving), []);
   const latestVpRef = useRef<VideoCanvasViewport>(vp);
   const pendingVpRef = useRef<VideoCanvasViewport | null>(null);
   const vpRafRef = useRef<number | null>(null);
@@ -896,16 +924,29 @@ export function useCanvasGestures({
   const activeGestureCleanupRef = useRef<(() => void) | null>(null);
 
   // Sync latestVpRef when external document loads or resets outside an active rAF batch
-  if (pendingVpRef.current === null && fitRafRef.current === null) {
+  if (pendingVpRef.current === null && fitRafRef.current === null && activeGesture !== 'pan') {
     latestVpRef.current = vp;
   }
+
+  const applyCameraFrame = useCallback((next: VideoCanvasViewport) => {
+    const cam = camRef?.current;
+    if (cam) cam.style.transform = cameraPresentation(next, true).transform;
+    latestVpRef.current = next;
+  }, [camRef]);
+
+  const previewCamera = useCallback((next: VideoCanvasViewport) => {
+    applyCameraFrame(next);
+    if (!camRef?.current) onViewportChange(next);
+  }, [applyCameraFrame, camRef, onViewportChange]);
 
   const cancelFitAnimation = useCallback(() => {
     if (fitRafRef.current !== null) {
       cancelAnimationFrame(fitRafRef.current);
       fitRafRef.current = null;
+      onViewportChange(latestVpRef.current);
+      motion.settle();
     }
-  }, []);
+  }, [motion, onViewportChange]);
 
   const scheduleViewportUpdate = useCallback(
     (nextVp: VideoCanvasViewport) => {
@@ -916,10 +957,13 @@ export function useCanvasGestures({
         vpRafRef.current = null;
         const queued = pendingVpRef.current;
         pendingVpRef.current = null;
-        if (queued) onViewportChange(queued);
+        if (queued) {
+          motion.settle();
+          onViewportChange(queued);
+        }
       });
     },
-    [onViewportChange],
+    [motion, onViewportChange],
   );
 
   const commitViewportImmediate = useCallback(
@@ -929,10 +973,12 @@ export function useCanvasGestures({
         vpRafRef.current = null;
       }
       pendingVpRef.current = null;
-      latestVpRef.current = nextVp;
+      // A cancelled preview can return to the last React-rendered transform.
+      applyCameraFrame(nextVp);
+      motion.settle();
       onViewportChange(nextVp);
     },
-    [onViewportChange],
+    [applyCameraFrame, motion, onViewportChange],
   );
 
   useEffect(() => {
@@ -940,8 +986,9 @@ export function useCanvasGestures({
       if (vpRafRef.current !== null) cancelAnimationFrame(vpRafRef.current);
       if (fitRafRef.current !== null) cancelAnimationFrame(fitRafRef.current);
       activeGestureCleanupRef.current?.();
+      motion.dispose();
     };
-  }, []);
+  }, [motion]);
 
   const cancelActiveGesture = useCallback(() => {
     activeGestureCleanupRef.current?.();
@@ -1082,6 +1129,7 @@ export function useCanvasGestures({
       return;
     }
     const start = { ...latestVpRef.current };
+    motion.begin();
     const startTime = performance.now();
     const step = (now: number) => {
       const elapsed = now - startTime;
@@ -1092,12 +1140,7 @@ export function useCanvasGestures({
         y: start.y + (target.y - start.y) * eased,
         k: start.k + (target.k - start.k) * eased,
       };
-      latestVpRef.current = next;
-      if (camRef?.current) {
-        camRef.current.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${next.k})`;
-      } else {
-        onViewportChange(next);
-      }
+      previewCamera(next);
       if (u < 1) {
         fitRafRef.current = requestAnimationFrame(step);
       } else {
@@ -1106,7 +1149,7 @@ export function useCanvasGestures({
       }
     };
     fitRafRef.current = requestAnimationFrame(step);
-  }, [camRef, cancelFitAnimation, commitViewportImmediate, doc.nodes, onViewportChange, stageRef]);
+  }, [cancelFitAnimation, commitViewportImmediate, doc.nodes, motion, previewCamera, stageRef]);
 
   const handleStagePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     cancelFitAnimation();
@@ -1118,6 +1161,7 @@ export function useCanvasGestures({
       e.preventDefault();
       activeGestureCleanupRef.current?.();
       setActiveGesture('pan');
+      motion.begin();
       const startX = e.clientX;
       const startY = e.clientY;
       const origX = latestVpRef.current.x;
@@ -1126,15 +1170,6 @@ export function useCanvasGestures({
       let panRafId: number | null = null;
       let pendingPanVp: VideoCanvasViewport | null = null;
       let panCancelled = false;
-
-      const applyPanFrame = (nextVp: VideoCanvasViewport) => {
-        latestVpRef.current = nextVp;
-        if (camRef?.current) {
-          camRef.current.style.transform = `translate3d(${nextVp.x}px, ${nextVp.y}px, 0) scale(${nextVp.k})`;
-        } else {
-          onViewportChange(nextVp);
-        }
-      };
 
       const onMove = (ev: globalThis.PointerEvent) => {
         if (panCancelled || ev.pointerId !== pointerId) return;
@@ -1149,7 +1184,7 @@ export function useCanvasGestures({
             if (!panCancelled && pendingPanVp) {
               const queued = pendingPanVp;
               pendingPanVp = null;
-              applyPanFrame(queued);
+              previewCamera(queued);
             }
           });
         }
@@ -1165,14 +1200,9 @@ export function useCanvasGestures({
         window.removeEventListener('blur', onCancel);
         if (restoreOrig) {
           const origVp = { k: origK, x: origX, y: origY };
-          applyPanFrame(origVp);
           commitViewportImmediate(origVp);
         } else {
-          if (pendingPanVp) {
-            applyPanFrame(pendingPanVp);
-            pendingPanVp = null;
-          }
-          commitViewportImmediate(latestVpRef.current);
+          commitViewportImmediate(pendingPanVp ?? latestVpRef.current);
         }
         setActiveGesture(null);
         if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
@@ -1616,6 +1646,8 @@ export function useCanvasGestures({
   };
 
   return {
+    camera: cameraPresentation(isCameraMoving ? latestVpRef.current : vp, isCameraMoving),
+    isCameraMoving,
     spaceDown,
     activeTool,
     activeGesture,

@@ -359,8 +359,44 @@ pub fn try_run() -> tauri::Result<()> {
 /// Returns [`tauri::Error`] if Tauri context initialization or application setup fails.
 pub fn try_run_with_options(options: os_app::AppOptions) -> tauri::Result<()> {
     let options = std::sync::Mutex::new(Some(options));
+    let e2e_offscreen = std::env::var("MERIDIAN_E2E_OFFSCREEN").as_deref() == Ok("1");
+    let mut context = tauri::generate_context!();
+    if e2e_offscreen
+        && let Some(main) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|w| w.label == "main")
+    {
+        main.focus = false;
+        main.focusable = false;
+        main.skip_taskbar = true;
+    }
+    let shown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let show_once = move |window: tauri::Window| {
+        if !shown.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let _ = window.show();
+        }
+    };
+    let show_on_load = show_once.clone();
     let app = tauri::Builder::default()
+        .on_page_load(move |webview, payload| {
+            if !e2e_offscreen
+                && webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+            {
+                show_on_load(webview.window());
+            }
+        })
         .setup(move |app| {
+            let window = app
+                .get_webview_window("main")
+                .ok_or("missing main window")?;
+            window.set_background_color(Some(tauri::window::Color(0x0b, 0x0c, 0x0e, 0xff)))?;
+            if e2e_offscreen {
+                window.set_skip_taskbar(true)?;
+            }
             let options = options
                 .lock()
                 .ok()
@@ -374,7 +410,13 @@ pub fn try_run_with_options(options: os_app::AppOptions) -> tauri::Result<()> {
             app.manage(app_state);
             forward_events(app.handle(), &app.state::<AppState>(), &forwarders, stop_rx);
             app.manage(forwarders);
-            setup_tray(app)?;
+            if !e2e_offscreen {
+                setup_tray(app)?;
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    show_once(window.as_ref().window());
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -448,7 +490,7 @@ pub fn try_run_with_options(options: os_app::AppOptions) -> tauri::Result<()> {
             commands::link_method_combo_hub,
             commands::switch_thread_combo_hub,
         ])
-        .build(tauri::generate_context!())?;
+        .build(context)?;
 
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {

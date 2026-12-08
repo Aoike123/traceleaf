@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { Page } from '@playwright/test';
 import { expect, test } from './tauri-fixture';
 import {
   assertMin24HitTarget,
@@ -14,6 +15,22 @@ function videoWorkspacePath(relativePath: string): string {
     throw new Error('MERIDIAN_E2E_VIDEO_WS is required for the real video-demo fixture');
   }
   return path.join(root, ...relativePath.split('/'));
+}
+
+async function assertActionBarClearance(page: Page) {
+  const bar = page.locator('.vw-actbar');
+  await expect(bar).toBeVisible();
+  const collisions = await bar.evaluate(el => {
+    const barRect = el.getBoundingClientRect();
+    const stage = document.querySelector('.vw-figstage')!.getBoundingClientRect();
+    return Array.from(document.querySelectorAll('.vw-node-outer-title, .vw-glabel'))
+      .filter(label => {
+        const rect = label.getBoundingClientRect();
+        return Math.max(rect.left, stage.left, barRect.left) < Math.min(rect.right, stage.right, barRect.right)
+          && Math.max(rect.top, stage.top, barRect.top) < Math.min(rect.bottom, stage.bottom, barRect.bottom);
+      }).map(label => label.textContent);
+  });
+  expect(collisions).toEqual([]);
 }
 
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
@@ -84,6 +101,10 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
     await assertMin24HitTarget(docNode.locator('.vw-handle.is-e'), '0.25x-vw-handle-e');
     await assertMin24HitTarget(docNode.locator('.vw-handle.is-se'), '0.25x-vw-handle-se');
     await assertMin24HitTarget(page.locator('.vw-actbar button').first(), '0.25x-vw-actbar-btn');
+    const groupHeaderSize = await glabel.boundingBox();
+    expect(groupHeaderSize?.width ?? 0).toBeGreaterThanOrEqual(24);
+    expect(groupHeaderSize?.height ?? 0).toBeGreaterThanOrEqual(24);
+    await assertActionBarClearance(page);
     await assertMin24HitTarget(page.locator('.vw-pin').first(), '0.25x-vw-pin');
     await assertMin24HitTarget(page.locator('.vw-stale-badge').first(), '0.25x-vw-stale-badge');
 
@@ -100,6 +121,10 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
 
     await page.locator('.vw-canvas-hud-bottom button', { hasText: '25%' }).click();
     await expect(page.locator('.vw-canvas-hud-bottom button', { hasText: '100%' })).toBeVisible();
+    await page.getByRole('button', { name: '放大画布' }).click();
+    await expect.poll(() => page.locator('.vw-cam').evaluate(el => (el as HTMLElement).style.transform))
+      .toMatch(/^translate\(.*\) scale\(1\.15\)$/);
+    await assertActionBarClearance(page);
     await page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' }).click();
     await page.waitForTimeout(260);
     await page.keyboard.press('Escape');
