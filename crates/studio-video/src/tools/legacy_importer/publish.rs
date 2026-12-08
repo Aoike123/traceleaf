@@ -13,7 +13,7 @@ use crate::tools::{
         resolve_canonical_path, same,
     },
     scanner::{extension, legacy_home},
-    storage::{atomic_write, millis, with_target_lock},
+    storage::{atomic_write, ensure_dir, millis, with_target_lock},
     string_arg,
 };
 use serde_json::{Value, json};
@@ -202,6 +202,47 @@ pub fn import_legacy_item(
     let dedupe = opt_bool(args, &["dedupe_by_hash", "dedupeByHash"])?.unwrap_or(true);
     let item = select(scan_legacy_library(Some(&home), false)?, args)?;
     let manifest_path = guard.target.join("import-manifest.json");
+    let mut result = json!({"imported":true,"skippedDuplicate":false,"sha256":item.sha256,"targetDir":guard.target,
+        "manifestPath":manifest_path,"strippedMetadataKeys":item.stripped_metadata_keys,"item":item});
+    let slug: String = clean_slug(&item.id).chars().take(64).collect();
+    let name = format!(
+        "{}-{}",
+        if slug.is_empty() { "item" } else { &slug },
+        &item.sha256[..12]
+    );
+    let (kind, dest, mut document, payload) = match item.details {
+        LegacyDetails::Method { sop_method, .. } => (
+            "method",
+            guard.target.join("methods").join(format!("{name}.json")),
+            sop_method,
+            None,
+        ),
+        LegacyDetails::Asset { manifest_entry, .. } => {
+            let dir = format!("assets/{name}");
+            let dest = guard.target.join(&dir).join("manifest.json");
+            let source = manifest_entry["payload_rel_path"]
+                .as_str()
+                .unwrap_or(&item.rel_path);
+            let payload = (!text_file(source)).then(|| {
+                let ext = extension(source);
+                let rel = format!("{dir}/payload{}", if ext.is_empty() { ".bin" } else { ext });
+                (source.to_owned(), rel)
+            });
+            ("asset", dest, manifest_entry, payload)
+        }
+    };
+
+    if lstat(&guard.target)?.is_none() {
+        // A first import must validate every destination before creating the target.
+        guard.file(&manifest_path)?;
+        guard.file(&dest)?;
+        if let Some((source, rel)) = &payload {
+            checked_source(&guard.legacy, source)?;
+            guard.file(&guard.target.join(rel))?;
+        }
+    }
+    // The manifest lock key depends on the physical identity of its parent.
+    ensure_dir(&guard.target, &|p| guard.check(p))?;
     with_target_lock(&manifest_path, || {
         guard.file(&manifest_path)?;
         let mut manifest = match lstat(&manifest_path)? {
@@ -218,8 +259,6 @@ pub fn import_legacy_item(
                 json!({"version":1,"items":records.unwrap_or_else(|| json!({}))})
             }
         };
-        let mut result = json!({"imported":true,"skippedDuplicate":false,"sha256":item.sha256,"targetDir":guard.target,
-            "manifestPath":manifest_path,"strippedMetadataKeys":item.stripped_metadata_keys,"item":item});
         if dedupe && let Some(existing) = manifest["items"].get(&item.sha256) {
             let path = Path::new(string_arg(existing, "targetPath")?);
             guard.file(path)?;
@@ -231,47 +270,24 @@ pub fn import_legacy_item(
                 return Ok(result);
             }
         }
-        let slug = clean_slug(&item.id);
-        let slug: String = slug.chars().take(64).collect();
-        let name = format!(
-            "{}-{}",
-            if slug.is_empty() { "item" } else { &slug },
-            &item.sha256[..12]
-        );
-        let (kind, dest) = match &item.details {
-            LegacyDetails::Method { sop_method, .. } => {
-                let dest = guard.target.join("methods").join(format!("{name}.json"));
-                guard.write_json(&dest, sop_method)?;
-                ("method", dest)
-            }
-            LegacyDetails::Asset { manifest_entry, .. } => {
-                let dir = format!("assets/{name}");
-                let dest = guard.target.join(&dir).join("manifest.json");
-                guard.file(&dest)?;
-                let mut entry = manifest_entry.clone();
-                let source = entry["payload_rel_path"].as_str().unwrap_or(&item.rel_path);
-                if !text_file(source) {
-                    let ext = extension(source);
-                    let rel = format!("{dir}/payload{}", if ext.is_empty() { ".bin" } else { ext });
-                    let payload = guard.target.join(&rel);
-                    guard.publish(&payload, |out| {
-                        let path = checked_source(&guard.legacy, source)?;
-                        let file = open_regular(&path)?;
-                        guard.file(&payload)?;
-                        let (sha, len) = copy_digest(file, out)?;
-                        if sha != item.sha256 || len != item.size_bytes {
-                            return Err(ToolError::Conflict(
-                                "legacy payload changed since scan".into(),
-                            ));
-                        }
-                        Ok(())
-                    })?;
-                    entry["payload_rel_path"] = json!(rel);
+        if let Some((source, rel)) = payload {
+            guard.file(&dest)?;
+            let payload = guard.target.join(&rel);
+            guard.publish(&payload, |out| {
+                let path = checked_source(&guard.legacy, &source)?;
+                let file = open_regular(&path)?;
+                guard.file(&payload)?;
+                let (sha, len) = copy_digest(file, out)?;
+                if sha != item.sha256 || len != item.size_bytes {
+                    return Err(ToolError::Conflict(
+                        "legacy payload changed since scan".into(),
+                    ));
                 }
-                guard.write_json(&dest, &entry)?;
-                ("asset", dest)
-            }
-        };
+                Ok(())
+            })?;
+            document["payload_rel_path"] = json!(rel);
+        }
+        guard.write_json(&dest, &document)?;
         manifest["items"][&item.sha256] = json!({"sha256":item.sha256,"kind":kind,"id":item.id,"sourceRelPath":item.rel_path,
             "targetPath":dest,"importedAtMs":millis(SystemTime::now())});
         guard.write_json(&manifest_path, &manifest)?;

@@ -157,6 +157,50 @@ fn import_checks_every_root_alias_and_every_registered_project() {
 }
 
 #[test]
+fn concurrent_first_imports_use_the_existing_manifest_parent_for_locking() {
+    use os_core::locks::{acquire_file_lock, default_locks_dir, lock_path_for_target};
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let t = Tree::new();
+    let home = legacy_fixture(&t);
+    let data = t.dir("data");
+    let ctx = t.ctx();
+    let target = data.join("imports");
+    assert!(!target.exists());
+    let manifest = target.join("import-manifest.json");
+    // Neither importer should need the key derived from data while imports is absent.
+    let fallback = lock_path_for_target(&default_locks_dir(), &manifest).unwrap();
+    let lock = acquire_file_lock(&fallback).unwrap();
+    let start = Barrier::new(2);
+    let (done, completions) = mpsc::channel();
+    let import = |id| {
+        start.wait();
+        let result = import_legacy_item(
+            &data,
+            &[],
+            &ctx,
+            &json!({"legacy_root_dir":home,"item_id":id}),
+        );
+        done.send(()).unwrap();
+        result.unwrap()
+    };
+    let results = std::thread::scope(|scope| {
+        let asset = scope.spawn(|| import("title-card"));
+        let method = scope.spawn(|| import("tech-sop"));
+        let completed = (0..2).try_for_each(|_| completions.recv_timeout(Duration::from_secs(30)));
+        drop(lock); // Let blocked workers exit even if they used the fallback key.
+        completed.expect("first imports waited for the missing-parent lock");
+        [asset.join().unwrap(), method.join().unwrap()]
+    });
+    let manifest: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    for result in results {
+        let record = &manifest["items"][result["sha256"].as_str().unwrap()];
+        assert_eq!(record["targetPath"], result["targetPath"]);
+    }
+}
+
+#[test]
 fn import_rechecks_manifest_duplicate_destinations_and_preserves_other_records() {
     let t = Tree::new();
     let home = legacy_fixture(&t);
@@ -217,10 +261,17 @@ fn import_checks_descendants_before_creating_manifest_or_copying_assets() {
     let home = legacy_fixture(&t);
     let data = t.dir("data");
     let ctx = t.ctx();
-    let args = json!({"legacy_root_dir":home,"item_id":"record_01"});
-    for protected in ["imports/assets", "imports/import-manifest.json"] {
+    let hash = sha256_hex([1, 2, 3, 4]);
+    let payload = format!("imports/assets/record_01-{}/payload.bin", &hash[..12]);
+    for (id, protected) in [
+        ("record_01", "imports/assets"),
+        ("record_01", "imports/import-manifest.json"),
+        ("record_01", payload.as_str()),
+        ("tech-sop", "imports/methods"),
+    ] {
         // The import base is allowed, but one of its future children is a separate registered project.
         let roots = [data.join(protected)];
+        let args = json!({"legacy_root_dir":home,"item_id":id});
         assert!(import_legacy_item(&data, &roots, &ctx, &args).is_err());
         assert!(!data.join("imports").exists());
     }
