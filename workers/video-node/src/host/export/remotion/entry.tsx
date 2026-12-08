@@ -14,9 +14,9 @@ import {
 import type {
   Composition as Document,
   CompositionLayer,
-} from '../../../../nodes/composition/shared/document.ts';
-import { compositionFrames } from '../../../../nodes/composition/shared/clock.ts';
-import { evaluateLayerTransition } from '../../../../nodes/composition/shared/transitions.ts';
+} from '../../../remotion/document.ts';
+import { compositionFrames } from '../../../remotion/clock.ts';
+import { evaluateLayerTransition } from '../../../remotion/transitions.ts';
 import { documentCompositionId } from '../../../protocol.ts';
 
 type Props = { composition: Document; assets?: Record<string, string> };

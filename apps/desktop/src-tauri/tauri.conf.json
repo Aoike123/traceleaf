@@ -36,7 +36,6 @@
     "resources": {
       "../../../workers/video-node/package.json": "workers/video-node/package.json",
       "../../../workers/video-node/src/": "workers/video-node/src/",
-      "../../../workers/video-node/nodes/": "workers/video-node/nodes/",
       "../../../workers/video-node/bundle/": "workers/video-node/"
     },
     "icon": [

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseComposition } from '../nodes/composition/shared/document.ts';
+import { parseComposition } from '../src/remotion/document.ts';
 import {
   assertPathWithinRoot,
   openVerifiedRegularFile,

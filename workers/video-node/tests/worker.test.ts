@@ -6,7 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseComposition } from '../nodes/composition/shared/document.ts';
+import { parseComposition } from '../src/remotion/document.ts';
+import { compositionFrames } from '../src/remotion/clock.ts';
+import { validateLayerTransition } from '../src/remotion/transitions.ts';
 import {
   assertPathWithinRoot,
   openVerifiedRegularFile,
@@ -82,15 +84,12 @@ const compositionDocument = {
   ],
 };
 
-test('Exit Gate #1: zero @deepseek-ai/* or cordis references in slim video-node (src, nodes)', () => {
+test('Exit Gate #1: zero @deepseek-ai/* or cordis references in slim video-node (src)', () => {
   const pkgRaw = fs.readFileSync(path.join(WORKER_ROOT, 'package.json'), 'utf8');
   assert.equal(pkgRaw.includes('@deepseek-ai/'), false);
   assert.equal(pkgRaw.includes('cordis'), false);
 
-  const tsFiles = [
-    ...collectTsFiles(path.join(WORKER_ROOT, 'src')),
-    ...collectTsFiles(path.join(WORKER_ROOT, 'nodes')),
-  ];
+  const tsFiles = collectTsFiles(path.join(WORKER_ROOT, 'src'));
   assert.ok(tsFiles.length >= 5, `expected retained ts files, got ${tsFiles.length}`);
   for (const file of tsFiles) {
     const content = fs.readFileSync(file, 'utf8');
@@ -152,72 +151,37 @@ test('Red Line 1: zero symlinks/junctions, file: deps, /vw-api/, or .meridian-da
     return out;
   };
 
-  for (const dirName of ['src', 'nodes']) {
-    for (const file of walk(path.join(WORKER_ROOT, dirName))) {
-      const content = fs.readFileSync(file, 'utf8');
-      for (const token of ['/vw-api/', '@deepseek-ai', '.meridian-data']) {
-        assert.equal(
-          content.includes(token),
-          false,
-          `forbidden token ${token} found in ${file}`,
-        );
-      }
+  for (const file of walk(path.join(WORKER_ROOT, 'src'))) {
+    const content = fs.readFileSync(file, 'utf8');
+    for (const token of ['/vw-api/', '@deepseek-ai', '.meridian-data']) {
+      assert.equal(
+        content.includes(token),
+        false,
+        `forbidden token ${token} found in ${file}`,
+      );
     }
   }
   walk(path.join(WORKER_ROOT, 'tests'));
 });
 
-test('src has zero imports from nodes/composition/host/', () => {
+test('src has zero imports from the deleted nodes/ tree', () => {
   for (const file of collectTsFiles(path.join(WORKER_ROOT, 'src'))) {
     const content = fs.readFileSync(file, 'utf8');
-    assert.equal(
-      content.includes('nodes/composition/host'),
-      false,
-      `forbidden host import in ${file}`,
-    );
+    assert.equal(content.includes('nodes/'), false, `forbidden nodes/ import in ${file}`);
   }
 });
 
-test('Preserved creative nodepacks, schemas, styles, Remotion runtime, and pruned dead backend dirs', () => {
-  for (const packName of ['composition', 'generation', 'media', 'voice']) {
-    const packPath = path.join(WORKER_ROOT, 'nodes', packName, 'pack.json');
-    assert.equal(fs.existsSync(packPath), true, `missing pack.json for ${packName}`);
-    const parsed = JSON.parse(fs.readFileSync(packPath, 'utf8')) as {
-      label?: string;
-      version?: string;
-      apiVersion?: number;
-    };
-    assert.equal(typeof parsed.label, 'string');
-    assert.equal(typeof parsed.version, 'string');
-    assert.equal(parsed.apiVersion, 1);
-  }
-
-  for (const mediaFile of [
-    'audio.json',
-    'csv.json',
-    'file.json',
-    'html.json',
-    'image.json',
-    'md.json',
-    'pack.json',
-    'subtitle.json',
-    'text.json',
-    'video.json',
-    'table.css',
-    'table.ts',
-    'table.js',
-  ]) {
-    assert.equal(
-      fs.existsSync(path.join(WORKER_ROOT, 'nodes', 'media', mediaFile)),
-      true,
-      `missing preserved media asset ${mediaFile}`,
-    );
-  }
+test('src/remotion modules preserved, nodes/ tree deleted, and dead backend dirs remain pruned', () => {
+  assert.equal(
+    fs.existsSync(path.join(WORKER_ROOT, 'nodes')),
+    false,
+    'workers/video-node/nodes/ must not exist',
+  );
 
   for (const preserved of [
-    path.join('nodes', 'composition', 'composition.json'),
-    path.join('nodes', 'voice', 'voice.json'),
-    path.join('nodes', 'composition', 'shared', 'document.ts'),
+    path.join('src', 'remotion', 'document.ts'),
+    path.join('src', 'remotion', 'clock.ts'),
+    path.join('src', 'remotion', 'transitions.ts'),
     path.join('src', 'host', 'export', 'remotion', 'runtime.ts'),
     path.join('src', 'path-guard.ts'),
     path.join('src', 'protocol.ts'),
@@ -231,11 +195,11 @@ test('Preserved creative nodepacks, schemas, styles, Remotion runtime, and prune
   assert.equal(compDoc.name, 'Main');
   assert.equal(compDoc.duration, 5);
   assert.equal(compDoc.layers.length, 1);
+  assert.equal(compositionFrames(compDoc), 150);
+  assert.deepEqual(validateLayerTransition({ type: 'fade', duration: 1 }, '/transition'), []);
 
   // Superseded backend directories and dead entry points must stay pruned.
   for (const pruned of [
-    path.join('nodes', 'composition', 'host'),
-    path.join('nodes', 'voice', 'shared', 'voice.ts'),
     path.join('src', 'rpc.ts'),
     path.join('src', 'index.ts'),
     'drivers',
@@ -243,9 +207,6 @@ test('Preserved creative nodepacks, schemas, styles, Remotion runtime, and prune
     path.join('src', 'workspace-scanner.ts'),
     path.join('src', 'legacy-importer.ts'),
     path.join('src', 'qa-probe.ts'),
-    path.join('nodes', 'generation', 'host'),
-    path.join('nodes', 'media', 'host'),
-    path.join('nodes', 'voice', 'host'),
   ]) {
     assert.equal(fs.existsSync(path.join(WORKER_ROOT, pruned)), false, `expected pruned: ${pruned}`);
   }
