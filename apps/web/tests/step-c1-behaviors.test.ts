@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   ackQueueHeadDispatch,
   approveVideoPhaseGateAction,
+  buildCodeSessionCtx,
   dispatchStudioTurnAction,
   enqueueThreadQueueItem,
   failQueueHeadDispatch,
@@ -1096,4 +1097,47 @@ test('Unverified ambiguous alerts stay in global drawer with Unverified Source b
   assert.equal(getQuickJumpShortcutLabel('Linux x86_64'), 'Ctrl+K');
   assert.equal(getQuickJumpShortcutLabel('MacIntel'), '⌘K');
   assert.equal(t('en', 'settings.secAppearance'), 'Appearance & Language');
+});
+
+test('buildCodeSessionCtx strictly binds root_path by resolvedWorkspaceId without unrelated code workspace fallback', () => {
+  const tauriWorkspaces = [
+    {
+      id: 'ws_code_unrelated',
+      studio_id: 'code',
+      root_path: '/repos/unrelated',
+      display_name: 'Unrelated Repo',
+      fingerprint: null,
+      created_at_ms: 1,
+      last_opened_ms: 1,
+    },
+    {
+      id: 'ws_code_target',
+      studio_id: 'code',
+      root_path: '/repos/target',
+      display_name: 'Target Repo',
+      fingerprint: null,
+      created_at_ms: 2,
+      last_opened_ms: 2,
+    },
+  ];
+
+  const unmatchedCtx = buildCodeSessionCtx({
+    kernelConnected: true,
+    codeProjects: [],
+    tauriWorkspaces,
+    worktree: 'wt-unmatched',
+    codeWorkspaceId: '',
+  });
+  assert.equal(unmatchedCtx.workspace_id, '');
+  assert.equal(unmatchedCtx.root_path, '');
+
+  const matchedByIdCtx = buildCodeSessionCtx({
+    kernelConnected: true,
+    codeProjects: [],
+    tauriWorkspaces,
+    worktree: 'wt-new-branch',
+    codeWorkspaceId: 'ws_code_target',
+  });
+  assert.equal(matchedByIdCtx.workspace_id, 'ws_code_target');
+  assert.equal(matchedByIdCtx.root_path, '/repos/target');
 });

@@ -637,13 +637,16 @@ export function buildCodeSessionCtx(params: {
 }): StudioSessionCtx {
   const grp = params.codeProjects.find((g) => g.worktrees.some((wt) => wt.id === params.worktree));
   const wt = grp?.worktrees.find((w) => w.id === params.worktree);
+  const resolvedWorkspaceId = grp?.workspaceId ?? params.codeWorkspaceId ?? '';
   return {
     studio_id: 'code',
-    workspace_id: grp?.workspaceId ?? params.codeWorkspaceId ?? '',
+    workspace_id: resolvedWorkspaceId,
     root_path:
       wt?.rootPath ??
       grp?.rootPath ??
-      params.tauriWorkspaces.find((w) => w.studio_id === 'code')?.root_path ??
+      (resolvedWorkspaceId
+        ? params.tauriWorkspaces.find((w) => w.id === resolvedWorkspaceId)?.root_path
+        : undefined) ??
       '',
     thread_id: params.kernelConnected ? (params.activeCodeThread?.id ?? '') : params.worktree,
     role_id: params.activeCodeThread?.role_id ?? params.activeEmployeeRoleId ?? 'rust_architect',
