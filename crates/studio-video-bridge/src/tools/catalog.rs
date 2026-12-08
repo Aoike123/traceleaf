@@ -3,8 +3,6 @@
 use os_studio_sdk::ToolDef;
 use serde_json::{Value, json};
 
-use crate::protocol::METHOD_STUDIO_CALL_TOOL;
-
 use super::validation::{
     validate_composition_write, validate_file_ops, validate_list_dir, validate_media_gen,
     validate_render,
@@ -405,10 +403,6 @@ pub const RENDER_TOOLS: [&str; ToolSet::Render.count()] = ToolSet::Render.names(
 
 pub(super) fn descriptor(name: &str) -> Option<&'static Descriptor> {
     TOOLS.iter().find(|tool| tool.name == name)
-}
-
-pub fn tool_method(tool: &str) -> Option<&'static str> {
-    is_known_tool(tool).then_some(METHOD_STUDIO_CALL_TOOL)
 }
 
 pub fn tool_defs() -> Vec<ToolDef> {

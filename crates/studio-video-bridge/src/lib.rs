@@ -18,9 +18,8 @@ use std::time::Duration;
 pub use media_gen::{VoiceAssetResolver, VoiceAssetSample};
 pub use plugin::{ExecutionMode, VideoStudioBridge};
 pub use protocol::{
-    CodecError, JsonRpcErrorObject, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
     RENDER_PROTOCOL_VERSION, RenderJobRecord, RenderJobSpec, RenderJobStatus, RenderQueueStats,
-    WorkerManifest,
+    RenderStatusEnvelope, WorkerHealth, WorkspaceScanSummary,
 };
 pub use render_gate::{RenderGate, RenderGateStats, clamp_render_limit};
 pub use render_jobs::{MAX_HISTORY, MAX_QUEUED, MediaJobRecorder};

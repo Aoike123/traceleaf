@@ -1,40 +1,22 @@
-//! Video Studio's worker tool catalog, validation, lease keys, and wire helpers.
+//! Video Studio's tool catalog, validation, and lease keys.
 
 mod catalog;
 mod leases;
 mod validation;
-mod wire;
 
 pub(crate) use catalog::ToolKind;
 pub use catalog::{
     RENDER_TOOLS, TOOL_NAMES, WRITE_TOOLS, is_known_tool, is_render_tool, is_write_tool, tool_defs,
-    tool_method,
 };
 pub(crate) use leases::host_lease_keys;
 pub use leases::lease_keys;
 pub use validation::{arg_object, arg_str, arg_str_opt, validate_call};
 pub(crate) use validation::{export_format, render_dimension, validated_kind};
-pub use wire::{studio_call_params, tool_params, worker_ctx};
 
 #[cfg(test)]
 mod tests {
-    use super::wire::tool_call_params;
     use super::*;
-    use crate::protocol::METHOD_STUDIO_CALL_TOOL;
-    use os_studio_sdk::StudioSessionCtx;
     use serde_json::{Value, json};
-    use std::path::PathBuf;
-
-    fn ctx() -> StudioSessionCtx {
-        StudioSessionCtx {
-            studio_id: "video".into(),
-            workspace_id: "ws-1".into(),
-            root_path: PathBuf::from("/proj"),
-            thread_id: "thr-1".into(),
-            role_id: "director".into(),
-            focus_json: None,
-        }
-    }
 
     #[test]
     fn catalog_and_lease_keys_follow_the_worker_contract() {
@@ -45,7 +27,6 @@ mod tests {
         );
         for def in defs {
             assert_eq!(def.is_write, is_write_tool(&def.name));
-            assert_eq!(tool_method(&def.name), Some(METHOD_STUDIO_CALL_TOOL));
         }
         assert_eq!(
             lease_keys("vw_node_write", &json!({"path":"a.txt"})),
@@ -154,72 +135,6 @@ mod tests {
                 args[key] = old;
             }
         }
-    }
-
-    #[test]
-    fn every_tool_preserves_its_name_context_call_id_and_arguments() {
-        let mut ctx = ctx();
-        ctx.focus_json = Some(json!({"scene": 2}));
-        for (name, args) in [
-            ("vw_drivers_list", json!({})),
-            ("vw_workspace_scan", json!({})),
-            ("vw_list_dir", json!({"recursive": true})),
-            ("vw_canvas_read", json!({})),
-            ("vw_legacy_scan", json!({"home_dir":"old"})),
-            ("vw_export_status", json!({"job_id":"j1"})),
-            ("vw_node_read", json!({"path":"a.txt","start":2,"end":3})),
-            (
-                "vw_node_write",
-                json!({"path":"a.txt","text":"a","create_if_missing":true}),
-            ),
-            (
-                "vw_node_write",
-                json!({"path":"a.txt","patch":[{"oldText":"a","newText":"b"}],
-                "expected_hash":"abc","base_mtime":7}),
-            ),
-            (
-                "vw_composition_write",
-                json!({"path":"main.composition.json","composition":{"version":1,"width":1920,"height":1080,"fps":30,"duration":10,"layers":[]}}),
-            ),
-            (
-                "vw_voice_update",
-                json!({"path":"a.voice.json","revision":"r","patch":{"voice":null}}),
-            ),
-            ("vw_file_ops", json!({"action":"mkdir","path":"clips"})),
-            (
-                "vw_file_ops",
-                json!({"action":"restore","trash_id":"t_00000000000000000000000000000001"}),
-            ),
-            (
-                "vw_export_render",
-                json!({"output_rel_path":"out.mp4","job_id":"j1","wait":true,
-                "composition_id":"main","deliverable_id":"d1"}),
-            ),
-        ] {
-            assert_eq!(
-                tool_call_params(name, &ctx, "c1", &args).unwrap(),
-                json!({"ctx":ctx, "call":{"call_id":"c1", "name":name, "arguments":args}})
-            );
-        }
-        assert!(tool_params("vw_node_read", &ctx, &json!({})).is_err());
-        assert!(
-            tool_params(
-                "vw_composition_write",
-                &ctx,
-                &json!({"path":"a.composition.json"})
-            )
-            .is_err()
-        );
-        assert!(
-            tool_params(
-                "vw_file_ops",
-                &ctx,
-                &json!({"action":"rename","path":"a.txt"})
-            )
-            .is_err()
-        );
-        assert!(tool_params("vw_file_ops", &ctx, &json!({"action":"restore"})).is_err());
-        assert!(tool_params("vw_render_export", &ctx, &json!({})).is_err());
     }
 
     #[test]

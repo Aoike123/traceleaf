@@ -17,9 +17,9 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
         "src/render-queue.ts",
         "src/path-guard.ts",
         "src/host/export/remotion/runtime.ts",
-        "nodes/composition/shared/document.ts",
-        "nodes/composition/shared/clock.ts",
-        "nodes/composition/shared/transitions.ts",
+        "src/remotion/document.ts",
+        "src/remotion/clock.ts",
+        "src/remotion/transitions.ts",
     ] {
         f.write(
             &format!("worker/{name}"),
