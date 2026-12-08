@@ -10,22 +10,25 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
         .unwrap()
         .parent()
         .unwrap();
-    for name in [
-        "package.json",
-        "src/remotion-runner.ts",
-        "src/protocol.ts",
-        "src/render-queue.ts",
-        "src/path-guard.ts",
-        "src/host/export/remotion/runtime.ts",
-        "src/remotion/document.ts",
-        "src/remotion/clock.ts",
-        "src/remotion/transitions.ts",
-    ] {
-        f.write(
-            &format!("worker/{name}"),
-            fs::read(source.join(name)).unwrap(),
-        );
+    f.write(
+        "worker/package.json",
+        fs::read(source.join("package.json")).unwrap(),
+    );
+    fn copy_sources(dir: &Path, root: &Path, f: &Fixture) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                copy_sources(&path, root, f);
+            } else {
+                let relative = path.strip_prefix(root).unwrap().to_string_lossy();
+                f.write(
+                    &format!("worker/src/{}", relative.replace('\\', "/")),
+                    fs::read(&path).unwrap(),
+                );
+            }
+        }
     }
+    copy_sources(&source.join("src"), &source.join("src"), f);
     f.write(
         "worker/node_modules/@remotion/renderer/package.json",
         r#"{"type":"module","exports":"./index.js"}"#,
@@ -41,12 +44,22 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
             return {id, width: 1920, height: 1080, fps: 30, durationInFrames: 60};
         }
         export async function renderMedia({outputLocation, composition, codec}) {
-            fs.writeFileSync(outputLocation + '.pid', String(process.pid));
-            const jobName = path.basename(outputLocation).replace(/\.tmp\.[^.]+$/, '');
-            const jobHold = path.join(path.dirname(path.dirname(outputLocation)), jobName + '.hold');
+            const renderDir = path.dirname(outputLocation);
+            const jobDir = path.dirname(renderDir);
+            const stagingRoot = path.dirname(jobDir);
+            const folderName = path.basename(jobDir);
+            const separator = folderName.lastIndexOf('_');
+            const jobId = separator < 0 ? folderName : folderName.slice(0, separator);
+            const staged = path.basename(renderDir).startsWith('.render-')
+                && path.basename(stagingRoot) === 'render-staging';
+            const sidecarBase = staged
+                ? path.join(jobDir, jobId + '.tmp' + path.extname(outputLocation))
+                : outputLocation;
+            fs.writeFileSync(sidecarBase + '.pid', String(process.pid));
+            const jobHold = path.join(stagingRoot, jobId + '.hold');
             const hold = fs.existsSync(outputLocation + '.hold') ? outputLocation + '.hold' : jobHold;
             if (process.platform === 'win32' && fs.existsSync(hold)) {
-                fs.writeFileSync(outputLocation + '.launcher.pid', String(process.ppid));
+                fs.writeFileSync(sidecarBase + '.launcher.pid', String(process.ppid));
                 const script = `
                     const fs = require('node:fs');
                     const output = process.argv[1];
@@ -56,11 +69,12 @@ fn renderer_fixture(f: &Fixture) -> VideoStudioBridge {
                         if (!fs.existsSync(hold)) clearInterval(timer);
                     }, 10);
                 `;
-                spawn(process.execPath, ['-e', script, outputLocation, hold], {
+                spawn(process.execPath, ['-e', script, sidecarBase, hold], {
                     stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true
                 });
-                if (outputLocation.endsWith('failed.tmp.mp4') || outputLocation.endsWith('crash.tmp.mp4')) {
-                    while (fs.existsSync(hold) && !fs.existsSync(outputLocation + '.descendant.pid')) {
+                if (jobId === 'failed' || jobId === 'crash'
+                    || outputLocation.endsWith('failed.tmp.mp4') || outputLocation.endsWith('crash.tmp.mp4')) {
+                    while (fs.existsSync(hold) && !fs.existsSync(sidecarBase + '.descendant.pid')) {
                         await setTimeout(10);
                     }
                     process.exit(17);
@@ -190,6 +204,7 @@ async fn ping_checks_the_installed_bundle_and_loads_the_worker_local_renderer() 
             .any(|d| d.contains("@remotion/renderer"))
     );
     fs::remove_dir_all(f.0.join("worker/dist/bundle")).unwrap();
+    fs::remove_file(f.0.join("worker/src/host/export/remotion/entry.tsx")).unwrap();
     let health = bridge.ping().await.unwrap();
     assert!(health.diagnostics.iter().any(|d| d.contains("entry.tsx")));
     assert!(
