@@ -1,13 +1,15 @@
+import {
+  isLegacySystemInboxThread,
+  resolveAtomicJumpBinding,
+  type AtomicJumpTargetInput,
+} from '../app/hooks/threadTargetResolution.ts';
 /**
  * Keyboard-first monochrome Command Palette (Ctrl/Cmd + K) for instant navigation
  * across top-left plugins, departments/employees, video projects, git worktrees,
  * and workbench actions.
  */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  SurfaceHostProvider,
-  useEscapeLayer,
-} from '../app/contexts/ShellNavigationContext.tsx';
+import { SurfaceHostProvider, useEscapeLayer } from '../app/contexts/ShellNavigationContext.tsx';
 import { isImeComposingEvent } from '../app/contexts/shellLayoutState.ts';
 import { LEFT_PLUGIN_STACK } from '../app/spaces.ts';
 import {
@@ -88,7 +90,6 @@ export function CommandPalette() {
   const commands = useMemo<PaletteCommand[]>(() => {
     if (!nav.paletteOpen) return [];
     const list: PaletteCommand[] = [];
-    const activeStudio = session.activeEmployee?.view_kind ?? nav.lastStudio ?? nav.space;
 
     for (const plugin of LEFT_PLUGIN_STACK) {
       const label = nav.lang === 'zh' ? plugin.labelZh : plugin.labelEn;
@@ -122,15 +123,16 @@ export function CommandPalette() {
       });
     }
 
-    const videoEmployee =
-      ops.employees.find((e) => e.view_kind === 'video') ?? null;
+    const targetHint = (target: AtomicJumpTargetInput) => {
+      const bound = resolveAtomicJumpBinding({ target, employees: ops.employees,
+        activeEmployee: session.activeEmployee, codeProjects: ops.codeProjects,
+        videoProjects: ops.videoProjects, threads: session.threads });
+      return bound.employee && bound.employee.id !== session.activeEmployee?.id
+        ? (nav.lang === 'en' ? ' · Switch to ' : ' · 切换至 ') + bound.employee.name : '';
+    };
     for (const proj of ops.videoProjects) {
-      const crossNote =
-        activeStudio !== 'video' && videoEmployee
-          ? nav.lang === 'en'
-            ? ` · Switch to ${videoEmployee.name}`
-            : ` · 切换至 ${videoEmployee.name}`
-          : '';
+      const target = { studioId: 'video', workspaceId: proj.workspaceId, videoProject: proj };
+      const crossNote = targetHint(target);
       list.push({
         id: `video:${proj.id}`,
         group: t(nav.lang, 'palette.video'),
@@ -138,55 +140,40 @@ export function CommandPalette() {
         hint: `${proj.meta} · ${proj.subtitle}${crossNote}`,
         searchText: `video 视频 ${proj.label} ${proj.subtitle}`,
         run: () =>
-          session.jumpToTarget({
-            studioId: 'video',
-            workspaceId: proj.workspaceId ?? null,
-            videoProject: proj,
-          }),
+          session.jumpToTarget(target),
       });
     }
 
-    const codeEmployee =
-      ops.employees.find((e) => e.view_kind === 'code') ?? null;
     for (const grp of ops.codeProjects) {
-      const crossNote =
-        activeStudio !== 'code' && codeEmployee
-          ? nav.lang === 'en'
-            ? ` · Switch to ${codeEmployee.name}`
-            : ` · 切换至 ${codeEmployee.name}`
-          : '';
       for (const wt of grp.worktrees) {
+        const target = { studioId: wt.space, workspaceId: grp.workspaceId, worktreeId: wt.id };
+        const crossNote = targetHint(target);
         list.push({
-          id: `wt:${wt.id}`,
+          id: `wt:${grp.id}:${wt.id}`,
           group: t(nav.lang, 'palette.code'),
           label: `${grp.label} / ${wt.label}`,
           hint: `${wt.branch ? `${wt.branch} · ${wt.stat}` : wt.stat}${crossNote}`,
           searchText: `code worktree 代码 ${grp.label} ${wt.label} ${wt.branch ?? ''} ${wt.stat}`,
           run: () =>
-            session.jumpToTarget({
-              studioId: wt.space,
-              workspaceId: grp.workspaceId ?? null,
-              worktreeId: wt.id,
-            }),
+            session.jumpToTarget(target),
         });
       }
     }
 
     for (const th of session.threads) {
-      if (th.archived || !th.parent_thread_id) continue;
+      if (th.archived || isLegacySystemInboxThread(th)) continue;
+      const target = {
+        studioId: th.studio_id, workspaceId: th.workspace_id,
+        threadId: th.id, employeeId: th.employee_id,
+      };
+      const kind = th.parent_thread_id ? t(nav.lang, 'rail.forkBranch') : (nav.lang === 'en' ? 'Thread' : '会话');
       list.push({
-        id: `fork:${th.id}`,
-        group: t(nav.lang, 'palette.code'),
-        label: `${th.title}`,
-        hint: t(nav.lang, 'rail.forkBranch'),
-        searchText: `fork branch 分叉 ${th.title} ${th.studio_id}`,
-        run: () =>
-          session.jumpToTarget({
-            studioId: th.studio_id,
-            workspaceId: th.workspace_id,
-            threadId: th.id,
-            employeeId: th.employee_id ?? undefined,
-          }),
+        id: `thread:${th.id}`,
+        group: t(nav.lang, th.studio_id === 'video' ? 'palette.video' : 'palette.code'),
+        label: th.title,
+        hint: kind + targetHint(target),
+        searchText: [kind, 'thread', '会话', th.title, th.studio_id, th.isolation_ref, th.workspace_id].join(' '),
+        run: () => session.jumpToTarget(target),
       });
     }
 

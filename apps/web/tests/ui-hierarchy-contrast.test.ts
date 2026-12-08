@@ -1,3 +1,4 @@
+import { t } from '../src/lib/i18n.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,9 +11,7 @@ const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(TESTS_DIR, '..');
 const SRC_ROOT = path.join(WEB_ROOT, 'src');
 
-function readSrc(relPath: string): string {
-  return fs.readFileSync(path.join(SRC_ROOT, relPath), 'utf8');
-}
+import { readWorkbenchSource as readSrc } from './readWorkbenchSource.ts';
 
 type Rgb = readonly [number, number, number];
 
@@ -287,9 +286,11 @@ test('AssetHub narrow <= 640px renders single-column master/detail with Back nav
   assert.match(stagesCss, /\.asset-hub-shell\.has-selection\s+\.asset-hub-grid-scroll\s*\{\s*display:\s*none;/);
   assert.match(stagesCss, /\.asset-hub-shell\.has-selection\s+\.asset-detail-drawer\s*\{[^}]*width:\s*100%;/s);
   assert.match(assetHubTsx, /asset-detail-back/);
-  assert.match(assetHubTsx, /返回列表/);
-  assert.match(assetHubTsx, /永久删除筛选结果/);
-  assert.match(assetHubTsx, /Delete filtered items/);
+  assert.match(assetHubTsx, /copy\('asset.BackToList'\)/);
+  assert.equal(t('zh', 'asset.BackToList'), '返回列表');
+  assert.match(assetHubTsx, /copy\('asset.DeleteFilteredItems0/);
+  assert.match(t('zh', 'asset.DeleteFilteredItems0'), /永久删除筛选结果/);
+  assert.match(t('en', 'asset.DeleteFilteredItems0'), /Delete filtered items/);
   assert.match(assetHubTsx, /asset-trash-confirm-list/);
 
   const filteredSnap = createEmptyTrashSnapshot(

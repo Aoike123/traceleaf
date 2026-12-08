@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useRef,
   type Dispatch,
   type MutableRefObject,
   type SetStateAction,
@@ -13,12 +14,16 @@ import type {
   ThreadRecord,
   VideoProjectEntry,
 } from '../../contracts/os.ts';
-import { type RuntimeBridgeInfo, type ThreadSummary, type WorkspaceSummary } from '../../lib/bridge.ts';
+import {
+  createThread,
+  type RuntimeBridgeInfo,
+  type ThreadSummary,
+  type WorkspaceSummary,
+} from '../../lib/bridge.ts';
 import { formatTimecode } from '../../lib/telemetry-math.ts';
-import { readVideoCreationDefaults } from '../../studios/video/ports/videoPortShared.ts';
 import type { VideoWorkspaceStableActions } from '../contexts/VideoWorkspaceContext.tsx';
 import { useLocalPreference } from '../useLocalPreference.ts';
-import { resolveAtomicJumpBinding, selectScopedThread } from './threadStreamingReducer.ts';
+import { resolveInitialThreadTrack, resolveAtomicJumpBinding, selectScopedThread } from './threadStreamingReducer.ts';
 
 export function isSpaceId(value: string): value is SpaceId {
   return value.trim().length > 0;
@@ -33,6 +38,9 @@ export interface UseWorkspaceCatalogSyncParams {
   codeProjects: CodeProjectGroup[];
   activeThreadIdRef: MutableRefObject<string | null>;
   setActiveThreadId: Dispatch<SetStateAction<string | null>>;
+  setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
+  setTauriThreads: Dispatch<SetStateAction<ThreadSummary[] | null>>;
+  branchRouting: Omit<Parameters<typeof resolveInitialThreadTrack>[0], 'roleId' | 'studioId' | 'activeEmployee'>;
   setActiveWorktreeId: Dispatch<SetStateAction<string | null>>;
   setVideoProjects: Dispatch<SetStateAction<VideoProjectEntry[]>>;
   setCodeProjects: Dispatch<SetStateAction<CodeProjectGroup[]>>;
@@ -44,6 +52,8 @@ export interface UseWorkspaceCatalogSyncParams {
   setActiveEmployeeId?: Dispatch<SetStateAction<string | null>>;
   setActiveDepartmentId?: Dispatch<SetStateAction<string | null>>;
   setActiveOverlay?: (overlay: null) => void;
+  selectedCodeWorkspaceId: string | null;
+  setSelectedCodeWorkspaceId: Dispatch<SetStateAction<string | null>>;
   video: Pick<
     VideoWorkspaceStableActions,
     | 'setActiveVideoProjectId'
@@ -73,6 +83,9 @@ export function useWorkspaceCatalogSync({
   activeThreadIdRef,
   setActiveThreadId,
   setActiveWorktreeId,
+  setThreads,
+  setTauriThreads,
+  branchRouting,
   setVideoProjects,
   setCodeProjects,
   setOpsLog,
@@ -83,6 +96,8 @@ export function useWorkspaceCatalogSync({
   setActiveEmployeeId,
   setActiveDepartmentId,
   setActiveOverlay,
+  selectedCodeWorkspaceId,
+  setSelectedCodeWorkspaceId,
   video,
 }: UseWorkspaceCatalogSyncParams) {
   const {
@@ -102,13 +117,11 @@ export function useWorkspaceCatalogSync({
   }, [codeProjects, knownProjectIds, setExpandedProjectIds, setKnownProjectIds]);
 
   useEffect(() => {
-    if (bridge.mode !== 'tauri' || tauriWorkspaces.length === 0) return;
+    if (bridge.mode !== 'tauri') return;
 
     const vidWs = tauriWorkspaces.filter((w) => w.studio_id === 'video');
     if (vidWs.length > 0) {
-      setVideoProjects((prev) => {
-        if (prev.length > 0) return prev;
-        return vidWs.map((w) => ({
+      setVideoProjects(vidWs.map((w) => ({
           id: w.id,
           label: w.display_name,
           meta: '00:00',
@@ -118,9 +131,11 @@ export function useWorkspaceCatalogSync({
           workspaceId: w.id,
           rootPath: w.root_path,
           shots: [],
-        }));
-      });
-      setActiveVideoProjectId((prev) => prev || vidWs[0]!.id);
+        })));
+      setActiveVideoProjectId(prev => vidWs.some(w => w.id === prev) ? prev : vidWs[0]!.id);
+    } else {
+      setVideoProjects(previous => previous.length ? [] : previous);
+      setActiveVideoProjectId('');
     }
 
     const codeWs = tauriWorkspaces.filter((w) => w.studio_id === 'code');
@@ -166,6 +181,9 @@ export function useWorkspaceCatalogSync({
         };
       });
       setCodeProjects(projectedGroups);
+    } else {
+      setCodeProjects(previous => previous.length ? [] : previous);
+      setSelectedCodeWorkspaceId(null);
     }
   }, [
     bridge.mode,
@@ -181,10 +199,10 @@ export function useWorkspaceCatalogSync({
     const codeEmployee = activeEmployee?.view_kind === 'code' ? activeEmployee : null;
     const preferredThreadId = activeThreadIdRef.current;
     setActiveWorktreeId((prev) => {
-      if (codeProjects.some((group) => group.worktrees.some((wt) => wt.id === prev))) return prev;
+      if (codeProjects.some((group) => (!selectedCodeWorkspaceId || group.workspaceId === selectedCodeWorkspaceId) && group.worktrees.some((wt) => wt.id === prev))) return prev;
       // An empty workspace's main row is replaced when its first thread arrives.
       const previousWorkspace = codeProjects.find((group) => prev === `wt-${group.id}`);
-      const workspaceId = previousWorkspace?.workspaceId ?? codeEmployee?.workspace_id ?? undefined;
+      const workspaceId = selectedCodeWorkspaceId ?? previousWorkspace?.workspaceId ?? codeEmployee?.workspace_id ?? undefined;
       const thread = selectScopedThread(tauriThreads, {
         studioId: 'code',
         workspaceId,
@@ -197,7 +215,7 @@ export function useWorkspaceCatalogSync({
       const group = codeProjects.find((g) => g.workspaceId === workspaceId) ?? codeProjects[0];
       return group?.worktrees[0]?.id ?? null;
     });
-  }, [activeEmployee, activeThreadIdRef, codeProjects, employees, setActiveWorktreeId, tauriThreads]);
+  }, [activeEmployee, activeThreadIdRef, codeProjects, employees, selectedCodeWorkspaceId, setActiveWorktreeId, tauriThreads]);
 
   const jumpToTarget = useCallback(
     (target: AtomicJumpTarget) => {
@@ -215,8 +233,8 @@ export function useWorkspaceCatalogSync({
         setActiveEmployeeId?.(bound.employee.id);
         setActiveDepartmentId?.(bound.departmentId ?? bound.employee.department_id);
       }
+      if (target.studioId === 'video' && bound.workspaceId) setActiveVideoProjectId(bound.videoProject?.id ?? bound.workspaceId);
       if (bound.videoProject) {
-        setActiveVideoProjectId(bound.videoProject.id);
         setVideoFocusSelection(null);
         clearPendingInspectorPatch();
         setInspectorParams((prev) => ({
@@ -224,6 +242,7 @@ export function useWorkspaceCatalogSync({
           duration: formatTimecode(bound.videoProject!.durationSec),
         }));
       }
+      if (target.studioId === 'code') setSelectedCodeWorkspaceId(bound.workspaceId);
       if (bound.worktreeId) {
         setActiveWorktreeId(bound.worktreeId);
       }
@@ -301,111 +320,56 @@ export function useWorkspaceCatalogSync({
   );
 
   const handleSelectVideoProject = useCallback(
-    (project: VideoProjectEntry) => {
-      setActiveVideoProjectId(project.id);
-      setVideoFocusSelection(null);
-      clearPendingInspectorPatch();
-      setInspectorParams((prev) => ({ ...prev, duration: formatTimecode(project.durationSec) }));
-      const vidThread = project.workspaceId
-        ? threads.find(
-            (t) => !t.archived && t.studio_id === 'video' && t.workspace_id === project.workspaceId,
-          )
-        : undefined;
-      activeThreadIdRef.current = vidThread?.id ?? null;
-      setActiveThreadId(vidThread?.id ?? null);
-      selectSpace('video');
-    },
-    [
-      activeThreadIdRef,
-      clearPendingInspectorPatch,
-      selectSpace,
-      setActiveThreadId,
-      setActiveVideoProjectId,
-      setInspectorParams,
-      setVideoFocusSelection,
-      threads,
-    ],
+    (project: VideoProjectEntry) => jumpToTarget({
+      studioId: 'video', workspaceId: project.workspaceId, videoProject: project,
+    }), [jumpToTarget],
   );
 
-  const createVideoProject = useCallback(
-    (rawLabel: string) => {
-      const label = rawLabel.trim();
-      if (!label) return;
-      const id = `vid_${Date.now().toString(36)}`;
-      const defaults = readVideoCreationDefaults();
-      const entry: VideoProjectEntry = {
-        id,
-        label,
-        meta: '00:15',
-        pulsing: false,
-        subtitle: `新建草稿 · ${defaults.aspect} · ${defaults.fps}fps`,
-        durationSec: 15,
-        shots: [],
-      };
-      setVideoProjects((prev) => [entry, ...prev]);
-      setActiveVideoProjectId(id);
-      activeThreadIdRef.current = null;
-      setActiveThreadId(null);
-      setVideoFocusSelection(null);
-      clearPendingInspectorPatch();
-      setInspectorParams((prev) => ({
-        ...prev,
-        resolution: defaults.resolutionLabel,
-        fps: defaults.fpsLabel,
-        duration: formatTimecode(entry.durationSec, defaults.fps),
-      }));
-      selectSpace('video');
-    },
-    [
-      activeThreadIdRef,
-      clearPendingInspectorPatch,
-      selectSpace,
-      setActiveThreadId,
-      setActiveVideoProjectId,
-      setInspectorParams,
-      setVideoFocusSelection,
-      setVideoProjects,
-    ],
-  );
+  const currentScope = JSON.stringify([selectedCodeWorkspaceId, activeEmployee?.id, activeThreadIdRef.current]);
+  const scopeRef = useRef(currentScope);
+  scopeRef.current = currentScope;
 
-  const createWorktree = useCallback(
-    (rawLabel: string, groupId?: string) => {
-      const cleaned = rawLabel.trim();
-      if (!cleaned) return;
-      const slug = cleaned.startsWith('wt-') ? cleaned : `wt-${cleaned.replace(/\s+/g, '-')}`;
-      const targetGroupId = groupId ?? codeProjects[0]?.id ?? 'pg-meridian';
-      setCodeProjects((prev) =>
-        prev.map((g) => {
-          if (g.id !== targetGroupId) return g;
-          if (g.worktrees.some((w) => w.id === slug)) return g;
-          const nextWts = [
-            {
-              id: slug,
-              label: slug,
-              space: 'code' as const,
-              status: 'idle' as const,
-              stat: '新建',
-              branch: `meridian/${slug}`,
-            },
-            ...g.worktrees,
-          ];
-          return { ...g, count: nextWts.length, worktrees: nextWts };
-        }),
-      );
-      setExpandedProjectIds((prev) =>
-        prev.includes(targetGroupId) ? prev : [...prev, targetGroupId],
-      );
-      setActiveWorktreeId(slug);
-      selectSpace('code');
-    },
-    [codeProjects, selectSpace, setActiveWorktreeId, setCodeProjects, setExpandedProjectIds],
-  );
+  const createWorktree = useCallback(async (label: string, groupId?: string) => {
+    const group = codeProjects.find(g => g.id === groupId || g.workspaceId === groupId);
+    if (!group?.workspaceId || !label.trim()) throw new Error('Select a registered code project.');
+    const workspaceId = group.workspaceId;
+    const target = { studioId: 'code', workspaceId };
+    const { employee } = resolveAtomicJumpBinding({
+      target, employees: employees ?? [], activeEmployee, codeProjects, videoProjects, threads,
+    });
+    const roleId = employee?.role_id ?? 'rust_architect';
+    const { track, cascade } = resolveInitialThreadTrack({
+      ...branchRouting, activeEmployee: employee, roleId, studioId: 'code',
+    });
+    const title = label.trim();
+    const handle = await createThread({
+      studio_id: 'code', workspace_id: workspaceId, employee_id: employee?.id, role_id: roleId,
+      title, track, combo_hub_id: cascade.context.combo_hub_id, usage_priority: cascade.effectiveUsagePriority,
+      pinned_pool_id: cascade.effectivePinnedPoolId,
+    });
+    const now = Date.now();
+    const thread: ThreadRecord = {
+      id: handle.thread_id, active_leaf_id: handle.active_leaf_id, track: handle.track,
+      studio_id: 'code', workspace_id: workspaceId, employee_id: employee?.id, role_id: roleId,
+      title, archived: false, status: 'idle', parent_thread_id: null, ext_session_id: null,
+      isolation_ref: null, created_at_ms: now, updated_at_ms: now,
+      combo_hub_id: cascade.context.combo_hub_id, usage_priority: cascade.effectiveUsagePriority,
+    };
+    setThreads(prev => prev.some(t => t.id === thread.id) ? prev : [thread, ...prev]);
+    setTauriThreads(prev => prev?.some(t => t.id === thread.id) ? prev : [thread, ...(prev ?? [])]);
+    setExpandedProjectIds(prev => prev.includes(group.id) ? prev : [...prev, group.id]);
+    if (scopeRef.current === currentScope) {
+      jumpToTarget({ ...target, worktreeId: thread.id, employee });
+      activeThreadIdRef.current = thread.id;
+      setActiveThreadId(thread.id);
+    }
+  }, [activeEmployee, activeThreadIdRef, branchRouting, codeProjects, currentScope, employees,
+    jumpToTarget, setActiveThreadId, setExpandedProjectIds, setTauriThreads, setThreads, threads, videoProjects]);
 
   return {
     selectThread,
     handleSelectWorktree,
     handleSelectVideoProject,
-    createVideoProject,
     createWorktree,
     jumpToTarget,
   };

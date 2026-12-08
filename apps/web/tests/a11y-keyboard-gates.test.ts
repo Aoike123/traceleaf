@@ -1,3 +1,4 @@
+import { readWorkbenchSource } from './readWorkbenchSource.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -188,7 +189,7 @@ describe('Accessibility & geometry source invariants', () => {
   });
 
   it('wires foreground-exclusive Esc, unified overlay inert root, 320px FloatingEditor clamping, and Tier 3 resize rollback', () => {
-    const shellNav = readText('src/app/contexts/ShellNavigationContext.tsx');
+    const shellNav = readWorkbenchSource('app/contexts/ShellNavigationContext.tsx');
     const gestures = readText('src/studios/video/canvas/useCanvasGestures.ts');
     const floatingEditor = readText('src/studios/video/components/FloatingEditor.tsx');
     const editorsCss = readText('src/design/video-editors.css');

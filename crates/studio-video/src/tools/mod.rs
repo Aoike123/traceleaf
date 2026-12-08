@@ -11,6 +11,7 @@ mod legacy_text;
 pub mod node_io;
 pub mod path_guard;
 pub mod qa_probe;
+mod rename_references;
 pub mod scanner;
 mod storage;
 pub mod voice;

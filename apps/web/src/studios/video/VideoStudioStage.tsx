@@ -1,3 +1,5 @@
+import { useUiCopy } from '../../lib/useUiCopy.ts';
+import { VideoSaveConflict } from './VideoSaveConflict.tsx';
 /**
  * Native Meridian Video Studio Stage (`D65 Optical Darkroom`, 3-column WorkspaceViewRegistry):
  * - Registers `leftSlot` (`WorkspaceFileTree` when visible, or `null` for zero blank gutter)
@@ -24,11 +26,18 @@ import { InfiniteCanvas } from './canvas/InfiniteCanvas.tsx';
 import { OpticalCueStrip } from './components/OpticalCueStrip.tsx';
 import { DirectorStage } from './director/DirectorStage.tsx';
 import { ExportDialog } from './director/ExportDialog.tsx';
-import { NodeDocumentModal, type NodeDocumentEditorHandle } from './editors/NodeDocumentModal.tsx';
+import {
+  NodeDocumentModal,
+  type NodeDocumentEditorHandle,
+} from './editors/NodeDocumentModal.tsx';
 import { VoiceStudioEditor } from './editors/VoiceStudioEditor.tsx';
 import { VideoRightInspector } from './panels/VideoRightInspector.tsx';
 import { WorkspaceFileTree } from './panels/WorkspaceFileTree.tsx';
-import { createVideoStudioPort, inferVideoNodeKind, resolveDefaultVideoTrack } from './ports/videoStudioPort.ts';
+import {
+  createVideoStudioPort,
+  inferVideoNodeKind,
+  resolveDefaultVideoTrack,
+} from './ports/videoStudioPort.ts';
 import { useVideoWorkspace } from './state/useVideoWorkspace.ts';
 
 const noop = () => {};
@@ -58,13 +67,15 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   const wbRef = useRef(wb);
   wbRef.current = wb;
 
+  const explicitThread = wb?.threads.find(t => t.id === activeThreadId);
   const editorCtx = useMemo<StudioSessionCtx>(
     () => ({
       studio_id: 'video',
       workspace_id: workspaceContext?.workspace_id || project.workspaceId || project.id,
       root_path: workspaceContext?.root_path || project.rootPath || '',
-      thread_id: workspaceContext?.thread_id || activeThreadId || '',
-      role_id: workspaceContext?.role_id || wb?.activeEmployee?.role_id || 'director',
+      thread_id: activeThreadId || workspaceContext?.thread_id || '',
+      role_id: explicitThread?.role_id || (workspaceContext?.thread_id && workspaceContext.role_id) ||
+        wb?.activeEmployee?.role_id || workspaceContext?.role_id || 'video_director',
       focus_json: null,
     }),
     [
@@ -72,6 +83,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
       workspaceContext?.root_path,
       workspaceContext?.thread_id,
       workspaceContext?.role_id,
+      explicitThread?.role_id,
       wb?.activeEmployee?.role_id,
       project.workspaceId,
       project.id,
@@ -126,7 +138,9 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     ],
   );
 
+  const copy = useUiCopy();
   const ws = useVideoWorkspace({
+    copy,
     port,
     ctx: sessionCtx,
     focusedSelection,
@@ -206,6 +220,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [shellNav, exportOpen, hasSelection, focusedSelection, onFocusSelection]);
 
+  const [openedComposition, setOpenedComposition] = useState<{ path: string; sequence: number } | null>(null);
   const rootCompPath = ws.canvas?.rootComposition || 'main.composition.json';
   const rootCompDoc = ws.compositions[rootCompPath] ?? null;
 
@@ -230,6 +245,8 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   const handleOpenNode = useCallback(
     (node: CanvasNode) => {
       if (node.kind === 'composition') {
+        setOpenedComposition(previous => ({ path: node.asset, sequence: (previous?.sequence ?? 0) + 1 }));
+        wsRef.current.selectLayer(null);
         onChangeMode('director');
         return;
       }
@@ -242,6 +259,8 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     (entry: WorkspaceFileEntry) => {
       const kind = entry.kind ?? inferVideoNodeKind(entry.path);
       if (kind === 'composition') {
+        setOpenedComposition(previous => ({ path: entry.path, sequence: (previous?.sequence ?? 0) + 1 }));
+        wsRef.current.selectLayer(null);
         onChangeMode('director');
         return;
       }
@@ -267,17 +286,20 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     return ws.canvas.nodes.find((n) => n.id === ws.selectedNodeIds[0])?.asset ?? null;
   }, [ws.selectedNodeIds, ws.canvas]);
 
+  const [movingFile, setMovingFile] = useState(false);
+  const editable = !movingFile && port.mode === 'tauri' && !ws.loading && !ws.error && Boolean(ws.canvas);
+  const exportReady = editable && Boolean(rootCompDoc?.layers.length);
   const actualDurationSec = rootCompDoc?.duration ?? project.durationSec;
   const fps = rootCompDoc?.fps ?? 30;
   const dirtyMsg = Object.values(ws.dirtyCompositions).some(Boolean)
-    ? ws.compositionNotice || '存在未落盘的剪辑暂存'
+    ? ws.compositionNotice || (isEn ? 'Unsaved timeline changes' : '存在未落盘的剪辑暂存')
     : null;
 
   useEffect(() => {
-    const onOpenExport = () => setExportOpen((open) => !open);
+    const onOpenExport = () => exportReady && !frozen && setExportOpen((open) => !open);
     window.addEventListener('vw:open-export', onOpenExport);
     return () => window.removeEventListener('vw:open-export', onOpenExport);
-  }, []);
+  }, [exportReady, frozen]);
 
   const handleToggleDrawer = useCallback(() => {
     if (!shellNav) {
@@ -301,7 +323,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
 
   // Register Left Slot: `null` when hidden/collapsed -> renders ZERO blank gutter in LeftRail
   const leftSlot = useMemo(() => {
-    if (drawerCollapsed) return null;
+    if (!editable || drawerCollapsed) return null;
     return (
       <div className="video-left-slot">
         <WorkspaceFileTree
@@ -344,11 +366,25 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
             });
             onChangeMode('canvas');
           }}
-          onMutateFs={ws.runFsOp}
+          onMutateFs={async op => {
+            if (op.op !== 'rename' && op.op !== 'move') return ws.runFsOp(op);
+            setMovingFile(true);
+            try {
+              const ok = await ws.runFsOp(op);
+              if (ok) setOpenedComposition(null);
+              return ok;
+            } catch (cause) {
+              ws.showToast(String(cause));
+              return false;
+            } finally {
+              setMovingFile(false);
+            }
+          }}
         />
       </div>
     );
   }, [
+    editable,
     drawerCollapsed,
     editorCtx,
     handleOpenFileEntry,
@@ -367,7 +403,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
 
   // Register Right Slot: VideoRightInspector (Properties, AI image/video gen, AssetHub, Assistant)
   const rightSlot = useMemo(() => {
-    if (!wbRef.current) return null;
+    if (!editable || !wbRef.current) return null;
     return (
       <VideoRightInspector
         port={port}
@@ -382,16 +418,18 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           onChangeMode('canvas');
         }}
         onRefreshWorkspace={() => void wsRef.current.reloadWorkspace()}
-        onOpenExport={() => setExportOpen(true)}
-        onSendDirectorTurn={(text, focus, focusMode) =>
+        onOpenExport={exportReady ? () => setExportOpen(true) : undefined}
+        onSendDirectorTurn={(text, focus, focusMode, observer) =>
           onSendDirectorTurn
-            ? onSendDirectorTurn(text, focus ?? null, focusMode)
+            ? onSendDirectorTurn(text, focus ?? null, focusMode, observer)
             : Promise.resolve(false)
         }
         onForkDirectorThread={onForkDirectorThread}
       />
     );
   }, [
+    editable,
+    exportReady,
     editorCtx,
     focusedSelection,
     frozen,
@@ -419,8 +457,8 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
               {
                 id: `task:${activeVideoThread.id}`,
                 category: 'task' as const,
-                title: activeVideoThread.title || '视频导演任务',
-                meta: '运行中',
+                title: activeVideoThread.title || (isEn ? 'Director task' : '视频导演任务'),
+                meta: isEn ? 'Running' : '运行中',
               },
             ]
           : []),
@@ -428,8 +466,8 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           id: `stale:${node.nodeId}`,
           category: 'artifact' as const,
           title: node.label,
-          meta: '待更新素材',
-          actionLabel: '定位',
+          meta: isEn ? 'Changed asset' : '待更新素材',
+          actionLabel: isEn ? 'Locate' : '定位',
           onAction: () => {
             onChangeMode('canvas');
             wsRef.current.selectNodes([node.nodeId]);
@@ -440,6 +478,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
     [
       activeVideoThread?.id,
       activeVideoThread?.title,
+      isEn,
       onChangeMode,
       videoRunning,
       wb?.recentMediaJobs.length,
@@ -449,10 +488,17 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   );
 
   const slots = useMemo(
-    () => ({ leftSlot, rightSlot, overviewSummary }),
-    [leftSlot, overviewSummary, rightSlot],
+    () => ({ leftSlot, rightSlot, overviewSummary, exportReady }),
+    [leftSlot, overviewSummary, rightSlot, exportReady],
   );
   useRegisterWorkspaceView(slots);
+  if (!editable) return (
+    <section className="space-view" aria-busy={ws.loading || movingFile}>
+      {movingFile ? <p role="status">{isEn ? 'Updating file references…' : '正在更新文件引用…'}</p> : ws.loading ? <p role="status">{isEn ? 'Loading canvas…' : '正在加载画布…'}</p> :
+        <><p role="alert">{ws.error || (isEn ? 'Canvas unavailable' : '画布不可用')}</p>
+          <button className="btn-inst" onClick={() => void ws.reloadWorkspace()}>{isEn ? 'Retry' : '重试'}</button></>}
+    </section>
+  );
 
   return (
     <section className="space-view" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -475,60 +521,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           }}
         />
 
-        {ws.casConflict && (
-          <div className="error-banner" role="alert" style={{ margin: '6px 12px 0', flexWrap: 'wrap', gap: 8 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 240px' }}>
-              <span>{ws.casConflict.message}</span>
-              {(ws.casConflict.localSummary || ws.casConflict.serverSummary) && (
-                <small className="dim">
-                  {ws.casConflict.localSummary} ｜ {ws.casConflict.serverSummary}
-                </small>
-              )}
-              {ws.casConflict.reloadError && (
-                <small style={{ color: 'var(--vw-err)' }}>
-                  重载失败（本地暂存已保留）：{ws.casConflict.reloadError}
-                </small>
-              )}
-            </div>
-            <div className="action-row" style={{ flex: 'none' }}>
-              <button
-                type="button"
-                className="btn-ghost is-compact"
-                disabled={ws.casConflict.comparing}
-                onClick={() => void ws.compareConflictedDocument()}
-              >
-                {ws.casConflict.comparing
-                  ? isEn
-                    ? 'Comparing…'
-                    : '对比中…'
-                  : isEn
-                    ? 'Compare Versions'
-                    : '对比版本'}
-              </button>
-              <button
-                type="button"
-                className="btn-inst is-compact"
-                onClick={() => void ws.saveConflictedCopy()}
-              >
-                {isEn ? 'Save Copy' : '另存副本'}
-              </button>
-              <button
-                type="button"
-                className="btn-inst is-compact"
-                onClick={() => void ws.reloadConflictedDocument()}
-              >
-                {isEn ? 'Reload This File' : '仅重载此文档'}
-              </button>
-              <button
-                type="button"
-                className="btn-ghost is-compact"
-                onClick={() => void ws.discardConflictedDocument()}
-              >
-                {isEn ? 'Discard Local Edits' : '放弃本地修改'}
-              </button>
-            </div>
-          </div>
-        )}
+        <VideoSaveConflict ws={ws} isEn={isEn} />
 
         <div style={{ position: 'relative', flex: '1 1 auto', minHeight: 0, minWidth: 0, display: 'flex' }}>
         <div
@@ -536,61 +529,45 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
           className="vw-work"
           aria-hidden={floatingEditorOpen || undefined}
         >
-          {mode === 'canvas' && (
-            ws.loading && !ws.canvas ? (
-              <div
-                className="vw-figstage"
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-              >
-                <span style={{ color: 'var(--vw-text-3)' }}>正在载入无限画布…</span>
-              </div>
-            ) : ws.canvas ? (
-              <InfiniteCanvas
-                doc={ws.canvas}
-                port={port}
-                ctx={sessionCtx}
-                selectedNodeIds={ws.selectedNodeIds}
-                selectedEdgeId={ws.selectedEdgeId}
-                undoCount={ws.undoCount}
-                redoCount={ws.redoCount}
-                toast={ws.toast}
-                suppressActionBar={Boolean(exportOpen || voiceModalPath || docModalNode)}
-                onSelectNodes={ws.selectNodes}
-                onSelectEdge={ws.setSelectedEdgeId}
-                onViewportChange={ws.updateViewport}
-                onMoveNodes={ws.moveNodes}
-                onResizeNode={ws.resizeNode}
-                onDropAsset={(payload) => ws.addNodeToCanvas(payload)}
-                onOpenNode={handleOpenNode}
-                onDeleteSelected={() => ws.deleteSelectedNodes()}
-                onAddEdge={ws.addEdge}
-                onUpdateEdge={ws.updateEdge}
-                onRemoveEdge={ws.removeEdge}
-                onToggleGroupCollapse={ws.toggleGroupCollapse}
-                onRenameGroup={ws.renameGroup}
-                onCreateGroup={() => ws.createGroupFromSelection()}
-                onAddComment={(input) => ws.addComment(input)}
-                onReplyComment={ws.replyComment}
-                onToggleResolveComment={ws.toggleResolveComment}
-                onResolveStale={ws.resolveStaleNode}
-                onUndo={ws.undo}
-                onRedo={ws.redo}
-              />
-            ) : (
-              <div
-                className="vw-figstage"
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-              >
-                <span role="alert" style={{ color: 'var(--vw-err)' }}>
-                  {ws.error || '未能载入画布文档'}
-                </span>
-              </div>
-            )
+          {mode === 'canvas' && ws.canvas && (
+            <InfiniteCanvas
+              doc={ws.canvas}
+              port={port}
+              ctx={sessionCtx}
+              selectedNodeIds={ws.selectedNodeIds}
+              selectedEdgeId={ws.selectedEdgeId}
+              undoCount={ws.undoCount}
+              redoCount={ws.redoCount}
+              toast={ws.toast}
+              suppressActionBar={Boolean(exportOpen || voiceModalPath || docModalNode)}
+              onSelectNodes={ws.selectNodes}
+              onSelectEdge={ws.setSelectedEdgeId}
+              onViewportChange={ws.updateViewport}
+              onMoveNodes={ws.moveNodes}
+              onResizeNode={ws.resizeNode}
+              onDropAsset={(payload) => ws.addNodeToCanvas(payload)}
+              onOpenNode={handleOpenNode}
+              onDeleteSelected={() => ws.deleteSelectedNodes()}
+              onAddEdge={ws.addEdge}
+              onUpdateEdge={ws.updateEdge}
+              onRemoveEdge={ws.removeEdge}
+              onToggleGroupCollapse={ws.toggleGroupCollapse}
+              onRenameGroup={ws.renameGroup}
+              onCreateGroup={() => ws.createGroupFromSelection()}
+              onAddComment={(input) => ws.addComment(input)}
+              onReplyComment={ws.replyComment}
+              onToggleResolveComment={ws.toggleResolveComment}
+              onResolveStale={ws.resolveStaleNode}
+              onUndo={ws.undo}
+              onRedo={ws.redo}
+            />
           )}
 
           {mode === 'director' && (
             <DirectorStage
               rootCompositionPath={rootCompPath}
+              key={JSON.stringify([rootCompPath, openedComposition?.sequence])}
+              openedCompositionPath={openedComposition?.path}
               compositions={ws.compositions}
               compositionStates={ws.compositionStates}
               port={port}

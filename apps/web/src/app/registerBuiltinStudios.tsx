@@ -1,9 +1,10 @@
+import { WorkspaceRegistration } from './WorkspaceRegistration.tsx';
 /**
  * Registers built-in `code` and `video` studios into `StudioDescriptorRegistry`.
  * Third-party / additional studios register via `registerStudioDescriptor(...)`
  * without editing `CenterStageRouter.tsx` or `App.tsx`.
  */
-import { useCallback, useMemo } from 'react';
+import { useMemo } from 'react';
 import type { StudioDescriptor } from '../contracts/os.ts';
 import {
   useKernelSession,
@@ -33,9 +34,10 @@ function BuiltinCodeStudioStageHost() {
     derived.activeCodeThread?.id ??
     buildPreThreadQueueKey(resolvedCodeWorkspaceId, session.activeEmployee?.id, session.worktree);
 
+  if (!ops.tauriWorkspaces.some(w => w.studio_id === 'code')) return <WorkspaceRegistration studio="code" />;
   return (
     <CodeStudioStage
-      key={session.worktree}
+      key={JSON.stringify([resolvedCodeWorkspaceId, session.worktree])}
       worktree={session.worktree}
       codePort={session.codePort}
       sessionCtx={session.codeSessionCtx}
@@ -98,14 +100,7 @@ function BuiltinVideoStudioStageHost() {
   const playbookError = ops.methodsError || ops.accountError || derived.bindings.error;
 
   const activeVideoThreadId = derived.activeVideoThread?.id ?? null;
-  const handleSendDirectorTurn = useCallback(
-    (
-      text: string,
-      focus?: Parameters<typeof session.handleAssistantSend>[1],
-      focusMode?: Parameters<typeof session.handleAssistantSend>[2],
-    ) => session.handleAssistantSend(text, focus, focusMode),
-    [session],
-  );
+  const handleSendDirectorTurn = session.handleAssistantSend;
   const handleForkDirectorThread = useMemo(
     () =>
       activeVideoThreadId
@@ -130,6 +125,9 @@ function BuiltinVideoStudioStageHost() {
     [session.videoSessionCtx, video.videoFocusSelection],
   );
 
+  if (!ops.tauriWorkspaces.some(w => w.studio_id === 'video' && w.id === sessionCtx.workspace_id)) {
+    return <WorkspaceRegistration studio="video" />;
+  }
   return (
     <VideoStudioStage
       key={derived.activeVideoProject.id}

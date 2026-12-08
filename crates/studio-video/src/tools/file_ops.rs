@@ -21,7 +21,7 @@ fn trash_err(err: TrashError) -> ToolError {
     }
 }
 
-fn verify_safe_target(
+pub(super) fn verify_safe_target(
     root: &Path,
     raw: &str,
     initial: &WorkspacePath,
@@ -174,16 +174,23 @@ fn op_rename_or_move(root: &Path, action: &str, args: &Value) -> Result<(Value, 
         verify_safe_target(root, src_raw, &src, &src.abs_path)?;
         verify_safe_target(root, dst_raw, &dst, &dst.abs_path)?;
 
-        match rename_exclusive(&src.abs_path, &dst.abs_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                return Err(ToolError::Conflict(format!(
-                    "target_path already exists: {}",
-                    dst.rel_path
-                )));
-            }
-            Err(e) => return Err(e.into()),
-        }
+        let mut written = super::rename_references::with_reference_updates(
+            root,
+            &src.rel_path,
+            &dst.rel_path,
+            || {
+                verify_safe_target(root, src_raw, &src, &src.abs_path)?;
+                verify_safe_target(root, dst_raw, &dst, &dst.abs_path)?;
+                rename_exclusive(&src.abs_path, &dst.abs_path).map_err(|e| {
+                    if e.kind() == ErrorKind::AlreadyExists {
+                        ToolError::Conflict(format!("target_path already exists: {}", dst.rel_path))
+                    } else {
+                        e.into()
+                    }
+                })
+            },
+        )?;
+        written.extend([src.rel_path.clone(), dst.rel_path.clone()]);
 
         Ok((
             json!({
@@ -191,7 +198,7 @@ fn op_rename_or_move(root: &Path, action: &str, args: &Value) -> Result<(Value, 
                 "path": src.rel_path,
                 "target_path": dst.rel_path,
             }),
-            vec![src.rel_path.clone(), dst.rel_path.clone()],
+            written,
         ))
     })
 }

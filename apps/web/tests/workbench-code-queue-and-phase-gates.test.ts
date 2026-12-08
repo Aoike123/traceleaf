@@ -332,8 +332,9 @@ test('Conflict save queue tags {docPath, expectedHash} and slow reload preserves
   const reloadResult = await reloadPromise;
   assert.equal(reloadResult.preservedNewerPending, true);
   assert.equal(reloadResult.composition?.doc.name, 'v2-concurrent-edit');
-  assert.equal(slot.pending?.expectedHash, 'hash_v2_disk');
-  assert.equal(slot.hash, 'hash_v2_disk');
+  assert.equal(slot.pending?.expectedHash, 'hash_v1');
+  assert.equal(slot.hash, 'hash_v1');
+  await assert.rejects(flushSave(slot), /CAS mismatch/);
 });
 
 test('Cross-studio jump updates Studio, workspace, worktree, employee & thread atomically', () => {

@@ -1,11 +1,18 @@
+import { studioCopy } from './studioCopy.ts';
 /**
  * Bilingual dictionary (zh / en) aligned with plain creator-first naming
  * across Command, Projects, Global Libraries, and Machine Config.
  */
 export type Locale = 'zh' | 'en';
 
+function studioLabels(column: 0 | 1) {
+  return Object.fromEntries(Object.entries(studioCopy).map(([key, pair]) => [key, pair[column]])) as
+    Record<keyof typeof studioCopy, string>;
+}
+
 export const TRANSLATIONS = {
   zh: {
+    ...studioLabels(0),
     'nav.video': '视频项目',
     'nav.code': '代码项目',
     'nav.assets': '片库',
@@ -129,6 +136,7 @@ export const TRANSLATIONS = {
     'video.inspectorApply': '应用属性修改',
   },
   en: {
+    ...studioLabels(1),
     'nav.video': 'Video Projects',
     'nav.code': 'Code Projects',
     'nav.assets': 'Asset Hub',

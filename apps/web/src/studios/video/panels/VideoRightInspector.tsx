@@ -1,3 +1,5 @@
+import { useUiCopy } from '../../../lib/useUiCopy.ts';
+import type { VideoTurnObserver } from '../../../contracts/video-studio.ts';
 /**
  * Video Studio Right Slot (`rightSlot` registered in WorkspaceViewRegistry):
  * - Tab 1 (`属性与生成`): VideoNodeInspectorPane, AI Image/Video generation trigger
@@ -44,11 +46,12 @@ export interface VideoRightInspectorProps {
   frozen: boolean;
   onPlaceOnCanvas: (payload: { asset: string; label: string; kind: VideoNodeKind }) => void;
   onRefreshWorkspace: () => void;
-  onOpenExport: () => void;
+  onOpenExport?: () => void;
   onSendDirectorTurn: (
     text: string,
     focus?: VideoFocusSelection | null,
     focusMode?: AssistantFocusMode,
+    observer?: VideoTurnObserver,
   ) => Promise<boolean>;
   onForkDirectorThread?: (fromNodeId: string, title?: string) => Promise<void>;
 }
@@ -67,6 +70,7 @@ export function VideoRightInspector({
   onSendDirectorTurn,
   onForkDirectorThread,
 }: VideoRightInspectorProps) {
+  const copy = useUiCopy();
   const wb = useWorkbench();
   const assistantMessages = useScopedAssistantMessages(wb.derived.activeVideoThread?.id);
   const [tab, setTab] = useState<'inspector' | 'assistant'>('inspector');
@@ -90,8 +94,8 @@ export function VideoRightInspector({
     const matchedJob = wb.recentMediaJobs.find((j) => j.job_id === jobId);
     setGenMessage({
       text: matchedJob
-        ? `已定位生成任务 ${jobId}（${matchedJob.status} · ${matchedJob.pool_id}）`
-        : `已定位生成任务 ${jobId}`,
+        ? copy('inspector.LocatedJob', jobId, matchedJob.status, matchedJob.pool_id)
+        : copy('inspector.Located', jobId),
       isAmbiguous: matchedJob?.status === 'ambiguous',
     });
     wb.setDeepLinkTarget(null);
@@ -125,13 +129,13 @@ export function VideoRightInspector({
         });
         if (res.status === 'ambiguous') {
           setGenMessage({
-            text: res.message || '待核实（已阻断自动重试）：生图请求结果未明，已锁定防重发',
+            text: res.message || copy('inspector.AmbiguousImage'),
             isAmbiguous: true,
           });
           wb.refreshOperations();
           void port.listRecentMediaJobs?.(workspaceId).then(wb.setRecentMediaJobs).catch(() => {});
         } else {
-          setGenMessage({ text: res.message || `已生成图片：${res.outputRelPath}` });
+          setGenMessage({ text: res.message || copy('inspector.GeneratedImage', res.outputRelPath) });
           onPlaceOnCanvas({
             asset: res.outputRelPath,
             label: trimmed.slice(0, 18),
@@ -147,13 +151,13 @@ export function VideoRightInspector({
         });
         if (res.status === 'ambiguous') {
           setGenMessage({
-            text: res.message || '待核实（已阻断自动重试）：生视频请求结果未明，已锁定避免重复扣费',
+            text: res.message || copy('inspector.AmbiguousVideo'),
             isAmbiguous: true,
           });
           wb.refreshOperations();
           void port.listRecentMediaJobs?.(workspaceId).then(wb.setRecentMediaJobs).catch(() => {});
         } else {
-          setGenMessage({ text: res.message || `已生成视频：${res.outputRelPath}` });
+          setGenMessage({ text: res.message || copy('inspector.GeneratedVideo', res.outputRelPath) });
           onPlaceOnCanvas({
             asset: res.outputRelPath,
             label: trimmed.slice(0, 18),
@@ -162,7 +166,7 @@ export function VideoRightInspector({
           onRefreshWorkspace();
         }
       } else {
-        setGenMessage({ text: '当前工作区未开启媒体生成能力', isError: true });
+        setGenMessage({ text: copy('inspector.Unavailable'), isError: true });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -172,7 +176,7 @@ export function VideoRightInspector({
         void port.listRecentMediaJobs?.(workspaceId).then(wb.setRecentMediaJobs).catch(() => {});
       }
       setGenMessage({
-        text: isAmbiguous ? `待核实（已阻断自动重试）：${msg}` : msg,
+        text: isAmbiguous ? copy('inspector.Ambiguous', msg) : msg,
         isError: true,
         isAmbiguous,
       });
@@ -223,7 +227,7 @@ export function VideoRightInspector({
   return (
     <div className="right-slot-panel">
       <header className="bar">
-        <nav className="tabs" role="tablist" aria-label="视频工作区右侧栏">
+        <nav className="tabs" role="tablist" aria-label={copy('inspector.Panel')}>
           <button
             type="button"
             role="tab"
@@ -231,8 +235,7 @@ export function VideoRightInspector({
             aria-selected={tab === 'inspector'}
             onClick={() => setTab('inspector')}
           >
-            属性与生成
-          </button>
+            {copy('inspector.Properties')}</button>
           <button
             type="button"
             role="tab"
@@ -240,18 +243,17 @@ export function VideoRightInspector({
             aria-selected={tab === 'assistant'}
             onClick={() => setTab('assistant')}
           >
-            导演助手
-          </button>
+            {copy('inspector.Assistant')}</button>
         </nav>
         <div className="bar-actions">
           <button
             type="button"
             className="btn-inst is-compact"
-            disabled={frozen}
+            disabled={frozen || !onOpenExport}
             onClick={onOpenExport}
-            title={staleCount > 0 ? `${staleCount} 处素材已变更待重烘` : '打开导出配置'}
+            title={staleCount > 0 ? copy('inspector.StaleAssets', staleCount) : copy('inspector.ExportOptions')}
           >
-            <span>导出</span>
+            <span>{copy('inspector.Export')}</span>
             {staleCount > 0 && <span className="sdot is-warn" aria-hidden="true" />}
           </button>
         </div>
@@ -266,7 +268,7 @@ export function VideoRightInspector({
               aria-pressed={drawerMode === 'method'}
               onClick={() => setDrawerMode((m) => (m === 'method' ? 'none' : 'method'))}
             >
-              <span>做法 · {wb.derived.currentMethod?.title ?? '默认'}</span>
+              <span>{copy('inspector.Method')}{wb.derived.currentMethod?.title ?? copy('inspector.Default')}</span>
               <ChevronIcon size={10} />
             </button>
             <button
@@ -275,7 +277,7 @@ export function VideoRightInspector({
               aria-pressed={drawerMode === 'assets'}
               onClick={() => setDrawerMode((m) => (m === 'assets' ? 'none' : 'assets'))}
             >
-              <span>资产库拾取</span>
+              <span>{copy('inspector.AssetPicker')}</span>
               <ChevronIcon size={10} />
             </button>
           </div>
@@ -283,14 +285,13 @@ export function VideoRightInspector({
           {drawerMode === 'method' && (
             <div className="video-right-subdrawer">
               <div className="video-right-subhead">
-                <strong>绑定视频制作做法</strong>
+                <strong>{copy('inspector.BindMethod')}</strong>
                 <button
                   type="button"
                   className="btn-ghost is-compact"
                   onClick={() => wb.setActiveOverlay('combo_hub')}
                 >
-                  管理做法
-                </button>
+                  {copy('inspector.ManageMethods')}</button>
               </div>
               <div className="seg-pills">
                 {wb.methodsData
@@ -328,11 +329,11 @@ export function VideoRightInspector({
           {drawerMode === 'assets' && (
             <div className="video-right-subdrawer">
               <div className="video-right-subhead">
-                <strong>全局资产库拾取</strong>
+                <strong>{copy('inspector.GlobalAssets')}</strong>
                 <input
                   className="text-input"
                   style={{ width: 140, minHeight: 24, fontSize: 11.5 }}
-                  placeholder="筛选资产…"
+                  placeholder={copy('inspector.Filter')}
                   value={assetQuery}
                   onChange={(e) => setAssetQuery(e.target.value)}
                 />
@@ -340,7 +341,7 @@ export function VideoRightInspector({
               <div className="video-asset-picker-list">
                 {filteredAssets.length === 0 && (
                   <p className="dim" style={{ fontSize: 12, paddingBlock: 6 }}>
-                    {assetQuery.trim() ? '未找到匹配的全局资产' : '全局资产库暂无可用资产'}
+                    {assetQuery.trim() ? copy('inspector.NoMatches') : copy('inspector.Empty')}
                   </p>
                 )}
                 {filteredAssets.slice(0, 8).map((a) => (
@@ -355,7 +356,7 @@ export function VideoRightInspector({
                       disabled={assetBusyId === a.id}
                       onClick={() => void handleApplyAsset(a)}
                     >
-                      {assetBusyId === a.id ? '引入中…' : '用到项目'}
+                      {assetBusyId === a.id ? copy('inspector.Importing') : copy('inspector.UseAsset')}
                     </button>
                   </div>
                 ))}
@@ -378,7 +379,7 @@ export function VideoRightInspector({
 
           <section className="video-gen-card">
             <div className="video-right-subhead">
-              <strong>AI 媒体生成</strong>
+              <strong>{copy('inspector.GenerateMedia')}</strong>
               <div className="seg-pills">
                 <button
                   type="button"
@@ -386,16 +387,14 @@ export function VideoRightInspector({
                   aria-pressed={mediaKind === 'image'}
                   onClick={() => setMediaKind('image')}
                 >
-                  生成图片
-                </button>
+                  {copy('inspector.GenerateImage')}</button>
                 <button
                   type="button"
                   className="btn-ghost is-compact"
                   aria-pressed={mediaKind === 'video'}
                   onClick={() => setMediaKind('video')}
                 >
-                  生成视频
-                </button>
+                  {copy('inspector.GenerateVideo')}</button>
               </div>
             </div>
             <textarea
@@ -404,8 +403,8 @@ export function VideoRightInspector({
               style={{ width: '100%', marginTop: 8, fontSize: 12 }}
               placeholder={
                 mediaKind === 'image'
-                  ? '描述需要生成的分镜参考画面或视觉风格…'
-                  : '描述镜头运动与主体动态，生成后自动置入画布…'
+                  ? copy('inspector.ImagePrompt')
+                  : copy('inspector.VideoPrompt')
               }
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
@@ -430,10 +429,10 @@ export function VideoRightInspector({
                 type="button"
                 className="btn-ink is-compact"
                 disabled={!prompt.trim() || generating || hasAmbiguousGenAlert}
-                title={hasAmbiguousGenAlert ? '存在待核实的媒体生成请求，已阻断自动重试' : undefined}
+                title={hasAmbiguousGenAlert ? copy('inspector.GenerationHeld') : undefined}
                 onClick={() => void runMediaGenerate()}
               >
-                {generating ? '生成中…' : mediaKind === 'image' ? '生成图片并置入画布' : '生成视频并置入画布'}
+                {generating ? copy('inspector.Generating') : mediaKind === 'image' ? copy('inspector.PlaceImage') : copy('inspector.PlaceVideo')}
               </button>
             </div>
           </section>
@@ -455,7 +454,7 @@ export function VideoRightInspector({
             suggestions={ASSISTANT_SUGGESTION_TEMPLATES}
             messages={assistantMessages}
             queue={wb.getTurnQueue(videoQueueScopeKey)}
-            onSend={(text, focus, focusMode) => onSendDirectorTurn(text, focus, focusMode)}
+            onSend={onSendDirectorTurn}
             onSteerTurn={
               wb.derived.activeVideoThread
                 ? (text, pinnedThreadId) =>

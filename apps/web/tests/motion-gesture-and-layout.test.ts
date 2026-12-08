@@ -35,9 +35,7 @@ import {
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(TESTS_DIR, '..', 'src');
 
-function readSrc(relPath: string): string {
-  return fs.readFileSync(path.join(SRC_ROOT, relPath), 'utf8');
-}
+import { readWorkbenchSource as readSrc } from './readWorkbenchSource.ts';
 
 test('DarkroomSelect initializes highlight on open and preserves active item across options array churn', () => {
   const initialOptions = [

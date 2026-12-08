@@ -1,291 +1,61 @@
-import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import {
-  useEscapeLayer,
-  useOptionalShellNavigation,
-  usePortalModalInert,
-} from '../../app/contexts/ShellNavigationContext.tsx';
-import type { VideoProjectEntry } from '../../contracts/os.ts';
-import {
-  applyAssetToProject,
-  listGlobalAssets,
-  restoreGlobalAsset,
-  trashGlobalAsset,
-  upsertGlobalAsset,
-  type GlobalAssetRecord,
-  type UpsertGlobalAssetRequest,
-} from '../../lib/bridge/platform.ts';
 import { BackArrowIcon, CloseIcon } from '../../shell/Icons.tsx';
 import { getOrCreateDarkroomPortalRoot } from '../../shell/shellTelemetryHelpers.ts';
 import { AssetForm } from './AssetForm.tsx';
 import { AssetCover, AssetDetail } from './AssetDetail.tsx';
-import { assetKindLabels, getAssetKind } from './assetFields.ts';
+import { assetKindKeys, getAssetKind } from './assetFields.ts';
+import { createEmptyTrashSnapshot } from './assetTrashBatch.ts';
 import {
-  createEmptyTrashSnapshot,
-  executeLockedBatchTrashDelete,
-  type EmptyTrashSnapshot,
-} from './assetTrashBatch.ts';
-import '/src/stages/assets/assets.css';
-
-export interface AssetHubStageProps {
-  videoProjects: VideoProjectEntry[];
-  onApplyToProject?: (assetId: string, workspaceId: string) => Promise<void> | void;
-}
-
-const tabs = [
-  ['all', '全部'],
-  ['picture', '画面'],
-  ['shot', '镜头'],
-  ['voice', '音色'],
-  ['template', '模板'],
-  ['trash', '回收站'],
-] as const;
-
-type Tab = (typeof tabs)[number][0];
-
-const projectKinds = {
-  picture: 'image',
-  shot: 'video',
-  audio: 'audio',
-  voice: 'voice',
-  template: 'composition',
-} as const;
-
-export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStageProps) {
-  const [tab, setTab] = useState<Tab>('all');
-  const [query, setQuery] = useState('');
-  const [records, setRecords] = useState<GlobalAssetRecord[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [reload, setReload] = useState(0);
-  const [loadError, setLoadError] = useState('');
-  const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
-  const [emptyTrashModal, setEmptyTrashModal] = useState<EmptyTrashSnapshot | null>(null);
-  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState<GlobalAssetRecord | null>(null);
-  const [permanentDeleteError, setPermanentDeleteError] = useState('');
-  const [cardMenu, setCardMenu] = useState<{ x: number; y: number; asset: GlobalAssetRecord } | null>(null);
-  const permDialogRef = useRef<HTMLDivElement | null>(null);
-  const permOpenerRef = useRef<HTMLElement | null>(null);
-  const hasShellNav = Boolean(useOptionalShellNavigation());
-  const inTrash = tab === 'trash';
-  usePortalModalInert(Boolean(emptyTrashModal || confirmPermanentDelete));
-
-  useEscapeLayer(
-    2,
-    Boolean(emptyTrashModal),
-    () => {
-      if (busy) return true;
-      setEmptyTrashModal(null);
-      return true;
-    },
-    'asset-empty-trash',
-  );
-
-  useEscapeLayer(
-    2,
-    Boolean(confirmPermanentDelete),
-    () => {
-      if (busy) return true;
-      setConfirmPermanentDelete(null);
-      setPermanentDeleteError('');
-      return true;
-    },
-    'asset-perm-delete',
-  );
-
-  useEscapeLayer(
-    2,
-    Boolean(cardMenu),
-    () => {
-      setCardMenu(null);
-      return true;
-    },
-    'asset-card-menu',
-  );
-
-  useEffect(() => {
-    if (!confirmPermanentDelete) {
-      const opener = permOpenerRef.current;
-      permOpenerRef.current = null;
-      if (opener && opener.isConnected) opener.focus({ preventScroll: true });
-      return;
-    }
-    permOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const raf = requestAnimationFrame(() => {
-      const cancelBtn = permDialogRef.current?.querySelector<HTMLButtonElement>('button.btn-ghost');
-      (cancelBtn ?? permDialogRef.current)?.focus({ preventScroll: true });
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [confirmPermanentDelete]);
-
-  useEffect(() => {
-    if (!cardMenu) return;
-    const close = () => setCardMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (!hasShellNav && e.key === 'Escape') setCardMenu(null);
-    };
-    window.addEventListener('click', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('click', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [cardMenu, hasShellNav]);
-
-  useEffect(() => {
-    let current = true;
-    setLoading(true);
-    setLoadError('');
-    void listGlobalAssets({ include_trashed: inTrash })
-      .then((items) => { if (current) setRecords(items); })
-      .catch((error) => { if (current) setLoadError(String(error)); })
-      .finally(() => { if (current) setLoading(false); });
-    return () => { current = false; };
-  }, [inTrash, reload]);
-
-  const needle = query.trim().toLowerCase();
-  const isFiltered = needle.length > 0;
-  const visible = records.filter((asset) => {
-    const categoryMatches = tab === 'all' || tab === 'trash' || getAssetKind(asset) === tab;
-    const matches = [asset.title, asset.summary, asset.pack, ...asset.tags].join(' ').toLowerCase();
-    return asset.trashed === inTrash && categoryMatches && matches.includes(needle);
-  });
-  const selected = records.find((asset) => asset.id === selectedId && asset.trashed === inTrash);
-  const gridScrollRef = useRef<HTMLDivElement | null>(null);
-  const handleBackToGrid = () => {
-    setSelectedId(null);
-    setEditing(false);
-    requestAnimationFrame(() => {
-      const firstCard = gridScrollRef.current?.querySelector<HTMLButtonElement>('.asset-card');
-      firstCard?.focus({ preventScroll: true });
-    });
-  };
-
-  function selectTab(value: Tab) {
-    if (value === tab) return;
-    setTab(value);
-    setSelectedId(null);
-    setEditing(false);
-    setCreating(false);
-  }
-
-  async function save(request: UpsertGlobalAssetRequest) {
-    setBusy(true);
-    try {
-      const asset = await upsertGlobalAsset(request);
-      if (!request.id) setQuery('');
-      if (tab !== 'all' && (getAssetKind(asset) !== tab || inTrash)) setTab('all');
-      setRecords((current) => [asset, ...current.filter((item) => item.id !== asset.id)]);
-      setSelectedId(asset.id);
-      setCreating(false);
-      setEditing(false);
-      setMessage({ text: request.id ? '资产已更新' : '资产已录入' });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function changeTrash(asset: GlobalAssetRecord, permanent = false): Promise<boolean> {
-    const wasTrashed = asset.trashed;
-    setBusy(true);
-    setMessage(null);
-    if (permanent) setPermanentDeleteError('');
-    try {
-      if (wasTrashed && !permanent) await restoreGlobalAsset(asset.id);
-      else await trashGlobalAsset(asset.id, permanent);
-      setRecords((current) => current.filter((item) => item.id !== asset.id));
-      setSelectedId((prev) => (prev === asset.id ? null : prev));
-      setMessage({ text: permanent ? '已彻底删除资产' : wasTrashed ? '资产已恢复' : '资产已移入回收站' });
-      return true;
-    } catch (error) {
-      const errText = error instanceof Error ? error.message : String(error);
-      if (permanent) setPermanentDeleteError(errText);
-      else setMessage({ text: errText, error: true });
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function requestPermanentDelete(asset: GlobalAssetRecord) {
-    setPermanentDeleteError('');
-    setConfirmPermanentDelete(asset);
-  }
-
-  async function confirmSinglePermanentDelete() {
-    if (!confirmPermanentDelete || busy) return;
-    const ok = await changeTrash(confirmPermanentDelete, true);
-    if (ok) {
-      setConfirmPermanentDelete(null);
-      setPermanentDeleteError('');
-    }
-  }
-
-  async function restoreAllTrash() {
-    if (!visible.length || busy) return;
-    setBusy(true);
-    setMessage(null);
-    try {
-      await Promise.all(visible.map((item) => restoreGlobalAsset(item.id)));
-      const ids = new Set(visible.map((item) => item.id));
-      setRecords((current) => current.filter((item) => !ids.has(item.id)));
-      setSelectedId(null);
-      setMessage({ text: `已恢复 ${visible.length} 项资产` });
-    } catch (error) {
-      setMessage({ text: String(error), error: true });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function emptyTrash() {
-    if (!emptyTrashModal || emptyTrashModal.count === 0 || busy) return;
-    setBusy(true);
-    setMessage(null);
-    try {
-      const outcome = await executeLockedBatchTrashDelete(emptyTrashModal, (id) =>
-        trashGlobalAsset(id, true),
-      );
-      if (outcome.succeededIds.length > 0) {
-        const removedSet = new Set(outcome.succeededIds);
-        setRecords((current) => current.filter((item) => !removedSet.has(item.id)));
-        if (selectedId && removedSet.has(selectedId)) {
-          setSelectedId(null);
-        }
-      }
-      if (outcome.remainingSnapshot) {
-        setEmptyTrashModal(outcome.remainingSnapshot);
-        setMessage({ text: outcome.summaryMessage, error: true });
-      } else {
-        setEmptyTrashModal(null);
-        setMessage({ text: outcome.summaryMessage });
-      }
-    } catch (error) {
-      setMessage({ text: String(error), error: true });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function apply(asset: GlobalAssetRecord, workspaceId: string) {
-    setBusy(true);
-    setMessage(null);
-    let applied = false;
-    try {
-      await applyAssetToProject(asset.id, workspaceId);
-      applied = true;
-      await onApplyToProject?.(asset.id, workspaceId);
-      setMessage({ text: '资产已用到项目' });
-    } catch (error) {
-      setMessage({ text: applied ? `资产已用到项目，刷新失败：${String(error)}` : String(error), error: true });
-    } finally {
-      setBusy(false);
-    }
-  }
-
+  tabs,
+  projectKinds,
+  useAssetCatalog,
+  type AssetHubStageProps,
+} from './useAssetCatalog.ts';
+import './assets.css';
+export type { AssetHubStageProps } from './useAssetCatalog.ts';
+export function AssetHubStage(props: AssetHubStageProps) {
+  const {videoProjects} = props;
+  const {
+    copy,
+    tab,
+    query,
+    setQuery,
+    selectedId,
+    setSelectedId,
+    creating,
+    setCreating,
+    editing,
+    setEditing,
+    loading,
+    busy,
+    setReload,
+    loadError,
+    message,
+    emptyTrashModal,
+    setEmptyTrashModal,
+    confirmPermanentDelete,
+    setConfirmPermanentDelete,
+    permanentDeleteError,
+    setPermanentDeleteError,
+    cardMenu,
+    setCardMenu,
+    permDialogRef,
+    inTrash,
+    needle,
+    isFiltered,
+    visible,
+    selected,
+    gridScrollRef,
+    handleBackToGrid,
+    selectTab,
+    save,
+    changeTrash,
+    requestPermanentDelete,
+    confirmSinglePermanentDelete,
+    restoreAllTrash,
+    emptyTrash,
+    apply,
+  } = useAssetCatalog(props);
   const portalTarget =
     emptyTrashModal || confirmPermanentDelete ? getOrCreateDarkroomPortalRoot() : null;
 
@@ -298,7 +68,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
         <div
           className="seg"
           role="tablist"
-          aria-label="资产分类"
+          aria-label={copy('asset.AssetCategories')}
           style={{ gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', flex: 'none' }}
         >
           {tabs.map(([value, label]) => (
@@ -314,7 +84,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 selectTab(value);
               }}
             >
-              {label}
+              {copy(label)}
             </button>
           ))}
         </div>
@@ -322,15 +92,15 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           <input
             type="search"
             className="dk-input"
-            aria-label="搜索资产"
-            placeholder="搜索资产"
+            aria-label={copy('asset.SearchAssets')}
+            placeholder={copy('asset.SearchAssets')}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
           {inTrash && visible.length > 0 && (
             <div className="action-row">
               <button type="button" className="btn-xs" disabled={busy} onClick={() => void restoreAllTrash()}>
-                批量恢复 ({visible.length})
+                {copy('asset.RestoreAll')}{visible.length})
               </button>
               <button
                 type="button"
@@ -338,12 +108,12 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 disabled={busy}
                 aria-label={
                   isFiltered
-                    ? `永久删除筛选结果 (${visible.length}) / Delete filtered items`
-                    : `清空回收站 (${visible.length})`
+                    ? copy('asset.DeleteFilteredItems0', visible.length)
+                    : copy('asset.EmptyTrash0', visible.length)
                 }
                 onClick={() => setEmptyTrashModal(createEmptyTrashSnapshot(visible, { isFiltered }))}
               >
-                {isFiltered ? `永久删除筛选结果 (${visible.length})` : '清空回收站'}
+                {isFiltered ? copy('asset.DeleteFilteredItems0Filtered', visible.length) : copy('asset.EmptyTrash')}
               </button>
             </div>
           )}
@@ -353,7 +123,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               setSelectedId(null);
               setEditing(false);
             }}>
-              + 录入资产
+              {copy('asset.AddAsset')}
             </button>
           )}
         </div>
@@ -375,14 +145,14 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               />
             </div>
           )}
-          {loading ? <p className="dim" role="status">正在加载资产…</p> : loadError ? (
+          {loading ? <p className="dim" role="status">{copy('asset.LoadingAssets')}</p> : loadError ? (
             <div className="error-banner" role="alert">
               <span>{loadError}</span>
-              <button type="button" className="btn-xs" onClick={() => setReload((n) => n + 1)}>重试</button>
+              <button type="button" className="btn-xs" onClick={() => setReload((n) => n + 1)}>{copy('asset.Retry')}</button>
             </div>
           ) : visible.length === 0 ? (
             <div className="all-clear-line">
-              <span className="dim">{needle ? '没有匹配的资产' : inTrash ? '回收站为空' : '当前分类暂无资产'}</span>
+              <span className="dim">{needle ? copy('asset.NoMatchingAssets') : inTrash ? copy('asset.TrashIsEmpty') : copy('asset.NoAssetsInThisCategory')}</span>
               {!inTrash && !needle && (
                 <button
                   type="button"
@@ -393,7 +163,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                     setEditing(false);
                   }}
                 >
-                  + 录入首个资产
+                  {copy('asset.AddFirstAsset')}
                 </button>
               )}
             </div>
@@ -433,7 +203,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                   <AssetCover asset={asset} card />
                   <span className="asset-card-meta">
                     <strong>{asset.title}</strong>
-                    <small className="dim">{assetKindLabels[kind]} · {asset.pack}</small>
+                    <small className="dim">{copy(assetKindKeys[kind])} · {asset.pack}</small>
                   </span>
                 </button>
               );
@@ -443,24 +213,24 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
         {selected && (
           <aside
             className="asset-hub-drawer asset-detail-drawer"
-            aria-label="资产详情"
+            aria-label={copy('asset.AssetDetails')}
           >
             <div className="asset-detail-head">
               <button
                 type="button"
                 className="btn-ghost is-compact asset-detail-back"
-                aria-label="返回资产列表"
+                aria-label={copy('asset.ReturnToAssetList')}
                 disabled={busy}
                 onClick={handleBackToGrid}
               >
                 <BackArrowIcon size={12} />
-                <span>返回列表</span>
+                <span>{copy('asset.BackToList')}</span>
               </button>
               <strong className="ellipsis asset-detail-title">{selected.title}</strong>
               <button
                 type="button"
                 className="icon-btn asset-detail-close"
-                aria-label="关闭资产详情"
+                aria-label={copy('asset.CloseAssetDetails')}
                 disabled={busy}
                 onClick={() => setSelectedId(null)}
               >
@@ -505,7 +275,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               setEditing(false);
             }}
           >
-            查看详情
+            {copy('asset.ViewDetails')}
           </button>
           {!cardMenu.asset.trashed && (
             <button
@@ -519,7 +289,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 setEditing(true);
               }}
             >
-              编辑资产
+              {copy('asset.EditAsset')}
             </button>
           )}
           <button
@@ -532,7 +302,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               void changeTrash(target);
             }}
           >
-            {cardMenu.asset.trashed ? '恢复资产' : '移入回收站'}
+            {cardMenu.asset.trashed ? copy('asset.RestoreAsset') : copy('asset.MoveToTrash')}
           </button>
           {cardMenu.asset.trashed && (
             <button
@@ -545,7 +315,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 requestPermanentDelete(target);
               }}
             >
-              彻底删除
+              {copy('asset.PermanentlyDelete')}
             </button>
           )}
         </div>
@@ -570,12 +340,12 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <strong id="asset-empty-trash-title">
-                {emptyTrashModal.isFiltered ? '确认永久删除筛选结果' : '确认清空回收站'}
+                {emptyTrashModal.isFiltered ? copy('asset.DeleteFilteredItems') : copy('asset.EmptyTrashFiltered')}
               </strong>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="关闭确认窗口"
+                aria-label={copy('asset.CloseConfirmation')}
                 disabled={busy}
                 onClick={() => setEmptyTrashModal(null)}
               >
@@ -585,18 +355,18 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
             <p className="dim" style={{ margin: '10px 0 6px', fontSize: 13 }}>
               {emptyTrashModal.isFiltered ? (
                 <>
-                  即将永久删除当前筛选命中的 <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> 项回收站资产（Delete filtered items）。
+                  {copy('asset.PermanentlyDeleteFiltered')} <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> {copy('asset.matchingAssetsFromTheTrash')}
                 </>
               ) : (
                 <>
-                  即将永久删除回收站中的 <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> 项资产。
+                  {copy('asset.PermanentlyDeleteFiltered')} <strong style={{ color: 'var(--fg)' }}>{emptyTrashModal.count}</strong> {copy('asset.assetsFromTheTrash')}
                 </>
               )}
             </p>
             <p className="dim" style={{ margin: '0 0 8px', fontSize: 12 }}>
-              列表已按打开弹窗时的筛选快照锁定，仅删除以下 {emptyTrashModal.count} 项，不可恢复：
+              {copy('asset.TheSelectionIsLockedTheFollowing')} {emptyTrashModal.count} {copy('asset.itemsWillBePermanentlyDeleted')}
             </p>
-            <ul className="asset-trash-confirm-list" aria-label="即将删除的资产名称">
+            <ul className="asset-trash-confirm-list" aria-label={copy('asset.AssetsToDelete')}>
               {emptyTrashModal.ids.map((id) => (
                 <li key={id} className="ellipsis">
                   {emptyTrashModal.titlesById[id] ?? id}
@@ -615,7 +385,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 disabled={busy}
                 onClick={() => setEmptyTrashModal(null)}
               >
-                取消
+                {copy('asset.Cancel')}
               </button>
               <button
                 type="button"
@@ -624,10 +394,10 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 onClick={() => void emptyTrash()}
               >
                 {busy
-                  ? '正在批量删除…'
+                  ? copy('asset.Deleting')
                   : emptyTrashModal.failedIds.length > 0
-                    ? `重试失败项 (${emptyTrashModal.count})`
-                    : `确认永久删除 (${emptyTrashModal.count})`}
+                    ? copy('asset.RetryFailedItems0', emptyTrashModal.count)
+                    : copy('asset.PermanentlyDelete0', emptyTrashModal.count)}
               </button>
             </div>
           </div>
@@ -655,11 +425,11 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
             style={{ width: 'min(440px, calc(100vw - 32px))', padding: 18 }}
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <strong id="asset-perm-del-title">确认彻底删除资产</strong>
+              <strong id="asset-perm-del-title">{copy('asset.PermanentlyDeleteAsset')}</strong>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="关闭确认窗口"
+                aria-label={copy('asset.CloseConfirmation')}
                 disabled={busy}
                 onClick={() => {
                   setConfirmPermanentDelete(null);
@@ -670,10 +440,10 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
               </button>
             </div>
             <p className="dim" style={{ margin: '10px 0 6px', fontSize: 13 }}>
-              即将永久删除资产「<strong style={{ color: 'var(--fg)' }}>{confirmPermanentDelete.title}</strong>」。
+              {copy('asset.PermanentlyDeleteAssetFiltered')}<strong style={{ color: 'var(--fg)' }}>{confirmPermanentDelete.title}</strong>」。
             </p>
             <p className="dim" style={{ margin: '0 0 12px', fontSize: 12 }}>
-              此操作不可撤销，将从全局资产库与本地存储索引中永久清除；已复制到各视频项目目录的独立素材文件不受影响。
+              {copy('asset.ThisRemovesTheAssetFromTheLibraryAndLocalIndexProjectCopiesAreKept')}
             </p>
             {permanentDeleteError && (
               <div className="error-banner" role="alert" style={{ marginBottom: 12 }}>
@@ -690,7 +460,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                   setPermanentDeleteError('');
                 }}
               >
-                取消
+                {copy('asset.Cancel')}
               </button>
               <button
                 type="button"
@@ -698,7 +468,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
                 disabled={busy}
                 onClick={() => void confirmSinglePermanentDelete()}
               >
-                {busy ? '正在彻底删除…' : '确认彻底删除'}
+                {busy ? copy('asset.DeletingFiltered') : copy('asset.ConfirmDeletion')}
               </button>
             </div>
           </div>

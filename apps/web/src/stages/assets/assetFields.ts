@@ -1,3 +1,4 @@
+import { t, type Locale } from '../../lib/i18n.ts';
 import type { GlobalAssetRecord, UpsertGlobalAssetRequest } from '../../lib/bridge/platform.ts';
 
 export const assetKindLabels = {
@@ -6,6 +7,10 @@ export const assetKindLabels = {
   audio: '音频',
   voice: '音色',
   template: '模板',
+} as const;
+
+export const assetKindKeys = {
+  picture: 'asset.Pictures', shot: 'asset.Shots', audio: 'asset.Audio', voice: 'asset.Voices', template: 'asset.Templates',
 } as const;
 
 export type AssetKind = keyof typeof assetKindLabels;
@@ -28,17 +33,18 @@ export function assetRequest(
   fields: FormData,
   kind: AssetKind,
   original?: GlobalAssetRecord,
+  lang: Locale = 'zh',
 ): UpsertGlobalAssetRequest {
   const read = (field: string) => String(fields.get(field) ?? '').trim();
   const title = read('title');
   const pack = read('pack');
-  if (!title || !pack) throw new Error('请填写名称和所属模块');
+  if (!title || !pack) throw new Error(t(lang, 'asset.InvalidName'));
   const source = read('source').replace(/\\/g, '/');
   if (/^(\/|[a-z]:)/i.test(source) || source.split('/').includes('..')) {
-    throw new Error('请填写素材的相对路径');
+    throw new Error(t(lang, 'asset.InvalidPath'));
   }
   const preview = read('preview');
-  if (preview && !assetPreviewUrl(preview)) throw new Error('请填写可用的媒体预览地址');
+  if (preview && !assetPreviewUrl(preview)) throw new Error(t(lang, 'asset.InvalidPreview'));
   const category = kind === 'template' || kind === 'voice' ? kind : 'media';
   const metadata = { ...original?.metadata_json };
   if (category === 'media') metadata.media_kind = kind;

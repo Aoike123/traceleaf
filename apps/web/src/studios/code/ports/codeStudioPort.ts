@@ -173,7 +173,8 @@ export class TauriCodeStudioAdapter implements CodeStudioPort {
       return ctx;
     }
 
-    const scopeKey = `${ctx.workspace_id}:${ctx.role_id}:${ctx.root_path}`;
+    const employeeId = typeof ctx.focus_json?.employee_id === 'string' ? ctx.focus_json.employee_id : null;
+    const scopeKey = JSON.stringify([ctx.workspace_id, ctx.role_id, ctx.root_path, employeeId, ctx.focus_json?.worktree]);
     let pending = this.pendingThreads.get(scopeKey);
     if (!pending) {
       const track: ExecutionTrack = resolveDefaultCodeTrack(
@@ -183,6 +184,7 @@ export class TauriCodeStudioAdapter implements CodeStudioPort {
       pending = createThread({
         workspace_id: ctx.workspace_id,
         studio_id: 'code',
+        employee_id: employeeId,
         role_id: ctx.role_id || 'rust_architect',
         title: `Code · ${ctx.workspace_id}`,
         track,

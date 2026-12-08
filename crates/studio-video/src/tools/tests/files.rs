@@ -375,3 +375,64 @@ fn reserved_directories_reject_git_meridian_vw_case_dot_short_names_and_symlinks
         "ref: refs/heads/main\n"
     );
 }
+
+#[test]
+fn rename_rewrites_canvas_and_nested_composition_sources() {
+    let t = Tree::new();
+    let ctx = t.ctx();
+    t.write("project/assets/source.mp4", "video");
+    t.write(
+        "project/canvas.json",
+        r#"{"nodes":[{"asset":"assets/source.mp4"}]}"#,
+    );
+    t.write(
+        "project/cuts/sub.composition.json",
+        r#"{"sources":{"shot":{"path":"assets/source.mp4"}}}"#,
+    );
+    let args = json!({"action":"rename","path":"assets","target_path":"footage"});
+    dispatch_local_tool(&t.path("data"), &[], &ctx, "vw_file_ops", &args).unwrap();
+    let canvas = read_canvas(&ctx.root_path).unwrap();
+    assert_eq!(canvas["canvas"]["nodes"][0]["asset"], "footage/source.mp4");
+    let comp: Value =
+        serde_json::from_slice(&fs::read(t.path("project/cuts/sub.composition.json")).unwrap())
+            .unwrap();
+    assert_eq!(comp["sources"]["shot"]["path"], "footage/source.mp4");
+    assert!(t.path("project/footage/source.mp4").exists());
+}
+
+#[test]
+fn failed_rename_restores_the_original_reference_bytes() {
+    let t = Tree::new();
+    let ctx = t.ctx();
+    let before = r#"{"sources": {"a": {"path":"before.mp4"}}}"#;
+    t.write("project/cuts/main.composition.json", before);
+    let result = super::super::rename_references::with_reference_updates(
+        &ctx.root_path,
+        "before.mp4",
+        "after.mp4",
+        || Err(ToolError::Conflict("target changed".into())),
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read_to_string(t.path("project/cuts/main.composition.json")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn guarded_missing_canvas_cannot_replace_corrupted_bytes() {
+    let t = Tree::new();
+    let ctx = t.ctx();
+    t.write("project/canvas.json", "incomplete {");
+    let result = node_write(
+        &ctx.root_path,
+        &json!({
+            "path":"canvas.json", "expected_hash":"missing", "create_if_missing":true, "text":"{}"
+        }),
+    );
+    assert!(matches!(result, Err(ToolError::Conflict(_))));
+    assert_eq!(
+        fs::read_to_string(t.path("project/canvas.json")).unwrap(),
+        "incomplete {"
+    );
+}

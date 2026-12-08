@@ -1,17 +1,13 @@
+import { isCanvasDocument } from './canvasDocument.ts';
 /**
  * Tauri Video Studio Adapter: real `studio_call_tool` IPC + lazy thread hydration.
  */
 import type {
-  ComboHubRecord,
-  EmployeeRecord,
   ExecutionTrack,
   LegacyInventory,
   MediaJobTelemetry,
-  MethodComboBinding,
-  PoolEndpoint,
   QaGateReport,
   RenderJob,
-  RoleRoute,
   StudioSessionCtx,
 } from '../../../contracts/os.ts';
 import type {
@@ -34,7 +30,6 @@ import type {
   WorkspaceFsOp,
   WorkspaceScanResult,
 } from '../../../contracts/video-studio.ts';
-import { buildExecutionTrack, resolveConfigCascade } from '../../../app/hooks/trackResolution.ts';
 import {
   cancelQueuedRender,
   convertFileSrc,
@@ -55,70 +50,8 @@ import {
   normalizeVoiceDoc,
 } from './videoPortShared.ts';
 
-export interface TauriVideoAdapterOptions {
-  defaultTrack?: ExecutionTrack;
-  getDefaultTrack?: () => ExecutionTrack;
-  endpoints?: readonly PoolEndpoint[];
-  roleRoutes?: readonly RoleRoute[];
-  comboHubs?: readonly ComboHubRecord[];
-  methodComboBindings?: readonly MethodComboBinding[];
-  projectMethodId?: string | null;
-  activeEmployee?: EmployeeRecord | null;
-  model?: string;
-  effort?: string;
-}
-
-export function resolveDefaultVideoTrack(
-  options: TauriVideoAdapterOptions,
-  roleId = 'video_director',
-): ExecutionTrack {
-  const fromHook = options.getDefaultTrack?.();
-  if (fromHook) return fromHook;
-  if (options.defaultTrack) return options.defaultTrack;
-  const endpoints = options.endpoints ?? [];
-  if (endpoints.length > 0) {
-    const effectiveRoleId = roleId || options.activeEmployee?.role_id || 'video_director';
-    if (options.activeEmployee || (options.comboHubs && options.comboHubs.length > 0)) {
-      const cascade = resolveConfigCascade({
-        thread: {
-          role_id: effectiveRoleId,
-          studio_id: 'video',
-          track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
-        },
-        employee: options.activeEmployee ?? null,
-        methodId: options.activeEmployee?.method_id ?? options.projectMethodId ?? null,
-        projectMethodId: options.projectMethodId ?? null,
-        comboHubs: options.comboHubs ?? [],
-        methodComboBindings: options.methodComboBindings ?? [],
-        endpoints,
-        roleRoutes: options.roleRoutes ?? [],
-        requestedModel: options.model || null,
-        requestedEffort: options.effort || null,
-      });
-      if (
-        cascade.effectiveTrack.track !== 'adaptive' ||
-        cascade.effectiveTrack.pool_chain.length > 0
-      ) {
-        return cascade.effectiveTrack;
-      }
-    }
-    return buildExecutionTrack({
-      endpoints,
-      roleRoutes: options.roleRoutes ?? [],
-      roleId: effectiveRoleId,
-      studioId: 'video',
-      mode: 'adaptive',
-      model: options.model || null,
-      effort: options.effort || null,
-    }).track;
-  }
-  return {
-    track: 'adaptive',
-    pool_chain: [],
-    model: null,
-    reasoning_effort: null,
-  };
-}
+import { resolveDefaultVideoTrack, type TauriVideoAdapterOptions } from './videoSessionTrack.ts';
+export { resolveDefaultVideoTrack, type TauriVideoAdapterOptions } from './videoSessionTrack.ts';
 
 export class TauriVideoStudioAdapter implements VideoStudioPort {
   readonly mode = 'tauri' as const;
@@ -128,7 +61,7 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
     ttsSynthesis: true,
   };
 
-  private readonly threadCache = new Map<string, string>();
+  private readonly threadCache = new Map<string, Promise<string>>();
   private readonly trashIds = new Map<string, string>();
   private readonly options: TauriVideoAdapterOptions;
 
@@ -140,41 +73,31 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
     return resolveDefaultVideoTrack(this.options, roleId);
   }
 
-  private async ensureSessionCtx(ctx: StudioSessionCtx, write: boolean): Promise<StudioSessionCtx> {
-    const roleId = ctx.role_id || 'director';
-    const normalizedCtx: StudioSessionCtx = { ...ctx, role_id: roleId };
-    if (!write) return normalizedCtx;
-    const cacheKey = `${normalizedCtx.workspace_id}:${roleId}`;
-    const cached = this.threadCache.get(cacheKey);
-    if (cached) {
-      return { ...normalizedCtx, thread_id: cached };
+  private async ensureSessionCtx(ctx: StudioSessionCtx): Promise<StudioSessionCtx> {
+    if (ctx.thread_id) return ctx;
+    const roleId = ctx.role_id || 'video_director';
+    const employeeId = this.options.activeEmployee?.id;
+    const key = JSON.stringify([ctx.workspace_id, ctx.root_path, roleId, employeeId]);
+    let pending = this.threadCache.get(key);
+    if (!pending) {
+      pending = createThread({
+        workspace_id: ctx.workspace_id, studio_id: 'video', role_id: roleId,
+        employee_id: employeeId, title: '视频导演会话', track: this.resolveDefaultTrack(roleId),
+      }).then(handle => handle.thread_id).catch(error => {
+        this.threadCache.delete(key);
+        throw error;
+      });
+      this.threadCache.set(key, pending);
     }
-    if (
-      normalizedCtx.thread_id &&
-      !normalizedCtx.thread_id.startsWith('video-inspection') &&
-      !normalizedCtx.thread_id.startsWith('thr_preview_')
-    ) {
-      this.threadCache.set(cacheKey, normalizedCtx.thread_id);
-      return normalizedCtx;
-    }
-    const created = await createThread({
-      workspace_id: normalizedCtx.workspace_id,
-      studio_id: 'video',
-      role_id: roleId,
-      title: '视频导演会话',
-      track: this.resolveDefaultTrack(roleId),
-    });
-    this.threadCache.set(cacheKey, created.thread_id);
-    return { ...normalizedCtx, thread_id: created.thread_id };
+    return { ...ctx, role_id: roleId, thread_id: await pending };
   }
 
   private async callTool<T>(
     ctx: StudioSessionCtx,
     name: string,
     args: Record<string, unknown>,
-    write: boolean,
   ): Promise<T> {
-    const resolvedCtx = await this.ensureSessionCtx(ctx, write);
+    const resolvedCtx = await this.ensureSessionCtx(ctx);
     const result = await studioCallTool<T & { error?: string }>(
       'video',
       resolvedCtx,
@@ -188,12 +111,12 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
 
   async scanWorkspace(ctx: StudioSessionCtx): Promise<WorkspaceScanResult> {
     const [scanRes, listRes] = await Promise.all([
-      this.callTool<{ scan: WorkspaceScanResult }>(ctx, 'vw_workspace_scan', {}, false),
+      this.callTool<{ scan: WorkspaceScanResult }>(ctx, 'vw_workspace_scan', {}),
       this.callTool<{
         total_files?: number;
         truncated?: boolean;
         entries?: WorkspaceFileEntry[];
-      }>(ctx, 'vw_list_dir', { recursive: true }, false).catch(() => null),
+      }>(ctx, 'vw_list_dir', { recursive: true }).catch(() => null),
     ]);
     const scan = scanRes.scan;
     const baseEntries: WorkspaceFileEntry[] =
@@ -236,19 +159,20 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
 
   async readCanvasWithHash(
     ctx: StudioSessionCtx,
-  ): Promise<{ doc: VideoCanvasDocument; hash?: string }> {
+  ): Promise<{ doc: VideoCanvasDocument; hash: string }> {
     const res = await this.callTool<{
       snapshot: { exists: boolean; canvas?: VideoCanvasDocument; hash?: string; error?: string };
-    }>(ctx, 'vw_canvas_read', {}, false);
-    if (res.snapshot?.exists && res.snapshot.canvas) {
-      let hash = res.snapshot.hash;
-      if (!hash) {
-        const meta = await this.readFile(ctx, 'canvas.json', { start: 1, end: 1 }).catch(() => null);
-        hash = meta?.hash;
-      }
-      return { doc: res.snapshot.canvas, hash };
+    }>(ctx, 'vw_canvas_read', {});
+    const snapshot = res.snapshot;
+    if (snapshot?.error) throw new Error(snapshot.error);
+    if (snapshot?.exists === false) {
+      return { doc: createEmptyCanvas(ctx.workspace_id, ctx.workspace_id), hash: 'missing' };
     }
-    return { doc: createEmptyCanvas(ctx.workspace_id, ctx.workspace_id) };
+    const doc = snapshot?.canvas;
+    if (!snapshot?.exists || !snapshot.hash || !isCanvasDocument(doc)) {
+      throw new Error('Invalid canvas.json document or missing revision');
+    }
+    return { doc, hash: snapshot.hash };
   }
 
   async saveCanvas(
@@ -267,9 +191,8 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         path: 'canvas.json',
         text: `${JSON.stringify(payload, null, 2)}\n`,
         create_if_missing: true,
-        ...(expectedHash ? { expected_hash: expectedHash } : {}),
+        expected_hash: expectedHash ?? 'missing',
       },
-      true,
     );
     return { hash: res.hash, mtime: res.mtime };
   }
@@ -287,7 +210,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         ...(range?.start ? { start: range.start } : {}),
         ...(range?.end ? { end: range.end } : {}),
       },
-      false,
     );
   }
 
@@ -306,7 +228,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         ...(args.base_mtime !== undefined ? { base_mtime: args.base_mtime } : {}),
         ...(args.create_if_missing !== undefined ? { create_if_missing: args.create_if_missing } : {}),
       },
-      true,
     );
     return res;
   }
@@ -353,10 +274,9 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
       {
         path: norm,
         composition: doc,
-        ...(expectedHash ? { expected_hash: expectedHash } : {}),
+        expected_hash: expectedHash ?? 'missing',
         create_if_missing: true,
       },
-      true,
     );
     return {
       persisted: true,
@@ -371,7 +291,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         ctx,
         'vw_file_ops',
         { action: 'mkdir', path: normalizeRelPath(op.path) },
-        true,
       );
       return;
     }
@@ -384,9 +303,8 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
           {
             path: norm,
             composition: createEmptyComposition(norm.split('/').pop() ?? '新建合成'),
-            create_if_missing: true,
+            expected_hash: 'missing', create_if_missing: true,
           },
-          true,
         );
       } else if (norm.toLowerCase().endsWith('.voice.json')) {
         const title = norm.split('/').pop()?.replace(/\.voice\.json$/i, '') || '新建配音';
@@ -404,16 +322,14 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
           {
             path: norm,
             text: `${JSON.stringify(emptyVoice, null, 2)}\n`,
-            create_if_missing: true,
+            expected_hash: 'missing', create_if_missing: true,
           },
-          true,
         );
       } else {
         await this.callTool(
           ctx,
           'vw_node_write',
-          { path: norm, text: op.text ?? '', create_if_missing: true },
-          true,
+          { path: norm, text: op.text ?? '', expected_hash: 'missing', create_if_missing: true },
         );
       }
       return;
@@ -426,7 +342,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         ctx,
         'vw_file_ops',
         { action: 'rename', path: src, target_path: targetPath },
-        true,
       );
       return;
     }
@@ -439,7 +354,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
           path: normalizeRelPath(op.from),
           target_path: normalizeRelPath(op.to),
         },
-        true,
       );
       return;
     }
@@ -449,7 +363,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         ctx,
         'vw_file_ops',
         { action: 'delete', path: norm },
-        true,
       );
       if (res.trash_id) {
         this.trashIds.set(`${ctx.workspace_id}:${norm}`, res.trash_id);
@@ -468,7 +381,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
           path: norm,
           ...(trashId ? { trash_id: trashId } : {}),
         },
-        true,
       );
       this.trashIds.delete(key);
     }
@@ -512,7 +424,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         ...(args.revision ? { revision: args.revision } : {}),
         patch: strictPatch,
       },
-      true,
     );
     return {
       doc: res.document,
@@ -539,7 +450,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         path: norm,
         ...(sentenceIds && sentenceIds.length > 0 ? { sentence_ids: sentenceIds } : {}),
       },
-      true,
     );
     const doc = res.document ?? res.doc;
     return {
@@ -574,7 +484,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
           : {}),
         ...(req.extraArgs ?? {}),
       },
-      true,
     );
     return {
       jobId: typeof res.job_id === 'string' ? res.job_id : undefined,
@@ -607,7 +516,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
           : {}),
         ...(req.extraArgs ?? {}),
       },
-      true,
     );
     return {
       jobId: typeof res.job_id === 'string' ? res.job_id : undefined,
@@ -631,7 +539,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
       ctx,
       'vw_drivers_list',
       {},
-      false,
     );
     return Array.isArray(res.drivers) ? res.drivers : [];
   }
@@ -654,7 +561,8 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
       job?: RawExportJob | null;
       jobs?: RawExportJob[];
       stats: RenderQueueStats;
-    }>(ctx, 'vw_export_status', jobId ? { job_id: jobId } : {}, false);
+    }>(ctx, 'vw_export_status', jobId ? { job_id: jobId } : {},
+    );
     const rawList = Array.isArray(res.jobs)
       ? res.jobs
       : res.job
@@ -697,7 +605,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
         ...(req.format ? { format: req.format } : {}),
         wait: false,
       },
-      true,
     );
     return {
       job: {
@@ -718,7 +625,7 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
     if (state === 'queued') {
       return cancelQueuedRender(jobId);
     }
-    await this.callTool(ctx, 'vw_export_cancel', { job_id: jobId }, true);
+    await this.callTool(ctx, 'vw_export_cancel', { job_id: jobId });
     const updated = await this.getExportStatus(ctx);
     return updated.jobs;
   }
@@ -727,11 +634,11 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
     return evaluateQaGate(projectId, methodId, version);
   }
 
-  scanLegacyLibrary(): Promise<LegacyInventory> {
-    return scanLegacyAssets();
+  scanLegacyLibrary(ctx: StudioSessionCtx): Promise<LegacyInventory> {
+    return scanLegacyAssets(ctx.workspace_id, ctx.thread_id || undefined);
   }
 
-  importLegacyAssets(ids: string[]): Promise<LegacyInventory> {
-    return importLegacyAssets(ids);
+  importLegacyAssets(ids: string[], ctx?: StudioSessionCtx): Promise<LegacyInventory> {
+    return importLegacyAssets(ids, ctx?.workspace_id, ctx?.thread_id || undefined);
   }
 }

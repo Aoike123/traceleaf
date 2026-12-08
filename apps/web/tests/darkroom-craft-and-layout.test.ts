@@ -15,9 +15,7 @@ const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(TESTS_DIR, '..');
 const SRC_ROOT = path.join(WEB_ROOT, 'src');
 
-function readSrc(relPath: string): string {
-  return fs.readFileSync(path.join(SRC_ROOT, relPath), 'utf8');
-}
+import { readWorkbenchSource as readSrc } from './readWorkbenchSource.ts';
 
 function relativeLuminance(hex: string): number {
   const clean = hex.replace('#', '');

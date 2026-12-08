@@ -1,11 +1,13 @@
+import { useUiCopy } from '../../lib/useUiCopy.ts';
 import { useRef, useState } from 'react';
 import type { VideoProjectEntry } from '../../contracts/os.ts';
 import type { GlobalAssetRecord } from '../../lib/bridge/platform.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { ClapperIcon, LibraryIcon, PlayFrameIcon, WorkshopIcon } from '../../shell/Icons.tsx';
-import { assetKindLabels, assetPreviewUrl, getAssetKind } from './assetFields.ts';
+import { assetKindKeys, assetPreviewUrl, getAssetKind } from './assetFields.ts';
 
 export function AssetCover({ asset, card = false }: { asset: GlobalAssetRecord; card?: boolean }) {
+  const copy = useUiCopy();
   const [failedUrl, setFailedUrl] = useState<string | undefined>();
   const kind = getAssetKind(asset);
   const url = assetPreviewUrl(asset.preview_url);
@@ -21,15 +23,16 @@ export function AssetCover({ asset, card = false }: { asset: GlobalAssetRecord; 
       ) : (
         <span className="dim" style={{ display: 'grid', gap: 8, justifyItems: 'center' }}>
           <Icon size={24} />
-          <small>{assetKindLabels[kind]}</small>
+          <small>{copy(assetKindKeys[kind])}</small>
         </span>
       )}
-      {card && <span className="asset-card-actions" aria-hidden="true"><span className="btn-inst">查看详情</span></span>}
+      {card && <span className="asset-card-actions" aria-hidden="true"><span className="btn-inst">{copy('asset.ViewDetails')}</span></span>}
     </span>
   );
 }
 
 function AudioPreview({ url, durationSec }: { url?: string; durationSec?: number | null }) {
+  const copy = useUiCopy();
   const audio = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [loadedSec, setLoadedSec] = useState<number | null>(durationSec ?? null);
@@ -41,7 +44,7 @@ function AudioPreview({ url, durationSec }: { url?: string; durationSec?: number
     if (!player.paused) player.pause();
     else {
       setError('');
-      void player.play().catch(() => setError('无法播放此预览音频'));
+      void player.play().catch(() => setError(copy('asset.UnableToPlayAudioPreview')));
     }
   };
 
@@ -54,12 +57,12 @@ function AudioPreview({ url, durationSec }: { url?: string; durationSec?: number
       </div>
       <div className="action-row">
         <button type="button" className="btn-inst" disabled={!url} onClick={toggle}>
-          {playing ? '暂停试听' : '试听'}
+          {playing ? copy('asset.PausePreview') : copy('asset.PlayPreview')}
         </button>
         {loadedSec != null && Number.isFinite(loadedSec) && (
-          <span className="dim num" style={{ fontSize: 11.5 }}>{loadedSec.toFixed(1)} 秒</span>
+          <span className="dim num" style={{ fontSize: 11.5 }}>{loadedSec.toFixed(1)} {copy('asset.seconds')}</span>
         )}
-        {!url && <small className="dim">暂无预览音频</small>}
+        {!url && <small className="dim">{copy('asset.NoAudioPreview')}</small>}
       </div>
       {error && <p role="alert" style={{ margin: 0, color: 'var(--crit-soft)' }}>{error}</p>}
       {url && (
@@ -77,7 +80,7 @@ function AudioPreview({ url, durationSec }: { url?: string; durationSec?: number
           onEnded={() => setPlaying(false)}
           onError={() => {
             setPlaying(false);
-            setError('无法加载此预览音频');
+            setError(copy('asset.UnableToLoadAudioPreview'));
           }}
         />
       )}
@@ -104,6 +107,7 @@ export function AssetDetail({
   onPermanentDelete,
   onApply,
 }: AssetDetailProps) {
+  const copy = useUiCopy();
   const [project, setProject] = useState('');
   const projects = videoProjects.map((item) => ({ value: item.workspaceId || item.id, label: item.label }));
   const selectedProject = projects.some((item) => item.value === project) ? project : '';
@@ -113,7 +117,7 @@ export function AssetDetail({
     <>
       <AssetCover asset={asset} />
       <p className="dim" style={{ margin: 0 }}>
-        {assetKindLabels[kind]} · {asset.pack}{asset.duration_sec != null && ` · ${asset.duration_sec} 秒`}
+        {copy(assetKindKeys[kind])} · {asset.pack}{asset.duration_sec != null && copy('asset.0S', asset.duration_sec)}
       </p>
       {asset.summary && <p style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{asset.summary}</p>}
       {asset.tags.length > 0 && <p className="dim" style={{ margin: 0, overflowWrap: 'anywhere' }}>{asset.tags.join(' · ')}</p>}
@@ -123,26 +127,26 @@ export function AssetDetail({
       {!asset.trashed && (
         <div style={{ display: 'grid', gap: 8, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
           <DarkroomSelect
-            ariaLabel="选择应用项目"
-            placeholder={projects.length ? '选择视频项目' : '暂无视频项目'}
+            ariaLabel={copy('asset.SelectDestinationProject')}
+            placeholder={projects.length ? copy('asset.SelectVideoProject') : copy('asset.NoVideoProjects')}
             options={projects}
             value={selectedProject}
             onChange={setProject}
             disabled={busy || !projects.length}
           />
           <button type="button" className="btn-ink" disabled={busy || !selectedProject} onClick={() => onApply(selectedProject)}>
-            用到项目
+            {copy('asset.ApplyToProject')}
           </button>
         </div>
       )}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        {!asset.trashed && <button type="button" className="btn-inst" disabled={busy} onClick={onEdit}>编辑资产</button>}
+        {!asset.trashed && <button type="button" className="btn-inst" disabled={busy} onClick={onEdit}>{copy('asset.EditAsset')}</button>}
         <button type="button" className={asset.trashed ? 'btn-ink' : 'btn-danger'} disabled={busy} onClick={onChangeTrash}>
-          {asset.trashed ? '恢复资产' : '移入回收站'}
+          {asset.trashed ? copy('asset.RestoreAsset') : copy('asset.MoveToTrash')}
         </button>
         {asset.trashed && onPermanentDelete && (
           <button type="button" className="btn-danger" disabled={busy} onClick={onPermanentDelete}>
-            彻底删除
+            {copy('asset.PermanentlyDelete')}
           </button>
         )}
       </div>

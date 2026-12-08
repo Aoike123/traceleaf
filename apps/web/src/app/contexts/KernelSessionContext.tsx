@@ -1,3 +1,4 @@
+import type { VideoTurnObserver } from '../../contracts/video-studio.ts';
 import {
   createContext,
   useCallback,
@@ -41,10 +42,17 @@ import {
   resolveConfigCascade,
   type ResolvedCascadeResult,
 } from '../hooks/trackResolution.ts';
-import { type AssistantFocusMode, type SteerTurnResult } from '../hooks/threadStreamingReducer.ts';
+import {
+  type AssistantFocusMode,
+  type SteerTurnResult,
+} from '../hooks/threadStreamingReducer.ts';
 import { useKernelRuntimeBindings } from '../hooks/useThreadStreaming.ts';
 import { syncHostStudioDescriptors } from '../registerBuiltinStudios.tsx';
-import { useTurnQueue, type CompletedTurnSignal, type QueueItemPinMeta } from '../hooks/useTurnQueue.ts';
+import {
+  useTurnQueue,
+  type CompletedTurnSignal,
+  type QueueItemPinMeta,
+} from '../hooks/useTurnQueue.ts';
 import {
   useWorkspaceCatalogSync,
   type AtomicJumpTarget,
@@ -55,10 +63,7 @@ import { useWorkbenchActions } from '../useWorkbenchActions.ts';
 import { useOperationsCatalog } from './OperationsCatalogContext.tsx';
 import { useShellNavigation } from './ShellNavigationContext.tsx';
 import { useThreadMessagesActions } from './ThreadMessagesContext.tsx';
-import {
-  useVideoProjectContext,
-  useVideoWorkspaceActions,
-} from './VideoWorkspaceContext.tsx';
+import { useVideoProjectContext, useVideoWorkspaceActions } from './VideoWorkspaceContext.tsx';
 
 export interface KernelSessionContextValue {
   codePort: CodeStudioPort;
@@ -84,7 +89,7 @@ export interface KernelSessionContextValue {
   handleSelectVideoProject: (project: VideoProjectEntry) => void;
   handleSelectWorktree: (worktreeId: string, target: SpaceId, workspaceId?: string | null) => void;
   createVideoProject: (label: string) => void;
-  createWorktree: (label: string, groupId?: string) => void;
+  createWorktree: (label: string, groupId?: string) => Promise<void>;
   codeQueue: ComposerQueueItem[];
   setCodeQueue: Dispatch<SetStateAction<ComposerQueueItem[]>>;
   getTurnQueue: (scopeKey: string) => ComposerQueueItem[];
@@ -108,6 +113,7 @@ export interface KernelSessionContextValue {
     text: string,
     focus?: VideoFocusSelection | null,
     focusMode?: AssistantFocusMode,
+    observer?: VideoTurnObserver,
   ) => Promise<boolean>;
   approveVideoPhaseGate: (nextPhase: string) => Promise<{ ok: boolean; error?: string }>;
   refreshTelemetry: () => void;
@@ -161,9 +167,13 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [tauriRuntimeCalls, setTauriRuntimeCalls] = useState<LlmCallTelemetry[]>([]);
   const [tauriContextByThread, setTauriContextByThread] = useState<Record<string, ContextBreakdown>>({});
+  const [selectedCodeWorkspaceId, setSelectedCodeWorkspaceId] = useState<string | null>(null);
   const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>(null);
   const [codeQueue, setCodeQueue] = useState<ComposerQueueItem[]>([]);
-  const [completedTurnSignal, setCompletedTurnSignal] = useState<CompletedTurnSignal | null>(null);
+  const [completedTurnSignals, setCompletedTurnSignals] = useState<CompletedTurnSignal[]>([]);
+  const consumeTurnSignals = useCallback((sequences: Set<number>) => {
+    setCompletedTurnSignals(previous => previous.filter(event => !sequences.has(event.seq)));
+  }, []);
   const turnCompletionSeqRef = useRef(0);
 
   const activeThreadIdRef = useRef<string | null>(null);
@@ -175,16 +185,17 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
 
   const activeEmployee = useMemo<EmployeeRecord | null>(() => {
     if (ops.employees.length === 0) return null;
+    const candidates = ops.employees.filter(emp =>
+      emp.view_kind !== 'code' || !selectedCodeWorkspaceId || !emp.workspace_id || emp.workspace_id === selectedCodeWorkspaceId);
     if (nav.activeEmployeeId) {
-      const matched = ops.employees.find((e) => e.id === nav.activeEmployeeId);
+      const matched = candidates.find((e) => e.id === nav.activeEmployeeId);
       if (matched) return matched;
     }
     return (
-      ops.employees.find((e) => e.view_kind === nav.space) ??
-      ops.employees[0] ??
+      candidates.find((e) => e.view_kind === nav.lastStudio) ??
       null
     );
-  }, [nav.activeEmployeeId, nav.space, ops.employees]);
+  }, [nav.activeEmployeeId, nav.lastStudio, ops.employees, selectedCodeWorkspaceId]);
 
   const activeDepartment = useMemo<DepartmentRecord | null>(() => {
     if (ops.departments.length === 0) return null;
@@ -205,6 +216,13 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     activeThreadIdRef,
     setActiveThreadId,
     setActiveWorktreeId,
+    setThreads,
+    setTauriThreads,
+    branchRouting: { endpoints: ops.endpoints, roleRoutes: ops.roleRoutes, comboHubs: ops.comboHubs,
+      methodComboBindings: ops.methodComboBindings, model: nav.model, effort: nav.effort,
+      projectMethodId: selectedCodeWorkspaceId ? ops.projectMethodBindings[selectedCodeWorkspaceId] : null,
+      preferredTrackMode: nav.preferredTrackMode, pendingComboHubId: nav.pendingComboHubId,
+      pendingUsagePriority: nav.pendingUsagePriority },
     setExpandedProjectIds: nav.setExpandedProjectIds,
     selectSpace: nav.selectSpace,
     employees: ops.employees,
@@ -212,6 +230,8 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setActiveEmployeeId: nav.setActiveEmployeeId,
     setActiveDepartmentId: nav.setActiveDepartmentId,
     setActiveOverlay: clearOverlay,
+    selectedCodeWorkspaceId,
+    setSelectedCodeWorkspaceId,
     video: videoActions,
   });
 
@@ -251,17 +271,12 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     setOpsLog: ops.setOpsLog,
     setCodeLog: ops.setCodeLog,
     onTurnCompleted: ({ threadId, turnId, status }) => {
-      turnCompletionSeqRef.current += 1;
-      setCompletedTurnSignal({
-        threadId,
-        turnId,
-        status,
-        seq: turnCompletionSeqRef.current,
-      });
+      const signal = { threadId, turnId, status, seq: ++turnCompletionSeqRef.current };
+      setCompletedTurnSignals(previous => [...previous, signal]);
     },
   });
 
-  const worktree = activeWorktreeId ?? 'wt-os-pool';
+  const worktree = activeWorktreeId ?? '';
   const activeStudioId: StudioId = activeEmployee?.view_kind ?? nav.lastStudio;
   const selectedThreadForWorkspace = useMemo(
     () => (activeThreadId ? threads.find((t) => t.id === activeThreadId) ?? null : null),
@@ -277,6 +292,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const activeWorkspaceId = useMemo(
     () =>
       resolveActiveWorkspaceId({
+        selectedCodeWorkspaceId,
         studioId: activeStudioId,
         activeThread: selectedThreadForWorkspace,
         activeEmployee,
@@ -288,6 +304,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     [
       activeEmployee,
       activeStudioId,
+      selectedCodeWorkspaceId,
       activeVideoProjectForWorkspace,
       ops.codeProjects,
       ops.tauriWorkspaces,
@@ -341,6 +358,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
 
   const baseActions = useWorkbenchActions({
     ...ops,
+    codeWorkspaceId: activeStudioId === 'code' ? activeWorkspaceId : null,
     projectMethodId,
     employees: ops.employees,
     activeEmployee,
@@ -374,7 +392,8 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const turnQueue = useTurnQueue({
     threads,
     messagesByThreadRef,
-    completedTurnSignal,
+    completedTurnSignals,
+    consumeTurnSignals,
     dispatchQueuedTurn: baseActions.dispatchQueuedTurn,
   });
   migrateQueueScopeRef.current = turnQueue.migrateQueueScope;
@@ -527,6 +546,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     roleRoutes: ops.roleRoutes,
     comboHubs: ops.comboHubs,
     activeEmployeeRoleId: activeEmployee?.role_id ?? null,
+    activeEmployeeId: activeEmployee?.id ?? null,
     model: nav.model,
     effort: nav.effort,
     worktree,
@@ -569,6 +589,11 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     [catalog, ops.employees],
   );
 
+  const createVideoProject = useCallback(async (directory: string) => {
+    const workspace = await baseActions.handleRegisterWorkspace('video', directory);
+    if (workspace) catalog.jumpToTarget({ studioId: 'video', workspaceId: workspace.id });
+  }, [baseActions.handleRegisterWorkspace, catalog.jumpToTarget]);
+
   const value = useMemo<KernelSessionContextValue>(() => ({
     ...bindings,
     tauriThreads,
@@ -580,6 +605,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     projectMethodId,
     worktree,
     ...catalog,
+    createVideoProject,
     forkThread: baseActions.handleForkThread,
     switchBranch: baseActions.handleSwitchBranch,
     steerTurn: baseActions.handleSteerTurn,
@@ -601,7 +627,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     inheritedCascade,
     actions: baseActions,
     derived,
-  }), [activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorkspaceId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, inheritedCascade, projectMethodId, selectEmployee, tauriThreads, threads, turnQueue.dispatchQueueHead, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
+  }), [createVideoProject, activeCascade, activeDepartment, activeEmployee, activeThread, activeThreadId, activeWorkspaceId, activeWorktreeId, availableModels, baseActions, bindings, branchLeavesByThread, catalog, codeQueue, derived, inheritedCascade, projectMethodId, selectEmployee, tauriThreads, threads, turnQueue.dispatchQueueHead, turnQueue.enqueueTurn, turnQueue.getTurnQueue, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead, worktree]);
 
   const actionsValue = useMemo<KernelSessionActionsValue>(() => ({
     selectThread: catalog.selectThread,
@@ -613,7 +639,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     registerWorkspace: baseActions.handleRegisterWorkspace,
     handleSelectVideoProject: catalog.handleSelectVideoProject,
     handleSelectWorktree: catalog.handleSelectWorktree,
-    createVideoProject: catalog.createVideoProject,
+    createVideoProject,
     createWorktree: catalog.createWorktree,
     enqueueTurn: turnQueue.enqueueTurn,
     removeTurnQueueItem: turnQueue.removeTurnQueueItem,
@@ -627,7 +653,7 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     launchCodeRun: bindings.launchCodeRun,
     changeRunTier: bindings.changeRunTier,
     actions: baseActions,
-  }), [baseActions, bindings.approveVideoPhaseGate, bindings.changeRunTier, bindings.clearAssistantMessages, bindings.handleAssistantSend, bindings.launchCodeRun, bindings.refreshTelemetry, catalog.createVideoProject, catalog.createWorktree, catalog.handleSelectVideoProject, catalog.handleSelectWorktree, catalog.jumpToTarget, catalog.selectThread, selectEmployee, turnQueue.dispatchQueueHead, turnQueue.enqueueTurn, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead]);
+  }), [baseActions, bindings.approveVideoPhaseGate, bindings.changeRunTier, bindings.clearAssistantMessages, bindings.handleAssistantSend, bindings.launchCodeRun, bindings.refreshTelemetry, createVideoProject, catalog.createWorktree, catalog.handleSelectVideoProject, catalog.handleSelectWorktree, catalog.jumpToTarget, catalog.selectThread, selectEmployee, turnQueue.dispatchQueueHead, turnQueue.enqueueTurn, turnQueue.removeTurnQueueItem, turnQueue.retryTurnQueueHead]);
 
   return (
     <KernelSessionActionsContext.Provider value={actionsValue}>

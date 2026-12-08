@@ -202,6 +202,15 @@ impl<'a> Guards<'a> {
         if !self.present() {
             return Ok(());
         }
+        if self.hash == Some("missing") && self.revision.is_none() && self.mtime.is_none() {
+            return if snap.is_none() {
+                Ok(())
+            } else {
+                Err(ToolError::Conflict(format!(
+                    "target already exists: {path}"
+                )))
+            };
+        }
         let snap =
             snap.ok_or_else(|| ToolError::Conflict(format!("target no longer exists: {path}")))?;
         if self.mtime.is_some_and(|m| m != snap.mtime as f64) {

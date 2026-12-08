@@ -1,4 +1,12 @@
-import { useCallback, useMemo, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import type { VideoTurnObserver } from '../../contracts/video-studio.ts';
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  type Dispatch,
+  type MutableRefObject,
+  type SetStateAction,
+} from 'react';
 import type {
   AttentionItem,
   CliBackend,
@@ -99,6 +107,7 @@ export interface UseThreadStreamingParams {
   effort: string;
   worktree: string;
   activeWorktreeId: string | null;
+  codeWorkspaceId?: string | null;
   activeVideoProjectId: string;
   activeVideoProjectIdRef: MutableRefObject<string>;
   codeRuns: Record<string, PlaybookRun>;
@@ -135,7 +144,8 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
   );
 
   const handleCodeSend = useCallback(
-    (text: string) => executeCodeTurnSend(() => pRef.current, text),
+    (text: string, resolved?: (id: string) => void, error?: (message: string) => void) =>
+      executeCodeTurnSend(() => pRef.current, text, resolved, error),
     [],
   );
 
@@ -146,6 +156,7 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
       focusLabel?: string,
       focusJson?: Record<string, unknown>,
       preferredThreadId?: string | null,
+      observer?: VideoTurnObserver,
     ) =>
       executeVideoDirectorTurnSend(
         () => pRef.current,
@@ -154,6 +165,7 @@ export function useThreadStreaming(p: UseThreadStreamingParams) {
         focusLabel,
         focusJson,
         preferredThreadId,
+        observer,
       ),
     [],
   );
@@ -191,6 +203,7 @@ export interface UseKernelRuntimeBindingsParams {
   roleRoutes?: RoleRoute[];
   comboHubs?: ComboHubRecord[];
   activeEmployeeRoleId?: string | null;
+  activeEmployeeId?: string | null;
   model: string;
   effort: string;
   worktree: string;
@@ -219,6 +232,7 @@ export interface UseKernelRuntimeBindingsParams {
     focusLabel?: string,
     focusJson?: Record<string, unknown>,
     preferredThreadId?: string | null,
+      observer?: VideoTurnObserver,
   ) => Promise<boolean>;
   handleResolveApproval: (id: string, decision: string, payload?: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>;
   pushMessage: (target: 'ops' | 'code', text: string) => void;
@@ -231,6 +245,8 @@ export interface UseKernelRuntimeBindingsParams {
 }
 
 export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
+  const binding = useRef(p);
+  binding.current = p;
   const modelRef = useRef(p.model);
   const effortRef = useRef(p.effort);
   const endpointsRef = useRef(p.endpoints ?? []);
@@ -264,7 +280,9 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
           });
           p.setThreads((prev) => (prev.some((t) => t.id === threadId) ? prev : [next, ...prev]));
           p.setTauriThreads((prev) => ((prev ?? []).some((t) => t.id === threadId) ? (prev ?? []) : [next, ...(prev ?? [])]));
-          if (!ctx.focus_json?.worktree || p.activeWorktreeIdRef.current === ctx.focus_json.worktree) {
+          if (binding.current.derived.codeWorkspaceId === ctx.workspace_id &&
+              (binding.current.activeEmployeeId ?? null) === (ctx.focus_json?.employee_id ?? null) &&
+              p.activeWorktreeIdRef.current === ctx.focus_json?.worktree) {
             p.activeThreadIdRef.current = threadId;
             p.setActiveThreadId(threadId);
           }
@@ -297,6 +315,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
       text: string,
       focusOverride?: VideoFocusSelection | null,
       focusMode: AssistantFocusMode = 'inherit',
+      observer?: VideoTurnObserver,
     ): Promise<boolean> => {
       const latestVideo = p.video.getLatest();
       const focus = resolveAssistantFocus(focusOverride, latestVideo.videoFocusSelection, focusMode);
@@ -308,6 +327,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
           ? { kind: focus.kind, id: focus.id, label: focus.label, nodeKind: focus.nodeKind, params: focus.params }
           : undefined,
         p.derived.activeVideoThread?.id ?? null,
+        observer,
       );
     },
     [p.derived.activeVideoProject.workspaceId, p.derived.activeVideoThread?.id, p.handleVideoDirectorSend, p.video],
@@ -358,8 +378,9 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
         codeWorkspaceId: p.derived.codeWorkspaceId,
         activeCodeThread: p.derived.activeCodeThread,
         activeEmployeeRoleId: p.activeEmployeeRoleId,
+        activeEmployeeId: p.activeEmployeeId,
       }),
-    [p.activeEmployeeRoleId, p.bridge.kernelConnected, p.codeProjects, p.derived.activeCodeThread, p.derived.codeWorkspaceId, p.tauriWorkspaces, p.worktree],
+    [p.activeEmployeeId, p.activeEmployeeRoleId, p.bridge.kernelConnected, p.codeProjects, p.derived.activeCodeThread, p.derived.codeWorkspaceId, p.tauriWorkspaces, p.worktree],
   );
 
   const videoSessionCtx = useMemo<StudioSessionCtx>(

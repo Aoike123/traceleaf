@@ -1,5 +1,5 @@
 use super::collation::sort_names;
-use super::hash::Sha256;
+use super::hash::{Sha256, sha1_hex};
 use super::node_io::{MAX_JSON_DOC_BYTES, node_type, read_bounded_bytes};
 use super::path_guard::{
     absolute, hidden, is_link, lstat, no_symlinks, resolve_safe_workspace_path, workspace_root,
@@ -140,10 +140,11 @@ pub fn read_canvas(root: &Path) -> Result<Value> {
     }
     let parsed: Result<Value> = (|| {
         let bytes = read_bounded_bytes(&path, MAX_JSON_DOC_BYTES, "canvas.json")?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let canvas: Value = serde_json::from_slice(&bytes)?;
+        Ok(json!({"exists":true,"path":path,"canvas":canvas,"hash":sha1_hex(&bytes)}))
     })();
     Ok(match parsed {
-        Ok(canvas) => json!({"exists":true,"path":path,"canvas":canvas}),
+        Ok(snapshot) => snapshot,
         Err(e) => json!({"exists":true,"path":path,"error":e.to_string()}),
     })
 }

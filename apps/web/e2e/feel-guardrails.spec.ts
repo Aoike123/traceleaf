@@ -267,10 +267,10 @@ test.describe('Meridian D65 UI Feel & 3-Column IA Guardrails', () => {
       await expect(page.locator('.right-slot .bar [role="tab"]')).toHaveCount(2);
     }
 
-    // Stage budget >= 55% of viewport width at 1440px (with left + right panels open) & zero gutter when hidden
+    // Stage budget >= 65% of viewport width at 1440px (with left + right panels open) & zero gutter when hidden
     if (viewport && viewport.width >= 1400) {
       const workBox = await page.locator('.vw-work').boundingBox();
-      expect((workBox?.width ?? 0) / viewport.width).toBeGreaterThanOrEqual(0.55);
+      expect((workBox?.width ?? 0) / viewport.width).toBeGreaterThanOrEqual(0.65);
     }
 
     if (!isMobile) {

@@ -295,7 +295,7 @@ test('TauriVideoStudioAdapter & TauriCodeStudioAdapter construct valid studio_ca
         studio_id: 'video',
         workspace_id: 'ws_vid_1',
         root_path: 'D:\\Projects\\vid_1',
-        thread_id: 'video-inspection',
+        thread_id: '',
         role_id: 'video_director',
       };
 

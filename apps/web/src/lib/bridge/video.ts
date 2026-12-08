@@ -3,11 +3,7 @@
  * and Remotion export queue control via `studio_call_tool`.
  */
 import type { LegacyInventory, QaGateReport, RenderJob } from '../../contracts/os.ts';
-import {
-  fetchBootstrapState,
-  invokeKernel,
-  studioCallTool,
-} from './core.ts';
+import { fetchBootstrapState, createThread, invokeKernel, studioCallTool } from './core.ts';
 import { listAccounts } from './playbooks.ts';
 
 interface QaProbeMetrics {
@@ -63,11 +59,11 @@ function mapQaProbeMetrics(projectId: string, probe: QaProbeMetrics): VideoQaMet
   };
 }
 
-async function videoToolContext(write: boolean, workspaceId?: string): Promise<VideoToolContext> {
+async function videoToolContext(workspaceId?: string, threadId?: string): Promise<VideoToolContext> {
   const { workspaces, threads } = await fetchBootstrapState();
   const thread = threads.find(
     (t) =>
-      t.studio_id === 'video' &&
+      t.studio_id === 'video' && (!threadId || t.id === threadId) &&
       !t.archived &&
       (!workspaceId || t.workspace_id === workspaceId),
   );
@@ -75,15 +71,20 @@ async function videoToolContext(write: boolean, workspaceId?: string): Promise<V
   const workspace = workspaces.find(
     (w) => w.studio_id === 'video' && (!targetId || w.id === targetId),
   );
-  if (!workspace || (write && !thread)) {
+  if (!workspace || (threadId && !thread)) {
     throw new Error('请先打开已注册的视频工作区与会话');
   }
+  const roleId = thread?.role_id ?? 'video_director';
+  const sessionId = thread?.id ?? (await createThread({
+    workspace_id: workspace.id, studio_id: 'video', role_id: roleId,
+    title: '视频工作区检查', track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
+  })).thread_id;
   return {
     studio_id: 'video',
     workspace_id: workspace.id,
     root_path: workspace.root_path,
-    thread_id: thread?.id ?? 'video-inspection',
-    role_id: thread?.role_id ?? 'reader',
+    thread_id: sessionId,
+    role_id: roleId,
   };
 }
 
@@ -115,7 +116,7 @@ async function readLegacyInventory(ctx: VideoToolContext): Promise<LegacyInvento
       id: e.sha256,
       kind: e.kind,
       relative_path: e.relPath,
-      imported: importedLegacyHashes.has(e.sha256),
+      imported: importedLegacyHashes.has(JSON.stringify([ctx.workspace_id, e.sha256])),
     })),
   };
 }
@@ -145,7 +146,7 @@ export async function evaluateQaGate(projectId: string, methodId: string, versio
   if (slot?.run && (slot.run.method_id !== methodId || slot.run.version !== version)) {
     return lookup();
   }
-  let ctx = await videoToolContext(false, workspaceId).catch(() => undefined);
+  let ctx = await videoToolContext(workspaceId).catch(() => undefined);
   if (!ctx) return lookup();
 
   interface ExportJob {
@@ -177,7 +178,7 @@ export async function evaluateQaGate(projectId: string, methodId: string, versio
     report = await lookup();
     if (report.artifact && (!workspaceId || workspaceId === report.artifact.workspace_id)) {
       if (ctx.workspace_id !== report.artifact.workspace_id) {
-        ctx = await videoToolContext(false, report.artifact.workspace_id).catch(() => undefined);
+        ctx = await videoToolContext(report.artifact.workspace_id).catch(() => undefined);
         if (!ctx) return report;
       }
       mediaPath = report.artifact.relative_path;
@@ -220,12 +221,12 @@ export async function evaluateQaGate(projectId: string, methodId: string, versio
   return report ?? lookup();
 }
 
-export async function scanLegacyAssets(): Promise<LegacyInventory> {
-  return readLegacyInventory(await videoToolContext(false));
+export async function scanLegacyAssets(workspaceId?: string, threadId?: string): Promise<LegacyInventory> {
+  return readLegacyInventory(await videoToolContext(workspaceId, threadId));
 }
 
-export async function importLegacyAssets(ids: string[]): Promise<LegacyInventory> {
-  const ctx = await videoToolContext(true);
+export async function importLegacyAssets(ids: string[], workspaceId?: string, threadId?: string): Promise<LegacyInventory> {
+  const ctx = await videoToolContext(workspaceId, threadId);
   for (const sha256 of new Set(ids)) {
     const item = await callVideoTool<{
       imported: boolean;
@@ -233,7 +234,7 @@ export async function importLegacyAssets(ids: string[]): Promise<LegacyInventory
       sha256: string;
     }>(ctx, 'vw_import_legacy_item', { sha256 });
     if (!item.imported && !item.skippedDuplicate) throw new Error('旧资产导入未完成');
-    importedLegacyHashes.add(item.sha256);
+    importedLegacyHashes.add(JSON.stringify([ctx.workspace_id, item.sha256]));
   }
   return readLegacyInventory(ctx);
 }
@@ -241,7 +242,7 @@ export async function importLegacyAssets(ids: string[]): Promise<LegacyInventory
 export async function listRenderJobs(
   workspaceId: string,
 ): Promise<{ jobs: RenderJob[]; limit: number }> {
-  const ctx = await videoToolContext(false, workspaceId);
+  const ctx = await videoToolContext(workspaceId);
   const queue = await callVideoTool<{
     jobs: { job_id: string; deliverable_id?: string; workspace_id: string; status: RenderJob['state'] }[];
     stats: { limit: number };
@@ -257,7 +258,7 @@ export async function listRenderJobs(
 }
 
 export async function enqueueRender(projectId: string, workspaceId: string) {
-  const ctx = await videoToolContext(true, workspaceId);
+  const ctx = await videoToolContext(workspaceId);
   const jobId = crypto.randomUUID();
   await callVideoTool(ctx, 'vw_export_render', {
     job_id: jobId,

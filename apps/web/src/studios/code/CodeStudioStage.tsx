@@ -1,3 +1,4 @@
+import { CodeBranchRail } from './CodeBranchRail.tsx';
 /**
  * Code Studio stage (3-column WorkspaceViewRegistry):
  * - Registers `leftSlot` (Dept → Employee header + Code projects / Worktree & fork tree)
@@ -26,7 +27,6 @@ import { versionForLaunch } from '../../lib/playbook-resolver.ts';
 import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import { useStepBindings } from '../../lib/use-playbooks.ts';
 import type { ComposerQueueItem } from '../../shell/Composer.tsx';
-import { ChevronIcon, PlusIcon } from '../../shell/Icons.tsx';
 import { InlineAttentionCards } from '../../shell/InlineAttentionCards.tsx';
 import { useInlineBrowser } from '../../shell/InlineBrowserCard.tsx';
 import { filterScopedPendingAttentions } from '../../lib/bridge/attention-cards.ts';
@@ -53,7 +53,7 @@ export interface CodeStudioStageProps {
   effort: string;
   modelOptions: string[];
   effortOptions: string[];
-  onSend: (text: string) => Promise<boolean>;
+  onSend: (text: string, resolved?: (id: string) => void, error?: (message: string) => void) => Promise<boolean>;
   onSteerTurn?: (text: string, pinnedThreadId?: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelTurn?: () => Promise<void>;
   onForkThread?: (fromNodeId: string, title?: string) => Promise<void>;
@@ -101,8 +101,6 @@ export function CodeStudioStage({
   const [methodId, setMethodId] = useState('');
   const [launchError, setLaunchError] = useState('');
   const [launching, setLaunching] = useState(false);
-  const [creatingWt, setCreatingWt] = useState(false);
-  const [draftWtName, setDraftWtName] = useState('');
   const [stripMenu, setStripMenu] = useState<{ x: number; y: number } | null>(null);
   const [confirmStripMerge, setConfirmStripMerge] = useState(false);
   const launchLock = useRef(false);
@@ -118,15 +116,7 @@ export function CodeStudioStage({
     'strip-menu',
   );
 
-  useEscapeLayer(
-    3,
-    creatingWt,
-    () => {
-      setCreatingWt(false);
-      return true;
-    },
-    'inline-rename',
-  );
+
 
   const wt = useCodeWorktreeState({ worktree, codePort, sessionCtx, onNotify });
   const wtRef = useRef(wt);
@@ -206,158 +196,7 @@ export function CodeStudioStage({
     [activeThread?.id, scope.id, sessionCtx.thread_id, sessionCtx.workspace_id, wb?.pendingItems, wb?.resolvedApprovals],
   );
 
-  // Register Left Slot (Dept -> Employee switcher + Worktrees / Threads)
-  const leftSlot = useMemo(() => {
-    const curWb = wbRef.current;
-    if (!curWb) return null;
-    const expandedSet = new Set(curWb.expandedProjectIds);
-    const forkedThreads = curWb.threads.filter(
-      (th) =>
-        !th.archived &&
-        Boolean(th.parent_thread_id) &&
-        th.studio_id === 'code' &&
-        !curWb.codeProjects.some((g) =>
-          g.worktrees.some((w) => w.id === th.id || w.id === th.isolation_ref),
-        ),
-    );
-    return (
-      <div className="code-left-slot">
-        <div className="left-sec-head">
-          <span className="left-sec-label">{isEn ? 'Branches & Threads' : '代码分支与会话'}</span>
-          <button
-            type="button"
-            className="left-plus-btn"
-            title={isEn ? 'New Worktree' : '新建分支'}
-            aria-label={isEn ? 'New Worktree' : '新建分支'}
-            onClick={() => {
-              setDraftWtName('');
-              setCreatingWt((v) => !v);
-            }}
-          >
-            <PlusIcon />
-          </button>
-        </div>
-
-        {creatingWt && (
-          <div className="rail-inline-create">
-            <input
-              autoFocus
-              aria-label={isEn ? 'New worktree name' : '新建分支名称'}
-              value={draftWtName}
-              placeholder={isEn ? 'New branch name, press Enter' : '输入新分支名称，回车创建'}
-              onChange={(e) => setDraftWtName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  const trimmed = draftWtName.trim();
-                  if (trimmed) wbRef.current?.createWorktree(trimmed);
-                  setDraftWtName('');
-                  setCreatingWt(false);
-                } else if (!hasShellNav && e.key === 'Escape') {
-                  setCreatingWt(false);
-                }
-              }}
-            />
-          </div>
-        )}
-
-        {curWb.codeProjects.map((group) => {
-          const expanded = expandedSet.has(group.id);
-          return (
-            <div className="project-group" key={group.id}>
-              <button
-                type="button"
-                className={`project-group-head ${expanded ? 'is-active' : ''}`}
-                aria-expanded={expanded}
-                onClick={() => wbRef.current?.handleToggleProject(group.id)}
-              >
-                <ChevronIcon size={10} />
-                <span className="ellipsis" style={{ flex: 1 }}>
-                  {group.label}
-                </span>
-                <span className="dim num">{group.count}</span>
-              </button>
-              {expanded && (
-                <div className="project-group-items">
-                  {group.worktrees.map((w) => {
-                    const isSameWorkspace =
-                      !group.workspaceId ||
-                      !curWb.activeWorkspaceId ||
-                      group.workspaceId === curWb.activeWorkspaceId;
-                    return (
-                    <button
-                      key={`${group.id}:${w.id}`}
-                      type="button"
-                      className={`wt-row ${curWb.activeWorktreeId === w.id && isSameWorkspace ? 'is-active' : ''}`}
-                      onClick={() =>
-                        wbRef.current?.handleSelectWorktree(w.id, 'code', group.workspaceId ?? null)
-                      }
-                    >
-                      <span
-                        className={`sdot ${
-                          w.status === 'running'
-                            ? 'is-ok'
-                            : w.status === 'review'
-                              ? 'is-warn'
-                              : 'is-idle'
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span className="ellipsis" style={{ flex: 1 }}>
-                        {w.label}
-                      </span>
-                      <span className="wt-stat num">
-                        {w.additions != null || w.deletions != null ? (
-                          <>
-                            <span className="add">+{w.additions ?? 0}</span>{' '}
-                            <span className="del">-{w.deletions ?? 0}</span>
-                          </>
-                        ) : (
-                          w.stat
-                        )}
-                      </span>
-                    </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        {forkedThreads.map((th) => (
-          <button
-            key={th.id}
-            type="button"
-            className={`wt-row ${curWb.activeThreadId === th.id ? 'is-active' : ''}`}
-            onClick={() => wbRef.current?.selectThread(th.id, 'code')}
-          >
-            <span
-              className={`sdot ${th.status === 'running' ? 'is-ok' : 'is-warn'}`}
-              aria-hidden="true"
-            />
-            <span className="ellipsis" style={{ flex: 1 }}>
-              {th.title}
-            </span>
-            <span className="wt-stat">{isEn ? 'Fork' : '分叉'}</span>
-          </button>
-        ))}
-      </div>
-    );
-  }, [
-    creatingWt,
-    draftWtName,
-    wb?.activeDepartment?.id,
-    wb?.activeDepartment?.name,
-    wb?.activeEmployee?.id,
-    wb?.activeEmployee?.name,
-    wb?.activeThreadId,
-    wb?.activeWorktreeId,
-    wb?.codeProjects,
-    wb?.expandedProjectIds,
-    wb?.threads,
-  ]);
+  const leftSlot = useMemo(() => <CodeBranchRail />, []);
 
   // Register Right Slot (Files / Live Preview / Git branch & 2-step merge)
   const rightSlot = useMemo(

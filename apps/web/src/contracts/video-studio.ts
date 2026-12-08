@@ -22,7 +22,13 @@ export type VideoModeTab = 'canvas' | 'director';
 
 export type VideoFocusNodeKind = 'composition' | 'voice' | 'ref' | 'script' | 'media';
 
+export interface VideoTurnObserver {
+  onResolved: (threadId: string, focusJson: Record<string, unknown>) => void;
+  onError: (message: string) => void;
+}
+
 export interface VideoFocusSelection {
+  compositionPath?: string;
   kind: 'node' | 'layer' | 'voice_sentence';
   id: string;
   label: string;
@@ -57,6 +63,7 @@ export interface VideoStudioStageProps {
     text: string,
     focus: VideoFocusSelection | null,
     focusMode?: 'inherit' | 'explicitNone',
+    observer?: VideoTurnObserver,
   ) => Promise<boolean>;
   onForkDirectorThread?: (fromNodeId: string, title?: string) => Promise<void>;
 }
@@ -488,7 +495,7 @@ export interface VideoStudioPort {
 
   scanWorkspace(ctx: StudioSessionCtx): Promise<WorkspaceScanResult>;
   readCanvas(ctx: StudioSessionCtx): Promise<VideoCanvasDocument>;
-  readCanvasWithHash?(ctx: StudioSessionCtx): Promise<{ doc: VideoCanvasDocument; hash?: string }>;
+  readCanvasWithHash(ctx: StudioSessionCtx): Promise<{ doc: VideoCanvasDocument; hash: string }>;
   saveCanvas(
     ctx: StudioSessionCtx,
     next: VideoCanvasDocument,
@@ -555,5 +562,5 @@ export interface VideoStudioPort {
   ): Promise<RenderJob[]>;
   evaluateQa(projectId: string, methodId: string, version: number): Promise<QaGateReport>;
   scanLegacyLibrary(ctx: StudioSessionCtx): Promise<LegacyInventory>;
-  importLegacyAssets(ids: string[]): Promise<LegacyInventory>;
+  importLegacyAssets(ids: string[], ctx?: StudioSessionCtx): Promise<LegacyInventory>;
 }

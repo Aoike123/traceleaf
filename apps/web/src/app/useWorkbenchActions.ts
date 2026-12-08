@@ -1,7 +1,13 @@
 /**
  * Workbench command handlers facade composing streaming dispatch and pool/approval actions.
  */
-import { useCallback, useMemo, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import {
+  useCallback,
+  useMemo,
+  type Dispatch,
+  type MutableRefObject,
+  type SetStateAction,
+} from 'react';
 import type {
   AttentionItem,
   CliBackend,
@@ -86,6 +92,7 @@ export interface UseWorkbenchActionsParams {
   effort: string;
   worktree: string;
   activeWorktreeId: string | null;
+  codeWorkspaceId?: string | null;
   activeVideoProjectId: string;
   activeVideoProjectIdRef: MutableRefObject<string>;
   codeRuns: Record<string, PlaybookRun>;

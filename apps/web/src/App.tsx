@@ -17,6 +17,7 @@ import {
   WorkbenchProvider,
 } from './app/WorkbenchContext.tsx';
 import {
+  useExportReady,
   useStudioDescriptor,
   useWorkspaceSlots,
   WorkspaceViewRegistryProvider,
@@ -35,6 +36,7 @@ const WorkbenchTitleBar = memo(function WorkbenchTitleBar(
   props: Omit<TitleBarProps, 'videoMode' | 'onChangeVideoMode' | 'videoStaleCount' | 'onOpenVideoExport'>,
 ) {
   const video = useVideoWorkspace();
+  const exportReady = useExportReady();
   const handleOpenExport = useCallback(() => {
     window.dispatchEvent(new CustomEvent('vw:open-export'));
   }, []);
@@ -44,13 +46,14 @@ const WorkbenchTitleBar = memo(function WorkbenchTitleBar(
       videoMode={video.videoMode}
       onChangeVideoMode={video.setVideoMode}
       videoStaleCount={video.videoStaleCount}
-      onOpenVideoExport={handleOpenExport}
+      onOpenVideoExport={exportReady ? handleOpenExport : undefined}
     />
   );
 });
 
 function DisconnectedScreen() {
   const [lang] = useLocalPreference<'zh' | 'en'>('lang', 'zh');
+  useLayoutEffect(() => { document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN'; }, [lang]);
   return (
     <main className="tauri-disconnected-screen" data-testid="tauri-disconnected-screen">
       <h1>{lang === 'en' ? 'Meridian desktop Tauri kernel required' : '需要 Meridian 桌面端（Tauri 内核）运行'}</h1>
@@ -60,6 +63,15 @@ function DisconnectedScreen() {
 
 export const WorkbenchShell = memo(function WorkbenchShell() {
   const ops = useOperationsCatalog();
+  const en = useShellNavigation().lang === 'en';
+  if (ops.bridgeStatus === 'error') return (
+    <main className="tauri-disconnected-screen">
+      <h1>{en ? 'Could not start the kernel' : '内核启动失败'}</h1>
+      <p role="alert">{ops.bridgeError}</p>
+      <button className="btn-inst" onClick={() => window.location.reload()}>{en ? 'Retry' : '重试'}</button>
+    </main>
+  );
+  if (ops.bridgeStatus === 'connecting') return <main role="status">{en ? 'Connecting to kernel…' : '正在连接内核…'}</main>;
   if (ops.bridgeStatus === 'disconnected') return <DisconnectedScreen />;
   return <ConnectedWorkbenchShell />;
 });

@@ -1,18 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useUiCopy } from '../../lib/useUiCopy.ts';
+import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
+import { useEffect, useRef, useState } from 'react';
 import type { LegacyInventory } from '../../contracts/os.ts';
 import { importLegacyAssets, scanLegacyAssets } from '../../lib/bridge/video.ts';
 import { CloseIcon } from '../../shell/Icons.tsx';
 
 // The registered legacy importer handles assets and methods through the same inventory.
-function scanLegacyWorkspaceSkills() {
-  return scanLegacyAssets();
-}
-
-function importLegacySkillAssets(ids: string[]) {
-  return importLegacyAssets(ids);
-}
-
 export function LegacySkillsDrawer({ onClose, onChange }: { onClose: () => void; onChange: () => void }) {
+  const copy = useUiCopy();
+  const wb = useOptionalWorkbench();
+  const workspaceId = wb?.derived.activeVideoProject?.workspaceId;
+  const threadId = wb?.derived.activeVideoThread?.id;
+  const scope = JSON.stringify([workspaceId, threadId]);
+  const currentScope = useRef(scope);
+  currentScope.current = scope;
   const [inventory, setInventory] = useState<LegacyInventory | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
@@ -22,25 +23,33 @@ export function LegacySkillsDrawer({ onClose, onChange }: { onClose: () => void;
   useEffect(() => {
     let current = true;
     setError('');
+    setInventory(null);
     setBusy(true);
-    void scanLegacyWorkspaceSkills()
+    if (!workspaceId) {
+      setError(copy('legacy.OpenWorkspace'));
+      setBusy(false);
+      return;
+    }
+    void scanLegacyAssets(workspaceId, threadId)
       .then((result) => { if (current) setInventory(result); })
       .catch((cause) => { if (current) setError(String(cause)); })
       .finally(() => { if (current) setBusy(false); });
     return () => { current = false; };
-  }, [reload]);
+  }, [copy, reload, workspaceId, threadId]);
 
   async function importSkills(ids: string[]) {
     if (ids.length === 0) return;
     setBusy(true);
     setError('');
     try {
-      setInventory(await importLegacySkillAssets(ids));
+      const result = await importLegacyAssets(ids, workspaceId, threadId);
+      if (currentScope.current !== scope) return;
+      setInventory(result);
       onChange();
     } catch (cause) {
-      setError(String(cause));
+      if (currentScope.current === scope) setError(String(cause));
     } finally {
-      setBusy(false);
+      if (currentScope.current === scope) setBusy(false);
     }
   }
 
@@ -48,31 +57,30 @@ export function LegacySkillsDrawer({ onClose, onChange }: { onClose: () => void;
   const pendingIds = skills.filter((s) => !s.imported).map((s) => s.id);
 
   return (
-    <aside className="workshop-legacy-drawer" aria-label="旧 Skill 导入" aria-busy={busy}>
+    <aside className="workshop-legacy-drawer" aria-label={copy('legacy.ImportSkills')} aria-busy={busy}>
       <header className="workshop-heading">
-        <h3>旧 Skill 导入</h3>
-        <button type="button" className="icon-btn" aria-label="关闭旧 Skill 导入" disabled={busy} onClick={onClose}>
+        <h3>{copy('legacy.ImportSkills')}</h3>
+        <button type="button" className="icon-btn" aria-label={copy('legacy.CloseImport')} disabled={busy} onClick={onClose}>
           <CloseIcon />
         </button>
       </header>
       <div className="action-row">
         <button type="button" className="btn-inst" disabled={busy} onClick={() => setReload((n) => n + 1)}>
-          重新扫描
-        </button>
+          {copy('legacy.Scan')}</button>
         {pendingIds.length > 1 && (
           <button type="button" className="btn-ink" disabled={busy} onClick={() => void importSkills(pendingIds)}>
-            批量导入 ({pendingIds.length})
+            {copy('legacy.ImportAll')}{pendingIds.length})
           </button>
         )}
       </div>
-      {busy && <p className="dim" role="status">{inventory ? '正在处理…' : '正在扫描旧 Skill…'}</p>}
+      {busy && <p className="dim" role="status">{inventory ? copy('legacy.Processing') : copy('legacy.Scanning')}</p>}
       {error && (
         <div className="error-banner" role="alert">
           <span>{error}</span>
-          <button type="button" className="btn-xs" onClick={() => setReload((n) => n + 1)}>重试</button>
+          <button type="button" className="btn-xs" onClick={() => setReload((n) => n + 1)}>{copy('legacy.Retry')}</button>
         </div>
       )}
-      {inventory && !error && !skills.length && <p className="dim">未发现可导入的旧 Skill。</p>}
+      {inventory && !error && !skills.length && <p className="dim">{copy('legacy.NoSkills')}</p>}
       <ul>
         {skills.map((skill) => {
           const showingPreview = previewId === skill.id;
@@ -86,7 +94,7 @@ export function LegacySkillsDrawer({ onClose, onChange }: { onClose: () => void;
                     className="quiet-btn"
                     onClick={() => setPreviewId((cur) => (cur === skill.id ? null : skill.id))}
                   >
-                    {showingPreview ? '收起' : '预览'}
+                    {showingPreview ? copy('legacy.Collapse') : copy('legacy.Preview')}
                   </button>
                   <button
                     type="button"
@@ -94,13 +102,13 @@ export function LegacySkillsDrawer({ onClose, onChange }: { onClose: () => void;
                     disabled={busy || skill.imported}
                     onClick={() => void importSkills([skill.id])}
                   >
-                    {skill.imported ? '已导入' : '清洗并导入'}
+                    {skill.imported ? copy('legacy.Imported') : copy('legacy.Convert')}
                   </button>
                 </div>
               </div>
               {showingPreview && (
                 <div className="dim mono" style={{ fontSize: 11, padding: '6px 8px', background: 'var(--surface-card)', borderRadius: 'var(--r-ctrl)' }}>
-                  路径：{skill.relative_path} · 类型：工作流做法 · 状态：{skill.imported ? '已转换' : '待清洗为标准版本'}
+                  {copy('legacy.Path')}{skill.relative_path} {copy('legacy.Status')}{skill.imported ? copy('legacy.Converted') : copy('legacy.Pending')}
                 </div>
               )}
             </li>

@@ -15,6 +15,7 @@ import { resolveCodeWorkspaceId } from './threadStreamingReducer.ts';
 
 export interface ResolveActiveWorkspaceIdParams {
   studioId: StudioId;
+  selectedCodeWorkspaceId?: string | null;
   activeThread?: Pick<ThreadRecord, 'studio_id' | 'workspace_id'> | null;
   activeEmployee?: Pick<EmployeeRecord, 'view_kind' | 'workspace_id'> | null;
   activeVideoProject?: Pick<VideoProjectEntry, 'id' | 'workspaceId'> | null;
@@ -26,6 +27,10 @@ export interface ResolveActiveWorkspaceIdParams {
 export function resolveActiveWorkspaceId(
   params: ResolveActiveWorkspaceIdParams,
 ): string | null {
+  if (params.studioId === 'code' && params.selectedCodeWorkspaceId &&
+      params.tauriWorkspaces.some(w => w.studio_id === 'code' && w.id === params.selectedCodeWorkspaceId)) {
+    return params.selectedCodeWorkspaceId;
+  }
   if (
     params.activeThread &&
     params.activeThread.studio_id === params.studioId &&

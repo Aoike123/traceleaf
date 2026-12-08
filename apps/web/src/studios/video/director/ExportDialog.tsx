@@ -1,3 +1,4 @@
+import { useUiCopy } from '../../../lib/useUiCopy.ts';
 /**
  * Embedded export sheet:
  * Pre-flight checks (voice readiness, unresolved annotations, `stale_nodes_blocking`),
@@ -66,6 +67,7 @@ export function ExportDialog({
   onLocateNode,
   onClose,
 }: ExportDialogProps) {
+  const copy = useUiCopy();
   const [aspectId, setAspectId] = useState('1080p');
   const [fps, setFps] = useState('30');
   const [format, setFormat] = useState<'mp4' | 'mov' | 'webm'>('mp4');
@@ -91,7 +93,8 @@ export function ExportDialog({
   const focusRestoreRafRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const hasShellNav = Boolean(useOptionalShellNavigation());
+  const nav = useOptionalShellNavigation();
+  const hasShellNav = Boolean(nav);
 
   if (open && !prevOpenRef.current) {
     openInstanceTokenRef.current += 1;
@@ -304,10 +307,10 @@ export function ExportDialog({
     >
       <header className="vw-portal-dialog-head">
         <div className="ellipsis">
-          <strong id={titleId}>导出成片</strong>
+          <strong id={titleId}>{copy('export.ExportVideo')}</strong>
           <small style={{ display: 'block', color: 'var(--vw-text-3)' }}>{projectLabel}</small>
         </div>
-        <button type="button" className="vw-iconbtn" aria-label="关闭导出抽屉" onClick={closeAndRestoreFocus}>
+        <button type="button" className="vw-iconbtn" aria-label={copy('export.CloseExportPanel')} onClick={closeAndRestoreFocus}>
           <CloseIcon />
         </button>
       </header>
@@ -340,18 +343,18 @@ export function ExportDialog({
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <strong style={{ fontSize: 12.5 }}>导出前检查清单</strong>
+            <strong style={{ fontSize: 12.5 }}>{copy('export.PreflightChecklist')}</strong>
             <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
-              时长 {formatTimecode(compositionDoc?.duration ?? 0, Number(fps) || 30)}
+              {copy('export.Duration')} {formatTimecode(compositionDoc?.duration ?? 0, Number(fps) || 30)}
             </span>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
-            <span>旁白配音就绪状态</span>
+            <span>{copy('export.VoiceoverReadiness')}</span>
             {voiceIssues.length > 0 ? (
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <span className="vw-badge is-warn">
-                  {voiceIssues.reduce((s, x) => s + x.unreadyCount, 0)} 句待合成
+                  {voiceIssues.reduce((s, x) => s + x.unreadyCount, 0)} {copy('export.sentencesToSynthesize')}
                 </span>
                 {onInspectVoice && (
                   <button
@@ -363,41 +366,41 @@ export function ExportDialog({
                       onClose();
                     }}
                   >
-                    去合成
+                    {copy('export.Synthesize')}
                   </button>
                 )}
               </div>
             ) : (
-              <span className="vw-badge is-ok">已就绪</span>
+              <span className="vw-badge is-ok">{copy('export.Ready')}</span>
             )}
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
-            <span>未处理审片批注</span>
+            <span>{copy('export.OpenReviewComments')}</span>
             {unresolvedComments > 0 ? (
-              <span className="vw-badge is-warn">{unresolvedComments} 条待确认</span>
+              <span className="vw-badge is-warn">{unresolvedComments} {copy('export.awaitingReview')}</span>
             ) : (
-              <span className="vw-badge is-ok">全部已处理</span>
+              <span className="vw-badge is-ok">{copy('export.AllResolved')}</span>
             )}
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
-            <span>上游素材新鲜度</span>
+            <span>{copy('export.SourceMediaStatus')}</span>
             {staleBlocking ? (
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span className="vw-badge is-warn">{pendingStale.length} 项待核对</span>
+                <span className="vw-badge is-warn">{pendingStale.length} {copy('export.toReview')}</span>
                 <button
                   type="button"
                   className="vw-btn vw-btn-primary"
                   style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
                   onClick={() => setImpactOpen(true)}
                 >
-                  立即核对
+                  {copy('export.ReviewNow')}
                 </button>
               </div>
             ) : (
               <span className="vw-badge is-ok">
-                {waivedNodes.length ? '已忽略并放行' : '一致'}
+                {waivedNodes.length ? copy('export.Waived') : copy('export.UpToDate')}
               </span>
             )}
           </div>
@@ -427,19 +430,19 @@ export function ExportDialog({
 
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 128px), 1fr))', gap: 10 }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
-            <span style={{ color: 'var(--vw-text-2)' }}>画幅与分辨率</span>
+            <span style={{ color: 'var(--vw-text-2)' }}>{copy('export.FrameSizeAndResolution')}</span>
             <DarkroomSelect
-              ariaLabel="选择导出分辨率"
+              ariaLabel={copy('export.SelectExportResolution')}
               value={aspectId}
-              options={VIDEO_ASPECT_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
+              options={VIDEO_ASPECT_PRESETS.map((p) => ({ value: p.id, label: nav?.lang === 'en' ? p.aspect + ' (' + p.width + '×' + p.height + ')' : p.label }))}
               onChange={setAspectId}
             />
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
-            <span style={{ color: 'var(--vw-text-2)' }}>导出帧率</span>
+            <span style={{ color: 'var(--vw-text-2)' }}>{copy('export.FrameRate')}</span>
             <DarkroomSelect
-              ariaLabel="选择导出帧率"
+              ariaLabel={copy('export.SelectFrameRate')}
               value={fps}
               options={VIDEO_FPS_PRESETS.map((n) => ({ value: String(n), label: `${n} fps` }))}
               onChange={setFps}
@@ -447,9 +450,9 @@ export function ExportDialog({
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
-            <span style={{ color: 'var(--vw-text-2)' }}>封装格式</span>
+            <span style={{ color: 'var(--vw-text-2)' }}>{copy('export.ContainerFormat')}</span>
             <DarkroomSelect
-              ariaLabel="选择导出格式"
+              ariaLabel={copy('export.SelectFormat')}
               value={format}
               options={VIDEO_EXPORT_FORMATS.map((f) => ({ value: f.id, label: f.label }))}
               onChange={(val) => setFormat(val as 'mp4' | 'mov' | 'webm')}
@@ -457,7 +460,7 @@ export function ExportDialog({
           </div>
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, gridColumn: '1 / -1' }}>
-            <span style={{ color: 'var(--vw-text-2)' }}>输出相对路径</span>
+            <span style={{ color: 'var(--vw-text-2)' }}>{copy('export.RelativeOutputPath')}</span>
             <input
               type="text"
               className="vw-input vw-mono"
@@ -471,15 +474,15 @@ export function ExportDialog({
         {/* Render Queue */}
         <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <strong style={{ fontSize: 12.5 }}>渲染队列</strong>
+            <strong style={{ fontSize: 12.5 }}>{copy('export.RenderQueue')}</strong>
             <span className="vw-mono" style={{ fontSize: 11, color: 'var(--vw-text-3)' }}>
-              运行中 {stats.active}/{stats.limit} · 排队 {stats.queued}
+              {copy('export.Running')} {stats.active}/{stats.limit} {copy('export.Queued')} {stats.queued}
             </span>
           </div>
 
           {jobs.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--vw-text-3)', padding: '8px 0' }}>
-              暂无导出任务，点击下方「开始导出成片」即可入队压制。
+              {copy('export.NoExportJobsStartAnExportToAddItToTheQueue')}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -521,14 +524,14 @@ export function ExportDialog({
                         }`}
                       >
                         {job.state === 'completed'
-                          ? '已完成'
+                          ? copy('export.Completed')
                           : job.state === 'running'
-                            ? '压制中'
+                            ? copy('export.Rendering')
                             : job.state === 'queued'
-                              ? '排队中'
+                              ? copy('export.QueuedFiltered')
                               : job.state === 'cancelled'
-                                ? '已取消'
-                                : '失败'}
+                                ? copy('export.Cancelled')
+                                : copy('export.Failed')}
                       </span>
                       {cancellable && (
                         <button
@@ -538,7 +541,7 @@ export function ExportDialog({
                           disabled={busy}
                           onClick={() => void handleCancelJob(job)}
                         >
-                          取消
+                          {copy('export.Cancel')}
                         </button>
                       )}
                     </div>
@@ -557,12 +560,12 @@ export function ExportDialog({
           onClick={() => void startExport()}
         >
           {frozen
-            ? '账号已暂停'
+            ? copy('export.AccountPaused')
             : staleBlocking
-              ? '先核对上游变更'
+              ? copy('export.ReviewUpstreamChanges')
               : busy
-                ? '正在提交导出…'
-                : '开始导出成片'}
+                ? copy('export.Submitting')
+                : copy('export.StartExport')}
         </button>
       </footer>
     </aside>

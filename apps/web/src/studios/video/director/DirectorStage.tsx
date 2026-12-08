@@ -1,17 +1,21 @@
+import { useUiCopy } from '../../../lib/useUiCopy.ts';
 /**
  * Director Stage:
  * Unites Sub-Composition Breadcrumb Drill-down, Pure D65 Monitor `MonitorViewport`,
  * Synchronized `DirectorAudioMixer`, Resizable `MultiTrackTimeline`, and Keyboard Shortcuts.
  */
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import { useOptionalShellNavigation } from '../../../app/contexts/ShellNavigationContext.tsx';
-import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
-  CanvasComment,
   CompositionDocument,
   CompositionLayer,
   VideoNodeKind,
-  VideoStudioPort,
 } from '../../../contracts/video-studio.ts';
 import { DirectorAudioMixer } from './audioMixer.ts';
 import { MonitorViewport, type SubtitleCuePreview } from './MonitorViewport.tsx';
@@ -33,55 +37,13 @@ import {
   undoCompositionHistory,
   type CompositionHistoryMap,
 } from './timelineHistory.ts';
-import type { CompositionLoadState } from '../state/useDirectorBridgeSync.ts';
 
-export interface DirectorStageProps {
-  leftDrawer?: ReactNode;
-  rootCompositionPath: string;
-  compositions: Record<string, CompositionDocument>;
-  compositionStates?: Record<string, CompositionLoadState>;
-  port: VideoStudioPort;
-  ctx: StudioSessionCtx;
-  comments: CanvasComment[];
-  selectedLayerId: string | null;
-  playheadSec: number;
-  onPlayheadChange: (sec: number) => void;
-  onSelectLayer: (layer: CompositionLayer | null, doc?: CompositionDocument) => void;
-  onLoadComposition: (path: string, force?: boolean) => Promise<CompositionDocument | null>;
-  onSaveComposition: (path: string, doc: CompositionDocument) => Promise<unknown>;
-  onMutateComposition?: (
-    path: string,
-    updater: (doc: CompositionDocument) => CompositionDocument,
-  ) => void;
-  getHistoryCounts?: (path: string) => { undoCount: number; redoCount: number };
-  onUndoComposition?: (path: string) => void;
-  onRedoComposition?: (path: string) => void;
-  onAddFrameComment: (timeSec: number, text: string) => void;
-  onReturnToCanvas: () => void;
-}
-
-function parseSrtCues(raw: string): SubtitleCuePreview[] {
-  const blocks = raw.replace(/\r\n/g, '\n').trim().split(/\n{2,}/);
-  const cues: SubtitleCuePreview[] = [];
-  const parseTs = (ts: string) => {
-    const m = ts.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
-    if (!m) return 0;
-    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
-  };
-  for (const blk of blocks) {
-    const lines = blk.split('\n').filter(Boolean);
-    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
-    if (arrowIdx < 0) continue;
-    const [a, b] = lines[arrowIdx].split('-->');
-    const text = lines.slice(arrowIdx + 1).join('\n').trim();
-    if (text) cues.push({ start: parseTs(a), end: parseTs(b), text });
-  }
-  return cues;
-}
-
+import { parseSrtCues, type DirectorStageProps } from './directorStageModel.ts';
+export type { DirectorStageProps } from './directorStageModel.ts';
 export function DirectorStage({
   leftDrawer,
   rootCompositionPath,
+  openedCompositionPath,
   compositions,
   compositionStates,
   port,
@@ -100,9 +62,12 @@ export function DirectorStage({
   onAddFrameComment,
   onReturnToCanvas,
 }: DirectorStageProps) {
-  const [compStack, setCompStack] = useState<Array<{ path: string; label: string }>>([
-    { path: rootCompositionPath, label: '主成片' },
-  ]);
+  const copy = useUiCopy();
+  const [compStack, setCompStack] = useState(() => {
+    const root = { path: rootCompositionPath, label: copy('director.MainComposition') };
+    return openedCompositionPath && openedCompositionPath !== root.path
+      ? [root, { path: openedCompositionPath, label: openedCompositionPath }] : [root];
+  });
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
   const [loop, setLoop] = useState(false);
@@ -122,14 +87,7 @@ export function DirectorStage({
   const directorRef = useRef<HTMLDivElement | null>(null);
   const shellNav = useOptionalShellNavigation();
 
-  useEffect(() => {
-    setCompStack([{ path: rootCompositionPath, label: '主成片' }]);
-  }, [rootCompositionPath]);
-
-  const activeEntry = compStack[compStack.length - 1] ?? {
-    path: rootCompositionPath,
-    label: '主成片',
-  };
+  const activeEntry = compStack[compStack.length - 1]!;
   const activeDoc = compositions[activeEntry.path] ?? null;
   const activeLoadState = compositionStates?.[activeEntry.path];
 
@@ -342,7 +300,7 @@ export function DirectorStage({
         const secondHalf: CompositionLayer = {
           ...structuredClone(target),
           id: `${target.id}_split_${Date.now().toString(36)}`,
-          name: `${target.name}（续）`,
+          name: copy('director.0Continued', target.name),
           time: {
             ...target.time,
             start: Number(atSec.toFixed(2)),
@@ -495,18 +453,18 @@ export function DirectorStage({
           role="alert"
           style={{ maxWidth: 520, flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}
         >
-          <strong>无法读取合成工程：{activeEntry.path}</strong>
-          <span className="dim">{activeLoadState.error || '合成文件不存在或格式无效'}</span>
+          <strong>{copy('director.CouldNotReadComposition')}{activeEntry.path}</strong>
+          <span className="dim">{activeLoadState.error || copy('director.CompositionFileMissingOrInvalid')}</span>
           <div className="action-row">
             <button
               type="button"
               className="btn-inst is-compact"
               onClick={() => void onLoadComposition(activeEntry.path, true)}
             >
-              重试读取
+              {copy('director.Retry')}
             </button>
             <button type="button" className="btn-ghost is-compact" onClick={onReturnToCanvas}>
-              返回画布
+              {copy('director.BackToCanvas')}
             </button>
           </div>
         </div>
@@ -517,7 +475,7 @@ export function DirectorStage({
   if (!activeDoc) {
     return (
       <div className="vw-director" style={{ alignItems: 'center', justifyContent: 'center' }} aria-busy="true">
-        <span style={{ color: 'var(--vw-text-3)' }}>正在读取合成工程时间线…</span>
+        <span style={{ color: 'var(--vw-text-3)' }}>{copy('director.LoadingTimeline')}</span>
       </div>
     );
   }
@@ -526,8 +484,8 @@ export function DirectorStage({
     return (
       <div className="vw-director" style={{ alignItems: 'center', justifyContent: 'center', padding: 24 }}>
         <div className="all-clear-line" style={{ maxWidth: 460, flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
-          <strong>合成工程「{activeDoc.name}」为空</strong>
-          <span className="dim">当前合成尚未包含任何时间轴轨道或图层（{activeEntry.path}）。</span>
+          <strong>{copy('director.Composition')}{activeDoc.name}{copy('director.isEmpty')}</strong>
+          <span className="dim">{copy('director.ThisCompositionHasNoTracksOrLayers')}{activeEntry.path}）。</span>
           <div className="action-row">
             <button
               type="button"
@@ -536,16 +494,16 @@ export function DirectorStage({
                 mutateActiveDoc((doc) => ({
                   ...doc,
                   tracks: [
-                    { id: 'trk_v1', label: '主画面 V1', kind: 'video', color: 'var(--muted)', order: 1 },
-                    { id: 'trk_voice', label: '旁白配音 A1', kind: 'voice', color: 'var(--ok)', order: 2 },
+                    { id: 'trk_v1', label: copy('director.MainVideoV1'), kind: 'video', color: 'var(--muted)', order: 1 },
+                    { id: 'trk_voice', label: copy('director.VoiceoverA1'), kind: 'voice', color: 'var(--ok)', order: 2 },
                   ],
                 }))
               }
             >
-              初始化默认轨道
+              {copy('director.InitializeTracks')}
             </button>
             <button type="button" className="btn-ghost is-compact" onClick={onReturnToCanvas}>
-              返回画布
+              {copy('director.BackToCanvas')}
             </button>
           </div>
         </div>
@@ -584,11 +542,12 @@ export function DirectorStage({
                       fontWeight: idx === compStack.length - 1 ? 600 : 400,
                     }}
                     onClick={() => {
+                      onSelectLayer(null);
                       setCompStack((prev) => prev.slice(0, idx + 1));
                       onPlayheadChange(0);
                     }}
                   >
-                    {entry.label}
+                    {idx === 0 ? copy('director.MainComposition') : entry.label}
                   </button>
                 </span>
               ))}
@@ -600,15 +559,16 @@ export function DirectorStage({
                   className="vw-btn"
                   style={{ height: 24, fontSize: 11 }}
                   onClick={() => {
+                    onSelectLayer(null);
                     setCompStack((prev) => prev.slice(0, -1));
                     onPlayheadChange(0);
                   }}
                 >
-                  返回上级合成
+                  {copy('director.ParentComposition')}
                 </button>
               )}
               <span className="dim num" style={{ fontSize: 11 }}>
-                {activeDoc.layers.length} 图层 · {activeDoc.tracks.length} 轨
+                {activeDoc.layers.length} {copy('director.layers')} {activeDoc.tracks.length} {copy('director.tracks')}
               </span>
             </div>
           </div>
@@ -640,7 +600,7 @@ export function DirectorStage({
             onToggleSafeGuide={() =>
               setSafeGuide((s) => (s === 'off' ? '16:9' : s === '16:9' ? '9:16' : 'off'))
             }
-            onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
+            onSelectLayer={(layer) => onSelectLayer(layer, activeDoc, activeEntry.path)}
             onUpdateLayerTransform={handleUpdateLayerTransform}
             onAddFrameComment={onAddFrameComment}
           />
@@ -665,7 +625,7 @@ export function DirectorStage({
           )
         }
         onSeek={onPlayheadChange}
-        onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
+        onSelectLayer={(layer) => onSelectLayer(layer, activeDoc, activeEntry.path)}
         onUpdateLayerTime={(layerId, time) => {
           mutateActiveDoc((doc) => ({
             ...doc,
@@ -689,6 +649,7 @@ export function DirectorStage({
         onOpenSubComposition={(path, label) => {
           setPlaying(false);
           onPlayheadChange(0);
+          onSelectLayer(null);
           setCompStack((prev) => [...prev, { path, label }]);
         }}
         onDropAssetToTrack={(

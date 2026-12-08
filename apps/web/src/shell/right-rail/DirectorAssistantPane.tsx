@@ -1,3 +1,4 @@
+import type { VideoTurnObserver } from '../../contracts/video-studio.ts';
 /**
  * Director Assistant Pane (shared inside VideoRightInspector):
  * - No fixed `maxHeight: 280` clamp — naturally fills flex viewport height.
@@ -7,10 +8,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { AssistantFocusMode } from '../../app/hooks/threadStreamingReducer.ts';
 import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
-import type {
-  ThreadRecord,
-  WorkflowRecord,
-} from '../../contracts/os.ts';
+import type { ThreadRecord, WorkflowRecord } from '../../contracts/os.ts';
 import type { VideoFocusSelection } from '../../contracts/video-studio.ts';
 import { filterScopedPendingAttentions } from '../../lib/bridge/attention-cards.ts';
 import { humanizeNodeKind, humanizePhase } from '../../lib/humanize.ts';
@@ -34,6 +32,7 @@ export interface AssistantPaneProps {
     text: string,
     focus?: VideoFocusSelection | null,
     focusMode?: AssistantFocusMode,
+    observer?: VideoTurnObserver,
   ) => Promise<boolean> | void;
   onSteerTurn?: (text: string, pinnedThreadId?: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelTurn?: () => Promise<void>;
@@ -472,8 +471,21 @@ export function AssistantPane({
             const pinnedFocus = excludeFocus ? null : selection;
             const pinnedFocusMode: AssistantFocusMode = excludeFocus ? 'explicitNone' : 'inherit';
             return async (text: string) => {
-              const ok = await onSend(text, pinnedFocus, pinnedFocusMode);
-              return ok !== false;
+              let threadId = activeThread?.id;
+              let error: string | undefined;
+              let focusJson: Record<string, unknown> | undefined;
+              const ok = await onSend(text, pinnedFocus, pinnedFocusMode, {
+                onResolved(id, focus) { threadId = id; focusJson = focus; },
+                onError(message) { error = message; },
+              });
+              if (ok !== false || !threadId || !wb) return { ok: ok !== false, error };
+              const target = { studioId: 'video', threadId, scopeKey: threadId,
+                workspaceId: workspaceId ?? wb.activeWorkspaceId,
+                employeeId: wb.activeEmployee?.id ?? null, roleId: wb.activeEmployee?.role_id ?? null,
+                isolationRef: null, focusJson };
+              return { ok, error, threadId, draftKey: buildComposerDraftKey(target),
+                retry: (next: string) => wb.actions.dispatchQueuedTurn({ ...target, text: next }) };
+
             };
           })()}
           onAddQueue={onSuggestion}

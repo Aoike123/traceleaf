@@ -8,7 +8,11 @@ import type {
 import { versionForLaunch } from '../../lib/playbook-resolver.ts';
 import { useOptionalShellNavigation } from '../../app/contexts/ShellNavigationContext.tsx';
 import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
-import { Composer, buildComposerDraftKey, type ComposerQueueItem } from '../../shell/Composer.tsx';
+import {
+  Composer,
+  buildComposerDraftKey,
+  type ComposerQueueItem,
+} from '../../shell/Composer.tsx';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
 import { PlaybookSteps } from '../../shell/PlaybookSteps.tsx';
 
@@ -33,7 +37,7 @@ export interface CodeLaunchBarProps {
   effort: string;
   modelOptions: string[];
   effortOptions: string[];
-  onSend: (text: string) => Promise<boolean>;
+  onSend: (text: string, resolved?: (id: string) => void, error?: (message: string) => void) => Promise<boolean>;
   onSteerTurn?: (text: string, pinnedThreadId?: string) => Promise<{ ok: boolean; error?: string }>;
   onAddQueue: (text: string) => void;
   onRemoveQueue: (id: string) => void;
@@ -200,7 +204,17 @@ export function CodeLaunchBar({
               const pinnedThreadId = activeThread.id;
               return (text: string) => onSteerTurn(text, pinnedThreadId);
             }
-            return onSend;
+            return async (text: string) => {
+              let threadId = activeThread?.id;
+              let error: string | undefined;
+              const ok = await onSend(text, id => { threadId = id; }, message => { error = message; });
+              if (ok || !threadId || !wb) return { ok, error };
+              const target = { studioId: 'code', workspaceId: wb.activeWorkspaceId,
+                employeeId: wb.activeEmployee?.id ?? null, threadId, worktreeId: worktree };
+              return { ok, error, threadId, draftKey: buildComposerDraftKey(target),
+                retry: (next: string) => wb.actions.dispatchQueuedTurn({ ...target, scopeKey: threadId!,
+                  isolationRef: worktree, roleId: wb.activeEmployee?.role_id ?? null, text: next }) };
+            };
           })()}
           onAddQueue={onAddQueue}
           onRemoveQueue={onRemoveQueue}

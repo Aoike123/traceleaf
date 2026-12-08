@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { flushWorkspaceSaves } from './workspaceSaveQueue.ts';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type MutableRefObject,
+  type SetStateAction,
+} from 'react';
 import type { StudioSessionCtx } from '../../../contracts/os.ts';
 import type {
   CanvasNode,
@@ -80,6 +90,7 @@ export function canvasNodeToFocusSelection(node: CanvasNode): VideoFocusSelectio
 export function compositionLayerToFocusSelection(
   layer: CompositionLayer,
   doc: CompositionDocument,
+  compositionPath?: string,
 ): VideoFocusSelection {
   const src = layer.source ? doc.sources[layer.source] : undefined;
   const nodeKind: VideoFocusNodeKind =
@@ -92,6 +103,7 @@ export function compositionLayerToFocusSelection(
           : 'media';
   return {
     kind: 'layer',
+    compositionPath,
     id: layer.id,
     label: layer.name,
     nodeKind,
@@ -143,6 +155,7 @@ export interface CompositionLoadState {
 }
 
 export interface UseDirectorBridgeSyncParams {
+  reloadAfterRename: () => Promise<void>;
   port: VideoStudioPort;
   ctx: StudioSessionCtx;
   saves: WorkspaceSaves;
@@ -169,6 +182,7 @@ export interface UseDirectorBridgeSyncParams {
 }
 
 export function useDirectorBridgeSync({
+  reloadAfterRename,
   port,
   ctx,
   saves,
@@ -215,7 +229,7 @@ export function useDirectorBridgeSync({
   const loadCompositionDoc = useCallback(
     async (path: string, force = false): Promise<CompositionDocument | null> => {
       const slot = compositionSaveSlot(saves, path);
-      if (!force && slot.pending) {
+      if (slot.pending) {
         setCompLoadState(path, {
           status:
             slot.pending!.doc.layers.length === 0 && slot.pending!.doc.tracks.length === 0
@@ -236,15 +250,16 @@ export function useDirectorBridgeSync({
       try {
         const res = await port.readComposition(ctxRef.current, path);
         if (mountedSavesRef.current !== saves) return null;
-        if (!force && saves.compositions.get(path)?.pending) {
+        if (saves.compositions.get(path)?.pending) {
           const pendingDoc = saves.compositions.get(path)!.pending!.doc;
           setCompLoadState(path, {
             status: pendingDoc.layers.length === 0 && pendingDoc.tracks.length === 0 ? 'empty' : 'ready',
           });
           return pendingDoc;
         }
-        if (!force && slot.hash !== previousHash) return null;
+        if (slot.hash !== previousHash) return null;
         slot.hash = res.hash;
+        slot.baseDoc = res.doc;
         setCompositions((prev) => ({ ...prev, [path]: res.doc }));
         setCompLoadState(path, {
           status: res.doc.layers.length === 0 && res.doc.tracks.length === 0 ? 'empty' : 'ready',
@@ -307,10 +322,11 @@ export function useDirectorBridgeSync({
       setCompositions((prev) => ({ ...prev, [path]: doc }));
       setDirtyCompositions((prev) => ({ ...prev, [path]: true }));
       setCompositionNotice(null);
+      const saveCtx = ctxRef.current;
       queueSlotPendingWrite(
         slot,
         doc,
-        (hash) => port.saveComposition(ctxRef.current, path, doc, hash),
+        (hash) => port.saveComposition(saveCtx, path, doc, hash),
         path,
       );
       stopSaveTimer(slot);
@@ -363,7 +379,7 @@ export function useDirectorBridgeSync({
         if (!updatedLayer) {
           onSelectLayer?.(null, res.nextDoc);
         } else if (focusedSelection?.kind === 'layer' && focusedSelection.id === selectedLayerId) {
-          onFocusSelection(compositionLayerToFocusSelection(updatedLayer, res.nextDoc));
+          onFocusSelection(compositionLayerToFocusSelection(updatedLayer, res.nextDoc, path));
         }
       }
       void saveCompositionDoc(path, res.nextDoc);
@@ -385,7 +401,7 @@ export function useDirectorBridgeSync({
         if (!updatedLayer) {
           onSelectLayer?.(null, res.nextDoc);
         } else if (focusedSelection?.kind === 'layer' && focusedSelection.id === selectedLayerId) {
-          onFocusSelection(compositionLayerToFocusSelection(updatedLayer, res.nextDoc));
+          onFocusSelection(compositionLayerToFocusSelection(updatedLayer, res.nextDoc, path));
         }
       }
       void saveCompositionDoc(path, res.nextDoc);
@@ -399,37 +415,22 @@ export function useDirectorBridgeSync({
         showToast('当前工作区暂不支持目录整理操作');
         return false;
       }
-      await port.mutateTree(ctx, op);
-      const nextScan = await port.scanWorkspace(ctx);
-      setScan(nextScan);
       if (op.op === 'rename' || op.op === 'move') {
-        const fromPath = (op.op === 'rename' ? op.path : op.from).replace(/\\/g, '/').replace(/^\/+/, '');
-        const toPath =
-          op.op === 'rename'
-            ? `${fromPath.includes('/') ? `${fromPath.slice(0, fromPath.lastIndexOf('/'))}/` : ''}${op.name}`
-            : op.to.replace(/\\/g, '/').replace(/^\/+/, '');
-        const rewritePath = (p: string) => {
-          const norm = p.replace(/\\/g, '/').replace(/^\/+/, '');
-          if (norm === fromPath) return toPath;
-          if (norm.startsWith(`${fromPath}/`)) return `${toPath}${norm.slice(fromPath.length)}`;
-          return p;
-        };
-        commitCanvas(
-          (prev) => ({
-            ...prev,
-            rootComposition: rewritePath(prev.rootComposition),
-            nodes: prev.nodes.map((n) => {
-              const nextAsset = rewritePath(n.asset);
-              if (nextAsset === n.asset) return n;
-              return { ...n, asset: nextAsset, ...(op.op === 'rename' && n.asset === fromPath ? { label: op.name } : {}) };
-            }),
-          }),
-          { recordUndo: false },
-        );
+        await flushWorkspaceSaves(saves);
+        await port.mutateTree(ctx, op);
+        setCompositions({});
+        compositionsRef.current = {};
+        setCompositionStates({});
+        setTimelineHistoryMap({});
+        onFocusSelection(null);
+        await reloadAfterRename();
+      } else {
+        await port.mutateTree(ctx, op);
+        setScan(await port.scanWorkspace(ctx));
       }
       return true;
     },
-    [commitCanvas, ctx, port, setScan, showToast],
+    [ctx, port, saves, setCompositions, setScan, onFocusSelection, reloadAfterRename, showToast],
   );
 
   useEffect(() => {
@@ -459,8 +460,8 @@ export function useDirectorBridgeSync({
         }));
         onFocusSelection(canvasNodeToFocusSelection(nextNode));
       }
-    } else if (focusedSelection.kind === 'layer' && canvas?.rootComposition) {
-      const compPath = canvas.rootComposition;
+    } else if (focusedSelection.kind === 'layer' && focusedSelection.compositionPath) {
+      const compPath = focusedSelection.compositionPath;
       const rootDoc = compositions[compPath];
       if (rootDoc) {
         const targetLayer = rootDoc.layers.find((l) => l.id === focusedSelection.id);
@@ -524,7 +525,7 @@ export function useDirectorBridgeSync({
             return updatedDoc;
           });
           if (updatedLayer && updatedDoc) {
-            onFocusSelection(compositionLayerToFocusSelection(updatedLayer, updatedDoc));
+            onFocusSelection(compositionLayerToFocusSelection(updatedLayer, updatedDoc, compPath));
           }
         }
       }

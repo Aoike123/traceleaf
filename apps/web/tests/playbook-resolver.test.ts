@@ -129,9 +129,10 @@ test('native QA probes the latest completed project render and submits the mappe
   const target = { workspace_id: 'video', deliverable_id: 'cut', status: 'completed' };
   const report = { score: 45, threshold: 80, decision: 'needs_review', rubric: [] };
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: {
-    invoke: async (command: string, args: { studioId?: string; ctx: { workspace_id: string }; call: { name: string; arguments: unknown } }) => {
+    invoke: async (command: string, args: { studioId?: string; ctx: { workspace_id: string; thread_id: string }; call: { name: string; arguments: unknown } }) => {
       if (command === 'list_accounts') return [{ calendar: [{ project_id: 'cut',
         run: { workspace_id: 'video', method_id: 'method', version: 2 } }] }];
+      if (command === 'create_thread') return { thread_id: 'registered-inspection' };
       if (command === 'get_bootstrap_state') return {
         workspaces: [{ id: 'other', studio_id: 'video' }, { id: 'video', studio_id: 'video', root_path: 'D:/cut' }],
         threads: [{ id: 'other-thread', studio_id: 'video', workspace_id: 'other' }],
@@ -142,6 +143,7 @@ test('native QA probes the latest completed project render and submits the mappe
       }
       assert.equal(command, 'studio_call_tool');
       assert.equal(args?.studioId, 'video');
+      assert.equal(args.ctx.thread_id, 'registered-inspection');
       assert.equal(args.ctx.workspace_id, 'video');
       calls.push(args.call.name);
       if (args.call.name === 'vw_export_status') return { ok: true, content: [{ jobs: [
@@ -179,8 +181,9 @@ test('native QA probes the recorded workspace artifact after the render queue is
   const scopes: string[] = [];
   const report = { score: 0, threshold: 80, decision: 'needs_review', rubric: [] };
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: {
-    invoke: async (cmd: string, args: { studioId?: string; ctx: { workspace_id: string }; call: { name: string; arguments: unknown }; metrics?: Record<string, unknown> }) => {
+    invoke: async (cmd: string, args: { studioId?: string; ctx: { workspace_id: string; thread_id: string }; call: { name: string; arguments: unknown }; metrics?: Record<string, unknown> }) => {
       if (cmd === 'list_accounts') return [];
+      if (cmd === 'create_thread') return { thread_id: 'registered-inspection' };
       if (cmd === 'get_bootstrap_state') return {
         workspaces: ['active', 'recorded'].map((id) => ({ id, studio_id: 'video', root_path: id })),
         threads: [],
@@ -193,6 +196,7 @@ test('native QA probes the recorded workspace artifact after the render queue is
       }
       assert.equal(cmd, 'studio_call_tool');
     assert.equal(args?.studioId, 'video');
+      assert.equal(args.ctx.thread_id, 'registered-inspection');
       scopes.push(args.ctx.workspace_id);
       if (args.call.name === 'vw_export_status') return { ok: true, content: [{ jobs: [] }] };
       assert.equal(args.call.name, 'vw_probe_qa_metrics');

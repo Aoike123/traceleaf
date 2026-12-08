@@ -1,3 +1,4 @@
+import { createToolLog } from './toolLogStore.ts';
 /**
  * Operations & Catalog Context: governance bridge queries (methods, accounts, profiles,
  * CLI presets, attention inbox), pool endpoints, role routes, pool strategies,
@@ -114,9 +115,9 @@ export interface OperationsCatalogContextValue {
   codeRuns: Record<string, PlaybookRun>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
 
-  opsLog: string[];
+  opsLog: ReturnType<typeof createToolLog>;
   setOpsLog: Dispatch<SetStateAction<string[]>>;
-  codeLog: string[];
+  codeLog: ReturnType<typeof createToolLog>;
   setCodeLog: Dispatch<SetStateAction<string[]>>;
   clearLogs: (target: 'ops' | 'code') => void;
 }
@@ -169,8 +170,10 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   const [tauriWorkspaces, setTauriWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [codeRuns, setCodeRuns] = useState<Record<string, PlaybookRun>>({});
 
-  const [opsLog, setOpsLog] = useState<string[]>([]);
-  const [codeLog, setCodeLog] = useState<string[]>([]);
+  const [opsLog] = useState(createToolLog);
+  const setOpsLog = opsLog.update;
+  const [codeLog] = useState(createToolLog);
+  const setCodeLog = codeLog.update;
 
   const clearLogs = useCallback((target: 'ops' | 'code') => {
     if (target === 'ops') setOpsLog([]);
