@@ -175,6 +175,74 @@ pub(crate) fn bump_or_adopt_endpoint_generation(
     })
 }
 
+pub(crate) fn commit_endpoint_enabled(
+    db: &OsDb,
+    id: &str,
+    enabled: bool,
+    previous: u64,
+    local_change: bool,
+) -> Result<Option<u64>, PoolError> {
+    write(db, |tx| {
+        let changed = tx.execute(
+            "UPDATE pool_endpoints SET enabled=?1, updated_at_ms=max(updated_at_ms,?2)
+            WHERE id=?3 AND enabled<>?1",
+            (enabled, now_ms(), id),
+        )?;
+        if changed > 0 {
+            OsDb::bump_config_version_conn(tx)?;
+        }
+        let current = current_active_generation_conn(tx, id)?;
+        if current.is_some_and(|generation| generation > previous) && changed == 0 {
+            return Ok(current);
+        }
+        allocate_generation_conn(tx, id, local_change || changed > 0)
+    })
+}
+
+/// Read enabled and its generation together. A catalog toggle can commit before its router callback.
+pub(crate) fn committed_enable_changes(
+    db: &OsDb,
+    pool: &str,
+    cached: &HashMap<String, (bool, u64)>,
+) -> Result<Vec<(String, bool, u64, u64)>, PoolError> {
+    let read_changes = |conn: &Connection| -> Result<Vec<(String, bool, u64)>, DbError> {
+        let mut stmt = conn.prepare("SELECT id, enabled FROM pool_endpoints WHERE pool_id=?1")?;
+        let rows = stmt.query_map([pool], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?;
+        let mut changed = Vec::new();
+        for row in rows {
+            let (id, enabled) = row?;
+            if let Some(&(previous, generation)) = cached.get(&id)
+                && previous != enabled
+            {
+                changed.push((id, enabled, generation));
+            }
+        }
+        Ok(changed)
+    };
+    if db
+        .with_conn(|conn| Ok(read_changes(conn)?.is_empty()))
+        .map_err(storage)?
+    {
+        return Ok(Vec::new());
+    }
+    write(db, |tx| {
+        let mut result = Vec::new();
+        for (id, enabled, previous) in read_changes(tx)? {
+            let current = current_active_generation_conn(tx, &id)?;
+            let generation = if let Some(current) = current.filter(|g| *g > previous) {
+                current
+            } else {
+                allocate_generation_conn(tx, &id, true)?
+                    .unwrap_or_else(|| previous.saturating_add(1))
+            };
+            result.push((id, enabled, previous, generation));
+        }
+        Ok(result)
+    })
+}
+
 pub(crate) fn retire_endpoint_generation(db: &OsDb, endpoint_id: &str) -> Result<(), PoolError> {
     write(db, |tx| retire_generation_conn(tx, endpoint_id))
 }

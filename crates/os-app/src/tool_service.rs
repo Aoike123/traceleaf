@@ -1,5 +1,5 @@
 use os_db::rusqlite::OptionalExtension;
-use os_studio_sdk::{CompiledToolSchema, StudioSessionCtx, ToolCall, ToolResult};
+use os_studio_sdk::{StudioSessionCtx, ToolCall, ToolResult};
 
 use crate::{MeridianApp, error::AppError, turn_service::registered_root};
 
@@ -78,21 +78,15 @@ impl MeridianApp {
         }
 
         let tools = studio.list_tools(&ctx).await?;
-        let mut compiled_target = None;
-        for tool in &tools {
-            let compiled = CompiledToolSchema::compile(&tool.parameters_schema)
-                .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
-            if tool.name == call.name && compiled_target.is_none() {
-                compiled_target = Some(compiled);
-            }
-        }
+        let schemas = os_runtime::scoped_mcp::validate_and_compile_tool_schemas(&tools)
+            .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
         let def = tools
             .into_iter()
             .find(|t| t.name == call.name)
             .ok_or_else(|| {
                 AppError::InvalidArgument(format!("unknown studio tool {}", call.name))
             })?;
-        let compiled = compiled_target.ok_or_else(|| {
+        let compiled = schemas.get(&def.name).ok_or_else(|| {
             AppError::InvalidArgument(format!("unknown studio tool {}", call.name))
         })?;
         compiled
@@ -104,5 +98,25 @@ impl MeridianApp {
         }
 
         studio.call_tool(&ctx, call).await.map_err(AppError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tool_service_rejects_duplicate_names_with_conflicting_write_metadata() {
+        let read = os_studio_sdk::ToolDef {
+            name: "item".into(),
+            description: String::new(),
+            parameters_schema: serde_json::json!({"type":"object"}),
+            is_write: false,
+            is_concurrency_safe: true,
+        };
+        let mut write = read.clone();
+        write.is_write = true;
+        assert!(
+            matches!(os_runtime::scoped_mcp::validate_and_compile_tool_schemas(&[read, write]),
+            Err(os_runtime::RuntimeError::InvalidArgument(msg)) if msg.contains("duplicate tool name"))
+        );
     }
 }

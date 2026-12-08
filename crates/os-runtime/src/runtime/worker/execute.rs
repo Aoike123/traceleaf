@@ -118,6 +118,7 @@ impl AgentRuntimeImpl {
         if let Some(binding) = &turn.workspace {
             let defs =
                 native_loop::interruptible(&turn.cancel, studio.list_tools(&turn.ctx)).await?;
+            crate::scoped_mcp::validate_and_compile_tool_schemas(&defs)?;
             if defs.iter().any(|t| t.is_write && turn.allowed(&t.name)) {
                 native_loop::interruptible(&turn.cancel, binding.bind(&mut turn.ctx, &*studio))
                     .await?;

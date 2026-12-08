@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ResourceLease {
+pub struct LeaseHandle {
+    #[serde(default)]
+    pub lease_generation: u64,
     pub lease_key: String,
     pub holder_thread: String,
     pub studio_id: String,
@@ -16,7 +18,22 @@ pub struct ResourceLease {
     pub expires_at_ms: i64,
 }
 
-impl ResourceLease {
+pub type ResourceLease = LeaseHandle;
+
+impl From<&LeaseHandle> for os_db::ResourceLease {
+    fn from(handle: &LeaseHandle) -> Self {
+        Self {
+            lease_key: handle.lease_key.clone(),
+            holder_thread: handle.holder_thread.clone(),
+            studio_id: handle.studio_id.clone(),
+            acquired_at_ms: handle.acquired_at_ms,
+            heartbeat_at_ms: handle.heartbeat_at_ms,
+            expires_at_ms: handle.expires_at_ms,
+        }
+    }
+}
+
+impl LeaseHandle {
     /// Returns `true` when the lease has reached or passed `now_ms`.
     #[must_use]
     pub fn is_expired_at(&self, now_ms: i64) -> bool {
@@ -32,14 +49,9 @@ pub trait LeaseManager: Send + Sync {
         holder_thread: &str,
         studio_id: &str,
         ttl_ms: i64,
-    ) -> Result<ResourceLease, OsError>;
-    async fn heartbeat(
-        &self,
-        lease_key: &str,
-        holder_thread: &str,
-        ttl_ms: i64,
-    ) -> Result<(), OsError>;
-    async fn release(&self, lease_key: &str, holder_thread: &str) -> Result<(), OsError>;
+    ) -> Result<LeaseHandle, OsError>;
+    async fn renew(&self, lease: &LeaseHandle, ttl_ms: i64) -> Result<(), OsError>;
+    async fn release_handle(&self, lease: &LeaseHandle) -> Result<(), OsError>;
     async fn release_all_for_thread(&self, holder_thread: &str) -> Result<usize, OsError>;
 }
 

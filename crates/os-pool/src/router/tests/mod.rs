@@ -65,6 +65,7 @@ fn host_auth_endpoint() -> PoolEndpoint {
 mod adaptive_resolution;
 mod dispatch_and_generation;
 mod dispatch_slots_and_guards;
+mod publish_and_recovery;
 mod routing_and_health;
 mod sticky_and_adaptive;
 mod strategies_and_breaker;

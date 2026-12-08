@@ -30,7 +30,7 @@ pub fn scoped_lease_key(studio_id: &str, workspace_id: &str, raw_key: &str) -> S
 }
 
 const SELECT_LEASE_SQL: &str = r#"
-SELECT lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
+SELECT lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms, lease_generation
   FROM resource_leases
  WHERE lease_key = ?1
 "#;
@@ -40,35 +40,23 @@ SELECT lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, exp
 /// a single-statement compare-and-swap.
 const ACQUIRE_LEASE_SQL: &str = r#"
 INSERT INTO resource_leases
-    (lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms)
+    (lease_key, holder_thread, studio_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms, lease_generation)
 VALUES
-    (?1, ?2, ?3, ?4, ?4, ?5)
+    (?1, ?2, ?3, ?4, ?4, ?5, ?6)
 ON CONFLICT(lease_key) DO UPDATE SET
+    lease_generation = excluded.lease_generation,
     holder_thread = excluded.holder_thread,
     studio_id = excluded.studio_id,
-    acquired_at_ms = CASE
-        WHEN expires_at_ms <= ?4 THEN excluded.acquired_at_ms
-        ELSE acquired_at_ms
-    END,
+    acquired_at_ms = excluded.acquired_at_ms,
     heartbeat_at_ms = excluded.heartbeat_at_ms,
     expires_at_ms = excluded.expires_at_ms
 WHERE expires_at_ms <= ?4
-   OR holder_thread = ?2
-"#;
-
-const HEARTBEAT_LEASE_SQL: &str = r#"
-UPDATE resource_leases
-   SET heartbeat_at_ms = ?1,
-       expires_at_ms = ?2
- WHERE lease_key = ?3
-   AND holder_thread = ?4
-   AND expires_at_ms > ?5
 "#;
 
 const RELEASE_LEASE_SQL: &str = r#"
 DELETE FROM resource_leases
  WHERE lease_key = ?1
-   AND holder_thread = ?2
+   AND holder_thread = ?2 AND lease_generation = 1
 "#;
 
 const RELEASE_ALL_SQL: &str = r#"
@@ -79,6 +67,7 @@ DELETE FROM resource_leases
 fn load_lease(conn: &Connection, lease_key: &str) -> rusqlite::Result<Option<ResourceLease>> {
     conn.query_row(SELECT_LEASE_SQL, (lease_key,), |row| {
         Ok(ResourceLease {
+            lease_generation: row.get(6)?,
             lease_key: row.get(0)?,
             holder_thread: row.get(1)?,
             studio_id: row.get(2)?,
@@ -186,9 +175,10 @@ impl LeaseManager for SqliteLeaseManager {
             .write_async(move |tx| {
                 let now = now_ms();
                 let expires_at_ms = now.saturating_add(ttl_ms);
+                let generation = os_db::lease_generation::allocate_next_lease_generation(tx, &key)?;
                 let changed = tx.execute(
                     ACQUIRE_LEASE_SQL,
-                    (&key, &holder, &studio, now, expires_at_ms),
+                    (&key, &holder, &studio, now, expires_at_ms, generation),
                 )?;
                 Ok((changed, load_lease(tx, &key)?))
             })
@@ -212,52 +202,67 @@ impl LeaseManager for SqliteLeaseManager {
         })
     }
 
-    async fn heartbeat(
-        &self,
-        lease_key: &str,
-        holder_thread: &str,
-        ttl_ms: i64,
-    ) -> Result<(), OsError> {
-        if lease_key.trim().is_empty() || holder_thread.trim().is_empty() {
+    async fn renew(&self, lease: &ResourceLease, ttl_ms: i64) -> Result<(), OsError> {
+        let generation = i64::try_from(lease.lease_generation)
+            .map_err(|_| OsError::InvalidArgument("invalid lease generation".into()))?;
+        let row = os_db::ResourceLease::from(lease);
+        let ttl = self.effective_ttl(ttl_ms);
+        let changed = self
+            .db
+            .write_async(move |tx| {
+                let now = now_ms();
+                os_db::lease_generation::renew_lease_with_generation(
+                    tx,
+                    &row,
+                    generation,
+                    now,
+                    now.saturating_add(ttl),
+                )
+            })
+            .await?;
+        if changed {
+            Ok(())
+        } else {
+            Err(OsError::Conflict("lease expired or superseded".into()))
+        }
+    }
+
+    async fn release_handle(&self, lease: &ResourceLease) -> Result<(), OsError> {
+        let generation = i64::try_from(lease.lease_generation)
+            .map_err(|_| OsError::InvalidArgument("invalid lease generation".into()))?;
+        let row = os_db::ResourceLease::from(lease);
+        let outcome = self
+            .db
+            .write_async(move |tx| {
+                os_db::lease_generation::release_lease_with_generation(tx, &row, generation)
+            })
+            .await?;
+        if outcome == os_db::lease_generation::LeaseReleaseOutcome::Deleted {
+            Ok(())
+        } else {
+            Err(OsError::Conflict("lease superseded or released".into()))
+        }
+    }
+
+    async fn release_all_for_thread(&self, holder_thread: &str) -> Result<usize, OsError> {
+        if holder_thread.trim().is_empty() {
             return Err(OsError::InvalidArgument(
-                "lease_key and holder_thread must not be empty".to_string(),
+                "holder_thread must not be empty".to_string(),
             ));
         }
 
-        let ttl_ms = self.effective_ttl(ttl_ms);
-        let key = lease_key.to_owned();
         let holder = holder_thread.to_owned();
-
-        self.db
-            .write_async(move |tx| {
-                let now = now_ms();
-                let expires_at_ms = now.saturating_add(ttl_ms);
-                let changed = tx.execute(
-                    HEARTBEAT_LEASE_SQL,
-                    (now, expires_at_ms, &key, &holder, now),
-                )?;
-                if changed > 0 {
-                    return Ok(Ok(()));
-                }
-                let error = match load_lease(tx, &key)? {
-                    None => OsError::NotFound(format!("LEASE_NOT_FOUND: lease `{key}`")),
-                    Some(existing) if existing.holder_thread != holder => {
-                        OsError::Conflict(format!(
-                            "LEASE_CONFLICT: lease `{key}` is held by thread `{}`",
-                            existing.holder_thread
-                        ))
-                    }
-                    Some(existing) => OsError::Conflict(format!(
-                        "LEASE_CONFLICT: lease `{key}` expired at {} and must be reacquired",
-                        existing.expires_at_ms
-                    )),
-                };
-                Ok(Err(error))
-            })
-            .await?
+        Ok(self
+            .db
+            .write_async(move |tx| Ok(tx.execute(RELEASE_ALL_SQL, (holder,))?))
+            .await?)
     }
+}
 
-    async fn release(&self, lease_key: &str, holder_thread: &str) -> Result<(), OsError> {
+impl SqliteLeaseManager {
+    /// Compatibility for a first acquisition. Reacquisitions require the original
+    /// handle so a delayed key-only release cannot affect a later generation.
+    pub async fn release(&self, lease_key: &str, holder_thread: &str) -> Result<(), OsError> {
         if lease_key.trim().is_empty() || holder_thread.trim().is_empty() {
             return Err(OsError::InvalidArgument(
                 "lease_key and holder_thread must not be empty".to_string(),
@@ -281,19 +286,5 @@ impl LeaseManager for SqliteLeaseManager {
                 Ok(Err(error))
             })
             .await?
-    }
-
-    async fn release_all_for_thread(&self, holder_thread: &str) -> Result<usize, OsError> {
-        if holder_thread.trim().is_empty() {
-            return Err(OsError::InvalidArgument(
-                "holder_thread must not be empty".to_string(),
-            ));
-        }
-
-        let holder = holder_thread.to_owned();
-        Ok(self
-            .db
-            .write_async(move |tx| Ok(tx.execute(RELEASE_ALL_SQL, (holder,))?))
-            .await?)
     }
 }

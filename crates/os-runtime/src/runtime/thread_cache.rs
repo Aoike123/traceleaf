@@ -3,7 +3,7 @@
 // Rust guideline compliant 2026-10-09
 
 use super::{
-    AgentRuntimeImpl, Inner, persistence,
+    AgentRuntimeImpl, persistence,
     turn::{Active, Job},
     workspace::WorkspaceBinding,
 };
@@ -15,25 +15,11 @@ use os_db::rusqlite::{Connection, OptionalExtension};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
+    sync::Arc,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 const MAX_CACHED_THREADS: usize = 512;
-
-type VersionKey = (usize, String);
-
-struct VersionEntry {
-    owner: Weak<Inner>,
-    config_version: i64,
-}
-
-static CACHED_CONFIG_VERSIONS: OnceLock<StdMutex<HashMap<VersionKey, VersionEntry>>> =
-    OnceLock::new();
-
-fn version_map() -> &'static StdMutex<HashMap<VersionKey, VersionEntry>> {
-    CACHED_CONFIG_VERSIONS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
 
 fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
@@ -86,7 +72,7 @@ fn effective_pinned_pool_id(spec: &CreateThreadSpec) -> Result<Option<String>, R
     }
 }
 
-fn enforce_pinned_pool_on_spec(spec: &mut CreateThreadSpec) {
+pub(super) fn enforce_pinned_pool_on_spec(spec: &mut CreateThreadSpec) {
     let pin =
         non_empty_trimmed(spec.pinned_pool_id.as_deref()).or_else(|| match &spec.usage_priority {
             Some(UsagePriority::Pinned { pool_id }) => non_empty_trimmed(Some(pool_id.as_str())),
@@ -154,7 +140,10 @@ fn enforce_pinned_pool_on_spec(spec: &mut CreateThreadSpec) {
     };
 }
 
-fn read_thread_spec_conn(conn: &Connection, tid: &str) -> Result<CreateThreadSpec, RuntimeError> {
+pub(super) fn read_thread_spec_conn(
+    conn: &Connection,
+    tid: &str,
+) -> Result<CreateThreadSpec, RuntimeError> {
     let (
         workspace_id,
         studio_id,
@@ -217,6 +206,7 @@ pub(super) struct Node {
 }
 
 pub(super) struct Thread {
+    pub(super) config_version: i64,
     pub(super) workspace: Option<WorkspaceBinding>,
     pub(super) spec: CreateThreadSpec,
     pub(super) depth: u8,
@@ -231,6 +221,15 @@ pub(super) struct Thread {
 }
 
 impl Thread {
+    pub(super) fn apply_config(&mut self, version: i64, mut spec: CreateThreadSpec) {
+        if self.spec.workspace_id != spec.workspace_id || self.spec.studio_id != spec.studio_id {
+            self.workspace = None;
+        }
+        enforce_pinned_pool_on_spec(&mut spec);
+        self.spec = spec;
+        self.config_version = version;
+    }
+
     pub(super) fn leaf(&self) -> Option<&str> {
         self.nodes.last().map(|n| n.id.as_str())
     }
@@ -298,7 +297,7 @@ impl Thread {
 #[derive(Clone, Debug)]
 pub(crate) struct ThreadSnapshot {
     pub(crate) parent_thread_id: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) depth: u8,
     pub(crate) active_turn_id: Option<String>,
     pub(crate) queued_turn_ids: Vec<String>,
@@ -307,35 +306,6 @@ pub(crate) struct ThreadSnapshot {
 }
 
 impl AgentRuntimeImpl {
-    fn runtime_ptr(&self) -> usize {
-        Arc::as_ptr(&self.inner) as usize
-    }
-
-    fn record_cached_config_version(&self, thread_id: &str, config_version: i64) {
-        let mut versions = version_map().lock().unwrap_or_else(|p| p.into_inner());
-        versions.retain(|_, entry| entry.owner.strong_count() > 0);
-        versions.insert(
-            (self.runtime_ptr(), thread_id.to_owned()),
-            VersionEntry {
-                owner: Arc::downgrade(&self.inner),
-                config_version,
-            },
-        );
-    }
-
-    fn cached_config_version(&self, thread_id: &str) -> Option<i64> {
-        let versions = version_map().lock().unwrap_or_else(|p| p.into_inner());
-        versions
-            .get(&(self.runtime_ptr(), thread_id.to_owned()))
-            .filter(|entry| entry.owner.strong_count() > 0)
-            .map(|entry| entry.config_version)
-    }
-
-    fn remove_cached_config_version(&self, thread_id: &str) {
-        let mut versions = version_map().lock().unwrap_or_else(|p| p.into_inner());
-        versions.remove(&(self.runtime_ptr(), thread_id.to_owned()));
-    }
-
     pub(super) fn cached_thread(&self, id: &str) -> Option<Arc<AsyncMutex<Thread>>> {
         self.inner
             .threads
@@ -366,8 +336,6 @@ impl AgentRuntimeImpl {
             && Arc::ptr_eq(current, &thread)
         {
             threads.remove(id);
-            drop(threads);
-            self.remove_cached_config_version(id);
             return true;
         }
         false
@@ -383,7 +351,6 @@ impl AgentRuntimeImpl {
         if let Some(thread) = self.cached_thread(id) {
             return Ok(thread);
         }
-        let db_version = os_db::OsDb::get_config_version_conn(conn).map_err(error)?;
         let mut hydrated = persistence::hydrate(conn, id)?;
         enforce_pinned_pool_on_spec(&mut hydrated.spec);
         let thread = Arc::new(AsyncMutex::new(hydrated));
@@ -395,58 +362,58 @@ impl AgentRuntimeImpl {
                         .try_lock()
                         .map_or(true, |t| t.active.is_some() || !t.queue.is_empty())
             });
-            let ptr = self.runtime_ptr();
-            let mut versions = version_map().lock().unwrap_or_else(|p| p.into_inner());
-            versions.retain(|(owner_ptr, tid), entry| {
-                entry.owner.strong_count() > 0 && (*owner_ptr != ptr || threads.contains_key(tid))
-            });
         }
         threads.insert(id.to_owned(), thread.clone());
-        drop(threads);
-        self.record_cached_config_version(id, db_version);
         Ok(thread)
+    }
+
+    /// Publishes the current committed configuration to an existing cache entry, including
+    /// when a running turn is using its own earlier configuration snapshot.
+    pub async fn publish_committed_thread_config(&self, id: &str) -> Result<(), RuntimeError> {
+        if let Some(thread) = self.cached_thread(id) {
+            let mut guard = thread.lock().await;
+            self.refresh_cached_config(id, &mut guard).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_cached_config(
+        &self,
+        id: &str,
+        guard: &mut Thread,
+    ) -> Result<(), RuntimeError> {
+        let cached_ver = guard.config_version;
+        let tid = id.to_owned();
+        let (db_ver, fresh_spec) = self
+            .inner
+            .db
+            .run(move |conn| {
+                let db_ver = os_db::OsDb::get_config_version_conn(conn)?;
+                if cached_ver == db_ver {
+                    Ok((db_ver, None))
+                } else {
+                    match read_thread_spec_conn(conn, &tid) {
+                        Ok(spec) => Ok((db_ver, Some(spec))),
+                        Err(RuntimeError::ThreadNotFound(_)) => Ok((db_ver, None)),
+                        Err(err) => Err(os_db::DbError::InvalidData(err.to_string())),
+                    }
+                }
+            })
+            .await
+            .map_err(error)?;
+        if let Some(spec) = fresh_spec {
+            guard.apply_config(db_ver, spec);
+        }
+        Ok(())
     }
 
     pub(super) async fn thread(&self, id: &str) -> Result<OwnedMutexGuard<Thread>, RuntimeError> {
         if let Some(cached) = self.cached_thread(id) {
-            {
-                let active_guard = cached.clone().lock_owned().await;
-                if active_guard.active.is_some() {
-                    return Ok(active_guard);
-                }
-            }
-            let cached_ver = self.cached_config_version(id);
-            let tid = id.to_owned();
-            let (db_ver, fresh_spec) = self
-                .inner
-                .db
-                .run(move |conn| {
-                    let db_ver = os_db::OsDb::get_config_version_conn(conn)?;
-                    if cached_ver == Some(db_ver) {
-                        Ok((db_ver, None))
-                    } else {
-                        match read_thread_spec_conn(conn, &tid) {
-                            Ok(spec) => Ok((db_ver, Some(spec))),
-                            Err(RuntimeError::ThreadNotFound(_)) => Ok((db_ver, None)),
-                            Err(err) => Err(os_db::DbError::InvalidData(err.to_string())),
-                        }
-                    }
-                })
-                .await
-                .map_err(error)?;
             let mut guard = cached.lock_owned().await;
-            if guard.active.is_none()
-                && let Some(mut spec) = fresh_spec
-            {
-                if guard.spec.workspace_id != spec.workspace_id
-                    || guard.spec.studio_id != spec.studio_id
-                {
-                    guard.workspace = None;
-                }
-                enforce_pinned_pool_on_spec(&mut spec);
-                guard.spec = spec;
-                self.record_cached_config_version(id, db_ver);
+            if guard.active.is_some() {
+                return Ok(guard);
             }
+            self.refresh_cached_config(id, &mut guard).await?;
             return Ok(guard);
         }
 

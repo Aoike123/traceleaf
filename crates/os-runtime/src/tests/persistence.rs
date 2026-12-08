@@ -190,50 +190,57 @@ async fn shutdown_closes_admission_and_joins_workers_after_tool_cleanup_and_pers
     let f = Fixture::configured(vec![Ok(tool_stream())], false, |cfg, _, _| {
         cfg.studios.insert("studio".into(), studio.clone());
     });
+    let rt = &f.rt;
     let thread = f.thread(native()).await;
-    let mut events = f.rt.subscribe();
-    let active =
-        f.rt.send_turn(&thread, input("blocking write"))
-            .await
-            .unwrap();
+    let mut events = rt.subscribe();
+    let active = rt
+        .send_turn(&thread, input("blocking write"))
+        .await
+        .unwrap();
     while !matches!(
         events.recv().await.unwrap(),
         RuntimeEvent::ToolCallStarted { .. }
     ) {}
-    let queued =
-        f.rt.enqueue_followup(&thread, input("queued"))
-            .await
-            .unwrap();
+    let queued = rt.enqueue_followup(&thread, input("queued")).await.unwrap();
     let other = f.thread(native()).await;
-    let other_active =
-        f.rt.send_turn(&other, input("waiting for transport"))
-            .await
-            .unwrap();
+    let other_active = rt
+        .send_turn(&other, input("waiting for transport"))
+        .await
+        .unwrap();
     while !matches!(events.recv().await.unwrap(), RuntimeEvent::ContextSnapshot {thread_id, ..} if thread_id == other)
     {
     }
 
-    let shutdown = f.rt.shutdown();
-    tokio::pin!(shutdown);
+    let runtime = rt.clone();
+    let mut shutdown = tokio::spawn(async move { runtime.shutdown().await });
     tokio::select! {
         _ = &mut shutdown => panic!("shutdown returned with a live writer"),
         _ = studio.tool_cancelled.cancelled() => {}
     }
     assert!(matches!(
-        f.rt.send_turn(&other, input("closed")).await,
+        rt.send_turn(&other, input("closed")).await,
         Err(RuntimeError::Conflict(_))
     ));
     assert!(matches!(
-        f.rt.enqueue_followup(&thread, input("closed")).await,
+        rt.enqueue_followup(&thread, input("closed")).await,
         Err(RuntimeError::Conflict(_))
     ));
     assert_eq!(payloads(&f.db, &thread)[0]["status"], "running");
+    // The writer acknowledged cancellation and cannot finish until we release its permit.
+    let short_wait = rt.shutdown_with_timeout(std::time::Duration::from_millis(20));
+    tokio::time::timeout(std::time::Duration::from_secs(1), short_wait)
+        .await
+        .expect("short-budget caller must return while the first is waiting");
+    assert!(!shutdown.is_finished());
+    shutdown.abort();
+    assert!(shutdown.await.unwrap_err().is_cancelled());
+    let final_waiter = rt.shutdown();
+    tokio::pin!(final_waiter);
+    assert!(futures_util::FutureExt::now_or_never(&mut final_waiter).is_none());
     cleanup.add_permits(1);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(shutdown, f.rt.shutdown());
-    })
-    .await
-    .expect("all shutdown callers drain the same workers");
+    tokio::time::timeout(std::time::Duration::from_secs(5), final_waiter)
+        .await
+        .expect("replacement caller joins workers after cleanup");
 
     for (tid, turns) in [
         (&thread, vec![active, queued]),

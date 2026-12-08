@@ -384,93 +384,20 @@ impl MeridianApp {
         }
         validate_execution_track(&track)?;
         let tid = thread_id.trim().to_owned();
-        let _thread_lock = self.lock_thread_config(&tid).await;
-        validate_execution_track(&track)?;
+        let thread_lock = self.lock_thread_config(&tid).await;
         crate::sync_track_quota_guard(&self.quota_guards, &track);
 
         let db = self.db.clone();
-        let tid_q = tid.clone();
-        let track_clone = track.clone();
         let unpin = unpin_pool.unwrap_or(false);
-        let (row, missing) = tokio::task::spawn_blocking(move || {
-            let mut tx_app_err: Option<AppError> = None;
-            let res = db.write_transaction(|tx| {
-                let Some(existing) = tx
-                    .query_row(
-                        "SELECT * FROM threads WHERE id = ?1",
-                        [&tid_q],
-                        os_db::Thread::read,
-                    )
-                    .optional()?
-                else {
-                    tx_app_err = Some(AppError::NotFound(format!("thread `{tid_q}` not found")));
-                    return Err(os_db::DbError::InvalidData("not found".into()));
-                };
-
-                let encoded_track = serde_json::to_string(&track_clone).map_err(|e| {
-                    os_db::DbError::Sqlite(os_db::rusqlite::Error::ToSqlConversionFailure(
-                        Box::new(e),
-                    ))
-                })?;
-                let now = os_core::time::now_ms();
-
-                if let Some(ref pinned) = existing.pinned_pool_id
-                    && !pinned.trim().is_empty()
-                {
-                    if unpin {
-                        let matrix_json =
-                            serde_json::to_string(&UsagePriority::Matrix).map_err(|e| {
-                                os_db::DbError::Sqlite(
-                                    os_db::rusqlite::Error::ToSqlConversionFailure(Box::new(e)),
-                                )
-                            })?;
-                        tx.execute(
-                            "UPDATE threads
-                             SET track_json = ?1,
-                                 pinned_pool_id = NULL,
-                                 usage_priority_json = ?2,
-                                 usage_priority_explicit = 1,
-                                 updated_at_ms = max(updated_at_ms, ?3)
-                             WHERE id = ?4",
-                            os_db::rusqlite::params![encoded_track, matrix_json, now, &tid_q],
-                        )?;
-                    } else if !track_compatible_with_pin(&track_clone, pinned.trim()) {
-                        tx_app_err = Some(AppError::Conflict(format!(
-                            "pinned_pool_conflict: thread `{tid_q}` is pinned to `{}`",
-                            pinned.trim()
-                        )));
-                        return Err(os_db::DbError::Conflict("pinned_pool_conflict".into()));
-                    } else {
-                        tx.execute(
-                            "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
-                            os_db::rusqlite::params![encoded_track, now, &tid_q],
-                        )?;
-                    }
-                } else {
-                    tx.execute(
-                        "UPDATE threads SET track_json = ?1, updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?3",
-                        os_db::rusqlite::params![encoded_track, now, &tid_q],
-                    )?;
-                }
-
-                let row = tx.query_row(
-                    "SELECT * FROM threads WHERE id = ?1",
-                    [&tid_q],
-                    os_db::Thread::read,
-                )?;
-                let missing = os_db::OsDb::get_config_notice_conn(tx, "thread", &tid_q)?;
-                Ok((row, missing))
-            });
-            match res {
-                Ok(ok) => Ok::<_, AppError>(ok),
-                Err(err) => Err(tx_app_err.unwrap_or_else(|| AppError::from(err))),
-            }
+        let runtime = self.runtime.clone();
+        tokio::spawn(async move {
+            let _thread_lock = thread_lock;
+            let (row, missing) = commit_track_switch(&db, tid.clone(), track, unpin).await?;
+            runtime.publish_committed_thread_config(&tid).await?;
+            thread_summary_from_db(row, missing)
         })
         .await
-        .map_err(|e| AppError::Runtime(format!("switch track failed: {e}")))??;
-
-        self.runtime.sync_cached_track(&tid, track).await?;
-        thread_summary_from_db(row, missing)
+        .map_err(|e| AppError::Runtime(format!("switch track publication failed: {e}")))?
     }
 
     pub async fn list_thread_nodes(&self, thread_id: &str) -> Result<ThreadHistoryView, AppError> {
@@ -574,6 +501,64 @@ impl MeridianApp {
     }
 }
 
+async fn commit_track_switch(
+    db: &OsDb,
+    tid: String,
+    track: ExecutionTrack,
+    unpin: bool,
+) -> Result<(os_db::Thread, Option<String>), AppError> {
+    let encoded = serde_json::to_string(&track).map_err(|e| AppError::Runtime(e.to_string()))?;
+    let matrix = serde_json::to_string(&UsagePriority::Matrix)
+        .map_err(|e| AppError::Runtime(e.to_string()))?;
+    let thread_id = tid.clone();
+    db.write_async(move |tx| {
+        let Some(pin) = tx
+            .query_row(
+                "SELECT pinned_pool_id FROM threads WHERE id=?1",
+                [&tid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let pin = pin.as_deref().map(str::trim).filter(|id| !id.is_empty());
+        let now = os_core::time::now_ms();
+        if let Some(pinned) = pin
+            && !unpin
+            && !track_compatible_with_pin(&track, pinned)
+        {
+            return Err(os_db::DbError::Conflict(format!(
+                "pinned_pool_conflict: thread `{tid}` is pinned to `{pinned}`"
+            )));
+        }
+        if unpin && pin.is_some() {
+            tx.execute(
+                "UPDATE threads SET track_json=?1, pinned_pool_id=NULL, usage_priority_json=?2,
+                usage_priority_explicit=1, updated_at_ms=max(updated_at_ms,?3) WHERE id=?4",
+                (&encoded, &matrix, now, &tid),
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE threads SET track_json=?1, updated_at_ms=max(updated_at_ms,?2) WHERE id=?3",
+                (&encoded, now, &tid),
+            )?;
+        }
+        OsDb::bump_config_version_conn(tx)?;
+        let row = tx.query_row(
+            "SELECT * FROM threads WHERE id=?1",
+            [&tid],
+            os_db::Thread::read,
+        )?;
+        Ok(Some((
+            row,
+            OsDb::get_config_notice_conn(tx, "thread", &tid)?,
+        )))
+    })
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("thread `{thread_id}` not found")))
+}
+
 fn track_compatible_with_pin(target: &ExecutionTrack, pinned: &str) -> bool {
     match target {
         ExecutionTrack::Native { pool_id, .. } | ExecutionTrack::ExternalCli { pool_id, .. } => {
@@ -582,5 +567,69 @@ fn track_compatible_with_pin(target: &ExecutionTrack, pinned: &str) -> bool {
         ExecutionTrack::Adaptive { pool_chain, .. } => {
             pool_chain.len() == 1 && pool_chain[0] == pinned
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_switch_track_waiter_still_commits_and_publishes() {
+        let app = MeridianApp::in_memory().unwrap();
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let workspace = app
+            .register_workspace("code", root.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let track = |pool: &str| ExecutionTrack::Native {
+            pool_id: pool.into(),
+            model: "model".into(),
+            reasoning_effort: None,
+        };
+        let thread = app
+            .create_thread(CreateThreadSpec {
+                workspace_id: workspace.id,
+                studio_id: "code".into(),
+                role_id: "coder".into(),
+                title: "switch".into(),
+                track: track("old"),
+                parent_thread_id: None,
+                employee_id: None,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
+            })
+            .await
+            .unwrap()
+            .thread_id;
+        let version = app.db().get_config_version().unwrap();
+        // On this current-thread executor the spawned task cannot run before this poll returns.
+        {
+            let switch = app.switch_track(&thread, track("new"), None);
+            tokio::pin!(switch);
+            tokio::select! {
+                biased;
+                result = &mut switch => panic!("switch completed before caller cancellation: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.lock_thread_config(&thread),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.db().get_config_version().unwrap(), version + 1);
+        let row = app.db().thread(&thread).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<ExecutionTrack>(&row.track_json).unwrap(),
+            track("new")
+        );
+        drop(guard);
+        let _ = app.shutdown().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -402,3 +402,30 @@ fn unknown_protocol_rejected_explicitly_at_wire_and_sse_dispatch() {
         "unexpected sse error: {sse_err}"
     );
 }
+
+#[tokio::test]
+async fn queued_turn_admission_refreshes_committed_version_while_first_turn_is_active() {
+    let f = Fixture::new(vec![], false);
+    let thread = f.thread(native()).await;
+    let mut events = f.rt.subscribe();
+    f.rt.send_turn(&thread, input("hold")).await.unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        RuntimeEvent::ContextSnapshot { .. }
+    ) {}
+    let next = cli();
+    let encoded = serde_json::to_string(&next).unwrap();
+    f.db.write_transaction(|tx| {
+        tx.execute(
+            "UPDATE threads SET track_json=?1 WHERE id=?2",
+            (&encoded, &thread),
+        )?;
+        os_db::OsDb::bump_config_version_conn(tx)
+    })
+    .unwrap();
+    f.rt.enqueue_followup(&thread, input("after switch"))
+        .await
+        .unwrap();
+    assert_eq!(f.rt.cached_spec(&thread).unwrap().track, next);
+    f.rt.shutdown().await;
+}

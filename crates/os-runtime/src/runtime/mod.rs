@@ -41,6 +41,7 @@ struct Inner {
     threads: Mutex<HashMap<String, Arc<AsyncMutex<Thread>>>>,
     shutdown: CancellationToken,
     workers: AsyncMutex<Vec<JoinHandle<()>>>,
+    shutdown_complete: std::sync::OnceLock<CancellationToken>,
     events: broadcast::Sender<RuntimeEvent>,
 }
 
@@ -80,6 +81,7 @@ impl AgentRuntimeImpl {
                 threads: Mutex::default(),
                 shutdown: CancellationToken::new(),
                 workers: AsyncMutex::default(),
+                shutdown_complete: Default::default(),
                 events: broadcast::channel(1024).0,
             }),
         }
@@ -136,6 +138,7 @@ impl AgentRuntimeImpl {
         let t = self.thread(id).await?;
         Ok(ThreadSnapshot {
             parent_thread_id: t.spec.parent_thread_id.clone(),
+            #[cfg(test)]
             depth: t.depth,
             active_turn_id: t.active.as_ref().map(|a| a.turn_id.clone()),
             queued_turn_ids: t.queue.iter().map(|job| job.id.clone()).collect(),
@@ -177,18 +180,20 @@ impl AgentRuntimeImpl {
     pub async fn shutdown_with_timeout(&self, timeout: std::time::Duration) {
         self.inner.shutdown.cancel();
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut workers = self.inner.workers.lock().await;
-        // Keep each handle in the registry until joined or explicitly aborted on timeout.
-        while let Some(mut worker) = workers.pop() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                worker.abort();
-                continue;
-            }
-            if tokio::time::timeout(remaining, &mut worker).await.is_err() {
-                worker.abort();
-            }
-        }
+        let done = self.inner.shutdown_complete.get_or_init(|| {
+            let done = CancellationToken::new();
+            let finished = done.clone();
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                let workers = std::mem::take(&mut *inner.workers.lock().await);
+                for worker in workers {
+                    let _ = worker.await;
+                }
+                finished.cancel();
+            });
+            done
+        });
+        let _ = tokio::time::timeout_at(deadline, done.cancelled()).await;
     }
 
     /// Close admission, interrupt outstanding work, and wait within a bounded deadline.
@@ -293,24 +298,28 @@ impl AgentRuntime for AgentRuntimeImpl {
     }
 
     async fn switch_track(&self, tid: &str, next: ExecutionTrack) -> Result<(), RuntimeError> {
-        // Active work owns its track. The next queued turn takes the new track.
-        let mut t = self.thread(tid).await?;
-        let encoded = serde_json::to_string(&next).map_err(error)?;
+        let rt = self.clone();
         let tid = tid.to_owned();
-        self.inner
-            .db
-            .run(move |conn| {
-                conn.query_row(
-                    "UPDATE threads SET track_json=?1, updated_at_ms=max(updated_at_ms,?2)
-                 WHERE id=?3 RETURNING id",
-                    (&encoded, now_ms(), tid),
-                    |_| Ok(()),
-                )?;
-                t.spec.track = next;
-                Ok(())
-            })
-            .await
-            .map_err(RuntimeError::from)
+        tokio::spawn(async move {
+            let mut t = rt.thread(&tid).await?;
+            let encoded = serde_json::to_string(&next).map_err(error)?;
+            rt.inner
+                .db
+                .write_async(move |tx| {
+                    tx.query_row(
+                        "UPDATE threads SET track_json=?1, updated_at_ms=max(updated_at_ms,?2)
+                    WHERE id=?3 RETURNING id",
+                        (&encoded, now_ms(), tid),
+                        |_| Ok(()),
+                    )?;
+                    OsDb::bump_config_version_conn(tx)
+                })
+                .await?;
+            t.spec.track = next;
+            Ok(())
+        })
+        .await
+        .map_err(error)?
     }
 
     async fn sync_cached_track(&self, tid: &str, next: ExecutionTrack) -> Result<(), RuntimeError> {
@@ -415,10 +424,10 @@ mod tests {
         ) -> Result<ResourceLease, OsError> {
             unreachable!()
         }
-        async fn heartbeat(&self, _: &str, _: &str, _: i64) -> Result<(), OsError> {
+        async fn renew(&self, _: &ResourceLease, _: i64) -> Result<(), OsError> {
             Ok(())
         }
-        async fn release(&self, _: &str, _: &str) -> Result<(), OsError> {
+        async fn release_handle(&self, _: &ResourceLease) -> Result<(), OsError> {
             Ok(())
         }
         async fn release_all_for_thread(&self, _: &str) -> Result<usize, OsError> {

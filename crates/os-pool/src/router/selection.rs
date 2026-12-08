@@ -224,7 +224,7 @@ impl ManagedPoolRouter {
                     Ok(conn.query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM job_dispatch_ledger
-                            WHERE job_id = ?1 AND status IN ('ambiguous', 'accepted')
+                            WHERE job_id = ?1 AND status IN ('ambiguous', 'accepted', 'publishing')
                          )",
                         [&jid_owned],
                         |row| row.get::<_, bool>(0),
@@ -233,9 +233,9 @@ impl ManagedPoolRouter {
                 .await
                 .map_err(crate::pool_db::storage)?
             } else {
-                lock(&self.inner.dispatches)
-                    .get(jid)
-                    .is_some_and(|e| matches!(e.status.as_str(), "ambiguous" | "accepted"))
+                lock(&self.inner.dispatches).get(jid).is_some_and(|e| {
+                    matches!(e.status.as_str(), "ambiguous" | "accepted" | "publishing")
+                })
             };
             if latched {
                 return Err(PoolError::NoHealthyEndpoint(pool_id.to_owned()));
@@ -256,6 +256,33 @@ impl ManagedPoolRouter {
         })
         .await
         .map_err(crate::pool_db::storage)
+    }
+
+    async fn refresh_committed_enablement(&self, pool: &str) -> Result<(), PoolError> {
+        let Some(db) = self.attached_db() else {
+            return Ok(());
+        };
+        let pool = pool.to_owned();
+        let cached = lock(&self.inner.endpoints)
+            .iter()
+            .filter(|s| s.endpoint.pool_id == pool)
+            .map(|s| (s.endpoint.id.clone(), (s.endpoint.enabled, s.generation)))
+            .collect();
+        let changes = tokio::task::spawn_blocking(move || {
+            crate::pool_db::committed_enable_changes(&db, &pool, &cached)
+        })
+        .await
+        .map_err(|e| PoolError::Storage(e.to_string()))??;
+        let mut endpoints = lock(&self.inner.endpoints);
+        for (id, enabled, previous, committed) in changes {
+            if let Some(state) = endpoints
+                .iter_mut()
+                .find(|s| s.endpoint.id == id && s.generation == previous)
+            {
+                state.publish_enabled(enabled, committed);
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn acquire_inner(
@@ -284,6 +311,7 @@ impl ManagedPoolRouter {
                 return Err(PoolError::NoHealthyEndpoint(req.pool_id));
             }
 
+            self.refresh_committed_enablement(&req.pool_id).await?;
             let circuit_broken = self.circuit_broken_accounts_async().await?;
             let Some((endpoint_id, semaphore, mut permits_per_acquire)) =
                 self.select_endpoint(&req, preferred_endpoint_id, &circuit_broken)
@@ -394,6 +422,7 @@ impl ManagedPoolRouter {
                 }
             };
 
+            self.refresh_committed_enablement(&req.pool_id).await?;
             // Final synchronous critical section: zero `.await` points between invariant checks
             // and returning `PoolLease`.
             if cancel.is_cancelled() {

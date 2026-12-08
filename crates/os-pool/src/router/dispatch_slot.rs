@@ -145,7 +145,7 @@ impl ManagedPoolRouter {
                 continue;
             };
 
-            let eval = if entry.status == "submitting" {
+            let eval = if matches!(entry.status.as_str(), "submitting" | "publishing") {
                 if let Some(expires_at) = entry.lease_expires_at_ms()
                     && expires_at > now
                 {
@@ -154,21 +154,14 @@ impl ManagedPoolRouter {
                         lease_expires_at_ms: expires_at,
                     });
                 }
-                if self.expire_submitting_dispatch_lease(
+                if self.expire_dispatch_lease(
                     &entry.job_id,
                     entry.dispatch_epoch,
                     entry.owner_lease_id(),
+                    &entry.status,
                     now,
                 )? {
-                    let detail = "previous submit lease expired before reaching a confirmed state";
-                    self.try_record_outcome_for_dispatch(
-                        &entry.job_id,
-                        entry.dispatch_epoch,
-                        EndpointOutcome::Ambiguous {
-                            job_id: entry.job_id.clone(),
-                            detail: detail.to_string(),
-                        },
-                    )?;
+                    let detail = pool_db::expiry_detail(&entry.status);
                     return Ok(DispatchSlotDecision::FrozenAmbiguous {
                         job_id: entry.job_id,
                         reason: detail.to_owned(),
@@ -178,8 +171,11 @@ impl ManagedPoolRouter {
                 let Some(fresh) = self.lookup_dispatch_by_job_id(&entry.job_id)? else {
                     continue;
                 };
-                if fresh.status == "submitting" {
-                    continue;
+                if matches!(fresh.status.as_str(), "submitting" | "publishing") {
+                    return Ok(DispatchSlotDecision::InProgress {
+                        lease_expires_at_ms: fresh.lease_expires_at_ms().unwrap_or(now),
+                        job_id: fresh.job_id,
+                    });
                 }
                 evaluate_settled_or_accepted_row(fresh, explicit_idempotency, false)?
             } else {
