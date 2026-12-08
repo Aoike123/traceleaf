@@ -838,7 +838,13 @@
   color: var(--vw-text);
   box-shadow: none;
   cursor: grab;
-  transition: border-color var(--vw-dur-fast) var(--vw-ease);
+}
+
+.vw-node.is-dragging {
+  cursor: grabbing;
+  will-change: transform;
+  transition: none;
+  z-index: 6;
 }
 
 .vw-node:hover {
@@ -1002,7 +1008,6 @@
   background: var(--vw-panel);
   border: 1.5px solid var(--vw-line);
   z-index: -1;
-  transition: border-color var(--vw-dur-fast) var(--vw-ease);
 }
 
 .vw-port:hover,
@@ -1255,8 +1260,6 @@
 @media (prefers-reduced-motion: reduce) {
   .vw-btn,
   .vw-tree-chev,
-  .vw-node,
-  .vw-port::after,
   .vw-input {
     transition: none;
   }

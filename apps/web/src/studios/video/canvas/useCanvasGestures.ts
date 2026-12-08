@@ -224,6 +224,57 @@ export function computeNodeSnap(
   };
 }
 
+export function formatNodeDragTransform(dx: number, dy: number): string {
+  return `translate3d(${dx}px, ${dy}px, 0)`;
+}
+
+export function computeNodeDragPreview(params: {
+  origins: ReadonlyMap<string, { x: number; y: number }>;
+  primaryId: string;
+  primarySize: { w: number; h: number };
+  otherNodes: ReadonlyArray<{ x: number; y: number; w: number; h: number }>;
+  rawDx: number;
+  rawDy: number;
+  zoomK: number;
+  altKey: boolean;
+}): {
+  dx: number;
+  dy: number;
+  vGuides: number[];
+  hGuides: number[];
+  positions: Record<string, { x: number; y: number }>;
+} {
+  let dx = params.rawDx;
+  let dy = params.rawDy;
+  let vGuides: number[] = [];
+  let hGuides: number[] = [];
+  const primaryOrig = params.origins.get(params.primaryId);
+  if (primaryOrig) {
+    const snap = computeNodeSnap(
+      {
+        x: primaryOrig.x + dx,
+        y: primaryOrig.y + dy,
+        w: params.primarySize.w,
+        h: params.primarySize.h,
+      },
+      params.otherNodes,
+      params.zoomK,
+      params.altKey,
+    );
+    dx += snap.dx;
+    dy += snap.dy;
+    vGuides = snap.vGuides;
+    hGuides = snap.hGuides;
+  }
+  const roundedDx = Math.round(dx);
+  const roundedDy = Math.round(dy);
+  const positions: Record<string, { x: number; y: number }> = {};
+  for (const [id, orig] of params.origins.entries()) {
+    positions[id] = { x: Math.round(orig.x + roundedDx), y: Math.round(orig.y + roundedDy) };
+  }
+  return { dx: roundedDx, dy: roundedDy, vGuides, hGuides, positions };
+}
+
 export interface UseCanvasGesturesParams {
   stageRef: RefObject<HTMLDivElement | null>;
   doc: VideoCanvasDocument;
@@ -640,39 +691,53 @@ export function useCanvasGestures({
       if (activeIds.includes(n.id)) origins.set(n.id, { x: n.x, y: n.y });
     }
     const otherNodes = doc.nodes.filter((n) => !activeIds.includes(n.id));
+    const dragTargets = new Map<string, HTMLElement>();
+    if (stageRef.current) {
+      for (const id of activeIds) {
+        const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id;
+        const el = stageRef.current.querySelector<HTMLElement>(`[data-node-id="${safeId}"]`);
+        if (el) dragTargets.set(id, el);
+      }
+    }
     let moved = false;
-    let firstMoveRecorded = false;
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
     let lastAltKey = e.altKey;
     let hasPendingMove = false;
+    let latestPositions: Record<string, { x: number; y: number }> | null = null;
+    let lastGuidesKey = '|';
 
     const applyMove = (clientX: number, clientY: number, altKey: boolean) => {
       const cur = clientToWorld(clientX, clientY);
-      let dx = cur.x - startWorld.x;
-      let dy = cur.y - startWorld.y;
-      if (Math.abs(dx) < 2 && Math.abs(dy) < 2 && !moved) return;
+      const rawDx = cur.x - startWorld.x;
+      const rawDy = cur.y - startWorld.y;
+      if (Math.abs(rawDx) < 2 && Math.abs(rawDy) < 2 && !moved) return;
       if (!moved) setActiveGesture('move');
       moved = true;
 
-      const primaryOrig = origins.get(node.id);
-      if (primaryOrig) {
-        const snap = computeNodeSnap(
-          { x: primaryOrig.x + dx, y: primaryOrig.y + dy, w: node.w, h: node.h },
-          otherNodes,
-          latestVpRef.current.k,
-          altKey,
-        );
-        dx += snap.dx;
-        dy += snap.dy;
-        setGuides({ v: snap.vGuides, h: snap.hGuides });
+      const preview = computeNodeDragPreview({
+        origins,
+        primaryId: node.id,
+        primarySize: { w: node.w, h: node.h },
+        otherNodes,
+        rawDx,
+        rawDy,
+        zoomK: latestVpRef.current.k,
+        altKey,
+      });
+      latestPositions = preview.positions;
+
+      const guidesKey = `${preview.vGuides.join(',')}|${preview.hGuides.join(',')}`;
+      if (guidesKey !== lastGuidesKey) {
+        lastGuidesKey = guidesKey;
+        setGuides({ v: preview.vGuides, h: preview.hGuides });
       }
-      const nextPos: Record<string, { x: number; y: number }> = {};
-      for (const [id, orig] of origins.entries()) {
-        nextPos[id] = { x: Math.round(orig.x + dx), y: Math.round(orig.y + dy) };
+
+      const transformValue = formatNodeDragTransform(preview.dx, preview.dy);
+      for (const el of dragTargets.values()) {
+        el.classList.add('is-dragging');
+        el.style.transform = transformValue;
       }
-      onMoveNodes(nextPos, !firstMoveRecorded);
-      firstMoveRecorded = true;
     };
 
     const rafLoop = createUnifiedRafLoop(() => {
@@ -713,19 +778,20 @@ export function useCanvasGestures({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
-      setGuides({ v: [], h: [] });
+      for (const el of dragTargets.values()) {
+        el.style.transform = '';
+        el.classList.remove('is-dragging');
+      }
+      if (lastGuidesKey !== '|') {
+        lastGuidesKey = '|';
+        setGuides({ v: [], h: [] });
+      }
       setActiveGesture(null);
       if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
     };
 
     const onCancel = () => {
-      if (moved && origins.size > 0) {
-        const revertPos: Record<string, { x: number; y: number }> = {};
-        for (const [id, orig] of origins.entries()) {
-          revertPos[id] = { x: orig.x, y: orig.y };
-        }
-        onMoveNodes(revertPos, false);
-      }
+      latestPositions = null;
       teardown();
     };
     const onUp = (ev: globalThis.PointerEvent) => {
@@ -734,7 +800,12 @@ export function useCanvasGestures({
         hasPendingMove = false;
         applyMove(ev.clientX, ev.clientY, ev.altKey);
       }
+      const committed = moved ? latestPositions : null;
+      latestPositions = null;
       teardown();
+      if (committed) {
+        onMoveNodes(committed, true);
+      }
     };
     activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);

@@ -2,13 +2,15 @@ import type { MouseEvent, PointerEvent } from 'react';
 import type { CanvasNode } from '../../../contracts/video-studio.ts';
 import { VIDEO_NODE_KIND_META } from '../../../lib/studio-options.ts';
 import { NodeCardPreview } from './NodeCardPreview.tsx';
-import type { HandleDir } from './useCanvasGestures.ts';
+import { formatNodeDragTransform, type HandleDir } from './useCanvasGestures.ts';
 
 export interface CanvasNodeCardProps {
   node: CanvasNode;
   selected: boolean;
   singleSelected: boolean;
   hovered: boolean;
+  dragging?: boolean;
+  dragOffset?: { dx: number; dy: number } | null;
   isLinkSource?: boolean;
   isLinkMode?: boolean;
   mediaUrl?: string;
@@ -30,6 +32,8 @@ export function CanvasNodeCard({
   selected,
   singleSelected,
   hovered,
+  dragging = false,
+  dragOffset = null,
   isLinkSource = false,
   isLinkMode = false,
   mediaUrl,
@@ -53,9 +57,16 @@ export function CanvasNodeCard({
       tabIndex={0}
       role="group"
       aria-label={`${node.label}（${VIDEO_NODE_KIND_META[node.kind].label}）`}
+      data-node-id={node.id}
       data-selected={selected ? 'true' : 'false'}
-      className={`vw-node${selected ? ' is-sel' : ''}${stale ? ' is-stale' : ''}${reading ? ' is-reading' : ''}`}
-      style={{ left: node.x, top: node.y, width: node.w, height: node.h }}
+      className={`vw-node${selected ? ' is-sel' : ''}${stale ? ' is-stale' : ''}${reading ? ' is-reading' : ''}${dragging ? ' is-dragging' : ''}`}
+      style={{
+        left: node.x,
+        top: node.y,
+        width: node.w,
+        height: node.h,
+        ...(dragOffset ? { transform: formatNodeDragTransform(dragOffset.dx, dragOffset.dy) } : {}),
+      }}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
       onPointerDown={onPointerDown}

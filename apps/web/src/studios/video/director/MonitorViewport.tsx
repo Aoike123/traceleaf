@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MutableRefObject,
   type PointerEvent,
 } from 'react';
 import type {
@@ -28,6 +29,7 @@ import {
   VolumeIcon,
 } from '../../../shell/Icons.tsx';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
+import { computeJogProgress } from './timelinePreview.ts';
 
 export interface SubtitleCuePreview {
   start: number;
@@ -160,6 +162,8 @@ function CompositeLayerStack({
   rate,
   narrowSubtitle = false,
   depth = 0,
+  selectedLayerId,
+  selectedLayerElRef,
 }: {
   doc: CompositionDocument;
   subCompositions: Record<string, CompositionDocument>;
@@ -170,6 +174,8 @@ function CompositeLayerStack({
   rate: number;
   narrowSubtitle?: boolean;
   depth?: number;
+  selectedLayerId?: string | null;
+  selectedLayerElRef?: MutableRefObject<HTMLDivElement | null>;
 }) {
   const trackMap = useMemo(() => new Map(doc.tracks.map((tr) => [tr.id, tr])), [doc.tracks]);
 
@@ -213,10 +219,12 @@ function CompositeLayerStack({
           ...(fx.clipPath ? { clipPath: fx.clipPath } : {}),
           pointerEvents: 'none',
         };
+        const layerRef =
+          depth === 0 && selectedLayerId && layer.id === selectedLayerId ? selectedLayerElRef : undefined;
 
         if (src.kind === 'text') {
           return (
-            <div key={layer.id} style={style}>
+            <div key={layer.id} ref={layerRef} style={style}>
               <div
                 style={{
                   padding: '10px 22px',
@@ -247,7 +255,7 @@ function CompositeLayerStack({
             );
           }
           return (
-            <div key={layer.id} style={style}>
+            <div key={layer.id} ref={layerRef} style={style}>
               <CompositeLayerStack
                 doc={subDoc}
                 subCompositions={subCompositions}
@@ -265,7 +273,7 @@ function CompositeLayerStack({
         if (src.kind === 'image' || src.kind === 'video') {
           const url = resolvedMedia[src.path];
           return (
-            <div key={layer.id} style={style}>
+            <div key={layer.id} ref={layerRef} style={style}>
               {url ? (
                 src.kind === 'video' && !url.startsWith('data:image/svg+xml') ? (
                   <DirectVideoLayer src={url} localTime={localTime} playing={playing} rate={rate} />
@@ -336,9 +344,38 @@ export function MonitorViewport({
 }: MonitorViewportProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const jogRef = useRef<HTMLDivElement | null>(null);
+  const jogTrackRef = useRef<HTMLDivElement | null>(null);
+  const jogFillRef = useRef<HTMLDivElement | null>(null);
+  const jogHeadRailRef = useRef<HTMLDivElement | null>(null);
+  const jogRectRef = useRef<{ left: number; width: number } | null>(null);
+  const selBoxRef = useRef<HTMLDivElement | null>(null);
+  const selectedLayerElRef = useRef<HTMLDivElement | null>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const suppressStageClickRef = useRef(false);
   const [pinDraft, setPinDraft] = useState('');
   const [showPinComposer, setShowPinComposer] = useState(false);
+
+  useEffect(() => {
+    const trackEl = jogTrackRef.current;
+    if (!trackEl) return;
+    const measure = () => {
+      const r = trackEl.getBoundingClientRect();
+      if (r.width > 0) {
+        jogRectRef.current = { left: r.left, width: r.width };
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(trackEl);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+    };
+  }, []);
 
   const selectedLayer = useMemo(
     () => doc.layers.find((l) => l.id === selectedLayerId) ?? null,
@@ -356,29 +393,84 @@ export function MonitorViewport({
   const handleSelBoxDown = (e: PointerEvent<HTMLDivElement>) => {
     if (!selectedLayer || selectedLayer.locked) return;
     e.stopPropagation();
+    activeDragCleanupRef.current?.();
     suppressStageClickRef.current = true;
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = selectedLayer.transform?.x ?? 0;
     const origY = selectedLayer.transform?.y ?? 0;
+    const origSX = selectedLayer.transform?.scaleX ?? 1;
+    const origSY = selectedLayer.transform?.scaleY ?? 1;
+    const origRot = selectedLayer.transform?.rotation ?? 0;
     const rect = frameRef.current?.getBoundingClientRect();
     const scaleFactor = rect && rect.width > 0 ? Math.max(1, doc.width) / rect.width : 1;
+    const origSelTransform = `translate(${origX * 0.35}px, ${origY * 0.35}px) scale(${origSX}, ${origSY})`;
+    const origLayerTransform = selectedLayerElRef.current?.style.transform ?? '';
+    let latestX = origX;
+    let latestY = origY;
+    let moved = false;
+    let rafId: number | null = null;
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+
+    const applyPreview = (clientX: number, clientY: number) => {
+      if (!moved && Math.abs(clientX - startX) < 1 && Math.abs(clientY - startY) < 1) return;
+      moved = true;
+      latestX = Math.round(origX + (clientX - startX) * scaleFactor * 0.5);
+      latestY = Math.round(origY + (clientY - startY) * scaleFactor * 0.5);
+      if (selBoxRef.current) {
+        selBoxRef.current.style.transform = `translate3d(${latestX * 0.35}px, ${latestY * 0.35}px, 0) scale(${origSX}, ${origSY})`;
+      }
+      if (selectedLayerElRef.current) {
+        selectedLayerElRef.current.style.transform = `translate3d(${latestX}px, ${latestY}px, 0) rotate(${origRot}deg) scale(${origSX}, ${origSY})`;
+      }
+    };
 
     const onMove = (ev: globalThis.PointerEvent) => {
-      onUpdateLayerTransform(selectedLayer.id, {
-        x: Math.round(origX + (ev.clientX - startX) * scaleFactor * 0.5),
-        y: Math.round(origY + (ev.clientY - startY) * scaleFactor * 0.5),
-      });
+      if (ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          applyPreview(lastClientX, lastClientY);
+        });
+      }
     };
-    const onUp = () => {
+    const teardown = (commit: boolean) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (commit && moved) {
+        applyPreview(lastClientX, lastClientY);
+        onUpdateLayerTransform(selectedLayer.id, { x: latestX, y: latestY });
+      } else {
+        if (selBoxRef.current) selBoxRef.current.style.transform = origSelTransform;
+        if (selectedLayerElRef.current) selectedLayerElRef.current.style.transform = origLayerTransform;
+      }
+      if (activeDragCleanupRef.current === onCancel) activeDragCleanupRef.current = null;
       window.setTimeout(() => {
         suppressStageClickRef.current = false;
       }, 0);
     };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      teardown(true);
+    };
+    const onCancel = () => teardown(false);
+    activeDragCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handleSelCornerDown = (
@@ -388,56 +480,163 @@ export function MonitorViewport({
     if (!selectedLayer || selectedLayer.locked) return;
     e.stopPropagation();
     e.preventDefault();
+    activeDragCleanupRef.current?.();
     suppressStageClickRef.current = true;
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
+    const origX = selectedLayer.transform?.x ?? 0;
+    const origY = selectedLayer.transform?.y ?? 0;
     const origSX = selectedLayer.transform?.scaleX ?? 1;
     const origSY = selectedLayer.transform?.scaleY ?? 1;
+    const origRot = selectedLayer.transform?.rotation ?? 0;
     const rect = frameRef.current?.getBoundingClientRect();
     const baseW = rect && rect.width > 0 ? rect.width * 0.72 : 420;
     const baseH = rect && rect.height > 0 ? rect.height * 0.72 : 240;
     const signX = corner.includes('e') ? 1 : -1;
     const signY = corner.includes('s') ? 1 : -1;
+    const origSelTransform = `translate(${origX * 0.35}px, ${origY * 0.35}px) scale(${origSX}, ${origSY})`;
+    const origLayerTransform = selectedLayerElRef.current?.style.transform ?? '';
+    let latestSX = origSX;
+    let latestSY = origSY;
+    let moved = false;
+    let rafId: number | null = null;
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+
+    const applyPreview = (clientX: number, clientY: number) => {
+      if (!moved && Math.abs(clientX - startX) < 1 && Math.abs(clientY - startY) < 1) return;
+      moved = true;
+      const dx = ((clientX - startX) * signX) / baseW;
+      const dy = ((clientY - startY) * signY) / baseH;
+      latestSX = Math.max(0.15, Math.min(3, Number((origSX + dx).toFixed(2))));
+      latestSY = Math.max(0.15, Math.min(3, Number((origSY + dy).toFixed(2))));
+      if (selBoxRef.current) {
+        selBoxRef.current.style.transform = `translate3d(${origX * 0.35}px, ${origY * 0.35}px, 0) scale(${latestSX}, ${latestSY})`;
+      }
+      if (selectedLayerElRef.current) {
+        selectedLayerElRef.current.style.transform = `translate3d(${origX}px, ${origY}px, 0) rotate(${origRot}deg) scale(${latestSX}, ${latestSY})`;
+      }
+    };
 
     const onMove = (ev: globalThis.PointerEvent) => {
-      const dx = ((ev.clientX - startX) * signX) / baseW;
-      const dy = ((ev.clientY - startY) * signY) / baseH;
-      const nextSX = Math.max(0.15, Math.min(3, Number((origSX + dx).toFixed(2))));
-      const nextSY = Math.max(0.15, Math.min(3, Number((origSY + dy).toFixed(2))));
-      onUpdateLayerTransform(selectedLayer.id, {
-        scaleX: nextSX,
-        scaleY: nextSY,
-      });
+      if (ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          applyPreview(lastClientX, lastClientY);
+        });
+      }
     };
-    const onUp = () => {
+    const teardown = (commit: boolean) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (commit && moved) {
+        applyPreview(lastClientX, lastClientY);
+        onUpdateLayerTransform(selectedLayer.id, { scaleX: latestSX, scaleY: latestSY });
+      } else {
+        if (selBoxRef.current) selBoxRef.current.style.transform = origSelTransform;
+        if (selectedLayerElRef.current) selectedLayerElRef.current.style.transform = origLayerTransform;
+      }
+      if (activeDragCleanupRef.current === onCancel) activeDragCleanupRef.current = null;
       window.setTimeout(() => {
         suppressStageClickRef.current = false;
       }, 0);
     };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      teardown(true);
+    };
+    const onCancel = () => teardown(false);
+    activeDragCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const handleJogPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    const scrub = (clientX: number) => {
-      const rect = jogRef.current?.getBoundingClientRect();
-      if (!rect || rect.width <= 0) return;
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      onSeek(ratio * Math.max(0.1, doc.duration));
+    activeDragCleanupRef.current?.();
+    const pointerId = e.pointerId;
+    const freshRect = jogTrackRef.current?.getBoundingClientRect() ?? jogRef.current?.getBoundingClientRect();
+    if (freshRect && freshRect.width > 0) {
+      jogRectRef.current = { left: freshRect.left, width: freshRect.width };
+    }
+    const cachedRect = jogRectRef.current;
+    if (!cachedRect || cachedRect.width <= 0) return;
+    const totalDuration = Math.max(0.1, doc.duration);
+    let pendingSec: number | null = null;
+    let scrubRafId: number | null = null;
+
+    const previewRatio = (clientX: number) => {
+      const ratio = Math.max(0, Math.min(1, (clientX - cachedRect.left) / cachedRect.width));
+      if (jogFillRef.current) {
+        jogFillRef.current.style.transform = `scaleX(${ratio})`;
+      }
+      if (jogHeadRailRef.current) {
+        jogHeadRailRef.current.style.transform = `translate3d(${ratio * 100}%, 0, 0)`;
+      }
+      return ratio * totalDuration;
     };
-    scrub(e.clientX);
-    const onMove = (ev: globalThis.PointerEvent) => scrub(ev.clientX);
-    const onUp = () => {
+
+    onSeek(previewRatio(e.clientX));
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      pendingSec = previewRatio(ev.clientX);
+      if (scrubRafId === null) {
+        scrubRafId = requestAnimationFrame(() => {
+          scrubRafId = null;
+          if (pendingSec !== null) {
+            const next = pendingSec;
+            pendingSec = null;
+            onSeek(next);
+          }
+        });
+      }
+    };
+    const teardown = (flush: boolean) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      if (scrubRafId !== null) {
+        cancelAnimationFrame(scrubRafId);
+        scrubRafId = null;
+      }
+      if (flush && pendingSec !== null) {
+        const next = pendingSec;
+        pendingSec = null;
+        onSeek(next);
+      } else {
+        pendingSec = null;
+      }
+      if (activeDragCleanupRef.current === onCancel) activeDragCleanupRef.current = null;
     };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      pendingSec = previewRatio(ev.clientX);
+      teardown(true);
+    };
+    const onCancel = () => teardown(false);
+    activeDragCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
-  const pct = doc.duration > 0 ? Math.max(0, Math.min(100, (t / doc.duration) * 100)) : 0;
+  const jog = computeJogProgress(t, doc.duration);
 
   return (
     <>
@@ -469,6 +668,8 @@ export function MonitorViewport({
             playing={playing}
             rate={rate}
             narrowSubtitle={safeGuide === '9:16'}
+            selectedLayerId={selectedLayerId}
+            selectedLayerElRef={selectedLayerElRef}
           />
 
           {safeGuide === '16:9' && (
@@ -485,10 +686,11 @@ export function MonitorViewport({
             t >= selectedLayer.time.start &&
             t < selectedLayer.time.start + selectedLayer.time.duration && (
               <div
+                ref={selBoxRef}
                 className="vw-dir-selbox"
                 style={{
                   inset: '14% 14%',
-                  transform: `translate(${(selectedLayer.transform?.x ?? 0) * 0.35}px, ${(selectedLayer.transform?.y ?? 0) * 0.35}px) scale(${selectedLayer.transform?.scaleX ?? 1}, ${selectedLayer.transform?.scaleY ?? 1})`,
+                  transform: `translate3d(${(selectedLayer.transform?.x ?? 0) * 0.35}px, ${(selectedLayer.transform?.y ?? 0) * 0.35}px, 0) scale(${selectedLayer.transform?.scaleX ?? 1}, ${selectedLayer.transform?.scaleY ?? 1})`,
                 }}
                 title={`拖拽微调图层「${selectedLayer.name}」位置或四角缩放`}
                 onPointerDown={handleSelBoxDown}
@@ -555,9 +757,19 @@ export function MonitorViewport({
           }
         }}
       >
-        <div className="vw-dir-jog-track">
-          <div className="vw-dir-jog-fill" style={{ width: `${pct}%` }} />
-          <div className="vw-dir-jog-head" style={{ left: `${pct}%` }} />
+        <div className="vw-dir-jog-track" ref={jogTrackRef}>
+          <div
+            ref={jogFillRef}
+            className="vw-dir-jog-fill"
+            style={{ transform: jog.fillTransform }}
+          />
+          <div
+            ref={jogHeadRailRef}
+            className="vw-dir-jog-head-rail"
+            style={{ transform: jog.headRailTransform }}
+          >
+            <div className="vw-dir-jog-head" />
+          </div>
         </div>
       </div>
 

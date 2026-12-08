@@ -1169,11 +1169,14 @@
 @media (prefers-reduced-motion: reduce) {
   .cy-overview,
   .cy-drill,
+  .cy-stage.is-drill .cy-overview,
+  .cy-stage.is-drill .cy-drill,
   .cbar,
   .cbar:not(.ghost):active,
   .dk-switch-track,
   .dk-switch-track::after {
     transition: none;
+    animation: none;
     transform: none;
   }
 }

@@ -378,7 +378,7 @@ export function InfiniteCanvas({
           );
         })}
 
-        {singleSelectedNode && !suppressActionBar && (
+        {singleSelectedNode && !suppressActionBar && gestures.activeGesture !== 'move' && (
           <div
             className="vw-actbar"
             style={{ left: singleSelectedNode.x + singleSelectedNode.w / 2, top: singleSelectedNode.y - 26 }}

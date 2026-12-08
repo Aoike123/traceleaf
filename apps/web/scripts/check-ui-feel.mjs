@@ -29,6 +29,12 @@ export const FORBIDDEN_LAYOUT_PROPS = new Set([
   'max-width',
   'min-height',
   'max-height',
+  'inline-size',
+  'block-size',
+  'min-inline-size',
+  'max-inline-size',
+  'min-block-size',
+  'max-block-size',
   'left',
   'right',
   'top',
@@ -46,14 +52,22 @@ export const FORBIDDEN_LAYOUT_PROPS = new Set([
   'margin-bottom',
   'margin-left',
   'margin-inline',
+  'margin-inline-start',
+  'margin-inline-end',
   'margin-block',
+  'margin-block-start',
+  'margin-block-end',
   'padding',
   'padding-top',
   'padding-right',
   'padding-bottom',
   'padding-left',
   'padding-inline',
+  'padding-inline-start',
+  'padding-inline-end',
   'padding-block',
+  'padding-block-start',
+  'padding-block-end',
   'gap',
   'row-gap',
   'column-gap',
@@ -67,13 +81,22 @@ export const FORBIDDEN_LAYOUT_PROPS = new Set([
   'flex-basis',
   'font-size',
   'border-width',
+  'border-inline-width',
+  'border-inline-start-width',
+  'border-inline-end-width',
+  'border-block-width',
+  'border-block-start-width',
+  'border-block-end-width',
 ]);
 
 export function isForbiddenLayoutProp(propName) {
   const lower = propName.trim().toLowerCase();
   if (!lower) return false;
   if (FORBIDDEN_LAYOUT_PROPS.has(lower)) return true;
-  return /^grid-template-[a-z-]+$/.test(lower);
+  if (/^grid-template-[a-z-]+$/.test(lower)) return true;
+  if (/^(?:min-|max-)?(?:inline|block)-size$/.test(lower)) return true;
+  if (/^(?:inset|margin|padding)-(?:inline|block)(?:-(?:start|end))?$/.test(lower)) return true;
+  return /^border-(?:inline|block)(?:-(?:start|end))?-width$/.test(lower);
 }
 
 function decodeCssEscapes(str) {
@@ -351,53 +374,102 @@ function splitTopLevelCommas(tokens) {
   return groups;
 }
 
-function analyzeTransitionLayers(valueTokens, rawValueText) {
+function parseTransitionLayerItems(layer) {
+  const items = [];
+  let i = 0;
+  while (i < layer.length) {
+    const tok = layer[i];
+    if (tok.type === 'word') {
+      const val = tok.value.toLowerCase();
+      if (val === '!important') {
+        i += 1;
+        continue;
+      }
+      if (layer[i + 1]?.type === '(') {
+        const fnName = val;
+        i += 2;
+        let depth = 1;
+        const args = [];
+        while (i < layer.length && depth > 0) {
+          const inner = layer[i];
+          if (inner.type === '(') depth += 1;
+          else if (inner.type === ')') {
+            depth -= 1;
+            if (depth === 0) {
+              i += 1;
+              break;
+            }
+          }
+          args.push(inner);
+          i += 1;
+        }
+        items.push({ kind: 'fn', name: fnName, args });
+        continue;
+      }
+      items.push({ kind: 'word', value: val });
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return items;
+}
+
+function isVarTokenItem(item) {
+  return (
+    (item.kind === 'fn' && item.name === 'var') ||
+    (item.kind === 'word' && item.value.startsWith('--'))
+  );
+}
+
+function isTransitionPropWord(item) {
+  return (
+    item.kind === 'word' &&
+    !TIME_VALUE_RE.test(item.value) &&
+    !TIMING_KEYWORDS.has(item.value) &&
+    !GLOBAL_KEYWORDS.has(item.value) &&
+    !item.value.startsWith('--')
+  );
+}
+
+export function analyzeTransitionLayers(valueTokens, rawValueText) {
   const issues = [];
   const layers = splitTopLevelCommas(valueTokens);
   for (const layer of layers) {
     if (layer.length === 0) continue;
-    let depth = 0;
-    const words = [];
-    for (let idx = 0; idx < layer.length; idx += 1) {
-      const tok = layer[idx];
-      if (tok.type === '(') {
-        depth += 1;
-        continue;
-      }
-      if (tok.type === ')' && depth > 0) {
-        depth -= 1;
-        continue;
-      }
-      if (depth > 0) continue;
-      if (tok.type !== 'word') continue;
-      const val = tok.value.toLowerCase();
-      if (val === '!important') continue;
-      // Skip function names immediately followed by '('
-      if (layer[idx + 1]?.type === '(') continue;
-      words.push(val);
-    }
-
-    if (words.length === 0) continue;
-    if (words.length === 1 && (words[0] === 'none' || GLOBAL_KEYWORDS.has(words[0]))) {
+    const items = parseTransitionLayerItems(layer);
+    if (items.length === 0) continue;
+    if (
+      items.length === 1 &&
+      items[0].kind === 'word' &&
+      (items[0].value === 'none' || GLOBAL_KEYWORDS.has(items[0].value))
+    ) {
       continue;
     }
 
-    const propCandidates = words.filter(
-      (w) =>
-        !TIME_VALUE_RE.test(w) &&
-        !TIMING_KEYWORDS.has(w) &&
-        !GLOBAL_KEYWORDS.has(w) &&
-        !w.startsWith('--'),
-    );
+    const propItems = items.filter(isTransitionPropWord);
+    const firstPropIdx = items.findIndex(isTransitionPropWord);
+    const hasVar = items.some(isVarTokenItem);
 
-    if (propCandidates.length === 0) {
+    if (propItems.length === 0) {
+      if (hasVar) {
+        issues.push(
+          `transition uses var(--*) without an explicit safe property name (${rawValueText})`,
+        );
+      } else {
+        issues.push(`shorthand transition defaults to 'all' (${rawValueText})`);
+      }
+      continue;
+    }
+
+    if (hasVar && items.some((it, idx) => isVarTokenItem(it) && idx < firstPropIdx)) {
       issues.push(
-        `shorthand transition defaults to 'all' (${rawValueText})`,
+        `transition uses var(--*) in property-name position (${rawValueText})`,
       );
-      continue;
     }
 
-    for (const prop of propCandidates) {
+    for (const propItem of propItems) {
+      const prop = propItem.value;
       if (prop === 'none') continue;
       if (isForbiddenLayoutProp(prop)) {
         issues.push(`forbidden layout transition '${prop}' (${rawValueText})`);
@@ -407,7 +479,7 @@ function analyzeTransitionLayers(valueTokens, rawValueText) {
   return issues;
 }
 
-function analyzeTransitionValueString(rawStr) {
+export function analyzeTransitionValueString(rawStr) {
   const tokens = tokenizeCss(rawStr);
   return analyzeTransitionLayers(tokens, rawStr.trim());
 }
@@ -473,6 +545,7 @@ function lintInlineTransitions(stripped, relPath, violations) {
   let i = 0;
   let line = 1;
   const len = stripped.length;
+  const durationChecks = [];
 
   const skipQuoted = (quote) => {
     i += 1;
@@ -524,18 +597,34 @@ function lintInlineTransitions(stripped, relPath, violations) {
         i += 1;
       }
       const word = stripped.slice(start, i);
-      if (prevCh === '.' || (word !== 'transition' && word !== 'transitionProperty')) {
+      if (
+        word !== 'transition' &&
+        word !== 'transitionProperty' &&
+        word !== 'transitionDuration'
+      ) {
         continue;
       }
+
+      const isStyleDotProp =
+        prevCh === '.' && /\bstyle\.$/.test(stripped.slice(Math.max(0, start - 16), start));
+      if (prevCh === '.' && !isStyleDotProp) {
+        continue;
+      }
+
       let j = i;
       let jLine = line;
       while (j < len && /\s/.test(stripped[j])) {
         if (stripped[j] === '\n') jLine += 1;
         j += 1;
       }
-      if (stripped[j] !== ':' || stripped[j + 1] === ':') {
+      const op = stripped[j];
+      const isObjectProp = !isStyleDotProp && op === ':' && stripped[j + 1] !== ':';
+      const isStyleAssign =
+        isStyleDotProp && op === '=' && stripped[j + 1] !== '=' && stripped[j + 1] !== '>';
+      if (!isObjectProp && !isStyleAssign) {
         continue;
       }
+
       j += 1;
       const exprStart = j;
       let parenDepth = 0;
@@ -585,18 +674,34 @@ function lintInlineTransitions(stripped, relPath, violations) {
       }
       const expr = stripped.slice(exprStart, j);
       const literals = collectExpressionStringLiterals(expr);
-      for (const lit of literals) {
-        if (word === 'transitionProperty') {
-          for (const p of lit.split(',').map((s) => s.trim().toLowerCase())) {
-            if (isForbiddenLayoutProp(p)) {
-              violations.push(
-                `${relPath}:${startLine}: forbidden inline transitionProperty (${p})`,
-              );
+
+      if (word === 'transitionDuration') {
+        durationChecks.push({ start, end: j, startLine, expr: expr.trim(), isStyleAssign });
+      } else if (literals.length === 0) {
+        const trimmedExpr = expr.trim();
+        if (isStyleAssign || (trimmedExpr && !/^(?:undefined|null|false)$/i.test(trimmedExpr))) {
+          violations.push(
+            `${relPath}:${startLine}: dynamic inline ${word} assignment (${trimmedExpr})`,
+          );
+        }
+      } else {
+        for (const lit of literals) {
+          if (word === 'transitionProperty') {
+            for (const p of lit.split(',').map((s) => s.trim().toLowerCase())) {
+              if (p.includes('var(') || p.startsWith('--')) {
+                violations.push(
+                  `${relPath}:${startLine}: forbidden dynamic var(--*) in inline transitionProperty (${lit})`,
+                );
+              } else if (isForbiddenLayoutProp(p)) {
+                violations.push(
+                  `${relPath}:${startLine}: forbidden inline transitionProperty (${p})`,
+                );
+              }
             }
-          }
-        } else {
-          for (const issue of analyzeTransitionValueString(lit)) {
-            violations.push(`${relPath}:${startLine}: inline ${issue}`);
+          } else {
+            for (const issue of analyzeTransitionValueString(lit)) {
+              violations.push(`${relPath}:${startLine}: inline ${issue}`);
+            }
           }
         }
       }
@@ -606,14 +711,32 @@ function lintInlineTransitions(stripped, relPath, violations) {
     }
     i += 1;
   }
+
+  for (const dc of durationChecks) {
+    const windowStart = Math.max(0, dc.start - 240);
+    const windowEnd = Math.min(stripped.length, dc.end + 240);
+    const nearby = stripped.slice(windowStart, windowEnd);
+    const hasExplicitProp = dc.isStyleAssign
+      ? /\bstyle\.transitionProperty\s*=/.test(nearby)
+      : /\btransitionProperty\s*:/.test(nearby);
+    if (!hasExplicitProp) {
+      violations.push(
+        `${relPath}:${dc.startLine}: standalone inline transitionDuration without explicit transitionProperty defaults to 'all' (${dc.expr})`,
+      );
+    }
+  }
 }
 
 function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
   const inKf =
     insideKeyframes ||
     (node.type === 'at-rule' && /keyframes$/i.test(node.name));
+  const declarations = node.declarations ?? [];
+  const hasExplicitTransitionProperty = declarations.some(
+    (d) => d.prop === 'transition-property',
+  );
 
-  for (const decl of node.declarations ?? []) {
+  for (const decl of declarations) {
     if (inKf) {
       if (decl.prop !== 'all' && isForbiddenLayoutProp(decl.prop)) {
         violations.push(
@@ -629,16 +752,24 @@ function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
     } else if (decl.prop === 'transition-property') {
       const items = splitTopLevelCommas(decl.valueTokens);
       for (const item of items) {
-        const propNames = item
-          .filter((t) => t.type === 'word' && t.value.toLowerCase() !== '!important')
-          .map((t) => t.value.toLowerCase());
-        for (const p of propNames) {
-          if (isForbiddenLayoutProp(p)) {
+        const layerItems = parseTransitionLayerItems(item);
+        for (const li of layerItems) {
+          if (isVarTokenItem(li)) {
             violations.push(
-              `${relPath}:${decl.line}: forbidden transition-property '${p}' (${decl.value})`,
+              `${relPath}:${decl.line}: forbidden dynamic var(--*) in transition-property (${decl.value})`,
+            );
+          } else if (li.kind === 'word' && isForbiddenLayoutProp(li.value)) {
+            violations.push(
+              `${relPath}:${decl.line}: forbidden transition-property '${li.value}' (${decl.value})`,
             );
           }
         }
+      }
+    } else if (decl.prop === 'transition-duration') {
+      if (!hasExplicitTransitionProperty) {
+        violations.push(
+          `${relPath}:${decl.line}: standalone transition-duration without explicit transition-property defaults to 'all' (${decl.value})`,
+        );
       }
     } else if (decl.prop === 'text-transform') {
       if (/\buppercase\b/i.test(decl.value)) {

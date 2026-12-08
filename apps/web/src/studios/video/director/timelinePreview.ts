@@ -27,6 +27,28 @@ export function computePlayheadTransform(
   return `translateX(${timeSec * pxPerSec + leadInPx}px)`;
 }
 
+export interface JogProgressTransforms {
+  ratio: number;
+  pct: number;
+  fillTransform: string;
+  headRailTransform: string;
+}
+
+export function computeJogProgress(timeSec: number, durationSec: number): JogProgressTransforms {
+  const safeDuration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  const ratio =
+    safeDuration > 0 && Number.isFinite(timeSec)
+      ? Math.max(0, Math.min(1, timeSec / safeDuration))
+      : 0;
+  const pct = ratio * 100;
+  return {
+    ratio,
+    pct,
+    fillTransform: `scaleX(${ratio})`,
+    headRailTransform: `translate3d(${pct}%, 0, 0)`,
+  };
+}
+
 export function formatClipPreviewTransform(dxPx: number, scaleX: number): string {
   if (Math.abs(scaleX - 1) < 1e-4) {
     return `translateX(${dxPx}px)`;

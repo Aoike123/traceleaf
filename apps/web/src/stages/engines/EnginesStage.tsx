@@ -4,7 +4,16 @@
  * - Real `deletePoolEndpoint` IPC with inline 2-step confirm
  * - `credential_bound` badge & fixed `.vw-context-menu-item` classes
  */
-import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import type {
   CliDriverPreset,
   DriverDescriptor,
@@ -23,6 +32,10 @@ import {
 import { useOptionalWorkbench } from '../../app/WorkbenchContext.tsx';
 import { humanizeEndpointName, humanizePoolId } from '../../lib/humanize.ts';
 import { PlusIcon } from '../../shell/Icons.tsx';
+import {
+  clampContextMenuPosition,
+  getOrCreateDarkroomPortalRoot,
+} from '../../shell/shellTelemetryHelpers.ts';
 import { AddServiceDrawer } from './AddServiceDrawer.tsx';
 import { MediaTtsProvidersPane } from './MediaTtsProvidersPane.tsx';
 import { PoolEndpointsList, type ProbeState, type RowActionState } from './PoolEndpointsList.tsx';
@@ -78,6 +91,8 @@ export function EnginesStage({
   const [rowActionById, setRowActionById] = useState<Record<string, RowActionState>>({});
   const [ctxMenu, setCtxMenu] = useState<{
     ep: PoolEndpoint;
+    rawX: number;
+    rawY: number;
     x: number;
     y: number;
     confirmDelete?: boolean;
@@ -85,6 +100,7 @@ export function EnginesStage({
 
   const tabId = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -92,13 +108,47 @@ export function EnginesStage({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setCtxMenu(null);
     };
+    const onResize = () => {
+      setCtxMenu((prev) => {
+        if (!prev) return null;
+        const rect = ctxMenuRef.current?.getBoundingClientRect();
+        const next = clampContextMenuPosition({
+          x: prev.rawX,
+          y: prev.rawY,
+          menuWidth: rect && rect.width > 0 ? rect.width : 200,
+          menuHeight: rect && rect.height > 0 ? rect.height : 220,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        });
+        if (next.x === prev.x && next.y === prev.y) return prev;
+        return { ...prev, x: next.x, y: next.y };
+      });
+    };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
     };
   }, [ctxMenu]);
+
+  useLayoutEffect(() => {
+    if (!ctxMenu || !ctxMenuRef.current || typeof window === 'undefined') return;
+    const rect = ctxMenuRef.current.getBoundingClientRect();
+    const clamped = clampContextMenuPosition({
+      x: ctxMenu.rawX,
+      y: ctxMenu.rawY,
+      menuWidth: rect.width > 0 ? rect.width : 200,
+      menuHeight: rect.height > 0 ? rect.height : 220,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    if (clamped.x !== ctxMenu.x || clamped.y !== ctxMenu.y) {
+      setCtxMenu((prev) => (prev ? { ...prev, x: clamped.x, y: clamped.y } : null));
+    }
+  }, [ctxMenu?.ep.id, ctxMenu?.rawX, ctxMenu?.rawY, ctxMenu?.confirmDelete]);
 
   const dialogueEndpoints = useMemo(
     () => endpoints.filter((ep) => ep.endpoint_kind.kind !== 'media_driver'),
@@ -198,8 +248,20 @@ export function EnginesStage({
 
   const handleContextMenu = (ep: PoolEndpoint, event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
-    setCtxMenu({ ep, x: event.clientX, y: event.clientY });
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const clamped = clampContextMenuPosition({
+      x: event.clientX,
+      y: event.clientY,
+      menuWidth: 200,
+      menuHeight: 220,
+      viewportWidth: vw,
+      viewportHeight: vh,
+    });
+    setCtxMenu({ ep, rawX: event.clientX, rawY: event.clientY, x: clamped.x, y: clamped.y });
   };
+
+  const portalRoot = ctxMenu ? getOrCreateDarkroomPortalRoot() : null;
 
   return (
     <section className="space-view" data-testid="engines-stage">
@@ -421,102 +483,106 @@ export function EnginesStage({
         </div>
       </div>
 
-      {ctxMenu && (
-        <div
-          className="vw-context-menu"
-          role="menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="vw-context-menu-item"
-            role="menuitem"
-            onClick={() => {
-              onToggleEndpoint(ctxMenu.ep.id);
-              setCtxMenu(null);
-            }}
-          >
-            {ctxMenu.ep.enabled ? '停用此服务' : '启用此服务'}
-          </button>
-          {(ctxMenu.ep.endpoint_kind.kind === 'llm_api' ||
-            ctxMenu.ep.endpoint_kind.kind === 'cli_driver') && (
-            <button
-              type="button"
-              className="vw-context-menu-item"
-              role="menuitem"
-              onClick={() => {
-                setEditingEndpoint(ctxMenu.ep);
-                setAddOpen(true);
-                setCtxMenu(null);
-              }}
+      {ctxMenu && portalRoot
+        ? createPortal(
+            <div
+              ref={ctxMenuRef}
+              className="vw-context-menu"
+              role="menu"
+              style={{ left: ctxMenu.x, top: ctxMenu.y }}
+              onClick={(e) => e.stopPropagation()}
             >
-              编辑连接配置
-            </button>
-          )}
-          <button
-            type="button"
-            className="vw-context-menu-item"
-            role="menuitem"
-            onClick={() => {
-              void handleProbe(ctxMenu.ep);
-              setCtxMenu(null);
-            }}
-          >
-            连通测速
-          </button>
-          <button
-            type="button"
-            className="vw-context-menu-item"
-            role="menuitem"
-            onClick={() => {
-              void navigator.clipboard?.writeText(ctxMenu.ep.id);
-              setCtxMenu(null);
-            }}
-          >
-            复制服务标识 ({ctxMenu.ep.id})
-          </button>
-          {onDeleteEndpoint && (
-            ctxMenu.confirmDelete ? (
-              <div className="inline-confirm" style={{ padding: '4px 6px' }}>
-                <button
-                  type="button"
-                  className="btn-danger is-compact"
-                  role="menuitem"
-                  onClick={() => {
-                    const targetId = ctxMenu.ep.id;
-                    setCtxMenu(null);
-                    void onDeleteEndpoint(targetId);
-                  }}
-                >
-                  确认删除
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost is-compact"
-                  role="menuitem"
-                  onClick={() =>
-                    setCtxMenu((prev) => (prev ? { ...prev, confirmDelete: false } : null))
-                  }
-                >
-                  取消
-                </button>
-              </div>
-            ) : (
               <button
                 type="button"
-                className="vw-context-menu-item is-danger"
+                className="vw-context-menu-item"
                 role="menuitem"
-                onClick={() =>
-                  setCtxMenu((prev) => (prev ? { ...prev, confirmDelete: true } : null))
-                }
+                onClick={() => {
+                  onToggleEndpoint(ctxMenu.ep.id);
+                  setCtxMenu(null);
+                }}
               >
-                删除此服务
+                {ctxMenu.ep.enabled ? '停用此服务' : '启用此服务'}
               </button>
-            )
-          )}
-        </div>
-      )}
+              {(ctxMenu.ep.endpoint_kind.kind === 'llm_api' ||
+                ctxMenu.ep.endpoint_kind.kind === 'cli_driver') && (
+                <button
+                  type="button"
+                  className="vw-context-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setEditingEndpoint(ctxMenu.ep);
+                    setAddOpen(true);
+                    setCtxMenu(null);
+                  }}
+                >
+                  编辑连接配置
+                </button>
+              )}
+              <button
+                type="button"
+                className="vw-context-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  void handleProbe(ctxMenu.ep);
+                  setCtxMenu(null);
+                }}
+              >
+                连通测速
+              </button>
+              <button
+                type="button"
+                className="vw-context-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(ctxMenu.ep.id);
+                  setCtxMenu(null);
+                }}
+              >
+                复制服务标识 ({ctxMenu.ep.id})
+              </button>
+              {onDeleteEndpoint && (
+                ctxMenu.confirmDelete ? (
+                  <div className="inline-confirm" style={{ padding: '4px 6px' }}>
+                    <button
+                      type="button"
+                      className="btn-danger is-compact"
+                      role="menuitem"
+                      onClick={() => {
+                        const targetId = ctxMenu.ep.id;
+                        setCtxMenu(null);
+                        void onDeleteEndpoint(targetId);
+                      }}
+                    >
+                      确认删除
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost is-compact"
+                      role="menuitem"
+                      onClick={() =>
+                        setCtxMenu((prev) => (prev ? { ...prev, confirmDelete: false } : null))
+                      }
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="vw-context-menu-item is-danger"
+                    role="menuitem"
+                    onClick={() =>
+                      setCtxMenu((prev) => (prev ? { ...prev, confirmDelete: true } : null))
+                    }
+                  >
+                    删除此服务
+                  </button>
+                )
+              )}
+            </div>,
+            portalRoot,
+          )
+        : null}
     </section>
   );
 }

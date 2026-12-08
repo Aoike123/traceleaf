@@ -292,6 +292,23 @@ export function DirectorStage({
     [mutateActiveDoc, onSelectLayer],
   );
 
+  const handleUpdateLayerTransform = useCallback(
+    (
+      layerId: string,
+      patch: { x?: number; y?: number; scaleX?: number; scaleY?: number },
+    ) => {
+      mutateActiveDoc((doc) => ({
+        ...doc,
+        layers: doc.layers.map((l) =>
+          l.id === layerId
+            ? { ...l, transform: { ...(l.transform ?? {}), ...patch } }
+            : l,
+        ),
+      }));
+    },
+    [mutateActiveDoc],
+  );
+
   /* Keyboard shortcuts strictly scoped to focused DirectorStage container (C-P0-05) */
   const handleDirectorKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -539,16 +556,7 @@ export function DirectorStage({
               setSafeGuide((s) => (s === 'off' ? '16:9' : s === '16:9' ? '9:16' : 'off'))
             }
             onSelectLayer={(layer) => onSelectLayer(layer, activeDoc)}
-            onUpdateLayerTransform={(layerId, patch) => {
-              mutateActiveDoc((doc) => ({
-                ...doc,
-                layers: doc.layers.map((l) =>
-                  l.id === layerId
-                    ? { ...l, transform: { ...(l.transform ?? {}), ...patch } }
-                    : l,
-                ),
-              }));
-            }}
+            onUpdateLayerTransform={handleUpdateLayerTransform}
             onAddFrameComment={onAddFrameComment}
           />
         </div>

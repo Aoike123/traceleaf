@@ -22,6 +22,10 @@ import {
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 import { DarkroomSelect } from '../../../shell/DarkroomSelect.tsx';
 import { CloseIcon } from '../../../shell/Icons.tsx';
+import {
+  isFocusOwnedByPopover,
+  shouldRestoreFocusForInstance,
+} from '../../../shell/popoverFocus.ts';
 import type { StaleNodeNotice } from '../state/useVideoWorkspace.ts';
 import { ProductImpactDialog } from './ProductImpactDialog.tsx';
 
@@ -82,31 +86,58 @@ export function ExportDialog({
   const titleId = useId();
   const sheetRef = useRef<HTMLElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const openInstanceTokenRef = useRef(0);
+  const prevOpenRef = useRef(false);
+  const focusRestoreRafRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const hasShellNav = Boolean(useOptionalShellNavigation());
 
+  if (open && !prevOpenRef.current) {
+    openInstanceTokenRef.current += 1;
+    if (focusRestoreRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(focusRestoreRafRef.current);
+      focusRestoreRafRef.current = null;
+    }
+  }
+  prevOpenRef.current = open;
+
   const closeAndRestoreFocus = useCallback(() => {
     const opener = openerRef.current;
     openerRef.current = null;
+    const sheetEl = sheetRef.current;
+    const closingToken = openInstanceTokenRef.current;
     const active = typeof document !== 'undefined' ? document.activeElement : null;
-    const ownedBySheet =
-      active === null ||
-      active.tagName === 'BODY' ||
-      Boolean(sheetRef.current?.contains(active));
+    const ownedAtClose = isFocusOwnedByPopover({
+      trigger: opener,
+      popover: sheetEl,
+      activeElement: active,
+    });
     onCloseRef.current();
-    if (ownedBySheet) {
-      requestAnimationFrame(() => {
-        if (opener && opener.isConnected) {
-          opener.focus({ preventScroll: true });
-        } else {
-          const anchor = document.querySelector<HTMLElement>(
-            '.vw-director, .vw-figstage, .center-stage',
-          );
-          anchor?.focus({ preventScroll: true });
-        }
+    if (!ownedAtClose || typeof requestAnimationFrame !== 'function') return;
+    const rafId = requestAnimationFrame(() => {
+      if (focusRestoreRafRef.current === rafId) {
+        focusRestoreRafRef.current = null;
+      }
+      const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
+      const canRestore = shouldRestoreFocusForInstance({
+        currentToken: openInstanceTokenRef.current,
+        closingToken,
+        opener,
+        container: sheetEl,
+        activeElement: currentActive,
       });
-    }
+      if (!canRestore) return;
+      if (opener && opener.isConnected) {
+        opener.focus({ preventScroll: true });
+      } else {
+        const anchor = document.querySelector<HTMLElement>(
+          '.vw-director, .vw-figstage, .center-stage',
+        );
+        anchor?.focus({ preventScroll: true });
+      }
+    });
+    focusRestoreRafRef.current = rafId;
   }, []);
 
   useEscapeLayer(

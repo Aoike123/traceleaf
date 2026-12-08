@@ -152,13 +152,26 @@
 }
 
 .vw-dir-jog-fill {
+  position: absolute;
+  inset: 0;
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: var(--vw-sel);
+  transform-origin: left center;
+  will-change: transform;
+}
+
+.vw-dir-jog-head-rail {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  will-change: transform;
 }
 
 .vw-dir-jog-head {
   position: absolute;
+  left: 0;
   top: 50%;
   width: 10px;
   height: 10px;

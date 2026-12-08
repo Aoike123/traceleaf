@@ -67,7 +67,11 @@ import {
   PlusIcon,
   SendArrowIcon,
 } from './Icons.tsx';
-import { restoreFocusIfScoped, syncInertState } from './popoverFocus.ts';
+import {
+  restoreFocusIfScoped,
+  shouldCommitExitCleanup,
+  syncInertState,
+} from './popoverFocus.ts';
 import { getOrCreateDarkroomPortalRoot } from './shellTelemetryHelpers.ts';
 
 export interface ComposerQueueItem {
@@ -171,8 +175,28 @@ export function Composer({
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueListExpanded, setQueueListExpanded] = useState(false);
   const [openPopover, setOpenPopover] = useState<QuickPopoverId>(null);
-  const [renderedPopover, setRenderedPopover] = useState<QuickPopoverId>(null);
-  const [closingPopover, setClosingPopover] = useState<QuickPopoverId>(null);
+  const [exitingPopover, setExitingPopover] = useState<QuickPopoverId>(null);
+  const popoverTokenRef = useRef(0);
+  const prevOpenPopoverRef = useRef<QuickPopoverId>(null);
+  const popoverExitTimerRef = useRef<number | null>(null);
+
+  if (openPopover !== prevOpenPopoverRef.current) {
+    if (openPopover !== null) {
+      popoverTokenRef.current += 1;
+      if (popoverExitTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(popoverExitTimerRef.current);
+        popoverExitTimerRef.current = null;
+      }
+    }
+    prevOpenPopoverRef.current = openPopover;
+  }
+
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const renderedPopover: QuickPopoverId =
+    openPopover !== null ? openPopover : !reducedMotion ? exitingPopover : null;
+  const isClosingPopover = openPopover === null && renderedPopover !== null;
   const [persistEmployeeDefault, setPersistEmployeeDefault] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
@@ -306,31 +330,56 @@ export function Composer({
   }, [renderedPopover, updatePopoverPosition]);
 
   useEffect(() => {
-    const reduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (openPopover !== null) {
-      setRenderedPopover(openPopover);
-      setClosingPopover(null);
+      if (popoverExitTimerRef.current !== null) {
+        window.clearTimeout(popoverExitTimerRef.current);
+        popoverExitTimerRef.current = null;
+      }
+      setExitingPopover(openPopover);
       return;
     }
-    if (renderedPopover === null) return;
-    if (reduced) {
-      setClosingPopover(null);
-      setRenderedPopover(null);
+    if (exitingPopover === null) return;
+    if (reducedMotion) {
+      setExitingPopover(null);
       return;
     }
-    setClosingPopover(renderedPopover);
+    const closingToken = popoverTokenRef.current;
     const timer = window.setTimeout(() => {
-      setClosingPopover(null);
-      setRenderedPopover(null);
+      if (popoverExitTimerRef.current === timer) {
+        popoverExitTimerRef.current = null;
+      }
+      if (
+        shouldCommitExitCleanup(
+          popoverTokenRef.current,
+          closingToken,
+          prevOpenPopoverRef.current !== null,
+        )
+      ) {
+        setExitingPopover(null);
+      }
     }, 130);
-    return () => window.clearTimeout(timer);
-  }, [openPopover, renderedPopover]);
+    popoverExitTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (popoverExitTimerRef.current === timer) {
+        popoverExitTimerRef.current = null;
+      }
+    };
+  }, [exitingPopover, openPopover, reducedMotion]);
+
+  const setPopoverRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      popoverRef.current = node;
+      if (node) {
+        syncInertState(node, isClosingPopover);
+      }
+    },
+    [isClosingPopover],
+  );
 
   useLayoutEffect(() => {
-    syncInertState(popoverRef.current, renderedPopover !== null && closingPopover !== null);
-  }, [closingPopover, renderedPopover]);
+    syncInertState(popoverRef.current, isClosingPopover);
+  }, [isClosingPopover, renderedPopover]);
 
   const closePopoverScoped = useCallback(
     (closingId: QuickPopoverId) => {
@@ -759,12 +808,12 @@ export function Composer({
     if (renderedPopover === 'hub') {
       return (
         <div
-          ref={popoverRef}
+          ref={setPopoverRef}
           id={hubPopoverId}
           className="composer-popover is-portaled"
           data-placement={popoverPos?.placement ?? 'above'}
-          data-state={closingPopover === 'hub' ? 'closing' : 'open'}
-          aria-hidden={closingPopover === 'hub' ? true : undefined}
+          data-state={isClosingPopover ? 'closing' : 'open'}
+          aria-hidden={isClosingPopover ? true : undefined}
           role="dialog"
           aria-label="组合配置快速切换"
           style={
@@ -922,12 +971,12 @@ export function Composer({
     if (renderedPopover === 'track' && !boundRouteLabel) {
       return (
         <div
-          ref={popoverRef}
+          ref={setPopoverRef}
           id={trackPopoverId}
           className="composer-popover is-portaled"
           data-placement={popoverPos?.placement ?? 'above'}
-          data-state={closingPopover === 'track' ? 'closing' : 'open'}
-          aria-hidden={closingPopover === 'track' ? true : undefined}
+          data-state={isClosingPopover ? 'closing' : 'open'}
+          aria-hidden={isClosingPopover ? true : undefined}
           role="dialog"
           aria-label="主控引擎与模型"
           style={
@@ -1026,12 +1075,12 @@ export function Composer({
     if (renderedPopover === 'effort') {
       return (
         <div
-          ref={popoverRef}
+          ref={setPopoverRef}
           id={effortPopoverId}
           className="composer-popover is-portaled"
           data-placement={popoverPos?.placement ?? 'above'}
-          data-state={closingPopover === 'effort' ? 'closing' : 'open'}
-          aria-hidden={closingPopover === 'effort' ? true : undefined}
+          data-state={isClosingPopover ? 'closing' : 'open'}
+          aria-hidden={isClosingPopover ? true : undefined}
           role="dialog"
           aria-label="思考强度与执行基线"
           style={

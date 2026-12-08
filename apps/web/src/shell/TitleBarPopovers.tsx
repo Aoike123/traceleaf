@@ -14,7 +14,12 @@ import { useWorkbench } from '../app/WorkbenchContext.tsx';
 import type { RightTabId } from '../contracts/os.ts';
 import { t } from '../lib/i18n.ts';
 import { ChevronIcon, CloseIcon, RefreshIcon, TelemetryIcon } from './Icons.tsx';
-import { restoreFocusIfScoped, syncInertState } from './popoverFocus.ts';
+import {
+  derivePopoverPresenceState,
+  restoreFocusIfScoped,
+  shouldCommitExitCleanup,
+  syncInertState,
+} from './popoverFocus.ts';
 import { HistoryPane } from './right-rail/history/HistoryPane.tsx';
 import { LivePane } from './right-rail/LivePane.tsx';
 import { OverviewPane } from './right-rail/OverviewPane.tsx';
@@ -51,33 +56,65 @@ const CATEGORY_LABELS: Record<
 
 function usePopoverPresence(open: boolean, exitMs = 150) {
   const [rendered, setRendered] = useState(open);
-  const [closing, setClosing] = useState(false);
+  const instanceTokenRef = useRef(open ? 1 : 0);
+  const wasOpenRef = useRef(open);
+  const exitTimerRef = useRef<number | null>(null);
+
+  if (open && !wasOpenRef.current) {
+    instanceTokenRef.current += 1;
+    if (exitTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+    }
+  }
+  wasOpenRef.current = open;
+
+  const reduced =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const presence = derivePopoverPresenceState({
+    open,
+    rendered,
+    reducedMotion: reduced,
+  });
 
   useEffect(() => {
-    const reduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
     if (open) {
+      if (exitTimerRef.current !== null) {
+        window.clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+      }
       setRendered(true);
-      setClosing(false);
       return;
     }
     if (!rendered) return;
     if (reduced) {
-      setClosing(false);
       setRendered(false);
       return;
     }
-    setClosing(true);
+    const closingToken = instanceTokenRef.current;
     const timer = window.setTimeout(() => {
-      setClosing(false);
-      setRendered(false);
+      if (exitTimerRef.current === timer) {
+        exitTimerRef.current = null;
+      }
+      if (shouldCommitExitCleanup(instanceTokenRef.current, closingToken, wasOpenRef.current)) {
+        setRendered(false);
+      }
     }, exitMs);
-    return () => window.clearTimeout(timer);
-  }, [exitMs, open, rendered]);
+    exitTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (exitTimerRef.current === timer) {
+        exitTimerRef.current = null;
+      }
+    };
+  }, [exitMs, open, reduced, rendered]);
 
-  return { rendered, state: closing ? 'closing' : 'open' } as const;
+  return {
+    rendered: presence.rendered,
+    state: presence.state,
+    inert: presence.inert,
+  } as const;
 }
 
 export function OverviewTitleTrigger({
@@ -118,9 +155,19 @@ export function OverviewTitleTrigger({
   );
   const activeCount = activity.taskCount + activity.subagentsCount;
 
+  const setPopoverRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      popoverRef.current = node;
+      if (node) {
+        syncInertState(node, presence.inert);
+      }
+    },
+    [presence.inert],
+  );
+
   useLayoutEffect(() => {
-    syncInertState(popoverRef.current, presence.rendered && presence.state === 'closing');
-  }, [presence.rendered, presence.state]);
+    syncInertState(popoverRef.current, presence.rendered && presence.inert);
+  }, [presence.inert, presence.rendered]);
 
   const closeAndRestoreFocus = useCallback(() => {
     restoreFocusIfScoped({
@@ -182,11 +229,11 @@ export function OverviewTitleTrigger({
 
       {presence.rendered && (
         <div
-          ref={popoverRef}
+          ref={setPopoverRef}
           id={dialogId}
           className="tb-popover-card is-overview"
           data-state={presence.state}
-          aria-hidden={presence.state === 'closing' ? true : undefined}
+          aria-hidden={presence.inert ? true : undefined}
           role="dialog"
           aria-label="工作区活动"
         >
@@ -308,9 +355,19 @@ export function AgyLensTitleCapsule() {
   const isTauriMode = wb.bridge.mode === 'tauri';
   const presence = usePopoverPresence(wb.lensPopoverOpen, 150);
 
+  const setPopoverRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      popoverRef.current = node;
+      if (node) {
+        syncInertState(node, presence.inert);
+      }
+    },
+    [presence.inert],
+  );
+
   useLayoutEffect(() => {
-    syncInertState(popoverRef.current, presence.rendered && presence.state === 'closing');
-  }, [presence.rendered, presence.state]);
+    syncInertState(popoverRef.current, presence.rendered && presence.inert);
+  }, [presence.inert, presence.rendered]);
 
   const ov = wb.derived.overviewMetrics;
   const ctxPct =
@@ -378,11 +435,11 @@ export function AgyLensTitleCapsule() {
 
       {presence.rendered && (
         <div
-          ref={popoverRef}
+          ref={setPopoverRef}
           id={lensDialogId}
           className="tb-popover-card is-lens"
           data-state={presence.state}
-          aria-hidden={presence.state === 'closing' ? true : undefined}
+          aria-hidden={presence.inert ? true : undefined}
           role="dialog"
           aria-label="agy-lens 遥测面板"
         >

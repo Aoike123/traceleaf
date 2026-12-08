@@ -179,12 +179,16 @@ export function useCanvasDocumentActions({
   const moveNodes = useCallback(
     (positions: Record<string, { x: number; y: number }>, recordUndo = true) => {
       commitCanvas(
-        (prev) => ({
-          ...prev,
-          nodes: prev.nodes.map((n) =>
-            positions[n.id] ? { ...n, x: positions[n.id].x, y: positions[n.id].y } : n,
-          ),
-        }),
+        (prev) => {
+          let changed = false;
+          const nextNodes = prev.nodes.map((n) => {
+            const target = positions[n.id];
+            if (!target || (n.x === target.x && n.y === target.y)) return n;
+            changed = true;
+            return { ...n, x: target.x, y: target.y };
+          });
+          return changed ? { ...prev, nodes: nextNodes } : prev;
+        },
         { recordUndo, persist: true },
       );
     },
@@ -194,10 +198,16 @@ export function useCanvasDocumentActions({
   const resizeNode = useCallback(
     (id: string, rect: { x: number; y: number; w: number; h: number }, recordUndo = true) => {
       commitCanvas(
-        (prev) => ({
-          ...prev,
-          nodes: prev.nodes.map((n) => (n.id === id ? { ...n, ...rect } : n)),
-        }),
+        (prev) => {
+          let changed = false;
+          const nextNodes = prev.nodes.map((n) => {
+            if (n.id !== id) return n;
+            if (n.x === rect.x && n.y === rect.y && n.w === rect.w && n.h === rect.h) return n;
+            changed = true;
+            return { ...n, ...rect };
+          });
+          return changed ? { ...prev, nodes: nextNodes } : prev;
+        },
         { recordUndo, persist: true },
       );
     },

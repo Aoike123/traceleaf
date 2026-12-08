@@ -21,6 +21,37 @@ export function getOrCreateDarkroomPortalRoot(doc?: Document | null): HTMLElemen
   return root;
 }
 
+export interface ClampedMenuPosition {
+  x: number;
+  y: number;
+}
+
+export function clampContextMenuPosition(params: {
+  x: number;
+  y: number;
+  menuWidth: number;
+  menuHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+}): ClampedMenuPosition {
+  const margin = params.margin ?? 8;
+  const vw = Number.isFinite(params.viewportWidth) ? Math.max(0, params.viewportWidth) : 0;
+  const vh = Number.isFinite(params.viewportHeight) ? Math.max(0, params.viewportHeight) : 0;
+  const mw = Number.isFinite(params.menuWidth) ? Math.max(0, params.menuWidth) : 0;
+  const mh = Number.isFinite(params.menuHeight) ? Math.max(0, params.menuHeight) : 0;
+  const effectiveMarginX = vw > 0 ? Math.min(margin, vw / 2) : 0;
+  const effectiveMarginY = vh > 0 ? Math.min(margin, vh / 2) : 0;
+  const maxX = Math.max(effectiveMarginX, vw - mw - effectiveMarginX);
+  const maxY = Math.max(effectiveMarginY, vh - mh - effectiveMarginY);
+  const safeX = Number.isFinite(params.x) ? params.x : effectiveMarginX;
+  const safeY = Number.isFinite(params.y) ? params.y : effectiveMarginY;
+  return {
+    x: Math.max(effectiveMarginX, Math.min(maxX, Math.round(safeX))),
+    y: Math.max(effectiveMarginY, Math.min(maxY, Math.round(safeY))),
+  };
+}
+
 export type ActivityCategory =
   | 'subagent'
   | 'review'
