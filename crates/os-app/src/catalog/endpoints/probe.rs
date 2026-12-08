@@ -195,10 +195,9 @@ impl MeridianApp {
         };
 
         let started = Instant::now();
-        let (ok, status, http_status, detected_models, raw_message, preferred_track) = match &view
-            .endpoint
-            .endpoint_kind
-        {
+        let mut kind = view.endpoint.endpoint_kind;
+        self.llm_protocol_registry.resolve_endpoint_kind(&mut kind);
+        let (ok, status, http_status, detected_models, raw_message, preferred_track) = match &kind {
             EndpointKind::LlmApi { protocol, base_url } => {
                 if let LlmProtocol::Unknown(proto) = protocol {
                     return Err(AppError::InvalidArgument(format!(

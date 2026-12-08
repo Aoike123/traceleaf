@@ -326,14 +326,16 @@ async fn shutdown_desktop_resources(
     state: Option<&AppState>,
     total_timeout: std::time::Duration,
 ) {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let forwarder_fut = async {
         if let Some(forwarders) = forwarders {
-            forwarders.shutdown_with_timeout(total_timeout).await;
+            forwarders.shutdown_with_timeout(remaining()).await;
         }
     };
     let app_fut = async {
         if let Some(state) = state {
-            let errors = state.app.shutdown_with_timeout(total_timeout).await;
+            let errors = state.app.shutdown_with_timeout(remaining()).await;
             for (studio_id, err) in errors {
                 state.app.record_background_error(
                     &format!("studio_shutdown:{studio_id}"),

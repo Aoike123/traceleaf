@@ -253,6 +253,25 @@ pub struct CycleDrill {
     pub segments: Vec<CycleDrillSegment>,
 }
 
+pub(super) fn cycle_segments(
+    cycle: &QuotaCycle,
+    baseline_usd: f64,
+) -> Vec<QuotaObservationSegment> {
+    let end = cycle
+        .ended_at_ms
+        .unwrap_or(cycle.resets_at_ms)
+        .min(cycle.resets_at_ms);
+    let start = cycle.cycle_start_ms.unwrap_or(i64::MIN);
+    segment_observations(&cycle.observations, baseline_usd)
+        .into_iter()
+        .filter_map(|mut segment| {
+            segment.start_at_ms = segment.start_at_ms.max(start);
+            segment.end_at_ms = segment.end_at_ms.min(end);
+            (segment.start_at_ms < segment.end_at_ms).then_some(segment)
+        })
+        .collect()
+}
+
 impl CycleDrill {
     pub fn from_cycle(cycle: &QuotaCycle, baseline_usd: f64) -> Self {
         let segments = cycle.observation_segments(baseline_usd);

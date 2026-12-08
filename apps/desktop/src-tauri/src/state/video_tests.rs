@@ -18,7 +18,17 @@ fn temp_dir(name: &str) -> PathBuf {
 fn resolve_video_worker_config_points_to_remotion_runner() {
     let data = temp_dir("cfg-data");
     let res = temp_dir("cfg-res");
+    let bundled = res
+        .join("workers/video-node/dist/bin")
+        .join(if cfg!(windows) { "node.exe" } else { "node" });
+    std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    std::fs::write(&bundled, []).unwrap();
     let cfg = resolve_video_worker_config(&data, &res);
+    let expected = env::var("MERIDIAN_NODE_BIN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| bundled.to_string_lossy().into_owned());
+    assert_eq!(cfg.node_bin, expected);
     assert_eq!(cfg.data_dir, data);
     assert!(
         cfg.worker_entry

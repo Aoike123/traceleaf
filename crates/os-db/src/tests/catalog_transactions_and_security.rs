@@ -376,27 +376,32 @@ async fn write_cancellable_preserves_committed_result_when_cancelled_post_commit
     let db = database()?;
     let wakeup = db.subscribe_attention_wakeup();
     let token = CancellationToken::new();
-    let db_for_task = db.clone();
-    let token_for_task = token.clone();
-
-    let handle = tokio::spawn(async move {
-        db_for_task
-            .write_cancellable(&token_for_task, |tx| {
-                attention("post-commit-item", 2, 50).write(tx, "")?;
-                Ok("committed-value")
-            })
-            .await
+    let release = std::sync::Arc::new(Barrier::new(2));
+    let release_writer = release.clone();
+    let write = db.write_cancellable(&token, move |tx| {
+        release_writer.wait();
+        attention("post-commit-item", 2, 50).write(tx, "")?;
+        Ok("committed-value")
     });
-
-    // `attention_wakeup` fires strictly AFTER `tx.commit()` has succeeded.
-    tokio::time::timeout(std::time::Duration::from_secs(2), wakeup.notified())
+    tokio::pin!(write);
+    // Poll once to launch the writer, then stop polling the caller until the
+    // post-commit wakeup arrives. The biased cancellation arm must win next.
+    let wake = wakeup.notified();
+    tokio::pin!(wake);
+    wake.as_mut().enable();
+    tokio::select! {
+        biased;
+        result = &mut write => panic!("writer returned before handoff: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    tokio::task::spawn_blocking(move || release.wait())
         .await
-        .expect("attention wakeup must fire after tx.commit()");
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+        .await
+        .unwrap();
     token.cancel();
-
-    let value = handle.await.map_err(std::io::Error::other)?.expect(
-        "committed write_cancellable must return committed result even if cancelled post-commit",
-    );
+    let value = write.await?;
     assert_eq!(value, "committed-value");
     assert!(db.attention_item("post-commit-item")?.is_some());
     let _ = db.drain_attention_outbox()?;

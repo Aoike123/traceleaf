@@ -125,19 +125,21 @@ impl AppError {
 
     /// Rebuilds the error with a contextual message while preserving its category.
     #[must_use]
-    pub fn with_detail(&self, detail: String) -> Self {
-        match self.category() {
-            ErrorCategory::TransientDatabase | ErrorCategory::PermanentDatabase => {
-                Self::Database(detail)
-            }
-            ErrorCategory::Validation => Self::InvalidArgument(detail),
-            ErrorCategory::NotFound => Self::NotFound(detail),
-            ErrorCategory::Unauthorized => Self::Unauthorized(detail),
-            ErrorCategory::Conflict => Self::Conflict(detail),
-            ErrorCategory::Studio => Self::Studio(detail),
-            ErrorCategory::Protocol => Self::Protocol(detail),
-            ErrorCategory::Runtime => Self::Runtime(detail),
-        }
+    pub fn with_detail(mut self, detail: String) -> Self {
+        let message = match &mut self {
+            Self::Database(message)
+            | Self::InvalidArgument(message)
+            | Self::NotFound(message)
+            | Self::Unauthorized(message)
+            | Self::Conflict(message)
+            | Self::Studio(message)
+            | Self::Protocol(message)
+            | Self::Runtime(message)
+            | Self::DatabaseWithSource { message, .. }
+            | Self::RuntimeWithSource { message, .. } => message,
+        };
+        *message = detail;
+        self
     }
 }
 

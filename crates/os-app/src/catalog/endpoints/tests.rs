@@ -429,7 +429,26 @@ async fn endpoint_mutations_bump_config_version_and_evict_idle_thread_cache() {
     // Re-hydrate thread into cache, then toggle endpoint.
     let _ = app.runtime().transcript(&thread.thread_id).unwrap();
     assert!(app.runtime().is_thread_cached(&thread.thread_id));
-    app.toggle_pool_endpoint("ep_cfg_1", false).await.unwrap();
+    let (gate, mut controller) = crate::TestPauseGate::pair();
+    *app.post_commit_pause.lock().unwrap() = Some(gate);
+    let caller_app = app.clone();
+    let caller =
+        tokio::spawn(async move { caller_app.toggle_pool_endpoint("ep_cfg_1", false).await });
+    controller.wait_entered().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    controller.release();
+    // The supervised task holds the mutation lock through publication and cache eviction.
+    drop(app.endpoint_lock.lock().await);
+    let statuses = app.pool_router.statuses().unwrap();
+    assert!(
+        !statuses
+            .iter()
+            .find(|s| s.endpoint.id == "ep_cfg_1")
+            .unwrap()
+            .endpoint
+            .enabled
+    );
     assert_eq!(read_config_version(app.db()), 3);
     assert!(!app.runtime().is_thread_cached(&thread.thread_id));
 
@@ -442,4 +461,50 @@ async fn endpoint_mutations_bump_config_version_and_evict_idle_thread_cache() {
 
     let _ = app.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn busy_endpoint_write_preserves_retryability_and_database_source() {
+    use std::error::Error;
+    let base = temp_dir("busy");
+    let path = base.join("meridian.db");
+    let app = MeridianApp::open_at(
+        path.clone(),
+        VideoWorkerConfig::default(),
+        AppOptions {
+            data_dir: Some(base.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.db()
+        .with_conn(|conn| Ok(conn.busy_timeout(std::time::Duration::ZERO)?))
+        .unwrap();
+    let other = os_db::rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let err = app
+        .upsert_pool_endpoint(UpsertPoolEndpointRequest {
+            id: "busy".into(),
+            pool_id: "pool".into(),
+            credential_ref: String::new(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiResponses,
+                base_url: "https://example.invalid".into(),
+            },
+            models: vec![],
+            weight: None,
+            max_concurrency: None,
+            enabled: None,
+            secret: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.is_retryable() && err.to_string().contains("database_upsert"));
+    assert!(
+        matches!(err.source().and_then(|s| s.downcast_ref::<os_db::DbError>()),
+        Some(os_db::DbError::Sqlite(os_db::rusqlite::Error::SqliteFailure(e,_))) if e.code == os_db::rusqlite::ErrorCode::DatabaseBusy)
+    );
+    drop(other);
+    drop(app);
+    std::fs::remove_dir_all(base).unwrap();
 }

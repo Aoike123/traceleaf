@@ -92,6 +92,18 @@ impl StudioRegistry {
         Self::default()
     }
 
+    pub fn try_register(&mut self, plugin: Arc<dyn StudioPlugin>) -> Result<(), StudioError> {
+        let id = plugin.manifest().id;
+        if self.plugins.contains_key(&id) {
+            return Err(StudioError::Validation(format!(
+                "duplicate studio ID `{id}`"
+            )));
+        }
+        self.order.push(id.clone());
+        self.plugins.insert(id, plugin);
+        Ok(())
+    }
+
     pub fn register(&mut self, plugin: Arc<dyn StudioPlugin>) {
         let id = plugin.manifest().id;
         if !self.plugins.contains_key(&id) {
@@ -149,6 +161,11 @@ impl StudioRegistry {
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
+        self.shutdown_all_until(deadline).await
+    }
+
+    pub async fn shutdown_all_until(&self, deadline: Instant) -> ShutdownReport {
+        let timeout = deadline.saturating_duration_since(Instant::now());
         let tasks = self
             .order
             .iter()

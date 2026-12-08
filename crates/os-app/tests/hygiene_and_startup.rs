@@ -146,6 +146,45 @@ fn visit_delivery_dir(dir: &Path, out_files: &mut Vec<PathBuf>) {
     }
 }
 
+fn tracked_files(root: &Path) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+        .expect("git ls-files must execute");
+    assert!(
+        output.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("tracked paths must be valid UTF-8")
+}
+
+#[test]
+fn tracked_source_files_respect_the_line_limit() {
+    let root = repo_root();
+    let tracked = tracked_files(&root);
+    let mut oversized = Vec::new();
+    for rel in tracked.split_terminator('\0') {
+        let path = root.join(rel);
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("rs" | "ts" | "tsx" | "mjs" | "js" | "cjs" | "css")
+        ) {
+            let lines = std::fs::read_to_string(path).unwrap().lines().count();
+            if lines > 1000 {
+                oversized.push(format!("{rel} ({lines})"));
+            }
+        }
+    }
+    assert!(
+        oversized.is_empty(),
+        "tracked files exceed 1000 lines:\n{}",
+        oversized.join("\n")
+    );
+}
+
 #[test]
 fn repository_tracked_files_delivery_tree_and_lockfiles_pass_hygiene_audit() {
     let root = repo_root();
@@ -173,23 +212,9 @@ fn repository_tracked_files_delivery_tree_and_lockfiles_pass_hygiene_audit() {
     }
 
     // 3. Audit every git-tracked path (and all parent segments up to repo root).
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["ls-files", "-z"])
-        .output()
-        .expect("git ls-files must execute");
-    assert!(
-        output.status.success(),
-        "git ls-files failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let mut checked_dirs = HashSet::new();
-    for raw in output.stdout.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let rel = std::str::from_utf8(raw).expect("tracked path must be valid UTF-8");
+    let tracked = tracked_files(&root);
+    for rel in tracked.split_terminator('\0') {
         assert!(
             !rel.starts_with(".meridian/")
                 && !rel.contains("/.meridian/")

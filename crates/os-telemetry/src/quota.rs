@@ -242,7 +242,7 @@ impl QuotaCycle {
 
     /// Builds delta segments from cumulative observations and classifies them.
     pub fn observation_segments(&self, baseline_usd: f64) -> Vec<QuotaObservationSegment> {
-        segment_observations(&self.observations, baseline_usd)
+        segments::cycle_segments(self, baseline_usd)
     }
 }
 

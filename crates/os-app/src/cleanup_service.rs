@@ -339,42 +339,46 @@ impl MeridianApp {
     pub(crate) async fn sweep_pending_cleanup_jobs(
         &self,
     ) -> Result<(Vec<String>, Vec<String>), AppError> {
-        let claim_token = Uuid::new_v4().to_string();
-        let claim_now = now_ms();
-        let claim_expires_at_ms = claim_now.saturating_add(CLEANUP_CLAIM_LEASE_MS);
+        self.sweep_cleanup_jobs_with_clock(now_ms).await
+    }
+
+    async fn sweep_cleanup_jobs_with_clock(
+        &self,
+        clock: impl Fn() -> i64 + Send + Sync + Clone + 'static,
+    ) -> Result<(Vec<String>, Vec<String>), AppError> {
         let jobs = self
             .db
-            .write_async({
-                let token = claim_token.clone();
-                move |tx| {
-                    let mut stmt = tx.prepare(
-                        "UPDATE cleanup_jobs
-                         SET claim_token = ?1,
-                             claim_expires_at_ms = ?2,
-                             updated_at_ms = ?3
-                         WHERE status IN ('pending', 'failed')
-                           AND (claim_expires_at_ms IS NULL OR claim_expires_at_ms <= ?3)
-                         RETURNING thread_id, capture_dir, logical_key, worktree_key",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![token, claim_expires_at_ms, claim_now], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, Option<String>>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                            ))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(rows)
-                }
+            .run(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT thread_id, attempts FROM cleanup_jobs
+                WHERE status IN ('pending','failed') ORDER BY created_at_ms, thread_id",
+                )?;
+                Ok(stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?)
             })
             .await?;
-
         let mut failed_thread_ids = Vec::new();
         let mut cleanup_errors = Vec::new();
 
-        for (tid, capture_dir, logical_key, worktree_key) in jobs {
+        for (tid, attempts) in jobs {
+            let claim_token = Uuid::new_v4().to_string();
+            let job_id = tid.clone();
+            let token = claim_token.clone();
+            let claim_time = clock.clone();
+            let job = self.db.write_async(move |tx| {
+                let now = claim_time();
+                Ok(tx.query_row("UPDATE cleanup_jobs SET claim_token=?2, claim_expires_at_ms=?3, updated_at_ms=?4
+                    WHERE thread_id=?1 AND attempts=?5 AND status IN ('pending','failed')
+                      AND (claim_expires_at_ms IS NULL OR claim_expires_at_ms <= ?4)
+                    RETURNING capture_dir, logical_key, worktree_key",
+                    params![job_id,token,now.saturating_add(CLEANUP_CLAIM_LEASE_MS),now,attempts],
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))
+                ).optional()?)
+            }).await?;
+            let Some((capture_dir, logical_key, worktree_key)) = job else {
+                continue;
+            };
             let mut errs = Vec::new();
             self.runtime.evict_thread(&tid).await;
             self.pool_router.evict_thread_sticky(&tid);
@@ -410,7 +414,7 @@ impl MeridianApp {
                 }
             }
 
-            let updated_at_ms = now_ms();
+            let updated_at_ms = clock();
             let tid_for_db = tid.clone();
             let token_for_db = claim_token.clone();
             if errs.is_empty() {
@@ -516,9 +520,11 @@ impl MeridianApp {
                             COALESCE(SUM(c.cost_usd * COALESCE(w.multiplier, 1.0)), 0.0)
                      FROM observations o
                      LEFT JOIN telemetry_llm_calls c ON c.pool_id = ?2 AND c.endpoint_id = ?3
-                         AND c.created_at_ms BETWEEN COALESCE(o.previous_ms, ?4, o.observed_at_ms) AND MIN(o.observed_at_ms, ?5)
+                         AND c.created_at_ms >= COALESCE(o.previous_ms, ?4, o.observed_at_ms)
+                         AND c.created_at_ms <= o.observed_at_ms AND c.created_at_ms < ?5
+                         AND (?4 IS NULL OR o.observed_at_ms > ?4)
                          AND (?4 IS NULL OR c.created_at_ms >= ?4)
-                         AND (o.previous_ms IS NULL OR c.created_at_ms > o.previous_ms)
+                         AND (o.previous_ms IS NULL OR o.previous_ms = ?4 OR c.created_at_ms > o.previous_ms)
                      LEFT JOIN weights w ON w.model = c.model
                      GROUP BY o.observed_at_ms ORDER BY o.observed_at_ms",
                 )?;
@@ -552,291 +558,4 @@ impl MeridianApp {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::AppOptions;
-    use std::path::PathBuf;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
-    use studio_video_bridge::VideoWorkerConfig;
-    use tokio::sync::Barrier;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "meridian-cleanup-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[cfg(windows)]
-    fn create_junction_or_dir_link(target: &Path, link: &Path) -> bool {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        matches!(status, Ok(s) if s.success())
-    }
-
-    #[cfg(unix)]
-    fn create_junction_or_dir_link(target: &Path, link: &Path) -> bool {
-        std::os::unix::fs::symlink(target, link).is_ok()
-    }
-
-    #[tokio::test]
-    async fn concurrent_cleanup_sweeps_claim_exclusively_complete_absent_targets_and_never_regress()
-    {
-        let base = temp_dir("concurrent");
-        let db_path = base.join("os.sqlite");
-        let data_dir = base.join("data");
-        let wt_root = base.join("wt");
-
-        let app1 = MeridianApp::open_at(
-            db_path.clone(),
-            VideoWorkerConfig::default(),
-            AppOptions {
-                data_dir: Some(data_dir.clone()),
-                worktree_root: Some(wt_root.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let app2 = MeridianApp::open_at(
-            db_path,
-            VideoWorkerConfig::default(),
-            AppOptions {
-                data_dir: Some(data_dir.clone()),
-                worktree_root: Some(wt_root),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let now = now_ms();
-        let tid = "thr_concurrent_absent";
-        let rel = format!(
-            "browser_captures/{}",
-            crate::browser_service::capture_thread_directory(tid)
-        );
-        app1.db()
-            .write_async(move |tx| {
-                tx.execute(
-                    "INSERT INTO cleanup_jobs (
-                         thread_id, capture_dir, logical_key, worktree_key, status, last_error,
-                         attempts, claim_token, claim_expires_at_ms, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?2, NULL, 'pending', NULL, 0, NULL, NULL, ?3, ?3)",
-                    params![tid, rel, now],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        // Target directory does not exist (`NotFound`), so the sole claimer must complete idempotently.
-        let barrier = Arc::new(Barrier::new(2));
-        let (r1, r2) = tokio::join!(
-            {
-                let b = barrier.clone();
-                let a = app1.clone();
-                async move {
-                    b.wait().await;
-                    a.sweep_pending_cleanup_jobs().await
-                }
-            },
-            {
-                let b = barrier.clone();
-                let a = app2.clone();
-                async move {
-                    b.wait().await;
-                    a.sweep_pending_cleanup_jobs().await
-                }
-            }
-        );
-        let (f1, e1) = r1.unwrap();
-        let (f2, e2) = r2.unwrap();
-        assert!(f1.is_empty() && e1.is_empty());
-        assert!(f2.is_empty() && e2.is_empty());
-
-        let (status, attempts, claim_token): (String, i64, Option<String>) = app1
-            .db()
-            .with_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT status, attempts, claim_token FROM cleanup_jobs WHERE thread_id = ?1",
-                    [tid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?)
-            })
-            .unwrap();
-        assert_eq!(status, "completed");
-        assert_eq!(attempts, 1);
-        assert!(claim_token.is_none());
-
-        // A stale failed write must never regress `completed` back to `failed`.
-        let regressed = app1
-            .db()
-            .write_async(move |tx| {
-                Ok(tx.execute(
-                    "UPDATE cleanup_jobs
-                     SET status = 'failed', last_error = 'stale'
-                     WHERE thread_id = ?1 AND claim_token = 'stale-token' AND status IN ('pending', 'failed')",
-                    [tid],
-                )?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(regressed, 0);
-
-        let _ = app1.shutdown().await;
-        let _ = app2.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn cleanup_replay_relocates_to_current_data_dir_and_rejects_escape_or_reparse() {
-        let base = temp_dir("relocate");
-        let db_path = base.join("os.sqlite");
-        let data_v1 = base.join("data_v1");
-        let data_v2 = base.join("data_v2");
-        let outside_victim = base.join("outside_victim");
-        std::fs::create_dir_all(&outside_victim).unwrap();
-        std::fs::write(outside_victim.join("keep.txt"), b"important").unwrap();
-
-        let tid_reloc = "thr_relocate";
-        let seg_reloc = crate::browser_service::capture_thread_directory(tid_reloc);
-        let cap_v1 = data_v1.join("browser_captures").join(&seg_reloc);
-        let cap_v2 = data_v2.join("browser_captures").join(&seg_reloc);
-        std::fs::create_dir_all(&cap_v1).unwrap();
-        std::fs::write(cap_v1.join("v1.png"), b"v1").unwrap();
-        std::fs::create_dir_all(&cap_v2).unwrap();
-        std::fs::write(cap_v2.join("v2.png"), b"v2").unwrap();
-
-        // Seed DB at v1 without running startup sweep yet by inserting pending job after open.
-        let app_v1 = MeridianApp::open_at(
-            db_path.clone(),
-            VideoWorkerConfig::default(),
-            AppOptions {
-                data_dir: Some(data_v1.clone()),
-                worktree_root: Some(base.join("wt")),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let now = now_ms();
-        let rel_reloc = format!("browser_captures/{seg_reloc}");
-        let tid_outside = "thr_outside";
-        let outside_str = outside_victim.to_string_lossy().into_owned();
-        let tid_reparse = "thr_reparse";
-        let seg_reparse = crate::browser_service::capture_thread_directory(tid_reparse);
-        let rel_reparse = format!("browser_captures/{seg_reparse}");
-        app_v1
-            .db()
-            .write_async(move |tx| {
-                tx.execute(
-                    "INSERT INTO cleanup_jobs (
-                         thread_id, capture_dir, logical_key, worktree_key, status, last_error,
-                         attempts, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?2, NULL, 'pending', NULL, 0, ?3, ?3)",
-                    params![tid_reloc, rel_reloc, now],
-                )?;
-                tx.execute(
-                    "INSERT INTO cleanup_jobs (
-                         thread_id, capture_dir, logical_key, worktree_key, status, last_error,
-                         attempts, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, NULL, NULL, 'pending', NULL, 0, ?3, ?3)",
-                    params![tid_outside, outside_str, now],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let _ = app_v1.shutdown().await;
-        drop(app_v1);
-
-        // Create a junction at data_v2/browser_captures/<seg_reparse> -> outside_victim if supported.
-        let link_path = data_v2.join("browser_captures").join(&seg_reparse);
-        let has_reparse = create_junction_or_dir_link(&outside_victim, &link_path);
-        if has_reparse {
-            let db = os_db::OsDb::open(&os_db::DbConfig::file(&db_path)).unwrap();
-            db.write_transaction(|tx| {
-                tx.execute(
-                    "INSERT INTO cleanup_jobs (
-                         thread_id, capture_dir, logical_key, worktree_key, status, last_error,
-                         attempts, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?2, NULL, 'pending', NULL, 0, ?3, ?3)",
-                    params![tid_reparse, rel_reparse, now],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        }
-
-        // Reopen at relocated `data_v2`: startup sweep cleans v2 capture, leaves v1 untouched,
-        // and rejects outside_victim + reparse junction without deleting outside files!
-        let app_v2 = MeridianApp::open_at(
-            db_path,
-            VideoWorkerConfig::default(),
-            AppOptions {
-                data_dir: Some(data_v2.clone()),
-                worktree_root: Some(base.join("wt")),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        assert!(
-            !cap_v2.exists(),
-            "relocated data_v2 capture must be cleaned"
-        );
-        assert!(cap_v1.exists(), "old data_v1 capture must remain untouched");
-        assert!(
-            outside_victim.join("keep.txt").exists(),
-            "outside victim must never be deleted"
-        );
-
-        let (reloc_status, outside_status): (String, String) = app_v2
-            .db()
-            .with_conn(|conn| {
-                let s1: String = conn.query_row(
-                    "SELECT status FROM cleanup_jobs WHERE thread_id = ?1",
-                    [tid_reloc],
-                    |r| r.get(0),
-                )?;
-                let s2: String = conn.query_row(
-                    "SELECT status FROM cleanup_jobs WHERE thread_id = ?1",
-                    [tid_outside],
-                    |r| r.get(0),
-                )?;
-                Ok((s1, s2))
-            })
-            .unwrap();
-        assert_eq!(reloc_status, "completed");
-        assert_eq!(outside_status, "failed");
-
-        if has_reparse {
-            let reparse_status: String = app_v2
-                .db()
-                .with_conn(|conn| {
-                    Ok(conn.query_row(
-                        "SELECT status FROM cleanup_jobs WHERE thread_id = ?1",
-                        [tid_reparse],
-                        |r| r.get(0),
-                    )?)
-                })
-                .unwrap();
-            assert_eq!(reparse_status, "failed");
-            assert!(outside_victim.join("keep.txt").exists());
-        }
-
-        let _ = app_v2.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
+mod tests;

@@ -200,7 +200,16 @@ pub fn resolve_video_worker_config(data_dir: &Path, resource_dir: &Path) -> Vide
     let node_bin = env::var("MERIDIAN_NODE_BIN")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "node".to_string());
+        .unwrap_or_else(|| {
+            let bundled = resource_dir
+                .join("workers/video-node/dist/bin")
+                .join(if cfg!(windows) { "node.exe" } else { "node" });
+            if bundled.is_file() {
+                bundled.to_string_lossy().into_owned()
+            } else {
+                "node".into()
+            }
+        });
 
     let worker_entry = env::var("MERIDIAN_VIDEO_WORKER_ENTRY")
         .ok()

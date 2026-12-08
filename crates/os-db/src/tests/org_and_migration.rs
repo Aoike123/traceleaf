@@ -457,16 +457,13 @@ fn migration_0006_upgrades_0005_backfills_employees_purges_ceo_inbox_and_relaxes
     })?;
     assert_eq!(fk_violations, 0);
 
-    // Unambiguous backfill matched ws-scoped & global employees; ambiguous stayed NULL.
+    // Unambiguous backfill matched workspace employees; global and ambiguous candidates stayed NULL.
     let thr_ws = db.thread("thr-ws-match")?.unwrap();
     assert_eq!(thr_ws.employee_id.as_deref(), Some("emp-ws-unique"));
     assert!(!thr_ws.usage_priority_explicit);
 
     let thr_global = db.thread("thr-global-match")?.unwrap();
-    assert_eq!(
-        thr_global.employee_id.as_deref(),
-        Some("emp_rust_architect")
-    );
+    assert_eq!(thr_global.employee_id, None);
     assert!(thr_global.usage_priority_explicit);
 
     let thr_ambig = db.thread("thr-ambig")?.unwrap();
@@ -676,4 +673,42 @@ fn migration_0008_upgrades_preexisting_0007_db_and_creates_cleanup_jobs() -> Res
     })?;
 
     Ok(())
+}
+
+#[test]
+fn populated_0008_upgrades_to_0013_preserving_quota_and_cleanup_jobs() -> Result<(), DbError> {
+    let temp = TempDb::new()?;
+    let path = temp.0.join("populated.sqlite");
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT, applied_at_ms INTEGER);")?;
+        for &(version, name, sql) in &MIGRATIONS[..8] {
+            conn.execute_batch(sql)?;
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1,?2,1)",
+                params![version, name],
+            )?;
+        }
+        conn.execute_batch("INSERT INTO quota_cycles(id,pool_id,endpoint_id,window_kind,resets_at_ms,cycle_start_ms,peak_used_fraction)
+            VALUES ('b','pool','ep','weekly',10,2,0.9),('a','pool','ep','weekly',10,1,0.5);
+            INSERT INTO quota_observations(cycle_id,observed_at_ms,used_fraction,is_saturated) VALUES
+            ('b',3,0.3,0),('a',3,0.5,1),('b',8,0.9,0);
+            INSERT INTO cleanup_jobs(thread_id,capture_dir,status,created_at_ms,updated_at_ms)
+            VALUES ('tid-1','/old/browser_captures/tid-1','pending',1,1),('CON','/unsafe','failed',2,2);")?;
+    }
+    let db = OsDb::open(&DbConfig::file(path))?;
+    db.with_conn(|conn| {
+        assert_eq!(conn.query_row("SELECT MAX(version) FROM schema_migrations",[],|r| r.get::<_,i64>(0))?,13);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r| r.get::<_,i64>(0))?,0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM quota_cycles",[],|r| r.get::<_,i64>(0))?,1);
+        assert_eq!(conn.query_row("SELECT cycle_start_ms,peak_used_fraction FROM quota_cycles WHERE id='a'",[],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,f64>(1)?)))?,(1,0.9));
+        let mut stmt = conn.prepare("SELECT id,used_fraction,is_saturated FROM quota_observations WHERE cycle_id='a' ORDER BY id")?;
+        let obs = stmt.query_map([],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<Vec<(i64,f64,bool)>,_>>()?;
+        assert_eq!(obs,[(1,0.5,true),(3,0.9,false)]);
+        for (tid,physical,key) in [("tid-1","/old/browser_captures/tid-1","browser_captures/tid-1".to_string()),("CON","/unsafe",format!("browser_captures/~{}",os_core::locks::sha256_hex(b"CON")))] {
+            let row = conn.query_row("SELECT capture_dir, logical_key FROM cleanup_jobs WHERE thread_id=?1",[tid],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+            assert_eq!(row,(physical.to_owned(),key));
+        }
+        Ok(())
+    })
 }

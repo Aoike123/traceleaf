@@ -430,9 +430,11 @@ fn write_quota_observation(
     };
 
     let target_cycle_id: Option<String> = if cycles.is_empty() {
-        let reset = requested_reset.unwrap_or_else(|| {
-            observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
-        });
+        let reset = requested_reset
+            .filter(|reset| *reset > observed_at_ms)
+            .unwrap_or_else(|| {
+                observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
+            });
         let next_id = quota_cycle_id(
             &window.pool_id,
             &window.endpoint_id,
@@ -444,145 +446,68 @@ fn write_quota_observation(
             &tx, &next_id, window, start, reset, false,
         )?)
     } else {
-        let replayed_reset_cycle = if let Some(req_reset) = requested_reset {
-            let mut found = None;
-            for c in cycles
-                .iter()
-                .rev()
-                .filter(|c| (req_reset - c.resets_at_ms).abs() <= RESET_MATCH_TOLERANCE_MS)
-            {
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM quota_observations
-                        WHERE cycle_id = ?1 AND observed_at_ms = ?2
-                    )",
-                    params![c.id, observed_at_ms],
-                    |row| row.get(0),
-                )?;
-                if exists {
-                    found = Some(c.id.clone());
-                    break;
-                }
-            }
-            found
-        } else {
-            None
-        };
+        let matching_idx = cycles.iter().enumerate().position(|(idx, c)| {
+            let period_start = c
+                .cycle_start_ms
+                .or_else(|| (idx > 0).then(|| cycles[idx - 1].resets_at_ms))
+                .or_else(|| default_cycle_start(&window.window_kind, c.resets_at_ms));
+            period_start.is_none_or(|start| observed_at_ms >= start)
+                && observed_at_ms < c.resets_at_ms
+        });
 
-        if let Some(existing_id) = replayed_reset_cycle {
-            Some(existing_id)
-        } else {
-            let matching_idx = cycles.iter().enumerate().position(|(idx, c)| {
-                let period_start = c
-                    .cycle_start_ms
-                    .or_else(|| (idx > 0).then(|| cycles[idx - 1].resets_at_ms))
-                    .or_else(|| default_cycle_start(&window.window_kind, c.resets_at_ms));
-                period_start.is_none_or(|start| observed_at_ms >= start)
-                    && observed_at_ms < c.resets_at_ms
-            });
-
-            let latest = &cycles[cycles.len() - 1];
-            if let Some(idx) = matching_idx {
-                let matched = &cycles[idx];
-                let is_latest = idx == cycles.len() - 1;
-                let reset_changed = requested_reset.is_some_and(|reset| {
-                    reset
+        let latest = &cycles[cycles.len() - 1];
+        if let Some(idx) = matching_idx {
+            let matched = &cycles[idx];
+            let is_latest = idx == cycles.len() - 1;
+            if is_latest
+                && matched.frozen == 0
+                && let Some(next_reset) = requested_reset.filter(|reset| {
+                    *reset
                         > matched
                             .resets_at_ms
                             .saturating_add(RESET_MATCH_TOLERANCE_MS)
+                })
+            {
+                // A header can announce the next window early. The sample still
+                // belongs to the window containing its timestamp.
+                roll_quota_cycle(&tx, matched, window, next_reset)?;
+            }
+            Some(matched.id.clone())
+        } else if observed_at_ms >= latest.resets_at_ms {
+            let reset = requested_reset
+                .filter(|reset| *reset > observed_at_ms)
+                .unwrap_or_else(|| {
+                    observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
                 });
-                if is_latest && matched.frozen == 0 && reset_changed {
-                    let old_reset = matched.resets_at_ms;
-                    tx.execute(
-                        "UPDATE quota_cycles
-                         SET frozen = 1, ended_at_ms = COALESCE(ended_at_ms, ?2)
-                         WHERE id = ?1 AND ended_at_ms IS NULL",
-                        params![matched.id, old_reset],
-                    )?;
-                    let next_reset = requested_reset
-                        .filter(|reset| *reset > old_reset)
-                        .unwrap_or_else(|| {
-                            observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
-                        });
-                    let next_id = quota_cycle_id(
+            Some(roll_quota_cycle(&tx, latest, window, reset)?)
+        } else {
+            // Late observation from before the earliest recorded cycle's start.
+            // Assign to a historical frozen cycle only when `resets_at_ms` identifies
+            // a prior window `[start, reset)` containing `observed_at_ms`; never inflate
+            // the newest cycle with late observations from a superseded period.
+            let earliest_start = cycles[0]
+                .cycle_start_ms
+                .or_else(|| default_cycle_start(&window.window_kind, cycles[0].resets_at_ms))
+                .unwrap_or(cycles[0].resets_at_ms);
+            if let Some(hist_reset) =
+                requested_reset.filter(|&reset| observed_at_ms < reset && reset <= earliest_start)
+            {
+                let hist_start = default_cycle_start(&window.window_kind, hist_reset);
+                if hist_start.is_none_or(|start| observed_at_ms >= start) {
+                    let hist_id = quota_cycle_id(
                         &window.pool_id,
                         &window.endpoint_id,
                         &window.window_kind,
-                        next_reset,
-                    );
-                    let next_start = Some(old_reset);
-                    Some(insert_quota_cycle(
-                        &tx, &next_id, window, next_start, next_reset, false,
-                    )?)
-                } else {
-                    Some(matched.id.clone())
-                }
-            } else if observed_at_ms >= latest.resets_at_ms {
-                let same_frozen_boundary = latest.frozen != 0
-                    && requested_reset.is_some_and(|reset| {
-                        (reset - latest.resets_at_ms).abs() <= RESET_MATCH_TOLERANCE_MS
-                    })
-                    && observed_at_ms
-                        <= latest.resets_at_ms.saturating_add(RESET_MATCH_TOLERANCE_MS);
-                if same_frozen_boundary {
-                    Some(latest.id.clone())
-                } else {
-                    let old_reset = latest.resets_at_ms;
-                    tx.execute(
-                        "UPDATE quota_cycles
-                         SET frozen = 1, ended_at_ms = COALESCE(ended_at_ms, ?2)
-                         WHERE id = ?1 AND ended_at_ms IS NULL",
-                        params![latest.id, old_reset],
-                    )?;
-                    let next_reset = requested_reset
-                        .filter(|reset| *reset > old_reset)
-                        .unwrap_or_else(|| {
-                            observed_at_ms.saturating_add(window_length_ms(&window.window_kind))
-                        });
-                    let next_id = quota_cycle_id(
-                        &window.pool_id,
-                        &window.endpoint_id,
-                        &window.window_kind,
-                        next_reset,
+                        hist_reset,
                     );
                     Some(insert_quota_cycle(
-                        &tx,
-                        &next_id,
-                        window,
-                        Some(old_reset),
-                        next_reset,
-                        false,
+                        &tx, &hist_id, window, hist_start, hist_reset, true,
                     )?)
-                }
-            } else {
-                // Late observation from before the earliest recorded cycle's start.
-                // Assign to a historical frozen cycle only when `resets_at_ms` identifies
-                // a prior window `[start, reset)` containing `observed_at_ms`; never inflate
-                // the newest cycle with late observations from a superseded period.
-                let earliest_start = cycles[0]
-                    .cycle_start_ms
-                    .or_else(|| default_cycle_start(&window.window_kind, cycles[0].resets_at_ms))
-                    .unwrap_or(cycles[0].resets_at_ms);
-                if let Some(hist_reset) = requested_reset
-                    .filter(|&reset| observed_at_ms < reset && reset <= earliest_start)
-                {
-                    let hist_start = default_cycle_start(&window.window_kind, hist_reset);
-                    if hist_start.is_none_or(|start| observed_at_ms >= start) {
-                        let hist_id = quota_cycle_id(
-                            &window.pool_id,
-                            &window.endpoint_id,
-                            &window.window_kind,
-                            hist_reset,
-                        );
-                        Some(insert_quota_cycle(
-                            &tx, &hist_id, window, hist_start, hist_reset, true,
-                        )?)
-                    } else {
-                        None
-                    }
                 } else {
                     None
                 }
+            } else {
+                None
             }
         }
     };
@@ -591,7 +516,9 @@ fn write_quota_observation(
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO quota_observations
                 (cycle_id, observed_at_ms, used_fraction, is_saturated)
-             VALUES (?1, ?2, ?3, ?4)",
+             SELECT id, ?2, ?3, ?4 FROM quota_cycles WHERE id = ?1
+               AND (cycle_start_ms IS NULL OR ?2 >= cycle_start_ms)
+               AND ?2 < resets_at_ms AND (ended_at_ms IS NULL OR ?2 < ended_at_ms)",
             params![
                 cycle_id,
                 observed_at_ms,
@@ -611,6 +538,33 @@ fn write_quota_observation(
     }
     tx.commit()?;
     Ok(())
+}
+
+fn roll_quota_cycle(
+    conn: &Connection,
+    previous: &ExistingCycleRow,
+    window: &QuotaWindow,
+    next_reset: i64,
+) -> Result<String, DbError> {
+    conn.execute(
+        "UPDATE quota_cycles SET frozen = 1, ended_at_ms = resets_at_ms
+        WHERE id = ?1 AND ended_at_ms IS NULL",
+        [&previous.id],
+    )?;
+    let id = quota_cycle_id(
+        &window.pool_id,
+        &window.endpoint_id,
+        &window.window_kind,
+        next_reset,
+    );
+    insert_quota_cycle(
+        conn,
+        &id,
+        window,
+        Some(previous.resets_at_ms),
+        next_reset,
+        false,
+    )
 }
 
 fn ensure_workspace(

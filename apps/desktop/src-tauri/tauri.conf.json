@@ -24,10 +24,10 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost asset: http://asset.localhost https://asset.localhost; img-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob:; object-src 'none'; base-uri 'none'; frame-src 'none'",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$APPDATA/**", "$LOCALDATA/**"]
+        "scope": ["$APPDATA/browser_captures/**", "$APPLOCALDATA/browser_captures/**"]
       }
     }
   },
@@ -37,7 +37,7 @@
     "resources": {
       "../../../workers/video-node/package.json": "workers/video-node/package.json",
       "../../../workers/video-node/src/": "workers/video-node/src/",
-      "../../../workers/video-node/bundle/": "workers/video-node/"
+      "../../../workers/video-node/bundle/": "workers/"
     },
     "icon": [
       "icons/icon.png",

@@ -202,20 +202,20 @@ pub(crate) fn claim_unowned_thread_if_unique_tx(
     if thread.employee_id.is_some() {
         return Ok(thread.employee_id.clone());
     }
-    let emp = find_employee_for_triplet_conn(
-        tx,
-        None,
-        Some(&thread.studio_id),
-        &thread.workspace_id,
-        &thread.role_id,
-    )
-    .map_err(|e| os_db::DbError::InvalidData(e.to_string()))?;
-    if let Some(ref matched) = emp {
+    let employee_id: Option<String> = tx
+        .query_row(
+            "SELECT MIN(id) FROM employees
+         WHERE view_kind = ?1 AND workspace_id = ?2 AND role_id = ?3 HAVING COUNT(*) = 1",
+            params![thread.studio_id, thread.workspace_id, thread.role_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = employee_id {
         tx.execute(
             "UPDATE threads SET employee_id = ?1 WHERE id = ?2 AND employee_id IS NULL",
-            params![matched.id, thread.id],
+            params![id, thread.id],
         )?;
-        thread.employee_id = Some(matched.id.clone());
+        thread.employee_id = Some(id);
     }
     Ok(thread.employee_id.clone())
 }

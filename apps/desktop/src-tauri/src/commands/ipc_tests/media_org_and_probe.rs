@@ -104,6 +104,7 @@ async fn ipc_54_through_69_org_combo_hub_track_and_media_jobs_roundtrip() {
                     "workspace_id": ws_id,
                     "studio_id": "code",
                     "role_id": "ipc_custom_role",
+                    "employee_id": emp_id,
                     "title": "Hot switch",
                     "track": {
                         "track": "native",

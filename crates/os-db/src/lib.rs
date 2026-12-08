@@ -313,6 +313,21 @@ impl OsDb {
                 )?;
                 if !applied {
                     tx.execute_batch(sql)?;
+                    if version == 9 {
+                        let mut stmt = tx.prepare(
+                            "SELECT thread_id FROM cleanup_jobs WHERE logical_key IS NULL",
+                        )?;
+                        let ids = stmt
+                            .query_map([], |r| r.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        for id in ids {
+                            let hash = os_core::locks::sha256_hex(id.as_bytes());
+                            tx.execute(
+                                "UPDATE cleanup_jobs SET logical_key=?2 WHERE thread_id=?1",
+                                params![id, format!("browser_captures/~{hash}")],
+                            )?;
+                        }
+                    }
                     tx.execute(
                         "INSERT INTO schema_migrations(version, name, applied_at_ms)
                          VALUES (?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER))",

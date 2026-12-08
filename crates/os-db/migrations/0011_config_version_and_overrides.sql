@@ -15,32 +15,12 @@ UPDATE threads
 SET combo_hub_explicit = 1
 WHERE combo_hub_id IS NOT NULL;
 
--- Re-align unowned legacy threads only when uniquely matched within workspace scope,
--- or globally when zero workspace-scoped candidates exist for (studio_id, workspace_id, role_id).
+-- Claim only a unique employee in the same workspace and studio.
 UPDATE threads
-SET employee_id = COALESCE(
-  (
-    SELECT CASE WHEN COUNT(*) = 1 THEN MIN(e.id) ELSE NULL END
-    FROM employees e
-    WHERE e.view_kind = threads.studio_id
-      AND e.workspace_id = threads.workspace_id
-      AND e.role_id = threads.role_id
-  ),
-  CASE
-    WHEN NOT EXISTS (
-      SELECT 1
-      FROM employees e
-      WHERE e.view_kind = threads.studio_id
-        AND e.workspace_id = threads.workspace_id
-        AND e.role_id = threads.role_id
-    ) THEN (
-      SELECT CASE WHEN COUNT(*) = 1 THEN MIN(e.id) ELSE NULL END
-      FROM employees e
-      WHERE e.view_kind = threads.studio_id
-        AND e.workspace_id IS NULL
-        AND e.role_id = threads.role_id
-    )
-    ELSE NULL
-  END
+SET employee_id = (
+  SELECT MIN(e.id) FROM employees e
+  WHERE e.view_kind = threads.studio_id AND e.workspace_id = threads.workspace_id
+    AND e.role_id = threads.role_id
+  HAVING COUNT(*) = 1
 )
 WHERE employee_id IS NULL;

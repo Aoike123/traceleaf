@@ -41,6 +41,11 @@ async fn third_studio_research_roundtrips_turns_ipc_and_reopen() {
                     writes: writes.clone(),
                 })],
                 extra_role_tools: role_tools.clone(),
+                extra_llm_protocols: vec![(
+                    "research_alias".into(),
+                    os_runtime::wire::WireFamily::OpenaiCompletions,
+                )],
+                allow_local_test_endpoint: true,
                 transport: Some(Arc::new(QueueTransport(Mutex::new(VecDeque::from([
                     step1_tool_sse,
                     step2_done_sse,
@@ -58,12 +63,22 @@ async fn third_studio_research_roundtrips_turns_ipc_and_reopen() {
             )
             .await
             .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let probe_server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let len = stream.read(&mut request).await.unwrap();
+            assert!(request[..len].starts_with(b"GET /v1/models "));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{\"data\":[]}").await.unwrap();
+        });
         app.upsert_pool_endpoint(UpsertPoolEndpointRequest {
             id: "ep_res".into(),
             pool_id: "pool_res".into(),
             endpoint_kind: EndpointKind::LlmApi {
-                protocol: LlmProtocol::OpenaiCompletions,
-                base_url: "https://research-llm.example.invalid/v1".into(),
+                protocol: LlmProtocol::Unknown("research_alias".into()),
+                base_url,
             },
             credential_ref: "cred_res".into(),
             models: vec!["gpt-5.4".into()],
@@ -74,6 +89,9 @@ async fn third_studio_research_roundtrips_turns_ipc_and_reopen() {
         })
         .await
         .unwrap();
+
+        assert!(app.probe_pool_endpoint("ep_res").await.unwrap().ok);
+        probe_server.await.unwrap();
 
         let thr = app
             .create_thread(CreateThreadSpec {
@@ -290,4 +308,17 @@ async fn switch_track_and_create_thread_enforce_pin_contract_vectors() {
 
     let _ = app.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn duplicate_builtin_studio_id_rejects_startup() {
+    let original = MeridianApp::in_memory().unwrap();
+    let result = MeridianApp::in_memory_with_options(
+        VideoWorkerConfig::default(),
+        AppOptions {
+            extra_studios: vec![original.video_studio().clone()],
+            ..Default::default()
+        },
+    );
+    assert!(matches!(result, Err(AppError::InvalidArgument(msg)) if msg.contains("video")));
 }

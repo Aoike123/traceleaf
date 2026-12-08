@@ -190,13 +190,16 @@ pub(super) fn bump_config_version_if_present_tx(
     Ok(())
 }
 
-fn validate_endpoint_request(req: &UpsertPoolEndpointRequest) -> Result<(), AppError> {
+fn validate_endpoint_request(
+    req: &UpsertPoolEndpointRequest,
+    kind: &EndpointKind,
+) -> Result<(), AppError> {
     if req.id.trim().is_empty() || req.pool_id.trim().is_empty() {
         return Err(AppError::InvalidArgument(
             "endpoint id and pool_id must not be empty".to_string(),
         ));
     }
-    match &req.endpoint_kind {
+    match kind {
         EndpointKind::LlmApi { protocol, .. } => {
             if let LlmProtocol::Unknown(proto) = protocol {
                 return Err(AppError::InvalidArgument(format!(
@@ -321,7 +324,20 @@ impl MeridianApp {
         &self,
         req: UpsertPoolEndpointRequest,
     ) -> Result<PoolEndpointView, AppError> {
-        validate_endpoint_request(&req)?;
+        let app = self.clone();
+        tokio::spawn(async move { app.upsert_pool_endpoint_supervised(req).await })
+            .await
+            .map_err(|err| AppError::Runtime(format!("endpoint mutation task failed: {err}")))?
+    }
+
+    async fn upsert_pool_endpoint_supervised(
+        &self,
+        req: UpsertPoolEndpointRequest,
+    ) -> Result<PoolEndpointView, AppError> {
+        let mut dispatch_kind = req.endpoint_kind.clone();
+        self.llm_protocol_registry
+            .resolve_endpoint_kind(&mut dispatch_kind);
+        validate_endpoint_request(&req, &dispatch_kind)?;
 
         if let Some(isolated_home) = match &req.endpoint_kind {
             EndpointKind::CliOAuth { isolated_home, .. } => Some(isolated_home),
@@ -397,13 +413,13 @@ impl MeridianApp {
                 let comp_err = self.compensate_vault_secret(&cred_ref, prev_secret).await;
                 return Err(format_phase_error(
                     "database_upsert",
-                    &AppError::from(e),
+                    AppError::from(e),
                     comp_err,
                 ));
             }
             Err(err) => {
                 let comp_err = self.compensate_vault_secret(&cred_ref, prev_secret).await;
-                return Err(format_phase_error("database_upsert", &err, comp_err));
+                return Err(format_phase_error("database_upsert", err, comp_err));
             }
         }
 
@@ -449,14 +465,17 @@ impl MeridianApp {
                 comp_failures.extend(self.compensate_vault_secret(&cred_ref, prev_secret).await);
                 return Err(format_phase_error(
                     "cli_account_sync",
-                    &sync_err,
+                    sync_err,
                     comp_failures,
                 ));
             }
         }
 
         // Update in-place so existing semaphore permits remain intact and generation bumps cleanly.
-        self.pool_router.upsert_endpoint(endpoint.clone());
+        self.pool_router.upsert_endpoint(PoolEndpoint {
+            endpoint_kind: dispatch_kind,
+            ..endpoint.clone()
+        });
         self.invalidate_idle_thread_cache().await;
 
         let id = endpoint.id;
@@ -501,6 +520,18 @@ impl MeridianApp {
         id: &str,
         enabled: bool,
     ) -> Result<PoolEndpointView, AppError> {
+        let app = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move { app.toggle_pool_endpoint_supervised(&id, enabled).await })
+            .await
+            .map_err(|err| AppError::Runtime(format!("endpoint mutation task failed: {err}")))?
+    }
+
+    async fn toggle_pool_endpoint_supervised(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<PoolEndpointView, AppError> {
         if id.trim().is_empty() {
             return Err(AppError::InvalidArgument(
                 "endpoint id must not be empty".to_string(),
@@ -534,6 +565,8 @@ impl MeridianApp {
         .map_err(|e| AppError::Runtime(format!("toggle endpoint failed: {e}")))??
         .ok_or_else(|| AppError::NotFound(format!("endpoint `{id}` not found")))?;
 
+        #[cfg(test)]
+        self.maybe_pause_after_commit().await;
         if !self.pool_router.set_endpoint_enabled(id, enabled) {
             let rollback_id = id.to_owned();
             let db_rb = self.db.clone();
@@ -556,7 +589,7 @@ impl MeridianApp {
             let phase_err = AppError::Runtime(format!("pool router missing endpoint `{id}`"));
             return Err(format_phase_error(
                 "pool_router_toggle",
-                &phase_err,
+                phase_err,
                 comp_failures,
             ));
         }
@@ -582,6 +615,14 @@ impl MeridianApp {
 
     /// IPC #56: `delete_pool_endpoint`
     pub async fn delete_pool_endpoint(&self, id: &str) -> Result<(), AppError> {
+        let app = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move { app.delete_pool_endpoint_supervised(&id).await })
+            .await
+            .map_err(|err| AppError::Runtime(format!("endpoint mutation task failed: {err}")))?
+    }
+
+    async fn delete_pool_endpoint_supervised(&self, id: &str) -> Result<(), AppError> {
         let eid = id.trim().to_string();
         if eid.is_empty() {
             return Err(AppError::InvalidArgument(
@@ -607,7 +648,7 @@ impl MeridianApp {
     }
 }
 
-fn format_phase_error(failed_phase: &str, err: &AppError, comp_failures: Vec<String>) -> AppError {
+fn format_phase_error(failed_phase: &str, err: AppError, comp_failures: Vec<String>) -> AppError {
     let comp_suffix = if comp_failures.is_empty() {
         String::new()
     } else {

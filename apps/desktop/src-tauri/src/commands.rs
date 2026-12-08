@@ -690,7 +690,10 @@ async fn asset_protocol_allows_only_registered_workspace_roots_beyond_the_config
     let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     assert_eq!(
         config["app"]["security"]["assetProtocol"]["scope"],
-        serde_json::json!(["$APPDATA/**", "$LOCALDATA/**"])
+        serde_json::json!([
+            "$APPDATA/browser_captures/**",
+            "$APPLOCALDATA/browser_captures/**"
+        ])
     );
     let dir = std::env::temp_dir().join(format!("meridian-asset-scope-{}", uuid::Uuid::new_v4()));
     let root = dir.join("project");
