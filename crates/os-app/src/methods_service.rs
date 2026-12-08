@@ -1,14 +1,118 @@
+// Rust guideline compliant 2026-10-09
+
+use std::collections::HashSet;
+
 use os_core::time::now_ms;
 use os_db::rusqlite::{OptionalExtension, params};
-use os_governance::{GateEvaluator, SopDistiller};
-use serde_json::{Value, json};
+use os_governance::{GateEvaluator, RoleOverride, SopDistiller};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
     MeridianApp,
-    dto::{ProjectMethodBinding, UnifiedMethod, UpsertUnifiedMethodRequest},
+    dto::{Override, ProjectMethodBinding, UnifiedMethod, UpsertUnifiedMethodRequest},
     error::AppError,
 };
+
+fn normalize_override_entry(mut fields: Map<String, Value>) -> Result<Value, AppError> {
+    for (alias, canonical) in [
+        ("roleId", "role_id"),
+        ("profileId", "profile_id"),
+        ("tierId", "tier_id"),
+        ("poolId", "pool_id"),
+        ("poolEndpointId", "pool_endpoint_id"),
+        ("reasoningEffort", "reasoning_effort"),
+        ("dailyTokenCap", "daily_token_cap"),
+        ("requireHumanConfirm", "require_human_confirm"),
+    ] {
+        if let Some(value) = fields.remove(alias) {
+            fields.entry(canonical).or_insert(value);
+        }
+    }
+    let val = Value::Object(fields.clone());
+    let parsed: Override = serde_json::from_value(val)
+        .map_err(|e| AppError::InvalidArgument(format!("invalid role override: {e}")))?;
+    let role = parsed
+        .role_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::InvalidArgument("role override requires non-empty role_id".into())
+        })?
+        .to_owned();
+    let policy = RoleOverride {
+        role_id: Some(role.clone()),
+        profile_id: parsed.profile_id,
+        tier: parsed.tier,
+        pool_endpoint_id: parsed.pool_endpoint_id,
+        model: parsed.model,
+        reasoning_effort: parsed.reasoning_effort,
+        daily_token_cap: parsed.daily_token_cap,
+    };
+    policy.validate()?;
+    fields.insert("role_id".to_owned(), Value::String(role));
+    Ok(Value::Object(fields))
+}
+
+fn validate_and_normalize_role_overrides(raw: Value) -> Result<Value, AppError> {
+    let entries: Vec<Map<String, Value>> = match raw {
+        Value::Null => return Ok(json!([])),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::Object(map) => Ok(map),
+                _ => Err(AppError::InvalidArgument(
+                    "each role_overrides entry must be a JSON object".into(),
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(role, item)| {
+                let mut obj = match item {
+                    Value::Object(m) => m,
+                    _ => {
+                        return Err(AppError::InvalidArgument(format!(
+                            "role override `{role}` must be a JSON object"
+                        )));
+                    }
+                };
+                if let Some(existing_role) = obj
+                    .get("role_id")
+                    .or_else(|| obj.get("roleId"))
+                    .and_then(Value::as_str)
+                    && existing_role.trim() != role.trim()
+                {
+                    return Err(AppError::InvalidArgument(format!(
+                        "override role_id `{existing_role}` differs from key `{role}`"
+                    )));
+                }
+                obj.insert("role_id".to_owned(), Value::String(role));
+                Ok(obj)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => {
+            return Err(AppError::InvalidArgument(
+                "role_overrides must be an array or object".into(),
+            ));
+        }
+    };
+
+    let mut seen_roles = HashSet::new();
+    let mut normalized = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let obj = normalize_override_entry(entry)?;
+        let role = obj["role_id"].as_str().unwrap_or_default().to_owned();
+        if !seen_roles.insert(role.clone()) {
+            return Err(AppError::InvalidArgument(format!(
+                "duplicate role override `{role}`"
+            )));
+        }
+        normalized.push(obj);
+    }
+    Ok(Value::Array(normalized))
+}
 
 impl MeridianApp {
     pub async fn upsert_unified_method(
@@ -32,15 +136,17 @@ impl MeridianApp {
             .ok_or_else(|| AppError::InvalidArgument("做法至少需要一个步骤".into()))?
             .clone();
 
-        let method_id = request
+        let explicit_id = request
             .id
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let method_id = explicit_id
+            .clone()
             .unwrap_or_else(|| format!("method-{}", Uuid::new_v4().simple()));
 
-        let gates = request.gates_json.unwrap_or_else(|| json!([]));
-        GateEvaluator::from_value(gates.clone())?;
-
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         for step in &steps {
             let id = step
                 .get("id")
@@ -62,23 +168,104 @@ impl MeridianApp {
             }
         }
 
-        let definition = json!({
-            "id": method_id,
-            "scope": scope,
-            "title": title,
-            "summary": request.summary.unwrap_or_default(),
-            "steps": steps,
-            "role_overrides": [],
-            "gates": gates,
-        });
+        let prior_definition: Option<Map<String, Value>> = if let Some(ref existing_id) =
+            explicit_id
+        {
+            let id_q = existing_id.clone();
+            self.db
+                .run(move |conn| {
+                    let head: Option<(i64, String, String)> = conn
+                        .query_row(
+                            "SELECT version, method_json, gates_json FROM sop_methods WHERE id = ?1",
+                            [&id_q],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let Some((version, method_raw, gates_raw)) = head else {
+                        return Ok(None);
+                    };
+                    let version_raw: Option<String> = conn
+                        .query_row(
+                            "SELECT definition_json FROM sop_method_versions WHERE method_id = ?1 AND version_num = ?2",
+                            params![&id_q, version],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let base_raw = version_raw.as_deref().unwrap_or(&method_raw);
+                    let parsed: Value = serde_json::from_str(base_raw).map_err(|e| {
+                        os_db::DbError::InvalidData(format!("corrupt method `{id_q}` JSON: {e}"))
+                    })?;
+                    let mut map = match parsed {
+                        Value::Object(obj) => obj,
+                        other => {
+                            let mut wrapper = Map::new();
+                            wrapper.insert("template".to_owned(), other);
+                            wrapper
+                        }
+                    };
+                    if !map.contains_key("gates")
+                        && let Ok(gates_val) = serde_json::from_str::<Value>(&gates_raw)
+                    {
+                        map.insert("gates".to_owned(), gates_val);
+                    }
+                    Ok(Some(map))
+                })
+                .await?
+        } else {
+            None
+        };
+
+        let gates = match request.gates_json {
+            Some(explicit_gates) => explicit_gates,
+            None => prior_definition
+                .as_ref()
+                .and_then(|map| map.get("gates").cloned())
+                .unwrap_or_else(|| json!([])),
+        };
+        GateEvaluator::from_value(gates.clone())?;
+
+        let role_overrides = if request.clear_role_overrides == Some(true) {
+            json!([])
+        } else if let Some(explicit_overrides) = request.role_overrides {
+            validate_and_normalize_role_overrides(explicit_overrides)?
+        } else {
+            prior_definition
+                .as_ref()
+                .and_then(|map| map.get("role_overrides").cloned())
+                .unwrap_or_else(|| json!([]))
+        };
+
+        let summary = match request.summary {
+            Some(s) => Value::String(s),
+            None => prior_definition
+                .as_ref()
+                .and_then(|map| map.get("summary").cloned())
+                .unwrap_or_else(|| Value::String(String::new())),
+        };
+
+        let mut def_map = prior_definition.unwrap_or_default();
+        def_map.insert("id".to_owned(), Value::String(method_id.clone()));
+        def_map.insert("scope".to_owned(), Value::String(scope.clone()));
+        def_map.insert("title".to_owned(), Value::String(title.clone()));
+        def_map.insert("summary".to_owned(), summary);
+        def_map.insert("steps".to_owned(), Value::Array(steps));
+        def_map.insert("role_overrides".to_owned(), role_overrides);
+        def_map.insert("gates".to_owned(), gates);
+        let definition = Value::Object(def_map);
 
         if SopDistiller::redact_json(&definition, &[]).0 != definition {
             return Err(AppError::InvalidArgument(
                 "redact SOP credentials before publication".into(),
             ));
         }
-        self.publish_workshop_revision(method_id, scope, title, definition)
+        let saved = self
+            .publish_workshop_revision(method_id, scope, title, definition)
+            .await?;
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.bump_config_version())
             .await
+            .map_err(|e| AppError::Runtime(format!("bump config version failed: {e}")))??;
+        Ok(saved)
     }
 
     pub async fn delete_unified_method(&self, method_id: &str) -> Result<(), AppError> {

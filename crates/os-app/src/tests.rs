@@ -419,6 +419,7 @@ async fn extra_studio_normalizes_leases_validates_assets_and_scopes_methods() {
         summary: None,
         steps_json: json!([{"id": "review", "title": "Review", "owner_role": "designer"}]),
         gates_json: None,
+        ..Default::default()
     };
     let method = app.upsert_unified_method(request.clone()).await.unwrap();
     assert_eq!(method.scope, "design");
@@ -1248,6 +1249,7 @@ async fn phase2_workshop_method_crud_project_binding_and_guardrails_are_isolated
             gates_json: Some(json!([
                 { "after_step": "cut", "programmatic_checks": ["audio_sync"], "human_confirm": true }
             ])),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2089,6 +2091,7 @@ async fn phase2_workshop_publish_serializes_versions_and_rolls_back_a_failed_res
         summary: None,
         steps_json: json!([{"step_id":"plan","title":"Plan","owner_role":"director"}]),
         gates_json: None,
+        ..Default::default()
     };
     let original = app.upsert_unified_method(save("first")).await.unwrap();
     let mut candidate = original.versions[0].clone();
@@ -2213,6 +2216,7 @@ async fn phase2_binding_respects_scope_and_legacy_step_names() {
             summary: None,
             steps_json: json!([{"id":"start","title":"Start","owner_role":"director"}]),
             gates_json: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3808,9 +3812,45 @@ async fn org_service_supports_custom_employee_role_and_thread_combo_hub_hot_swit
         .await
         .unwrap();
 
+    // Unowned thread from a mismatched role cannot persist defaults onto an unrelated employee;
+    // a thread owned by the QA specialist persists combo_hub_id + usage_priority cleanly.
+    assert!(matches!(
+        app.switch_thread_combo_hub(
+            "thr_org",
+            Some(&custom_hub.id),
+            Some(&emp.id),
+            Some(crate::dto::UsagePriority::Pinned {
+                pool_id: "api".into(),
+            }),
+            Some("api"),
+        )
+        .await,
+        Err(AppError::InvalidArgument(_))
+    ));
+    let emp_thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: "ws_org".into(),
+            studio_id: "video".into(),
+            role_id: "qa_specialist".into(),
+            title: "QA Thread".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "api".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+            parent_thread_id: None,
+            employee_id: Some(emp.id.clone()),
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap();
+
     let updated = app
         .switch_thread_combo_hub(
-            "thr_org",
+            &emp_thr.thread_id,
             Some(&custom_hub.id),
             Some(&emp.id),
             Some(crate::dto::UsagePriority::Pinned {
@@ -4806,10 +4846,31 @@ async fn switch_track_switch_thread_combo_hub_and_employee_seeding_enforce_invar
         );
     }
 
-    // Switch thread to Pinned, then back to Matrix (clears pinned_pool_id)
+    // Switch an employee-owned thread to Pinned, then back to Matrix (clears pinned_pool_id)
+    let emp_sw_thr = app
+        .create_thread(CreateThreadSpec {
+            workspace_id: "ws_sw".into(),
+            studio_id: "video".into(),
+            role_id: "sound_designer".into(),
+            title: "Sound Switch".into(),
+            track: ExecutionTrack::Native {
+                pool_id: "api".into(),
+                model: "gpt-5.4".into(),
+                reasoning_effort: None,
+            },
+            parent_thread_id: None,
+            employee_id: Some(emp.id.clone()),
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap();
+
     let pinned = app
         .switch_thread_combo_hub(
-            "thr_sw",
+            &emp_sw_thr.thread_id,
             None,
             Some(&emp.id),
             Some(crate::dto::UsagePriority::Pinned {
@@ -4823,7 +4884,7 @@ async fn switch_track_switch_thread_combo_hub_and_employee_seeding_enforce_invar
 
     let matrix = app
         .switch_thread_combo_hub(
-            "thr_sw",
+            &emp_sw_thr.thread_id,
             None,
             Some(&emp.id),
             Some(crate::dto::UsagePriority::Matrix),

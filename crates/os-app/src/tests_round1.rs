@@ -371,6 +371,7 @@ async fn workflow_method_binding_drives_initial_thread_track_and_delegation() {
                 { "id": "build", "title": "Build", "owner_role": "director" }
             ]),
             gates_json: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1127,6 +1128,7 @@ async fn third_studio_plugin_registers_persists_employee_across_reopen_creates_m
                     { "id": "scan", "title": "Scan", "owner_role": "analyst" }
                 ]),
                 gates_json: None,
+                ..Default::default()
             })
             .await
             .unwrap();

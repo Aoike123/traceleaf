@@ -62,6 +62,15 @@ pub struct ConfigEmployeeInput {
     pub missing_combo_hub: Option<String>,
 }
 
+/// Pure, DB-free method inputs for [`resolve_config_from_inputs`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigMethodInput {
+    pub id: String,
+    pub usage_priority: Option<UsagePriority>,
+    pub pinned_pool_id: Option<String>,
+}
+
 /// Pure, DB-free combo hub definition for [`resolve_config_from_inputs`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +98,7 @@ pub struct ConfigRequestInput {
 pub struct ConfigResolutionInput {
     pub thread: Option<ConfigThreadInput>,
     pub employee: Option<ConfigEmployeeInput>,
+    pub method: Option<ConfigMethodInput>,
     pub project_method_id: Option<String>,
     pub method_bindings: Vec<MethodComboBinding>,
     pub combo_hubs: Vec<ConfigComboHubInput>,
@@ -104,8 +114,10 @@ pub struct ConfigResolutionInput {
 
 /// Resolves an employee cleanly under `(studio_id, workspace_id, employee_id)`:
 /// 1. Exact `employee_id` when supplied (matching `studio_id` if given and `workspace_id` or global `NULL`).
-/// 2. Unique workspace-scoped match `(role_id, workspace_id[, view_kind])` (`COUNT == 1` only).
-/// 3. Unique global match `(role_id, workspace_id IS NULL[, view_kind])` (`COUNT == 1` only).
+/// 2. Unique workspace-scoped match `(role_id, workspace_id[, view_kind])` (`COUNT == 1` only;
+///    multiple workspace-scoped matches stay `None` without silent global fallback).
+/// 3. Unique global match `(role_id, workspace_id IS NULL[, view_kind])` (`COUNT == 1` only)
+///    when zero workspace-scoped candidates exist.
 pub(crate) fn find_employee_for_triplet_conn(
     conn: &Connection,
     employee_id: Option<&str>,
@@ -128,42 +140,47 @@ pub(crate) fn find_employee_for_triplet_conn(
         }));
     }
 
-    let select_unique =
-        |sql: &str, p: &[&dyn os_db::rusqlite::ToSql]| -> Result<Option<Employee>, RuntimeError> {
+    let select_all =
+        |sql: &str, p: &[&dyn os_db::rusqlite::ToSql]| -> Result<Vec<Employee>, RuntimeError> {
             let mut stmt = conn
                 .prepare(sql)
                 .map_err(|e| RuntimeError::Internal(e.to_string()))?;
-            let mut matches = stmt
-                .query_map(p, Employee::read)
+            stmt.query_map(p, Employee::read)
                 .map_err(|e| RuntimeError::Internal(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
-            Ok((matches.len() == 1).then(|| matches.remove(0)))
+                .map_err(|e| RuntimeError::Internal(e.to_string()))
         };
 
-    if let Some(sid) = studio_id {
-        if let Some(emp) = select_unique(
+    let (mut ws_matches, mut global_matches) = if let Some(sid) = studio_id {
+        let ws = select_all(
             "SELECT * FROM employees WHERE view_kind = ?1 AND workspace_id = ?2 AND role_id = ?3",
             &[&sid, &workspace_id, &role_id],
-        )? {
-            return Ok(Some(emp));
-        }
-        return select_unique(
+        )?;
+        let global = select_all(
             "SELECT * FROM employees WHERE view_kind = ?1 AND workspace_id IS NULL AND role_id = ?2",
             &[&sid, &role_id],
-        );
+        )?;
+        (ws, global)
+    } else {
+        let ws = select_all(
+            "SELECT * FROM employees WHERE workspace_id = ?1 AND role_id = ?2",
+            &[&workspace_id, &role_id],
+        )?;
+        let global = select_all(
+            "SELECT * FROM employees WHERE workspace_id IS NULL AND role_id = ?1",
+            &[&role_id],
+        )?;
+        (ws, global)
+    };
+
+    if ws_matches.len() == 1 {
+        return Ok(Some(ws_matches.remove(0)));
+    }
+    if ws_matches.len() > 1 {
+        return Ok(None);
     }
 
-    if let Some(emp) = select_unique(
-        "SELECT * FROM employees WHERE workspace_id = ?1 AND role_id = ?2",
-        &[&workspace_id, &role_id],
-    )? {
-        return Ok(Some(emp));
-    }
-    select_unique(
-        "SELECT * FROM employees WHERE workspace_id IS NULL AND role_id = ?1",
-        &[&role_id],
-    )
+    Ok((global_matches.len() == 1).then(|| global_matches.remove(0)))
 }
 
 #[cfg(test)]
@@ -203,26 +220,21 @@ pub(crate) fn claim_unowned_thread_if_unique_tx(
     Ok(thread.employee_id.clone())
 }
 
-pub(crate) fn preload_healthy_endpoints(
-    _endpoints: &[PoolEndpoint],
-    pool_router: Option<&ManagedPoolRouter>,
-) -> Result<Option<HashMap<String, HashSet<String>>>, RuntimeError> {
-    let Some(router) = pool_router else {
-        return Ok(None);
-    };
-    let statuses = router
-        .statuses()
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
-    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+pub(crate) fn snapshot_endpoints_from_statuses(
+    statuses: &[os_pool::EndpointStatus],
+) -> (Vec<PoolEndpoint>, HashMap<String, HashSet<String>>) {
+    let mut endpoints = Vec::with_capacity(statuses.len());
+    let mut healthy: HashMap<String, HashSet<String>> = HashMap::new();
     for st in statuses {
-        let entry = map.entry(st.endpoint.pool_id.clone()).or_default();
+        endpoints.push(st.endpoint.clone());
+        let entry = healthy.entry(st.endpoint.pool_id.clone()).or_default();
         // Exclude disabled or fail-closed endpoints from config materialization, while retaining
         // endpoints in transient rate/quota cooldown so the full chain persists and recovers.
         if st.endpoint.enabled && !st.health.is_fail_closed() {
-            entry.insert(st.endpoint.id);
+            entry.insert(st.endpoint.id.clone());
         }
     }
-    Ok(Some(map))
+    (endpoints, healthy)
 }
 
 fn annotate_quota_substitution(
@@ -249,25 +261,38 @@ fn annotate_quota_substitution(
             ExecutionTrack::Adaptive { pool_chain, .. } => pool_chain
                 .iter()
                 .find(|p| p.as_str() != primary && *p == &fb)
-                .cloned()
-                .unwrap_or(fb),
-            _ => fb,
+                .or_else(|| pool_chain.iter().find(|p| p.as_str() != primary))
+                .cloned(),
+            ExecutionTrack::Native { .. } | ExecutionTrack::ExternalCli { .. } => {
+                (fb != primary).then_some(fb)
+            }
         };
-        plan.context.substituted_from = Some(format!("↪ 替补 {primary} -> {next}"));
+        if let Some(in_chain_next) = next {
+            plan.context.substituted_from = Some(format!("↪ 替补 {primary} -> {in_chain_next}"));
+        }
     }
 }
 
-fn load_endpoints_best_effort(
+type HealthyEndpointsByPool = HashMap<String, HashSet<String>>;
+type EndpointSnapshot = (Vec<PoolEndpoint>, Option<HealthyEndpointsByPool>);
+
+fn load_endpoints_and_healthy_sync(
     db: &OsDb,
     pool_router: Option<&ManagedPoolRouter>,
-) -> Result<Vec<PoolEndpoint>, RuntimeError> {
+) -> Result<EndpointSnapshot, RuntimeError> {
     match pool_router {
-        Some(router) => router
-            .statuses()
-            .map_err(|e| RuntimeError::Internal(e.to_string()))
-            .map(|items| items.into_iter().map(|st| st.endpoint).collect()),
-        None => crate::catalog::load_pool_endpoints(db, std::path::Path::new("."))
-            .map_err(|e| RuntimeError::Internal(e.to_string())),
+        Some(router) => {
+            let statuses = router
+                .statuses()
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            let (endpoints, healthy) = snapshot_endpoints_from_statuses(&statuses);
+            Ok((endpoints, Some(healthy)))
+        }
+        None => {
+            let endpoints = crate::catalog::load_pool_endpoints(db, std::path::Path::new("."))
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            Ok((endpoints, None))
+        }
     }
 }
 
@@ -278,8 +303,7 @@ pub fn resolve_delegation_plan(
     quota_guards: Option<&QuotaGuardRegistry>,
     req: &DelegationResolveReq,
 ) -> Result<ResolvedDelegationPlan, RuntimeError> {
-    let endpoints = load_endpoints_best_effort(db, pool_router)?;
-    let healthy = preload_healthy_endpoints(&endpoints, pool_router)?;
+    let (endpoints, healthy) = load_endpoints_and_healthy_sync(db, pool_router)?;
     let input = db
         .with_conn(|conn| {
             let parent_thread: Option<Thread> = match req.parent_thread_id.as_deref() {
@@ -354,8 +378,7 @@ pub fn resolve_thread_effective_track(
     quota_guards: Option<&QuotaGuardRegistry>,
     thread_id: &str,
 ) -> Result<ResolvedDelegationPlan, RuntimeError> {
-    let endpoints = load_endpoints_best_effort(db, pool_router)?;
-    let healthy = preload_healthy_endpoints(&endpoints, pool_router)?;
+    let (endpoints, healthy) = load_endpoints_and_healthy_sync(db, pool_router)?;
     db.with_conn(|conn| {
         resolve_thread_effective_track_tx(conn, &endpoints, healthy, quota_guards, thread_id)
             .map_err(|e| os_db::DbError::InvalidData(e.to_string()))

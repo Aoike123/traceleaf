@@ -198,9 +198,33 @@ pub(super) fn synthetic_pinned_track(
 pub(super) fn resolve_usage_priority_and_pin(
     thread: Option<&super::ConfigThreadInput>,
     employee_hub: &crate::dto::ModelCombinationHub,
+    method: Option<&super::ConfigMethodInput>,
 ) -> (crate::dto::UsagePriority, String, Option<String>, String) {
     use super::routes::non_empty_trimmed;
     use crate::dto::UsagePriority;
+
+    let method_priority = || match method {
+        Some(m) => {
+            let method_pin = non_empty_trimmed(m.pinned_pool_id.as_deref());
+            match &m.usage_priority {
+                Some(UsagePriority::Pinned { pool_id }) if !pool_id.trim().is_empty() => (
+                    UsagePriority::Pinned {
+                        pool_id: pool_id.trim().to_string(),
+                    },
+                    "method".to_string(),
+                ),
+                _ if method_pin.is_some() => (
+                    UsagePriority::Pinned {
+                        pool_id: method_pin.unwrap_or_default(),
+                    },
+                    "method".to_string(),
+                ),
+                Some(UsagePriority::Matrix) => (UsagePriority::Matrix, "method".to_string()),
+                _ => (UsagePriority::Matrix, "global".to_string()),
+            }
+        }
+        None => (UsagePriority::Matrix, "global".to_string()),
+    };
 
     let emp_priority = || match &employee_hub.usage_priority {
         UsagePriority::Pinned { pool_id } if !pool_id.trim().is_empty() => (
@@ -209,8 +233,9 @@ pub(super) fn resolve_usage_priority_and_pin(
             },
             "employee".to_string(),
         ),
-        _ => (UsagePriority::Matrix, "global".to_string()),
+        _ => method_priority(),
     };
+
     let thread_pinned_col = thread.and_then(|t| non_empty_trimmed(t.pinned_pool_id.as_deref()));
     let (usage_priority, usage_priority_source) = match thread {
         Some(t) => match &t.usage_priority {
