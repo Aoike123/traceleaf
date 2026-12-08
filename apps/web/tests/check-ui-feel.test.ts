@@ -21,6 +21,18 @@ interface NegativeFixture {
 
 const NEGATIVE_BYPASS_FIXTURES: NegativeFixture[] = [
   {
+    name: 'removed stack mentioned in a source comment',
+    relPath: 'app/comment.ts',
+    content: '// external-seeds',
+    expectMatch: /forbidden preview stack/,
+  },
+  {
+    name: 'removed path with a non-code extension',
+    relPath: 'lib/seeds/catalog.json',
+    content: '{}',
+    expectMatch: /forbidden preview stack/,
+  },
+  {
     name: 'shorthand border transition bypass',
     relPath: 'design/bad-border-shorthand.css',
     content: '.card { transition: border 150ms ease; }',

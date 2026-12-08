@@ -1,47 +1,12 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import type {
-  ComboHubRecord,
-  EmployeeRecord,
-  MethodComboBinding,
-  PoolEndpoint,
-  RoleRoute,
-  ThreadRecord,
-} from '../src/contracts/os.ts';
+import type { ComboHubRecord, EmployeeRecord, PoolEndpoint, RoleRoute } from '../src/contracts/os.ts';
+import { resolveInitialThreadTrack } from '../src/app/hooks/threadStreamingReducer.ts';
 import {
-  buildCodeSessionCtx,
-  buildCodeThreadRecord,
-  buildForkedMessagesPrefix,
-  buildPreviewTurnPair,
-  buildVideoSessionCtx,
-  appendSteerMessage,
-  applyCancelToMessages,
-  applyThreadLeafUpdate,
-  applyThreadStatusUpdate,
-  applyTurnAckToThreads,
-  resolveInitialThreadTrack,
-  toAssistantMessages,
-} from '../src/app/hooks/threadStreamingReducer.ts';
-import {
-  buildExecutionTrack,
-  clampEffort,
-  deriveAvailableModels,
-  EFFORT_LADDER,
   rankMethodComboBindings,
-  resolveComposerTrackSwitch,
   resolveConfigCascade,
   resolveMethodComboBindingFallback,
-  resolveRoute,
 } from '../src/app/hooks/trackResolution.ts';
-import { formatTrackLabel, toThreadRecord } from '../src/app/kernelMessageMapper.ts';
-import { getExecutionGuardrails, updateExecutionGuardrails } from '../src/lib/bridge/platform.ts';
-import { parseExecutionBaseline, serializeExecutionBaseline } from '../src/lib/execution-baseline.ts';
-import { resolveDefaultCodeTrack } from '../src/studios/code/ports/codeStudioPort.ts';
-import { collectAmbiguousMediaAlerts } from '../src/studios/video/components/ambiguousAlerts.ts';
-import { resolveDefaultVideoTrack } from '../src/studios/video/ports/videoStudioPort.ts';
 
 const SAMPLE_ENDPOINTS: PoolEndpoint[] = [
   {

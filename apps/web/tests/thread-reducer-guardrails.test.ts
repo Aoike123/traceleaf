@@ -1,3 +1,4 @@
+import { mockKernel } from './mock-kernel.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,33 +16,18 @@ import {
   buildCodeSessionCtx,
   buildCodeThreadRecord,
   buildForkedMessagesPrefix,
-  buildPreviewTurnPair,
   buildVideoSessionCtx,
   appendSteerMessage,
   applyCancelToMessages,
   applyThreadLeafUpdate,
   applyThreadStatusUpdate,
   applyTurnAckToThreads,
-  resolveInitialThreadTrack,
   toAssistantMessages,
 } from '../src/app/hooks/threadStreamingReducer.ts';
-import {
-  buildExecutionTrack,
-  clampEffort,
-  deriveAvailableModels,
-  EFFORT_LADDER,
-  rankMethodComboBindings,
-  resolveComposerTrackSwitch,
-  resolveConfigCascade,
-  resolveMethodComboBindingFallback,
-  resolveRoute,
-} from '../src/app/hooks/trackResolution.ts';
-import { formatTrackLabel, toThreadRecord } from '../src/app/kernelMessageMapper.ts';
+import { EFFORT_LADDER, resolveConfigCascade } from '../src/app/hooks/trackResolution.ts';
 import { getExecutionGuardrails, updateExecutionGuardrails } from '../src/lib/bridge/platform.ts';
 import { parseExecutionBaseline, serializeExecutionBaseline } from '../src/lib/execution-baseline.ts';
-import { resolveDefaultCodeTrack } from '../src/studios/code/ports/codeStudioPort.ts';
 import { collectAmbiguousMediaAlerts } from '../src/studios/video/components/ambiguousAlerts.ts';
-import { resolveDefaultVideoTrack } from '../src/studios/video/ports/videoStudioPort.ts';
 
 const SAMPLE_ENDPOINTS: PoolEndpoint[] = [
   {
@@ -103,30 +89,18 @@ const SAMPLE_ROUTES: RoleRoute[] = [
 ];
 
 test('threadStreamingReducer: pure state transitions and R4 line-budget check', () => {
-  const pair = buildPreviewTurnPair({
-    threadId: 'thr_1',
-    studioId: 'code',
-    roleId: 'rust_architect',
-    title: 'Code',
-    text: 'Check pool lease',
-    model: 'gpt-6.2-astra',
-    effort: 'high',
-    worktree: 'wt-1',
-    baseTurnSeq: 1,
-    nowMs: 1000,
-  });
-  assert.equal(pair.userMsg.role, 'user');
-  assert.equal(pair.assistantMsg.role, 'assistant');
-  assert.equal(pair.assistantMsg.status, 'completed');
+  const userMsg = { id: 'user', nodeId: 'user', threadId: 'thr_1', role: 'user' as const,
+    text: 'Check pool lease', workedSteps: [], createdAtMs: 1000 };
+  const assistantMsg = { ...userMsg, id: 'reply', nodeId: 'reply', role: 'assistant' as const, text: 'OK' };
 
-  const steered = appendSteerMessage({ thr_1: [pair.userMsg] }, 'thr_1', '注意并发锁', 2000);
+  const steered = appendSteerMessage({ thr_1: [userMsg] }, 'thr_1', '注意并发锁', 2000);
   assert.equal(steered.thr_1.length, 2);
   assert.match(steered.thr_1[1]!.text, /实时引导/);
 
   const cancelled = applyCancelToMessages(
     {
       thr_1: [
-        { ...pair.assistantMsg, streaming: true, status: 'streaming' },
+        { ...assistantMsg, streaming: true, status: 'streaming' },
       ],
     },
     'thr_1',
@@ -156,11 +130,11 @@ test('threadStreamingReducer: pure state transitions and R4 line-budget check', 
   assert.equal(applyThreadLeafUpdate(threads, 'thr_1', 'node_leaf')[0]!.active_leaf_id, 'node_leaf');
   assert.equal(applyThreadStatusUpdate(threads, 'thr_1', 'done')[0]!.status, 'done');
 
-  const forkedMsgs = buildForkedMessagesPrefix([pair.userMsg, pair.assistantMsg], 'thr_fork', pair.userMsg.id);
+  const forkedMsgs = buildForkedMessagesPrefix([userMsg, assistantMsg], 'thr_fork', userMsg.id);
   assert.equal(forkedMsgs.length, 1);
   assert.equal(forkedMsgs[0]!.threadId, 'thr_fork');
 
-  const assistantMsgs = toAssistantMessages([pair.assistantMsg]);
+  const assistantMsgs = toAssistantMessages([assistantMsg]);
   assert.equal(assistantMsgs.length, 1);
 
   const codeCtx = buildCodeSessionCtx({
@@ -196,7 +170,7 @@ test('threadStreamingReducer: pure state transitions and R4 line-budget check', 
   assert.ok(hookLines <= 450, `useThreadStreaming.ts must be <= 450 lines, got ${hookLines}`);
 });
 
-test('execution_baseline serialization and guardrail IPC persistence parity', async () => {
+test('execution_baseline serialization and guardrail IPC persistence parity', async (t) => {
   assert.deepEqual(parseExecutionBaseline(''), { mode: 'risk_tested', customNote: '' });
   assert.deepEqual(parseExecutionBaseline('lean'), { mode: 'lean', customNote: '' });
   assert.deepEqual(parseExecutionBaseline('custom:仅修改前端'), {
@@ -207,6 +181,15 @@ test('execution_baseline serialization and guardrail IPC persistence parity', as
   assert.equal(serializeExecutionBaseline('risk_tested', 'ignored'), 'risk_tested');
   assert.equal(serializeExecutionBaseline('custom', '仅修改前端'), 'custom:仅修改前端');
 
+  let guardrails: unknown = {
+    browser_policy: 'on_demand', subagent_policy: 'auto', timeout_seconds: 30,
+    codex_network_access: false, auto_substitute: false, execution_baseline: 'risk_tested', updated_at_ms: 0,
+  };
+  mockKernel(t, (command, args) => {
+    if (command === 'update_execution_guardrails') guardrails = args.guardrails;
+    else assert.equal(command, 'get_execution_guardrails');
+    return guardrails;
+  });
   const initial = await getExecutionGuardrails();
   const savedLean = await updateExecutionGuardrails({
     ...initial,

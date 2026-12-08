@@ -15,64 +15,44 @@ import type {
   RolloutAction,
   UnifiedMethod,
 } from '../../contracts/os.ts';
-import {
-  BUILTIN_ROLE_PROFILES,
-  resolveRoleBinding as resolvePreviewBinding,
-} from '../playbook-resolver.ts';
-import { getPreviewSession, invokeKernel } from './core.ts';
+import { invokeKernel } from './core.ts';
 
 export function listRoleProfiles() {
-  return invokeKernel<RoleProfile[]>('list_role_profiles', {}, () =>
-    structuredClone([...BUILTIN_ROLE_PROFILES]),
-  );
+  return invokeKernel<RoleProfile[]>('list_role_profiles', {});
 }
 
 export function listUnifiedMethods() {
-  return invokeKernel<UnifiedMethod[]>('list_unified_methods', {}, () =>
-    getPreviewSession().methods(),
-  );
+  return invokeKernel<UnifiedMethod[]>('list_unified_methods', {});
 }
 
 export function resolveRoleBinding(request: ResolveRoleRequest) {
-  return invokeKernel<ResolvedRoleBinding>('resolve_role_binding', { request }, () =>
-    resolvePreviewBinding(request),
-  );
+  return invokeKernel<ResolvedRoleBinding>('resolve_role_binding', { request });
 }
 
 export function listAccounts() {
-  return invokeKernel<McnAccount[]>('list_accounts', {}, () => getPreviewSession().accounts());
+  return invokeKernel<McnAccount[]>('list_accounts', {});
 }
 
 export function listDeptTickets() {
-  return invokeKernel<DeptTicket[]>('list_dept_tickets', {}, () =>
-    getPreviewSession().tickets(),
-  );
+  return invokeKernel<DeptTicket[]>('list_dept_tickets', {});
 }
 
 export function listCeoDigest() {
-  return invokeKernel<CeoDigest[]>('list_ceo_digest', {}, () => getPreviewSession().digest());
+  return invokeKernel<CeoDigest[]>('list_ceo_digest', {});
 }
 
 export function requestMethodChange(methodId: string, action: RolloutAction, version: number) {
-  return invokeKernel<AttentionItem>('request_method_change', { methodId, action, version }, () =>
-    getPreviewSession().requestChange(methodId, action, version),
-  );
+  return invokeKernel<AttentionItem>('request_method_change', { methodId, action, version });
 }
 
 export function setAccountCircuitBreaker(accountId: string, frozen: boolean) {
-  return invokeKernel<McnAccount>('set_account_circuit_breaker', { accountId, frozen }, () =>
-    getPreviewSession().setBreaker(accountId, frozen),
-  );
+  return invokeKernel<McnAccount>('set_account_circuit_breaker', { accountId, frozen });
 }
 
 export function launchPlaybookRun(request: PlaybookLaunchRequest) {
-  return invokeKernel<PlaybookRun>('launch_playbook_run', { request }, () =>
-    getPreviewSession().launch(request),
-  );
+  return invokeKernel<PlaybookRun>('launch_playbook_run', { request });
 }
 
 export function setRunTier(runId: string, roleId: string, tier: ProfileTierId | null) {
-  return invokeKernel<PlaybookRun>('set_run_tier', { runId, roleId, tier }, () =>
-    getPreviewSession().setRunTier(runId, roleId, tier),
-  );
+  return invokeKernel<PlaybookRun>('set_run_tier', { runId, roleId, tier });
 }

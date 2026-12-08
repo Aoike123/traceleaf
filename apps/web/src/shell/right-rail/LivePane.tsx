@@ -9,7 +9,6 @@ import { humanizeRoleId, humanizeThreadStatus } from '../../lib/humanize.ts';
 import type { LiveScopeId, LiveSourceId } from '../../lib/telemetry-models.ts';
 
 export interface LivePaneProps {
-  sessions: LiveSessionViewData[];
   threads?: ThreadRecord[];
   branchLeavesByThread?: Record<string, string[]>;
   isTauriMode?: boolean;
@@ -30,7 +29,6 @@ interface ProjectedSession extends LiveSessionViewData {
 }
 
 export function LivePane({
-  sessions,
   threads,
   branchLeavesByThread,
   isTauriMode,
@@ -92,8 +90,8 @@ export function LivePane({
           };
         });
     }
-    return sessions;
-  }, [branchLeavesByThread, isTauriMode, sessions, tauriThreads, threads]);
+    return [];
+  }, [branchLeavesByThread, isTauriMode, tauriThreads, threads]);
 
   const stoppedSet = useMemo(() => new Set(stoppedIds), [stoppedIds]);
   const visible = useMemo(() => {

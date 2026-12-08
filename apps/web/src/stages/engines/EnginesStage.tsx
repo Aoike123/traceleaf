@@ -29,7 +29,6 @@ import type {
   RoutingStrategy,
 } from '../../contracts/os.ts';
 import {
-  detectBridgeStatus,
   formatBridgeError,
   probePoolEndpoint,
   type BridgeStatus,
@@ -84,7 +83,6 @@ export function EnginesStage({
   mediaDriverDescriptors,
   llmProtocolDescriptors,
   cliProtocolDescriptors,
-  bridgeStatus: bridgeStatusProp,
   onToggleEndpoint,
   onDeleteEndpoint,
   onProbeEndpoint,
@@ -93,8 +91,6 @@ export function EnginesStage({
   onAddCliEndpoint,
 }: EnginesStageProps) {
   const wb = useOptionalWorkbench();
-  const effectiveBridgeStatus: BridgeStatus = bridgeStatusProp ?? wb?.bridgeStatus ?? detectBridgeStatus();
-  const isPreviewMode = effectiveBridgeStatus === 'preview';
   const [tab, setTab] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
   const [editingEndpoint, setEditingEndpoint] = useState<PoolEndpoint | null>(null);
@@ -299,7 +295,7 @@ export function EnginesStage({
       ...prev,
       [ep.id]: {
         status: 'testing',
-        message: isPreviewMode ? '[模拟预览] 正在执行预演探测…' : '正在执行内核连通探测…',
+        message: '正在执行内核连通探测…',
       },
     }));
 
@@ -311,15 +307,11 @@ export function EnginesStage({
         result.detected_models.length > 0
           ? ` · 探测到 ${result.detected_models.length} 个模型`
           : '';
-      const rawMessage =
-        isPreviewMode && !result.message.includes('[模拟预览]')
-          ? `[模拟预览] ${result.message}`
-          : result.message;
       setProbeById((prev) => ({
         ...prev,
         [ep.id]: {
           status: result.ok ? 'ok' : result.status === 'info' ? 'info' : 'error',
-          message: `${rawMessage}${result.latency_ms > 0 ? ` (${result.latency_ms} ms)` : ''}${modelNote}`,
+          message: `${result.message}${result.latency_ms > 0 ? ` (${result.latency_ms} ms)` : ''}${modelNote}`,
         },
       }));
     } catch (err) {
@@ -327,7 +319,7 @@ export function EnginesStage({
         ...prev,
         [ep.id]: {
           status: 'error',
-          message: `${isPreviewMode ? '[模拟预览] ' : ''}探测失败: ${formatBridgeError(err)}`,
+          message: `探测失败: ${formatBridgeError(err)}`,
         },
       }));
     }
@@ -441,14 +433,6 @@ export function EnginesStage({
               ))}
             </div>
             <div className="inline-form">
-              {isPreviewMode && (
-                <span
-                  className="status-chip is-draft"
-                  title="当前运行在浏览器预览模式，端点探测结果仅作界面预演"
-                >
-                  [模拟预览]
-                </span>
-              )}
               <span className="status-chip num">
                 {enabledCount}/{dialogueEndpoints.length} 启用中
                 {coolingCount > 0 ? ` · ${coolingCount} 冷却中` : ''}

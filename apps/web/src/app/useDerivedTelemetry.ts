@@ -5,12 +5,10 @@
 import { useMemo } from 'react';
 import type {
   AttentionItem,
-  CleanupItemViewData,
   ContextBreakdown,
   EmployeeRecord,
   LlmCallTelemetry,
   McnAccount,
-  MediaJobTelemetry,
   PlaybookRun,
   PoolEndpoint,
   QuotaCycleSnapshot,
@@ -35,7 +33,6 @@ import {
   type WorkspaceSummary,
 } from '../lib/bridge.ts';
 import { humanizePoolId, humanizeRoleId } from '../lib/humanize.ts';
-import { summarizeCostAttribution } from '../lib/telemetry-math.ts';
 import {
   EMPTY_HISTORY_MODEL,
   EMPTY_OVERVIEW_MODEL,
@@ -48,17 +45,10 @@ import { useStepBindings } from '../lib/use-playbooks.ts';
 
 export interface UseDerivedTelemetryParams {
   bridge: RuntimeBridgeInfo;
-  llmCalls: LlmCallTelemetry[];
-  mediaJobs: MediaJobTelemetry[];
   endpoints: PoolEndpoint[];
   roleRoutes: RoleRoute[];
   poolStrategies: Record<string, RoutingStrategy>;
   threads: ThreadRecord[];
-  seedOverview: OverviewTelemetryModel;
-  seedQuota: QuotaTelemetryModel;
-  seedHistory: HistoryTelemetryModel;
-  cleanupItems: CleanupItemViewData[];
-  baseCacheBytes: number;
   tauriTelemetry: TelemetryOverview | null;
   quotaCycles: QuotaCycleSnapshot[];
   tauriThreads: ThreadSummary[] | null;
@@ -72,7 +62,6 @@ export interface UseDerivedTelemetryParams {
   employees?: EmployeeRecord[];
   pendingItems: AttentionItem[] | undefined;
   resolvedApprovals: Record<string, string>;
-  runningTaskIds: string[];
   activeVideoProjectId: string;
   videoProjects: VideoProjectEntry[];
   worktree: string;
@@ -81,8 +70,6 @@ export interface UseDerivedTelemetryParams {
   accountsData: McnAccount[] | undefined;
   methodsData: UnifiedMethod[] | undefined;
   activeProjectMethodId?: string | null;
-  cleanedIds: string[];
-  refreshTick: number;
 }
 
 const EMPTY_VIDEO_PROJECT: VideoProjectEntry = {
@@ -199,17 +186,10 @@ function buildTauriQuotaModel(
 
 export function useDerivedTelemetry({
   bridge,
-  llmCalls,
-  mediaJobs,
   endpoints,
   roleRoutes,
   poolStrategies,
   threads,
-  seedOverview,
-  seedQuota,
-  seedHistory,
-  cleanupItems,
-  baseCacheBytes,
   tauriTelemetry,
   quotaCycles,
   tauriThreads,
@@ -223,7 +203,6 @@ export function useDerivedTelemetry({
   employees,
   pendingItems,
   resolvedApprovals,
-  runningTaskIds,
   activeVideoProjectId,
   videoProjects,
   worktree,
@@ -232,13 +211,7 @@ export function useDerivedTelemetry({
   accountsData,
   methodsData,
   activeProjectMethodId,
-  cleanedIds,
-  refreshTick,
 }: UseDerivedTelemetryParams) {
-  const attribution = useMemo(
-    () => summarizeCostAttribution(llmCalls, mediaJobs, 'all'),
-    [llmCalls, mediaJobs, refreshTick],
-  );
   const tauriMetrics = useMemo(
     () => (tauriTelemetry ? deriveTauriCostMetrics(tauriTelemetry) : null),
     [tauriTelemetry],
@@ -248,11 +221,7 @@ export function useDerivedTelemetry({
     [pendingItems],
   );
 
-  // Exact live telemetry cost — zero synthetic offset.
-  const liveCostUsd =
-    bridge.mode === 'tauri'
-      ? (tauriMetrics?.liveCostUsd ?? 0)
-      : attribution.company.total_cost_usd;
+  const liveCostUsd = tauriMetrics?.liveCostUsd ?? 0;
 
   const pendingCount = useMemo(
     () => approvalCards.filter((card) => !resolvedApprovals[card.id]).length,
@@ -271,17 +240,12 @@ export function useDerivedTelemetry({
 
   const parallelCount = useMemo(() => {
     const ids = new Set<string>();
-    const sourceThreads = bridge.mode === 'tauri' ? visibleTauriThreads : visibleThreads;
+    const sourceThreads = visibleTauriThreads;
     for (const thread of sourceThreads) {
       if (thread.status === 'running') ids.add(thread.id);
     }
-    if (bridge.mode !== 'tauri') {
-      for (const taskId of runningTaskIds) {
-        if (taskId) ids.add(taskId);
-      }
-    }
     return ids.size;
-  }, [bridge.mode, visibleTauriThreads, visibleThreads, runningTaskIds]);
+  }, [visibleTauriThreads]);
 
   const activeTauriThread = useMemo(() => {
     if (bridge.mode !== 'tauri' || visibleTauriThreads.length === 0) return null;
@@ -356,7 +320,7 @@ export function useDerivedTelemetry({
 
   const overviewMetrics = useMemo<OverviewTelemetryModel>(() => {
     if (bridge.mode !== 'tauri') {
-      return seedOverview ?? EMPTY_OVERVIEW_MODEL;
+      return EMPTY_OVERVIEW_MODEL;
     }
     const scopedThreadId = activeTauriThread?.id ?? activeThreadId;
     const threadCalls = scopedThreadId ? callsByThread.get(scopedThreadId) ?? [] : [];
@@ -368,7 +332,6 @@ export function useDerivedTelemetry({
     });
   }, [
     bridge.mode,
-    seedOverview,
     tauriTelemetry,
     activeTauriThread,
     activeThreadId,
@@ -378,21 +341,21 @@ export function useDerivedTelemetry({
 
   const quotaMetrics = useMemo<QuotaTelemetryModel>(() => {
     if (bridge.mode !== 'tauri') {
-      return seedQuota ?? EMPTY_QUOTA_MODEL;
+      return EMPTY_QUOTA_MODEL;
     }
     return buildTauriQuotaModel(quotaCycles, endpoints);
-  }, [bridge.mode, seedQuota, quotaCycles, endpoints]);
+  }, [bridge.mode, quotaCycles, endpoints]);
 
   const historyMetrics = useMemo<HistoryTelemetryModel>(() => {
-    if (bridge.mode !== 'tauri') return seedHistory ?? EMPTY_HISTORY_MODEL;
+    if (bridge.mode !== 'tauri') return EMPTY_HISTORY_MODEL;
     return buildTauriHistoryFixture(tauriTelemetry, {
       threads: tauriThreads,
       calls: tauriRuntimeCalls,
     });
-  }, [bridge.mode, seedHistory, tauriTelemetry, tauriThreads, tauriRuntimeCalls]);
+  }, [bridge.mode, tauriTelemetry, tauriThreads, tauriRuntimeCalls]);
 
   const runningTasks = useMemo<RunningTaskSeed[]>(() => {
-    const sourceThreads = bridge.mode === 'tauri' ? visibleTauriThreads : visibleThreads;
+    const sourceThreads = visibleTauriThreads;
     return sourceThreads
       .filter((t) => !t.archived && (t.status === 'running' || t.status === 'blocked'))
       .map((t) => {
@@ -421,7 +384,7 @@ export function useDerivedTelemetry({
               : 'team',
         };
       });
-  }, [bridge.mode, visibleTauriThreads, visibleThreads]);
+  }, [visibleTauriThreads]);
 
   const codeScope = useMemo<ScopeBinding>(
     () => ({ kind: 'workspace', id: codeWorkspaceId, tier_id: 'balanced' }),
@@ -457,15 +420,6 @@ export function useDerivedTelemetry({
     currentRun?.run_override,
   );
   const currentBinding = currentStep && bindings.data?.[currentStep.id];
-
-  const cacheBytes = useMemo(() => {
-    const cleanedSet = new Set(cleanedIds);
-    let freed = 0;
-    for (const item of cleanupItems) {
-      if (cleanedSet.has(item.id)) freed += item.bytesMb;
-    }
-    return Math.max(0, baseCacheBytes - freed);
-  }, [baseCacheBytes, cleanupItems, cleanedIds]);
 
   const poolOptions = useMemo(() => {
     const pools = new Set<string>(Object.keys(poolStrategies));
@@ -504,7 +458,6 @@ export function useDerivedTelemetry({
     currentStep,
     bindings,
     currentBinding,
-    cacheBytes,
     poolOptions,
   };
 }

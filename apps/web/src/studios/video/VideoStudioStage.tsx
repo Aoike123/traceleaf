@@ -87,7 +87,7 @@ export function VideoStudioStage(props: VideoStudioStageProps) {
   const hasWorkspace = Boolean(workspaceContext?.workspace_id || project.workspaceId);
   const port = useMemo(
     () =>
-      createVideoStudioPort(kernelConnected && hasWorkspace, hasWorkspace, {
+      createVideoStudioPort(kernelConnected, hasWorkspace, {
         endpoints: wb?.endpoints,
         roleRoutes: wb?.roleRoutes,
         comboHubs: wb?.comboHubs,

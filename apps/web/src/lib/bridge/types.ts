@@ -68,11 +68,11 @@ declare global {
   }
 }
 
-export type BridgeStatus = 'connecting' | 'connected' | 'preview' | 'error';
+export type BridgeStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 
 export interface RuntimeBridgeInfo {
   kernelConnected: boolean;
-  mode: 'tauri' | 'preview';
+  mode: 'tauri' | 'disconnected';
 }
 
 export type KernelEventName =
@@ -371,26 +371,4 @@ export const EMPTY_TELEMETRY_OVERVIEW: TelemetryOverview = {
   total_cost_usd: 0,
   ambiguous_media_jobs: 0,
   quota_cycles: [],
-};
-
-export const EMPTY_BOOTSTRAP_STATE: BootstrapState = {
-  app_version: '0.1.0',
-  db_path: 'preview',
-  studios: [],
-  workspaces: [],
-  threads: [],
-  attention_pending_count: 0,
-  pool_endpoints: [],
-  role_routes: [],
-  telemetry: EMPTY_TELEMETRY_OVERVIEW,
-  departments: [],
-  employees: [],
-  combo_hubs: [],
-  method_combo_bindings: [],
-  recent_media_jobs: [],
-  studio_descriptors: [],
-  media_driver_descriptors: [],
-  cli_presets: [],
-  llm_protocol_descriptors: [],
-  cli_protocol_descriptors: [],
 };

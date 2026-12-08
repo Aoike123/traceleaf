@@ -1,5 +1,5 @@
 /**
- * Unconnected Video Studio Adapter: honest empty fallback when neither Tauri nor seed is present.
+ * Unconnected Video Studio Adapter: unavailable workspace.
  */
 import type {
   LegacyInventory,
@@ -49,7 +49,7 @@ export class UnconnectedVideoStudioAdapter implements VideoStudioPort {
   }
 
   async saveCanvas(): Promise<{ hash: string; mtime: number }> {
-    throw new Error('未连接到本地视频工作区或种子工程');
+    throw new Error('未连接到本地视频工作区');
   }
 
   async readFile(_ctx: StudioSessionCtx, path: string): Promise<VideoFileReadResult> {

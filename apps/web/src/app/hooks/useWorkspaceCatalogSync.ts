@@ -7,78 +7,20 @@ import {
 } from 'react';
 import type {
   CodeProjectGroup,
-  ComboHubRecord,
-  DepartmentRecord,
   EmployeeRecord,
-  McnAccount,
-  MethodComboBinding,
-  PlaybookRun,
-  PoolEndpoint,
-  RoleRoute,
-  RoleViewData,
-  RoutingStrategy,
   SpaceId,
   StudioId,
-  ThreadNode,
   ThreadRecord,
   VideoProjectEntry,
-  CleanupItemViewData,
-  LiveSessionViewData,
-  LlmCallTelemetry,
-  MediaJobTelemetry,
 } from '../../contracts/os.ts';
-import {
-  listComboHubs,
-  listDepartments,
-  listEmployees,
-  listRecentMediaJobs,
-  type RuntimeBridgeInfo,
-  type ThreadSummary,
-  type WorkspaceSummary,
-} from '../../lib/bridge.ts';
-import { getPreviewKernelState } from '../../lib/bridge/core.ts';
-import {
-  hydrateRelativeTimestamp,
-  loadCodeWorkspacesSeed,
-  loadShellTelemetrySeed,
-  loadVideoWorkspacesSeed,
-  type WorktreeSeedContext,
-} from '../../lib/external-seeds.ts';
+import { type RuntimeBridgeInfo, type ThreadSummary, type WorkspaceSummary } from '../../lib/bridge.ts';
 import { formatTimecode } from '../../lib/telemetry-math.ts';
-import type {
-  HistoryTelemetryModel,
-  OverviewTelemetryModel,
-  QuotaTelemetryModel,
-  ThreadTurnMessage,
-} from '../../lib/telemetry-models.ts';
 import { readVideoCreationDefaults } from '../../studios/video/ports/videoPortShared.ts';
-import { DEFAULT_VIDEO_WORKFLOW } from '../contexts/VideoWorkspaceContext.tsx';
 import type { VideoWorkspaceStableActions } from '../contexts/VideoWorkspaceContext.tsx';
 import { resolveAtomicJumpBinding } from './threadStreamingReducer.ts';
 
 export function isSpaceId(value: string): value is SpaceId {
   return value.trim().length > 0;
-}
-
-export function nodesToTurnMessages(threadId: string, nodes: ThreadNode[]): ThreadTurnMessage[] {
-  return nodes
-    .filter((n) => n.thread_id === threadId)
-    .sort((a, b) => a.turn_seq - b.turn_seq || a.created_at_ms - b.created_at_ms)
-    .map((n) => ({
-      id: n.id,
-      threadId: n.thread_id,
-      nodeId: n.id,
-      role: n.payload.role,
-      text: n.payload.text,
-      workedSteps: n.payload.worked_steps ?? [],
-      focusLabel: n.payload.focus_label,
-      trackLabel: n.payload.track_label,
-      costUsd: n.payload.cost_usd,
-      tokensSummary: n.payload.tokens_summary,
-      streaming: false,
-      status: 'completed',
-      createdAtMs: n.created_at_ms,
-    }));
 }
 
 export interface UseWorkspaceCatalogSyncParams {
@@ -88,35 +30,11 @@ export interface UseWorkspaceCatalogSyncParams {
   tauriWorkspaces: WorkspaceSummary[];
   videoProjects: VideoProjectEntry[];
   codeProjects: CodeProjectGroup[];
-  activeVideoProjectId: string;
   activeThreadIdRef: MutableRefObject<string | null>;
   setActiveThreadId: Dispatch<SetStateAction<string | null>>;
   setActiveWorktreeId: Dispatch<SetStateAction<string | null>>;
-  setThreads: Dispatch<SetStateAction<ThreadRecord[]>>;
-  setThreadNodes: Dispatch<SetStateAction<ThreadNode[]>>;
-  setBranchLeavesByThread: Dispatch<SetStateAction<Record<string, string[]>>>;
-  setMessagesByThread: Dispatch<SetStateAction<Record<string, ThreadTurnMessage[]>>>;
-  setEndpoints: Dispatch<SetStateAction<PoolEndpoint[]>>;
-  setRoleRoutes: Dispatch<SetStateAction<RoleRoute[]>>;
-  setPoolStrategies: Dispatch<SetStateAction<Record<string, RoutingStrategy>>>;
-  setBaseCacheBytes: Dispatch<SetStateAction<number>>;
-  setDepartments: Dispatch<SetStateAction<DepartmentRecord[]>>;
-  setEmployees: Dispatch<SetStateAction<EmployeeRecord[]>>;
-  setComboHubs: Dispatch<SetStateAction<ComboHubRecord[]>>;
-  setMethodComboBindings: Dispatch<SetStateAction<MethodComboBinding[]>>;
-  setRecentMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
-  setRolesCatalog: Dispatch<SetStateAction<RoleViewData[]>>;
-  setCleanupItems: Dispatch<SetStateAction<CleanupItemViewData[]>>;
-  setLiveSessions: Dispatch<SetStateAction<LiveSessionViewData[]>>;
-  setSeedOverview: Dispatch<SetStateAction<OverviewTelemetryModel>>;
-  setSeedQuota: Dispatch<SetStateAction<QuotaTelemetryModel>>;
-  setSeedHistory: Dispatch<SetStateAction<HistoryTelemetryModel>>;
-  setRunningTaskIds: Dispatch<SetStateAction<string[]>>;
-  setLlmCalls: Dispatch<SetStateAction<LlmCallTelemetry[]>>;
-  setMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
   setVideoProjects: Dispatch<SetStateAction<VideoProjectEntry[]>>;
   setCodeProjects: Dispatch<SetStateAction<CodeProjectGroup[]>>;
-  setWorktreeSeedContexts: Dispatch<SetStateAction<Record<string, WorktreeSeedContext>>>;
   setOpsLog: Dispatch<SetStateAction<string[]>>;
   setExpandedProjectIds: Dispatch<SetStateAction<string[]>>;
   selectSpace: (space: SpaceId) => void;
@@ -130,11 +48,8 @@ export interface UseWorkspaceCatalogSyncParams {
     | 'setActiveVideoProjectId'
     | 'setVideoFocusSelection'
     | 'clearPendingInspectorPatch'
-    | 'setVideoWorkflow'
     | 'setInspectorParams'
   >;
-  accountsData?: McnAccount[];
-  codeRuns?: Record<string, PlaybookRun>;
 }
 
 export interface AtomicJumpTarget {
@@ -154,35 +69,11 @@ export function useWorkspaceCatalogSync({
   tauriWorkspaces,
   videoProjects,
   codeProjects,
-  activeVideoProjectId,
   activeThreadIdRef,
   setActiveThreadId,
   setActiveWorktreeId,
-  setThreads,
-  setThreadNodes,
-  setBranchLeavesByThread,
-  setMessagesByThread,
-  setEndpoints,
-  setRoleRoutes,
-  setPoolStrategies,
-  setBaseCacheBytes,
-  setDepartments,
-  setEmployees,
-  setComboHubs,
-  setMethodComboBindings,
-  setRecentMediaJobs,
-  setRolesCatalog,
-  setCleanupItems,
-  setLiveSessions,
-  setSeedOverview,
-  setSeedQuota,
-  setSeedHistory,
-  setRunningTaskIds,
-  setLlmCalls,
-  setMediaJobs,
   setVideoProjects,
   setCodeProjects,
-  setWorktreeSeedContexts,
   setOpsLog,
   setExpandedProjectIds,
   selectSpace,
@@ -197,180 +88,8 @@ export function useWorkspaceCatalogSync({
     setActiveVideoProjectId,
     setVideoFocusSelection,
     clearPendingInspectorPatch,
-    setVideoWorkflow,
     setInspectorParams,
   } = video;
-
-  useEffect(() => {
-    if (bridge.mode === 'tauri') return;
-    let cancelled = false;
-    const now = Date.now();
-
-    void Promise.all([
-      loadShellTelemetrySeed(),
-      loadVideoWorkspacesSeed(),
-      loadCodeWorkspacesSeed(),
-      listDepartments(),
-      listEmployees(),
-      listComboHubs(),
-      listRecentMediaJobs(undefined, 20),
-    ])
-      .then(([shellSeed, videoSeed, codeSeed, depts, emps, hubs, recentJobs]) => {
-        if (cancelled) return;
-        setEndpoints(shellSeed.endpoints);
-        setRoleRoutes(shellSeed.roleRoutes);
-        setPoolStrategies(shellSeed.poolStrategies);
-        setBaseCacheBytes(shellSeed.leftRail.cacheBytes);
-        setDepartments(depts);
-        setEmployees(emps);
-        setComboHubs(hubs);
-        setMethodComboBindings(structuredClone(getPreviewKernelState().methodComboBindings));
-        setRecentMediaJobs(recentJobs);
-        setRolesCatalog(shellSeed.roles);
-        setCleanupItems(shellSeed.cleanup);
-        setLiveSessions(shellSeed.live);
-        setSeedOverview(shellSeed.overview as unknown as OverviewTelemetryModel);
-        setSeedQuota(shellSeed.quota as unknown as QuotaTelemetryModel);
-        setSeedHistory(shellSeed.history as unknown as HistoryTelemetryModel);
-        setRunningTaskIds(
-          shellSeed.threads.filter((th) => !th.archived && th.status === 'running').map((th) => th.id),
-        );
-
-        const hydratedThreads: ThreadRecord[] = shellSeed.threads.map((th) => {
-          const ts = hydrateRelativeTimestamp(now, th.offsetMinutes);
-          return {
-            id: th.id,
-            workspace_id: th.workspace_id,
-            studio_id: th.studio_id,
-            parent_thread_id: th.parent_thread_id,
-            role_id: th.role_id,
-            title: th.title,
-            active_leaf_id: th.active_leaf_id,
-            track: th.track,
-            ext_session_id: th.ext_session_id,
-            isolation_ref: th.isolation_ref,
-            status: th.status,
-            archived: th.archived,
-            created_at_ms: ts,
-            updated_at_ms: ts,
-          };
-        });
-        const hydratedNodes: ThreadNode[] = shellSeed.threadNodes.map((n) => ({
-          id: n.id,
-          thread_id: n.thread_id,
-          parent_node_id: n.parent_node_id,
-          turn_seq: n.turn_seq,
-          kind: n.kind,
-          payload: n.payload,
-          created_at_ms: hydrateRelativeTimestamp(now, n.offsetMinutes),
-        }));
-        const msgMap: Record<string, ThreadTurnMessage[]> = {};
-        const leafMap: Record<string, string[]> = {};
-        for (const th of hydratedThreads) {
-          msgMap[th.id] = nodesToTurnMessages(th.id, hydratedNodes);
-          const thNodes = hydratedNodes.filter((n) => n.thread_id === th.id);
-          const parentSet = new Set(
-            thNodes.map((n) => n.parent_node_id).filter((id): id is string => Boolean(id)),
-          );
-          leafMap[th.id] = thNodes.filter((n) => !parentSet.has(n.id)).map((n) => n.id);
-        }
-        setThreads(hydratedThreads);
-        setThreadNodes(hydratedNodes);
-        setBranchLeavesByThread(leafMap);
-        setMessagesByThread(msgMap);
-        setActiveThreadId(
-          (prev) =>
-            prev ??
-            hydratedThreads.find((th) => th.studio_id === 'code')?.id ??
-            hydratedThreads[0]?.id ??
-            null,
-        );
-
-        setLlmCalls(
-          shellSeed.llmCalls.map((c) => ({
-            ...c,
-            created_at_ms: hydrateRelativeTimestamp(now, c.offsetMinutes),
-          })),
-        );
-        setMediaJobs(
-          shellSeed.mediaJobs.map((j) => {
-            const ts = hydrateRelativeTimestamp(now, j.offsetMinutes);
-            return {
-              ...j,
-              created_at_ms: ts,
-              finished_at_ms: j.status === 'completed' ? ts + (j.duration_ms ?? 0) : null,
-            };
-          }),
-        );
-
-        setVideoProjects(videoSeed.projects);
-        const firstVideo = videoSeed.projects[0];
-        if (firstVideo) {
-          setActiveVideoProjectId((prev) => prev || firstVideo.id);
-          setInspectorParams((prev) => ({
-            ...prev,
-            duration: formatTimecode(firstVideo.durationSec),
-          }));
-          setVideoWorkflow({
-            ...DEFAULT_VIDEO_WORKFLOW,
-            workspace_id: firstVideo.workspaceId ?? 'ws_vid_mv',
-          });
-        }
-
-        setCodeProjects(codeSeed.codeProjects);
-        setWorktreeSeedContexts(codeSeed.worktreeContexts);
-        const firstWt = codeSeed.codeProjects[0]?.worktrees[0]?.id ?? null;
-        if (firstWt) {
-          setActiveWorktreeId((prev) => prev ?? firstWt);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-          setOpsLog((prev) => [
-            ...prev,
-            `${stamp} · 外部种子加载失败: ${err instanceof Error ? err.message : String(err)}`,
-          ]);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    bridge.mode,
-    setActiveThreadId,
-    setActiveVideoProjectId,
-    setActiveWorktreeId,
-    setBaseCacheBytes,
-    setBranchLeavesByThread,
-    setComboHubs,
-    setDepartments,
-    setEmployees,
-    setMethodComboBindings,
-    setRecentMediaJobs,
-    setOpsLog,
-    setCleanupItems,
-    setCodeProjects,
-    setEndpoints,
-    setInspectorParams,
-    setLiveSessions,
-    setLlmCalls,
-    setMediaJobs,
-    setMessagesByThread,
-    setPoolStrategies,
-    setRoleRoutes,
-    setRolesCatalog,
-    setRunningTaskIds,
-    setSeedHistory,
-    setSeedOverview,
-    setSeedQuota,
-    setThreadNodes,
-    setThreads,
-    setVideoProjects,
-    setVideoWorkflow,
-    setWorktreeSeedContexts,
-  ]);
 
   useEffect(() => {
     if (bridge.mode !== 'tauri' || tauriWorkspaces.length === 0) return;
@@ -593,7 +312,6 @@ export function useWorkspaceCatalogSync({
         pulsing: false,
         subtitle: `新建草稿 · ${defaults.aspect} · ${defaults.fps}fps`,
         durationSec: 15,
-        workspaceId: bridge.mode === 'tauri' ? undefined : id,
         shots: [],
       };
       setVideoProjects((prev) => [entry, ...prev]);
@@ -612,7 +330,6 @@ export function useWorkspaceCatalogSync({
     },
     [
       activeThreadIdRef,
-      bridge.mode,
       clearPendingInspectorPatch,
       selectSpace,
       setActiveThreadId,

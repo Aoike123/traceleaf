@@ -1,5 +1,5 @@
 /**
- * Code Studio Port & Adapters (`TauriCodeStudioAdapter` + `ExternalSeedCodeAdapter`).
+ * Code Studio kernel port.
  * Aligns Code Studio with `crates/studio-code` (`studio_call_tool` unified IPC)
  * and `t3code` worktree isolation / diff / single-file revert / PTY shell workflows.
  */
@@ -16,12 +16,22 @@ import type {
   StudioToolCallResult,
 } from '../../../contracts/os.ts';
 import { buildExecutionTrack } from '../../../app/hooks/trackResolution.ts';
-import { createThread, studioCallTool } from '../../../lib/bridge.ts';
-import {
-  loadCodeWorkspacesSeed,
-  type CodeWorkspacesSeed,
-  type WorktreeSeedContext,
-} from '../../../lib/external-seeds.ts';
+import { createThread, studioCallTool, TauriRuntimeRequiredError } from '../../../lib/bridge.ts';
+export interface WorktreeContext {
+  title: string;
+  branch: string;
+  rootPath: string;
+  fileFocus: string;
+  prompt: string;
+  workedSummary: string;
+  workedMeta: string;
+  workedSteps: Array<{ id: string; text: string; tone?: 'ok' }>;
+  pty: {
+    label: string;
+    status: string;
+    lines: string[];
+  };
+}
 
 export interface CodeReadResult {
   path: string;
@@ -40,7 +50,7 @@ export interface CodeRevertResult {
 
 export interface CodeCatalogSnapshot {
   projects: CodeProjectGroup[];
-  contexts: Record<string, WorktreeSeedContext>;
+  contexts: Record<string, WorktreeContext>;
   diffs: CodeDiffFile[];
 }
 
@@ -55,7 +65,7 @@ export interface CodeWorktreeMergeResult {
 }
 
 export interface CodeStudioPort {
-  readonly mode: 'tauri' | 'standalone-seed' | 'unconnected';
+  readonly mode: 'tauri' | 'unconnected';
 
   loadCatalog(): Promise<CodeCatalogSnapshot>;
   prepareWorktree(ctx: StudioSessionCtx): Promise<CodeWorktreeStatus>;
@@ -201,9 +211,6 @@ export class TauriCodeStudioAdapter implements CodeStudioPort {
       'code',
       ctx,
       { name, arguments: args },
-      () => {
-        throw new Error(`Tauri 内核未连接，无法调用代码工具 ${name}`);
-      },
     );
   }
 
@@ -449,197 +456,62 @@ export class TauriCodeStudioAdapter implements CodeStudioPort {
   }
 }
 
-export class ExternalSeedCodeAdapter implements CodeStudioPort {
-  readonly mode = 'standalone-seed' as const;
-  private seedPromise: Promise<CodeWorkspacesSeed> | null = null;
-  private readonly revertedByWorktree = new Map<string, Set<string>>();
-  private readonly preparedWorktrees = new Set<string>();
+export class UnconnectedCodeStudioAdapter implements CodeStudioPort {
+  readonly mode = 'unconnected' as const;
 
-  private loadSeed(): Promise<CodeWorkspacesSeed> {
-    if (!this.seedPromise) {
-      this.seedPromise = loadCodeWorkspacesSeed();
-    }
-    return this.seedPromise;
+  async loadCatalog(): Promise<never> {
+    throw new TauriRuntimeRequiredError('loadCatalog');
   }
 
-  private worktreeKey(ctx: StudioSessionCtx): string {
-    return ctx.thread_id || ctx.workspace_id || 'default';
+  async prepareWorktree(_ctx: StudioSessionCtx): Promise<never> {
+    throw new TauriRuntimeRequiredError('prepareWorktree');
   }
 
-  async loadCatalog(): Promise<CodeCatalogSnapshot> {
-    const seed = await this.loadSeed();
-    return {
-      projects: seed.codeProjects,
-      contexts: seed.worktreeContexts,
-      diffs: seed.diffs,
-    };
+  async getWorktreeStatus(_ctx: StudioSessionCtx): Promise<never> {
+    throw new TauriRuntimeRequiredError('getWorktreeStatus');
   }
 
-  async prepareWorktree(ctx: StudioSessionCtx): Promise<CodeWorktreeStatus> {
-    const key = this.worktreeKey(ctx);
-    this.preparedWorktrees.add(key);
-    return this.getWorktreeStatus(ctx);
+  async listWorktrees(_ctx: StudioSessionCtx): Promise<never> {
+    throw new TauriRuntimeRequiredError('listWorktrees');
   }
 
-  async getWorktreeStatus(ctx: StudioSessionCtx): Promise<CodeWorktreeStatus> {
-    const seed = await this.loadSeed();
-    const key = this.worktreeKey(ctx);
-    const wtCtx = seed.worktreeContexts[key];
-    const reverted = this.revertedByWorktree.get(key);
-    const activeDiffs = seed.diffs.filter(
-      (d) => d.worktree_id === key && !reverted?.has(d.file_path),
-    );
-    return {
-      worktree_id: key,
-      branch: wtCtx?.branch ?? `meridian/${key}`,
-      root_path: wtCtx?.rootPath ?? ctx.root_path,
-      prepared: true,
-      dirty_files: activeDiffs.length,
-    };
+  async mergeCheck(_ctx: StudioSessionCtx, _targetBranch?: string): Promise<never> {
+    throw new TauriRuntimeRequiredError('mergeCheck');
   }
 
-  async listWorktrees(): Promise<CodeWorktreeStatus[]> {
-    const seed = await this.loadSeed();
-    return seed.codeProjects.flatMap((group) =>
-      group.worktrees.map((wt) => ({
-        worktree_id: wt.id,
-        branch: wt.branch ?? `meridian/${wt.id}`,
-        root_path: wt.rootPath ?? group.rootPath ?? '',
-        prepared: true,
-        dirty_files: (wt.additions ?? 0) + (wt.deletions ?? 0) > 0 ? 1 : 0,
-      })),
-    );
+  async mergeWorktree(_ctx: StudioSessionCtx, _targetBranch?: string): Promise<never> {
+    throw new TauriRuntimeRequiredError('mergeWorktree');
   }
 
-  async mergeCheck(ctx: StudioSessionCtx, targetBranch = 'main'): Promise<CodeWorktreeStatus> {
-    const status = await this.getWorktreeStatus(ctx);
-    return {
-      ...status,
-      branch: targetBranch,
-      merge_ready: true,
-      merge_summary: `预检通过：分支 ${status.branch} 可无冲突合入 ${targetBranch}（浏览器演示模式）`,
-      conflicts: [],
-    };
-  }
-
-  async mergeWorktree(
-    ctx: StudioSessionCtx,
-    targetBranch = 'main',
-  ): Promise<CodeWorktreeMergeResult> {
-    const key = this.worktreeKey(ctx);
-    const status = await this.getWorktreeStatus(ctx);
-    const seed = await this.loadSeed();
-    let set = this.revertedByWorktree.get(key);
-    if (!set) {
-      set = new Set<string>();
-      this.revertedByWorktree.set(key, set);
-    }
-    for (const diff of seed.diffs) {
-      if (diff.worktree_id === key) set.add(diff.file_path);
-    }
-    const mergedCommit = `preview_${Date.now().toString(36)}`;
-    return {
-      handle_id: `code:${key}`,
-      source_branch: status.branch,
-      target_branch: targetBranch,
-      merged_commit: mergedCommit,
-      before_commit: 'HEAD',
-      fast_forward: true,
-      summary: `已将 ${status.branch} 模拟合入 ${targetBranch} (${mergedCommit})`,
-    };
-  }
-
-  async releaseWorktree(ctx: StudioSessionCtx): Promise<{ outcome: string }> {
-    const key = this.worktreeKey(ctx);
-    this.preparedWorktrees.delete(key);
-    return { outcome: 'removed' };
+  async releaseWorktree(_ctx: StudioSessionCtx): Promise<never> {
+    throw new TauriRuntimeRequiredError('releaseWorktree');
   }
 
   async getDiff(
-    ctx: StudioSessionCtx,
-    options?: { scope?: 'all' | 'worktree' | 'branch'; path?: string },
-  ): Promise<CodeDiffFile[]> {
-    const seed = await this.loadSeed();
-    const key = this.worktreeKey(ctx);
-    const reverted = this.revertedByWorktree.get(key);
-    return seed.diffs
-      .filter((d) => d.worktree_id === key && (!options?.path || d.file_path === options.path))
-      .map((d) => (reverted?.has(d.file_path) ? { ...d, status: 'reverted' as const } : d));
+    _ctx: StudioSessionCtx,
+    _options?: { scope?: 'all' | 'worktree' | 'branch'; path?: string },
+  ): Promise<never> {
+    throw new TauriRuntimeRequiredError('getDiff');
   }
 
-  async revertFile(ctx: StudioSessionCtx, filePath: string): Promise<CodeRevertResult> {
-    const key = this.worktreeKey(ctx);
-    let set = this.revertedByWorktree.get(key);
-    if (!set) {
-      set = new Set<string>();
-      this.revertedByWorktree.set(key, set);
-    }
-    set.add(filePath);
-    return {
-      path: filePath,
-      outcome: 'restored',
-      trackedInBase: true,
-    };
-  }
-
-  restoreLocalFile(ctx: StudioSessionCtx, filePath: string): void {
-    this.revertedByWorktree.get(this.worktreeKey(ctx))?.delete(filePath);
+  async revertFile(_ctx: StudioSessionCtx, _filePath: string): Promise<never> {
+    throw new TauriRuntimeRequiredError('revertFile');
   }
 
   async readFile(
-    ctx: StudioSessionCtx,
-    filePath: string,
-    range?: { startLine?: number; endLine?: number },
-  ): Promise<CodeReadResult> {
-    const seed = await this.loadSeed();
-    const match = seed.diffs.find(
-      (d) => d.worktree_id === this.worktreeKey(ctx) && d.file_path === filePath,
-    );
-    const content = match
-      ? `// ${filePath} (${match.branch})\n${match.hunk}`
-      : `// 浏览器演示模式：未连接桌面端文件句柄 (${filePath})`;
-    const lines = content.split('\n');
-    const start = Math.max(1, range?.startLine ?? 1);
-    const end = Math.min(lines.length, range?.endLine ?? lines.length);
-    return {
-      path: filePath,
-      content: lines.slice(start - 1, end).join('\n'),
-      total_lines: lines.length,
-      start_line: start,
-      end_line: end,
-      truncated: false,
-    };
+    _ctx: StudioSessionCtx,
+    _filePath: string,
+    _range?: { startLine?: number; endLine?: number; maxBytes?: number },
+  ): Promise<never> {
+    throw new TauriRuntimeRequiredError('readFile');
   }
 
-  async runShell(ctx: StudioSessionCtx, command: string): Promise<CodeShellResult> {
-    const started = performance.now();
-    const trimmed = command.trim();
-    const status = await this.getWorktreeStatus(ctx);
-    let stdout = '';
-    let stderr = '';
-    let exitCode = 0;
-
-    if (trimmed === 'git status' || trimmed === 'git status --short') {
-      stdout =
-        status.dirty_files > 0
-          ? `[模拟预览] On branch ${status.branch}\n${status.dirty_files} modified file(s) in isolated worktree`
-          : `[模拟预览] On branch ${status.branch}\nnothing to commit, working tree clean`;
-    } else if (trimmed === 'pwd') {
-      stdout = `[模拟预览] ${status.root_path || ctx.root_path}`;
-    } else if (trimmed.startsWith('echo ')) {
-      stdout = `[模拟预览] ${trimmed.slice(5)}`;
-    } else {
-      exitCode = 127;
-      stderr = `[模拟预览] 浏览器预览模式未连接桌面内核终端，暂不支持执行命令: ${trimmed}（仅模拟 git status / pwd / echo）`;
-    }
-    return {
-      command: trimmed,
-      exit_code: exitCode,
-      stdout,
-      stderr,
-      pty_allocated: false,
-      duration_ms: Math.max(12, Math.round(performance.now() - started + 18)),
-    };
+  async runShell(
+    _ctx: StudioSessionCtx,
+    _command: string,
+    _options?: { cwd?: string; timeoutSecs?: number },
+  ): Promise<never> {
+    throw new TauriRuntimeRequiredError('runShell');
   }
 }
 
@@ -649,5 +521,5 @@ export function createCodeStudioPort(
 ): CodeStudioPort {
   return kernelConnected
     ? new TauriCodeStudioAdapter(options)
-    : new ExternalSeedCodeAdapter();
+    : new UnconnectedCodeStudioAdapter();
 }

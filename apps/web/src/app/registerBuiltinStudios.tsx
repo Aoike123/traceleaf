@@ -40,7 +40,6 @@ function BuiltinCodeStudioStageHost() {
       codePort={session.codePort}
       sessionCtx={session.codeSessionCtx}
       activeThread={derived.activeCodeThread}
-      seedContext={ops.worktreeSeedContexts[session.worktree] ?? null}
       scope={derived.codeScope}
       methods={ops.methodsData}
       catalogError={ops.catalogError}

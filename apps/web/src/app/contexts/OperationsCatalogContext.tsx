@@ -1,7 +1,7 @@
 /**
  * Operations & Catalog Context: governance bridge queries (methods, accounts, profiles,
  * CLI presets, attention inbox), pool endpoints, role routes, pool strategies,
- * workspace project catalogs, seed telemetry baselines, and operator activity logs.
+ * workspace project catalogs, and operator activity logs.
  */
 import {
   createContext,
@@ -15,7 +15,6 @@ import {
 } from 'react';
 import type {
   AttentionItem,
-  CleanupItemViewData,
   CliDriverPreset,
   CliProtocolDescriptor,
   CodeProjectGroup,
@@ -23,8 +22,6 @@ import type {
   DepartmentRecord,
   DriverDescriptor,
   EmployeeRecord,
-  LiveSessionViewData,
-  LlmCallTelemetry,
   LlmProtocolDescriptor,
   McnAccount,
   MediaJobTelemetry,
@@ -34,7 +31,6 @@ import type {
   QuotaCycleSnapshot,
   RoleProfile,
   RoleRoute,
-  RoleViewData,
   RoutingStrategy,
   StudioDescriptor,
   UnifiedMethod,
@@ -53,15 +49,6 @@ import {
   type RuntimeBridgeInfo,
   type WorkspaceSummary,
 } from '../../lib/bridge.ts';
-import type { WorktreeSeedContext } from '../../lib/external-seeds.ts';
-import {
-  EMPTY_HISTORY_MODEL,
-  EMPTY_OVERVIEW_MODEL,
-  EMPTY_QUOTA_MODEL,
-  type HistoryTelemetryModel,
-  type OverviewTelemetryModel,
-  type QuotaTelemetryModel,
-} from '../../lib/telemetry-models.ts';
 import { useBridgeQuery } from '../../lib/use-playbooks.ts';
 
 export interface OperationsCatalogContextValue {
@@ -117,26 +104,6 @@ export interface OperationsCatalogContextValue {
   projectMethodBindings: Record<string, string | null>;
   setProjectMethodBindings: Dispatch<SetStateAction<Record<string, string | null>>>;
 
-  rolesCatalog: RoleViewData[];
-  setRolesCatalog: Dispatch<SetStateAction<RoleViewData[]>>;
-  cleanupItems: CleanupItemViewData[];
-  setCleanupItems: Dispatch<SetStateAction<CleanupItemViewData[]>>;
-  baseCacheBytes: number;
-  setBaseCacheBytes: Dispatch<SetStateAction<number>>;
-  liveSessions: LiveSessionViewData[];
-  setLiveSessions: Dispatch<SetStateAction<LiveSessionViewData[]>>;
-  seedOverview: OverviewTelemetryModel;
-  setSeedOverview: Dispatch<SetStateAction<OverviewTelemetryModel>>;
-  seedQuota: QuotaTelemetryModel;
-  setSeedQuota: Dispatch<SetStateAction<QuotaTelemetryModel>>;
-  seedHistory: HistoryTelemetryModel;
-  setSeedHistory: Dispatch<SetStateAction<HistoryTelemetryModel>>;
-  worktreeSeedContexts: Record<string, WorktreeSeedContext>;
-  setWorktreeSeedContexts: Dispatch<SetStateAction<Record<string, WorktreeSeedContext>>>;
-  llmCalls: LlmCallTelemetry[];
-  setLlmCalls: Dispatch<SetStateAction<LlmCallTelemetry[]>>;
-  mediaJobs: MediaJobTelemetry[];
-  setMediaJobs: Dispatch<SetStateAction<MediaJobTelemetry[]>>;
 
   videoProjects: VideoProjectEntry[];
   setVideoProjects: Dispatch<SetStateAction<VideoProjectEntry[]>>;
@@ -196,18 +163,6 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
   const [recentMediaJobs, setRecentMediaJobs] = useState<MediaJobTelemetry[]>([]);
   const [projectMethodBindings, setProjectMethodBindings] = useState<Record<string, string | null>>({});
 
-  const [rolesCatalog, setRolesCatalog] = useState<RoleViewData[]>([]);
-  const [cleanupItems, setCleanupItems] = useState<CleanupItemViewData[]>([]);
-  const [baseCacheBytes, setBaseCacheBytes] = useState<number>(0);
-  const [liveSessions, setLiveSessions] = useState<LiveSessionViewData[]>([]);
-  const [seedOverview, setSeedOverview] = useState<OverviewTelemetryModel>(EMPTY_OVERVIEW_MODEL);
-  const [seedQuota, setSeedQuota] = useState<QuotaTelemetryModel>(EMPTY_QUOTA_MODEL);
-  const [seedHistory, setSeedHistory] = useState<HistoryTelemetryModel>(EMPTY_HISTORY_MODEL);
-  const [worktreeSeedContexts, setWorktreeSeedContexts] = useState<
-    Record<string, WorktreeSeedContext>
-  >({});
-  const [llmCalls, setLlmCalls] = useState<LlmCallTelemetry[]>([]);
-  const [mediaJobs, setMediaJobs] = useState<MediaJobTelemetry[]>([]);
 
   const [videoProjects, setVideoProjects] = useState<VideoProjectEntry[]>([]);
   const [codeProjects, setCodeProjects] = useState<CodeProjectGroup[]>([]);
@@ -276,26 +231,6 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       setRecentMediaJobs,
       projectMethodBindings,
       setProjectMethodBindings,
-      rolesCatalog,
-      setRolesCatalog,
-      cleanupItems,
-      setCleanupItems,
-      baseCacheBytes,
-      setBaseCacheBytes,
-      liveSessions,
-      setLiveSessions,
-      seedOverview,
-      setSeedOverview,
-      seedQuota,
-      setSeedQuota,
-      seedHistory,
-      setSeedHistory,
-      worktreeSeedContexts,
-      setWorktreeSeedContexts,
-      llmCalls,
-      setLlmCalls,
-      mediaJobs,
-      setMediaJobs,
       videoProjects,
       setVideoProjects,
       codeProjects,
@@ -341,16 +276,6 @@ export function OperationsCatalogProvider({ children }: { children: ReactNode })
       methodComboBindings,
       recentMediaJobs,
       projectMethodBindings,
-      rolesCatalog,
-      cleanupItems,
-      baseCacheBytes,
-      liveSessions,
-      seedOverview,
-      seedQuota,
-      seedHistory,
-      worktreeSeedContexts,
-      llmCalls,
-      mediaJobs,
       videoProjects,
       codeProjects,
       tauriWorkspaces,

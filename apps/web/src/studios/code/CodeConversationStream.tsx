@@ -1,5 +1,4 @@
 import { Fragment, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import type { WorktreeSeedContext } from '../../lib/external-seeds.ts';
 import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
 import { ChevronIcon } from '../../shell/Icons.tsx';
 
@@ -48,7 +47,6 @@ export function sliceWorkedTail<T>(
 export interface CodeConversationStreamProps {
   worktree: string;
   messages: ThreadTurnMessage[];
-  seedContext?: WorktreeSeedContext | null;
   browserCard: ReactNode;
   browserNotice: ReactNode;
   onForkThread?: (fromNodeId: string, title?: string) => Promise<void>;
@@ -57,12 +55,10 @@ export interface CodeConversationStreamProps {
 export function CodeConversationStream({
   worktree,
   messages,
-  seedContext,
   browserCard,
   browserNotice,
   onForkThread,
 }: CodeConversationStreamProps) {
-  const [workedOpen, setWorkedOpen] = useState(true);
   const [openByMsg, setOpenByMsg] = useState<Record<string, boolean>>({});
   const [tailChunksByMsg, setTailChunksByMsg] = useState<Record<string, number>>({});
   const scrollAnchorRef = useRef<{
@@ -101,36 +97,8 @@ export function CodeConversationStream({
 
   return (
     <>
-      {messages.length === 0 && seedContext && (
-        <div className="stream-prompt-bubble">{seedContext.prompt}</div>
-      )}
       {!latestUserMessage && browserCard}
       {browserNotice}
-      {messages.length === 0 && seedContext && (
-        <details className="worked-block" open={workedOpen}>
-          <summary
-            className="worked-sum"
-            onClick={(e) => {
-              e.preventDefault();
-              setWorkedOpen((v) => !v);
-            }}
-            style={{ width: '100%' }}
-          >
-            <ChevronIcon className="chev" size={12} />
-            <span>{seedContext.workedSummary}</span>
-            <span className="dim num" style={{ marginLeft: 'auto' }}>
-              {seedContext.workedMeta}
-            </span>
-          </summary>
-          <div className="worked-body">
-            {seedContext.workedSteps.map((s) => (
-              <div key={s.id} style={s.tone === 'ok' ? { color: 'var(--ok)' } : undefined}>
-                {s.text}
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
 
       {messages.map((m) => {
         if (m.role === 'user') {

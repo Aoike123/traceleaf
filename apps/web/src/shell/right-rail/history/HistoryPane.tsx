@@ -4,7 +4,6 @@
  * and billing-ledger-preserving session cleanup subview.
  */
 import { useEffect, useState } from 'react';
-import type { CleanupItemViewData } from '../../../contracts/os.ts';
 import type { TauriHistoryFixture } from '../../../lib/bridge.ts';
 import type {
   HistoryPeriodId,
@@ -18,10 +17,8 @@ import { HistoryStatsSummary } from './HistoryStatsSummary.tsx';
 export interface HistoryPaneProps {
   data: HistoryTelemetryModel | TauriHistoryFixture;
   isTauriMode?: boolean;
-  cleanupItems?: CleanupItemViewData[];
   cleanedIds?: string[];
   onClean?: (threadIds: string[]) => void;
-  onCleanAll?: () => void;
 }
 
 type HistorySubview = HistoryViewId | 'cleanup';
@@ -56,10 +53,8 @@ function readStoredPeriod(): HistoryPeriodId {
 export function HistoryPane({
   data,
   isTauriMode,
-  cleanupItems,
   cleanedIds,
   onClean,
-  onCleanAll,
 }: HistoryPaneProps) {
   const [view, setView] = useState<HistorySubview>(readStoredView);
   const [period, setPeriod] = useState<HistoryPeriodId>(readStoredPeriod);
@@ -110,10 +105,8 @@ export function HistoryPane({
 
       {view === 'cleanup' ? (
         <HistoryCleanupSubview
-          cleanupItems={cleanupItems}
           cleanedIds={cleanedIds}
           onClean={onClean}
-          onCleanAll={onCleanAll}
         />
       ) : (
         <>

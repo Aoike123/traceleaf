@@ -3,81 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import React from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
-import { createThreadMessagesStore } from '../src/app/contexts/threadMessagesStore.ts';
 import { mergeMethodComboBindings } from '../src/app/hooks/useApprovalAndPoolActions.ts';
-import {
-  approveVideoPhaseGateAction,
-  buildCodeSessionCtx,
-  buildPreThreadQueueKey,
-  dispatchStudioTurnAction,
-  enqueueThreadQueueItem,
-  findMatchingPhaseGateAttention,
-  migrateThreadQueueScope,
-  resolveAtomicJumpBinding,
-  resolveCodeWorkspaceId,
-  validateCanonicalDispatchTarget,
-  type TurnQueueMap,
-} from '../src/app/hooks/threadStreamingReducer.ts';
-import {
-  rankMethodComboBindings,
-  resolveConfigCascade,
-} from '../src/app/hooks/trackResolution.ts';
+import { rankMethodComboBindings } from '../src/app/hooks/trackResolution.ts';
 import { LEFT_PLUGIN_STACK } from '../src/app/spaces.ts';
-import {
-  registerStudioDescriptor,
-  getStudioDescriptor,
-} from '../src/app/studioDescriptorRegistry.ts';
-import type {
-  AttentionItem,
-  CodeProjectGroup,
-  ComboHubRecord,
-  EmployeeRecord,
-  MethodComboBinding,
-  PoolEndpoint,
-  ThreadRecord,
-  VideoProjectEntry,
-  WorkflowRecord,
-} from '../src/contracts/os.ts';
+import type { EmployeeRecord, MethodComboBinding, PoolEndpoint } from '../src/contracts/os.ts';
 import type { CompositionDocument, VideoCanvasDocument } from '../src/contracts/video-studio.ts';
-import {
-  KernelCommandError,
-  resetPreviewSimulation,
-  switchTrack,
-} from '../src/lib/bridge/core.ts';
-import { switchThreadComboHub } from '../src/lib/bridge/org.ts';
-import { upsertUnifiedMethod } from '../src/lib/bridge/platform.ts';
-import { listUnifiedMethods } from '../src/lib/bridge/playbooks.ts';
-import { EMPTY_BOOTSTRAP_STATE } from '../src/lib/bridge/types.ts';
 import { TRANSLATIONS } from '../src/lib/i18n.ts';
 import { buildComposerDraftKey, resolveRetryDispatch } from '../src/shell/composerMeta.ts';
 import {
   deduplicateWorkspaceActivity,
   resolveNextAttentionFocusId,
 } from '../src/shell/shellTelemetryHelpers.ts';
-import {
-  buildCliProtocolOptions,
-  buildLlmProtocolOptions,
-} from '../src/stages/engines/cliPresets.ts';
-import { buildMethodRoleOverrideFields } from '../src/stages/workshop/methodFields.ts';
-import { assertCodeSessionCtxSafe } from '../src/studios/code/useCodeWorktreeState.ts';
-import {
-  buildWorkspaceCompHistoryKey,
-  getCompositionHistoryCounts,
-  pushCompositionHistory,
-  redoCompositionHistory,
-  undoCompositionHistory,
-  type CompositionHistoryMap,
-} from '../src/studios/video/director/timelineHistory.ts';
-import { reloadSingleConflictedSlot } from '../src/studios/video/state/useVideoWorkspace.ts';
-import {
-  compositionSaveSlot,
-  extractSaveConflictMeta,
-  flushSave,
-  getWorkspaceSaves,
-  queueSlotPendingWrite,
-} from '../src/studios/video/state/workspaceSaveQueue.ts';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(TESTS_DIR, '..', 'src');

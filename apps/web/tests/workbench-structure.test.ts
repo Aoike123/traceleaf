@@ -1,3 +1,4 @@
+import { mockKernel } from './mock-kernel.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,25 +12,7 @@ import {
   STUDIO_NAV_SPACES,
   UTILITY_NAV_SPACES,
 } from '../src/app/spaces.ts';
-import {
-  mergeScopedTelemetryOverview,
-  reconcileTurnAckMessages,
-  reconcileTurnMessage,
-  toThreadRecord,
-} from '../src/app/useTauriKernelSync.ts';
-import {
-  resolveCodeWorkspaceId,
-  selectScopedThread,
-  upsertRoleRoute,
-} from '../src/app/useWorkbenchActions.ts';
-import type { SpaceId, StudioSessionCtx } from '../src/contracts/os.ts';
-import type { VideoNodeKind, VoiceDocument } from '../src/contracts/video-studio.ts';
-import {
-  loadCodeWorkspacesSeed,
-  loadShellTelemetrySeed,
-  loadVideoProjectSeed,
-  loadVideoWorkspacesSeed,
-} from '../src/lib/external-seeds.ts';
+import type { SpaceId } from '../src/contracts/os.ts';
 import {
   humanizeEffort,
   humanizeNodeKind,
@@ -40,31 +23,6 @@ import {
 } from '../src/lib/humanize.ts';
 import { t, TRANSLATIONS, type TranslationKey } from '../src/lib/i18n.ts';
 import * as bridgeExports from '../src/lib/bridge.ts';
-import {
-  cancelTurn,
-  formatBridgeError,
-  KernelCommandError,
-  listThreadNodes,
-  registerWorkspace,
-  steerTurn,
-  switchBranch,
-} from '../src/lib/bridge.ts';
-import {
-  cancelStudioTurn,
-  fetchThreadHistory,
-  historyViewToTurnMessages,
-  registerStudioWorkspace,
-  steerStudioTurn,
-  switchThreadBranch,
-} from '../src/lib/thread-actions.ts';
-import {
-  ExternalSeedCodeAdapter,
-  TauriCodeStudioAdapter,
-} from '../src/studios/code/ports/codeStudioPort.ts';
-import {
-  ExternalSeedVideoAdapter,
-  TauriVideoStudioAdapter,
-} from '../src/studios/video/ports/videoStudioPort.ts';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(TESTS_DIR, '..');
@@ -81,84 +39,6 @@ function walkFiles(dir: string, predicate?: (fullPath: string) => boolean): stri
     }
   }
   return results;
-}
-
-function withMockTauriInternals<T>(
-  internals: NonNullable<Window['__TAURI_INTERNALS__']>,
-  fn: () => Promise<T> | T,
-): Promise<T> | T {
-  const globalObj = globalThis as unknown as { window?: Window };
-  const hadWindow = Object.prototype.hasOwnProperty.call(globalObj, 'window');
-  const prevWindow = globalObj.window;
-  globalObj.window = { __TAURI_INTERNALS__: internals } as Window;
-
-  const restore = () => {
-    if (hadWindow) {
-      globalObj.window = prevWindow;
-    } else {
-      delete globalObj.window;
-    }
-  };
-
-  try {
-    const result = fn();
-    if (result && typeof (result as Promise<T>).then === 'function') {
-      return (result as Promise<T>).finally(restore);
-    }
-    restore();
-    return result;
-  } catch (err) {
-    restore();
-    throw err;
-  }
-}
-
-function assertStrictVoiceDocSchema(doc: VoiceDocument): void {
-  const allowedTopKeys = new Set(['version', 'title', 'voice', 'sentences', 'audio', 'updatedAt']);
-  for (const key of Object.keys(doc)) {
-    assert.ok(allowedTopKeys.has(key), `unexpected top-level voice key: ${key}`);
-  }
-  assert.equal(doc.version, 1);
-  assert.equal(typeof doc.title, 'string');
-  assert.ok(doc.voice === null || /^m_[0-9a-f]{32}$/.test(doc.voice), 'invalid voice timbre id');
-  assert.ok(!Number.isNaN(Date.parse(doc.updatedAt)), 'updatedAt must be valid ISO date');
-  assert.ok(Array.isArray(doc.sentences) && doc.sentences.length > 0);
-
-  const allowedSentenceKeys = new Set([
-    'id',
-    'text',
-    'voice',
-    'gapAfter',
-    'state',
-    'error',
-    'audio',
-    'recognized',
-    'diff',
-    'words',
-  ]);
-  const allowedAudioKeys = new Set(['file', 'duration', 'sha256', 'sampleRate']);
-
-  for (const sentence of doc.sentences) {
-    for (const key of Object.keys(sentence)) {
-      assert.ok(allowedSentenceKeys.has(key), `unexpected sentence key: ${key}`);
-    }
-    assert.ok(typeof sentence.id === 'string' && sentence.id.length > 0);
-    assert.equal(typeof sentence.text, 'string');
-    assert.ok(['empty', 'ready', 'stale', 'failed'].includes(sentence.state));
-    if (sentence.voice !== undefined) {
-      assert.match(sentence.voice, /^m_[0-9a-f]{32}$/);
-    }
-    if (sentence.gapAfter !== undefined) {
-      assert.ok(sentence.gapAfter >= 0 && sentence.gapAfter <= 60);
-    }
-    if (sentence.audio) {
-      for (const aKey of Object.keys(sentence.audio)) {
-        assert.ok(allowedAudioKeys.has(aKey), `unexpected audio key: ${aKey}`);
-      }
-      assert.match(sentence.audio.sha256, /^[0-9a-f]{64}$/);
-      assert.ok(sentence.audio.duration > 0);
-    }
-  }
 }
 
 test('SPACE_REGISTRY and LEFT_PLUGIN_STACK cover studios, plugins, and complete metadata without legacy ceo', () => {
@@ -217,6 +97,9 @@ test('humanize helpers translate internal identifiers into plain Chinese labels'
 
 test('repo hygiene: deleted vendored/shim files, zero symlinks, zero forbidden tokens/imports, and explicit relative extensions', () => {
   const deletedTargets = [
+    ...['lib/workspace-fixtures.ts', 'lib/workspace-fixtures', 'lib/preview-data.ts', 'lib/preview-data',
+      'lib/seeds', 'lib/external-seeds.ts', 'studios/video/ports/previewVideoPort.ts']
+      .map((target) => path.join(SRC_ROOT, target)),
     path.join(SRC_ROOT, 'studios', 'video-workbench'),
     path.join(SRC_ROOT, 'studios', 'video', 'meridian-vw-transport.ts'),
     path.join(SRC_ROOT, 'studios', 'video', 'meridian-chat-source.ts'),
@@ -258,6 +141,10 @@ test('repo hygiene: deleted vendored/shim files, zero symlinks, zero forbidden t
     const rel = path.relative(SRC_ROOT, file).replace(/\\/g, '/');
     const content = fs.readFileSync(file, 'utf8');
 
+    const removedStack = /preview-data|workspace-fixtures|external-seeds|previewVideoPort|ExternalSeedCodeAdapter|ExternalSeedVideoAdapter|getPreviewSession|getPreviewKernelState|configurePreviewSimulation|resetPreviewSimulation|lib[\\/]seeds[\\/]/i;
+    assert.doesNotMatch(rel, removedStack);
+    assert.doesNotMatch(content, removedStack, rel);
+
     assert.equal(content.includes('@deepseek-ai/'), false, `${rel} must not reference @deepseek-ai/`);
     assert.equal(content.includes('/vw-api/'), false, `${rel} must not reference /vw-api/`);
     assert.equal(content.includes(lightDarkToken), false, `${rel} must not use ${lightDarkToken}`);
@@ -293,22 +180,6 @@ test('repo hygiene: deleted vendored/shim files, zero symlinks, zero forbidden t
     'lib/bridge/index.ts must not export invokeKernel',
   );
 
-  // Zero runtime imports of preview-data or workspace-fixtures in runtime UI folders
-  const runtimeDirs = ['app', 'shell', 'stages', 'studios'];
-  const fixtureImportRe = /\bfrom\s+['"][^'"]*(?:preview-data|workspace-fixtures)[^'"]*['"]|import\(\s*['"][^'"]*(?:preview-data|workspace-fixtures)[^'"]*['"]\s*\)/;
-  for (const dirName of runtimeDirs) {
-    const dirFiles = walkFiles(path.join(SRC_ROOT, dirName), (f) => /\.(ts|tsx)$/.test(f));
-    for (const file of dirFiles) {
-      const rel = path.relative(SRC_ROOT, file).replace(/\\/g, '/');
-      const content = fs.readFileSync(file, 'utf8');
-      assert.equal(
-        fixtureImportRe.test(content),
-        false,
-        `runtime file ${rel} must not import preview-data or workspace-fixtures`,
-      );
-    }
-  }
-
   // Explicit .ts/.tsx/.css/.json extensions on all relative imports in apps/web/src/
   const tsFiles = walkFiles(SRC_ROOT, (f) => /\.(ts|tsx)$/.test(f));
   const staticImportRe = /(?:import|export)\s+(?:type\s+)?(?:[^'";]*?\s+from\s+)?['"](\.\.?\/[^'"]+)['"]/g;
@@ -328,7 +199,7 @@ test('repo hygiene: deleted vendored/shim files, zero symlinks, zero forbidden t
   }
 });
 
-test('extensible StudioDescriptorRegistry: 3rd studio (research) registers dynamically, preserves method scope, and excludes legacy ceo inbox threads', async () => {
+test('extensible StudioDescriptorRegistry: 3rd studio (research) registers dynamically, preserves method scope, and excludes legacy ceo inbox threads', async (t) => {
   const {
     getStudioDescriptor,
     listStudioDescriptors,
@@ -338,6 +209,11 @@ test('extensible StudioDescriptorRegistry: 3rd studio (research) registers dynam
   const { buildScopeOptions, scopeLabel } = await import('../src/stages/workshop/methodFields.ts');
   const { collectAmbiguousMediaAlerts } = await import('../src/studios/video/components/ambiguousAlerts.ts');
 
+  mockKernel(t, (command, args) => {
+    if (command === 'upsert_department') return { id: 'dept', ...args.request as object };
+    if (command === 'upsert_employee') return { id: 'emp', ...args.request as object };
+    assert.ok(command === 'delete_employee' || command === 'delete_department');
+  });
   const unregister = registerStudioDescriptor({
     id: 'research',
     labelZh: '深度调研室',

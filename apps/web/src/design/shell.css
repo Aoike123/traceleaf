@@ -1870,3 +1870,19 @@ details[open] > summary .chev {
     font-size: 11px;
   }
 }
+
+.tauri-disconnected-screen {
+  display: grid;
+  min-height: 100dvh;
+  box-sizing: border-box;
+  place-items: center;
+  padding: 1.5rem;
+  text-align: center;
+  background: var(--surface-monitor);
+  color: var(--fg);
+}
+
+.tauri-disconnected-screen h1 {
+  font-size: 1.25rem;
+  font-weight: 500;
+}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { RoleProfile, RoleRoute, RoleViewData, StudioId } from '../../contracts/os.ts';
+import type { RoleProfile, RoleRoute, StudioId } from '../../contracts/os.ts';
 import { detectBridgeMode, formatBridgeError, listRoleRoutes } from '../../lib/bridge.ts';
 import { humanizePoolId, humanizeRoleId, humanizeTier } from '../../lib/humanize.ts';
 import { DarkroomSelect } from '../../shell/DarkroomSelect.tsx';
@@ -8,7 +8,6 @@ import { ArrowDownIcon, ArrowUpIcon, CloseIcon } from '../../shell/Icons.tsx';
 interface RoutingProps {
   profiles: RoleProfile[];
   routes: RoleRoute[];
-  roles: RoleViewData[];
   poolOptions: string[];
   onChangeRoute: (
     roleId: string,
@@ -59,7 +58,6 @@ function humanizeStudioLabel(studioId: StudioId): string {
 export function RoleRoutingPanel({
   profiles,
   routes,
-  roles,
   poolOptions,
   onChangeRoute,
   onChange,
@@ -92,7 +90,6 @@ export function RoleRoutingPanel({
 
   const committedRoutes = savedRoutes ?? routes;
   const { rows, rowByKey, rowsByRole, duplicateRoles } = useMemo(() => {
-    const titleByRole = new Map(roles.map(({ roleId, title }) => [roleId, title]));
     const collected = new Map<string, RouteRow>();
     const byRole = new Map<string, RouteRow[]>();
     const pushRow = (studioId: StudioId, roleId: string, committed?: RoleRoute) => {
@@ -106,7 +103,7 @@ export function RoleRoutingPanel({
         key,
         roleId,
         studioId,
-        title: titleByRole.get(roleId) ?? humanizeRoleId(roleId),
+        title: humanizeRoleId(roleId),
         committed,
       };
       collected.set(key, row);
@@ -116,9 +113,6 @@ export function RoleRoutingPanel({
     };
 
     for (const route of committedRoutes) pushRow(route.studio_id, route.role_id, route);
-    for (const { roleId } of roles) {
-      if (!byRole.has(roleId)) pushRow(inferStudioForRole(roleId), roleId);
-    }
     for (const profile of profiles) {
       for (const binding of profile.bindings) {
         if (!byRole.has(binding.role_id)) pushRow(inferStudioForRole(binding.role_id), binding.role_id);
@@ -136,7 +130,7 @@ export function RoleRoutingPanel({
       rowsByRole: byRole,
       duplicateRoles: multiStudioRoles,
     };
-  }, [committedRoutes, profiles, roles]);
+  }, [committedRoutes, profiles]);
 
   const tierBindings = new Map(
     profiles.find((profile) => profile.id === tier)?.bindings.map((binding) => [binding.role_id, binding]),

@@ -1,58 +1,16 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import type { AttentionItem, CliDriverPreset, LlmCallTelemetry } from '../src/contracts/os.ts';
 import {
-  browserCaptureToThread,
-  browserNavigate,
-  buildTauriHistoryFixture,
-  buildTauriOverviewFixture,
-  convertFileSrc,
   createThread,
-  deleteComboHub,
-  deleteDepartment,
-  deleteEmployee,
   deletePoolEndpoint,
-  deriveTauriCostMetrics,
-  detectBridgeMode,
   fetchBootstrapState,
-  forkThread,
-  getTelemetryOverview,
-  KernelCommandError,
-  linkMethodComboHub,
   listAccounts,
-  listCliDriverPresets,
-  listComboHubs,
-  listDepartments,
-  listEmployees,
-  listPoolStrategies,
   listRecentMediaJobs,
   mapAttentionToApprovalCards,
   probePoolEndpoint,
-  resolveAttentionItem,
-  sendTurn,
-  setEmployeeMethodHub,
-  setPoolStrategy,
-  setRoleRoute,
-  studioCallTool,
-  subscribeKernelEvent,
   switchThreadComboHub,
   switchTrack,
-  togglePoolEndpoint,
-  upsertComboHub,
-  upsertDepartment,
-  upsertEmployee,
-  upsertPoolEndpoint,
   upsertUnifiedMethod,
-  listRenderJobs,
-  enqueueRender,
-  cancelQueuedRender,
-  type BootstrapState,
-  type KernelEventName,
-  type TelemetryOverview,
-  type UpsertPoolEndpointRequest,
 } from '../src/lib/bridge.ts';
 
 function withMockTauriInternals(
@@ -85,102 +43,7 @@ function withMockTauriInternals(
   }
 }
 
-test('Commands #54-#69: preview fallbacks & Tauri IPC forwarding for Adaptive track, probes, org & ComboHubs', async () => {
-  // Preview mode checks
-  const depts = await listDepartments();
-  assert.ok(depts.length >= 2);
-  assert.equal(depts.some((d) => d.id === 'ceo'), false);
-
-  const createdDept = await upsertDepartment({ name: '测试部门', description: 'QA' });
-  assert.equal(createdDept.name, '测试部门');
-
-  const createdEmp = await upsertEmployee({
-    department_id: createdDept.id,
-    name: '测试专员',
-    role_id: 'custom_qa',
-    view_kind: 'code',
-  });
-  assert.equal(createdEmp.department_id, createdDept.id);
-  const deptEmployees = await listEmployees(createdDept.id);
-  assert.equal(deptEmployees.some((e) => e.id === createdEmp.id), true);
-
-  const customHub = await upsertComboHub({
-    name: '自定义组合',
-    primary_track: {
-      track: 'adaptive',
-      pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
-      model: 'gpt-6.2-astra',
-      reasoning_effort: 'high',
-    },
-  });
-  const linked = await linkMethodComboHub('code-crud-feature-v1', customHub.id, {
-    isRecommended: true,
-    sortOrder: 2,
-  });
-  assert.ok(linked.some((b) => b.combo_hub_id === customHub.id));
-
-  const updatedEmp = await setEmployeeMethodHub(
-    createdEmp.id,
-    'code-crud-feature-v1',
-    customHub.id,
-  );
-  assert.equal(updatedEmp.combo_hub_id, customHub.id);
-
-  // Built-in ComboHub deletion must reject
-  const allHubs = await listComboHubs();
-  const builtinHub = allHubs.find((h) => h.is_builtin);
-  assert.ok(builtinHub);
-  await assert.rejects(() => deleteComboHub(builtinHub.id), /不可删除/);
-
-  const switchedHubThread = await switchThreadComboHub(
-    'thr_code_wt1',
-    customHub.id,
-    createdEmp.id,
-    { mode: 'pinned', pool_id: 'pool_codex_oauth' },
-    'pool_codex_oauth',
-  );
-  assert.equal(switchedHubThread.combo_hub_id, customHub.id);
-  assert.deepEqual(switchedHubThread.usage_priority, { mode: 'pinned', pool_id: 'pool_codex_oauth' });
-  assert.equal(switchedHubThread.pinned_pool_id, 'pool_codex_oauth');
-
-  // Switching to an incompatible multi-pool track while pinned must fail with conflict unless unpinPool=true
-  await assert.rejects(
-    () =>
-      switchTrack('thr_code_wt1', {
-        track: 'adaptive',
-        pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
-        model: 'gpt-6.2-sol',
-        reasoning_effort: 'high',
-      }),
-    /pinned_pool_conflict/,
-  );
-
-  const switchedTrackThread = await switchTrack(
-    'thr_code_wt1',
-    {
-      track: 'adaptive',
-      pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
-      model: 'gpt-6.2-sol',
-      reasoning_effort: 'high',
-    },
-    true,
-  );
-  assert.equal(switchedTrackThread.track.track, 'adaptive');
-  assert.equal(switchedTrackThread.pinned_pool_id, null);
-  assert.deepEqual(switchedTrackThread.usage_priority, { mode: 'matrix' });
-
-  const probe = await probePoolEndpoint('ep_openai_primary');
-  assert.equal(probe.endpoint_id, 'ep_openai_primary');
-  assert.ok(probe.detected_models.length > 0);
-
-  const mediaJobs = await listRecentMediaJobs('ws_vid_mv', 5);
-  assert.ok(mediaJobs.length >= 1);
-
-  await deleteComboHub(customHub.id);
-  await deleteEmployee(createdEmp.id);
-  await deleteDepartment(createdDept.id);
-  await deletePoolEndpoint('ep_nonexistent');
-
+test('Commands #54-#69: Tauri IPC forwarding for Adaptive track, probes, org & ComboHubs', async () => {
   // Tauri mode IPC forwarding checks
   const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
   await withMockTauriInternals(
@@ -279,24 +142,8 @@ test('Commands #54-#69: preview fallbacks & Tauri IPC forwarding for Adaptive tr
   });
 });
 
-test('Wave A-2 parity: switchThreadComboHub preview NotFound/mismatch errors, nullable AttentionItem.thread_id, nullable AccountView.calendar.run & BootstrapState descriptors', async () => {
-  // Missing threadId in preview mode must reject with NotFound instead of synthesizing a thread
-  await assert.rejects(
-    () => switchThreadComboHub('thr_does_not_exist', 'hub_code_adaptive'),
-    (err: unknown) => err instanceof KernelCommandError && err.code === 'NotFound',
-  );
-
-  // Missing comboHubId in preview mode must reject with NotFound
-  await assert.rejects(
-    () => switchThreadComboHub('thr_code_wt1', 'hub_does_not_exist'),
-    (err: unknown) => err instanceof KernelCommandError && err.code === 'NotFound',
-  );
-
-  // Studio mismatch between employee and thread must reject
-  await assert.rejects(
-    () => switchThreadComboHub('thr_code_wt1', null, 'emp_video_director'),
-    (err: unknown) => err instanceof KernelCommandError && err.code === 'InvalidArgument',
-  );
+test('Wave A-2 parity: nullable AttentionItem.thread_id, nullable AccountView.calendar.run & BootstrapState descriptors', async () => {
+  await assert.rejects(switchThreadComboHub('thread', 'hub'), { code: 'TAURI_RUNTIME_REQUIRED' });
 
   // Threadless workspace alert (thread_id: null) maps cleanly without synthesizing 'ceo'
   const threadlessCards = mapAttentionToApprovalCards([
@@ -320,7 +167,12 @@ test('Wave A-2 parity: switchThreadComboHub preview NotFound/mismatch errors, nu
   // Nullable calendar[].run & 3rd studio method scope parity
   await withMockTauriInternals(
     {
-      invoke: async <T = unknown>(cmd: string): Promise<T> => {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        if (cmd === 'upsert_unified_method') {
+          const request = args?.request as { scope: string };
+          assert.equal(request.scope, 'research');
+          return { scope: request.scope } as T;
+        }
         if (cmd === 'list_accounts') {
           return [
             {
@@ -405,15 +257,15 @@ test('Wave A-2 parity: switchThreadComboHub preview NotFound/mismatch errors, nu
       assert.equal(accounts[0]?.calendar[0]?.run, null);
       const boot = await fetchBootstrapState();
       assert.equal(boot.studio_descriptors?.[0]?.id, 'research');
+
+      const researchMethod = await upsertUnifiedMethod({
+        scope: 'research',
+        title: '深度行业调研',
+        steps_json: [{ id: 's1', title: '检索一手信源', owner_role: 'researcher' }],
+      });
+      assert.equal(researchMethod.scope, 'research');
     },
   );
-
-  const researchMethod = await upsertUnifiedMethod({
-    scope: 'research',
-    title: '深度行业调研',
-    steps_json: [{ id: 's1', title: '检索一手信源', owner_role: 'researcher' }],
-  });
-  assert.equal(researchMethod.scope, 'research');
 });
 
 test('createThread overrides, switchTrack unpinPool, and MediaJobStatus resolved contract parity', async () => {

@@ -81,7 +81,7 @@ export const LeftRail = memo(function LeftRail({
   const ops = useOptionalOperationsCatalog();
   const session = useOptionalKernelSession();
   const effectiveStatus: BridgeStatus =
-    bridgeStatus ?? (kernelConnected ? 'connected' : 'preview');
+    bridgeStatus ?? (kernelConnected ? 'connected' : 'disconnected');
   const statusInfo = describeBridgeStatus(effectiveStatus, bridgeError, lang);
   const employeeMeta = activeEmployee
     ? activeDepartment?.name

@@ -226,7 +226,6 @@ export interface UseKernelRuntimeBindingsParams {
   resolvedApprovals?: Record<string, string>;
   setCodeRuns: Dispatch<SetStateAction<Record<string, PlaybookRun>>>;
   refreshOperations: () => void;
-  setRefreshTick: Dispatch<SetStateAction<number>>;
   setTauriTelemetry: Dispatch<SetStateAction<TelemetryOverview | null>>;
   setQuotaCycles: (cycles: TelemetryOverview['quota_cycles']) => void;
 }
@@ -264,16 +263,14 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
             threadId, ctx, track, fallbackIsolationRef: p.activeWorktreeIdRef.current,
           });
           p.setThreads((prev) => (prev.some((t) => t.id === threadId) ? prev : [next, ...prev]));
-          if (p.bridge.mode === 'tauri') {
-            p.setTauriThreads((prev) => ((prev ?? []).some((t) => t.id === threadId) ? (prev ?? []) : [next, ...(prev ?? [])]));
-          }
+          p.setTauriThreads((prev) => ((prev ?? []).some((t) => t.id === threadId) ? (prev ?? []) : [next, ...(prev ?? [])]));
           if (!ctx.focus_json?.worktree || p.activeWorktreeIdRef.current === ctx.focus_json.worktree) {
             p.activeThreadIdRef.current = threadId;
             p.setActiveThreadId(threadId);
           }
         },
       }),
-    [p.activeThreadIdRef, p.activeWorktreeIdRef, p.bridge.kernelConnected, p.bridge.mode, p.setActiveThreadId, p.setTauriThreads, p.setThreads],
+    [p.activeThreadIdRef, p.activeWorktreeIdRef, p.bridge.kernelConnected, p.setActiveThreadId, p.setTauriThreads, p.setThreads],
   );
 
   const launchCodeRun = useCallback(
@@ -341,7 +338,6 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
 
   const refreshTelemetry = useCallback(() => {
     p.refreshOperations();
-    p.setRefreshTick((n) => n + 1);
     if (p.bridge.mode === 'tauri') {
       void getTelemetryOverview(p.activeThreadIdRef.current)
         .then((next) => {
@@ -350,7 +346,7 @@ export function useKernelRuntimeBindings(p: UseKernelRuntimeBindingsParams) {
         })
         .catch(() => {});
     }
-  }, [p.activeThreadIdRef, p.bridge.mode, p.refreshOperations, p.setQuotaCycles, p.setRefreshTick, p.setTauriTelemetry]);
+  }, [p.activeThreadIdRef, p.bridge.mode, p.refreshOperations, p.setQuotaCycles, p.setTauriTelemetry]);
 
   const codeSessionCtx = useMemo<StudioSessionCtx>(
     () =>

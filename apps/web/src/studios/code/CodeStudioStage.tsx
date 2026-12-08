@@ -21,7 +21,6 @@ import type {
   ThreadRecord,
   UnifiedMethod,
 } from '../../contracts/os.ts';
-import type { WorktreeSeedContext } from '../../lib/external-seeds.ts';
 import { humanizeThreadStatus } from '../../lib/humanize.ts';
 import { versionForLaunch } from '../../lib/playbook-resolver.ts';
 import type { ThreadTurnMessage } from '../../lib/telemetry-models.ts';
@@ -43,7 +42,6 @@ export interface CodeStudioStageProps {
   codePort: CodeStudioPort;
   sessionCtx: StudioSessionCtx;
   activeThread?: ThreadRecord | null;
-  seedContext?: WorktreeSeedContext | null;
   methods: UnifiedMethod[];
   scope: ScopeBinding;
   run?: PlaybookRun;
@@ -73,7 +71,6 @@ export function CodeStudioStage({
   codePort,
   sessionCtx,
   activeThread,
-  seedContext,
   methods,
   scope,
   run,
@@ -187,7 +184,6 @@ export function CodeStudioStage({
 
   const branchLabel = worktreeStatusLabel(
     wt.worktreeStatus?.branch,
-    seedContext?.branch,
     activeThread?.isolation_ref,
     worktree,
   );
@@ -378,7 +374,6 @@ export function CodeStudioStage({
         worktreeStatus={wt.worktreeStatus}
         mergeProbe={wt.mergeProbe}
         mergeResult={wt.mergeResult}
-        seedContext={seedContext}
         onRefresh={() => void wtRef.current.loadWorktreeState()}
         onInspectFile={(fp) => void wtRef.current.handleInspectFile(fp)}
         onRevertFile={(fp) => void wtRef.current.handleRevertFile(fp)}
@@ -391,7 +386,6 @@ export function CodeStudioStage({
     ),
     [
       branchLabel,
-      seedContext,
       worktree,
       wt.diffLoading,
       wt.diffs,
@@ -633,7 +627,6 @@ export function CodeStudioStage({
           <CodeConversationStream
             worktree={worktree}
             messages={messages}
-            seedContext={seedContext}
             browserCard={browser.card}
             browserNotice={browser.notice}
             onForkThread={onForkThread}
@@ -656,7 +649,6 @@ export function CodeStudioStage({
             ptyRunning={wt.ptyRunning}
             ptyHistory={wt.ptyHistory}
             ptyError={wt.ptyError}
-            seedContext={seedContext}
             onToggleDiff={(fp) =>
               wt.setCollapsedDiffs((prev) => ({ ...prev, [fp]: !prev[fp] }))
             }
@@ -761,11 +753,10 @@ export function CodeStudioStage({
 
 function worktreeStatusLabel(
   statusBranch?: string | null,
-  seedBranch?: string | null,
   isolationRef?: string | null,
   fallback?: string,
 ) {
-  return statusBranch ?? seedBranch ?? isolationRef ?? fallback ?? 'main';
+  return statusBranch ?? isolationRef ?? fallback ?? 'main';
 }
 
 function mergeProbeText(conflicts: string[]) {

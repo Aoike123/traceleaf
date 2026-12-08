@@ -40,9 +40,8 @@ export function forkThread(
   threadId: string,
   fromNodeId: string,
   title?: string,
-  previewFallback?: () => ThreadHandle | Promise<ThreadHandle>,
 ): Promise<ThreadHandle> {
-  return forkBridgeThread(threadId, fromNodeId, title, previewFallback);
+  return forkBridgeThread(threadId, fromNodeId, title);
 }
 
 export async function forkThreadWithTree(params: {
@@ -53,112 +52,67 @@ export async function forkThreadWithTree(params: {
   nowMs?: number;
 }): Promise<ForkThreadResult> {
   const now = params.nowMs ?? Date.now();
-  const localId = `thr_fork_${now.toString(36)}`;
+  const handle = await forkThread(params.sourceThread.id, params.fromNodeId, params.title);
   const { forkedThread, clonedNodes } = forkNodesFrom(
     params.sourceThread,
     params.allNodes,
     params.fromNodeId,
-    localId,
+    handle.thread_id,
     params.title,
     now,
   );
-
-  const handle = await forkThread(
-    params.sourceThread.id,
-    params.fromNodeId,
-    params.title,
-    () => ({
-      thread_id: forkedThread.id,
-      active_leaf_id: forkedThread.active_leaf_id,
-      track: forkedThread.track,
-    }),
-  );
-
-  const resolvedId = handle.thread_id || forkedThread.id;
-  if (resolvedId !== forkedThread.id) {
-    const idMap = new Map<string, string>();
-    const remapped = clonedNodes.map((node, index) => {
-      const nextId = `${resolvedId}_n${index + 1}`;
-      idMap.set(node.id, nextId);
-      return {
-        ...node,
-        id: nextId,
-        thread_id: resolvedId,
-        parent_node_id: node.parent_node_id ? idMap.get(node.parent_node_id) ?? null : null,
-      };
-    });
-    const lastId = remapped.at(-1)?.id ?? handle.active_leaf_id ?? null;
-    return {
-      handle,
-      forkedThread: {
-        ...forkedThread,
-        id: resolvedId,
-        active_leaf_id: handle.active_leaf_id ?? lastId,
-        track: handle.track ?? forkedThread.track,
-      },
-      clonedNodes: remapped,
-    };
-  }
-
   return {
     handle,
-    forkedThread,
+    forkedThread: { ...forkedThread, active_leaf_id: handle.active_leaf_id, track: handle.track },
     clonedNodes,
   };
 }
 
 export function createStudioThread(
   spec: CreateThreadSpec,
-  previewFallback?: () => ThreadHandle | Promise<ThreadHandle>,
 ): Promise<ThreadHandle> {
-  return createThread(spec, previewFallback);
+  return createThread(spec);
 }
 
 export function sendStudioTurn(
   threadId: string,
   input: TurnInput,
-  previewFallback?: () => SendTurnResult | Promise<SendTurnResult>,
 ): Promise<SendTurnResult> {
-  return sendTurn(threadId, input, previewFallback);
+  return sendTurn(threadId, input);
 }
 
 export function fetchThreadHistory(
   threadId: string,
-  previewFallback?: () => ThreadHistoryView | Promise<ThreadHistoryView>,
 ): Promise<ThreadHistoryView> {
-  return listThreadNodes(threadId, previewFallback);
+  return listThreadNodes(threadId);
 }
 
 export function switchThreadBranch(
   threadId: string,
   leafNodeId: string,
-  previewFallback?: () => ThreadSummary | Promise<ThreadSummary>,
 ): Promise<ThreadSummary> {
-  return switchBranch(threadId, leafNodeId, previewFallback);
+  return switchBranch(threadId, leafNodeId);
 }
 
 export function registerStudioWorkspace(
   studioId: string,
   rootPath: string,
   displayName?: string,
-  previewFallback?: () => WorkspaceSummary | Promise<WorkspaceSummary>,
 ): Promise<WorkspaceSummary> {
-  return registerWorkspace(studioId, rootPath, displayName, previewFallback);
+  return registerWorkspace(studioId, rootPath, displayName);
 }
 
 export function steerStudioTurn(
   threadId: string,
   message: SteerMessage | string,
-  previewFallback?: () => void | Promise<void>,
 ): Promise<void> {
-  return steerTurn(threadId, message, previewFallback);
+  return steerTurn(threadId, message);
 }
 
 export function cancelStudioTurn(
   threadId: string,
-  previewFallback?: () => void | Promise<void>,
 ): Promise<void> {
-  return cancelTurn(threadId, previewFallback);
+  return cancelTurn(threadId);
 }
 
 function asObject(v: unknown): Record<string, unknown> {

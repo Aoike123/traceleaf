@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { LlmCallTelemetry, ResolveRoleRequest, ScopeBinding } from '../src/contracts/os.ts';
-import {
-  BUILTIN_METHODS, BUILTIN_ROLE_PROFILES, diffMethodVersions, resolveRoleBinding, versionForLaunch,
-} from '../src/lib/playbook-resolver.ts';
-import { createInitialPreviewState, createPlaybookPreview } from '../src/lib/preview-data.ts';
+import { BUILTIN_METHODS, BUILTIN_ROLE_PROFILES, resolveRoleBinding } from '../src/lib/playbook-resolver.ts';
 import * as ipc from '../src/lib/bridge.ts';
 
 const role_id = 'coder';
@@ -93,51 +90,6 @@ test('one run cannot mutate its method, shared profile or another run', () => {
   assert.deepEqual(resolve({ method }), base);
   assert.deepEqual(BUILTIN_ROLE_PROFILES, profilesBefore);
   assert.throws(() => resolveRoleBinding({ role_id: 'missing' }), /缺少职责/);
-});
-
-test('rollouts require human approval and keep immutable snapshots and launched versions', () => {
-  const store = createPlaybookPreview();
-  const initial = store.methods().find((m) => m.scope === 'code')!;
-  const snapshots = structuredClone(initial.versions);
-  const request = { workspace_id: 'ws', worktree_id: 'wt', instruction: 'Add a customer', method_id: initial.id, version: 1 };
-  const stable = store.launch(request);
-  const proposal = store.attentions(false).find((a) => a.payload_json.method_id === initial.id)!;
-  store.resolveAttention(proposal.id, { approved: false });
-  assert.equal(versionForLaunch(store.methods().find((m) => m.id === initial.id)!), 1);
-  const approved = store.requestChange(initial.id, 'canary', 2);
-  store.resolveAttention(approved.id, { approved: true });
-  for (let i = 0; i < 3; i++) assert.equal(store.launch({ ...request, version: 2 }).version, 2);
-  assert.throws(() => store.launch({ ...request, version: 2 }), /版本已变化/);
-  assert.equal(store.launch(request).version, 1);
-  const rollback = store.requestChange(initial.id, 'rollback', 1);
-  store.resolveAttention(rollback.id, { approved: true });
-  const final = store.methods().find((m) => m.id === initial.id)!;
-  assert.equal(final.canary, null);
-  assert.deepEqual(final.versions, snapshots);
-  assert.equal(stable.version, 1);
-  assert.ok(diffMethodVersions(snapshots[0], snapshots[1]).some((d) => d.label.startsWith('门禁')));
-});
-
-test('offline bridge shares import status, enforces the budget cap and keeps digest tokens separate', async () => {
-  const inventory = await ipc.scanLegacyAssets();
-  assert.equal(inventory.source, '~/.video-workbench');
-  const id = inventory.entries[0].id;
-  await ipc.importLegacyAssets([id]);
-  const once = await ipc.scanLegacyAssets();
-  assert.equal(once.entries.find((e) => e.id === id)?.imported, true);
-  assert.deepEqual(await ipc.importLegacyAssets([id]), once);
-  const account = (await ipc.listAccounts()).find((a) => a.frozen)!;
-  await assert.rejects(ipc.setAccountCircuitBreaker(account.id, false), /硬上限/);
-  const gate = (await ipc.listAttentionQueue()).find((i) => i.payload_json.gate === 'budget')!;
-  await ipc.resolveAttentionItem(gate.id, { approved: true });
-  assert.equal((await ipc.listAccounts()).find((a) => a.id === account.id)?.frozen, false);
-  for (const d of await ipc.listCeoDigest()) {
-    assert.equal(d.output_tokens, 0);
-    assert.equal(d.reasoning_tokens, 0);
-  }
-  const report = await ipc.evaluateQaGate('spring-launch-60s', 'mcn-short-video-v1', 2);
-  assert.equal(report.score, report.rubric.reduce((sum, r) => sum + r.score, 0));
-  assert.equal(report.decision, 'needs_review');
 });
 
 test('new IPC reads and resolution use the native command and propagate kernel failures', async () => {
@@ -259,7 +211,11 @@ test('native QA probes the recorded workspace artifact after the render queue is
 });
 
 test('history model attribution never reports reasoning as output, even for repeated ledger samples', () => {
-  const sample: LlmCallTelemetry = { ...createInitialPreviewState().llmCalls[0],
+  const sample: LlmCallTelemetry = { id: 'call', dedupe_key: 'call', workspace_id: 'ws',
+    studio_id: 'code', thread_id: 'thread', parent_thread_id: null, deliverable_id: null,
+    workflow_phase: null, purpose: 'main', track_kind: 'native', pool_id: 'pool', endpoint_id: 'ep',
+    model: 'test-model', cache_write_tokens: 0, ttft_ms: null, stream_duration_ms: null,
+    stream_tok_per_sec: null, context: null, cost_usd: null, cost_source: 'list_price', created_at_ms: 1,
     input_tokens: 0, cache_read_tokens: 0, output_tokens: 10, reasoning_tokens: 90 };
   const [row] = ipc.buildTauriHistoryFixture(null, { calls: [sample, sample] }).models;
   assert.equal(row.tokens, 100);
@@ -302,16 +258,4 @@ test('legacy IPC scans read-only and imports by content hash in the registered v
     if (previous) Object.defineProperty(globalThis, 'window', previous);
     else Reflect.deleteProperty(globalThis, 'window');
   }
-});
-
-test('preview render queue applies the global limit and lets the director cancel only queued work', () => {
-  const store = createPlaybookPreview();
-  assert.throws(() => store.enqueueRender('ai-brief-main'), /已熔断/);
-  const project = 'spring-launch-60s';
-  store.enqueueRender(project);
-  store.enqueueRender(project);
-  const jobs = store.enqueueRender(project);
-  assert.deepEqual(jobs.map((j) => j.state), ['running', 'running', 'queued']);
-  assert.throws(() => store.cancelRender(jobs[0].id), /只能撤销排队/);
-  assert.equal(store.cancelRender(jobs[2].id)[2].state, 'cancelled');
 });

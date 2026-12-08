@@ -162,7 +162,6 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
   const [tauriRuntimeCalls, setTauriRuntimeCalls] = useState<LlmCallTelemetry[]>([]);
   const [tauriContextByThread, setTauriContextByThread] = useState<Record<string, ContextBreakdown>>({});
   const [activeWorktreeId, setActiveWorktreeId] = useState<string | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
   const [codeQueue, setCodeQueue] = useState<ComposerQueueItem[]>([]);
   const [completedTurnSignal, setCompletedTurnSignal] = useState<CompletedTurnSignal | null>(null);
   const turnCompletionSeqRef = useRef(0);
@@ -203,15 +202,9 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     tauriWorkspaces: ops.tauriWorkspaces,
     videoProjects: ops.videoProjects,
     codeProjects: ops.codeProjects,
-    activeVideoProjectId: videoProject.activeVideoProjectId,
     activeThreadIdRef,
     setActiveThreadId,
     setActiveWorktreeId,
-    setThreads,
-    setThreadNodes,
-    setBranchLeavesByThread,
-    setMessagesByThread,
-    setRunningTaskIds: nav.setRunningTaskIds,
     setExpandedProjectIds: nav.setExpandedProjectIds,
     selectSpace: nav.selectSpace,
     employees: ops.employees,
@@ -399,12 +392,9 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     activeEmployeeRoleId: activeEmployee?.role_id ?? null,
     activeCodeWorkspaceId: activeStudioId === 'code' ? activeWorkspaceId ?? undefined : undefined,
     employees: ops.employees,
-    runningTaskIds: nav.runningTaskIds,
     activeVideoProjectId: videoProject.activeVideoProjectId,
     worktree,
     lastStudio: nav.lastStudio,
-    cleanedIds: nav.cleanedIds,
-    refreshTick,
   });
 
   const availableModels = useMemo(
@@ -558,7 +548,6 @@ export function KernelSessionProvider({ children }: { children: ReactNode }) {
     resolvedApprovals: ops.resolvedApprovals,
     setCodeRuns: ops.setCodeRuns,
     refreshOperations: ops.refreshOperations,
-    setRefreshTick,
     setTauriTelemetry,
     setQuotaCycles: ops.setQuotaCycles,
   });

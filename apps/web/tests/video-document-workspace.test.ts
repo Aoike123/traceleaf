@@ -1,39 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  ackQueueHeadDispatch,
-  approveVideoPhaseGateAction,
-  buildCodeSessionCtx,
-  dispatchStudioTurnAction,
-  enqueueThreadQueueItem,
-  failQueueHeadDispatch,
-  findMatchingPhaseGateAttention,
-  getNextAutoDispatchItem,
-  markQueueHeadDispatching,
-  migrateThreadQueueScope,
-  resolveAssistantFocus,
-  resolveAtomicJumpBinding,
-  selectScopedThread,
-  steerTurnAction,
-  type TurnQueueMap,
-} from '../src/app/hooks/threadStreamingReducer.ts';
-import { createThreadMessagesStore } from '../src/app/contexts/threadMessagesStore.ts';
-import type { ThreadRecord } from '../src/contracts/os.ts';
+import { resolveAssistantFocus } from '../src/app/hooks/threadStreamingReducer.ts';
 import type { VideoCanvasDocument, VideoFocusSelection } from '../src/contracts/video-studio.ts';
-import {
-  buildAmbiguousResolutionPayload,
-  filterScopedPendingAttentions,
-  mapAttentionToApprovalCards,
-} from '../src/lib/bridge/attention-cards.ts';
-import {
-  configurePreviewSimulation,
-  createThread,
-  resetPreviewSimulation,
-  resolveEffectiveBridgeInfo,
-  sendTurn,
-} from '../src/lib/bridge/core.ts';
-import { getQuickJumpShortcutLabel, t } from '../src/lib/i18n.ts';
-import { resolveRetryDispatch } from '../src/shell/composerMeta.ts';
 import {
   createEmptyTrashSnapshot,
   executeLockedBatchTrashDelete,
@@ -44,15 +12,6 @@ import {
   undoCompositionHistory,
   type CompositionHistoryMap,
 } from '../src/studios/video/director/timelineHistory.ts';
-import {
-  configurePreviewVideoPort,
-  ExternalSeedVideoAdapter,
-  resetPreviewVideoPort,
-} from '../src/studios/video/ports/previewVideoPort.ts';
-import {
-  canvasDocumentReducer,
-  INITIAL_CANVAS_STATE,
-} from '../src/studios/video/state/useCanvasDocumentActions.ts';
 import { reloadSingleConflictedSlot } from '../src/studios/video/state/useVideoWorkspace.ts';
 import { compositionSaveSlot, type WorkspaceSaves } from '../src/studios/video/state/workspaceSaveQueue.ts';
 import {
@@ -200,7 +159,7 @@ test('SettingsStage aspect and fps preferences hydrate video creation defaults a
   }
 });
 
-test('Lossless document reload retains pending draft and CAS hash on read failure and enforces preview CAS checks', async () => {
+test('Lossless document reload retains pending draft and CAS hash on read failure', async () => {
   const saves: WorkspaceSaves = {
     canvas: {
       pending: {
@@ -250,26 +209,6 @@ test('Lossless document reload retains pending draft and CAS hash on read failur
   assert.equal(saves.canvas.pending?.doc.title, 'Local Unsaved Draft');
   assert.equal(saves.canvas.hash, 'h_canvas_orig');
 
-  // Preview adapter CAS conflict rejection
-  resetPreviewVideoPort();
-  const adapter = new ExternalSeedVideoAdapter();
-  const ctx = {
-    studio_id: 'video' as const,
-    workspace_id: 'ws_vid_spring',
-    root_path: '/tmp/spring',
-    thread_id: 'thr_1',
-    role_id: 'video_director',
-  };
-  const { doc: initialCanvas, hash: initialHash } = await adapter.readCanvasWithHash(ctx);
-  assert.ok(initialHash);
-  await assert.rejects(
-    () => adapter.saveCanvas(ctx, { ...initialCanvas, title: 'Stale' }, 'wrong_hash'),
-    /CAS conflict/,
-  );
-
-  configurePreviewVideoPort({ rejectOps: { readCanvas: 'simulated read failure' } });
-  await assert.rejects(() => adapter.readCanvasWithHash(ctx), /simulated read failure/);
-  resetPreviewVideoPort();
 });
 
 test('Timeline undo/redo stack isolates per composition across delete, trim, and move', () => {

@@ -2,66 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ackQueueHeadDispatch,
-  approveVideoPhaseGateAction,
-  buildCodeSessionCtx,
   dispatchStudioTurnAction,
   enqueueThreadQueueItem,
   failQueueHeadDispatch,
-  findMatchingPhaseGateAttention,
   getNextAutoDispatchItem,
   markQueueHeadDispatching,
   migrateThreadQueueScope,
-  resolveAssistantFocus,
-  resolveAtomicJumpBinding,
-  selectScopedThread,
   steerTurnAction,
   type TurnQueueMap,
 } from '../src/app/hooks/threadStreamingReducer.ts';
-import { createThreadMessagesStore } from '../src/app/contexts/threadMessagesStore.ts';
 import type { ThreadRecord } from '../src/contracts/os.ts';
-import type { VideoCanvasDocument, VideoFocusSelection } from '../src/contracts/video-studio.ts';
-import {
-  buildAmbiguousResolutionPayload,
-  filterScopedPendingAttentions,
-  mapAttentionToApprovalCards,
-} from '../src/lib/bridge/attention-cards.ts';
-import {
-  configurePreviewSimulation,
-  createThread,
-  resetPreviewSimulation,
-  resolveEffectiveBridgeInfo,
-  sendTurn,
-} from '../src/lib/bridge/core.ts';
-import { getQuickJumpShortcutLabel, t } from '../src/lib/i18n.ts';
 import { resolveRetryDispatch } from '../src/shell/composerMeta.ts';
-import {
-  createEmptyTrashSnapshot,
-  executeLockedBatchTrashDelete,
-} from '../src/stages/assets/assetTrashBatch.ts';
-import {
-  pushCompositionHistory,
-  redoCompositionHistory,
-  undoCompositionHistory,
-  type CompositionHistoryMap,
-} from '../src/studios/video/director/timelineHistory.ts';
-import {
-  configurePreviewVideoPort,
-  ExternalSeedVideoAdapter,
-  resetPreviewVideoPort,
-} from '../src/studios/video/ports/previewVideoPort.ts';
-import {
-  canvasDocumentReducer,
-  INITIAL_CANVAS_STATE,
-} from '../src/studios/video/state/useCanvasDocumentActions.ts';
-import { reloadSingleConflictedSlot } from '../src/studios/video/state/useVideoWorkspace.ts';
-import { compositionSaveSlot, type WorkspaceSaves } from '../src/studios/video/state/workspaceSaveQueue.ts';
-import {
-  createEmptyComposition,
-  DEFAULT_ASPECT_STORAGE_KEY,
-  DEFAULT_FPS_STORAGE_KEY,
-  readVideoCreationDefaults,
-  resolveVideoAspectDimensions,
-} from '../src/studios/video/ports/videoPortShared.ts';
 
 function withMockTauriInvoke<T>(
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>,

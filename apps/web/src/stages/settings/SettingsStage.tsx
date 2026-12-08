@@ -13,7 +13,6 @@ export interface SettingsStageProps {
   leftCompact: boolean;
   rightCollapsed: boolean;
   videoAutoCompact: boolean;
-  cacheBytes: number;
   kernelConnected: boolean;
   bridgeStatus?: BridgeStatus;
   bridgeError?: string;
@@ -78,7 +77,6 @@ export function SettingsStage({
   leftCompact,
   rightCollapsed,
   videoAutoCompact,
-  cacheBytes,
   kernelConnected,
   bridgeStatus,
   bridgeError,
@@ -94,7 +92,7 @@ export function SettingsStage({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bridgeMode = detectBridgeMode();
   const effectiveStatus: BridgeStatus =
-    bridgeStatus ?? (kernelConnected ? 'connected' : 'preview');
+    bridgeStatus ?? (kernelConnected ? 'connected' : 'disconnected');
   const modPrefix = getQuickJumpShortcutLabel() === '⌘K' ? '⌘' : 'Ctrl';
 
   const shortcuts: Array<[string, string]> = [
@@ -265,7 +263,7 @@ export function SettingsStage({
                         ? t(lang, 'settings.statusConnecting')
                         : effectiveStatus === 'error'
                           ? t(lang, 'settings.statusError')
-                          : t(lang, 'settings.statusPreview')}
+                          : t(lang, 'settings.statusDisconnected')}
                   </span>
                 </div>
                 <div className="ops-line">
@@ -277,11 +275,11 @@ export function SettingsStage({
                         : effectiveStatus === 'error'
                           ? `${t(lang, 'settings.bridgeError')}: ${bridgeError ?? ''}`
                           : t(lang, 'settings.bridgeWaiting')
-                      : t(lang, 'settings.bridgePreview')}
+                      : t(lang, 'settings.bridgeDisconnected')}
                   </span>
                 </div>
                 <button type="button" className="ops-line" onClick={onOpenRightHistory}>
-                  <span>{t(lang, 'settings.localCache')} <span className="dim num">{cacheBytes} MB</span></span>
+                  <span>{t(lang, 'settings.localCache')}</span>
                   <span className="status-chip">{t(lang, 'settings.openHistoryCleanup')} <NavForwardIcon /></span>
                 </button>
               </div>

@@ -1,10 +1,10 @@
 /**
- * Barrel export for the modular Meridian Tauri/Preview bridge.
+ * Barrel export for the modular Meridian Tauri bridge.
  */
 export * from './types.ts';
 export {
   cancelTurn,
-  configurePreviewSimulation,
+  hasTauriKernel,
   convertFileSrc,
   createThread,
   deletePoolEndpoint,
@@ -24,7 +24,7 @@ export {
   listThreadNodes,
   probePoolEndpoint,
   registerWorkspace,
-  resetPreviewSimulation,
+  TauriRuntimeRequiredError,
   resolveAttentionItem,
   resolveEffectiveBridgeInfo,
   sendTurn,

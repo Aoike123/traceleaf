@@ -6,7 +6,6 @@
 import { useState } from 'react';
 import { useOptionalShellNavigation } from '../../app/contexts/ShellNavigationContext.tsx';
 import type { CodeDiffFile, CodeWorktreeStatus } from '../../contracts/os.ts';
-import type { WorktreeSeedContext } from '../../lib/external-seeds.ts';
 import { BranchIcon, CloseIcon, FolderIcon, RefreshIcon } from '../../shell/Icons.tsx';
 import type { CodeReadResult, CodeWorktreeMergeResult } from './ports/codeStudioPort.ts';
 
@@ -22,7 +21,6 @@ export interface CodeRightInspectorProps {
   worktreeStatus: CodeWorktreeStatus | null;
   mergeProbe: CodeWorktreeStatus | null;
   mergeResult: CodeWorktreeMergeResult | null;
-  seedContext?: WorktreeSeedContext | null;
   onRefresh: () => void;
   onInspectFile: (filePath: string) => void;
   onRevertFile: (filePath: string) => void;
@@ -45,7 +43,6 @@ export function CodeRightInspector({
   worktreeStatus,
   mergeProbe,
   mergeResult,
-  seedContext,
   onRefresh,
   onInspectFile,
   onRevertFile,
@@ -60,24 +57,12 @@ export function CodeRightInspector({
   const [confirmRevert, setConfirmRevert] = useState<string | null>(null);
   const [confirmMerge, setConfirmMerge] = useState(false);
 
-  const projectFiles =
-    diffs.length > 0
-      ? diffs.map((d) => ({
-          path: d.file_path,
-          add: d.additions,
-          del: d.deletions,
-          status: d.status,
-        }))
-      : seedContext?.fileFocus
-        ? [
-            {
-              path: seedContext.fileFocus,
-              add: 0,
-              del: 0,
-              status: 'modified' as const,
-            },
-          ]
-        : [];
+  const projectFiles = diffs.map((d) => ({
+    path: d.file_path,
+    add: d.additions,
+    del: d.deletions,
+    status: d.status,
+  }));
 
   return (
     <div className="right-slot-panel">

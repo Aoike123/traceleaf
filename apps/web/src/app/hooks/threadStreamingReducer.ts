@@ -1,6 +1,6 @@
 /**
  * Pure thread selection, workspace resolution, session context builders,
- * and streaming/preview message state transitions.
+ * and streaming message state transitions.
  * Extracted from `useThreadStreaming.ts` (R4 split).
  */
 import type {
@@ -41,7 +41,6 @@ import {
   fetchThreadHistory,
   forkThreadWithTree,
   historyViewToTurnMessages,
-  resolveThreadLineage,
   sendStudioTurn,
   steerStudioTurn,
   switchThreadBranch,
@@ -548,98 +547,6 @@ export function resolveAtomicJumpBinding(params: {
   };
 }
 
-export function buildPreviewTurnPair(params: {
-  threadId: string;
-  studioId: StudioId;
-  roleId: string;
-  title: string;
-  text: string;
-  model: string;
-  effort: string;
-  worktree: string;
-  focusLabel?: string;
-  isolationRef?: string | null;
-  parentLeafId?: string | null;
-  baseTurnSeq: number;
-  nowMs?: number;
-}): {
-  userMsg: ThreadTurnMessage;
-  assistantMsg: ThreadTurnMessage;
-  userNode: ThreadNode;
-  assistantNode: ThreadNode;
-} {
-  const now = params.nowMs ?? Date.now();
-  const userNodeId = `node_u_${now.toString(36)}`;
-  const assistantNodeId = `node_a_${(now + 1).toString(36)}`;
-
-  const userMsg: ThreadTurnMessage = {
-    id: userNodeId,
-    threadId: params.threadId,
-    nodeId: userNodeId,
-    role: 'user',
-    text: params.text,
-    workedSteps: [],
-    focusLabel: params.focusLabel,
-    trackLabel: `${params.model || '自适应'} · ${params.effort}`,
-    createdAtMs: now,
-  };
-
-  const assistantReplyText =
-    params.studioId === 'code'
-      ? `已在隔离副本「${params.isolationRef ?? params.worktree}」登记任务指令（预览模式，连接桌面端内核后将实时执行并流式返回工具结果）。`
-      : `已带入${params.focusLabel ? `「${params.focusLabel}」` : '当前项目'}上下文（预览模式，连接桌面端内核后将驱动实时工具执行）。`;
-
-  const assistantMsg: ThreadTurnMessage = {
-    id: assistantNodeId,
-    threadId: params.threadId,
-    nodeId: assistantNodeId,
-    role: 'assistant',
-    text: assistantReplyText,
-    reasoningText: `上下文检查：studio=${params.studioId}，role=${params.roleId}${params.focusLabel ? `，focus=${params.focusLabel}` : ''}。当前为浏览器预览模式。`,
-    workedSteps: [
-      {
-        id: `ws_${now}`,
-        kind: 'reasoning',
-        title: '上下文装载与路由校验',
-        detail: `${params.model || '自适应'} (${params.effort}) · ${params.focusLabel ?? params.title}`,
-        duration_ms: 48,
-        ok: true,
-      },
-    ],
-    trackLabel: `Preview · ${params.model || '自适应'}`,
-    streaming: false,
-    status: 'completed',
-    createdAtMs: now + 1,
-  };
-
-  const userNode: ThreadNode = {
-    id: userNodeId,
-    thread_id: params.threadId,
-    parent_node_id: params.parentLeafId ?? null,
-    turn_seq: params.baseTurnSeq,
-    kind: 'message',
-    payload: { role: 'user', text: params.text, focus_label: params.focusLabel },
-    created_at_ms: now,
-  };
-
-  const assistantNode: ThreadNode = {
-    id: assistantNodeId,
-    thread_id: params.threadId,
-    parent_node_id: userNodeId,
-    turn_seq: params.baseTurnSeq,
-    kind: 'message',
-    payload: {
-      role: 'assistant',
-      text: assistantReplyText,
-      worked_steps: assistantMsg.workedSteps,
-      track_label: assistantMsg.trackLabel,
-    },
-    created_at_ms: now + 1,
-  };
-
-  return { userMsg, assistantMsg, userNode, assistantNode };
-}
-
 export function applyTurnAckToThreads<
   T extends Pick<ThreadSummary, 'id' | 'status' | 'active_leaf_id' | 'updated_at_ms'>,
 >(list: readonly T[], threadId: string, userNodeId: string, nowMs: number = Date.now()): T[] {
@@ -800,7 +707,7 @@ export function buildCodeSessionCtx(params: {
         ? params.tauriWorkspaces.find((w) => w.id === resolvedWorkspaceId)?.root_path
         : undefined) ??
       '',
-    thread_id: params.kernelConnected ? (params.activeCodeThread?.id ?? '') : params.worktree,
+    thread_id: params.activeCodeThread?.id ?? '',
     role_id: params.activeCodeThread?.role_id ?? params.activeEmployeeRoleId ?? 'rust_architect',
     focus_json: {
       worktree: params.worktree,
@@ -1064,113 +971,8 @@ export async function dispatchStudioTurnAction(
     });
 
   if (p.bridge.mode !== 'tauri') {
-    const now = Date.now();
-    if (strictWorkspace && !req.workspaceId) {
-      p.pushMessage(req.target, '派发失败: 请先在左侧选择明确的代码工作区');
-      return false;
-    }
-    const matched = selectScopedThread(p.threads, {
-      studioId: req.studioId,
-      workspaceId: req.workspaceId,
-      preferredThreadId: req.preferredThreadId ?? (req.preserveForeground ? null : p.activeThreadIdRef.current),
-      isolationRef: req.isolationRef,
-      employeeId: pinnedEmployeeId,
-      roleId: req.roleId,
-      strictWorkspace,
-      employees: p.employees,
-    });
-    let threadId = matched?.id ?? null;
-    let createdNewThread = false;
-    let resolvedWorkspaceId = matched?.workspace_id ?? req.workspaceId ?? '';
-    if (!threadId) {
-      createdNewThread = true;
-      const wsId = req.workspaceId ?? (req.studioId === 'code' ? 'ws_code_meridian' : 'ws_vid_mv');
-      resolvedWorkspaceId = wsId;
-      const initial = buildInitialTrack(req.roleId, req.studioId);
-      const created = await createStudioThread({
-        workspace_id: wsId,
-        studio_id: req.studioId,
-        role_id: req.roleId,
-        title: req.title,
-        track: initial.track,
-        employee_id: pinnedEmployeeId,
-        combo_hub_id: initial.cascade.context.combo_hub_id ?? p.pendingComboHubId ?? null,
-        usage_priority: initial.cascade.effectiveUsagePriority ?? null,
-        usage_priority_explicit: Boolean(
-          p.pendingUsagePriority || initial.cascade.context.usage_priority_source === 'thread',
-        ),
-        pinned_pool_id: initial.cascade.effectivePinnedPoolId ?? null,
-      });
-      threadId = created.thread_id;
-      p.setThreads((prev) => [
-        {
-          id: threadId!,
-          workspace_id: wsId,
-          studio_id: req.studioId,
-          parent_thread_id: null,
-          role_id: req.roleId,
-          title: req.title,
-          active_leaf_id: null,
-          track: created.track,
-          ext_session_id: null,
-          isolation_ref: req.isolationRef ?? null,
-          status: 'idle',
-          archived: false,
-          created_at_ms: now,
-          updated_at_ms: now,
-          employee_id: pinnedEmployeeId,
-          combo_hub_id: initial.cascade.context.combo_hub_id,
-          usage_priority: initial.cascade.effectiveUsagePriority,
-          usage_priority_explicit: initial.cascade.context.usage_priority_source === 'thread',
-          pinned_pool_id: initial.cascade.effectivePinnedPoolId,
-        },
-        ...prev,
-      ]);
-      p.onClearPendingThreadOverrides?.();
-    }
-    const postValidation = validateCanonicalDispatchTarget(req.expectedTarget, {
-      studioId: req.studioId,
-      workspaceId: resolvedWorkspaceId || null,
-      worktreeId: matched?.isolation_ref ?? req.isolationRef ?? null,
-      employeeId: matched?.employee_id ?? pinnedEmployeeId,
-      threadId,
-    });
-    if (!postValidation.ok) {
-      p.pushMessage(req.target, `派发拦截（线程目标冲突）: ${postValidation.error}`);
-      return false;
-    }
-    req.onThreadResolved?.({
-      threadId,
-      created: createdNewThread,
-      workspaceId: resolvedWorkspaceId,
-      employeeId: pinnedEmployeeId,
-      isolationRef: req.isolationRef ?? null,
-    });
-    activateThread(threadId);
-    const pair = buildPreviewTurnPair({
-      threadId,
-      studioId: req.studioId,
-      roleId: req.roleId,
-      title: req.title,
-      text: req.text,
-      model: p.model,
-      effort: p.effort,
-      worktree: p.worktree,
-      focusLabel: req.focusLabel,
-      isolationRef: req.isolationRef,
-      parentLeafId: p.threads.find((t) => t.id === threadId)?.active_leaf_id ?? null,
-      baseTurnSeq: p.threadNodes.length + 1,
-      nowMs: now,
-    });
-    req.onTurnDispatched?.({ threadId, turnId: pair.assistantNode.id });
-    p.setMessagesByThread((prev) => ({
-      ...prev,
-      [threadId!]: [...(prev[threadId!] ?? []), pair.userMsg, pair.assistantMsg],
-    }));
-    p.setThreadNodes((prev) => [...prev, pair.userNode, pair.assistantNode]);
-    p.setThreads((prev) => applyThreadLeafUpdate(prev, threadId!, pair.assistantNode.id));
-    p.pushMessage(req.target, `已在本地会话 ${threadId} 登记 · ${p.model} · ${req.text}`);
-    return true;
+    p.pushMessage(req.target, '需要 Meridian 桌面端（Tauri 内核）运行');
+    return false;
   }
 
   try {
@@ -1322,17 +1124,15 @@ export async function forkThreadAction(
     p.setThreads((prev) => [forked, ...prev]);
     if (result.clonedNodes?.length) p.setThreadNodes((prev) => [...prev, ...result.clonedNodes!]);
     p.setMessagesByThread((prev) => ({ ...prev, [forked.id]: prefix }));
-    if (p.bridge.mode === 'tauri') {
-      p.setTauriThreads((prev) => [{ ...forked, status: forked.status }, ...(prev ?? [])]);
-      void fetchThreadHistory(forked.id)
-        .then((view) => {
-          const { nodes, activeMessages, branchLeaves } = historyViewToTurnMessages(view);
-          p.setBranchLeavesByThread((prev) => ({ ...prev, [forked.id]: branchLeaves }));
-          if (nodes.length > 0) p.setThreadNodes((prev) => [...prev.filter((n) => n.thread_id !== forked.id), ...nodes]);
-          if (activeMessages.length > 0) p.setMessagesByThread((prev) => ({ ...prev, [forked.id]: activeMessages }));
-        })
-        .catch(() => {});
-    }
+    p.setTauriThreads((prev) => [{ ...forked, status: forked.status }, ...(prev ?? [])]);
+    void fetchThreadHistory(forked.id)
+      .then((view) => {
+        const { nodes, activeMessages, branchLeaves } = historyViewToTurnMessages(view);
+        p.setBranchLeavesByThread((prev) => ({ ...prev, [forked.id]: branchLeaves }));
+        if (nodes.length > 0) p.setThreadNodes((prev) => [...prev.filter((n) => n.thread_id !== forked.id), ...nodes]);
+        if (activeMessages.length > 0) p.setMessagesByThread((prev) => ({ ...prev, [forked.id]: activeMessages }));
+      })
+      .catch(() => {});
     p.activeThreadIdRef.current = forked.id;
     p.setActiveThreadId(forked.id);
     p.pushMessage(logTarget, `已分叉新对话分支「${forked.title}」(${forked.id})`);
@@ -1369,21 +1169,11 @@ export async function switchBranchAction(
     const leaf = updated.active_leaf_id ?? leafNodeId;
     p.setThreads((prev) => applyThreadLeafUpdate(prev, threadId, leaf));
     p.setTauriThreads((prev) => (prev ? applyThreadLeafUpdate(prev, threadId, leaf) : prev));
-    if (p.bridge.mode === 'tauri') {
-      const view = await fetchThreadHistory(threadId);
-      const { nodes, activeMessages, branchLeaves } = historyViewToTurnMessages(view);
-      p.setBranchLeavesByThread((prev) => ({ ...prev, [threadId]: branchLeaves }));
-      p.setThreadNodes((prev) => [...prev.filter((n) => n.thread_id !== threadId), ...nodes]);
-      p.setMessagesByThread((prev) => ({ ...prev, [threadId]: activeMessages }));
-    } else {
-      const lineage = resolveThreadLineage(
-        p.threadNodes.filter((n) => n.thread_id === threadId),
-        leafNodeId,
-      );
-      if (lineage.length > 0) {
-        p.setMessagesByThread((prev) => ({ ...prev, [threadId]: lineageNodesToTurnMessages(lineage) }));
-      }
-    }
+    const view = await fetchThreadHistory(threadId);
+    const { nodes, activeMessages, branchLeaves } = historyViewToTurnMessages(view);
+    p.setBranchLeavesByThread((prev) => ({ ...prev, [threadId]: branchLeaves }));
+    p.setThreadNodes((prev) => [...prev.filter((n) => n.thread_id !== threadId), ...nodes]);
+    p.setMessagesByThread((prev) => ({ ...prev, [threadId]: activeMessages }));
     p.pushMessage(logTarget, `已切换线程 ${threadId} 活跃分支`);
   } catch (err) {
     p.pushMessage(logTarget, `切换分支失败: ${formatBridgeError(err)}`);

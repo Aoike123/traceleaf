@@ -342,12 +342,12 @@ export function describeBridgeStatus(
         label: isEn ? 'Kernel error' : '内核连接失败',
         title: bridgeError || (isEn ? 'Desktop kernel failed to initialize' : '桌面内核初始化失败'),
       };
-    case 'preview':
+    case 'disconnected':
     default:
       return {
         dotClass: 'is-idle',
-        label: isEn ? 'Preview mode' : '预览模式',
-        title: isEn ? 'Browser preview mode (desktop kernel disconnected)' : '浏览器预览模式（未连接桌面内核）',
+        label: isEn ? 'Disconnected' : '未连接',
+        title: isEn ? 'Meridian desktop Tauri kernel required' : '需要 Meridian 桌面端（Tauri 内核）运行',
       };
   }
 }

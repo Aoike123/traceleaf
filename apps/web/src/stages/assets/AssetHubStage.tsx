@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useOptionalOperationsCatalog } from '../../app/contexts/OperationsCatalogContext.tsx';
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
   usePortalModalInert,
 } from '../../app/contexts/ShellNavigationContext.tsx';
 import type { VideoProjectEntry } from '../../contracts/os.ts';
-import { detectBridgeMode } from '../../lib/bridge/core.ts';
 import {
   applyAssetToProject,
   listGlobalAssets,
@@ -19,10 +17,9 @@ import {
 } from '../../lib/bridge/platform.ts';
 import { BackArrowIcon, CloseIcon } from '../../shell/Icons.tsx';
 import { getOrCreateDarkroomPortalRoot } from '../../shell/shellTelemetryHelpers.ts';
-import { previewVideoStudio } from '../../studios/video/ports/videoStudioPort.ts';
 import { AssetForm } from './AssetForm.tsx';
 import { AssetCover, AssetDetail } from './AssetDetail.tsx';
-import { assetKindLabels, assetPreviewUrl, getAssetKind } from './assetFields.ts';
+import { assetKindLabels, getAssetKind } from './assetFields.ts';
 import {
   createEmptyTrashSnapshot,
   executeLockedBatchTrashDelete,
@@ -72,7 +69,6 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
   const [cardMenu, setCardMenu] = useState<{ x: number; y: number; asset: GlobalAssetRecord } | null>(null);
   const permDialogRef = useRef<HTMLDivElement | null>(null);
   const permOpenerRef = useRef<HTMLElement | null>(null);
-  const ops = useOptionalOperationsCatalog();
   const hasShellNav = Boolean(useOptionalShellNavigation());
   const inTrash = tab === 'trash';
   usePortalModalInert(Boolean(emptyTrashModal || confirmPermanentDelete));
@@ -279,19 +275,7 @@ export function AssetHubStage({ videoProjects, onApplyToProject }: AssetHubStage
     setMessage(null);
     let applied = false;
     try {
-      const result = await applyAssetToProject(asset.id, workspaceId);
-      const kernelConnected = ops ? ops.bridge.kernelConnected : detectBridgeMode().kernelConnected;
-      if (!kernelConnected) {
-        const preview = assetPreviewUrl(asset.preview_url);
-        const kind = getAssetKind(asset);
-        await previewVideoStudio.placeLibraryAsset(
-          workspaceId,
-          result.target_rel_path,
-          preview || kind === 'template' || kind === 'voice' ? projectKinds[kind] : 'text',
-          { title: asset.title, category: kind, summary: asset.summary, tags: asset.tags, metadata: asset.metadata_json },
-          preview,
-        );
-      }
+      await applyAssetToProject(asset.id, workspaceId);
       applied = true;
       await onApplyToProject?.(asset.id, workspaceId);
       setMessage({ text: '资产已用到项目' });

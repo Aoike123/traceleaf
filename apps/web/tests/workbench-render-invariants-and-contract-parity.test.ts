@@ -6,78 +6,18 @@ import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createThreadMessagesStore } from '../src/app/contexts/threadMessagesStore.ts';
-import { mergeMethodComboBindings } from '../src/app/hooks/useApprovalAndPoolActions.ts';
-import {
-  approveVideoPhaseGateAction,
-  buildCodeSessionCtx,
-  buildPreThreadQueueKey,
-  dispatchStudioTurnAction,
-  enqueueThreadQueueItem,
-  findMatchingPhaseGateAttention,
-  migrateThreadQueueScope,
-  resolveAtomicJumpBinding,
-  resolveCodeWorkspaceId,
-  validateCanonicalDispatchTarget,
-  type TurnQueueMap,
-} from '../src/app/hooks/threadStreamingReducer.ts';
-import {
-  rankMethodComboBindings,
-  resolveConfigCascade,
-} from '../src/app/hooks/trackResolution.ts';
-import { LEFT_PLUGIN_STACK } from '../src/app/spaces.ts';
+import { resolveConfigCascade } from '../src/app/hooks/trackResolution.ts';
 import {
   registerStudioDescriptor,
   getStudioDescriptor,
 } from '../src/app/studioDescriptorRegistry.ts';
-import type {
-  AttentionItem,
-  CodeProjectGroup,
-  ComboHubRecord,
-  EmployeeRecord,
-  MethodComboBinding,
-  PoolEndpoint,
-  ThreadRecord,
-  VideoProjectEntry,
-  WorkflowRecord,
-} from '../src/contracts/os.ts';
+import type { ComboHubRecord, EmployeeRecord, PoolEndpoint } from '../src/contracts/os.ts';
 import type { CompositionDocument, VideoCanvasDocument } from '../src/contracts/video-studio.ts';
-import {
-  KernelCommandError,
-  resetPreviewSimulation,
-  switchTrack,
-} from '../src/lib/bridge/core.ts';
-import { switchThreadComboHub } from '../src/lib/bridge/org.ts';
-import { upsertUnifiedMethod } from '../src/lib/bridge/platform.ts';
-import { listUnifiedMethods } from '../src/lib/bridge/playbooks.ts';
-import { EMPTY_BOOTSTRAP_STATE } from '../src/lib/bridge/types.ts';
-import { TRANSLATIONS } from '../src/lib/i18n.ts';
-import { buildComposerDraftKey, resolveRetryDispatch } from '../src/shell/composerMeta.ts';
-import {
-  deduplicateWorkspaceActivity,
-  resolveNextAttentionFocusId,
-} from '../src/shell/shellTelemetryHelpers.ts';
 import {
   buildCliProtocolOptions,
   buildLlmProtocolOptions,
 } from '../src/stages/engines/cliPresets.ts';
 import { buildMethodRoleOverrideFields } from '../src/stages/workshop/methodFields.ts';
-import { assertCodeSessionCtxSafe } from '../src/studios/code/useCodeWorktreeState.ts';
-import {
-  buildWorkspaceCompHistoryKey,
-  getCompositionHistoryCounts,
-  pushCompositionHistory,
-  redoCompositionHistory,
-  undoCompositionHistory,
-  type CompositionHistoryMap,
-} from '../src/studios/video/director/timelineHistory.ts';
-import { reloadSingleConflictedSlot } from '../src/studios/video/state/useVideoWorkspace.ts';
-import {
-  compositionSaveSlot,
-  extractSaveConflictMeta,
-  flushSave,
-  getWorkspaceSaves,
-  queueSlotPendingWrite,
-} from '../src/studios/video/state/workspaceSaveQueue.ts';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(TESTS_DIR, '..', 'src');
@@ -359,7 +299,7 @@ test('React render counts stay invariant across stream_delta updates and unrelat
   assert.match(approvalActionsSrc, /paramsRef\.current = params/);
 });
 
-test('Contract parity: cooldown retains full Adaptive [S, B] chain, switchTrack pin/unpin parity, role_overrides, StudioDescriptor slots & dynamic protocols', async () => {
+test('Contract parity: cooldown retains full Adaptive [S, B] chain, role_overrides, StudioDescriptor slots & dynamic protocols', async () => {
   // 1. Cooldown keeps [S, B] adaptive chain and selects fallback inside Hub chain
   const epS = makeEndpoint('ep_s', 'pool_s', {
     cooldown_until_ms: 9_999_999_999_999,
@@ -409,52 +349,6 @@ test('Contract parity: cooldown retains full Adaptive [S, B] chain, switchTrack 
   );
   assert.equal(cascade.substitutedFrom, '↪ 替补 pool_s -> pool_b');
 
-  // 2. switchTrack preview parity: missing thread -> not_found, pin conflict -> conflict, unpin -> matrix
-  resetPreviewSimulation();
-  await assert.rejects(
-    () =>
-      switchTrack('thr_does_not_exist', {
-        track: 'adaptive',
-        pool_chain: ['pool_codex_oauth'],
-        model: null,
-        reasoning_effort: null,
-      }),
-    (err: unknown) => err instanceof KernelCommandError && err.code === 'not_found',
-  );
-
-  await switchThreadComboHub(
-    'thr_code_wt1',
-    null,
-    undefined,
-    { mode: 'pinned', pool_id: 'pool_codex_oauth' },
-    'pool_codex_oauth',
-  );
-  await assert.rejects(
-    () =>
-      switchTrack('thr_code_wt1', {
-        track: 'adaptive',
-        pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
-        model: 'gpt-5.4',
-        reasoning_effort: 'high',
-      }),
-    (err: unknown) =>
-      err instanceof KernelCommandError &&
-      err.code === 'conflict' &&
-      /pinned_pool_conflict/.test(err.message),
-  );
-  const unpinned = await switchTrack(
-    'thr_code_wt1',
-    {
-      track: 'adaptive',
-      pool_chain: ['pool_codex_oauth', 'pool_api_sticky'],
-      model: 'gpt-5.4',
-      reasoning_effort: 'high',
-    },
-    true,
-  );
-  assert.equal(unpinned.pinned_pool_id, null);
-  assert.deepEqual(unpinned.usage_priority, { mode: 'matrix' });
-
   // 3. UpsertUnifiedMethod preserves role_overrides by default & clears when clear_role_overrides=true
   assert.deepEqual(
     buildMethodRoleOverrideFields(
@@ -470,37 +364,6 @@ test('Contract parity: cooldown retains full Adaptive [S, B] chain, switchTrack 
     ),
     { clear_role_overrides: true },
   );
-
-  const catalogBefore = await listUnifiedMethods();
-  const baseMethod = catalogBefore[0]!;
-  await upsertUnifiedMethod({
-    id: 'method_override_test',
-    title: 'Override Preserve Test',
-    scope: 'code',
-    steps_json: baseMethod.versions[0]!.steps.map((s) => ({ ...s })),
-    gates_json: baseMethod.versions[0]!.gates.map((g) => ({ ...g })),
-    role_overrides: [{ role_id: 'rust_architect', pool_id: 'pool_codex_oauth' }],
-  });
-  const preserved = await upsertUnifiedMethod({
-    id: 'method_override_test',
-    title: 'Override Preserve Test v2',
-    scope: 'code',
-    steps_json: baseMethod.versions[0]!.steps.map((s) => ({ ...s })),
-    gates_json: baseMethod.versions[0]!.gates.map((g) => ({ ...g })),
-  });
-  const latestPreservedVer = preserved.versions.at(-1)!;
-  assert.equal(latestPreservedVer.role_overrides?.length, 1);
-
-  const cleared = await upsertUnifiedMethod({
-    id: 'method_override_test',
-    title: 'Override Preserve Test v3',
-    scope: 'code',
-    steps_json: baseMethod.versions[0]!.steps.map((s) => ({ ...s })),
-    gates_json: baseMethod.versions[0]!.gates.map((g) => ({ ...g })),
-    clear_role_overrides: true,
-  });
-  const latestClearedVer = cleared.versions.at(-1)!;
-  assert.deepEqual(latestClearedVer.role_overrides ?? [], []);
 
   // 4. Extensible StudioDescriptorRegistry custom 3rd Studio + leftSlot/rightSlot rendering
   const disposeResearch = registerStudioDescriptor({
@@ -523,8 +386,6 @@ test('Contract parity: cooldown retains full Adaptive [S, B] chain, switchTrack 
   }
 
   // 5. Dynamic LLM & CLI protocol options driven by BootstrapState descriptors
-  assert.ok(Array.isArray(EMPTY_BOOTSTRAP_STATE.llm_protocol_descriptors));
-  assert.ok(Array.isArray(EMPTY_BOOTSTRAP_STATE.cli_protocol_descriptors));
   const llmOpts = buildLlmProtocolOptions({
     descriptors: [
       {

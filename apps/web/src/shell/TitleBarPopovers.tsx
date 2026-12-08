@@ -630,13 +630,9 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
                 <HistoryPane
                   data={session.derived.historyMetrics}
                   isTauriMode={isTauriMode}
-                  cleanupItems={ops.cleanupItems}
                   cleanedIds={nav.cleanedIds}
                   onClean={(ids) =>
                     nav.setCleanedIds((prev) => Array.from(new Set([...prev, ...ids])))
-                  }
-                  onCleanAll={() =>
-                    nav.setCleanedIds(ops.cleanupItems.map((item) => item.id))
                   }
                 />
               </div>
@@ -663,7 +659,6 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
                   onChangeRunTier={session.changeRunTier}
                 />
                 <LivePane
-                  sessions={ops.liveSessions}
                   threads={session.threads}
                   branchLeavesByThread={session.branchLeavesByThread}
                   isTauriMode={isTauriMode}

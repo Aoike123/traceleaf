@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { CleanupItemViewData } from '../../../contracts/os.ts';
 import {
   executeSessionCleanup,
   listCleanupCandidates,
@@ -11,10 +10,8 @@ import { CheckIcon } from '../../Icons.tsx';
 import { formatBytes, formatCompact } from '../formatters.ts';
 
 export interface HistoryCleanupSubviewProps {
-  cleanupItems?: CleanupItemViewData[];
   cleanedIds?: string[];
   onClean?: (threadIds: string[]) => void;
-  onCleanAll?: () => void;
 }
 
 type CleanupAgeFilter = 'all' | '7d' | '30d';
@@ -36,41 +33,7 @@ const CLEANUP_SORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'size', label: '按占用体积' },
 ];
 
-function toCleanupCandidate(item: CleanupItemViewData): CleanupCandidateView {
-  return {
-    thread_id: item.id,
-    workspace_id: 'ws_code_meridian',
-    studio_id: 'code',
-    title: item.title,
-    status: 'completed',
-    updated_at_ms: 0,
-    total_tokens: Math.round((item.bytesMb * 1024 * 1024) / BYTES_PER_TOKEN_ESTIMATE),
-    cost_usd: 0,
-    is_active: false,
-  };
-}
-
-function mergeCleanupCandidates(
-  fetched: CleanupCandidateView[],
-  fallbackItems: CleanupItemViewData[],
-): CleanupCandidateView[] {
-  if (fallbackItems.length === 0) return fetched;
-  const seen = new Set(fetched.map((candidate) => candidate.thread_id));
-  const merged = [...fetched];
-  for (const item of fallbackItems) {
-    if (!seen.has(item.id)) {
-      merged.push(toCleanupCandidate(item));
-    }
-  }
-  return merged;
-}
-
-function cleanupBytesFor(
-  candidate: CleanupCandidateView,
-  fallbackItems: CleanupItemViewData[],
-): number {
-  const matched = fallbackItems.find((item) => item.id === candidate.thread_id);
-  if (matched) return Math.round(matched.bytesMb * 1024 * 1024);
+function cleanupBytesFor(candidate: CleanupCandidateView): number {
   return Math.max(4 * 1024, Math.round(candidate.total_tokens * BYTES_PER_TOKEN_ESTIMATE));
 }
 
@@ -93,10 +56,8 @@ function cleanupUpdatedLabel(updatedAtMs: number): string {
 }
 
 export function HistoryCleanupSubview({
-  cleanupItems,
   cleanedIds,
   onClean,
-  onCleanAll,
 }: HistoryCleanupSubviewProps) {
   const [cleanupCandidates, setCleanupCandidates] = useState<CleanupCandidateView[]>([]);
   const [cleanupLoading, setCleanupLoading] = useState(false);
@@ -118,19 +79,14 @@ export function HistoryCleanupSubview({
     preserved: boolean;
   } | null>(null);
 
-  const cleanupItemsKey = useMemo(
-    () => (cleanupItems ?? []).map((item) => `${item.id}:${item.bytesMb}`).join('|'),
-    [cleanupItems],
-  );
-
   const loadCandidates = useCallback(() => {
     let cancelled = false;
     setCleanupLoading(true);
     setCleanupError(null);
-    listCleanupCandidates(() => (cleanupItems ?? []).map(toCleanupCandidate))
+    listCleanupCandidates()
       .then((fetched) => {
         if (!cancelled) {
-          setCleanupCandidates(mergeCleanupCandidates(fetched, cleanupItems ?? []));
+          setCleanupCandidates(fetched);
         }
       })
       .catch(() => {
@@ -144,9 +100,9 @@ export function HistoryCleanupSubview({
     return () => {
       cancelled = true;
     };
-  }, [cleanupItems]);
+  }, []);
 
-  useEffect(() => loadCandidates(), [loadCandidates, cleanupItemsKey]);
+  useEffect(() => loadCandidates(), [loadCandidates]);
 
   useEffect(() => {
     setVisibleCount(CLEANUP_PAGE_SIZE);
@@ -186,12 +142,12 @@ export function HistoryCleanupSubview({
     });
     if (sortMode === 'size') {
       return list.sort((a, b) => {
-        const diff = cleanupBytesFor(b, cleanupItems ?? []) - cleanupBytesFor(a, cleanupItems ?? []);
+        const diff = cleanupBytesFor(b) - cleanupBytesFor(a);
         return diff !== 0 ? diff : b.updated_at_ms - a.updated_at_ms;
       });
     }
     return list.sort((a, b) => b.updated_at_ms - a.updated_at_ms);
-  }, [ageFilter, availableCandidates, cleanupItems, cleanupSearch, protectedIds, sortMode]);
+  }, [ageFilter, availableCandidates, cleanupSearch, protectedIds, sortMode]);
 
   const visibleCandidates = filteredCandidates.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredCandidates.length - visibleCandidates.length);
@@ -203,10 +159,10 @@ export function HistoryCleanupSubview({
   const selectedBytes = useMemo(
     () =>
       selectedCandidates.reduce(
-        (sum, candidate) => sum + cleanupBytesFor(candidate, cleanupItems ?? []),
+        (sum, candidate) => sum + cleanupBytesFor(candidate),
         0,
       ),
-    [cleanupItems, selectedCandidates],
+    [selectedCandidates],
   );
 
   const toggleSelected = (threadId: string) => {
@@ -241,10 +197,9 @@ export function HistoryCleanupSubview({
       const cleanedTargets = targets.filter((candidate) => !skippedIds.has(candidate.thread_id));
       const cleanedTargetIds = cleanedTargets.map((candidate) => candidate.thread_id);
       const reclaimedBytes = cleanedTargets.reduce(
-        (sum, candidate) => sum + cleanupBytesFor(candidate, cleanupItems ?? []),
+        (sum, candidate) => sum + cleanupBytesFor(candidate),
         0,
       );
-      const nextCleaned = new Set([...cleanedSet, ...cleanedTargetIds]);
       setCleanedLocally((prev) => Array.from(new Set([...prev, ...cleanedTargetIds])));
       setSelectedIds((prev) => prev.filter((id) => !cleanedTargetIds.includes(id)));
       setCleanupResult({
@@ -255,9 +210,6 @@ export function HistoryCleanupSubview({
       });
       setConfirming(false);
       onClean?.(cleanedTargetIds);
-      if (cleanupCandidates.every((candidate) => nextCleaned.has(candidate.thread_id))) {
-        onCleanAll?.();
-      }
     } catch {
       setCleanupError('清理未完成，请稍后重试');
     } finally {
@@ -361,7 +313,7 @@ export function HistoryCleanupSubview({
           <li className="dim cleanup-empty">没有符合条件的可清理会话</li>
         )}
         {visibleCandidates.map((candidate) => {
-          const bytes = cleanupBytesFor(candidate, cleanupItems ?? []);
+          const bytes = cleanupBytesFor(candidate);
           const selected = selectedIds.includes(candidate.thread_id);
           return (
             <li

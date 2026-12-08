@@ -1,87 +1,15 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import {
-  CONFIG_NAV_SPACES,
-  LEFT_PLUGIN_STACK,
-  LIBRARY_NAV_SPACES,
-  SPACE_REGISTRY,
-  STUDIO_NAV_SPACES,
-  UTILITY_NAV_SPACES,
-} from '../src/app/spaces.ts';
-import {
-  mergeScopedTelemetryOverview,
-  reconcileTurnAckMessages,
-  reconcileTurnMessage,
-  toThreadRecord,
-} from '../src/app/useTauriKernelSync.ts';
-import {
-  resolveCodeWorkspaceId,
-  selectScopedThread,
-  upsertRoleRoute,
-} from '../src/app/useWorkbenchActions.ts';
-import type { SpaceId, StudioSessionCtx } from '../src/contracts/os.ts';
-import type { VideoNodeKind, VoiceDocument } from '../src/contracts/video-studio.ts';
-import {
-  loadCodeWorkspacesSeed,
-  loadShellTelemetrySeed,
-  loadVideoProjectSeed,
-  loadVideoWorkspacesSeed,
-} from '../src/lib/external-seeds.ts';
-import {
-  humanizeEffort,
-  humanizeNodeKind,
-  humanizePoolId,
-  humanizeRoleId,
-  humanizeSandbox,
-  humanizeTier,
-} from '../src/lib/humanize.ts';
-import { t, TRANSLATIONS, type TranslationKey } from '../src/lib/i18n.ts';
-import * as bridgeExports from '../src/lib/bridge.ts';
-import {
-  cancelTurn,
-  formatBridgeError,
-  KernelCommandError,
-  listThreadNodes,
-  registerWorkspace,
-  steerTurn,
-  switchBranch,
-} from '../src/lib/bridge.ts';
-import {
-  cancelStudioTurn,
-  fetchThreadHistory,
-  historyViewToTurnMessages,
-  registerStudioWorkspace,
-  steerStudioTurn,
-  switchThreadBranch,
-} from '../src/lib/thread-actions.ts';
-import {
-  ExternalSeedCodeAdapter,
-  TauriCodeStudioAdapter,
-} from '../src/studios/code/ports/codeStudioPort.ts';
-import {
-  ExternalSeedVideoAdapter,
-  TauriVideoStudioAdapter,
-} from '../src/studios/video/ports/videoStudioPort.ts';
+import type { StudioSessionCtx } from '../src/contracts/os.ts';
+import { formatBridgeError, KernelCommandError } from '../src/lib/bridge.ts';
+import { TauriCodeStudioAdapter } from '../src/studios/code/ports/codeStudioPort.ts';
+import { TauriVideoStudioAdapter } from '../src/studios/video/ports/videoStudioPort.ts';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(TESTS_DIR, '..');
 const SRC_ROOT = path.join(WEB_ROOT, 'src');
-
-function walkFiles(dir: string, predicate?: (fullPath: string) => boolean): string[] {
-  const results: string[] = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...walkFiles(fullPath, predicate));
-    } else if (!predicate || predicate(fullPath)) {
-      results.push(fullPath);
-    }
-  }
-  return results;
-}
 
 function withMockTauriInternals<T>(
   internals: NonNullable<Window['__TAURI_INTERNALS__']>,
@@ -110,54 +38,6 @@ function withMockTauriInternals<T>(
   } catch (err) {
     restore();
     throw err;
-  }
-}
-
-function assertStrictVoiceDocSchema(doc: VoiceDocument): void {
-  const allowedTopKeys = new Set(['version', 'title', 'voice', 'sentences', 'audio', 'updatedAt']);
-  for (const key of Object.keys(doc)) {
-    assert.ok(allowedTopKeys.has(key), `unexpected top-level voice key: ${key}`);
-  }
-  assert.equal(doc.version, 1);
-  assert.equal(typeof doc.title, 'string');
-  assert.ok(doc.voice === null || /^m_[0-9a-f]{32}$/.test(doc.voice), 'invalid voice timbre id');
-  assert.ok(!Number.isNaN(Date.parse(doc.updatedAt)), 'updatedAt must be valid ISO date');
-  assert.ok(Array.isArray(doc.sentences) && doc.sentences.length > 0);
-
-  const allowedSentenceKeys = new Set([
-    'id',
-    'text',
-    'voice',
-    'gapAfter',
-    'state',
-    'error',
-    'audio',
-    'recognized',
-    'diff',
-    'words',
-  ]);
-  const allowedAudioKeys = new Set(['file', 'duration', 'sha256', 'sampleRate']);
-
-  for (const sentence of doc.sentences) {
-    for (const key of Object.keys(sentence)) {
-      assert.ok(allowedSentenceKeys.has(key), `unexpected sentence key: ${key}`);
-    }
-    assert.ok(typeof sentence.id === 'string' && sentence.id.length > 0);
-    assert.equal(typeof sentence.text, 'string');
-    assert.ok(['empty', 'ready', 'stale', 'failed'].includes(sentence.state));
-    if (sentence.voice !== undefined) {
-      assert.match(sentence.voice, /^m_[0-9a-f]{32}$/);
-    }
-    if (sentence.gapAfter !== undefined) {
-      assert.ok(sentence.gapAfter >= 0 && sentence.gapAfter <= 60);
-    }
-    if (sentence.audio) {
-      for (const aKey of Object.keys(sentence.audio)) {
-        assert.ok(allowedAudioKeys.has(aKey), `unexpected audio key: ${aKey}`);
-      }
-      assert.match(sentence.audio.sha256, /^[0-9a-f]{64}$/);
-      assert.ok(sentence.audio.duration > 0);
-    }
   }
 }
 

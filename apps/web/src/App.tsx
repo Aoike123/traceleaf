@@ -5,6 +5,8 @@
  * with center-right `Overview` & far-right `agy-lens` floating popovers in the 40px TitleBar.
  */
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { hasTauriKernel } from './lib/bridge.ts';
+import { useLocalPreference } from './app/useLocalPreference.ts';
 import { CenterStageRouter } from './app/CenterStageRouter.tsx';
 import { ensureBuiltinStudiosRegistered } from './app/registerBuiltinStudios.tsx';
 import {
@@ -47,7 +49,22 @@ const WorkbenchTitleBar = memo(function WorkbenchTitleBar(
   );
 });
 
+function DisconnectedScreen() {
+  const [lang] = useLocalPreference<'zh' | 'en'>('lang', 'zh');
+  return (
+    <main className="tauri-disconnected-screen" data-testid="tauri-disconnected-screen">
+      <h1>{lang === 'en' ? 'Meridian desktop Tauri kernel required' : '需要 Meridian 桌面端（Tauri 内核）运行'}</h1>
+    </main>
+  );
+}
+
 export const WorkbenchShell = memo(function WorkbenchShell() {
+  const ops = useOperationsCatalog();
+  if (ops.bridgeStatus === 'disconnected') return <DisconnectedScreen />;
+  return <ConnectedWorkbenchShell />;
+});
+
+const ConnectedWorkbenchShell = memo(function ConnectedWorkbenchShell() {
   const nav = useShellNavigation();
   const ops = useOperationsCatalog();
   const session = useKernelSession();
@@ -186,19 +203,16 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
             ? nav.lang === 'en'
               ? 'Connecting to Tauri kernel'
               : '正在连接 Tauri 内核'
-            : ops.bridgeStatus === 'error'
-              ? nav.lang === 'en'
-                ? `Tauri kernel connection failed: ${ops.bridgeError ?? ''}`
-                : `Tauri 内核连接失败：${ops.bridgeError ?? ''}`
-              : nav.lang === 'en'
-                ? 'Preview mode'
-                : '预览模式'}
+            : nav.lang === 'en'
+              ? `Tauri kernel connection failed: ${ops.bridgeError ?? ''}`
+              : `Tauri 内核连接失败：${ops.bridgeError ?? ''}`}
       </span>
     </div>
   );
 });
 
 export function App() {
+  if (!hasTauriKernel()) return <DisconnectedScreen />;
   return (
     <WorkbenchProvider>
       <WorkspaceViewRegistryProvider>

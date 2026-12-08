@@ -1,6 +1,6 @@
 /**
  * Clean telemetry view-model types and honest empty defaults for Overview, Quota,
- * History, and Live panes. Decouples runtime UI from `workspace-fixtures` / `preview-data`.
+ * History, and Live panes.
  */
 import type { ContextBreakdown, WorkedStep } from '../contracts/os.ts';
 

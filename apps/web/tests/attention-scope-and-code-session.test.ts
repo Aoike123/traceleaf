@@ -1,67 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ackQueueHeadDispatch,
   approveVideoPhaseGateAction,
   buildCodeSessionCtx,
-  dispatchStudioTurnAction,
-  enqueueThreadQueueItem,
-  failQueueHeadDispatch,
   findMatchingPhaseGateAttention,
-  getNextAutoDispatchItem,
-  markQueueHeadDispatching,
-  migrateThreadQueueScope,
-  resolveAssistantFocus,
   resolveAtomicJumpBinding,
   selectScopedThread,
-  steerTurnAction,
-  type TurnQueueMap,
 } from '../src/app/hooks/threadStreamingReducer.ts';
 import { createThreadMessagesStore } from '../src/app/contexts/threadMessagesStore.ts';
 import type { ThreadRecord } from '../src/contracts/os.ts';
-import type { VideoCanvasDocument, VideoFocusSelection } from '../src/contracts/video-studio.ts';
+import type { VideoCanvasDocument } from '../src/contracts/video-studio.ts';
 import {
   buildAmbiguousResolutionPayload,
   filterScopedPendingAttentions,
   mapAttentionToApprovalCards,
 } from '../src/lib/bridge/attention-cards.ts';
-import {
-  configurePreviewSimulation,
-  createThread,
-  resetPreviewSimulation,
-  resolveEffectiveBridgeInfo,
-  sendTurn,
-} from '../src/lib/bridge/core.ts';
+import { resolveEffectiveBridgeInfo, sendTurn } from '../src/lib/bridge/core.ts';
 import { getQuickJumpShortcutLabel, t } from '../src/lib/i18n.ts';
-import { resolveRetryDispatch } from '../src/shell/composerMeta.ts';
-import {
-  createEmptyTrashSnapshot,
-  executeLockedBatchTrashDelete,
-} from '../src/stages/assets/assetTrashBatch.ts';
-import {
-  pushCompositionHistory,
-  redoCompositionHistory,
-  undoCompositionHistory,
-  type CompositionHistoryMap,
-} from '../src/studios/video/director/timelineHistory.ts';
-import {
-  configurePreviewVideoPort,
-  ExternalSeedVideoAdapter,
-  resetPreviewVideoPort,
-} from '../src/studios/video/ports/previewVideoPort.ts';
 import {
   canvasDocumentReducer,
   INITIAL_CANVAS_STATE,
 } from '../src/studios/video/state/useCanvasDocumentActions.ts';
-import { reloadSingleConflictedSlot } from '../src/studios/video/state/useVideoWorkspace.ts';
-import { compositionSaveSlot, type WorkspaceSaves } from '../src/studios/video/state/workspaceSaveQueue.ts';
-import {
-  createEmptyComposition,
-  DEFAULT_ASPECT_STORAGE_KEY,
-  DEFAULT_FPS_STORAGE_KEY,
-  readVideoCreationDefaults,
-  resolveVideoAspectDimensions,
-} from '../src/studios/video/ports/videoPortShared.ts';
 
 function withMockTauriInvoke<T>(
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>,
@@ -400,34 +359,12 @@ test('Unverified ambiguous alerts stay in global drawer with Unverified Source b
   assert.equal(cards[0]?.mediaJobId, 'job_orphan_9');
   assert.equal(cards[0]?.methodId, 'method_v1');
 
-  // Preview state machine validation & handshake gating
+  // Desktop handshake gating
   assert.equal(resolveEffectiveBridgeInfo('tauri', 'connecting').kernelConnected, false);
   assert.equal(resolveEffectiveBridgeInfo('tauri', 'error').kernelConnected, false);
   assert.equal(resolveEffectiveBridgeInfo('tauri', 'connected').kernelConnected, true);
 
-  resetPreviewSimulation();
-  await assert.rejects(
-    () =>
-      sendTurn('thr_missing_in_preview', { text: 'hello' }),
-    /Thread .* does not exist/i,
-  );
-  const created = await createThread({
-    workspace_id: 'ws_sim',
-    studio_id: 'code',
-    role_id: 'rust_architect',
-    title: 'Sim Thread',
-    track: { track: 'adaptive', pool_chain: [], model: null, reasoning_effort: null },
-  });
-  configurePreviewSimulation({
-    failNextByCommand: {
-      send_turn: { message: 'simulated IPC reject' },
-    },
-  });
-  await assert.rejects(
-    () => sendTurn(created.thread_id, { text: 'hello' }),
-    /simulated IPC reject/,
-  );
-  resetPreviewSimulation();
+  await assert.rejects(sendTurn('thread', { text: 'hello' }), { code: 'TAURI_RUNTIME_REQUIRED' });
 
   // ThreadMessagesStore per-threadId subscription isolation
   const msgStore = createThreadMessagesStore();

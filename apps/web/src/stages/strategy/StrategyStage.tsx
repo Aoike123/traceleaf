@@ -11,13 +11,7 @@ import {
   resolveMethodComboBindingFallback,
 } from '../../app/hooks/trackResolution.ts';
 import { useWorkbench } from '../../app/WorkbenchContext.tsx';
-import type {
-  ParamPriority,
-  RoleProfile,
-  RoleRoute,
-  RoleViewData,
-  StudioId,
-} from '../../contracts/os.ts';
+import type { ParamPriority, RoleProfile, RoleRoute, StudioId } from '../../contracts/os.ts';
 import { CloseIcon, PlusIcon } from '../../shell/Icons.tsx';
 import { WorkshopStage } from '../workshop/WorkshopStage.tsx';
 import { GuardrailsPanel } from './GuardrailsPanel.tsx';
@@ -42,7 +36,6 @@ export interface StrategyStageProps {
   profiles: RoleProfile[];
   error?: string;
   onChange: () => void;
-  roles: RoleViewData[];
   routes: RoleRoute[];
   onChangeRoute: (
     roleId: string,
@@ -58,7 +51,6 @@ const TABS = ['模型组合 Hub', '角色分工与备用池', '做法库', '全�
 export function StrategyStage({
   profiles,
   routes,
-  roles,
   poolOptions,
   onChangeRoute,
   onChange,
@@ -587,7 +579,6 @@ export function StrategyStage({
         <RoleRoutingPanel
           profiles={profiles}
           routes={routes}
-          roles={roles}
           poolOptions={poolOptions}
           onChangeRoute={onChangeRoute}
           onChange={onChange}

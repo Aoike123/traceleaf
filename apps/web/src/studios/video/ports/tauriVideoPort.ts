@@ -179,9 +179,6 @@ export class TauriVideoStudioAdapter implements VideoStudioPort {
       'video',
       resolvedCtx,
       { name, arguments: args },
-      () => {
-        throw new Error('视频内核未连接');
-      },
     );
     if (!result.ok || !result.content[0]) {
       throw new Error(result.content[0]?.error ?? `工具 ${name} 执行未返回有效结果`);

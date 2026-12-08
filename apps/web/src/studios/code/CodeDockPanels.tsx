@@ -9,7 +9,6 @@ import type {
   PlaybookRun,
   UnifiedMethod,
 } from '../../contracts/os.ts';
-import type { WorktreeSeedContext } from '../../lib/external-seeds.ts';
 import { ChevronIcon, TerminalIcon } from '../../shell/Icons.tsx';
 import { PlaybookSteps } from '../../shell/PlaybookSteps.tsx';
 import type { CodeReadResult } from './ports/codeStudioPort.ts';
@@ -32,7 +31,6 @@ export interface CodeDockPanelsProps {
   ptyRunning: boolean;
   ptyHistory: PtyHistoryEntry[];
   ptyError: string;
-  seedContext?: WorktreeSeedContext | null;
   onToggleDiff: (filePath: string) => void;
   onToggleAllDiffs: () => void;
   onMergeCheck: () => void;
@@ -61,7 +59,6 @@ export function CodeDockPanels({
   ptyRunning,
   ptyHistory,
   ptyError,
-  seedContext,
   onToggleDiff,
   onToggleAllDiffs,
   onMergeCheck,
@@ -271,7 +268,7 @@ export function CodeDockPanels({
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <TerminalIcon />
-            <span>{seedContext?.pty.label ?? (isEn ? 'Workspace Terminal' : '工作区终端')}</span>
+            <span>{(isEn ? 'Workspace Terminal' : '工作区终端')}</span>
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             {lastPty && (
@@ -286,15 +283,12 @@ export function CodeDockPanels({
             >
               {lastPty
                 ? `exit ${lastPty.exitCode ?? '?'} · ${lastPty.durationMs}ms`
-                : seedContext?.pty.status ?? (isEn ? 'Ready' : '就绪')}
+                : (isEn ? 'Ready' : '就绪')}
             </span>
           </span>
         </button>
         {ptyOpen && (
           <div className="pty-body">
-            {ptyHistory.length === 0 && seedContext?.pty.lines && (
-              <div>{seedContext.pty.lines.join('\n')}</div>
-            )}
             {ptyHistory.map((entry) => (
               <div
                 key={entry.id}

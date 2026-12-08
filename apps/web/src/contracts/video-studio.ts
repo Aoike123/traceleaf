@@ -483,7 +483,7 @@ export interface VideoPortCapabilities {
 }
 
 export interface VideoStudioPort {
-  readonly mode: 'tauri' | 'standalone-seed' | 'unconnected';
+  readonly mode: 'tauri' | 'unconnected';
   readonly capabilities: VideoPortCapabilities;
 
   scanWorkspace(ctx: StudioSessionCtx): Promise<WorkspaceScanResult>;
@@ -556,45 +556,4 @@ export interface VideoStudioPort {
   evaluateQa(projectId: string, methodId: string, version: number): Promise<QaGateReport>;
   scanLegacyLibrary(ctx: StudioSessionCtx): Promise<LegacyInventory>;
   importLegacyAssets(ids: string[]): Promise<LegacyInventory>;
-}
-
-/* ---------- Library Contact Sheet & External Project Seed Schemas ---------- */
-
-export interface VideoLibraryAsset {
-  id: string;
-  category: 'template' | 'timbre';
-  title: string;
-  subtitle: string;
-  description: string;
-  durationSec?: number;
-  aspect?: string;
-  timbreId?: VoiceTimbreId;
-  tags: string[];
-  previewColors?: [string, string];
-  compositionTemplate?: CompositionDocument;
-}
-
-export interface VideoProjectSeed {
-  project: VideoProjectEntry;
-  workspace: {
-    id: string;
-    rootPath: string;
-    displayName: string;
-  };
-  files: WorkspaceFileEntry[];
-  canvas: VideoCanvasDocument;
-  compositions: Record<string, CompositionDocument>;
-  voiceDocs: Record<string, VoiceDocument>;
-  textFiles: Record<string, string>;
-  mediaPreviews: Record<
-    string,
-    {
-      kind: 'image' | 'video' | 'audio';
-      title: string;
-      subtitle: string;
-      accent?: string;
-      durationSec?: number;
-      svgMarkup?: string;
-    }
-  >;
 }

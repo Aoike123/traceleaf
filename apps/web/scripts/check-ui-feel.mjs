@@ -16,10 +16,9 @@ const SRC_ROOT = path.resolve(__dirname, '..', 'src');
 
 const TARGET_EXTS = new Set(['.ts', '.tsx', '.css', '.js']);
 const ALLOW_HEX_TOKEN_FILES = new Set(['design/tokens.css']);
-const ALLOW_TELEMETRY_BLUE_FILES = new Set([
-  'design/telemetry.css',
-  'lib/workspace-fixtures/quota-fixtures.ts',
-]);
+const ALLOW_TELEMETRY_BLUE_FILES = new Set(['design/telemetry.css']);
+
+const REMOVED_PREVIEW_STACK = /preview-data|workspace-fixtures|external-seeds|previewVideoPort|ExternalSeedCodeAdapter|ExternalSeedVideoAdapter|getPreviewSession|getPreviewKernelState|configurePreviewSimulation|resetPreviewSimulation|lib[\\/]seeds[\\/]/i;
 
 const HEX_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?![0-9a-fA-F_-])/g;
 
@@ -1191,9 +1190,12 @@ function checkCssAstNode(node, relPath, violations, insideKeyframes = false, css
 export function lintUiFeelContent({ relPath, content, sharedCssContext = null }) {
   const normalizedRel = relPath.split(path.sep).join('/');
   const ext = path.extname(normalizedRel);
+  const violations = [];
+  const removed = normalizedRel.match(REMOVED_PREVIEW_STACK) ?? content.match(REMOVED_PREVIEW_STACK);
+  if (removed) violations.push(`${normalizedRel}: forbidden preview stack reference "${removed[0]}"`);
+  if (!TARGET_EXTS.has(ext)) return violations;
   const stripped = stripCommentsPreserveLines(content, ext);
   const lines = stripped.split(/\r?\n/);
-  const violations = [];
 
   if (ext === '.css') {
     const ast = parseCssAst(stripped);
@@ -1305,7 +1307,7 @@ function walkFiles(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...walkFiles(full));
-    } else if (TARGET_EXTS.has(path.extname(entry.name))) {
+    } else if (entry.isFile()) {
       out.push(full);
     }
   }

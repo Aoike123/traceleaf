@@ -6,7 +6,7 @@ import {
   detectBridgeStatus,
   probePoolEndpoint,
 } from '../src/lib/bridge.ts';
-import { getPreviewKernelState } from '../src/lib/bridge/core.ts';
+import { hasTauriKernel, TauriRuntimeRequiredError } from '../src/lib/bridge.ts';
 import { t } from '../src/lib/i18n.ts';
 import {
   computeComposerPopoverPosition,
@@ -19,7 +19,8 @@ import {
   isLiveBrowserSessionVisible,
   resolveBrowserTriggerAction,
 } from '../src/shell/shellTelemetryHelpers.ts';
-import { ExternalSeedCodeAdapter } from '../src/studios/code/ports/codeStudioPort.ts';
+import { createVideoStudioPort } from '../src/studios/video/ports/videoStudioPort.ts';
+import { createCodeStudioPort } from '../src/studios/code/ports/codeStudioPort.ts';
 
 function makeTrack(overrides: Partial<ExecutionTrack> = {}): ExecutionTrack {
   return {
@@ -201,39 +202,24 @@ test('Dual overview labels are distinct and workspace activity deduplicates task
   assert.equal(empty.items.length, 0);
 });
 
-test('bridgeStatus separates connecting/connected/preview/error and preview probes + shell label [模拟预览]', async () => {
-  assert.equal(detectBridgeStatus(), 'preview');
+test('disconnected bridge and studio ports reject commands with a typed runtime error', async () => {
+  assert.equal(hasTauriKernel(), false);
+  assert.equal(detectBridgeStatus(), 'disconnected');
   assert.equal(detectBridgeStatus('tauri'), 'connecting');
   assert.equal(describeBridgeStatus('connecting').label, '正在连接内核…');
   assert.equal(describeBridgeStatus('connected').label, '内核已连接');
-  assert.equal(describeBridgeStatus('preview').label, '预览模式');
-  assert.equal(describeBridgeStatus('preview').title, '浏览器预览模式（未连接桌面内核）');
+  assert.equal(describeBridgeStatus('disconnected').label, '未连接');
   assert.equal(describeBridgeStatus('error', 'handshake timeout').title, 'handshake timeout');
 
-  const firstEndpointId = getPreviewKernelState().endpoints[0]?.id ?? 'ep-preview-test';
-  const probe = await probePoolEndpoint(firstEndpointId);
-  assert.match(probe.message, /\[模拟预览\]/);
-  const missingProbe = await probePoolEndpoint('ep-missing-preview');
-  assert.equal(missingProbe.ok, false);
-  assert.match(missingProbe.message, /\[模拟预览\]/);
-
-  const adapter = new ExternalSeedCodeAdapter();
-  const ctx = {
-    workspace_id: 'ws-test',
-    studio_id: 'code',
-    thread_id: 'th-test',
-    root_path: '/repo/demo',
-    role_id: 'rust_architect',
-  };
-
-  const simStatus = await adapter.runShell(ctx, 'git status');
-  assert.equal(simStatus.exit_code, 0);
-  assert.match(simStatus.stdout, /\[模拟预览\]/);
-
-  const unsimulated = await adapter.runShell(ctx, 'cargo test --workspace');
-  assert.notEqual(unsimulated.exit_code, 0);
-  assert.equal(unsimulated.exit_code, 127);
-  assert.match(unsimulated.stderr, /\[模拟预览\]/);
+  const port = createCodeStudioPort(false);
+  assert.equal(port.mode, 'unconnected');
+  const ctx = { studio_id: 'code', workspace_id: 'ws', root_path: '/repo', thread_id: 'thread', role_id: 'coder' };
+  await assert.rejects(port.runShell(ctx, 'git status'), TauriRuntimeRequiredError);
+  await assert.rejects(port.loadCatalog(), TauriRuntimeRequiredError);
+  assert.equal(createVideoStudioPort(false, true).mode, 'unconnected');
+  assert.equal(createVideoStudioPort(false, false).mode, 'unconnected');
+  await assert.rejects(probePoolEndpoint('ep'), (err) =>
+    err instanceof TauriRuntimeRequiredError && err.code === 'TAURI_RUNTIME_REQUIRED' && err.command === 'probe_pool_endpoint');
 });
 
 test('Inline browser trigger separates session inspection from explicit human takeover', () => {

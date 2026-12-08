@@ -38,7 +38,6 @@ import {
   upsertEmployee,
   upsertPoolEndpoint,
   type ProbeEndpointResult,
-  type RuntimeBridgeInfo,
   type ThreadSummary,
   type UpsertPoolEndpointRequest,
 } from '../../lib/bridge.ts';
@@ -54,7 +53,6 @@ export function upsertRoleRoute(list: RoleRoute[], nextRoute: RoleRoute): RoleRo
 }
 
 export interface UseApprovalAndPoolActionsParams {
-  bridge: RuntimeBridgeInfo;
   endpoints: PoolEndpoint[];
   setEndpoints: Dispatch<SetStateAction<PoolEndpoint[]>>;
   roleRoutes: RoleRoute[];
@@ -130,7 +128,7 @@ export function useApprovalAndPoolActions(params: UseApprovalAndPoolActionsParam
       explicitFallbackPoolIds?: string[],
     ): Promise<void> => {
       if (!poolId) return;
-      const { bridge, roleRoutes, setRoleRoutes, pushMessage } = paramsRef.current;
+      const { roleRoutes, setRoleRoutes, pushMessage } = paramsRef.current;
       const existingRoute = explicitStudioId
         ? roleRoutes.find((r) => r.role_id === roleId && r.studio_id === explicitStudioId)
         : roleRoutes.find((r) => r.role_id === roleId);
@@ -141,16 +139,6 @@ export function useApprovalAndPoolActions(params: UseApprovalAndPoolActionsParam
           ? 'video'
           : 'code');
       const fallbackPoolIds = explicitFallbackPoolIds ?? existingRoute?.fallback_pool_ids ?? [];
-
-      const optimistic: RoleRoute = {
-        role_id: roleId,
-        studio_id: studioId,
-        primary_pool_id: poolId,
-        fallback_pool_ids: fallbackPoolIds,
-      };
-      setRoleRoutes((prev) => upsertRoleRoute(prev, optimistic));
-
-      if (bridge.mode !== 'tauri') return;
 
       try {
         const saved = await setRoleRoute({
@@ -167,9 +155,6 @@ export function useApprovalAndPoolActions(params: UseApprovalAndPoolActionsParam
         };
         setRoleRoutes((prev) => upsertRoleRoute(prev, normalized));
       } catch (err) {
-        if (existingRoute) {
-          setRoleRoutes((prev) => upsertRoleRoute(prev, existingRoute));
-        }
         pushMessage('ops', `更新角色路由 ${studioId}:${roleId} 失败: ${formatBridgeError(err)}`);
         throw err;
       }
@@ -186,10 +171,7 @@ export function useApprovalAndPoolActions(params: UseApprovalAndPoolActionsParam
       );
 
       try {
-        const saved = await togglePoolEndpoint(id, nextEnabled, () => ({
-          ...target,
-          enabled: nextEnabled,
-        }));
+        const saved = await togglePoolEndpoint(id, nextEnabled);
         setEndpoints((prev) => prev.map((ep) => (ep.id === saved.id ? saved : ep)));
       } catch (err) {
         setEndpoints((prev) =>
@@ -243,10 +225,9 @@ export function useApprovalAndPoolActions(params: UseApprovalAndPoolActionsParam
     };
 
     const handleChangeStrategy = (poolId: string, strategy: RoutingStrategy) => {
-      const { bridge, poolStrategies, setPoolStrategies, pushMessage } = paramsRef.current;
+      const { poolStrategies, setPoolStrategies, pushMessage } = paramsRef.current;
       const previous = poolStrategies[poolId];
       setPoolStrategies((prev) => ({ ...prev, [poolId]: strategy }));
-      if (bridge.mode !== 'tauri') return;
 
       void setPoolStrategy(poolId, strategy)
         .then((saved) => {

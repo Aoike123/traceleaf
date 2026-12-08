@@ -175,7 +175,7 @@ export function useTauriKernelSync({
 
   useEffect(() => {
     if (bridge.mode !== 'tauri') {
-      setBridgeStatus?.('preview');
+      setBridgeStatus?.('disconnected');
       setBridgeError?.(undefined);
       return;
     }

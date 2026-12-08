@@ -1,58 +1,28 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import type { AttentionItem, CliDriverPreset, LlmCallTelemetry } from '../src/contracts/os.ts';
+import type { AttentionItem, LlmCallTelemetry } from '../src/contracts/os.ts';
 import {
-  browserCaptureToThread,
-  browserNavigate,
   buildTauriHistoryFixture,
   buildTauriOverviewFixture,
-  convertFileSrc,
   createThread,
-  deleteComboHub,
-  deleteDepartment,
-  deleteEmployee,
-  deletePoolEndpoint,
   deriveTauriCostMetrics,
   detectBridgeMode,
+  hasTauriKernel,
+  TauriRuntimeRequiredError,
   fetchBootstrapState,
-  forkThread,
-  getTelemetryOverview,
-  KernelCommandError,
-  linkMethodComboHub,
-  listAccounts,
   listCliDriverPresets,
-  listComboHubs,
   listDepartments,
-  listEmployees,
-  listPoolStrategies,
-  listRecentMediaJobs,
+  listRenderJobs,
+  listUnifiedMethods,
+  listGlobalAssets,
+  getTelemetryOverview,
   mapAttentionToApprovalCards,
-  probePoolEndpoint,
   resolveAttentionItem,
   sendTurn,
-  setEmployeeMethodHub,
-  setPoolStrategy,
   setRoleRoute,
-  studioCallTool,
   subscribeKernelEvent,
-  switchThreadComboHub,
-  switchTrack,
-  togglePoolEndpoint,
-  upsertComboHub,
-  upsertDepartment,
-  upsertEmployee,
-  upsertPoolEndpoint,
-  upsertUnifiedMethod,
-  listRenderJobs,
-  enqueueRender,
-  cancelQueuedRender,
   type BootstrapState,
-  type KernelEventName,
   type TelemetryOverview,
-  type UpsertPoolEndpointRequest,
 } from '../src/lib/bridge.ts';
 
 function withMockTauriInternals(
@@ -148,7 +118,27 @@ test('fetchBootstrapState invokes get_bootstrap_state via window.__TAURI_INTERNA
   );
 
   assert.equal(calls.length, 1);
-  assert.deepEqual(detectBridgeMode(), { kernelConnected: false, mode: 'preview' });
+  assert.deepEqual(detectBridgeMode(), { kernelConnected: false, mode: 'disconnected' });
+});
+
+test('a browser without Tauri invoke rejects bootstrap, catalogs, and video reads', async () => {
+  await withMockTauriInternals({}, async () => {
+    assert.equal(hasTauriKernel(), false);
+    const reads: Array<[string, () => Promise<unknown>]> = [
+      ['get_bootstrap_state', fetchBootstrapState],
+      ['list_cli_driver_presets', listCliDriverPresets],
+      ['list_departments', listDepartments],
+      ['list_unified_methods', listUnifiedMethods],
+      ['list_global_assets', listGlobalAssets],
+      ['get_bootstrap_state', () => listRenderJobs('workspace')],
+    ];
+    for (const [command, read] of reads) {
+      await assert.rejects(read(), (error) =>
+        error instanceof TauriRuntimeRequiredError &&
+        error.code === 'TAURI_RUNTIME_REQUIRED' &&
+        error.command === command);
+    }
+  });
 });
 
 test('resolveAttentionItem and setRoleRoute forward exact Tauri IPC commands and payloads', async () => {
@@ -222,12 +212,12 @@ test('resolveAttentionItem and setRoleRoute forward exact Tauri IPC commands and
   });
 });
 
-test('subscribeKernelEvent uses plugin:event|listen + transformCallback in Tauri mode and no-ops in preview mode', async () => {
-  // Preview mode safe no-op
-  const previewUnsub = subscribeKernelEvent('os://attention-updated', () => {
-    throw new Error('should not fire in preview mode');
+test('subscribeKernelEvent uses plugin:event|listen + transformCallback in Tauri mode and no-ops in disconnected mode', async () => {
+  // Disconnected mode safe no-op
+  const disconnectedUnsub = subscribeKernelEvent('os://attention-updated', () => {
+    throw new Error('should not fire in disconnected mode');
   });
-  previewUnsub();
+  disconnectedUnsub();
 
   const callbacks = new Map<number, (response: unknown) => void>();
   let nextCbId = 1;

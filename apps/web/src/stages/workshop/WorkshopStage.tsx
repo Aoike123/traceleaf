@@ -6,7 +6,7 @@ import {
   resolveMethodComboBindingFallback,
 } from '../../app/hooks/trackResolution.ts';
 import { useStudioDescriptors } from '../../app/WorkspaceViewRegistry.tsx';
-import type { MethodVersion, RolloutAction, UnifiedMethod, VideoProjectEntry } from '../../contracts/os.ts';
+import type { RolloutAction, UnifiedMethod, VideoProjectEntry } from '../../contracts/os.ts';
 import { detectBridgeMode, resolveAttentionItem } from '../../lib/bridge/core.ts';
 import {
   bindProjectMethod,
@@ -40,12 +40,12 @@ const methodFilters = [
   { value: 'pending', label: '待审批' },
 ];
 
-function mergeMethods(methods: UnifiedMethod[], changes: MethodChanges, connected: boolean) {
+function mergeMethods(methods: UnifiedMethod[], changes: MethodChanges) {
   const merged = new Map(methods.map((method) => [method.id, method]));
   for (const [id, change] of changes) {
     const listed = merged.get(id);
     if (!change) merged.delete(id);
-    else if (!listed || !connected || newestVersion(listed) < newestVersion(change)) merged.set(id, change);
+    else if (!listed || newestVersion(listed) < newestVersion(change)) merged.set(id, change);
   }
   return [...merged.values()];
 }
@@ -79,7 +79,7 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
   const [bindingError, setBindingError] = useState('');
   const [bindingReload, setBindingReload] = useState(0);
 
-  const catalog = mergeMethods(methods, changes, kernelConnected);
+  const catalog = mergeMethods(methods, changes);
   const needle = search.trim().toLowerCase();
   const items = catalog.filter((method) =>
     (!scope || method.scope === scope)
@@ -202,22 +202,7 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
     setBusy(true);
     setMessage(null);
     try {
-      let method = await upsertUnifiedMethod(request);
-      if (!kernelConnected) {
-        const previous = catalog.find((item) => item.id === method.id);
-        const returned = method.versions.find((item) => item.version === method.active_version);
-        if (returned) {
-          const nextVersion = previous ? newestVersion(previous) + 1 : method.active_version;
-          method = {
-            ...method,
-            scope: request.scope as UnifiedMethod['scope'],
-            active_version: nextVersion,
-            versions: [...(previous?.versions ?? []), {
-              ...returned, version: nextVersion, summary: request.summary,
-            } as MethodVersion],
-          };
-        }
-      }
+      const method = await upsertUnifiedMethod(request);
       remember(method.id, method);
       setScope('');
       setFilter('');
@@ -575,7 +560,7 @@ export function WorkshopStage({ methods, videoProjects, activeVideoProjectId, on
                       className="btn-ink"
                       disabled={busy || !currentBinding || (
                         currentBinding.method_id === selected.id &&
-                        (!kernelConnected || currentBinding.method_version === selected.active_version)
+                        currentBinding.method_version === selected.active_version
                       )}
                       onClick={() => void bind(selected.id)}
                     >

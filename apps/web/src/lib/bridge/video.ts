@@ -4,9 +4,7 @@
  */
 import type { LegacyInventory, QaGateReport, RenderJob } from '../../contracts/os.ts';
 import {
-  detectBridgeMode,
   fetchBootstrapState,
-  getPreviewSession,
   invokeKernel,
   studioCallTool,
 } from './core.ts';
@@ -98,9 +96,6 @@ async function callVideoTool<T>(
     'video',
     ctx,
     { name, arguments: args },
-    () => {
-      throw new Error('视频内核已断开');
-    },
   );
   if (!result.ok || !result.content[0]) {
     throw new Error(result.content[0]?.error ?? '视频工具没有返回结果');
@@ -127,11 +122,9 @@ async function readLegacyInventory(ctx: VideoToolContext): Promise<LegacyInvento
 
 export async function evaluateQaGate(projectId: string, methodId: string, version: number) {
   const args = { projectId, methodId, version };
-  const previewReport = () => getPreviewSession().evaluateQa(projectId, methodId, version);
-  if (!detectBridgeMode().kernelConnected) return previewReport();
 
   type Report = QaGateReport & { artifact?: { workspace_id: string; relative_path: string } };
-  const lookup = () => invokeKernel<Report>('evaluate_qa_gate', args, previewReport);
+  const lookup = () => invokeKernel<Report>('evaluate_qa_gate', args);
   const accounts = await listAccounts().catch(() => []);
 
   let slot: (typeof accounts)[number]['calendar'][number] | undefined;
@@ -221,7 +214,6 @@ export async function evaluateQaGate(projectId: string, methodId: string, versio
       return invokeKernel<QaGateReport>(
         'evaluate_qa_gate',
         { ...args, metrics: mapQaProbeMetrics(projectId, probe) },
-        previewReport,
       );
     }
   }
@@ -229,12 +221,10 @@ export async function evaluateQaGate(projectId: string, methodId: string, versio
 }
 
 export async function scanLegacyAssets(): Promise<LegacyInventory> {
-  if (!detectBridgeMode().kernelConnected) return getPreviewSession().inventory();
   return readLegacyInventory(await videoToolContext(false));
 }
 
 export async function importLegacyAssets(ids: string[]): Promise<LegacyInventory> {
-  if (!detectBridgeMode().kernelConnected) return getPreviewSession().importAssets(ids);
   const ctx = await videoToolContext(true);
   for (const sha256 of new Set(ids)) {
     const item = await callVideoTool<{
@@ -251,9 +241,6 @@ export async function importLegacyAssets(ids: string[]): Promise<LegacyInventory
 export async function listRenderJobs(
   workspaceId: string,
 ): Promise<{ jobs: RenderJob[]; limit: number }> {
-  if (!detectBridgeMode().kernelConnected) {
-    return { jobs: getPreviewSession().renderJobs(), limit: 2 };
-  }
   const ctx = await videoToolContext(false, workspaceId);
   const queue = await callVideoTool<{
     jobs: { job_id: string; deliverable_id?: string; workspace_id: string; status: RenderJob['state'] }[];
@@ -270,10 +257,6 @@ export async function listRenderJobs(
 }
 
 export async function enqueueRender(projectId: string, workspaceId: string) {
-  if (!detectBridgeMode().kernelConnected) {
-    getPreviewSession().enqueueRender(projectId);
-    return;
-  }
   const ctx = await videoToolContext(true, workspaceId);
   const jobId = crypto.randomUUID();
   await callVideoTool(ctx, 'vw_export_render', {
@@ -285,7 +268,5 @@ export async function enqueueRender(projectId: string, workspaceId: string) {
 }
 
 export function cancelQueuedRender(id: string) {
-  return invokeKernel<RenderJob[]>('cancel_queued_render', { id }, () =>
-    getPreviewSession().cancelRender(id),
-  );
+  return invokeKernel<RenderJob[]>('cancel_queued_render', { id });
 }

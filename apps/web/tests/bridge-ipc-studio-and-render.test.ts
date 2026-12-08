@@ -3,55 +3,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { AttentionItem, CliDriverPreset, LlmCallTelemetry } from '../src/contracts/os.ts';
+import type { CliDriverPreset } from '../src/contracts/os.ts';
 import {
   browserCaptureToThread,
-  browserNavigate,
-  buildTauriHistoryFixture,
-  buildTauriOverviewFixture,
   convertFileSrc,
-  createThread,
-  deleteComboHub,
-  deleteDepartment,
-  deleteEmployee,
-  deletePoolEndpoint,
-  deriveTauriCostMetrics,
-  detectBridgeMode,
-  fetchBootstrapState,
   forkThread,
-  getTelemetryOverview,
-  KernelCommandError,
-  linkMethodComboHub,
-  listAccounts,
   listCliDriverPresets,
-  listComboHubs,
-  listDepartments,
-  listEmployees,
   listPoolStrategies,
-  listRecentMediaJobs,
-  mapAttentionToApprovalCards,
-  probePoolEndpoint,
-  resolveAttentionItem,
-  sendTurn,
-  setEmployeeMethodHub,
   setPoolStrategy,
-  setRoleRoute,
   studioCallTool,
-  subscribeKernelEvent,
-  switchThreadComboHub,
-  switchTrack,
   togglePoolEndpoint,
-  upsertComboHub,
-  upsertDepartment,
-  upsertEmployee,
   upsertPoolEndpoint,
-  upsertUnifiedMethod,
   listRenderJobs,
   enqueueRender,
   cancelQueuedRender,
-  type BootstrapState,
   type KernelEventName,
-  type TelemetryOverview,
   type UpsertPoolEndpointRequest,
 } from '../src/lib/bridge.ts';
 
@@ -85,12 +51,7 @@ function withMockTauriInternals(
   }
 }
 
-test('listCliDriverPresets, upsertPoolEndpoint, and togglePoolEndpoint forward exact Tauri IPC commands and work in preview mode', async () => {
-  // Preview fallback behavior
-  const previewPresets = await listCliDriverPresets();
-  assert.ok(previewPresets.some((p) => p.driver_id === 'agy' && p.protocol === 'acp'));
-  assert.ok(previewPresets.some((p) => p.driver_id === 'codex' && p.protocol === 'codex_app_server'));
-
+test('listCliDriverPresets, upsertPoolEndpoint, and togglePoolEndpoint forward exact Tauri IPC commands', async () => {
   const request: UpsertPoolEndpointRequest = {
     id: 'ep_cli_agy_1',
     pool_id: 'pool_cli_agy',
@@ -109,15 +70,6 @@ test('listCliDriverPresets, upsertPoolEndpoint, and togglePoolEndpoint forward e
     max_concurrency: 2,
     enabled: true,
   };
-
-  const previewSaved = await upsertPoolEndpoint(request);
-  assert.equal(previewSaved.id, 'ep_cli_agy_1');
-  assert.equal(previewSaved.pool_id, 'pool_cli_agy');
-  assert.equal(previewSaved.endpoint_kind.kind, 'cli_driver');
-
-  const previewToggled = await togglePoolEndpoint('ep_cli_agy_1', false);
-  assert.equal(previewToggled.id, 'ep_cli_agy_1');
-  assert.equal(previewToggled.enabled, false);
 
   // Tauri IPC command & payload forwarding
   const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
@@ -286,34 +238,9 @@ test('listRenderJobs, enqueueRender, and cancelQueuedRender forward unified stud
 });
 
 test('forkThread, studioCallTool, convertFileSrc, secret forwarding, pool strategies, and browserCaptureToThread enforce IPC parity', async () => {
-  // Preview mode checks
-  assert.equal(convertFileSrc('D:\\Video\\clip.mp4'), null);
-  const previewFork = await forkThread('thr_src', 'node_3', '  Fork Title  ');
-  assert.ok(previewFork.thread_id.startsWith('thr_fork_'));
-  assert.equal(previewFork.active_leaf_id, 'node_3');
-
-  await assert.rejects(
-    () =>
-      studioCallTool(
-        'code',
-        {
-          studio_id: 'code',
-          workspace_id: 'ws_1',
-          root_path: 'D:\\Code\\demo',
-          thread_id: 'thr_1',
-          role_id: 'rust_architect',
-        },
-        { name: 'code_diff', arguments: {} },
-      ),
-    /Tauri 内核未连接/,
-  );
-
-  const previewStrat = await setPoolStrategy('pool_api_sticky', 'lowest_latency');
-  assert.deepEqual(previewStrat, { pool_api_sticky: 'lowest_latency' });
-
-  // Preview browser capture fails honestly when no frame exists
-  await browserNavigate('thr_browser_preview', 'https://example.com');
-  await assert.rejects(() => browserCaptureToThread('thr_browser_preview'), /无可截取/);
+  assert.equal(convertFileSrc('/clip.mp4'), null);
+  await assert.rejects(forkThread('thread', 'node'), { code: 'TAURI_RUNTIME_REQUIRED' });
+  await assert.rejects(browserCaptureToThread('thread'), { code: 'TAURI_RUNTIME_REQUIRED' });
 
   // Tauri mode checks
   const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
@@ -428,21 +355,6 @@ test('forkThread, studioCallTool, convertFileSrc, secret forwarding, pool strate
       assert.ok(capture.image_path.endsWith('cap.png'));
     },
   );
-
-  // Preview fallback for upsertPoolEndpoint with secret must never echo secret back in PoolEndpointView
-  const previewEp = await upsertPoolEndpoint({
-    id: 'ep_preview_secret',
-    pool_id: 'pool_api_sticky',
-    endpoint_kind: {
-      kind: 'llm_api',
-      protocol: 'openai_responses',
-      base_url: 'https://api.openai.com/v1',
-    },
-    credential_ref: 'vault:ep_preview_secret',
-    models: ['gpt-5.4'],
-    secret: 'sk-preview-only',
-  });
-  assert.equal('secret' in previewEp, false);
 
   assert.deepEqual(calls[0], {
     cmd: 'fork_thread',
