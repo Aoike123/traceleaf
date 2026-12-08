@@ -159,6 +159,20 @@ test('MultiTrackTimeline GPU transform preview computes drag/trim transforms wit
   assert.deepEqual(leftTrim.committedTime, { start: 3.0, duration: 3.0, in: 1.5 });
 });
 
+test('MultiTrackTimeline Esc-cancelled drag/trim keeps track-click suppression armed until pointerup', () => {
+  // Esc can cancel while the pointer is still down: the click guard must survive until
+  // the trailing pointerup, not reset from a setTimeout(0) scheduled during the cancel.
+  const timelineSrc = readSrc('studios/video/director/MultiTrackTimeline.tsx');
+  assert.match(timelineSrc, /const suppressTrackClickUntilPointerUp = \(\) => \{/);
+  assert.equal(
+    (timelineSrc.match(/suppressTrackClickUntilPointerUp\(\);/g) ?? []).length,
+    2,
+    'clip move and trim cancellation must both arm pointerup-aware click suppression',
+  );
+  assert.match(timelineSrc, /addEventListener\('pointerup', onRelease, \{ once: true \}\)/);
+  assert.match(timelineSrc, /trackClickSuppressionCleanupRef\.current\?\.\(\);/);
+});
+
 test('Canvas unified drag + auto-pan loop schedules a single rAF per frame and cancels cleanly', () => {
   const queue = new Map<number, () => void>();
   let nextId = 1;

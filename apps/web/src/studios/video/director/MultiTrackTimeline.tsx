@@ -125,7 +125,49 @@ export function MultiTrackTimeline({
   const activeGestureCleanupRef = useRef<(() => void) | null>(null);
   const timelineContainerRef = useRef<HTMLDivElement | null>(null);
   const suppressTrackClickRef = useRef(false);
+  const trackClickSuppressionCleanupRef = useRef<(() => void) | null>(null);
   const [gestureActive, setGestureActive] = useState(false);
+
+  /**
+   * `Escape` can cancel a clip move/trim while the pointer is still down. The browser
+   * only emits the trailing `click` after `pointerup`, so resetting suppression from a
+   * `setTimeout(0)` scheduled during cancel would re-enable `.vw-dir-track` background
+   * click deselection before the user actually releases the button. Hold the flag until
+   * `pointerup`, then clear it on the next task (after that trailing click) so releasing
+   * the pointer after `Escape` never clears the selected clip.
+   */
+  const suppressTrackClickUntilPointerUp = () => {
+    trackClickSuppressionCleanupRef.current?.();
+    suppressTrackClickRef.current = true;
+    let fallbackTimer: number | null = null;
+
+    function cleanup() {
+      window.removeEventListener('pointerup', onRelease);
+      window.removeEventListener('pointercancel', onRelease);
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (trackClickSuppressionCleanupRef.current === cleanup) {
+        trackClickSuppressionCleanupRef.current = null;
+      }
+    }
+
+    function onRelease() {
+      window.removeEventListener('pointerup', onRelease);
+      window.removeEventListener('pointercancel', onRelease);
+      // `click` (if any) is dispatched before this next timer task runs.
+      fallbackTimer = window.setTimeout(() => {
+        fallbackTimer = null;
+        suppressTrackClickRef.current = false;
+        cleanup();
+      }, 0);
+    }
+
+    window.addEventListener('pointerup', onRelease, { once: true });
+    window.addEventListener('pointercancel', onRelease, { once: true });
+    trackClickSuppressionCleanupRef.current = cleanup;
+  };
 
   useEscapeLayer(
     2,
@@ -165,6 +207,7 @@ export function MultiTrackTimeline({
   useEffect(() => {
     return () => {
       activeGestureCleanupRef.current?.();
+      trackClickSuppressionCleanupRef.current?.();
       if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
     };
   }, []);
@@ -390,10 +433,16 @@ export function MultiTrackTimeline({
       setSnapSec(null);
       setGestureActive(false);
       if (hasMoved || cancelled) {
-        suppressTrackClickRef.current = true;
-        window.setTimeout(() => {
-          suppressTrackClickRef.current = false;
-        }, 0);
+        if (cancelled) {
+          // The pointer is still down: wait for its `pointerup` before re-enabling
+          // background track clicks, otherwise the trailing click deselects the clip.
+          suppressTrackClickUntilPointerUp();
+        } else {
+          suppressTrackClickRef.current = true;
+          window.setTimeout(() => {
+            suppressTrackClickRef.current = false;
+          }, 0);
+        }
       }
       if (shouldCommit && hasMoved && latestPreview) {
         onUpdateLayerTime(layer.id, latestPreview.committedTime);
@@ -514,10 +563,16 @@ export function MultiTrackTimeline({
       }
       setGestureActive(false);
       if (hasMoved || cancelled) {
-        suppressTrackClickRef.current = true;
-        window.setTimeout(() => {
-          suppressTrackClickRef.current = false;
-        }, 0);
+        if (cancelled) {
+          // The pointer is still down: wait for its `pointerup` before re-enabling
+          // background track clicks, otherwise the trailing click deselects the clip.
+          suppressTrackClickUntilPointerUp();
+        } else {
+          suppressTrackClickRef.current = true;
+          window.setTimeout(() => {
+            suppressTrackClickRef.current = false;
+          }, 0);
+        }
       }
       if (shouldCommit && hasMoved && latestPreview) {
         onUpdateLayerTime(layer.id, latestPreview.committedTime);
