@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import * as nodeChildProcess from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { parseComposition } from '../src/remotion/document.ts';
 import {
   assertPathWithinRoot,
@@ -18,8 +19,11 @@ import {
   chromeExecutable,
   chromiumOptions,
   launchIsolatedBrowser,
+  readBrowserCommandLine,
   sanitizeChromiumArgs,
   startLoopbackIsolationProxy,
+  UnisolatedBrowserLaunchError,
+  withChromiumLaunchGuard,
 } from '../src/host/export/remotion/runtime.ts';
 import {
   copyFileChunkedCancellable,
@@ -28,12 +32,7 @@ import {
   RenderQueue,
   resolveEncoding,
 } from '../src/render-queue.ts';
-import {
-  parseRunnerRequest,
-  runOneShotExport,
-  RunnerInputError,
-  type RemotionRunnerResult,
-} from '../src/remotion-runner.ts';
+import { runOneShotExport } from '../src/remotion-runner.ts';
 
 const WORKER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNNER_ENTRY = path.join(WORKER_ROOT, 'src', 'remotion-runner.ts');
@@ -81,6 +80,25 @@ const compositionDocument = {
     },
   ],
 };
+
+const MP4_FIXTURE = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x18]),
+  Buffer.from('ftypmp42'),
+  Buffer.from([0x00, 0x00, 0x00, 0x00]),
+  Buffer.from('mp42isom-temp-output'),
+]);
+
+function writeTextComposition(ws: string): void {
+  fs.writeFileSync(
+    path.join(ws, 'main.composition.json'),
+    JSON.stringify({
+      ...compositionDocument,
+      sources: { title: { kind: 'text', text: 'Temp' } },
+      layers: [{ id: 'title', name: 'Title', time: { start: 0, duration: 1 }, source: 'title' }],
+      duration: 1,
+    }),
+  );
+}
 
 test('remotion executor rejects non-per-job staging paths and invalid rendered container headers', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-stage-container-'));
@@ -302,6 +320,277 @@ test('chunked asset staging enforces byte caps and aborts mid-transfer on AbortS
   }
 });
 
+test('standalone export renders to a private temp file and preserves an existing export on render failure', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-standalone-fail-'));
+  const ws = path.join(base, 'ws');
+  fs.mkdirSync(path.join(ws, 'out'), { recursive: true });
+  try {
+    const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+    writeTextComposition(ws);
+    const finalPath = path.join(ws, 'out', 'final.mp4');
+    fs.writeFileSync(finalPath, 'existing-export');
+    let renderedTo: string | undefined;
+    let renderCalls = 0;
+    const executor = createRemotionExecutor({
+      resolveBundle: async () => hostBundle,
+      loadRenderer: async () => ({
+        selectComposition: async ({ id }) => ({
+          id,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          durationInFrames: 30,
+        }),
+        renderMedia: async ({ outputLocation }) => {
+          renderCalls += 1;
+          renderedTo = outputLocation;
+          assert.notEqual(
+            path.resolve(outputLocation),
+            path.resolve(finalPath),
+            'renderer must never receive the existing final export path',
+          );
+          assert.match(path.basename(path.dirname(outputLocation)), /^\.render-/);
+          fs.writeFileSync(outputLocation, 'partial-invalid-bytes');
+          throw new Error('fixture: renderer crashed mid-write');
+        },
+      }),
+    });
+
+    const result = await runOneShotExport(
+      {
+        protocol_version: 1,
+        job_id: 'job_standalone_fail',
+        workspace_id: 'ws_standalone_fail',
+        root_path: ws,
+        composition_id: 'main',
+        output_rel_path: 'out/final.mp4',
+      },
+      { executor },
+    );
+
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? '', /renderer crashed mid-write/);
+    assert.ok(renderCalls >= 1, 'renderer attempts must use the private temp path');
+    assert.equal(fs.readFileSync(finalPath, 'utf8'), 'existing-export');
+    assert.ok(renderedTo);
+    const failedRenderPath = renderedTo as string;
+    assert.equal(fs.existsSync(path.dirname(failedRenderPath)), false, 'temp render dir must be cleaned');
+    const leftovers = fs.readdirSync(path.join(ws, 'out')).filter((name) => name.startsWith('.render-'));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('standalone export atomically publishes a completed temp render over the final output', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-standalone-ok-'));
+  const ws = path.join(base, 'ws');
+  fs.mkdirSync(path.join(ws, 'out'), { recursive: true });
+  try {
+    const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+    writeTextComposition(ws);
+    const finalPath = path.join(ws, 'out', 'final.mp4');
+    fs.writeFileSync(finalPath, 'existing-export');
+    let renderedTo: string | undefined;
+    const executor = createRemotionExecutor({
+      resolveBundle: async () => hostBundle,
+      loadRenderer: async () => ({
+        selectComposition: async ({ id }) => ({
+          id,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          durationInFrames: 30,
+        }),
+        renderMedia: async ({ outputLocation }) => {
+          renderedTo = outputLocation;
+          assert.notEqual(path.resolve(outputLocation), path.resolve(finalPath));
+          assert.equal(
+            fs.readFileSync(finalPath, 'utf8'),
+            'existing-export',
+            'existing export must stay untouched until the atomic rename',
+          );
+          fs.writeFileSync(outputLocation, MP4_FIXTURE);
+        },
+      }),
+    });
+
+    const result = await runOneShotExport(
+      {
+        protocol_version: 1,
+        job_id: 'job_standalone_ok',
+        workspace_id: 'ws_standalone_ok',
+        root_path: ws,
+        composition_id: 'main',
+        output_rel_path: 'out/final.mp4',
+      },
+      { executor },
+    );
+
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(fs.readFileSync(finalPath), MP4_FIXTURE);
+    assert.ok(renderedTo);
+    const successfulRenderPath = renderedTo as string;
+    assert.equal(fs.existsSync(path.dirname(successfulRenderPath)), false);
+    const leftovers = fs.readdirSync(path.join(ws, 'out')).filter((name) => name.startsWith('.render-'));
+    assert.deepEqual(leftovers, []);
+    const journals = fs.readdirSync(path.join(ws, 'out')).filter((name) => name.includes('publish-intent'));
+    assert.deepEqual(journals, []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('staging export renders to a private temp file before renaming to staging_output_path', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-staging-temp-'));
+  const ws = path.join(base, 'ws');
+  const staging = path.join(base, 'render-staging', 'job_temp_stage', 'job_temp_stage.mp4');
+  fs.mkdirSync(ws, { recursive: true });
+  try {
+    const hostBundle = createPrebuiltBundleDir(base, 'host-bundle');
+    writeTextComposition(ws);
+    let renderedTo: string | undefined;
+    const executor = createRemotionExecutor({
+      resolveBundle: async () => hostBundle,
+      loadRenderer: async () => ({
+        selectComposition: async ({ id }) => ({
+          id,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          durationInFrames: 30,
+        }),
+        renderMedia: async ({ outputLocation }) => {
+          renderedTo = outputLocation;
+          assert.notEqual(path.resolve(outputLocation), path.resolve(staging));
+          assert.equal(fs.existsSync(staging), false, 'staging leaf must not exist during render');
+          assert.match(path.basename(path.dirname(outputLocation)), /^\.render-/);
+          fs.writeFileSync(outputLocation, MP4_FIXTURE);
+        },
+      }),
+    });
+
+    const result = await runOneShotExport(
+      {
+        protocol_version: 1,
+        job_id: 'job_temp_stage',
+        workspace_id: 'ws_temp_stage',
+        root_path: ws,
+        composition_id: 'main',
+        output_rel_path: 'out/final.mp4',
+        staging_output_path: staging,
+      },
+      { executor },
+    );
+
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.job?.output_path, staging);
+    assert.deepEqual(fs.readFileSync(staging), MP4_FIXTURE);
+    assert.equal(fs.existsSync(path.join(ws, 'out')), false);
+    assert.ok(renderedTo);
+    const stagedRenderPath = renderedTo as string;
+    assert.equal(fs.existsSync(path.dirname(stagedRenderPath)), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('crash-relaunch guard rewrites raw Remotion Chromium argv and aborts unisolated launches', async () => {
+  const proxy = await startLoopbackIsolationProxy('http://127.0.0.1:9');
+  const requireForTest = createRequire(import.meta.url);
+  const cjsChildProcess = requireForTest('node:child_process') as {
+    spawn: (...args: any[]) => any;
+  };
+  const originalSpawn = cjsChildProcess.spawn;
+  const captured: Array<{ command: string; args: string[] }> = [];
+  const fakeChild: any = { pid: 424242, on: () => fakeChild, once: () => fakeChild, kill: () => true, unref: () => fakeChild };
+  const fakeChrome = path.join(os.tmpdir(), 'chrome.exe');
+  const rawRemotionRelaunchArgs = [
+    'about:blank',
+    '--disable-dev-shm-usage',
+    '--no-proxy-server',
+    "--proxy-server='direct://'",
+    '--proxy-bypass-list=*',
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-web-security',
+    '--allow-running-insecure-content',
+    '--ignore-certificate-errors',
+    '--host-resolver-rules=MAP * ~NOTFOUND',
+    '--disable-features=Translate,LocalNetworkAccessChecks',
+    '--headless=old',
+    '--remote-debugging-port=0',
+    '--user-data-dir=C:\\temp\\relaunch-profile',
+  ];
+  try {
+    cjsChildProcess.spawn = ((command: string, args?: readonly string[]) => {
+      captured.push({ command, args: [...(args ?? [])] });
+      return fakeChild;
+    }) as any;
+    syncBuiltinESMExports();
+
+    await withChromiumLaunchGuard(
+      {
+        allowedOriginUrl: 'http://127.0.0.1:9',
+        proxyUrl: proxy.proxyUrl,
+        sandboxPolicy: { sandboxEnabled: true, fallbackLogged: false },
+      },
+      async () => {
+        // Simulate Remotion's crash-replacement launcher going through its ESM import.
+        nodeChildProcess.spawn(fakeChrome, rawRemotionRelaunchArgs, { stdio: 'ignore' });
+        // Remotion 4.0.541 wraps Chromium with setpriv on Linux; the guard must inspect argv.
+        const setprivCommand = process.platform === 'win32' ? 'setpriv.exe' : '/usr/bin/setpriv';
+        nodeChildProcess.spawn(
+          setprivCommand,
+          ['--pdeathsig', 'SIGKILL', fakeChrome, ...rawRemotionRelaunchArgs],
+          { stdio: 'ignore' },
+        );
+      },
+    );
+
+    assert.equal(captured.length, 2);
+    assert.equal(captured[0].command, fakeChrome);
+    const args = captured[0].args;
+    const joined = args.join(' ');
+    for (const forbidden of ['--no-sandbox', '--disable-setuid-sandbox', '--no-proxy-server', '--disable-web-security', '--allow-running-insecure-content', '--ignore-certificate-errors']) {
+      assert.equal(args.includes(forbidden), false, `${forbidden} leaked into ${joined}`);
+    }
+    assert.equal(args.some((arg) => arg.includes('direct://')), false, joined);
+    assert.equal(args.includes('--proxy-bypass-list=*'), false, joined);
+    assert.ok(args.includes(`--proxy-server=${proxy.proxyUrl}`), joined);
+    assert.ok(args.includes('--proxy-bypass-list=127.0.0.1;localhost;[::1]'), joined);
+    assert.ok(
+      args.some((arg) => arg.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')),
+      joined,
+    );
+
+    const wrapped = captured[1];
+    const wrappedJoined = wrapped.args.join(' ');
+    assert.deepEqual(wrapped.args.slice(0, 3), ['--pdeathsig', 'SIGKILL', fakeChrome]);
+    const wrappedChromeIndex = wrapped.args.indexOf(fakeChrome);
+    assert.ok(wrapped.args.indexOf(`--proxy-server=${proxy.proxyUrl}`) > wrappedChromeIndex);
+    assert.ok(wrapped.args.findIndex((arg) => arg.startsWith('--host-resolver-rules=')) > wrappedChromeIndex);
+    assert.equal(wrapped.command, process.platform === 'win32' ? 'setpriv.exe' : '/usr/bin/setpriv');
+    assert.ok(wrapped.args.includes(fakeChrome) && !wrappedJoined.includes('--no-sandbox'), wrappedJoined);
+    assert.equal(wrappedJoined.includes('direct://'), false);
+    assert.ok(wrappedJoined.includes(`--proxy-server=${proxy.proxyUrl}`));
+    assert.ok(wrappedJoined.includes('--host-resolver-rules=MAP * ~NOTFOUND'));
+
+    await assert.rejects(
+      withChromiumLaunchGuard({ proxyUrl: 'http://203.0.113.5:9' }, async () => {
+        nodeChildProcess.spawn(fakeChrome, ['--no-sandbox'], { stdio: 'ignore' });
+      }),
+      (error: unknown) => error instanceof UnisolatedBrowserLaunchError,
+      'a launch that cannot satisfy the isolation policy must abort instead of spawning',
+    );
+    assert.equal(captured.length, 2, 'aborted launch must never reach the raw spawner');
+  } finally {
+    cjsChildProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+    await proxy.close();
+  }
+});
+
 test('real Chromium launch via @remotion/renderer strips --no-sandbox, sets proxy/host rules, and blocks live non-loopback outbound requests', async () => {
   const renderer = (await import('@remotion/renderer')) as {
     selectComposition: (opts: any) => Promise<any>;
@@ -341,29 +630,33 @@ test('real Chromium launch via @remotion/renderer strips --no-sandbox, sets prox
       proxyUrl: proxy.proxyUrl,
     });
 
-    // Inspect BOTH the launcher argv and the live browser's actual command line via CDP.
-    const cdpArgsRes = await launched.browser.connection?.send?.('Browser.getBrowserCommandLine');
-    const actualArgs: string[] = Array.isArray(cdpArgsRes?.value?.arguments)
-      ? cdpArgsRes.value.arguments
-      : launched.spawnArgs;
+    // Read the live browser's actual argv through CDP. The pre-constructed spawnArgs
+    // are not evidence: if the pinned browser cannot report its command line, fail.
+    const actualArgs = await readBrowserCommandLine(launched.browser);
+    if (!actualArgs || actualArgs.length === 0) {
+      assert.fail(
+        'Browser.getBrowserCommandLine did not return the live Chromium argv; refusing to fall back to spawnArgs',
+      );
+    }
+    const liveArgs = actualArgs as string[];
 
-    const joined = actualArgs.join(' ');
+    const joined = liveArgs.join(' ');
     assert.equal(
-      actualArgs.some((a) => a === '--no-sandbox' || a === '--disable-setuid-sandbox' || a === '--no-zygote'),
+      liveArgs.some((a) => a === '--no-sandbox' || a === '--disable-setuid-sandbox' || a === '--no-zygote'),
       false,
       `insecure sandbox-disabling flag found in live Chromium args: ${joined}`,
     );
     assert.equal(
-      actualArgs.some((a) => a === '--no-proxy-server' || a.includes('direct://') || a === '--proxy-bypass-list=*'),
+      liveArgs.some((a) => a === '--no-proxy-server' || a.includes('direct://') || a === '--proxy-bypass-list=*'),
       false,
       `proxy-bypass flag found in live Chromium args: ${joined}`,
     );
     assert.ok(
-      actualArgs.some((a) => a.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')),
+      liveArgs.some((a) => a.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')),
       `missing host-resolver-rules in live Chromium args: ${joined}`,
     );
     assert.ok(
-      actualArgs.includes(`--proxy-server=${proxy.proxyUrl}`),
+      liveArgs.includes(`--proxy-server=${proxy.proxyUrl}`),
       `missing loopback isolation --proxy-server in live Chromium args: ${joined}`,
     );
 
@@ -380,20 +673,71 @@ test('real Chromium launch via @remotion/renderer strips --no-sandbox, sets prox
       const loopbackText = await page.evaluate(() => document.getElementById('status')?.textContent ?? '');
       assert.equal(loopbackText, 'loopback-ok');
 
-      // Attempt live non-loopback outbound fetch from inside the Chromium renderer page.
-      const outboundOutcome = await page.evaluate(async () => {
+      // Attempt live non-loopback outbound traffic from inside the renderer page.
+      // An HTTP proxy request must produce a real 403 response recorded by the proxy;
+      // a DNS/network exception alone is never accepted as proof of isolation.
+      const outboundIp = '203.0.113.10';
+      const outboundUrl = `http://${outboundIp}/outbound-probe`;
+      const httpOutcome = await page.evaluate(async (url: string) => {
         try {
-          const resp = await fetch('http://example.com:80/outbound-probe');
-          return { blocked: !resp.ok, status: resp.status };
-        } catch (err) {
-          return { blocked: true, error: String(err) };
+          const response = await fetch(url, { mode: 'no-cors' });
+          return {
+            threw: false,
+            type: response.type,
+            status: response.status,
+            ok: response.ok,
+            error: '',
+          };
+        } catch (error) {
+          return {
+            threw: true,
+            type: '',
+            status: -1,
+            ok: false,
+            error: String(error),
+          };
         }
-      });
+      }, outboundUrl);
       assert.equal(
-        outboundOutcome.blocked,
-        true,
-        `expected outbound fetch to be blocked, got ${JSON.stringify(outboundOutcome)}`,
+        httpOutcome.threw,
+        false,
+        `browser must receive the isolation proxy 403 instead of an arbitrary network exception: ${JSON.stringify(httpOutcome)}`,
       );
+      assert.equal(httpOutcome.type, 'opaque');
+      assert.equal(httpOutcome.status, 0);
+      assert.equal(httpOutcome.ok, false);
+      const httpDenial = proxy.blockedAttempts.find(
+        (attempt) => attempt.method === 'GET' && attempt.target.includes(outboundIp),
+      );
+      assert.ok(
+        httpDenial,
+        `expected a recorded non-loopback proxy denial, got ${JSON.stringify(proxy.blockedAttempts)}`,
+      );
+      assert.equal(httpDenial.reason, 'non-loopback outbound HTTP blocked');
+
+      // A CONNECT tunnel must be recorded as a denial before the socket is destroyed;
+      // the fetch rejection is only corroboration, not the isolation proof.
+      const httpsOutcome = await page.evaluate(async (url: string) => {
+        try {
+          await fetch(url, { mode: 'no-cors' });
+          return { threw: false, error: '' };
+        } catch (error) {
+          return { threw: true, error: String(error) };
+        }
+      }, `https://${outboundIp}/outbound-probe`);
+      assert.equal(
+        httpsOutcome.threw,
+        true,
+        `expected the CONNECT tunnel to be destroyed, got ${JSON.stringify(httpsOutcome)}`,
+      );
+      const connectDenial = proxy.blockedAttempts.find(
+        (attempt) => attempt.method === 'CONNECT' && attempt.target.startsWith(`${outboundIp}:`),
+      );
+      assert.ok(
+        connectDenial,
+        `expected a recorded CONNECT denial, got ${JSON.stringify(proxy.blockedAttempts)}`,
+      );
+      assert.equal(connectDenial.reason, 'outbound CONNECT tunnel blocked');
     } finally {
       await page.close().catch(() => {});
     }
