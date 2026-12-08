@@ -439,3 +439,184 @@ fn crash_recovery_restores_from_source_staging_path_and_preserves_journal_when_a
         );
     }
 }
+
+#[test]
+fn cross_volume_publish_failure_with_recreated_target_preserves_original_and_recovers() {
+    // 1. Payload-level CrossVolumeOutcome distinguishes RolledBack vs OriginalStaged.
+    {
+        let tmp = TempDir::new("trash-cv-outcome");
+        let root = resolve_canonical_path(tmp.path()).unwrap();
+        let src = root.join("clip.txt");
+        let dst = root.join("payload.bin");
+        let stage_dir = root.join(".trash-stage-test.tmp");
+        let staged = stage_dir.join("original");
+        fs::write(&src, b"original payload").unwrap();
+
+        // Publish fails and source is NOT recreated -> RolledBack.
+        let (outcome, err) = payload::copy_across_volumes_with_publish_hook(
+            &src,
+            &dst,
+            false,
+            Some(&staged),
+            |_, _, _| Err(TrashError::Io(std::io::Error::other("simulated disk full"))),
+        )
+        .unwrap();
+        assert_eq!(outcome, CrossVolumeOutcome::RolledBack);
+        assert!(err.is_some());
+        assert_eq!(fs::read(&src).unwrap(), b"original payload");
+        assert!(!staged.exists());
+
+        // Publish fails AND target `src` is recreated by another actor -> OriginalStaged.
+        let (outcome, err) = payload::copy_across_volumes_with_publish_hook(
+            &src,
+            &dst,
+            false,
+            Some(&staged),
+            |_, _, _| {
+                fs::write(&src, b"recreated by sync").unwrap();
+                Err(TrashError::Io(std::io::Error::other(
+                    "simulated publish fail",
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CrossVolumeOutcome::OriginalStaged {
+                staged_path: staged.clone()
+            }
+        );
+        assert!(matches!(err, Some(TrashError::Conflict(_))));
+        assert_eq!(fs::read(&src).unwrap(), b"recreated by sync");
+        assert_eq!(fs::read(&staged).unwrap(), b"original payload");
+    }
+
+    // 2. Full ManagedTrashStore flow preserves staged original & journal, enters recoverable conflict,
+    //    and recovers once the conflicting occupant is cleared.
+    {
+        let tmp = TempDir::new("trash-cv-store-conflict");
+        let project = tmp.path().join("project");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        let store = ManagedTrashStore::new(&data, "ws_cv", &project).unwrap();
+
+        let src = project.join("scene.txt");
+        fs::write(&src, b"critical original bytes").unwrap();
+
+        let err = store
+            .soft_delete_cross_volume_with_publish_hook("scene.txt", "test", |_, _, _| {
+                fs::write(&src, b"newly synced occupant").unwrap();
+                Err(TrashError::Io(std::io::Error::other(
+                    "injected cross-volume failure",
+                )))
+            })
+            .unwrap_err();
+        assert!(matches!(err, TrashError::Conflict(_)), "{err:?}");
+
+        // Recreated occupant is intact AND journal + staged original are preserved.
+        assert_eq!(fs::read(&src).unwrap(), b"newly synced occupant");
+        assert!(
+            store.journal_path().exists(),
+            "recovery journal must never be cleared when rollback encounters a new occupant"
+        );
+        let journal: TrashJournal = read_json(&store.journal_path()).unwrap();
+        let staged_path = journal
+            .source_staging_path
+            .as_ref()
+            .expect("staged path recorded in journal");
+        assert_eq!(
+            fs::read(staged_path).unwrap(),
+            b"critical original bytes",
+            "staged original must never be deleted on rollback conflict"
+        );
+
+        // Reopening while the new occupant still occupies `scene.txt` must fail with Conflict
+        // and preserve BOTH the new occupant and the staged original.
+        let reopen_err = ManagedTrashStore::new(&data, "ws_cv", &project).unwrap_err();
+        assert!(
+            matches!(reopen_err, TrashError::Conflict(_)),
+            "{reopen_err:?}"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"newly synced occupant");
+        assert_eq!(fs::read(staged_path).unwrap(), b"critical original bytes");
+        assert!(store.journal_path().exists());
+
+        // Once the conflicting occupant is moved aside, reopening recovers the original cleanly.
+        fs::remove_file(&src).unwrap();
+        let recovered = ManagedTrashStore::new(&data, "ws_cv", &project).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"critical original bytes");
+        assert!(!staged_path.exists());
+        assert!(!recovered.journal_path().exists());
+        assert!(recovered.list().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn trash_store_rejects_git_case_dot_short_name_and_symlink_targets() {
+    let tmp = TempDir::new("trash-reserved-git");
+    let project = tmp.path().join("project");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+    // Project root itself cannot be `.git` / `.GIT`
+    assert!(matches!(
+        ManagedTrashStore::new(&data, "ws_git", project.join(".git")),
+        Err(TrashError::ForbiddenSegment(_))
+    ));
+    assert!(matches!(
+        ManagedTrashStore::new(&data, "ws_git", project.join(".GIT")),
+        Err(TrashError::ForbiddenSegment(_))
+    ));
+
+    let store = ManagedTrashStore::new(&data, "ws_git", &project).unwrap();
+    for bad in [
+        ".git",
+        ".GIT",
+        ".git/HEAD",
+        ".GIT/HEAD",
+        ".git.",
+        "sub/.git/config",
+    ] {
+        assert!(
+            store.soft_delete(bad, "test").is_err(),
+            "expected rejection for {bad}"
+        );
+    }
+    assert!(project.join(".git/HEAD").exists());
+
+    // Windows NTFS 8.3 short-name check when created by filesystem
+    #[cfg(windows)]
+    if project.join("GIT~1").exists() {
+        assert!(store.soft_delete("GIT~1", "test").is_err());
+        assert!(store.soft_delete("GIT~1/HEAD", "test").is_err());
+    }
+
+    // Symlink/junction targeting `.git`
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(project.join(".git"), project.join("git_link")).unwrap();
+        assert!(store.soft_delete("git_link", "test").is_err());
+        assert!(store.soft_delete("git_link/HEAD", "test").is_err());
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(project.join(".git"), project.join("git_link")).is_ok()
+        {
+            assert!(store.soft_delete("git_link", "test").is_err());
+            assert!(store.soft_delete("git_link/HEAD", "test").is_err());
+        } else {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(project.join("git_link"))
+                .arg(project.join(".git"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if matches!(status, Ok(s) if s.success()) {
+                assert!(store.soft_delete("git_link", "test").is_err());
+                assert!(store.soft_delete("git_link/HEAD", "test").is_err());
+            }
+        }
+    }
+}

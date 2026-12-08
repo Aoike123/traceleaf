@@ -1,6 +1,7 @@
 //! Move trash payloads across volumes and reject symlinks during directory copies.
 
 use super::TrashError;
+use crate::project::store::sync_dir;
 use crate::tools::path_guard::{VerifiedDir, file_identity, is_link, no_symlinks, open_regular};
 use std::{
     cell::Cell,
@@ -9,6 +10,20 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Outcome of a cross-volume payload move, distinguishing rollback from staged preservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossVolumeOutcome {
+    /// The payload was durably published to the target path.
+    Published,
+    /// Publishing failed and the original payload was safely restored to its source path.
+    RolledBack,
+    /// Publishing failed and rollback could not restore the source path; original remains staged.
+    OriginalStaged {
+        /// Staging path holding the preserved original payload on the source volume.
+        staged_path: PathBuf,
+    },
+}
 
 pub(super) struct StagingDir {
     pub(super) path: PathBuf,
@@ -124,10 +139,8 @@ pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
-        }
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
         let wide = |p: &Path| {
             // Canonicalize only the parent: the leaf may itself be a link.
             let parent = p
@@ -140,7 +153,11 @@ pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
             Ok::<Vec<u16>, io::Error>(path.as_os_str().encode_wide().chain(Some(0)).collect())
         };
         let (src, dst) = (wide(src)?, wide(dst)?);
-        // Zero flags forbid both replacement and the implicit cross-volume copy.
+        // Zero flags forbid both replacement (`MOVEFILE_REPLACE_EXISTING`) and implicit
+        // cross-volume copy (`MOVEFILE_COPY_ALLOWED`), matching POSIX `RENAME_NOREPLACE`.
+        // SAFETY: `src` and `dst` are owned NUL-terminated UTF-16 buffers whose backing
+        // `Vec<u16>` allocations remain valid and immutable for the entire `MoveFileExW` call.
+        // The non-zero return invariant is checked immediately via `last_os_error()`.
         if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -152,9 +169,12 @@ pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let src = CString::new(src.as_os_str().as_bytes())?;
         let dst = CString::new(dst.as_os_str().as_bytes())?;
-        // These APIs check destination absence as part of the rename.
+        // These APIs check destination absence atomically as part of the rename.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let result = {
+            // Linux `<fcntl.h>` `AT_FDCWD` and `<linux/fs.h>` `RENAME_NOREPLACE`.
+            const AT_FDCWD: c_int = -100;
+            const RENAME_NOREPLACE: c_uint = 1;
             unsafe extern "C" {
                 fn renameat2(
                     fd: c_int,
@@ -164,14 +184,30 @@ pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
                     flags: c_uint,
                 ) -> c_int;
             }
-            unsafe { renameat2(-100, src.as_ptr(), -100, dst.as_ptr(), 1) } // AT_FDCWD, RENAME_NOREPLACE
+            // SAFETY: `src` and `dst` are valid NUL-terminated `CString` pointers alive for the
+            // duration of the `renameat2` syscall; `AT_FDCWD` is a sentinel requiring no FD
+            // ownership transfer, and `!= 0` is checked immediately via `last_os_error()`.
+            unsafe {
+                renameat2(
+                    AT_FDCWD,
+                    src.as_ptr(),
+                    AT_FDCWD,
+                    dst.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            }
         };
         #[cfg(target_vendor = "apple")]
         let result = {
+            // Darwin `<stdio.h>` `RENAME_EXCL`.
+            const RENAME_EXCL: c_uint = 4;
             unsafe extern "C" {
                 fn renamex_np(src: *const c_char, dst: *const c_char, flags: c_uint) -> c_int;
             }
-            unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), 4) } // RENAME_EXCL
+            // SAFETY: `src` and `dst` are valid NUL-terminated `CString` pointers alive for the
+            // duration of the `renamex_np` syscall, and `!= 0` is checked immediately via
+            // `last_os_error()`.
+            unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), RENAME_EXCL) }
         };
         if result != 0 {
             return Err(io::Error::last_os_error());
@@ -248,10 +284,14 @@ fn publish(src: &Path, dst: &Path, overwrite: bool) -> Result<(), TrashError> {
         rename_exclusive(src, dst)
     };
     match result {
+        Ok(()) => {
+            sync_dir(parent)?;
+            Ok(())
+        }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             Err(TrashError::Conflict(dst.display().to_string()))
         }
-        other => Ok(other?),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -260,21 +300,34 @@ pub(super) fn move_with_fallback(
     dst: &Path,
     overwrite: bool,
 ) -> Result<(), TrashError> {
-    move_with_fallback_staged(src, dst, overwrite, None)
+    match move_with_fallback_staged_outcome(src, dst, overwrite, None)? {
+        (CrossVolumeOutcome::Published, _) => Ok(()),
+        (CrossVolumeOutcome::RolledBack, cause) => Err(cause
+            .unwrap_or_else(|| TrashError::Conflict("cross-volume move rolled back".to_string()))),
+        (CrossVolumeOutcome::OriginalStaged { staged_path }, cause) => {
+            Err(cause.unwrap_or_else(|| {
+                TrashError::Conflict(format!(
+                    "original preserved at {} after rollback conflict",
+                    staged_path.display()
+                ))
+            }))
+        }
+    }
 }
 
-pub(super) fn move_with_fallback_staged(
+pub(super) fn move_with_fallback_staged_outcome(
     src: &Path,
     dst: &Path,
     overwrite: bool,
     source_staging_path: Option<&Path>,
-) -> Result<(), TrashError> {
+) -> Result<(CrossVolumeOutcome, Option<TrashError>), TrashError> {
     no_symlinks(src)?;
     match publish(src, dst, overwrite) {
+        Ok(()) => Ok((CrossVolumeOutcome::Published, None)),
         Err(TrashError::Io(e)) if e.kind() == ErrorKind::CrossesDevices => {
-            copy_across_volumes_staged(src, dst, overwrite, source_staging_path)
+            copy_across_volumes_with_publish_hook(src, dst, overwrite, source_staging_path, publish)
         }
-        result => result,
+        Err(err) => Err(err),
     }
 }
 
@@ -284,15 +337,31 @@ pub(super) fn copy_across_volumes(
     dst: &Path,
     overwrite: bool,
 ) -> Result<(), TrashError> {
-    copy_across_volumes_staged(src, dst, overwrite, None)
+    match copy_across_volumes_with_publish_hook(src, dst, overwrite, None, publish)? {
+        (CrossVolumeOutcome::Published, _) => Ok(()),
+        (CrossVolumeOutcome::RolledBack, cause) => Err(cause
+            .unwrap_or_else(|| TrashError::Conflict("cross-volume copy rolled back".to_string()))),
+        (CrossVolumeOutcome::OriginalStaged { staged_path }, cause) => {
+            Err(cause.unwrap_or_else(|| {
+                TrashError::Conflict(format!(
+                    "original preserved at {} after rollback conflict",
+                    staged_path.display()
+                ))
+            }))
+        }
+    }
 }
 
-fn copy_across_volumes_staged(
+pub(super) fn copy_across_volumes_with_publish_hook<F>(
     src: &Path,
     dst: &Path,
     overwrite: bool,
     source_staging_path: Option<&Path>,
-) -> Result<(), TrashError> {
+    publish_fn: F,
+) -> Result<(CrossVolumeOutcome, Option<TrashError>), TrashError>
+where
+    F: FnOnce(&Path, &Path, bool) -> Result<(), TrashError>,
+{
     check_destination(dst, overwrite)?;
     let dst_parent = dst
         .parent()
@@ -322,17 +391,23 @@ fn copy_across_volumes_staged(
         )));
     }
     rename_exclusive(src, &saved)?;
-    if let Err(error) = publish(&copy, dst, overwrite) {
+    if let Err(error) = publish_fn(&copy, dst, overwrite) {
         if let Err(rollback) = rename_exclusive(&saved, src) {
             source_stage.keep.set(true);
-            return Err(TrashError::Conflict(format!(
-                "{error}; original saved at {}: {rollback}",
-                saved.display()
-            )));
+            return Ok((
+                CrossVolumeOutcome::OriginalStaged {
+                    staged_path: saved.clone(),
+                },
+                Some(TrashError::Conflict(format!(
+                    "{error}; original preserved at {}: {rollback}",
+                    saved.display()
+                ))),
+            ));
         }
-        return Err(error);
+        return Ok((CrossVolumeOutcome::RolledBack, Some(error)));
     }
-    Ok(())
+    sync_dir(dst_parent)?;
+    Ok((CrossVolumeOutcome::Published, None))
 }
 
 fn copy_payload(src: &Path, dst: &Path) -> Result<(), TrashError> {
@@ -350,6 +425,7 @@ fn copy_payload(src: &Path, dst: &Path) -> Result<(), TrashError> {
             let entry = entry?;
             copy_payload(&entry.path(), &dst.join(entry.file_name()))?;
         }
+        sync_dir(dst)?;
     } else {
         let mut source = open_regular(src)?;
         let mut copy = OpenOptions::new().write(true).create_new(true).open(dst)?;

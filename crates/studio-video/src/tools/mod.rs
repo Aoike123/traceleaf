@@ -21,16 +21,19 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+#[doc(inline)]
 pub use audio::{
-    VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit, atomic_write_workspace_bytes,
-    commit_voice_synthesis_bytes, commit_voice_synthesis_update, ensure_distinct_voice_audio_paths,
-    inspect_audio_duration, inspect_audio_sample_rate, read_voice_sentence_snapshot,
-    write_voice_synthesis_update,
+    MAX_AUDIO_FILE_BYTES, SUPPORTED_VOICE_AUDIO_FORMATS, VoiceSentenceGuard, VoiceSentenceSnapshot,
+    VoiceSynthesisCommit, atomic_write_workspace_bytes, commit_voice_synthesis_bytes,
+    commit_voice_synthesis_update, ensure_distinct_voice_audio_paths, inspect_audio_duration,
+    inspect_audio_sample_rate, is_supported_voice_audio_format, read_voice_sentence_snapshot,
+    resume_pending_voice_commit, write_voice_synthesis_update,
 };
 pub use composition::{composition_write, validate_composition};
 pub use file_ops::file_ops;
 pub use legacy_importer::{import_legacy_item, scan_legacy_library};
-pub use node_io::{node_read, node_write};
+#[doc(inline)]
+pub use node_io::{MAX_JSON_DOC_BYTES, node_read, node_write};
 pub use path_guard::{is_within_normalized, resolve_canonical_path, resolve_safe_workspace_path};
 pub use qa_probe::{
     ProbeCommandOutput, ProbeCommandRunner, QaProbeMetrics, QaProbeOptions, probe_qa_metrics,

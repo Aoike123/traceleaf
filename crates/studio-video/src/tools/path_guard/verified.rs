@@ -81,12 +81,20 @@ pub(crate) fn verify_open(path: &Path, file: &File) -> Result<()> {
 }
 
 pub(crate) fn open_regular(path: &Path) -> Result<File> {
+    open_regular_with_mode(path, false)
+}
+
+pub(crate) fn open_regular_for_sync(path: &Path) -> Result<File> {
+    open_regular_with_mode(path, cfg!(windows))
+}
+
+fn open_regular_with_mode(path: &Path, writable: bool) -> Result<File> {
     let expected = file_identity(path)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(unsafe_path(path));
     }
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(windows)]
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     #[cfg(unix)]

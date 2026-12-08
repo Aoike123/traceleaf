@@ -5,10 +5,13 @@ use super::path_guard::{
 use super::storage::{atomic_write, millis, with_target_lock};
 use super::{Result, ToolError, string_arg};
 use serde_json::{Value, json};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::Path;
 
-const READ_LIMIT: u64 = 4 * 1024 * 1024;
+/// Maximum byte size accepted for workspace JSON and text node documents (4 MiB).
+pub const MAX_JSON_DOC_BYTES: u64 = 4 * 1024 * 1024;
+
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 // Built-in node packs, in descending match priority. The file pack claims "*".
 pub(super) fn node_type(path: &str) -> (&'static str, bool) {
@@ -38,34 +41,59 @@ struct Snapshot {
     mtime: i64,
 }
 
-fn snapshot(path: &Path, limit: Option<u64>) -> Result<Option<Snapshot>> {
+pub(super) fn read_bounded_bytes(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    read_bounded_from_file(file, path, max_bytes, label)
+}
+
+fn read_bounded_from_file(
+    file: std::fs::File,
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    let too_large = || {
+        ToolError::Invalid(format!(
+            "{label} exceeds {max_bytes} byte limit: {}",
+            path.display()
+        ))
+    };
+    if meta.len() > max_bytes {
+        return Err(too_large());
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(STREAM_CHUNK_BYTES);
+    let mut bytes = Vec::with_capacity(cap.min(max_bytes as usize));
+    let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, file);
+    let mut chunk = [0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if (bytes.len() as u64).saturating_add(n as u64) > max_bytes {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    Ok(bytes)
+}
+
+fn snapshot(path: &Path, limit: u64) -> Result<Option<Snapshot>> {
     let file = match open_regular(path) {
         Ok(file) => file,
         Err(ToolError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let meta = file.metadata()?;
-    let too_large =
-        || ToolError::Invalid(format!("file exceeds 4 MiB read limit: {}", path.display()));
-    if limit.is_some_and(|limit| meta.len() > limit) {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.map_or(u64::MAX, |n| n + 1))
-        .read_to_end(&mut bytes)?;
-    if limit.is_some_and(|limit| bytes.len() as u64 > limit) {
-        return Err(too_large());
-    }
-    Ok(Some(Snapshot {
-        bytes,
-        mtime: millis(meta.modified()?),
-    }))
+    let mtime = millis(file.metadata()?.modified()?);
+    let bytes = read_bounded_from_file(file, path, limit, "file")?;
+    Ok(Some(Snapshot { bytes, mtime }))
 }
 
 pub fn node_read(root: &Path, args: &Value) -> Result<Value> {
     let raw = string_arg(args, "path")?;
     let path = resolve_safe_workspace_path(root, raw)?;
-    let data = snapshot(&path.abs_path, Some(READ_LIMIT))?
+    let data = snapshot(&path.abs_path, MAX_JSON_DOC_BYTES)?
         .ok_or_else(|| ToolError::Invalid(format!("file not found: {}", path.rel_path)))?;
     if !same(
         &resolve_safe_workspace_path(root, raw)?.abs_path,
@@ -255,7 +283,7 @@ pub(super) fn publish_guarded_file(
     };
     with_target_lock(&initial.abs_path, || {
         check(&initial.abs_path)?;
-        let current = snapshot(&initial.abs_path, None)?;
+        let current = snapshot(&initial.abs_path, MAX_JSON_DOC_BYTES)?;
         guards.check(current.as_ref(), allow_sha256_revision, &initial.rel_path)?;
         if current.is_none() && args["create_if_missing"] == false {
             return Err(ToolError::Invalid(format!(
@@ -265,6 +293,12 @@ pub(super) fn publish_guarded_file(
         }
         let text = current.as_ref().map(|s| String::from_utf8_lossy(&s.bytes));
         let (next, mut payload) = edit(&initial, text.as_deref())?;
+        if (next.len() as u64) > MAX_JSON_DOC_BYTES {
+            return Err(ToolError::Invalid(format!(
+                "document exceeds {MAX_JSON_DOC_BYTES} byte limit: {}",
+                initial.rel_path
+            )));
+        }
         let published = atomic_write(
             &initial.abs_path,
             check,
@@ -272,7 +306,7 @@ pub(super) fn publish_guarded_file(
             || {
                 if guards.present() {
                     guards.check(
-                        snapshot(&initial.abs_path, None)?.as_ref(),
+                        snapshot(&initial.abs_path, MAX_JSON_DOC_BYTES)?.as_ref(),
                         allow_sha256_revision,
                         &initial.rel_path,
                     )?;

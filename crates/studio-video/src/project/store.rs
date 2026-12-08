@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -106,8 +106,47 @@ fn canonicalize_with_retry(path: &Path) -> Result<PathBuf, std::io::Error> {
     }
 }
 
+/// Maximum bytes read from a single project store ledger/cursor/journal file (16 MiB).
+const MAX_STORE_DOC_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Chunk size for bounded streaming file reads (64 KiB).
+const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
+
 fn read_bytes_with_retry(path: &Path) -> Result<Vec<u8>, std::io::Error> {
-    retry_transient_io(|| fs::read(path))
+    retry_transient_io(|| {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > MAX_STORE_DOC_BYTES {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "store file exceeds {MAX_STORE_DOC_BYTES} byte limit: {}",
+                    path.display()
+                ),
+            ));
+        }
+        let cap = usize::try_from(len).unwrap_or(STREAM_READ_CHUNK_BYTES);
+        let mut out = Vec::with_capacity(cap.min(MAX_STORE_DOC_BYTES as usize));
+        let mut reader = BufReader::with_capacity(STREAM_READ_CHUNK_BYTES, file);
+        let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if (out.len() as u64).saturating_add(n as u64) > MAX_STORE_DOC_BYTES {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "store file exceeds {MAX_STORE_DOC_BYTES} byte limit: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(out)
+    })
 }
 
 fn read_to_string_with_retry(path: &Path) -> Result<String, std::io::Error> {
@@ -174,7 +213,7 @@ fn lock_file_path(resolved: &Path) -> Result<(PathBuf, PathBuf), StoreError> {
 }
 
 #[cfg(windows)]
-fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
@@ -215,7 +254,7 @@ fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
 }
 
 #[cfg(not(windows))]
-fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
     File::open(dir)?.sync_all()
 }
 

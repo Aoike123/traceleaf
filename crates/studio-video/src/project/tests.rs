@@ -645,3 +645,117 @@ fn colliding_plan_defaults_follow_the_highest_seen_suffix() {
     assert_eq!(plan.steps[0].children[1].id, "s003.3");
     assert_eq!(plan.steps[2].id, "s4");
 }
+
+#[test]
+fn trash_restore_moves_payload_before_removing_index_and_recovers_on_reopen() {
+    // 1. Mid-restore failure after payload move+fsync but before trash-meta.json removal:
+    //    payload is already durable at destination, trash-meta.json still retains entry until
+    //    crash recovery completes cleanly on reopen.
+    {
+        let root = TempDir::new("trash-restore-crash");
+        let project_root = root.path().join("project");
+        let data_dir = root.path().join("data");
+        fs::create_dir_all(project_root.join("assets")).unwrap();
+        let store = ManagedTrashStore::new(&data_dir, "ws_restore", &project_root).unwrap();
+
+        let clip = project_root.join("assets/take1.txt");
+        let bytes = b"durable restored payload";
+        fs::write(&clip, bytes).unwrap();
+        let entry = store.soft_delete("assets/take1.txt", "human").unwrap();
+        assert!(!clip.exists());
+
+        let err = store
+            .restore_with_overwrite_using(&entry.id, false, |dest| {
+                // Payload MUST already be moved and readable at `dest` BEFORE index removal.
+                assert_eq!(fs::read(dest).unwrap(), bytes);
+                let ledger: TrashLedger = read_json(&store.trash_meta_path()).unwrap();
+                assert!(
+                    ledger.items.iter().any(|item| item.id == entry.id),
+                    "trash index entry must not be removed before payload move completes"
+                );
+                Err(TrashError::Io(std::io::Error::other(
+                    "simulated crash before index removal",
+                )))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated crash"));
+        assert_eq!(fs::read(&clip).unwrap(), bytes);
+        assert!(store.journal_path().exists());
+
+        // Reopen reconciles `Restored` journal: removes entry from trash-meta.json and cleans journal.
+        let reopened = ManagedTrashStore::new(&data_dir, "ws_restore", &project_root).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert!(reopened.list().unwrap().is_empty());
+        assert_eq!(fs::read(&clip).unwrap(), bytes);
+    }
+
+    // 2. Partial cross-volume restore crash (`PendingRestore` with payload in restore staging):
+    //    reopening completes the partial move to destination and removes the index entry.
+    {
+        let root = TempDir::new("trash-restore-partial");
+        let project_root = root.path().join("project");
+        let data_dir = root.path().join("data");
+        fs::create_dir_all(project_root.join("assets")).unwrap();
+        let store = ManagedTrashStore::new(&data_dir, "ws_partial", &project_root).unwrap();
+
+        let clip = project_root.join("assets/take2.txt");
+        let bytes = b"cross-volume restore payload";
+        fs::write(&clip, bytes).unwrap();
+        let entry = store.soft_delete("assets/take2.txt", "human").unwrap();
+
+        let stage_dir = store
+            .state_dir()
+            .join(format!(".trash-restore-stage-{}.tmp", entry.id));
+        fs::create_dir_all(&stage_dir).unwrap();
+        let staged_payload = stage_dir.join("original");
+        fs::rename(store.payload_dir().join(&entry.id), &staged_payload).unwrap();
+
+        atomic_write_json(
+            &store.journal_path(),
+            &TrashJournal {
+                version: 1,
+                workspace_id: "ws_partial".into(),
+                state: TrashJournalState::PendingRestore,
+                entry: entry.clone(),
+                source_staging_path: Some(staged_payload.clone()),
+                target_payload_path: Some(store.payload_dir().join(&entry.id)),
+                source_identity: Some(trash::TrashSourceIdentity {
+                    is_dir: false,
+                    size_bytes: bytes.len() as u64,
+                    sha256: Some(crate::tools::hash::sha256_hex(bytes)),
+                    volume_serial: None,
+                    file_index: None,
+                }),
+            },
+        )
+        .unwrap();
+
+        let reopened = ManagedTrashStore::new(&data_dir, "ws_partial", &project_root).unwrap();
+        assert!(!reopened.journal_path().exists());
+        assert!(!staged_payload.exists());
+        assert!(reopened.list().unwrap().is_empty());
+        assert_eq!(fs::read(&clip).unwrap(), bytes);
+    }
+
+    // 3. Failed restore before move (occupied destination without overwrite) keeps index & payload.
+    {
+        let root = TempDir::new("trash-restore-fail");
+        let project_root = root.path().join("project");
+        let data_dir = root.path().join("data");
+        fs::create_dir_all(project_root.join("assets")).unwrap();
+        let store = ManagedTrashStore::new(&data_dir, "ws_fail", &project_root).unwrap();
+
+        let clip = project_root.join("assets/take3.txt");
+        fs::write(&clip, b"trashed").unwrap();
+        let entry = store.soft_delete("assets/take3.txt", "human").unwrap();
+        fs::write(&clip, b"occupant").unwrap();
+
+        assert!(matches!(
+            store.restore(&entry.id),
+            Err(TrashError::Conflict(_))
+        ));
+        assert_eq!(store.list().unwrap(), vec![entry.clone()]);
+        assert!(store.payload_dir().join(&entry.id).exists());
+        assert!(!store.journal_path().exists());
+    }
+}

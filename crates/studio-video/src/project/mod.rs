@@ -54,9 +54,9 @@ pub use trace::{
     read_scope, scrub_json_value, scrub_secrets, scrub_secrets_with_literals, trace_rule_of,
 };
 pub use trash::{
-    DELETION_CURSOR_FILE, DeletionCursor, DeletionCursorSince, DeletionRecord, ManagedTrashStore,
-    TRASH_JOURNAL_FILE, TRASH_META_FILE, TRASH_PAYLOAD_DIR, TrashEntry, TrashError, TrashJournal,
-    TrashJournalState, TrashLedger, is_valid_trash_id,
+    CrossVolumeOutcome, DELETION_CURSOR_FILE, DeletionCursor, DeletionCursorSince, DeletionRecord,
+    ManagedTrashStore, TRASH_JOURNAL_FILE, TRASH_META_FILE, TRASH_PAYLOAD_DIR, TrashEntry,
+    TrashError, TrashJournal, TrashJournalState, TrashLedger, is_valid_trash_id,
 };
 
 #[cfg(test)]

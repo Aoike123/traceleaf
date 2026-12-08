@@ -1,7 +1,9 @@
 //! Canonical workspace paths and the host's set of protected session roots.
 
 mod verified;
-pub(crate) use verified::{VerifiedDir, file_identity, open_regular, verify_open};
+pub(crate) use verified::{
+    VerifiedDir, file_identity, open_regular, open_regular_for_sync, verify_open,
+};
 
 use super::{Result, ToolError};
 use std::collections::HashSet;
@@ -201,8 +203,15 @@ pub(crate) fn same(a: &Path, b: &Path) -> bool {
     is_within_normalized(a, b) && is_within_normalized(b, a)
 }
 
+pub(crate) fn is_reserved_segment(name: &str) -> bool {
+    let normalized = name.trim_end_matches(['.', ' ']);
+    normalized.eq_ignore_ascii_case(".git")
+        || normalized.eq_ignore_ascii_case(".meridian")
+        || normalized.eq_ignore_ascii_case(".vw")
+}
+
 pub(crate) fn hidden(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".meridian") || name.eq_ignore_ascii_case(".vw")
+    is_reserved_segment(name)
 }
 
 pub(crate) fn reject_hidden(path: &Path) -> Result<()> {
@@ -260,7 +269,8 @@ fn resolve_workspace_path(
     let real_root = workspace_root(root)?;
     let target = checked_spelling(target)?;
     let relative: PathBuf = if target.is_absolute() {
-        if !resolve_canonical_path(&target)?.starts_with(&real_root) {
+        let resolved_target = resolve_canonical_path(&target)?;
+        if !is_within_normalized(&real_root, &resolved_target) {
             return Err(unsafe_path(&target));
         }
         let spelled = absolute(root)?;

@@ -5,7 +5,9 @@ use super::{
     scan_legacy_library, text_file,
 };
 use crate::tools::{
-    Result, ToolError, VideoSessionCtx, opt_bool, opt_string,
+    Result, ToolError, VideoSessionCtx,
+    node_io::{MAX_JSON_DOC_BYTES, read_bounded_bytes},
+    opt_bool, opt_string,
     path_guard::{
         absolute, is_within_normalized, lstat, no_symlinks, open_regular, reject_hidden,
         resolve_canonical_path, same,
@@ -205,8 +207,8 @@ pub fn import_legacy_item(
         let mut manifest = match lstat(&manifest_path)? {
             None => json!({"version":1,"items":{}}),
             Some(_) => {
-                let mut bytes = Vec::new();
-                std::io::Read::read_to_end(&mut open_regular(&manifest_path)?, &mut bytes)?;
+                let bytes =
+                    read_bounded_bytes(&manifest_path, MAX_JSON_DOC_BYTES, "import-manifest")?;
                 let v = serde_json::from_slice::<Value>(&bytes).ok();
                 let records = v.and_then(|mut v| {
                     v.get_mut("items")

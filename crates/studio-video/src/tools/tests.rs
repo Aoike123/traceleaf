@@ -963,5 +963,185 @@ fn storage_host_file_lock_serializes_writers_across_processes() {
     let _ = fs::remove_dir_all(&tmp.0);
 }
 
+#[test]
+fn reserved_directories_reject_git_meridian_vw_case_dot_short_names_and_symlinks() {
+    let t = Tree::new();
+    let ctx = t.ctx();
+    let root = &ctx.root_path;
+    let data = t.path("data");
+    t.write("project/.git/HEAD", "ref: refs/heads/main\n");
+    t.write("project/.meridian/state.json", "{}");
+    t.write("project/.vw/canvas.json", "{}");
+    t.write("project/notes.txt", "keep");
+
+    let call_file_ops = |args| dispatch_local_tool(&data, &[], &ctx, "vw_file_ops", &args);
+
+    for bad in [
+        ".git",
+        ".GIT",
+        ".Git/HEAD",
+        ".git.",
+        ".git ",
+        "sub/.git/config",
+        ".meridian",
+        ".MERIDIAN",
+        ".meridian.",
+        ".vw",
+        ".VW",
+        ".vw.",
+    ] {
+        assert!(
+            resolve_safe_workspace_path(root, bad).is_err(),
+            "path_guard should reject {bad}"
+        );
+        assert!(
+            node_read(root, &json!({"path": bad})).is_err(),
+            "node_read should reject {bad}"
+        );
+        assert!(
+            node_write(root, &json!({"path": bad, "text": "x"})).is_err(),
+            "node_write should reject {bad}"
+        );
+        assert!(
+            call_file_ops(json!({"action": "mkdir", "path": bad})).is_err(),
+            "mkdir should reject {bad}"
+        );
+        assert!(
+            call_file_ops(json!({"action": "delete", "path": bad})).is_err(),
+            "delete should reject {bad}"
+        );
+        assert!(
+            call_file_ops(json!({"action": "rename", "path": "notes.txt", "target_path": bad}))
+                .is_err(),
+            "rename target should reject {bad}"
+        );
+        assert!(
+            call_file_ops(json!({"action": "rename", "path": bad, "target_path": "escaped.txt"}))
+                .is_err(),
+            "rename source should reject {bad}"
+        );
+    }
+
+    assert!(
+        composition_write(
+            root,
+            &json!({
+                "path": ".GIT/a.composition.json",
+                "composition": {"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 10, "layers": []}
+            })
+        )
+        .is_err()
+    );
+    assert_eq!(
+        verify_edits(&ctx, &[".git/HEAD".into(), ".GIT".into()]).len(),
+        2
+    );
+
+    // NTFS 8.3 short-name aliases when enabled on volume
+    #[cfg(windows)]
+    for short in ["GIT~1", "MERIDI~1", "VW~1"] {
+        if root.join(short).exists() {
+            assert!(
+                resolve_safe_workspace_path(root, short).is_err(),
+                "8.3 alias {short} must be rejected"
+            );
+            assert!(
+                node_write(
+                    root,
+                    &json!({"path": format!("{short}/new.txt"), "text": "x"})
+                )
+                .is_err(),
+                "write through 8.3 alias {short} must be rejected"
+            );
+            assert!(
+                call_file_ops(json!({"action": "delete", "path": short})).is_err(),
+                "delete through 8.3 alias {short} must be rejected"
+            );
+        }
+    }
+
+    // Symlink / junction targeting `.git`
+    let linked = if link_dir(&root.join(".git"), &root.join("git_alias")) {
+        true
+    } else {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(root.join("git_alias"))
+                .arg(root.join(".git"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            matches!(status, Ok(s) if s.success())
+        }
+        #[cfg(not(windows))]
+        false
+    };
+    if linked {
+        assert!(resolve_safe_workspace_path(root, "git_alias").is_err());
+        assert!(resolve_safe_workspace_path(root, "git_alias/HEAD").is_err());
+        assert!(node_read(root, &json!({"path": "git_alias/HEAD"})).is_err());
+        assert!(call_file_ops(json!({"action": "delete", "path": "git_alias/HEAD"})).is_err());
+    }
+
+    assert_eq!(
+        fs::read_to_string(root.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+}
+
+#[test]
+fn oversized_json_and_node_files_are_rejected_before_allocation() {
+    let t = Tree::new();
+    let root = &t.0;
+
+    let big_txt = root.join("huge.txt");
+    let f = fs::File::create(&big_txt).unwrap();
+    f.set_len(MAX_JSON_DOC_BYTES + 1).unwrap();
+    drop(f);
+
+    let read_err = node_read(root, &json!({"path": "huge.txt"})).unwrap_err();
+    assert!(read_err.to_string().contains("limit"), "{read_err}");
+
+    let write_err = node_write(
+        root,
+        &json!({
+            "path": "huge.txt",
+            "patch": [{"oldText": "a", "newText": "b"}]
+        }),
+    )
+    .unwrap_err();
+    assert!(write_err.to_string().contains("limit"), "{write_err}");
+
+    let big_comp = root.join("huge.composition.json");
+    let cf = fs::File::create(&big_comp).unwrap();
+    cf.set_len(MAX_JSON_DOC_BYTES + 1).unwrap();
+    drop(cf);
+
+    let comp_err = composition_write(
+        root,
+        &json!({
+            "path": "huge.composition.json",
+            "composition": {"version": 1, "width": 1920, "height": 1080, "fps": 30, "duration": 10, "layers": []}
+        }),
+    )
+    .unwrap_err();
+    assert!(comp_err.to_string().contains("limit"), "{comp_err}");
+
+    let big_canvas = root.join("canvas.json");
+    let caf = fs::File::create(&big_canvas).unwrap();
+    caf.set_len(MAX_JSON_DOC_BYTES + 1).unwrap();
+    drop(caf);
+
+    let canvas_res = read_canvas(root).unwrap();
+    assert!(
+        canvas_res["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("limit")),
+        "{canvas_res}"
+    );
+}
+
 mod imports;
 mod media_probe;
