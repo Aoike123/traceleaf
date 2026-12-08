@@ -1,3 +1,4 @@
+use crate::wire::{WireFamily, WireProtocolRegistry, resolve_wire_family};
 use os_pool::LlmProtocol;
 use os_telemetry::ContextBreakdown;
 use serde_json::Value;
@@ -41,6 +42,15 @@ pub struct RequestContext<'a> {
 pub trait ContextEstimator: Send + Sync {
     /// Return a breakdown of this exact outgoing body, and whether counts are model-tokenizer exact.
     fn estimate(&self, ctx: &RequestContext<'_>) -> (ContextBreakdown, bool);
+
+    /// Optional variant consulting host-registered protocol descriptors.
+    fn estimate_with_registry(
+        &self,
+        ctx: &RequestContext<'_>,
+        _registry: Option<&WireProtocolRegistry>,
+    ) -> (ContextBreakdown, bool) {
+        self.estimate(ctx)
+    }
 }
 /// Count complete model input, including multimodal and message framing, with a host tokenizer.
 /// The counter also receives projections of the body for marginal attribution of each category.
@@ -54,7 +64,20 @@ where
 {
     fn estimate(&self, c: &RequestContext<'_>) -> (ContextBreakdown, bool) {
         (
-            attribute(c, self.context_window, |body| {
+            attribute(c, None, self.context_window, |body| {
+                (self.count_input)(c.protocol, c.model, body)
+            }),
+            true,
+        )
+    }
+
+    fn estimate_with_registry(
+        &self,
+        c: &RequestContext<'_>,
+        registry: Option<&WireProtocolRegistry>,
+    ) -> (ContextBreakdown, bool) {
+        (
+            attribute(c, registry, self.context_window, |body| {
                 (self.count_input)(c.protocol, c.model, body)
             }),
             true,
@@ -66,10 +89,19 @@ pub struct ByteEstimator {
 }
 impl ContextEstimator for ByteEstimator {
     fn estimate(&self, c: &RequestContext<'_>) -> (ContextBreakdown, bool) {
-        let (messages, system) = fields(c.protocol);
-        let breakdown = attribute(c, self.context_window, |body| {
+        self.estimate_with_registry(c, None)
+    }
+
+    fn estimate_with_registry(
+        &self,
+        c: &RequestContext<'_>,
+        registry: Option<&WireProtocolRegistry>,
+    ) -> (ContextBreakdown, bool) {
+        let family = resolve_wire_family(registry, c.protocol);
+        let (messages, system) = fields(family);
+        let breakdown = attribute(c, registry, self.context_window, |body| {
             let mut bytes = body[messages].to_string().len();
-            if *c.protocol != LlmProtocol::OpenaiCompletions {
+            if family != Some(WireFamily::OpenaiCompletions) {
                 bytes += body.pointer(system).map_or(0, |s| s.to_string().len());
             }
             bytes += body.get("tools").map_or(0, |t| t.to_string().len());
@@ -78,22 +110,20 @@ impl ContextEstimator for ByteEstimator {
         (breakdown, false)
     }
 }
-fn fields(p: &LlmProtocol) -> (&'static str, &'static str) {
-    match p {
-        LlmProtocol::OpenaiCompletions | LlmProtocol::Unknown(_) => {
-            ("messages", "/messages/0/content")
-        }
-        LlmProtocol::OpenaiResponses => ("input", "/instructions"),
-        LlmProtocol::AnthropicMessages => ("messages", "/system"),
-        LlmProtocol::GoogleGenerativeAi => ("contents", "/systemInstruction/parts/0/text"),
+fn fields(family: Option<WireFamily>) -> (&'static str, &'static str) {
+    match family {
+        Some(WireFamily::OpenaiCompletions) | None => ("messages", "/messages/0/content"),
+        Some(WireFamily::OpenaiResponses) => ("input", "/instructions"),
+        Some(WireFamily::AnthropicMessages) => ("messages", "/system"),
+        Some(WireFamily::GoogleGenerativeAi) => ("contents", "/systemInstruction/parts/0/text"),
     }
 }
-fn remove_results(p: &LlmProtocol, m: &mut Value) -> bool {
-    match p {
-        LlmProtocol::OpenaiCompletions | LlmProtocol::Unknown(_) => m["role"] != "tool",
-        LlmProtocol::OpenaiResponses => m["type"] != "function_call_output",
-        LlmProtocol::AnthropicMessages | LlmProtocol::GoogleGenerativeAi => {
-            let google = *p == LlmProtocol::GoogleGenerativeAi;
+fn remove_results(family: Option<WireFamily>, m: &mut Value) -> bool {
+    match family {
+        Some(WireFamily::OpenaiCompletions) | None => m["role"] != "tool",
+        Some(WireFamily::OpenaiResponses) => m["type"] != "function_call_output",
+        Some(WireFamily::AnthropicMessages | WireFamily::GoogleGenerativeAi) => {
+            let google = family == Some(WireFamily::GoogleGenerativeAi);
             if let Some(parts) = m[if google { "parts" } else { "content" }].as_array_mut() {
                 parts.retain(|v| v["type"] != "tool_result" && v.get("functionResponse").is_none());
                 return !parts.is_empty();
@@ -104,6 +134,7 @@ fn remove_results(p: &LlmProtocol, m: &mut Value) -> bool {
 }
 fn attribute(
     c: &RequestContext<'_>,
+    registry: Option<&WireProtocolRegistry>,
     window: u64,
     count: impl Fn(&Value) -> u64,
 ) -> ContextBreakdown {
@@ -117,18 +148,19 @@ fn attribute(
         remaining = next;
         share
     };
-    let (messages, system) = fields(c.protocol);
+    let family = resolve_wire_family(registry, c.protocol);
+    let (messages, system) = fields(family);
     let mut body = c.request.clone();
     if let Some(obj) = body.as_object_mut() {
         obj.remove("tools");
     }
     let tools_schema = take(&body);
     if let Some(arr) = body[messages].as_array_mut() {
-        arr.retain_mut(|m| remove_results(c.protocol, m));
+        arr.retain_mut(|m| remove_results(family, m));
     }
     let tool_results = take(&body);
     if let Some(arr) = body[messages].as_array_mut() {
-        arr.retain(|m| *c.protocol == LlmProtocol::OpenaiCompletions && m["role"] == "system");
+        arr.retain(|m| family == Some(WireFamily::OpenaiCompletions) && m["role"] == "system");
     }
     let chat_history = take(&body);
     let parts = c.sections.parts();

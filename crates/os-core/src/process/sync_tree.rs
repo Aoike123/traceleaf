@@ -320,6 +320,23 @@ impl ProcessTree {
         max_output_bytes: usize,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Output> {
+        Self::run_bounded_with_total_deadline(cmd, timeout, max_output_bytes, cancel, false)
+    }
+
+    /// Runs `cmd` inside a [`ProcessTree`] enforcing a single unified `total_timeout` budget
+    /// across both command execution and process-tree reaping when `strict_total` is true.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] with [`io::ErrorKind::TimedOut`] or [`io::ErrorKind::Interrupted`]
+    /// if the deadline elapses or cancellation is triggered, or propagates spawn/stream I/O errors.
+    pub fn run_bounded_with_total_deadline(
+        cmd: &mut Command,
+        timeout: Duration,
+        max_output_bytes: usize,
+        cancel: Option<&AtomicBool>,
+        strict_total: bool,
+    ) -> io::Result<Output> {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -330,6 +347,7 @@ impl ProcessTree {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let total_deadline = Instant::now() + timeout;
         let (mut child, tree) = Self::spawn(cmd)?;
         let stdout_pipe = child
             .stdout
@@ -352,7 +370,11 @@ impl ProcessTree {
                 }
             };
 
-        let deadline = Instant::now() + timeout;
+        let exec_deadline = if strict_total {
+            total_deadline
+        } else {
+            Instant::now() + timeout
+        };
         let mut exit_status: Option<ExitStatus> = None;
         let mut timed_out = false;
         let mut cancelled = false;
@@ -383,17 +405,31 @@ impl ProcessTree {
             if exit_status.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() {
                 break;
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= exec_deadline {
                 timed_out = true;
                 break;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = exec_deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(remaining.min(Duration::from_millis(5)));
         }
 
         if cancelled || timed_out {
-            let un_reaped = tree.terminate_and_reap(&mut child, DEFAULT_REAP_GRACE);
-            let reader_deadline = Instant::now() + Duration::from_millis(250);
+            let reap_budget = if strict_total {
+                total_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(DEFAULT_REAP_GRACE)
+            } else {
+                DEFAULT_REAP_GRACE
+            };
+            let un_reaped = tree.terminate_and_reap(&mut child, reap_budget);
+            let reader_budget = if strict_total {
+                total_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250))
+            } else {
+                Duration::from_millis(250)
+            };
+            let reader_deadline = Instant::now() + reader_budget;
             join_reader_until(stdout_reader, reader_deadline);
             join_reader_until(stderr_reader, reader_deadline);
             let kind = if cancelled {
@@ -412,7 +448,11 @@ impl ProcessTree {
 
         // Reap any lingering descendant helpers in the Job Object / process group cleanly.
         tree.terminate(None);
-        let reader_deadline = Instant::now() + DEFAULT_REAP_GRACE;
+        let reader_deadline = if strict_total {
+            total_deadline.min(Instant::now() + DEFAULT_REAP_GRACE)
+        } else {
+            Instant::now() + DEFAULT_REAP_GRACE
+        };
         join_reader_until(stdout_reader, reader_deadline);
         join_reader_until(stderr_reader, reader_deadline);
 

@@ -37,3 +37,14 @@ Migration `0008_dispatch_lease_and_cleanup_jobs.sql` SHALL extend `job_dispatch_
 #### Scenario: Persisted unknown protocol round-trips and fails cleanly at dispatch
 - **WHEN** a `pool_endpoints` row stores `"custom_wire_v2"`
 - **THEN** storage codec and config loading preserve `LlmProtocol::Unknown("custom_wire_v2")` while probing or runtime dispatch rejects it with an explicit unsupported-protocol error
+
+### Requirement: Scoped MCP In-Flight Idempotency, Fenced Leases, Compiled Validation, and Bounded Shutdown
+`ScopedMcpGate` and `mcp_http` SHALL coalesce concurrent `(session, call_id, param_digest)` calls under the admission lock, serialize overlapping normalized write resources within the same session, and release the gate mutex around `verify_edits` with generation verification on commit. Active write leases (`native_loop`, `scoped_mcp`, `os-app/leases`) SHALL propagate lease-loss cancellation into the running writer task, fence stale commits via monotonic `lease_generation` (migration `0012`), await active writer exit before lease takeover, roll back cancelled oneshot handoffs via RAII guards, and queue failed release deletions for generational retry cleanup. `"agy"` drivers SHALL reject `HostAuth` and enforce `IsolatedHome`. All tool execution entrypoints (Native READ/WRITE, Scoped MCP, and IPC `studio_call_tool`) SHALL enforce the same `CompiledToolSchema` validator rejecting unsupported regex escapes, and shutdown (`desktop`, `os-app`, `os-runtime`, `os-studio-sdk`, `os-core/process`) SHALL enforce a single bounded remaining deadline while preserving structured `ErrorCategory` and `#[source]` across `os-runtime` -> `os-app`.
+
+#### Scenario: Dual-connection identical call_id coalesces to one studio entry
+- **WHEN** two concurrent MCP HTTP connections submit `tools/call` with the same `session`, `call_id`, and canonicalized arguments while the first call is paused inside `studio.call_tool`
+- **THEN** the second connection waits for the in-flight outcome without re-entering `studio.call_tool`, whereas a mismatched argument payload for the same `call_id` is rejected immediately
+
+#### Scenario: Lease loss fences writer and delays takeover until writer exit
+- **WHEN** a write tool loses its heartbeat or lease ownership in SQLite while executing
+- **THEN** the supervisor cancels the active writer, rejects stale `lease_generation` commits, and blocks concurrent lease takeover until the exiting writer finishes

@@ -705,12 +705,14 @@ struct AcpHostAuthIo {
     permission_replies: Arc<Mutex<Vec<Value>>>,
     mcp: crate::mcp_http::TestClient,
     sent_permissions: bool,
+    host_auth: bool,
 }
 
 #[async_trait]
 impl CliLauncher for AcpHostAuthMock {
     async fn launch(&self, c: &CliLaunch) -> Result<Box<dyn CliIo>, RuntimeError> {
-        if c.driver.auth_mode == os_pool::CliAuthMode::HostAuth {
+        let host_auth = c.driver.auth_mode == os_pool::CliAuthMode::HostAuth;
+        if host_auth {
             self.saw_host_auth_mode.store(true, Ordering::SeqCst);
         }
         Ok(Box::new(AcpHostAuthIo {
@@ -719,6 +721,7 @@ impl CliLauncher for AcpHostAuthMock {
             permission_replies: self.permission_replies.clone(),
             mcp: c.test_client.clone(),
             sent_permissions: false,
+            host_auth,
         }))
     }
 }
@@ -740,7 +743,16 @@ impl CliIo for AcpHostAuthIo {
                         }
                     }));
                 }
-                "authenticate" => panic!("HostAuth ACP must skip interactive authenticate"),
+                "authenticate" => {
+                    if self.host_auth {
+                        panic!("HostAuth ACP must skip interactive authenticate");
+                    }
+                    self.queue.push_back(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {}
+                    }));
+                }
                 "session/new" => {
                     self.queue.push_back(json!({
                         "jsonrpc": "2.0",
@@ -836,14 +848,134 @@ impl CliIo for AcpHostAuthIo {
 }
 
 #[tokio::test]
-async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
-    for (backend, driver_id, cmd, pool_id) in [
-        (CliBackend::Agy, "agy", "agy", "pool_cli_agy"),
+async fn agy_requires_isolated_home_and_custom_acp_runs_host_auth_with_permission_gating() {
+    // `agy` with HostAuth must be rejected before launching any child process.
+    {
+        let dir = TestDir::default();
+        let endpoint = PoolEndpoint {
+            id: "cli:agy-host".into(),
+            pool_id: "pool_cli_agy".into(),
+            endpoint_kind: EndpointKind::CliDriver {
+                driver_id: "agy".into(),
+                protocol: os_pool::CliProtocol::Acp,
+                command: "agy".into(),
+                args: vec!["acp".into(), "--stdio".into()],
+                auth_mode: os_pool::CliAuthMode::HostAuth,
+                isolated_home: None,
+                account_id: None,
+                api_key_env: None,
+                base_url: None,
+                api_protocol: None,
+                extra_env: Default::default(),
+                sandbox_args: vec!["--sandbox".into()],
+            },
+            credential_ref: String::new(),
+            models: vec![],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        };
+        let pool_router = Arc::new(DriverPoolRouter {
+            endpoint,
+            secret: None,
+        });
+        let db = os_db::OsDb::open(&os_db::DbConfig::file(dir.0.join("os.sqlite"))).unwrap();
+        let mut cfg = RuntimeConfig::default();
+        cfg.studios
+            .insert("studio".into(), Arc::new(Studio::default()));
+        cfg.workspaces.insert("ws".into(), std::env::temp_dir());
+        let rt = AgentRuntimeImpl::new(
+            cfg,
+            NativeLoopDriver {
+                pool: pool_router.clone(),
+                transport: Arc::new(MockTransport::default()),
+                telemetry: Arc::new(Store::default()),
+                estimator: Arc::new(ByteEstimator {
+                    context_window: 10_000,
+                }),
+                max_steps: 4,
+            },
+            CliOrchestrator {
+                pool: pool_router,
+                launcher: Arc::new(AcpHostAuthMock {
+                    frames: Arc::new(Mutex::new(Vec::new())),
+                    permission_replies: Arc::new(Mutex::new(Vec::new())),
+                    saw_host_auth_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                }),
+                leases: Arc::new(Leases::default()),
+                accounts: Arc::new(os_pool::CodexAccountRegistry::new()),
+                max_steps: 8,
+                max_verify_steer_retries: 1,
+            },
+            db,
+        );
+        let thread = rt
+            .create_thread(CreateThreadSpec {
+                workspace_id: "ws".into(),
+                studio_id: "studio".into(),
+                role_id: "editor".into(),
+                title: "agy host auth reject".into(),
+                track: ExecutionTrack::ExternalCli {
+                    backend: CliBackend::Agy,
+                    pool_id: "pool_cli_agy".into(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                employee_id: None,
+                parent_thread_id: None,
+                combo_hub_id: None,
+                usage_priority: None,
+                usage_priority_explicit: None,
+                pinned_pool_id: None,
+            })
+            .await
+            .unwrap();
+        let mut rx = rt.subscribe();
+        let turn = rt
+            .send_turn(&thread.thread_id, input("hello agy"))
+            .await
+            .unwrap();
+        assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Failed);
+        let err = rt.turn_error(&thread.thread_id, &turn).unwrap().unwrap();
+        assert!(
+            err.contains("isolated_home") || err.contains("host_auth"),
+            "expected HostAuth rejection for agy, got: {err}"
+        );
+    }
+
+    // `agy` runs cleanly under IsolatedHome, and `claude-acp` custom driver runs with HostAuth.
+    let iso_dir = TestDir::default();
+    let agy_iso_home = iso_dir.0.join("agy-iso-home");
+    std::fs::create_dir_all(&agy_iso_home).unwrap();
+    for (
+        backend,
+        driver_id,
+        cmd,
+        pool_id,
+        auth_mode,
+        isolated_home,
+        account_id,
+        expect_host_auth,
+    ) in [
+        (
+            CliBackend::Agy,
+            "agy",
+            "agy",
+            "pool_cli_agy",
+            os_pool::CliAuthMode::IsolatedHome,
+            Some(agy_iso_home.clone()),
+            Some("agy-acc".to_owned()),
+            false,
+        ),
         (
             CliBackend::Custom("claude-acp".into()),
             "claude-acp",
             "claude-code-acp",
             "pool_cli_claude",
+            os_pool::CliAuthMode::HostAuth,
+            None,
+            None,
+            true,
         ),
     ] {
         let frames = Arc::new(Mutex::new(Vec::new()));
@@ -854,6 +986,12 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
             permission_replies: permission_replies.clone(),
             saw_host_auth_mode: saw_host_auth_mode.clone(),
         });
+        let accounts = os_pool::CodexAccountRegistry::new();
+        if let Some(ref iso) = isolated_home
+            && let Some(ref acc_id) = account_id
+        {
+            accounts.import_account(acc_id, iso, acc_id).unwrap();
+        }
         let endpoint = PoolEndpoint {
             id: format!("cli:{driver_id}"),
             pool_id: pool_id.into(),
@@ -862,9 +1000,9 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
                 protocol: os_pool::CliProtocol::Acp,
                 command: cmd.into(),
                 args: vec!["acp".into(), "--stdio".into()],
-                auth_mode: os_pool::CliAuthMode::HostAuth,
-                isolated_home: None,
-                account_id: None,
+                auth_mode,
+                isolated_home,
+                account_id,
                 api_key_env: None,
                 base_url: None,
                 api_protocol: None,
@@ -902,7 +1040,7 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
                 pool: pool_router,
                 launcher: mock,
                 leases: Arc::new(Leases::default()),
-                accounts: Arc::new(os_pool::CodexAccountRegistry::new()),
+                accounts: Arc::new(accounts),
                 max_steps: 8,
                 max_verify_steer_retries: 1,
             },
@@ -935,9 +1073,12 @@ async fn agy_and_custom_acp_drivers_run_host_auth_and_permission_gating() {
             .await
             .unwrap();
         assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Completed);
-        assert!(saw_host_auth_mode.load(Ordering::SeqCst));
+        assert_eq!(saw_host_auth_mode.load(Ordering::SeqCst), expect_host_auth);
         let sent = frames.lock().unwrap();
-        assert!(!sent.iter().any(|m| m["method"] == "authenticate"));
+        assert_eq!(
+            sent.iter().any(|m| m["method"] == "authenticate"),
+            !expect_host_auth
+        );
         let replies = permission_replies.lock().unwrap();
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0]["result"]["outcome"]["optionId"], "allow-1");
@@ -1148,8 +1289,8 @@ async fn live_agy_acp_initialize_handshake() {
         protocol: driver.protocol,
         command: driver.command,
         args: driver.args,
-        auth_mode: os_pool::CliAuthMode::HostAuth,
-        isolated_home: None,
+        auth_mode: os_pool::CliAuthMode::IsolatedHome,
+        isolated_home: Some(dir.0.join("agy-iso-home")),
         account_id: None,
         api_key_env: None,
         base_url: None,
@@ -1417,4 +1558,359 @@ async fn cli_session_panic_closes_mcp_releases_leases_and_redacts_secret() {
             .iter()
             .any(|m| matches!(m, CanonicalMessage::Assistant { text, .. } if text == "recovered"))
     );
+}
+
+#[tokio::test]
+async fn cli_claim_miss_does_not_exclude_prior_healthy_api_endpoint() {
+    struct AdaptiveClaimMissPool {
+        cli_ep: PoolEndpoint,
+        api_ep: PoolEndpoint,
+        seen_exclusions: Arc<Mutex<Vec<HashSet<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PoolRouter for AdaptiveClaimMissPool {
+        async fn acquire(
+            &self,
+            req: PoolAcquireRequest,
+            _cancel: CancellationToken,
+        ) -> Result<os_pool::PoolLease, os_pool::PoolError> {
+            self.seen_exclusions
+                .lock()
+                .unwrap()
+                .push(req.exclude_endpoint_ids.clone());
+            if req.pool_id == self.cli_ep.pool_id {
+                return Err(os_pool::PoolError::NoHealthyEndpoint(
+                    "cli claim miss".into(),
+                ));
+            }
+            let permit = Arc::new(Semaphore::new(2)).acquire_owned().await.unwrap();
+            Ok(os_pool::PoolLease::new(
+                self.api_ep.clone(),
+                Some(zeroize::Zeroizing::new("secret".into())),
+                permit,
+            ))
+        }
+        fn report(&self, _: &str, _: os_pool::EndpointOutcome) {}
+        fn report_for_lease(&self, _: &os_pool::PoolLease, _: os_pool::EndpointOutcome) {}
+        async fn resolve_adaptive_candidate_for_thread_async(
+            &self,
+            _pool_chain: &[String],
+            _quota_guards: Option<&os_pool::QuotaGuardRegistry>,
+            _model: Option<&str>,
+            excluded: &HashSet<String>,
+            _preferred_cli_backend: Option<&os_pool::CliBackend>,
+            _budget_check: Option<&(dyn for<'a> Fn(&'a str) -> bool + Send + Sync)>,
+            _thread_id: Option<&str>,
+            _vision: bool,
+        ) -> Result<os_pool::AdaptiveCandidate, os_pool::PoolError> {
+            self.seen_exclusions.lock().unwrap().push(excluded.clone());
+            if !excluded.contains(&self.cli_ep.id) {
+                return Ok(os_pool::AdaptiveCandidate {
+                    pool_id: self.cli_ep.pool_id.clone(),
+                    endpoint_id: self.cli_ep.id.clone(),
+                    endpoint_kind: self.cli_ep.endpoint_kind.clone(),
+                });
+            }
+            if !excluded.contains(&self.api_ep.id) {
+                return Ok(os_pool::AdaptiveCandidate {
+                    pool_id: self.api_ep.pool_id.clone(),
+                    endpoint_id: self.api_ep.id.clone(),
+                    endpoint_kind: self.api_ep.endpoint_kind.clone(),
+                });
+            }
+            Err(os_pool::PoolError::NoHealthyEndpoint("all excluded".into()))
+        }
+    }
+
+    let dir = TestDir::default();
+    let seen_exclusions = Arc::new(Mutex::new(Vec::new()));
+    let pool = Arc::new(AdaptiveClaimMissPool {
+        cli_ep: PoolEndpoint {
+            id: "cli-ep-1".into(),
+            pool_id: "pool-cli".into(),
+            endpoint_kind: EndpointKind::CliOAuth {
+                backend: CliBackend::Codex,
+                isolated_home: dir.0.join("cli-home"),
+                account_id: "a1".into(),
+            },
+            credential_ref: String::new(),
+            models: vec![],
+            weight: 100,
+            max_concurrency: 1,
+            enabled: true,
+        },
+        api_ep: PoolEndpoint {
+            id: "api-ep-1".into(),
+            pool_id: "pool-api".into(),
+            endpoint_kind: EndpointKind::LlmApi {
+                protocol: LlmProtocol::OpenaiCompletions,
+                base_url: "https://api.example/v1".into(),
+            },
+            credential_ref: "v".into(),
+            models: vec!["gpt-5.4".into()],
+            weight: 100,
+            max_concurrency: 2,
+            enabled: true,
+        },
+        seen_exclusions: seen_exclusions.clone(),
+    });
+    let db = os_db::OsDb::open(&os_db::DbConfig::file(dir.0.join("os.sqlite"))).unwrap();
+    let mut cfg = RuntimeConfig::default();
+    cfg.studios
+        .insert("studio".into(), Arc::new(Studio::default()));
+    cfg.workspaces.insert("ws".into(), std::env::temp_dir());
+    let transport = Arc::new(MockTransport::default());
+    transport
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(Ok(chat("recovered via api-ep-1")));
+    let rt = AgentRuntimeImpl::new(
+        cfg,
+        NativeLoopDriver {
+            pool: pool.clone(),
+            transport,
+            telemetry: Arc::new(Store::default()),
+            estimator: Arc::new(ByteEstimator {
+                context_window: 10_000,
+            }),
+            max_steps: 4,
+        },
+        CliOrchestrator {
+            pool,
+            launcher: Arc::new(MockCli::default()),
+            leases: Arc::new(Leases::default()),
+            accounts: Arc::new(os_pool::CodexAccountRegistry::new()),
+            max_steps: 4,
+            max_verify_steer_retries: 1,
+        },
+        db,
+    );
+    let tid = rt
+        .create_thread(CreateThreadSpec {
+            workspace_id: "ws".into(),
+            studio_id: "studio".into(),
+            role_id: "editor".into(),
+            title: "claim miss test".into(),
+            track: ExecutionTrack::Adaptive {
+                pool_chain: vec!["pool-cli".into(), "pool-api".into()],
+                model: Some("gpt-5.4".into()),
+                reasoning_effort: None,
+                preferred_cli_backend: None,
+            },
+            employee_id: None,
+            parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap()
+        .thread_id;
+    let mut rx = rt.subscribe();
+    let turn = rt.send_turn(&tid, input("hello")).await.unwrap();
+    assert_eq!(finish(&mut rx, &turn).await.1, TurnFinishStatus::Completed);
+    let snaps = seen_exclusions.lock().unwrap();
+    assert!(
+        !snaps.iter().any(|s| s.contains("api-ep-1")),
+        "CLI claim miss must never mark api-ep-1 excluded: {snaps:?}"
+    );
+    assert!(
+        snaps.iter().any(|s| s.contains("cli-ep-1")),
+        "rejected cli-ep-1 must be excluded on rotation: {snaps:?}"
+    );
+}
+
+#[tokio::test]
+async fn verify_completed_releases_gate_lock_and_detects_concurrent_mutation() {
+    struct BlockingVerifyStudio {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl StudioPlugin for BlockingVerifyStudio {
+        fn manifest(&self) -> StudioManifest {
+            StudioManifest {
+                id: "studio".into(),
+                label: "Studio".into(),
+                icon: String::new(),
+                concurrency_mode: os_studio_sdk::ConcurrencyMode::ResourceLease,
+                cost_unit_label: None,
+            }
+        }
+        async fn list_tools(&self, _: &StudioSessionCtx) -> Result<Vec<ToolDef>, StudioError> {
+            Ok(vec![])
+        }
+        async fn call_tool(
+            &self,
+            _: &StudioSessionCtx,
+            _: ToolCall,
+        ) -> Result<ToolResult, StudioError> {
+            unreachable!()
+        }
+        async fn cancel_tool(&self, _: &StudioSessionCtx, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+        async fn render_context(
+            &self,
+            _: &StudioSessionCtx,
+        ) -> Result<StudioContextBlock, StudioError> {
+            unreachable!()
+        }
+        fn resolve_lease_keys(&self, _: &str, _: &Value) -> Vec<String> {
+            vec![]
+        }
+        async fn verify_edits(
+            &self,
+            _: &StudioSessionCtx,
+            _: &[String],
+        ) -> Result<Vec<String>, StudioError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(vec![])
+        }
+        async fn prepare_workspace(
+            &self,
+            _: PrepareWorkspaceReq,
+        ) -> Result<WorkspaceHandle, StudioError> {
+            unreachable!()
+        }
+        async fn release_workspace(&self, _: &str) -> Result<(), StudioError> {
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Mutex::new(
+        ScopedMcpGate::new(
+            ScopedMcpGateConfig {
+                session_token: "tok".into(),
+                thread_id: "thread".into(),
+                studio_id: "studio".into(),
+                workspace_id: "ws".into(),
+                max_verify_steer_retries: 1,
+            },
+            ctx(),
+            Arc::new(BlockingVerifyStudio {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            Arc::new(Leases::default()),
+            None,
+            broadcast::channel(8).0,
+            "turn-v".into(),
+            4,
+        )
+        .unwrap(),
+    ));
+
+    let snap = {
+        let g = gate.lock().await;
+        g.begin_verify().unwrap()
+    };
+    let verify_task = tokio::spawn(async move {
+        snap.studio
+            .verify_edits(&snap.ctx, &snap.targets)
+            .await
+            .unwrap()
+    });
+    entered.notified().await;
+
+    // Gate lock MUST remain unheld while verify_edits runs, and any generation change rejects commit.
+    let mut g = tokio::time::timeout(std::time::Duration::from_millis(200), gate.lock())
+        .await
+        .expect("verify_edits must not hold gate mutex");
+    g.authenticate("tok").unwrap();
+    assert!(g.commit_verify(snap.generation, vec![]).is_ok());
+    // Concurrent mutation advances verify_generation while verify_edits runs lock-free.
+    g.user("concurrent mutation");
+    assert!(matches!(
+        g.commit_verify(snap.generation, vec![]),
+        Err(RuntimeError::Conflict(_))
+    ));
+    drop(g);
+    release.notify_waiters();
+    assert!(verify_task.await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_with_timeout_bounds_hung_turn() {
+    let dir = TestDir::default();
+    let db = os_db::OsDb::open(&os_db::DbConfig::file(dir.0.join("os.sqlite"))).unwrap();
+    let pool = Arc::new(Router::default());
+    let mut cfg = RuntimeConfig::default();
+    let hung_studio = Arc::new(Studio::default());
+    hung_studio.block_tool.store(true, Ordering::SeqCst);
+    cfg.studios.insert("studio".into(), hung_studio);
+    cfg.workspaces.insert("ws".into(), std::env::temp_dir());
+    cfg.role_tools.insert(
+        ("studio".into(), "editor".into()),
+        ["write".into()].into_iter().collect(),
+    );
+    let transport = Arc::new(MockTransport::default());
+    transport
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(Ok(tool_stream()));
+    let rt = AgentRuntimeImpl::new(
+        cfg,
+        NativeLoopDriver {
+            pool: pool.clone(),
+            transport,
+            telemetry: Arc::new(Store::default()),
+            estimator: Arc::new(ByteEstimator {
+                context_window: 10_000,
+            }),
+            max_steps: 4,
+        },
+        CliOrchestrator {
+            pool,
+            launcher: Arc::new(MockCli::default()),
+            leases: Arc::new(Leases::default()),
+            accounts: Arc::new(os_pool::CodexAccountRegistry::new()),
+            max_steps: 4,
+            max_verify_steer_retries: 1,
+        },
+        db,
+    );
+    let tid = rt
+        .create_thread(CreateThreadSpec {
+            workspace_id: "ws".into(),
+            studio_id: "studio".into(),
+            role_id: "editor".into(),
+            title: "hung shutdown".into(),
+            track: native(),
+            employee_id: None,
+            parent_thread_id: None,
+            combo_hub_id: None,
+            usage_priority: None,
+            usage_priority_explicit: None,
+            pinned_pool_id: None,
+        })
+        .await
+        .unwrap()
+        .thread_id;
+    let mut rx = rt.subscribe();
+    let _turn = rt.send_turn(&tid, input("write")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !matches!(
+            rx.recv().await.unwrap(),
+            RuntimeEvent::ToolCallStarted { .. }
+        ) {}
+    })
+    .await
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rt.shutdown_with_timeout(std::time::Duration::from_millis(120)),
+    )
+    .await
+    .expect("shutdown_with_timeout must bound hung worker tasks");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }

@@ -1,4 +1,7 @@
-use crate::{DeltaChannel, wire::WireError};
+use crate::{
+    DeltaChannel,
+    wire::{WireError, WireFamily, WireProtocolRegistry, resolve_wire_family},
+};
 use os_pool::LlmProtocol;
 use os_studio_sdk::ToolCall;
 use serde_json::{Value, json};
@@ -67,6 +70,7 @@ fn upstream(v: &Value) -> WireError {
 /// multiline data, comments, usage-only trailers and arbitrarily split chunks.
 pub struct SseParser {
     protocol: LlmProtocol,
+    family: Option<WireFamily>,
     line: Vec<u8>,
     data: String,
     event: String,
@@ -82,8 +86,15 @@ pub struct SseParser {
 }
 impl SseParser {
     pub fn new(protocol: LlmProtocol) -> Self {
+        Self::with_registry(protocol, None)
+    }
+
+    #[must_use]
+    pub fn with_registry(protocol: LlmProtocol, registry: Option<&WireProtocolRegistry>) -> Self {
+        let family = resolve_wire_family(registry, &protocol);
         Self {
             protocol,
+            family,
             line: vec![],
             data: String::new(),
             event: String::new(),
@@ -166,7 +177,7 @@ impl SseParser {
         if data.trim().is_empty() {
             return Ok(());
         }
-        if data.trim() == "[DONE]" && self.protocol == LlmProtocol::OpenaiCompletions {
+        if data.trim() == "[DONE]" && self.family == Some(WireFamily::OpenaiCompletions) {
             self.terminal = true;
             return Ok(());
         }
@@ -176,11 +187,14 @@ impl SseParser {
         if !v["error"].is_null() {
             return Err(upstream(&v["error"]));
         }
-        match &self.protocol {
-            LlmProtocol::Unknown(proto) => {
-                return Err(bad(format!("unsupported LLM protocol `{proto}`")));
+        match self.family {
+            None => {
+                return Err(bad(format!(
+                    "unsupported LLM protocol `{}`",
+                    self.protocol.as_str()
+                )));
             }
-            LlmProtocol::OpenaiCompletions => {
+            Some(WireFamily::OpenaiCompletions) => {
                 let c = &v["choices"][0];
                 let d = &c["delta"];
                 self.delta(DeltaChannel::Text, str_at(d, "content"), emit);
@@ -205,7 +219,7 @@ impl SseParser {
                     }
                 }
             }
-            LlmProtocol::OpenaiResponses => {
+            Some(WireFamily::OpenaiResponses) => {
                 let idx = count(&v, "output_index");
                 match typ {
                     "response.output_text.delta" | "response.refusal.delta" => {
@@ -254,7 +268,7 @@ impl SseParser {
                     _ => {}
                 }
             }
-            LlmProtocol::AnthropicMessages => {
+            Some(WireFamily::AnthropicMessages) => {
                 let idx = count(&v, "index");
                 match typ {
                     "message_start" | "message_delta" => {
@@ -314,7 +328,7 @@ impl SseParser {
                     _ => {}
                 }
             }
-            LlmProtocol::GoogleGenerativeAi => {
+            Some(WireFamily::GoogleGenerativeAi) => {
                 let c = &v["candidates"][0];
                 for part in c["content"]["parts"].as_array().into_iter().flatten() {
                     let i = self.native.len() as u64;
@@ -370,10 +384,10 @@ impl SseParser {
         self.native.insert(i, item.clone());
     }
     fn capture_usage(&mut self, v: &Value, typ: &str) {
-        let raw = match self.protocol {
-            LlmProtocol::OpenaiResponses => &v["response"]["usage"],
-            LlmProtocol::AnthropicMessages if typ == "message_start" => &v["message"]["usage"],
-            LlmProtocol::GoogleGenerativeAi => &v["usageMetadata"],
+        let raw = match self.family {
+            Some(WireFamily::OpenaiResponses) => &v["response"]["usage"],
+            Some(WireFamily::AnthropicMessages) if typ == "message_start" => &v["message"]["usage"],
+            Some(WireFamily::GoogleGenerativeAi) => &v["usageMetadata"],
             _ => &v["usage"],
         };
         if !raw.is_object() {
@@ -386,9 +400,10 @@ impl SseParser {
                 *dest = n;
             }
         };
-        match self.protocol {
-            LlmProtocol::OpenaiCompletions | LlmProtocol::OpenaiResponses => {
-                let (input, output, ind, outd) = if self.protocol == LlmProtocol::OpenaiResponses {
+        match self.family {
+            Some(WireFamily::OpenaiCompletions | WireFamily::OpenaiResponses) => {
+                let (input, output, ind, outd) = if self.family == Some(WireFamily::OpenaiResponses)
+                {
                     (
                         "input_tokens",
                         "output_tokens",
@@ -408,7 +423,7 @@ impl SseParser {
                 set(&mut u.reasoning, &raw[outd]["reasoning_tokens"]);
                 set(&mut u.cache_read, &raw[ind]["cached_tokens"]);
             }
-            LlmProtocol::AnthropicMessages => {
+            Some(WireFamily::AnthropicMessages) => {
                 set(&mut u.input, &raw["input_tokens"]);
                 set(&mut u.cache_read, &raw["cache_read_input_tokens"]);
                 set(&mut u.cache_write, &raw["cache_creation_input_tokens"]);
@@ -418,19 +433,19 @@ impl SseParser {
                     &raw["output_tokens_details"]["thinking_tokens"],
                 );
             }
-            LlmProtocol::GoogleGenerativeAi => {
+            Some(WireFamily::GoogleGenerativeAi) => {
                 set(&mut u.input, &raw["promptTokenCount"]);
                 set(&mut u.output, &raw["candidatesTokenCount"]);
                 set(&mut u.reasoning, &raw["thoughtsTokenCount"]);
                 set(&mut u.cache_read, &raw["cachedContentTokenCount"]);
             }
-            LlmProtocol::Unknown(_) => {}
+            None => {}
         }
     }
     pub(crate) fn received_usage(&self) -> Option<Usage> {
         self.received_usage.then(|| {
             let mut u = self.output.usage.clone();
-            if self.protocol != LlmProtocol::GoogleGenerativeAi {
+            if self.family != Some(WireFamily::GoogleGenerativeAi) {
                 u.output = u.output.saturating_sub(u.reasoning);
             }
             u
@@ -462,7 +477,7 @@ impl SseParser {
             } else {
                 serde_json::from_str(&c.args).map_err(bad)?
             };
-            if self.protocol == LlmProtocol::AnthropicMessages
+            if self.family == Some(WireFamily::AnthropicMessages)
                 && let Some(b) = self.native.get_mut(&index)
             {
                 b["input"] = arguments.clone();

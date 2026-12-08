@@ -242,12 +242,12 @@ impl CliOrchestrator {
                         && guardrails.auto_substitute
                         && !has_written.load(Ordering::Acquire) =>
                 {
-                    return Err(DriverFailure::Rotatable {
+                    return Err(DriverFailure::ClaimFailed {
                         reason: format!("no healthy CLI endpoint in `{msg}`"),
-                        error: error(PoolError::NoHealthyEndpoint(msg)),
+                        error: RuntimeError::Pool(PoolError::NoHealthyEndpoint(msg)),
                     });
                 }
-                Err(err) => return Err(DriverFailure::Terminal(error(err))),
+                Err(err) => return Err(DriverFailure::Terminal(RuntimeError::Pool(err))),
             };
             let ep = &lease.endpoint;
             turn.last_endpoint_id = Some(ep.id.clone());
@@ -310,8 +310,8 @@ impl CliOrchestrator {
                 g.workspace = turn.workspace.clone();
             }
             let driver = drivers
-                .get(&resolved.protocol)
-                .ok_or_else(|| error("unknown CLI protocol"))?;
+                .resolve(&resolved.protocol, &resolved.driver_id)
+                .ok_or_else(|| RuntimeError::Protocol("unknown CLI protocol".into()))?;
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
             let input = Handoff::new(
                 history,
@@ -491,7 +491,8 @@ impl CliOrchestrator {
             let reason = e.err.to_string();
             if adaptive_single_pool {
                 return Some(CliFailureAction::ReturnRotatable(
-                    DriverFailure::Rotatable {
+                    DriverFailure::Attempted {
+                        endpoint_id: endpoint_id.to_owned(),
                         error: error(reason.clone()),
                         reason,
                     },
@@ -693,16 +694,41 @@ async fn session(
                     return Err(err);
                 }
                 DriverAction::TurnCompleted => {
-                    let mut g = gate.lock().await;
-                    let repair = interruptible(&t.cancel, g.verify_completed()).await?;
-                    if repair.is_none() && pending.is_empty() && steering.is_empty() {
-                        g.seal();
-                        return Ok(());
-                    }
-                    if let Some(s) = &repair {
-                        g.user(s);
-                    }
-                    drop(g);
+                    let repair = loop {
+                        let snap = {
+                            let g = gate.lock().await;
+                            g.begin_verify()?
+                        };
+                        let issues = interruptible(&t.cancel, async {
+                            Ok::<_, RuntimeError>(
+                                snap.studio
+                                    .verify_edits(&snap.ctx, &snap.targets)
+                                    .await
+                                    .unwrap_or_else(|e| vec![e.to_string()]),
+                            )
+                        })
+                        .await?;
+                        let mut g = gate.lock().await;
+                        match g.commit_verify(snap.generation, issues) {
+                            Ok(repair) => {
+                                if repair.is_none() && pending.is_empty() && steering.is_empty() {
+                                    g.seal();
+                                    return Ok(());
+                                }
+                                if let Some(s) = &repair {
+                                    g.user(s);
+                                }
+                                break repair;
+                            }
+                            Err(RuntimeError::Conflict(_))
+                                if !g.is_sealed() && !g.is_lease_lost() =>
+                            {
+                                // Concurrent MCP gate activity invalidated the snapshot; re-verify.
+                                continue;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    };
                     if let Some(s) = repair {
                         let req_id = state.alloc_id();
                         if let Some(frame) =

@@ -17,7 +17,7 @@ pub(crate) use workspace::WorkspaceBinding;
 use crate::{
     AgentRuntime, CanonicalTranscript, CreateThreadSpec, ExecutionTrack, RuntimeError,
     RuntimeEvent, SteerMessage, ThreadHandle, TurnInput, cli_orchestrator::CliOrchestrator, error,
-    id, native_loop::NativeLoopDriver, now_ms,
+    id, native_loop::NativeLoopDriver, now_ms, wire::WireProtocolRegistry,
 };
 use async_trait::async_trait;
 use os_db::OsDb;
@@ -37,6 +37,7 @@ struct Inner {
     config: RuntimeConfig,
     native: NativeLoopDriver,
     cli: CliOrchestrator,
+    wire_protocols: WireProtocolRegistry,
     threads: Mutex<HashMap<String, Arc<AsyncMutex<Thread>>>>,
     shutdown: CancellationToken,
     workers: AsyncMutex<Vec<JoinHandle<()>>>,
@@ -75,11 +76,28 @@ impl AgentRuntimeImpl {
                 config,
                 native,
                 cli,
+                wire_protocols: WireProtocolRegistry::new(),
                 threads: Mutex::default(),
                 shutdown: CancellationToken::new(),
                 workers: AsyncMutex::default(),
                 events: broadcast::channel(1024).0,
             }),
+        }
+    }
+
+    /// Configures custom LLM wire-protocol family mappings for this runtime instance.
+    #[must_use]
+    pub fn with_wire_protocols(self, wire_protocols: WireProtocolRegistry) -> Self {
+        let mut inner = Arc::try_unwrap(self.inner).unwrap_or_else(|arc| {
+            // Only expected during builder construction before cloning handles.
+            panic!(
+                "with_wire_protocols requires unique ownership (strong_count={})",
+                Arc::strong_count(&arc)
+            );
+        });
+        inner.wire_protocols = wire_protocols;
+        Self {
+            inner: Arc::new(inner),
         }
     }
 
@@ -136,15 +154,49 @@ impl AgentRuntimeImpl {
         self.evict_if_idle(id).await
     }
 
-    /// Close admission, interrupt outstanding work, and wait for its durable outcomes.
-    pub async fn shutdown(&self) {
-        self.inner.shutdown.cancel();
-        let mut workers = self.inner.workers.lock().await;
-        // Keep each handle in the registry until joined, even if this waiter is cancelled.
-        while let Some(worker) = workers.last_mut() {
-            let _ = worker.await;
-            workers.pop();
+    /// Evict all idle cached threads from the in-memory cache.
+    pub async fn evict_all_idle_threads(&self) -> usize {
+        let ids: Vec<String> = self
+            .inner
+            .threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let mut evicted = 0usize;
+        for id in ids {
+            if self.evict_if_idle(&id).await {
+                evicted += 1;
+            }
         }
+        evicted
+    }
+
+    /// Close admission, interrupt outstanding work, and wait up to `timeout` for workers.
+    pub async fn shutdown_with_timeout(&self, timeout: std::time::Duration) {
+        self.inner.shutdown.cancel();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut workers = self.inner.workers.lock().await;
+        // Keep each handle in the registry until joined or explicitly aborted on timeout.
+        while let Some(mut worker) = workers.pop() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                worker.abort();
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut worker).await.is_err() {
+                worker.abort();
+            }
+        }
+    }
+
+    /// Close admission, interrupt outstanding work, and wait within a bounded deadline.
+    pub async fn shutdown(&self) {
+        const DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_secs(5);
+        self.shutdown_with_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT)
+            .await;
     }
 }
 
@@ -176,7 +228,7 @@ impl AgentRuntime for AgentRuntimeImpl {
         })
         .await
         .map_err(error)?
-        .map_err(error)?;
+        .map_err(RuntimeError::from)?;
         Ok(ThreadHandle {
             thread_id: child.id,
             active_leaf_id: child.active_leaf_id,
@@ -211,7 +263,7 @@ impl AgentRuntime for AgentRuntimeImpl {
                 )
             })
             .await
-            .map_err(error)?
+            .map_err(RuntimeError::from)?
     }
 
     async fn send_turn(&self, tid: &str, input: TurnInput) -> Result<String, RuntimeError> {
@@ -258,7 +310,7 @@ impl AgentRuntime for AgentRuntimeImpl {
                 Ok(())
             })
             .await
-            .map_err(error)
+            .map_err(RuntimeError::from)
     }
 
     async fn sync_cached_track(&self, tid: &str, next: ExecutionTrack) -> Result<(), RuntimeError> {

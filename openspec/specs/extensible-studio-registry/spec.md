@@ -22,8 +22,8 @@ The system SHALL allow registering arbitrary studio plugins with validated `empl
 - **THEN** `registerBuiltinStudios.tsx` and `AddServiceDrawer.tsx` consume host-supplied descriptor metadata cleanly while preserving fallback defaults
 
 ### Requirement: Extensible Media Driver Registry and Bootstrap Delivery
-`MediaDriverRegistry` SHALL support dynamic registration of additional `MediaDriver` implementations beyond the eight built-in drivers, and `BootstrapState` SHALL expose `media_driver_descriptors` and `cli_presets` while preserving the 69-command Tauri IPC surface.
+`MediaDriverRegistry` SHALL support fallible dynamic registration (`try_register`) of additional `MediaDriver` implementations beyond the eight built-in drivers without panicking on duplicates, `AppOptions` SHALL expose `extra_studios`, `extra_role_tools`, `extra_media_drivers`, `extra_llm_protocols`, and `extra_cli_protocols`, `try_run_with_options(AppOptions)` SHALL configure custom desktop launches, and `BootstrapState` SHALL expose `media_driver_descriptors`, `cli_presets`, `llm_protocol_descriptors`, and `cli_protocol_descriptors` while preserving the 69-command Tauri IPC surface.
 
 #### Scenario: Host-registered ninth media driver appears in descriptors
-- **WHEN** a host registers a custom `MediaDriver` into `MediaDriverRegistry`
-- **THEN** `descriptors()` and `BootstrapState.media_driver_descriptors` include the custom driver alongside the built-in drivers
+- **WHEN** a host registers a custom `MediaDriver` into `MediaDriverRegistry` via `try_register` / `AppOptions.extra_media_drivers`
+- **THEN** `descriptors()` and `BootstrapState.media_driver_descriptors` include the custom driver alongside the built-in drivers, while duplicate driver IDs fail cleanly with an explicit validation error

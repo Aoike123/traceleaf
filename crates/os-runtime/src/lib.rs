@@ -178,10 +178,42 @@ pub struct ScopedMcpGateConfig {
 pub enum RuntimeError {
     #[error("thread not found: {0}")]
     ThreadNotFound(String),
+    #[error("not found: {0}")]
+    NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    #[error("database error: {0}")]
+    Database(#[from] os_db::DbError),
+    #[error("studio error: {0}")]
+    Studio(#[from] os_studio_sdk::StudioError),
+    #[error("pool error: {0}")]
+    Pool(#[from] os_pool::PoolError),
+    #[error("protocol error: {0}")]
+    Protocol(String),
     #[error("runtime error: {0}")]
     Internal(String),
+}
+
+impl From<os_core::OsError> for RuntimeError {
+    fn from(value: os_core::OsError) -> Self {
+        match value {
+            os_core::OsError::Conflict(msg) => Self::Conflict(msg),
+            os_core::OsError::InvalidArgument(msg) => Self::InvalidArgument(msg),
+            os_core::OsError::NotFound(msg) => Self::NotFound(msg),
+            os_core::OsError::Unauthorized(msg) => Self::Unauthorized(msg),
+            os_core::OsError::Storage(msg) | os_core::OsError::Internal(msg) => Self::Internal(msg),
+        }
+    }
+}
+
+impl From<crate::wire::WireError> for RuntimeError {
+    fn from(value: crate::wire::WireError) -> Self {
+        Self::Protocol(value.to_string())
+    }
 }
 
 #[async_trait]
@@ -239,14 +271,24 @@ fn error(message: impl std::fmt::Display) -> RuntimeError {
 }
 
 pub(crate) enum DriverFailure {
-    Rotatable { reason: String, error: RuntimeError },
+    ClaimFailed {
+        reason: String,
+        error: RuntimeError,
+    },
+    Attempted {
+        endpoint_id: String,
+        reason: String,
+        error: RuntimeError,
+    },
     Terminal(RuntimeError),
 }
 
 impl DriverFailure {
     pub(crate) fn into_runtime_error(self) -> RuntimeError {
         match self {
-            Self::Rotatable { error, .. } | Self::Terminal(error) => error,
+            Self::ClaimFailed { error, .. }
+            | Self::Attempted { error, .. }
+            | Self::Terminal(error) => error,
         }
     }
 }

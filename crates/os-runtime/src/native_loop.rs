@@ -4,15 +4,23 @@ use crate::{
     CanonicalMessage, CanonicalTranscript, DriverFailure, RuntimeError, RuntimeEvent, error,
     now_ms,
     runtime::Turn,
-    scoped_mcp::{WriteLeaseSession, validate_arguments},
-    wire::{SseParser, StreamOutput, Usage, WireError, WireRequest, WireTransport, build_request},
+    scoped_mcp::{
+        WriteLeaseSession, combined_writer_cancel, validate_and_compile_tool_schemas,
+        validate_compiled_arguments,
+    },
+    wire::{
+        SseParser, StreamOutput, Usage, WireError, WireProtocolRegistry, WireRequest,
+        WireTransport, build_request_with_registry,
+    },
 };
 use futures_util::FutureExt;
 use os_pool::{
     EndpointKind, EndpointKindFilter, EndpointOutcome, LlmProtocol, PoolAcquireRequest, PoolError,
     PoolRouter, QuotaGuardRegistry, QuotaWindowKind, RoutingStrategy,
 };
-use os_studio_sdk::{StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult};
+use os_studio_sdk::{
+    CompiledToolSchema, StudioPlugin, StudioSessionCtx, ToolCall, ToolDef, ToolResult,
+};
 use os_telemetry::TelemetryStore;
 use std::{
     collections::{HashMap, HashSet},
@@ -128,6 +136,7 @@ pub(crate) struct NativeRunRequest<'a> {
     pub(crate) has_written: Arc<AtomicBool>,
     pub(crate) quota_guards: Option<&'a QuotaGuardRegistry>,
     pub(crate) adaptive_single_pool: bool,
+    pub(crate) wire_protocols: Option<&'a WireProtocolRegistry>,
 }
 
 impl NativeLoopDriver {
@@ -137,8 +146,9 @@ impl NativeLoopDriver {
         p: LlmProtocol,
         turn: &Turn,
         start: Instant,
+        wire_protocols: Option<&WireProtocolRegistry>,
     ) -> TimedStream {
-        let mut parser = SseParser::new(p);
+        let mut parser = SseParser::with_registry(p, wire_protocols);
         let mut first = None;
         let mut last = None;
         let mut deltas = crate::redaction::DeltaStream::new(turn);
@@ -201,6 +211,7 @@ impl NativeLoopDriver {
             has_written,
             quota_guards,
             adaptive_single_pool,
+            wire_protocols,
         } = req;
         let mut pinned_snapshot: Option<PinnedEndpointSnapshot> = None;
         let mut uncertain_write = false;
@@ -215,10 +226,8 @@ impl NativeLoopDriver {
             turn.drain_steers(history);
             let block = interruptible(&turn.cancel, studio.render_context(&turn.ctx)).await?;
             let loaded_tools = interruptible(&turn.cancel, studio.list_tools(&turn.ctx)).await?;
-            for def in &loaded_tools {
-                os_studio_sdk::validate_tool_schema(&def.parameters_schema)
-                    .map_err(|e| DriverFailure::Terminal(error(e)))?;
-            }
+            let compiled_schemas = validate_and_compile_tool_schemas(&loaded_tools)
+                .map_err(DriverFailure::Terminal)?;
             let tools: Vec<ToolDef> = loaded_tools
                 .into_iter()
                 .filter(|d| turn.allowed(&d.name))
@@ -260,7 +269,7 @@ impl NativeLoopDriver {
                             && !has_written.load(Ordering::Acquire)
                             && pinned_snapshot.is_none() =>
                     {
-                        return Err(DriverFailure::Rotatable {
+                        return Err(DriverFailure::ClaimFailed {
                             reason: format!("no healthy endpoint in `{msg}`"),
                             error: error(PoolError::NoHealthyEndpoint(msg)),
                         });
@@ -326,7 +335,8 @@ impl NativeLoopDriver {
                 };
                 let sections = turn.sections(&block.guide, &block.state);
                 let system = turn.redactor.text(&sections.transform_context());
-                let req = build_request(
+                let req = build_request_with_registry(
+                    wire_protocols,
                     protocol,
                     base_url,
                     lease.secret.as_ref().map(|s| s.as_str()),
@@ -336,12 +346,15 @@ impl NativeLoopDriver {
                     history,
                     &tools,
                 )?;
-                let (context, exact) = self.estimator.estimate(&RequestContext {
-                    protocol,
-                    model: &effective_model,
-                    request: &req.body,
-                    sections: &sections,
-                });
+                let (context, exact) = self.estimator.estimate_with_registry(
+                    &RequestContext {
+                        protocol,
+                        model: &effective_model,
+                        request: &req.body,
+                        sections: &sections,
+                    },
+                    wire_protocols,
+                );
                 turn.emit(RuntimeEvent::ContextSnapshot {
                     thread_id: turn.ctx.thread_id.clone(),
                     turn_id: turn.id.clone(),
@@ -350,7 +363,9 @@ impl NativeLoopDriver {
                 });
                 let start = Instant::now();
                 let endpoint_id = ep.id.clone();
-                let stream = self.stream(req, protocol.clone(), turn, start).await;
+                let stream = self
+                    .stream(req, protocol.clone(), turn, start, wire_protocols)
+                    .await;
                 if let Some(u) = &stream.usage {
                     self.record_stream_usage(
                         turn,
@@ -405,7 +420,8 @@ impl NativeLoopDriver {
                             )));
                         }
                         if adaptive_single_pool {
-                            return Err(DriverFailure::Rotatable {
+                            return Err(DriverFailure::Attempted {
+                                endpoint_id,
                                 reason: "quota exhausted".into(),
                                 error: error("upstream quota exhausted"),
                             });
@@ -465,7 +481,8 @@ impl NativeLoopDriver {
                             }
                         }
                         if adaptive_single_pool {
-                            return Err(DriverFailure::Rotatable {
+                            return Err(DriverFailure::Attempted {
+                                endpoint_id,
                                 reason: format!("HTTP {status}"),
                                 error: error(WireError::Http {
                                     status,
@@ -484,7 +501,8 @@ impl NativeLoopDriver {
                             );
                             drop(lease);
                             if auto_substitute && adaptive_single_pool {
-                                return Err(DriverFailure::Rotatable {
+                                return Err(DriverFailure::Attempted {
+                                    endpoint_id,
                                     reason: msg.clone(),
                                     error: error(WireError::Protocol(msg)),
                                 });
@@ -517,6 +535,7 @@ impl NativeLoopDriver {
                 &leases,
                 history,
                 &tools,
+                &compiled_schemas,
                 calls,
                 &has_written,
                 &mut uncertain_write,
@@ -525,7 +544,9 @@ impl NativeLoopDriver {
             leases.release().await?;
             let wrote = batch?;
             if leases.lost_lease.is_cancelled() {
-                return Err(DriverFailure::Terminal(error("studio lease expired")));
+                return Err(DriverFailure::Terminal(RuntimeError::Conflict(
+                    "studio lease expired".into(),
+                )));
             }
             if turn.cancel.is_cancelled() {
                 return Err(DriverFailure::Terminal(error("turn cancelled")));
@@ -585,6 +606,7 @@ async fn run_tools(
     leases: &WriteLeaseSession,
     history: &mut CanonicalTranscript,
     tools: &[ToolDef],
+    compiled_schemas: &HashMap<String, CompiledToolSchema>,
     calls: Vec<ToolCall>,
     has_written: &Arc<AtomicBool>,
     uncertain_write: &mut bool,
@@ -602,6 +624,7 @@ async fn run_tools(
         let begin = Instant::now();
         turn.tool_started(&call);
         let def = definitions.get(call.name.as_str()).copied();
+        let compiled = compiled_schemas.get(call.name.as_str());
         let result = if panic_error.is_some() {
             Err(error("tool skipped after a studio panic"))
         } else {
@@ -610,6 +633,7 @@ async fn run_tools(
                 studio,
                 leases,
                 def,
+                compiled,
                 &call,
                 &mut wrote,
                 has_written,
@@ -664,6 +688,7 @@ async fn invoke_tool(
     studio: &Arc<dyn StudioPlugin>,
     leases: &WriteLeaseSession,
     definition: Option<&ToolDef>,
+    compiled: Option<&CompiledToolSchema>,
     call: &ToolCall,
     wrote: &mut bool,
     has_written: &Arc<AtomicBool>,
@@ -673,6 +698,8 @@ async fn invoke_tool(
         return Err(error("turn cancelled"));
     }
     let def = definition.ok_or_else(|| error("tool outside role/studio allowlist"))?;
+    let schema = compiled.ok_or_else(|| error("tool outside role/studio allowlist"))?;
+    validate_compiled_arguments(schema, &call.arguments)?;
     if !def.is_write {
         if matches!(call.name.as_str(), "os_delegate" | "os_delegate_start") {
             *wrote = true;
@@ -683,7 +710,9 @@ async fn invoke_tool(
     if uncertain_write {
         return Err(error("write tools blocked after uncertain write failure"));
     }
-    validate_arguments(def, &call.arguments)?;
+    if leases.lost_lease.is_cancelled() {
+        return Err(RuntimeError::Conflict("studio lease expired".into()));
+    }
     if let Some(binding) = &turn.workspace {
         binding.bind(&mut turn.ctx, &**studio).await?;
     }
@@ -693,15 +722,18 @@ async fn invoke_tool(
     if turn.cancel.is_cancelled() {
         return Err(error("turn cancelled"));
     }
+    if leases.lost_lease.is_cancelled() {
+        return Err(RuntimeError::Conflict("studio lease expired".into()));
+    }
     *wrote = true;
     has_written.store(true, Ordering::Release);
 
-    // Bind `WriteLeaseRetainer` to the actual executing writer task so outer turn timeout
-    // never drops the resource lease or stops heartbeats while `call_tool` is still executing.
+    // Bind `WriteLeaseRetainer` and lease-loss cancellation to the actual executing writer task
+    // so neither turn timeout nor lease expiry can leave an orphaned active writer running.
     let studio_task = studio.clone();
     let ctx_task = turn.ctx.clone();
     let call_task = call.clone();
-    let cancel_task = turn.cancel.clone();
+    let (cancel_task, cancel_bridge) = combined_writer_cancel(&turn.cancel, &leases.lost_lease);
     let retainer = leases.retainer();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
@@ -716,7 +748,9 @@ async fn invoke_tool(
         retainer.release_if_orphaned().await;
         let _ = done_tx.send(res);
     });
-    match done_rx.await {
+    let res = done_rx.await;
+    cancel_bridge.abort();
+    match res {
         Ok(Ok(res)) => res,
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(_) => Err(error("write tool task aborted")),

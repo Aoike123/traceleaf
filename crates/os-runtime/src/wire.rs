@@ -5,7 +5,7 @@ use os_pool::LlmProtocol;
 use os_studio_sdk::{ToolCall, ToolDef, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageInput {
@@ -166,20 +166,88 @@ impl WireTransport for ReqwestWireTransport {
     }
 }
 
-fn tool_schema(p: &LlmProtocol, t: &ToolDef) -> Value {
+/// Wire framing family shared by built-in and host-registered LLM protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFamily {
+    OpenaiCompletions,
+    OpenaiResponses,
+    AnthropicMessages,
+    GoogleGenerativeAi,
+}
+
+impl WireFamily {
+    #[must_use]
+    pub fn from_wire_family_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "openai_completions" => Some(Self::OpenaiCompletions),
+            "openai_responses" => Some(Self::OpenaiResponses),
+            "anthropic_messages" => Some(Self::AnthropicMessages),
+            "google_generative_ai" => Some(Self::GoogleGenerativeAi),
+            _ => None,
+        }
+    }
+}
+
+/// Extensible registry mapping custom LLM protocol IDs onto supported wire families.
+#[derive(Clone, Debug, Default)]
+pub struct WireProtocolRegistry {
+    custom_families: HashMap<String, WireFamily>,
+}
+
+impl WireProtocolRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, protocol_id: impl Into<String>, family: WireFamily) {
+        let id = protocol_id.into().trim().to_owned();
+        if !id.is_empty() {
+            self.custom_families.insert(id, family);
+        }
+    }
+
+    #[must_use]
+    pub fn resolve_family(&self, protocol: &LlmProtocol) -> Option<WireFamily> {
+        match protocol {
+            LlmProtocol::OpenaiCompletions => Some(WireFamily::OpenaiCompletions),
+            LlmProtocol::OpenaiResponses => Some(WireFamily::OpenaiResponses),
+            LlmProtocol::AnthropicMessages => Some(WireFamily::AnthropicMessages),
+            LlmProtocol::GoogleGenerativeAi => Some(WireFamily::GoogleGenerativeAi),
+            LlmProtocol::Unknown(raw) => self.custom_families.get(raw.trim()).copied(),
+        }
+    }
+}
+
+pub(crate) fn resolve_wire_family(
+    registry: Option<&WireProtocolRegistry>,
+    protocol: &LlmProtocol,
+) -> Option<WireFamily> {
+    match registry {
+        Some(reg) => reg.resolve_family(protocol),
+        None => match protocol {
+            LlmProtocol::OpenaiCompletions => Some(WireFamily::OpenaiCompletions),
+            LlmProtocol::OpenaiResponses => Some(WireFamily::OpenaiResponses),
+            LlmProtocol::AnthropicMessages => Some(WireFamily::AnthropicMessages),
+            LlmProtocol::GoogleGenerativeAi => Some(WireFamily::GoogleGenerativeAi),
+            LlmProtocol::Unknown(_) => None,
+        },
+    }
+}
+fn tool_schema_for_family(family: Option<WireFamily>, t: &ToolDef) -> Value {
     let flat = json!({"name":t.name,"description":t.description,"parameters":t.parameters_schema});
-    match p {
-        LlmProtocol::OpenaiCompletions => json!({"type":"function","function":flat}),
-        LlmProtocol::OpenaiResponses => {
+    match family {
+        Some(WireFamily::OpenaiCompletions) | None => json!({"type":"function","function":flat}),
+        Some(WireFamily::OpenaiResponses) => {
             json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters_schema})
         }
-        LlmProtocol::AnthropicMessages => {
+        Some(WireFamily::AnthropicMessages) => {
             json!({"name":t.name,"description":t.description,"input_schema":t.parameters_schema})
         }
-        LlmProtocol::GoogleGenerativeAi => {
+        Some(WireFamily::GoogleGenerativeAi) => {
             json!({"name":t.name,"description":t.description,"parametersJsonSchema":t.parameters_schema})
         }
-        LlmProtocol::Unknown(_) => json!({"type":"function","function":flat}),
     }
 }
 fn grouped(out: &mut Vec<Value>, role: &str, key: &str, parts: Vec<Value>) {
@@ -194,29 +262,51 @@ fn grouped(out: &mut Vec<Value>, role: &str, key: &str, parts: Vec<Value>) {
 /// Converts a canonical transcript into the wire message array for `p`.
 #[must_use]
 pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<Value> {
-    use LlmProtocol::*;
+    convert_messages_with_registry(None, p, history)
+}
+
+/// Converts a canonical transcript into the wire message array for `p`, consulting `registry`.
+#[must_use]
+pub fn convert_messages_with_registry(
+    registry: Option<&WireProtocolRegistry>,
+    p: &LlmProtocol,
+    history: &CanonicalTranscript,
+) -> Vec<Value> {
+    let family = resolve_wire_family(registry, p);
     let mut out = vec![];
     let mut google_ids = std::collections::HashSet::<String>::new();
     for m in &history.messages {
         match m {
             CanonicalMessage::User { text, images } => {
-                let mut parts = vec![match p {
-                    OpenaiResponses => json!({"type":"input_text","text":text}),
-                    GoogleGenerativeAi => json!({"text":text}),
+                let mut parts = vec![match family {
+                    Some(WireFamily::OpenaiResponses) => json!({"type":"input_text","text":text}),
+                    Some(WireFamily::GoogleGenerativeAi) => json!({"text":text}),
                     _ => json!({"type":"text","text":text}),
                 }];
                 for img in images {
                     let url = || format!("data:{};base64,{}", img.mime, img.base64);
-                    parts.push(match p {
-                        OpenaiCompletions | Unknown(_)=>json!({"type":"image_url","image_url":{"url":url()}}),
-                        OpenaiResponses=>json!({"type":"input_image","image_url":url()}),
-                        AnthropicMessages=>json!({"type":"image","source":{"type":"base64","media_type":img.mime,"data":img.base64}}),
-                        GoogleGenerativeAi=>json!({"inlineData":{"mimeType":img.mime,"data":img.base64}}),
+                    parts.push(match family {
+                        Some(WireFamily::OpenaiCompletions) | None => {
+                            json!({"type":"image_url","image_url":{"url":url()}})
+                        }
+                        Some(WireFamily::OpenaiResponses) => {
+                            json!({"type":"input_image","image_url":url()})
+                        }
+                        Some(WireFamily::AnthropicMessages) => {
+                            json!({"type":"image","source":{"type":"base64","media_type":img.mime,"data":img.base64}})
+                        }
+                        Some(WireFamily::GoogleGenerativeAi) => {
+                            json!({"inlineData":{"mimeType":img.mime,"data":img.base64}})
+                        }
                     });
                 }
-                match p {
-                    GoogleGenerativeAi => grouped(&mut out, "user", "parts", parts),
-                    AnthropicMessages => grouped(&mut out, "user", "content", parts),
+                match family {
+                    Some(WireFamily::GoogleGenerativeAi) => {
+                        grouped(&mut out, "user", "parts", parts)
+                    }
+                    Some(WireFamily::AnthropicMessages) => {
+                        grouped(&mut out, "user", "content", parts)
+                    }
                     _ => out.push(json!({"role":"user","content":parts})),
                 }
             }
@@ -229,8 +319,8 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
                     .as_ref()
                     .filter(|(proto, _)| proto == p)
                     .map(|(_, v)| v);
-                match p {
-                    OpenaiCompletions | Unknown(_) => {
+                match family {
+                    Some(WireFamily::OpenaiCompletions) | None => {
                         let mut msg = json!({"role":"assistant","content":text});
                         if !calls.is_empty() {
                             msg["tool_calls"] = calls.iter().map(|c| json!({
@@ -240,7 +330,7 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
                         }
                         out.push(msg);
                     }
-                    OpenaiResponses => {
+                    Some(WireFamily::OpenaiResponses) => {
                         if let Some(items) = original {
                             out.extend(items.iter().cloned());
                             continue;
@@ -250,8 +340,8 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
                         }
                         out.extend(calls.iter().map(|c|json!({"type":"function_call","call_id":c.call_id,"name":c.name,"arguments":c.arguments.to_string()})));
                     }
-                    AnthropicMessages | GoogleGenerativeAi => {
-                        let google = *p == GoogleGenerativeAi;
+                    Some(WireFamily::AnthropicMessages | WireFamily::GoogleGenerativeAi) => {
+                        let google = family == Some(WireFamily::GoogleGenerativeAi);
                         let parts = original.cloned().unwrap_or_else(|| {
                             let mut parts = vec![];
                             if !text.is_empty() {
@@ -282,11 +372,20 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
             }
             CanonicalMessage::Tool { call: c, result: r } => {
                 let result = json!({"ok":r.ok,"content":r.content,"wrote_targets":r.wrote_targets});
-                match p {
-                    OpenaiCompletions | Unknown(_)=>out.push(json!({"role":"tool","tool_call_id":c.call_id,"content":result.to_string()})),
-                    OpenaiResponses=>out.push(json!({"type":"function_call_output","call_id":c.call_id,"output":result.to_string()})),
-                    AnthropicMessages=>grouped(&mut out,"user","content",vec![json!({"type":"tool_result","tool_use_id":c.call_id,"is_error":!r.ok,"content":result.to_string()})]),
-                    GoogleGenerativeAi=>{
+                match family {
+                    Some(WireFamily::OpenaiCompletions) | None => out.push(
+                        json!({"role":"tool","tool_call_id":c.call_id,"content":result.to_string()}),
+                    ),
+                    Some(WireFamily::OpenaiResponses) => out.push(
+                        json!({"type":"function_call_output","call_id":c.call_id,"output":result.to_string()}),
+                    ),
+                    Some(WireFamily::AnthropicMessages) => grouped(
+                        &mut out,
+                        "user",
+                        "content",
+                        vec![json!({"type":"tool_result","tool_use_id":c.call_id,"is_error":!r.ok,"content":result.to_string()})],
+                    ),
+                    Some(WireFamily::GoogleGenerativeAi) => {
                         let mut fr=json!({"name":c.name,"response":result});
                         // Only echo IDs supplied by Gemini; older Gemini models use positional matching.
                         if google_ids.remove(&c.call_id) { fr["id"]=json!(c.call_id); }
@@ -302,7 +401,7 @@ pub fn convert_messages(p: &LlmProtocol, history: &CanonicalTranscript) -> Vec<V
 /// Builds an HTTP request for `p` using credentials only in headers.
 ///
 /// # Errors
-/// Returns [`RuntimeError`] if the model name is invalid for the selected protocol.
+/// Returns [`RuntimeError`] if the protocol is unregistered or the model name is invalid.
 #[expect(
     clippy::too_many_arguments,
     reason = "constructs provider wire request from explicit turn parameters"
@@ -317,23 +416,50 @@ pub fn build_request(
     history: &CanonicalTranscript,
     tools: &[ToolDef],
 ) -> Result<WireRequest, RuntimeError> {
-    use LlmProtocol::*;
-    if let Unknown(proto) = p {
-        return Err(error(format!("unsupported LLM protocol `{proto}`")));
-    }
-    let mut msgs = convert_messages(p, history);
-    let defs: Vec<_> = tools.iter().map(|t| tool_schema(p, t)).collect();
+    build_request_with_registry(None, p, base, secret, model, effort, system, history, tools)
+}
+
+/// Builds an HTTP request for `p`, consulting `registry` for host-registered custom protocols.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if the protocol is unregistered or the model name is invalid.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs provider wire request from explicit turn parameters"
+)]
+pub fn build_request_with_registry(
+    registry: Option<&WireProtocolRegistry>,
+    p: &LlmProtocol,
+    base: &str,
+    secret: Option<&str>,
+    model: &str,
+    effort: Option<&str>,
+    system: &str,
+    history: &CanonicalTranscript,
+    tools: &[ToolDef],
+) -> Result<WireRequest, RuntimeError> {
+    let Some(family) = resolve_wire_family(registry, p) else {
+        return Err(RuntimeError::Protocol(format!(
+            "unsupported LLM protocol `{}`",
+            p.as_str()
+        )));
+    };
+    let mut msgs = convert_messages_with_registry(registry, p, history);
+    let defs: Vec<_> = tools
+        .iter()
+        .map(|t| tool_schema_for_family(Some(family), t))
+        .collect();
     let mut headers = BTreeMap::new();
     if let Some(secret) = secret {
-        let (k, v) = match p {
-            AnthropicMessages => ("x-api-key", secret.to_owned()),
-            GoogleGenerativeAi => ("x-goog-api-key", secret.to_owned()),
+        let (k, v) = match family {
+            WireFamily::AnthropicMessages => ("x-api-key", secret.to_owned()),
+            WireFamily::GoogleGenerativeAi => ("x-goog-api-key", secret.to_owned()),
             _ => ("authorization", format!("Bearer {secret}")),
         };
         headers.insert(k.into(), v);
     }
-    let (version, route, mut body) = match p {
-        OpenaiCompletions => {
+    let (version, route, mut body) = match family {
+        WireFamily::OpenaiCompletions => {
             msgs.insert(0, json!({"role":"system","content":system}));
             (
                 "v1",
@@ -341,12 +467,12 @@ pub fn build_request(
                 json!({"model":model,"messages":msgs,"stream":true,"stream_options":{"include_usage":true}}),
             )
         }
-        OpenaiResponses => (
+        WireFamily::OpenaiResponses => (
             "v1",
             "responses".into(),
             json!({"model":model,"instructions":system,"input":msgs,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}),
         ),
-        AnthropicMessages => {
+        WireFamily::AnthropicMessages => {
             headers.insert("anthropic-version".into(), "2023-06-01".into());
             (
                 "v1",
@@ -354,14 +480,16 @@ pub fn build_request(
                 json!({"model":model,"system":system,"messages":msgs,"stream":true,"max_tokens":8192}),
             )
         }
-        GoogleGenerativeAi => {
+        WireFamily::GoogleGenerativeAi => {
             let name = model.strip_prefix("models/").unwrap_or(model);
             if name.is_empty()
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
             {
-                return Err(error("invalid Gemini model name"));
+                return Err(RuntimeError::InvalidArgument(
+                    "invalid Gemini model name".into(),
+                ));
             }
             (
                 "v1beta",
@@ -369,31 +497,25 @@ pub fn build_request(
                 json!({"contents":msgs,"systemInstruction":{"parts":[{"text":system}]}}),
             )
         }
-        Unknown(proto) => {
-            return Err(error(format!("unsupported LLM protocol `{proto}`")));
-        }
     };
     if !defs.is_empty() {
-        body["tools"] = if *p == GoogleGenerativeAi {
+        body["tools"] = if family == WireFamily::GoogleGenerativeAi {
             json!([{"functionDeclarations":defs}])
         } else {
             json!(defs)
         };
     }
     if let Some(e) = effort {
-        match p {
-            OpenaiCompletions => body["reasoning_effort"] = json!(e),
-            OpenaiResponses => body["reasoning"] = json!({"effort":e}),
-            GoogleGenerativeAi => {
+        match family {
+            WireFamily::OpenaiCompletions => body["reasoning_effort"] = json!(e),
+            WireFamily::OpenaiResponses => body["reasoning"] = json!({"effort":e}),
+            WireFamily::GoogleGenerativeAi => {
                 body["generationConfig"] =
                     json!({"thinkingConfig":{"thinkingLevel":e.to_ascii_uppercase()}});
             }
-            AnthropicMessages => {
+            WireFamily::AnthropicMessages => {
                 body["thinking"] = json!({"type":"adaptive"});
                 body["output_config"] = json!({"effort":e});
-            }
-            Unknown(proto) => {
-                return Err(error(format!("unsupported LLM protocol `{proto}`")));
             }
         }
     }
@@ -401,7 +523,7 @@ pub fn build_request(
     let url = if base.ends_with(&route) {
         base.to_owned()
     } else if base.ends_with(&format!("/{version}"))
-        || (*p == GoogleGenerativeAi && base.ends_with("/v1"))
+        || (family == WireFamily::GoogleGenerativeAi && base.ends_with("/v1"))
     {
         format!("{base}/{route}")
     } else {

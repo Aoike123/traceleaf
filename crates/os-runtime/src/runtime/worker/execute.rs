@@ -36,7 +36,9 @@ impl AgentRuntimeImpl {
         depth: u8,
     ) -> Result<(), RuntimeError> {
         // Queued turns, late steers and delegated turns each read the settings when they start.
-        let guardrails = TurnGuardrails::load(&self.inner.db).await.map_err(error)?;
+        let guardrails = TurnGuardrails::load(&self.inner.db)
+            .await
+            .map_err(RuntimeError::from)?;
         let timeout = Duration::from_secs(guardrails.timeout_seconds.into());
         let deadline_expired = turn.deadline_expired.clone();
         let execution = self.run_turn(turn, input, track, history, depth, guardrails);
@@ -67,7 +69,7 @@ impl AgentRuntimeImpl {
         let cfg = &self.inner.config;
         let baseline = crate::guardrails::load_execution_baseline(&self.inner.db)
             .await
-            .map_err(error)?;
+            .map_err(RuntimeError::from)?;
         if !baseline.trim().is_empty() {
             if !turn.system_prompt.is_empty() {
                 turn.system_prompt.push('\n');
@@ -156,6 +158,7 @@ impl AgentRuntimeImpl {
                         has_written,
                         quota_guards: cfg.quota_guards.as_deref(),
                         adaptive_single_pool: false,
+                        wire_protocols: Some(&self.inner.wire_protocols),
                     })
                     .await
                     .map_err(DriverFailure::into_runtime_error)
@@ -293,6 +296,7 @@ impl AgentRuntimeImpl {
                             has_written: has_written.clone(),
                             quota_guards: cfg.quota_guards.as_deref(),
                             adaptive_single_pool: true,
+                            wire_protocols: Some(&self.inner.wire_protocols),
                         })
                         .await
                 }
@@ -329,7 +333,7 @@ impl AgentRuntimeImpl {
             match attempt {
                 Ok(()) => return Ok(()),
                 Err(DriverFailure::Terminal(err)) => return Err(err),
-                Err(DriverFailure::Rotatable { reason, error: err }) => {
+                Err(DriverFailure::ClaimFailed { reason, error: err }) => {
                     if has_written.load(Ordering::Acquire)
                         || !guardrails.auto_substitute
                         || turn.cancel.is_cancelled()
@@ -342,17 +346,30 @@ impl AgentRuntimeImpl {
                         .filter(|msg| matches!(msg, CanonicalMessage::User { .. }))
                         .collect();
                     history.messages.extend(preserved_steers);
-                    // Exclude the actual acquired endpoint rather than only the initial candidate
-                    // in case `acquire_preferred` fell back within the pool.
-                    let actual_endpoint = if reason.starts_with("no healthy endpoint") {
-                        candidate.endpoint_id
-                    } else {
-                        turn.last_endpoint_id
-                            .clone()
-                            .unwrap_or(candidate.endpoint_id)
-                    };
-                    excluded.insert(actual_endpoint.clone());
-                    prev_endpoint = Some((actual_endpoint, reason));
+                    // Pre-claim failure never touched any endpoint; exclude only the rejected
+                    // candidate and never exclude a healthy endpoint from a prior turn.
+                    excluded.insert(candidate.endpoint_id.clone());
+                    prev_endpoint = Some((candidate.endpoint_id, reason));
+                }
+                Err(DriverFailure::Attempted {
+                    endpoint_id,
+                    reason,
+                    error: err,
+                }) => {
+                    if has_written.load(Ordering::Acquire)
+                        || !guardrails.auto_substitute
+                        || turn.cancel.is_cancelled()
+                    {
+                        return Err(err);
+                    }
+                    let preserved_steers: Vec<CanonicalMessage> = history
+                        .messages
+                        .drain(transcript_checkpoint..)
+                        .filter(|msg| matches!(msg, CanonicalMessage::User { .. }))
+                        .collect();
+                    history.messages.extend(preserved_steers);
+                    excluded.insert(endpoint_id.clone());
+                    prev_endpoint = Some((endpoint_id, reason));
                 }
             }
         }

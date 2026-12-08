@@ -22,7 +22,7 @@ The frontend bridge SHALL expose typed wrappers for all 69 Tauri IPC commands (`
 - **THEN** the bridge preserves all optional fields cleanly in the IPC payload without stripping them
 
 ### Requirement: Dynamic Organization, ComboHub, and Endpoint Contracts
-The contracts layer SHALL define `ExecutionTrack`, `MediaJobStatus` (`'queued' | 'running' | 'completed' | 'failed' | 'ambiguous' | 'resolved'`), `LlmProtocol`, organization/ComboHub records, `StudioDescriptor`, `DriverDescriptor`, `BootstrapState`, `EmployeeViewKind = StudioId`, `AttentionItem.thread_id`, nullable `McnAccount.calendar[].run`, and `ThreadSummary` override fields, enforce `NotFound` parity in preview, support `StudioDescriptorRegistry`, and omit `'ceo'` roles.
+The contracts layer SHALL define `ExecutionTrack`, `MediaJobStatus` (`'queued' | 'running' | 'completed' | 'failed' | 'ambiguous' | 'resolved'`), `LlmProtocol`, `LlmProtocolDescriptor`, `CliProtocolDescriptor`, organization/ComboHub records, `StudioDescriptor`, `DriverDescriptor`, `BootstrapState` (including `llm_protocol_descriptors` and `cli_protocol_descriptors`), `EmployeeViewKind = StudioId`, `AttentionItem.thread_id`, nullable `McnAccount.calendar[].run`, and `ThreadSummary` override fields, enforce `NotFound` parity in preview, support `StudioDescriptorRegistry`, and omit `'ceo'` roles.
 
 #### Scenario: No hardcoded pool_api_sticky fallback strings in core bridge helpers
 - **WHEN** `forkThread`, `sendTurn`, `listThreadNodes`, `switchBranch`, or `togglePoolEndpoint` execute in browser preview mode
