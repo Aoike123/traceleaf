@@ -22,8 +22,9 @@ use super::routes::{
     resolve_route_from_inputs, wildcard_match,
 };
 use super::{
-    ConfigComboHubInput, ConfigEmployeeInput, ConfigRequestInput, ConfigResolutionInput,
-    ConfigThreadInput, ResolvedDelegationPlan, find_employee_for_triplet_conn,
+    ConfigComboHubInput, ConfigEmployeeInput, ConfigMethodInput, ConfigRequestInput,
+    ConfigResolutionInput, ConfigThreadInput, ResolvedDelegationPlan,
+    find_employee_for_triplet_conn,
 };
 
 /// Pure 5-layer configuration & route arbitration (`Thread > Employee > Method > RoleRoute > Global`).
@@ -94,7 +95,7 @@ pub fn resolve_config_from_inputs(
     }
 
     let (_usage_priority, usage_priority_source, pinned_pool_id, pinned_account_source) =
-        resolve_usage_priority_and_pin(input.thread.as_ref(), &employee_hub);
+        resolve_usage_priority_and_pin(input.thread.as_ref(), &employee_hub, input.method.as_ref());
 
     let all_slots: Vec<&RoleCombinationSlot> = match active_hub {
         Some(h) if !h.step_assignments.is_empty() => h.step_assignments.iter().collect(),
@@ -319,6 +320,57 @@ pub(super) fn load_config_inputs_conn(
         None => ModelCombinationHub::default(),
     };
     let project_method_id = find_project_method_id_conn(conn, workspace_id)?;
+    let effective_method_id = employee
+        .as_ref()
+        .and_then(|e| e.method_id.as_deref())
+        .or(project_method_id.as_deref());
+    let method_input = match effective_method_id {
+        Some(mid) => {
+            use os_db::rusqlite::OptionalExtension;
+            let raw_opt: Option<String> = conn
+                .query_row(
+                    "SELECT method_json FROM sop_methods WHERE id = ?1",
+                    [mid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+            raw_opt
+                .map(|raw| {
+                    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                        RuntimeError::Internal(format!("corrupt method `{mid}` JSON: {e}"))
+                    })?;
+                    let usage_priority = parsed
+                        .get("usage_priority")
+                        .or_else(|| parsed.get("usagePriority"))
+                        .or_else(|| parsed.pointer("/model_hub/usage_priority"))
+                        .or_else(|| parsed.pointer("/modelHub/usagePriority"))
+                        .cloned()
+                        .map(serde_json::from_value::<UsagePriority>)
+                        .transpose()
+                        .map_err(|e| {
+                            RuntimeError::Internal(format!(
+                                "invalid usage_priority in method `{mid}`: {e}"
+                            ))
+                        })?;
+                    let pinned_pool_id = non_empty_trimmed(
+                        parsed
+                            .get("pinned_pool_id")
+                            .or_else(|| parsed.get("pinnedPoolId"))
+                            .or_else(|| parsed.pointer("/model_hub/pinned_pool_id"))
+                            .or_else(|| parsed.pointer("/modelHub/pinnedPoolId"))
+                            .and_then(Value::as_str),
+                    );
+                    Ok::<_, RuntimeError>(ConfigMethodInput {
+                        id: mid.to_owned(),
+                        usage_priority,
+                        pinned_pool_id,
+                    })
+                })
+                .transpose()?
+        }
+        None => None,
+    };
     let method_bindings = {
         let mut stmt = conn
             .prepare("SELECT method_id, combo_hub_id, is_recommended, sort_order FROM method_combo_bindings ORDER BY method_id ASC, sort_order ASC, combo_hub_id ASC")
@@ -421,6 +473,7 @@ pub(super) fn load_config_inputs_conn(
     Ok(ConfigResolutionInput {
         thread: thread_input,
         employee: employee_input,
+        method: method_input,
         project_method_id,
         method_bindings,
         combo_hubs,

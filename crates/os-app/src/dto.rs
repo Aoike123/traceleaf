@@ -542,7 +542,8 @@ pub struct ApplyAssetResult {
     pub target_rel_path: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct UpsertUnifiedMethodRequest {
     pub id: Option<String>,
     pub scope: String,
@@ -550,6 +551,10 @@ pub struct UpsertUnifiedMethodRequest {
     pub summary: Option<String>,
     pub steps_json: Value,
     pub gates_json: Option<Value>,
+    #[serde(default)]
+    pub role_overrides: Option<Value>,
+    #[serde(default)]
+    pub clear_role_overrides: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

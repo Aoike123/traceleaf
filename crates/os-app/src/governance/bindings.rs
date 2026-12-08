@@ -39,7 +39,12 @@ fn method_patch(
     };
     override_list(&stored_json(&raw)?)?
         .into_iter()
-        .find(|p| p["role_id"] == role)
+        .find(|p| {
+            p.get("role_id")
+                .or_else(|| p.get("roleId"))
+                .and_then(serde_json::Value::as_str)
+                == Some(role)
+        })
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| AppError::Database(e.to_string()))

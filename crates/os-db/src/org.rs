@@ -2,11 +2,13 @@
 
 // Rust guideline compliant 2026-10-09
 
+use std::collections::{HashMap, HashSet};
+
 use crate::{
     ComboHub, DbError, Department, Employee, MethodComboBindingRow, OsDb, select_rows,
     validate_json,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 /// Default tier definitions used when seeding `role_profiles` for custom dynamic employee roles.
 const DEFAULT_ROLE_TIERS: [(&str, &str, &str, &str, i64); 3] = [
@@ -227,34 +229,40 @@ impl OsDb {
                 "built-in combo hub `{id}` cannot be deleted"
             ))),
             Some(false) => {
-                let affected_threads = {
-                    let mut stmt = tx.prepare("SELECT id FROM threads WHERE combo_hub_id = ?1")?;
-                    let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                };
+                let mut affected = Self::combo_hub_closure_conn(tx, id)?;
+                Self::ensure_config_schema_conn(tx)?;
                 let now_ms: i64 = tx.query_row(
                     "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
                     [],
                     |r| r.get(0),
                 )?;
+                for tid in &affected.thread_ids {
+                    tx.execute(
+                        "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
+                         VALUES ('thread', ?1, ?2, ?3)
+                         ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+                             missing_combo_hub_id = excluded.missing_combo_hub_id,
+                             updated_at_ms = excluded.updated_at_ms",
+                        params![tid, id, now_ms],
+                    )?;
+                }
+                for eid in &affected.employee_ids {
+                    tx.execute(
+                        "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
+                         VALUES ('employee', ?1, ?2, ?3)
+                         ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+                             missing_combo_hub_id = excluded.missing_combo_hub_id,
+                             updated_at_ms = excluded.updated_at_ms",
+                        params![eid, id, now_ms],
+                    )?;
+                }
                 tx.execute(
-                    "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
-                     SELECT 'thread', id, ?1, ?2 FROM threads WHERE combo_hub_id = ?1
-                     ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
-                         missing_combo_hub_id = excluded.missing_combo_hub_id,
-                         updated_at_ms = excluded.updated_at_ms",
-                    params![id, now_ms],
-                )?;
-                tx.execute(
-                    "INSERT INTO config_notices (scope_kind, scope_id, missing_combo_hub_id, updated_at_ms)
-                     SELECT 'employee', id, ?1, ?2 FROM employees WHERE combo_hub_id = ?1
-                     ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
-                         missing_combo_hub_id = excluded.missing_combo_hub_id,
-                         updated_at_ms = excluded.updated_at_ms",
-                    params![id, now_ms],
+                    "UPDATE threads SET combo_hub_explicit = 0 WHERE combo_hub_id = ?1",
+                    [id],
                 )?;
                 tx.execute("DELETE FROM combo_hubs WHERE id = ?1", [id])?;
-                Ok(Some(affected_threads))
+                let _ = Self::bump_config_version_conn(tx)?;
+                Ok(Some(std::mem::take(&mut affected.thread_ids)))
             }
         }
     }
@@ -388,4 +396,375 @@ impl OsDb {
     pub fn ensure_role_profiles(&self, role_id: &str, now_ms: i64) -> Result<(), DbError> {
         self.write_transaction(|tx| seed_default_role_profiles_tx(tx, role_id, now_ms))
     }
+
+    /// Idempotently ensures the `runtime_meta` table and `threads.combo_hub_explicit` column exist.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlite`] if schema inspection or DDL fails.
+    pub fn ensure_config_schema_conn(conn: &Connection) -> Result<(), DbError> {
+        let has_meta: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_meta')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_explicit: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'combo_hub_explicit')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_meta && has_explicit {
+            return Ok(());
+        }
+        let query_only: bool = conn
+            .pragma_query_value(None, "query_only", |r| r.get(0))
+            .unwrap_or(false);
+        if query_only {
+            return Ok(());
+        }
+        if !has_meta {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS runtime_meta (
+                   key   TEXT PRIMARY KEY NOT NULL,
+                   value TEXT NOT NULL
+                 );
+                 INSERT OR IGNORE INTO runtime_meta (key, value) VALUES ('config_version', '1');",
+            )?;
+        }
+        if !has_explicit {
+            conn.execute_batch(
+                "ALTER TABLE threads
+                   ADD COLUMN combo_hub_explicit INTEGER NOT NULL DEFAULT 0 CHECK (combo_hub_explicit IN (0, 1));
+                 UPDATE threads SET combo_hub_explicit = 1 WHERE combo_hub_id IS NOT NULL;",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reads the monotonic `runtime_meta.config_version` counter (`1` if uninitialized).
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlite`] or [`DbError::InvalidData`] if the stored value is non-numeric.
+    pub fn get_config_version_conn(conn: &Connection) -> Result<i64, DbError> {
+        let has_meta: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_meta')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_meta {
+            Self::ensure_config_schema_conn(conn)?;
+            let now_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_meta')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !now_exists {
+                return Ok(1);
+            }
+        }
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM runtime_meta WHERE key = 'config_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(text) => text.trim().parse::<i64>().map_err(|e| {
+                DbError::InvalidData(format!("invalid runtime_meta.config_version `{text}`: {e}"))
+            }),
+            None => Ok(1),
+        }
+    }
+
+    /// Reads the monotonic `runtime_meta.config_version` counter.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`], [`DbError::Sqlite`], or [`DbError::InvalidData`] on failure.
+    pub fn get_config_version(&self) -> Result<i64, DbError> {
+        self.with_conn(Self::get_config_version_conn)
+    }
+
+    /// Atomically increments `runtime_meta.config_version` inside an existing connection or transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlite`] or [`DbError::InvalidData`] if the increment fails.
+    pub fn bump_config_version_conn(conn: &Connection) -> Result<i64, DbError> {
+        Self::ensure_config_schema_conn(conn)?;
+        let next_raw: String = conn.query_row(
+            "INSERT INTO runtime_meta (key, value) VALUES ('config_version', '2')
+             ON CONFLICT(key) DO UPDATE SET
+               value = CAST(CAST(runtime_meta.value AS INTEGER) + 1 AS TEXT)
+             RETURNING value",
+            [],
+            |r| r.get(0),
+        )?;
+        next_raw.trim().parse::<i64>().map_err(|e| {
+            DbError::InvalidData(format!(
+                "invalid runtime_meta.config_version `{next_raw}`: {e}"
+            ))
+        })
+    }
+
+    /// Atomically increments `runtime_meta.config_version` inside a write transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError::LockPoisoned`], [`DbError::Sqlite`], or [`DbError::InvalidData`] on failure.
+    pub fn bump_config_version(&self) -> Result<i64, DbError> {
+        self.write_transaction(|tx| Self::bump_config_version_conn(tx))
+    }
+
+    /// Persists `threads.combo_hub_explicit` for `thread_id` on an open connection or transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlite`] if the update fails.
+    pub fn set_thread_combo_hub_explicit_conn(
+        conn: &Connection,
+        thread_id: &str,
+        explicit: bool,
+    ) -> Result<(), DbError> {
+        Self::ensure_config_schema_conn(conn)?;
+        conn.execute(
+            "UPDATE threads SET combo_hub_explicit = ?1 WHERE id = ?2",
+            params![i64::from(explicit), thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Reads `threads.combo_hub_explicit` for `thread_id` on an open connection or transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlite`] if the query fails.
+    pub fn get_thread_combo_hub_explicit_conn(
+        conn: &Connection,
+        thread_id: &str,
+    ) -> Result<bool, DbError> {
+        let has_explicit: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'combo_hub_explicit')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_explicit {
+            Ok(conn
+                .query_row(
+                    "SELECT combo_hub_explicit FROM threads WHERE id = ?1",
+                    [thread_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        } else {
+            Ok(conn
+                .query_row(
+                    "SELECT combo_hub_id IS NOT NULL FROM threads WHERE id = ?1",
+                    [thread_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        }
+    }
+
+    /// Surgically updates `method_id`, `combo_hub_id`, optional `model_hub_json`, and `updated_at_ms`
+    /// on an existing employee without overwriting `role_id`, `view_kind`, or `workspace_id`.
+    ///
+    /// # Errors
+    /// Returns [`DbError::InvalidData`] if `model_hub_json` is invalid JSON, or [`DbError::Sqlite`] on failure.
+    pub fn set_employee_method_hub_tx(
+        tx: &Transaction<'_>,
+        employee_id: &str,
+        method_id: Option<&str>,
+        combo_hub_id: Option<&str>,
+        model_hub_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<Employee>, DbError> {
+        if let Some(raw_json) = model_hub_json {
+            validate_json(raw_json, "employees.model_hub_json")?;
+        }
+        let changed = if let Some(raw_json) = model_hub_json {
+            tx.execute(
+                "UPDATE employees
+                 SET method_id = ?1,
+                     combo_hub_id = ?2,
+                     model_hub_json = ?3,
+                     updated_at_ms = ?4
+                 WHERE id = ?5",
+                params![method_id, combo_hub_id, raw_json, now_ms, employee_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE employees
+                 SET method_id = ?1,
+                     combo_hub_id = ?2,
+                     updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![method_id, combo_hub_id, now_ms, employee_id],
+            )?
+        };
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::clear_config_notice_conn(tx, "employee", employee_id)?;
+        let updated = tx.query_row(
+            "SELECT * FROM employees WHERE id = ?1",
+            [employee_id],
+            Employee::read,
+        )?;
+        Ok(Some(updated))
+    }
+
+    /// Computes the transitive closure of employees and threads inheriting `combo_hub_id`
+    /// directly, via employee default, or via method default binding.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlite`] if querying SQLite tables fails.
+    pub fn combo_hub_affected_threads_conn(
+        conn: &Connection,
+        combo_hub_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        Ok(Self::combo_hub_closure_conn(conn, combo_hub_id)?.thread_ids)
+    }
+
+    fn combo_hub_closure_conn(
+        conn: &Connection,
+        combo_hub_id: &str,
+    ) -> Result<ComboHubClosure, DbError> {
+        let mut affected_methods = HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT m.method_id
+                 FROM (SELECT DISTINCT method_id FROM method_combo_bindings WHERE combo_hub_id = ?1) m
+                 WHERE (
+                   SELECT b.combo_hub_id
+                   FROM method_combo_bindings b
+                   WHERE b.method_id = m.method_id
+                   ORDER BY b.is_recommended DESC, b.sort_order ASC, b.combo_hub_id ASC
+                   LIMIT 1
+                 ) = ?1",
+            )?;
+            let rows = stmt.query_map([combo_hub_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                affected_methods.insert(row?);
+            }
+        }
+
+        let employees = select_rows(
+            conn,
+            "SELECT * FROM employees ORDER BY sort_order ASC, created_at_ms ASC, id ASC",
+            [],
+            Employee::read,
+        )?;
+        let mut emp_by_id: HashMap<String, &Employee> = HashMap::with_capacity(employees.len());
+        let mut affected_employee_ids = HashSet::new();
+        for emp in &employees {
+            emp_by_id.insert(emp.id.clone(), emp);
+            let direct = emp.combo_hub_id.as_deref() == Some(combo_hub_id);
+            let via_method = emp.combo_hub_id.is_none()
+                && emp
+                    .method_id
+                    .as_deref()
+                    .is_some_and(|mid| affected_methods.contains(mid));
+            if direct || via_method {
+                affected_employee_ids.insert(emp.id.clone());
+            }
+        }
+
+        let workflow_methods: HashMap<String, String> = {
+            let mut stmt = conn.prepare(
+                "SELECT workspace_id, method_id FROM workflows WHERE method_id IS NOT NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (wid, mid) = row?;
+                map.insert(wid, mid);
+            }
+            map
+        };
+
+        let mut thread_ids = Vec::new();
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, studio_id, role_id, employee_id, combo_hub_id
+             FROM threads
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (tid, ws_id, studio_id, role_id, emp_id_opt, thr_hub_opt) = row?;
+            if let Some(ref thr_hub) = thr_hub_opt {
+                if thr_hub == combo_hub_id {
+                    thread_ids.push(tid);
+                }
+                continue;
+            }
+            let resolved_emp = match emp_id_opt.as_deref() {
+                Some(eid) => emp_by_id.get(eid).copied().filter(|e| {
+                    e.view_kind == studio_id && e.workspace_id.as_deref().is_none_or(|w| w == ws_id)
+                }),
+                None => resolve_unowned_employee(&employees, &studio_id, &ws_id, &role_id),
+            };
+            if let Some(emp) = resolved_emp {
+                if let Some(ref emp_hub) = emp.combo_hub_id {
+                    if emp_hub == combo_hub_id {
+                        thread_ids.push(tid);
+                    }
+                    continue;
+                }
+                let eff_method = emp
+                    .method_id
+                    .as_deref()
+                    .or_else(|| workflow_methods.get(&ws_id).map(String::as_str));
+                if eff_method.is_some_and(|mid| affected_methods.contains(mid)) {
+                    thread_ids.push(tid);
+                }
+            } else if workflow_methods
+                .get(&ws_id)
+                .is_some_and(|mid| affected_methods.contains(mid.as_str()))
+            {
+                thread_ids.push(tid);
+            }
+        }
+
+        let mut employee_ids: Vec<String> = affected_employee_ids.into_iter().collect();
+        employee_ids.sort();
+        Ok(ComboHubClosure {
+            thread_ids,
+            employee_ids,
+        })
+    }
+}
+
+struct ComboHubClosure {
+    thread_ids: Vec<String>,
+    employee_ids: Vec<String>,
+}
+
+fn resolve_unowned_employee<'a>(
+    employees: &'a [Employee],
+    studio_id: &str,
+    workspace_id: &str,
+    role_id: &str,
+) -> Option<&'a Employee> {
+    let mut ws_matches = employees.iter().filter(|e| {
+        e.view_kind == studio_id
+            && e.workspace_id.as_deref() == Some(workspace_id)
+            && e.role_id == role_id
+    });
+    if let Some(first) = ws_matches.next() {
+        return ws_matches.next().is_none().then_some(first);
+    }
+    let mut global_matches = employees
+        .iter()
+        .filter(|e| e.view_kind == studio_id && e.workspace_id.is_none() && e.role_id == role_id);
+    let first = global_matches.next()?;
+    global_matches.next().is_none().then_some(first)
 }
