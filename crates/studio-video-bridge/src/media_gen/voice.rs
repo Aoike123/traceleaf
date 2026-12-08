@@ -8,9 +8,10 @@ use os_core::path_guard::open_workspace_file;
 use os_studio_sdk::{StudioError, StudioSessionCtx};
 use serde_json::{Map, Value, json};
 use studio_video::tools::{
-    VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit,
+    SUPPORTED_VOICE_AUDIO_FORMATS, VoiceSentenceGuard, VoiceSentenceSnapshot, VoiceSynthesisCommit,
     audio::commit_voice_synthesis_versioned_bytes, ensure_distinct_voice_audio_paths,
-    hash::sha256_hex, read_voice_sentence_snapshot, validate_voice,
+    hash::sha256_hex, is_supported_voice_audio_format, read_voice_sentence_snapshot,
+    validate_voice,
 };
 use studio_video_drivers::{
     DriverDescriptor, MediaDriver, MediaDriverRequest, VoiceTimbreCapability, base64_util,
@@ -20,18 +21,6 @@ use studio_video_drivers::{
 use crate::tools::{arg_str, arg_str_opt};
 
 use super::request::MediaTargets;
-
-/// Locally supported voice audio formats persisted by `.voice.json` commit pipeline.
-pub(super) const SUPPORTED_VOICE_AUDIO_FORMATS: &[&str] = &["wav", "mp3"];
-
-/// Returns `true` when `fmt` is supported by the local voice pipeline (`wav` or `mp3`).
-#[must_use]
-pub(super) fn is_supported_voice_audio_format(fmt: &str) -> bool {
-    let normalized = fmt.trim();
-    SUPPORTED_VOICE_AUDIO_FORMATS
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(normalized))
-}
 
 /// Validates the effective TTS output audio format (including `providerOptions` overrides)
 /// before issuing any billable upstream HTTP request.

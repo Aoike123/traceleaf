@@ -1,7 +1,7 @@
 # Meridian 净室前后端通信契约（IPC_CONTRACT）
 
 > 状态：LOCKED（Phase 0 最终产品架构对齐 · 对应 Constitution v2.1.0）  
-> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0012` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **12 个** SQLite 迁移文件实现 100% 三方对齐。
+> 基线核查：对照 `apps/desktop/src-tauri/src/{lib.rs,commands.rs}`、`crates/os-app/src/dto.rs`、`crates/os-runtime/src/lib.rs`、`crates/os-db/migrations/0001..0013` 与 `apps/web/src/lib/bridge/` 全部 **69 条** 已注册 Tauri IPC 命令、**4 个** `os://*` 事件通道及 **13 个** SQLite 迁移文件实现 100% 三方对齐。
 
 ---
 
@@ -124,7 +124,7 @@ pub struct PoolEndpointView {
 
 ## 二、Phase 2 净室新增契约（4 组领域能力，20 条 IPC：#34–#53）
 
-> 存储迁移清单（`crates/os-db/migrations/` 共 **8 个**幂等迁移，禁止修改已落盘历史迁移）：
+> 存储迁移清单（`crates/os-db/migrations/` 共 **13 个**幂等迁移，禁止修改已落盘历史迁移）：
 > - `0001_schema.sql`：核心 13+ 张表与基础视图
 > - `0002_seed_defaults.sql`：默认角色档位与内置做法种子
 > - `0003_assets_browser_guardrails.sql`：`global_assets`、`execution_guardrails`、`archived_sop_methods`、`browser_sessions`
@@ -133,6 +133,11 @@ pub struct PoolEndpointView {
 > - `0006_extensible_studios_and_integrity.sql`：放开 `employees.view_kind` 为任意非空工作室 ID、新增 `threads.employee_id` / `threads.usage_priority_explicit`、将 `attention_queue.thread_id` 设为可空并清理历史合成 `'ceo'` 收件箱线程、新增 `config_notices` 持久化缺失 ComboHub 降级告警
 > - `0007_runtime_dispatch_and_scheduler_ledger.sql`：持久化媒体派发幂等账本 `job_dispatch_ledger`、联动解除 `ambiguous_alert` 的触发器 `os_pool_resolve_dispatch_ambiguity`，以及调度出站幂等账本 `scheduler_dispatches`
 > - `0008_dispatch_lease_and_cleanup_jobs.sql`：为 `job_dispatch_ledger` 增补 `owner_lease_id`、`lease_expires_at_ms`、`ambiguous_ever`、`request_fingerprint`、`upstream_unbilled_proof`、`resolution_proof_json`（并回填 `ambiguous_ever = 1`），重建触发器 `os_pool_resolve_dispatch_ambiguity`，并新增异步会话清理账本表 `cleanup_jobs`
+> - `0009_cleanup_quarantine_and_quota_keys.sql`：为 `cleanup_jobs` 增补死信隔离字段，并为配额账本引入按凭据/窗口维度分账键
+> - `0010_endpoint_generation.sql`：为池端点与 `job_dispatch_ledger` 引入单调递增 `endpoint_generation` 代次约束
+> - `0011_config_version_and_overrides.sql`：新增配置版本与热更新覆盖持久化字段
+> - `0012_lease_generation.sql`：为 `resource_leases` 引入单调递增 `lease_generation` 代次约束
+> - `0013_media_dispatch_idempotency.sql`：为 `job_dispatch_ledger` 增补 `active_request_key`（部分唯一索引 `ux_job_dispatch_active_request_key`）与 `protocol_transform_version`，并更新触发器在未计费解封后释放活动请求占坑
 
 ### Group A · 全局资产库（AssetHub）与跨项目复用（5 条：#34–#38）
 
