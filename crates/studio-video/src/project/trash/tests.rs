@@ -461,7 +461,7 @@ fn cross_volume_publish_failure_with_recreated_target_preserves_original_and_rec
             |_, _, _| Err(TrashError::Io(std::io::Error::other("simulated disk full"))),
         )
         .unwrap();
-        assert_eq!(outcome, CrossVolumeOutcome::RolledBack);
+        assert_eq!(outcome, CrossVolumeOutcome::PrePublishFailed);
         assert!(err.is_some());
         assert_eq!(fs::read(&src).unwrap(), b"original payload");
         assert!(!staged.exists());

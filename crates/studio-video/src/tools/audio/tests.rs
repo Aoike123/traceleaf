@@ -647,3 +647,53 @@ fn oversized_voice_doc_and_audio_files_are_rejected_before_allocation() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn completed_request_replays_before_revision_validation() {
+    let root = scratch_dir();
+    let voice = "script.voice.json";
+    fs::write(
+        root.join(voice),
+        serde_json::to_vec(&json!({
+            "version":1, "title":"replay", "voice":null, "audio":null,
+            "updatedAt":"2026-01-01T00:00:00Z",
+            "sentences":[{"id":"s","text":"hello","state":"empty"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let snapshot = read_voice_sentence_snapshot(&root, voice, "s").unwrap();
+    let guard = VoiceSentenceGuard {
+        expected_text: "hello",
+        expected_doc_rev: &snapshot.doc_rev,
+    };
+    let completed =
+        commit_voice_synthesis_bytes(&root, voice, "s", "s.wav", &pcm_wav(16000, 32000), guard)
+            .unwrap();
+    let request = VoiceRequestIdentity {
+        idempotency_key: "retry",
+        request_fingerprint: "stable-fingerprint",
+    };
+    let prepare = |stored| {
+        prepare_voice_synthesis(
+            &root,
+            voice,
+            "s",
+            Some(&snapshot.doc_rev),
+            Some(request),
+            stored,
+        )
+    };
+    assert!(
+        matches!(prepare(Some((request, &completed))),Ok(VoiceSynthesisPreparation::Replay(result)) if result == &completed)
+    );
+    let different = VoiceRequestIdentity {
+        request_fingerprint: "different",
+        ..request
+    };
+    assert!(
+        matches!(prepare(Some((different, &completed))),Err(ToolError::Conflict(msg)) if msg.contains("fingerprint"))
+    );
+    assert!(matches!(prepare(None),Err(ToolError::Conflict(msg)) if msg.contains("revision")));
+    fs::remove_dir_all(root).unwrap();
+}

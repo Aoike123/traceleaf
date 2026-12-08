@@ -205,3 +205,21 @@ fn windows_sharing_retry_rechecks_before_rename() {
     assert_eq!(attempts.get(), 2);
     assert_eq!(fs::read(dest).unwrap(), b"after");
 }
+
+#[test]
+fn visible_rename_reports_directory_sync_failure() {
+    let tmp = Tree::new();
+    let parent = resolve_canonical_path(tmp.path("")).unwrap();
+    let target = parent.join("file");
+    let error = super::storage::atomic_write_locked(
+        &target,
+        &parent,
+        |_| Ok(()),
+        |f| Ok(f.write_all(b"saved")?),
+        || Ok(()),
+        |_| Err(std::io::Error::other("directory flush failed").into()),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ToolError::Io(e) if e.to_string() == "directory flush failed"));
+    assert_eq!(fs::read(target).unwrap(), b"saved");
+}

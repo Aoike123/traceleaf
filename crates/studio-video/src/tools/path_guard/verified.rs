@@ -141,6 +141,33 @@ impl<'a> VerifiedDir<'a> {
         Ok(dir)
     }
 
+    /// Flush the directory whose entry was just renamed. On Windows our publication
+    /// guard denies writes to the directory itself, including a flush-capable reopen.
+    pub(crate) fn sync_after_publish(self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(self.handle.sync_all()?)
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::GENERIC_WRITE;
+            let expected = handle_id(&self.handle)?;
+            let path = self.path;
+            drop(self);
+            let dir = crate::project::store::retry_transient_io(|| {
+                metadata_options()
+                    .access_mode(FILE_READ_ATTRIBUTES | GENERIC_WRITE)
+                    .open(path)
+            })?;
+            if handle_id(&dir)? != expected || is_link(&dir.metadata()?) {
+                return Err(ToolError::Conflict(
+                    "published directory changed before sync".into(),
+                ));
+            }
+            Ok(dir.sync_all()?)
+        }
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         verify_open(self.path, &self.handle)
     }

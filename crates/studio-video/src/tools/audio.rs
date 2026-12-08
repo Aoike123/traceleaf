@@ -17,186 +17,19 @@ use serde_json::{Value, json};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Audio container formats supported by local voice header inspection and `.voice.json` commits.
-pub const SUPPORTED_VOICE_AUDIO_FORMATS: &[&str] = &["wav", "mp3"];
-
-/// Maximum byte size accepted for workspace audio files during inspection and commit (32 MiB).
-pub const MAX_AUDIO_FILE_BYTES: u64 = 32 * 1024 * 1024;
-
-const AUDIO_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Returns `true` when `fmt` is a supported local voice audio format (`wav` or `mp3`).
-#[must_use]
-pub fn is_supported_voice_audio_format(fmt: &str) -> bool {
-    let normalized = fmt.trim().to_ascii_lowercase();
-    SUPPORTED_VOICE_AUDIO_FORMATS.contains(&normalized.as_str())
-}
-
-/// Inspects WAV (RIFF/WAVE) or MP3 frame headers and returns duration in seconds.
-#[must_use]
-pub fn inspect_audio_duration(bytes: &[u8]) -> Option<f64> {
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
-        return wav_duration(bytes);
-    }
-    mp3_duration(bytes)
-}
-
-/// Inspects WAV (RIFF/WAVE) or MP3 frame headers and returns sample rate in Hz, if recognized.
-#[must_use]
-pub fn inspect_audio_sample_rate(bytes: &[u8]) -> Option<u32> {
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
-        return parse_wav_info(bytes).and_then(|(sr, _, _)| (sr > 0).then_some(sr));
-    }
-    parse_mp3_info(bytes).map(|(_, sr)| sr)
-}
-
-fn le32(buf: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let bytes: [u8; 4] = buf.get(offset..end)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn be32(buf: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let bytes: [u8; 4] = buf.get(offset..end)?.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
-}
-
-fn parse_wav_info(buf: &[u8]) -> Option<(u32, u32, u32)> {
-    if buf.len() < 44 {
-        return None;
-    }
-    let (mut sample_rate, mut byte_rate, mut data_size) = (0u32, 0u32, 0u32);
-    let mut chunks = &buf[12..];
-    while chunks.len() >= 8 {
-        let tag = chunks.get(..4)?;
-        let size = le32(chunks, 4)?;
-        match tag {
-            b"fmt " if size >= 16 => {
-                if let Some(sr) = le32(chunks, 12) {
-                    sample_rate = sr;
-                }
-                if let Some(rate) = le32(chunks, 16) {
-                    byte_rate = rate;
-                }
-            }
-            b"data" => data_size = size,
-            _ => (),
-        }
-        let advance = 8 + u64::from(size) + u64::from(size % 2);
-        let Some(next) = usize::try_from(advance)
-            .ok()
-            .and_then(|offset| chunks.get(offset..))
-        else {
-            break;
-        };
-        chunks = next;
-    }
-    (byte_rate > 0 && data_size > 0).then_some((sample_rate, byte_rate, data_size))
-}
-
-fn wav_duration(buf: &[u8]) -> Option<f64> {
-    let (_, byte_rate, data_size) = parse_wav_info(buf)?;
-    let raw = f64::from(data_size) / f64::from(byte_rate);
-    let rounded = (raw * 1000.0).round() / 1000.0;
-    Some(if rounded > 0.0 { rounded } else { 0.001 })
-}
-
-fn mp3_duration(buf: &[u8]) -> Option<f64> {
-    parse_mp3_info(buf).map(|(dur, _)| dur)
-}
-
-fn parse_mp3_info(buf: &[u8]) -> Option<(f64, u32)> {
-    // Skip optional ID3v2 header.
-    let mut offset = 0usize;
-    if buf.len() >= 10 && buf.starts_with(b"ID3") {
-        let s0 = usize::from(buf[6] & 0x7f);
-        let s1 = usize::from(buf[7] & 0x7f);
-        let s2 = usize::from(buf[8] & 0x7f);
-        let s3 = usize::from(buf[9] & 0x7f);
-        let tag_len = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3;
-        offset = 10usize.saturating_add(tag_len);
-    }
-
-    const BITRATES_V1_L3: [u32; 16] = [
-        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-    ];
-    const BITRATES_V2_L3: [u32; 16] = [
-        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
-    ];
-    const SAMPLE_RATES_V1: [u32; 4] = [44100, 48000, 32000, 0];
-    const SAMPLE_RATES_V2: [u32; 4] = [22050, 24000, 16000, 0];
-    const SAMPLE_RATES_V25: [u32; 4] = [11025, 12000, 8000, 0];
-
-    let mut total_sec = 0.0f64;
-    let mut first_sample_rate = None;
-
-    while offset + 4 <= buf.len() {
-        if buf[offset] == 0xff && (buf[offset + 1] & 0xe0) == 0xe0 {
-            let b1 = buf[offset + 1];
-            let b2 = buf[offset + 2];
-            let b3 = buf[offset + 3];
-            let version_bits = (b1 >> 3) & 0x03;
-            let layer_bits = (b1 >> 1) & 0x03;
-            let bitrate_idx = usize::from((b2 >> 4) & 0x0f);
-            let sample_idx = usize::from((b2 >> 2) & 0x03);
-            let padding = u32::from((b2 >> 1) & 0x01);
-            let channel_mode = (b3 >> 6) & 0x03;
-
-            // Layer III (`layer_bits == 1`) with valid version (`!= 1`), bitrate, and sample rate.
-            if layer_bits == 1 && version_bits != 1 {
-                let sample_rate = match version_bits {
-                    3 => SAMPLE_RATES_V1[sample_idx],
-                    2 => SAMPLE_RATES_V2[sample_idx],
-                    0 => SAMPLE_RATES_V25[sample_idx],
-                    _ => 0,
-                };
-                let kbps = if version_bits == 3 {
-                    BITRATES_V1_L3[bitrate_idx]
-                } else {
-                    BITRATES_V2_L3[bitrate_idx]
-                };
-                if sample_rate > 0 && kbps > 0 {
-                    let samples_per_frame = if version_bits == 3 { 1152u32 } else { 576u32 };
-                    if first_sample_rate.is_none() {
-                        // Check for Xing/Info VBR header in the first frame.
-                        let side_info_len = match (version_bits == 3, channel_mode == 3) {
-                            (true, true) => 17,
-                            (true, false) => 32,
-                            (false, true) => 9,
-                            (false, false) => 17,
-                        };
-                        let xing_off = offset + 4 + side_info_len;
-                        if let Some(tag_end) = xing_off.checked_add(4)
-                            && let Some(tag) = buf.get(xing_off..tag_end)
-                            && (tag == b"Xing" || tag == b"Info")
-                            && let Some(flags) = be32(buf, tag_end)
-                            && (flags & 0x01) != 0
-                            && let Some(frames) = be32(buf, tag_end + 4)
-                            && frames > 0
-                        {
-                            let dur = f64::from(frames) * f64::from(samples_per_frame)
-                                / f64::from(sample_rate);
-                            return Some(((dur * 1000.0).round() / 1000.0, sample_rate));
-                        }
-                    }
-                    let frame_len =
-                        ((samples_per_frame / 8) * (kbps * 1000) / sample_rate + padding) as usize;
-                    if frame_len >= 4 && offset + frame_len <= buf.len() {
-                        first_sample_rate.get_or_insert(sample_rate);
-                        total_sec += f64::from(samples_per_frame) / f64::from(sample_rate);
-                        offset += frame_len;
-                        continue;
-                    }
-                }
-            }
-        }
-        offset += 1;
-    }
-
-    first_sample_rate.map(|sr| ((total_sec * 1000.0).round() / 1000.0, sr))
-}
-
+mod headers;
+use headers::AUDIO_STREAM_CHUNK_BYTES;
+pub use headers::{
+    MAX_AUDIO_FILE_BYTES, SUPPORTED_VOICE_AUDIO_FORMATS, inspect_audio_duration,
+    inspect_audio_sample_rate, is_supported_voice_audio_format,
+};
+mod commit;
+#[cfg(test)]
+use commit::commit_voice_synthesis_bytes_inner;
+pub use commit::{
+    commit_voice_synthesis_bytes, commit_voice_synthesis_versioned_bytes,
+    resume_pending_voice_commit,
+};
 fn verify_publish_candidate(
     root: &Path,
     rel_path: &str,
@@ -582,6 +415,51 @@ pub fn read_voice_sentence_snapshot(
     })
 }
 
+/// Explicit key and stable request fingerprint from the host dispatch ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceRequestIdentity<'a> {
+    pub idempotency_key: &'a str,
+    pub request_fingerprint: &'a str,
+}
+
+pub enum VoiceSynthesisPreparation<T> {
+    Replay(T),
+    Synthesize(VoiceSentenceSnapshot),
+}
+
+/// The host looks up a completed response in the current workspace's ledger.
+/// A matching explicit request can replay even if its original revision is stale.
+/// For new work, pass the returned snapshot's text and revision to the commit guard.
+pub fn prepare_voice_synthesis<T>(
+    root: &Path,
+    voice_rel_path: &str,
+    sentence_id: &str,
+    expected_doc_rev: Option<&str>,
+    request: Option<VoiceRequestIdentity<'_>>,
+    completed: Option<(VoiceRequestIdentity<'_>, T)>,
+) -> Result<VoiceSynthesisPreparation<T>> {
+    if let (Some(request), Some((stored, response))) = (request, completed)
+        && !request.idempotency_key.trim().is_empty()
+        && request.idempotency_key == stored.idempotency_key
+    {
+        if request.request_fingerprint.is_empty()
+            || request.request_fingerprint != stored.request_fingerprint
+        {
+            return Err(ToolError::Conflict(
+                "completed voice request fingerprint mismatch".into(),
+            ));
+        }
+        return Ok(VoiceSynthesisPreparation::Replay(response));
+    }
+    let snapshot = read_voice_sentence_snapshot(root, voice_rel_path, sentence_id)?;
+    if expected_doc_rev.is_some_and(|rev| !snapshot.doc_rev.eq_ignore_ascii_case(rev.trim())) {
+        return Err(ToolError::Conflict(format!(
+            "voice document revision conflict for {voice_rel_path}"
+        )));
+    }
+    Ok(VoiceSynthesisPreparation::Synthesize(snapshot))
+}
+
 /// Atomically writes binary bytes to a workspace-relative path and returns `(rel_path, sha256_hex)`.
 ///
 /// # Errors
@@ -591,6 +469,7 @@ pub fn atomic_write_workspace_bytes(
     rel_path: &str,
     bytes: &[u8],
 ) -> Result<(String, String)> {
+    let _workspace = crate::project::workspace_write_lock(root)?;
     if (bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
         return Err(ToolError::Invalid(format!(
             "payload `{rel_path}` exceeds {MAX_AUDIO_FILE_BYTES} byte limit"
@@ -723,6 +602,7 @@ pub fn write_voice_synthesis_update(
     sha256: &str,
     sample_rate: Option<u32>,
 ) -> Result<Value> {
+    let _workspace = crate::project::workspace_write_lock(root)?;
     if !duration_sec.is_finite() || duration_sec <= 0.0 {
         return Err(ToolError::Invalid(format!(
             "invalid synthesized audio duration: {duration_sec}"
@@ -765,6 +645,7 @@ pub fn commit_voice_synthesis_update(
     sample_rate: Option<u32>,
     guard: VoiceSentenceGuard<'_>,
 ) -> Result<Value> {
+    let _workspace = crate::project::workspace_write_lock(root)?;
     if !duration_sec.is_finite() || duration_sec <= 0.0 {
         return Err(ToolError::Invalid(format!(
             "invalid synthesized audio duration: {duration_sec}"
@@ -793,475 +674,6 @@ pub fn commit_voice_synthesis_update(
             guard: Some(guard),
         })?;
         Ok(doc)
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PendingVoiceCommitJournal {
-    version: u32,
-    voice_rel_path: String,
-    sentence_id: String,
-    target_rel_path: String,
-    audio_sha256: String,
-    expected_script_version: String,
-    expected_text: String,
-    duration_sec: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sample_rate: Option<u32>,
-}
-
-impl PendingVoiceCommitJournal {
-    fn matches_commit(
-        &self,
-        sentence_id: &str,
-        audio_sha256: &str,
-        guard: VoiceSentenceGuard<'_>,
-    ) -> bool {
-        self.version == 1
-            && self.sentence_id == sentence_id
-            && self.audio_sha256.eq_ignore_ascii_case(audio_sha256)
-            && self
-                .expected_script_version
-                .eq_ignore_ascii_case(guard.expected_doc_rev.trim())
-            && self.expected_text == guard.expected_text
-    }
-}
-
-fn voice_commit_journal_path(voice_abs_path: &Path) -> Result<PathBuf> {
-    let key = os_core::locks::target_lock_key(voice_abs_path)?;
-    let journal_dir = os_core::locks::default_locks_dir().with_file_name("voice-journals");
-    Ok(journal_dir.join(format!("{key}.json")))
-}
-
-fn read_pending_voice_journal(journal_path: &Path) -> Result<Option<PendingVoiceCommitJournal>> {
-    match read_json::<PendingVoiceCommitJournal>(journal_path) {
-        Ok(journal) => {
-            if journal.version != 1 {
-                return Ok(None);
-            }
-            Ok(Some(journal))
-        }
-        Err(StoreError::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(StoreError::Io(err)) => Err(ToolError::Io(err)),
-        Err(StoreError::Json(err)) => Err(ToolError::Json(err)),
-        Err(other) => Err(ToolError::Invalid(other.to_string())),
-    }
-}
-
-fn write_pending_voice_journal(
-    journal_path: &Path,
-    journal: &PendingVoiceCommitJournal,
-) -> Result<()> {
-    atomic_write_json(journal_path, journal).map_err(|err| match err {
-        StoreError::Io(io_err) => ToolError::Io(io_err),
-        StoreError::Json(json_err) => ToolError::Json(json_err),
-        other => ToolError::Invalid(other.to_string()),
-    })
-}
-
-fn remove_pending_voice_journal(journal_path: &Path) -> Result<()> {
-    match std::fs::remove_file(journal_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(ToolError::Io(err)),
-    }
-}
-
-fn doc_has_sentence_audio(
-    doc: &Value,
-    sentence_id: &str,
-    audio_rel_path: &str,
-    expected_sha256: &str,
-) -> bool {
-    doc["sentences"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            row["id"].as_str() == Some(sentence_id)
-                && row["state"].as_str() == Some("ready")
-                && row["audio"]["file"].as_str() == Some(audio_rel_path)
-                && row["audio"]["sha256"]
-                    .as_str()
-                    .is_some_and(|sha| sha.eq_ignore_ascii_case(expected_sha256))
-        })
-    })
-}
-
-fn parse_voice_doc_bytes(raw_bytes: &[u8]) -> Result<(Value, String)> {
-    let raw = std::str::from_utf8(raw_bytes)
-        .map_err(|_| ToolError::Invalid("voice document must be valid UTF-8".into()))?;
-    let trimmed = raw.trim_start_matches('\u{feff}');
-    let doc: Value = serde_json::from_str(trimmed)?;
-    validate_voice(&doc)?;
-    Ok((doc, sha256_hex(raw_bytes)))
-}
-
-fn resume_journal_under_pair_lock(
-    root: &Path,
-    voice_target: &WorkspacePath,
-    audio_target: &WorkspacePath,
-    journal_path: &Path,
-    journal: &PendingVoiceCommitJournal,
-) -> Result<Option<VoiceSynthesisCommit>> {
-    let raw_bytes =
-        read_bounded_bytes(&voice_target.abs_path, MAX_JSON_DOC_BYTES, "voice document")?;
-    let (doc, current_rev) = parse_voice_doc_bytes(&raw_bytes)?;
-
-    if doc_has_sentence_audio(
-        &doc,
-        &journal.sentence_id,
-        &audio_target.rel_path,
-        &journal.audio_sha256,
-    ) {
-        if verify_written_audio_on_disk(
-            &audio_target.abs_path,
-            &journal.audio_sha256,
-            journal.duration_sec,
-        )
-        .is_ok()
-        {
-            remove_pending_voice_journal(journal_path)?;
-            return Ok(Some(VoiceSynthesisCommit {
-                audio_rel_path: audio_target.rel_path.clone(),
-                sha256: journal.audio_sha256.clone(),
-                duration_sec: journal.duration_sec,
-                sample_rate: journal.sample_rate,
-                doc_rev: current_rev,
-                document: doc,
-            }));
-        }
-        remove_pending_voice_journal(journal_path)?;
-        return Ok(None);
-    }
-
-    let guard = VoiceSentenceGuard {
-        expected_text: &journal.expected_text,
-        expected_doc_rev: &journal.expected_script_version,
-    };
-    if check_voice_guard(
-        &raw_bytes,
-        &doc,
-        &voice_target.rel_path,
-        &journal.sentence_id,
-        guard,
-    )
-    .is_err()
-    {
-        remove_pending_voice_journal(journal_path)?;
-        return Ok(None);
-    }
-    if std::fs::symlink_metadata(&audio_target.abs_path).is_err() {
-        remove_pending_voice_journal(journal_path)?;
-        return Ok(None);
-    }
-    verify_written_audio_on_disk(
-        &audio_target.abs_path,
-        &journal.audio_sha256,
-        journal.duration_sec,
-    )?;
-
-    let (document, doc_rev) = update_voice_doc_locked(VoiceDocUpdate {
-        root,
-        voice_rel_path: &voice_target.rel_path,
-        voice_target,
-        sentence_id: &journal.sentence_id,
-        audio_rel_path: &audio_target.rel_path,
-        duration_sec: journal.duration_sec,
-        sha256: &journal.audio_sha256,
-        sample_rate: journal.sample_rate,
-        guard: Some(guard),
-    })?;
-    remove_pending_voice_journal(journal_path)?;
-    Ok(Some(VoiceSynthesisCommit {
-        audio_rel_path: audio_target.rel_path.clone(),
-        sha256: journal.audio_sha256.clone(),
-        duration_sec: journal.duration_sec,
-        sample_rate: journal.sample_rate,
-        doc_rev,
-        document,
-    }))
-}
-
-/// Resumes a pending voice commit journal if audio was published before `.voice.json` updated.
-///
-/// # Errors
-/// Returns [`ToolError`] if paths are invalid, disk verification fails, or `.voice.json` update fails.
-pub fn resume_pending_voice_commit(
-    root: &Path,
-    voice_rel_path: &str,
-) -> Result<Option<VoiceSynthesisCommit>> {
-    let voice_pre = resolve_safe_workspace_path(root, voice_rel_path)?;
-    let journal_path = voice_commit_journal_path(&voice_pre.abs_path)?;
-    let Some(journal) = with_target_lock(&voice_pre.abs_path, || {
-        read_pending_voice_journal(&journal_path)
-    })?
-    else {
-        return Ok(None);
-    };
-
-    let (voice_target, audio_target) =
-        ensure_distinct_voice_audio_paths(root, &voice_pre.rel_path, &journal.target_rel_path)?;
-    lock_pair(&voice_target.abs_path, &audio_target.abs_path, || {
-        let Some(current_journal) = read_pending_voice_journal(&journal_path)? else {
-            return Ok(None);
-        };
-        resume_journal_under_pair_lock(
-            root,
-            &voice_target,
-            &audio_target,
-            &journal_path,
-            &current_journal,
-        )
-    })
-}
-
-/// Validates audio bytes, verifies `guard`, writes synced audio (never overwriting active
-/// audio in place), verifies disk SHA-256 and duration, and CAS-commits `.voice.json`.
-///
-/// # Errors
-/// Returns [`ToolError::Conflict`] on stale revision, colliding target audio, or changed sentence text, or
-/// [`ToolError::Invalid`] on path aliasing, invalid/empty audio, or schema failure.
-pub fn commit_voice_synthesis_bytes(
-    root: &Path,
-    voice_rel_path: &str,
-    sentence_id: &str,
-    output_rel_path: &str,
-    audio_bytes: &[u8],
-    guard: VoiceSentenceGuard<'_>,
-) -> Result<VoiceSynthesisCommit> {
-    commit_voice_synthesis_bytes_inner(
-        root,
-        voice_rel_path,
-        sentence_id,
-        output_rel_path,
-        audio_bytes,
-        guard,
-        false,
-        |_| Ok(()),
-    )
-}
-
-/// Validates audio bytes, verifies `guard`, writes a new immutable content-versioned audio file,
-/// verifies disk SHA-256 and duration, and CAS-commits `.voice.json`.
-///
-/// # Errors
-/// Returns [`ToolError::Conflict`] on stale revision, colliding target audio, or changed sentence text, or
-/// [`ToolError::Invalid`] on path aliasing, invalid/empty audio, or schema failure.
-pub fn commit_voice_synthesis_versioned_bytes(
-    root: &Path,
-    voice_rel_path: &str,
-    sentence_id: &str,
-    output_rel_path: &str,
-    audio_bytes: &[u8],
-    guard: VoiceSentenceGuard<'_>,
-) -> Result<VoiceSynthesisCommit> {
-    commit_voice_synthesis_bytes_inner(
-        root,
-        voice_rel_path,
-        sentence_id,
-        output_rel_path,
-        audio_bytes,
-        guard,
-        true,
-        |_| Ok(()),
-    )
-}
-
-fn pick_immutable_target_rel(root: &Path, requested_rel: &str, sha256: &str) -> Result<String> {
-    for attempt in 0..64u32 {
-        let candidate_rel = versioned_audio_with_suffix(requested_rel, sha256, attempt);
-        let candidate_wp = resolve_safe_workspace_path(root, &candidate_rel)?;
-        if std::fs::symlink_metadata(&candidate_wp.abs_path).is_err() {
-            return Ok(candidate_wp.rel_path);
-        }
-    }
-    Err(ToolError::Conflict(format!(
-        "exhausted unique versioned filenames for `{requested_rel}`"
-    )))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal commit helper accepts injectable post-audio hook for deterministic crash tests"
-)]
-fn commit_voice_synthesis_bytes_inner(
-    root: &Path,
-    voice_rel_path: &str,
-    sentence_id: &str,
-    output_rel_path: &str,
-    audio_bytes: &[u8],
-    guard: VoiceSentenceGuard<'_>,
-    force_versioned: bool,
-    after_audio_publish: impl FnOnce(&Path) -> Result<()>,
-) -> Result<VoiceSynthesisCommit> {
-    if audio_bytes.is_empty() {
-        return Err(ToolError::Invalid(
-            "synthesized audio payload must not be empty".into(),
-        ));
-    }
-    if (audio_bytes.len() as u64) > MAX_AUDIO_FILE_BYTES {
-        return Err(ToolError::Invalid(format!(
-            "synthesized audio payload exceeds {MAX_AUDIO_FILE_BYTES} byte limit"
-        )));
-    }
-    let duration_sec = inspect_audio_duration(audio_bytes).ok_or_else(|| {
-        ToolError::Invalid(
-            "synthesized audio is not a recognized WAV or MP3 stream; cannot compute real duration"
-                .into(),
-        )
-    })?;
-    if !duration_sec.is_finite() || duration_sec <= 0.0 {
-        return Err(ToolError::Invalid(format!(
-            "invalid synthesized audio duration: {duration_sec}"
-        )));
-    }
-    let sample_rate = inspect_audio_sample_rate(audio_bytes);
-    let sha256 = sha256_hex(audio_bytes);
-
-    let (voice_target, requested_target) =
-        ensure_distinct_voice_audio_paths(root, voice_rel_path, output_rel_path)?;
-    let journal_path = voice_commit_journal_path(&voice_target.abs_path)?;
-
-    let effective_rel_path = with_target_lock(&voice_target.abs_path, || {
-        if let Some(pending) = read_pending_voice_journal(&journal_path)?
-            && pending.matches_commit(sentence_id, &sha256, guard)
-        {
-            return Ok(pending.target_rel_path);
-        }
-
-        // Pre-verify revision, sentence text, and collisions before touching disk.
-        let raw_bytes =
-            read_bounded_bytes(&voice_target.abs_path, MAX_JSON_DOC_BYTES, "voice document")?;
-        let (doc, _rev) = parse_voice_doc_bytes(&raw_bytes)?;
-        check_voice_guard(&raw_bytes, &doc, &voice_target.rel_path, sentence_id, guard)?;
-        check_sentence_audio_collision(
-            root,
-            &doc,
-            &voice_target.rel_path,
-            sentence_id,
-            &requested_target,
-        )?;
-
-        let current_active_for_sentence = doc["sentences"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|s| s["id"].as_str() == Some(sentence_id)))
-            .and_then(|s| s["audio"]["file"].as_str());
-        let needs_versioned = force_versioned
-            || std::fs::symlink_metadata(&requested_target.abs_path).is_ok()
-            || current_active_for_sentence
-                .map(|f| same_physical_target(root, f, &requested_target))
-                .transpose()?
-                .unwrap_or(false);
-        if needs_versioned {
-            pick_immutable_target_rel(root, &requested_target.rel_path, &sha256)
-        } else {
-            Ok(requested_target.rel_path.clone())
-        }
-    })?;
-
-    let (voice_target, audio_target) =
-        ensure_distinct_voice_audio_paths(root, voice_rel_path, &effective_rel_path)?;
-
-    lock_pair(&voice_target.abs_path, &audio_target.abs_path, || {
-        let existing_journal = read_pending_voice_journal(&journal_path)?;
-        let resume_matching = existing_journal.as_ref().is_some_and(|j| {
-            j.matches_commit(sentence_id, &sha256, guard)
-                && j.target_rel_path == audio_target.rel_path
-        });
-
-        // Re-verify revision and sentence text inside the full pair lock before writing.
-        let raw_bytes =
-            read_bounded_bytes(&voice_target.abs_path, MAX_JSON_DOC_BYTES, "voice document")?;
-        let (doc, current_rev) = parse_voice_doc_bytes(&raw_bytes)?;
-
-        if resume_matching
-            && doc_has_sentence_audio(&doc, sentence_id, &audio_target.rel_path, &sha256)
-        {
-            verify_written_audio_on_disk(&audio_target.abs_path, &sha256, duration_sec)?;
-            remove_pending_voice_journal(&journal_path)?;
-            return Ok(VoiceSynthesisCommit {
-                audio_rel_path: audio_target.rel_path.clone(),
-                sha256,
-                duration_sec,
-                sample_rate,
-                doc_rev: current_rev,
-                document: doc,
-            });
-        }
-
-        check_voice_guard(&raw_bytes, &doc, &voice_target.rel_path, sentence_id, guard)?;
-        check_sentence_audio_collision(
-            root,
-            &doc,
-            &voice_target.rel_path,
-            sentence_id,
-            &audio_target,
-        )?;
-
-        let audio_exists = std::fs::symlink_metadata(&audio_target.abs_path).is_ok();
-        if audio_exists {
-            if !resume_matching {
-                // Re-check if an active or concurrent write materialized at this versioned path.
-                return Err(ToolError::Conflict(format!(
-                    "immutable audio target `{}` already exists",
-                    audio_target.rel_path
-                )));
-            }
-            verify_written_audio_on_disk(&audio_target.abs_path, &sha256, duration_sec)?;
-        } else {
-            let pending = PendingVoiceCommitJournal {
-                version: 1,
-                voice_rel_path: voice_target.rel_path.clone(),
-                sentence_id: sentence_id.to_string(),
-                target_rel_path: audio_target.rel_path.clone(),
-                audio_sha256: sha256.clone(),
-                expected_script_version: guard.expected_doc_rev.trim().to_string(),
-                expected_text: guard.expected_text.to_string(),
-                duration_sec,
-                sample_rate,
-            };
-            write_pending_voice_journal(&journal_path, &pending)?;
-
-            atomic_write(
-                &audio_target.abs_path,
-                |candidate| {
-                    verify_publish_candidate(root, &effective_rel_path, &audio_target, candidate)
-                },
-                |file| {
-                    file.write_all(audio_bytes)?;
-                    Ok(())
-                },
-                || {
-                    resolve_safe_workspace_path(root, &effective_rel_path)?;
-                    Ok(())
-                },
-            )?;
-
-            verify_written_audio_on_disk(&audio_target.abs_path, &sha256, duration_sec)?;
-        }
-
-        after_audio_publish(&audio_target.abs_path)?;
-
-        let (document, doc_rev) = update_voice_doc_locked(VoiceDocUpdate {
-            root,
-            voice_rel_path,
-            voice_target: &voice_target,
-            sentence_id,
-            audio_rel_path: &audio_target.rel_path,
-            duration_sec,
-            sha256: &sha256,
-            sample_rate,
-            guard: Some(guard),
-        })?;
-        remove_pending_voice_journal(&journal_path)?;
-
-        Ok(VoiceSynthesisCommit {
-            audio_rel_path: audio_target.rel_path.clone(),
-            sha256,
-            duration_sec,
-            sample_rate,
-            doc_rev,
-            document,
-        })
     })
 }
 

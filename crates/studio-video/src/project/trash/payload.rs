@@ -17,7 +17,9 @@ pub enum CrossVolumeOutcome {
     /// The payload was durably published to the target path.
     Published,
     /// Publishing failed and the original payload was safely restored to its source path.
-    RolledBack,
+    PrePublishFailed,
+    /// The rename succeeded but its directory sync failed. Recovery must retry the sync.
+    PublishedPendingSync,
     /// Publishing failed and rollback could not restore the source path; original remains staged.
     OriginalStaged {
         /// Staging path holding the preserved original payload on the source volume.
@@ -47,7 +49,12 @@ impl StagingDir {
         parent_handle.verify()?;
         match builder.create(path) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                // Allow reusing an already-created empty staging directory at this exact path.
+                if fs::read_dir(path)?.next().is_some() {
+                    return Err(TrashError::Conflict(format!(
+                        "occupied staging directory: {}",
+                        path.display()
+                    )));
+                }
             }
             result => result?,
         }
@@ -284,10 +291,7 @@ fn publish(src: &Path, dst: &Path, overwrite: bool) -> Result<(), TrashError> {
         rename_exclusive(src, dst)
     };
     match result {
-        Ok(()) => {
-            sync_dir(parent)?;
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             Err(TrashError::Conflict(dst.display().to_string()))
         }
@@ -295,23 +299,36 @@ fn publish(src: &Path, dst: &Path, overwrite: bool) -> Result<(), TrashError> {
     }
 }
 
-pub(super) fn move_with_fallback(
-    src: &Path,
-    dst: &Path,
-    overwrite: bool,
-) -> Result<(), TrashError> {
-    match move_with_fallback_staged_outcome(src, dst, overwrite, None)? {
-        (CrossVolumeOutcome::Published, _) => Ok(()),
-        (CrossVolumeOutcome::RolledBack, cause) => Err(cause
-            .unwrap_or_else(|| TrashError::Conflict("cross-volume move rolled back".to_string()))),
-        (CrossVolumeOutcome::OriginalStaged { staged_path }, cause) => {
-            Err(cause.unwrap_or_else(|| {
-                TrashError::Conflict(format!(
-                    "original preserved at {} after rollback conflict",
-                    staged_path.display()
-                ))
-            }))
+pub(super) fn recover_move(src: &Path, dst: &Path) -> Result<(), TrashError> {
+    match rename_exclusive(src, dst) {
+        Ok(()) => (),
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
+            let parent = dst
+                .parent()
+                .ok_or_else(|| TrashError::UnsafePath(dst.display().to_string()))?;
+            let stage = StagingDir::new(parent)?;
+            let copy = stage.path.join("payload");
+            copy_verified(src, &copy)?;
+            rename_exclusive(&copy, dst)?;
+            sync_dir(parent)?;
+            remove_payload(src, fs::symlink_metadata(src)?.is_dir())?;
         }
+        Err(error) => return Err(error.into()),
+    }
+    sync_move_parents(src, dst)?;
+    Ok(())
+}
+
+fn sync_move_parents(src: &Path, dst: &Path) -> io::Result<()> {
+    let sync = |p: &Path| sync_dir(p.parent().expect("payload has a parent"));
+    sync(dst)?;
+    sync(src)
+}
+
+fn sync_published(src: &Path, dst: &Path) -> (CrossVolumeOutcome, Option<TrashError>) {
+    match sync_move_parents(src, dst) {
+        Ok(()) => (CrossVolumeOutcome::Published, None),
+        Err(err) => (CrossVolumeOutcome::PublishedPendingSync, Some(err.into())),
     }
 }
 
@@ -323,7 +340,7 @@ pub(super) fn move_with_fallback_staged_outcome(
 ) -> Result<(CrossVolumeOutcome, Option<TrashError>), TrashError> {
     no_symlinks(src)?;
     match publish(src, dst, overwrite) {
-        Ok(()) => Ok((CrossVolumeOutcome::Published, None)),
+        Ok(()) => Ok(sync_published(src, dst)),
         Err(TrashError::Io(e)) if e.kind() == ErrorKind::CrossesDevices => {
             copy_across_volumes_with_publish_hook(src, dst, overwrite, source_staging_path, publish)
         }
@@ -339,7 +356,10 @@ pub(super) fn copy_across_volumes(
 ) -> Result<(), TrashError> {
     match copy_across_volumes_with_publish_hook(src, dst, overwrite, None, publish)? {
         (CrossVolumeOutcome::Published, _) => Ok(()),
-        (CrossVolumeOutcome::RolledBack, cause) => Err(cause
+        (
+            CrossVolumeOutcome::PrePublishFailed | CrossVolumeOutcome::PublishedPendingSync,
+            cause,
+        ) => Err(cause
             .unwrap_or_else(|| TrashError::Conflict("cross-volume copy rolled back".to_string()))),
         (CrossVolumeOutcome::OriginalStaged { staged_path }, cause) => {
             Err(cause.unwrap_or_else(|| {
@@ -370,7 +390,7 @@ where
     let copy = stage.path.join("payload");
     let original =
         file_identity(src)?.ok_or_else(|| TrashError::NotFound(src.display().to_string()))?;
-    copy_payload(src, &copy)?;
+
     // Unlinking a directory recursively could fail halfway. Detach the
     // complete original with a same-volume rename before publishing the copy.
     let src_parent = src
@@ -390,8 +410,28 @@ where
             src.display()
         )));
     }
+    sync_dir(
+        source_stage
+            .path
+            .parent()
+            .expect("source staging has a parent"),
+    )?;
     rename_exclusive(src, &saved)?;
-    if let Err(error) = publish_fn(&copy, dst, overwrite) {
+    // From this rename until the indexes commit, the journal owns the original.
+    source_stage.keep.set(true);
+    let mut copy_id = None;
+    let publish_copy = || {
+        sync_dir(&source_stage.path)?;
+        sync_dir(src_parent)?;
+        copy_verified(&saved, &copy)?;
+        copy_id = file_identity(&copy)?;
+        publish_fn(&copy, dst, overwrite)
+    };
+    if let Err(error) = publish_copy() {
+        // A failing publication hook can report a sync error after the rename.
+        if copy_id.is_some() && !copy.try_exists()? && file_identity(dst)? == copy_id {
+            return Ok((CrossVolumeOutcome::PublishedPendingSync, Some(error)));
+        }
         if let Err(rollback) = rename_exclusive(&saved, src) {
             source_stage.keep.set(true);
             return Ok((
@@ -404,10 +444,27 @@ where
                 ))),
             ));
         }
-        return Ok((CrossVolumeOutcome::RolledBack, Some(error)));
+        source_stage.keep.set(false);
+        sync_dir(src_parent)?;
+        return Ok((CrossVolumeOutcome::PrePublishFailed, Some(error)));
     }
-    sync_dir(dst_parent)?;
-    Ok((CrossVolumeOutcome::Published, None))
+    let outcome = sync_published(&copy, dst);
+    if source_staging_path.is_none() && outcome.0 == CrossVolumeOutcome::Published {
+        source_stage.keep.set(false);
+    }
+    Ok(outcome)
+}
+
+fn copy_verified(src: &Path, dst: &Path) -> Result<(), TrashError> {
+    copy_payload(src, dst)?;
+    if super::ManagedTrashStore::payload_digest(src)?
+        != super::ManagedTrashStore::payload_digest(dst)?
+    {
+        return Err(TrashError::Conflict(
+            "cross-volume copy digest mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn copy_payload(src: &Path, dst: &Path) -> Result<(), TrashError> {
