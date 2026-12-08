@@ -14,6 +14,10 @@ import {
   type PointerEvent,
 } from 'react';
 import { isImeComposingEvent } from '../../../app/contexts/shellLayoutState.ts';
+import {
+  useEscapeLayer,
+  useOptionalShellNavigation,
+} from '../../../app/contexts/ShellNavigationContext.tsx';
 import type {
   CanvasComment,
   CompositionDocument,
@@ -30,6 +34,10 @@ import {
   VolumeIcon,
 } from '../../../shell/Icons.tsx';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
+import {
+  createMonitorTransformSession,
+  createScrubGestureSession,
+} from '../canvas/useCanvasGestures.ts';
 import { computeJogProgress } from './timelinePreview.ts';
 
 export interface SubtitleCuePreview {
@@ -343,6 +351,7 @@ export function MonitorViewport({
   onUpdateLayerTransform,
   onAddFrameComment,
 }: MonitorViewportProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const jogRef = useRef<HTMLDivElement | null>(null);
   const jogTrackRef = useRef<HTMLDivElement | null>(null);
@@ -353,9 +362,35 @@ export function MonitorViewport({
   const selectedLayerElRef = useRef<HTMLDivElement | null>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const suppressStageClickRef = useRef(false);
+  const [gestureActive, setGestureActive] = useState(false);
   const [pinDraft, setPinDraft] = useState('');
   const [showPinComposer, setShowPinComposer] = useState(false);
   const pinComposingRef = useRef(false);
+  const hasShellNav = Boolean(useOptionalShellNavigation());
+
+  useEscapeLayer(
+    3,
+    gestureActive,
+    () => {
+      activeDragCleanupRef.current?.();
+      return true;
+    },
+    'monitor-gesture',
+    stageRef,
+  );
+
+  useEffect(() => {
+    if (!gestureActive || hasShellNav) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        activeDragCleanupRef.current?.();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [gestureActive, hasShellNav]);
 
   useEffect(() => {
     const trackEl = jogTrackRef.current;
@@ -397,6 +432,7 @@ export function MonitorViewport({
     e.stopPropagation();
     activeDragCleanupRef.current?.();
     suppressStageClickRef.current = true;
+    setGestureActive(true);
     const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -407,67 +443,46 @@ export function MonitorViewport({
     const origRot = selectedLayer.transform?.rotation ?? 0;
     const rect = frameRef.current?.getBoundingClientRect();
     const scaleFactor = rect && rect.width > 0 ? Math.max(1, doc.width) / rect.width : 1;
-    const origSelTransform = `translate(${origX * 0.35}px, ${origY * 0.35}px) scale(${origSX}, ${origSY})`;
+    const origSelTransform = `translate3d(${origX * 0.35}px, ${origY * 0.35}px, 0) scale(${origSX}, ${origSY})`;
     const origLayerTransform = selectedLayerElRef.current?.style.transform ?? '';
-    let latestX = origX;
-    let latestY = origY;
-    let moved = false;
-    let rafId: number | null = null;
-    let lastClientX = e.clientX;
-    let lastClientY = e.clientY;
+    const targetLayerId = selectedLayer.id;
 
-    const applyPreview = (clientX: number, clientY: number) => {
-      if (!moved && Math.abs(clientX - startX) < 1 && Math.abs(clientY - startY) < 1) return;
-      moved = true;
-      latestX = Math.round(origX + (clientX - startX) * scaleFactor * 0.5);
-      latestY = Math.round(origY + (clientY - startY) * scaleFactor * 0.5);
-      if (selBoxRef.current) {
-        selBoxRef.current.style.transform = `translate3d(${latestX * 0.35}px, ${latestY * 0.35}px, 0) scale(${origSX}, ${origSY})`;
-      }
-      if (selectedLayerElRef.current) {
-        selectedLayerElRef.current.style.transform = `translate3d(${latestX}px, ${latestY}px, 0) rotate(${origRot}deg) scale(${origSX}, ${origSY})`;
-      }
-    };
-
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      lastClientY = ev.clientY;
-      if (rafId === null) {
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-          applyPreview(lastClientX, lastClientY);
-        });
-      }
-    };
-    const teardown = (commit: boolean) => {
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      if (commit && moved) {
-        applyPreview(lastClientX, lastClientY);
-        onUpdateLayerTransform(selectedLayer.id, { x: latestX, y: latestY });
-      } else {
-        if (selBoxRef.current) selBoxRef.current.style.transform = origSelTransform;
-        if (selectedLayerElRef.current) selectedLayerElRef.current.style.transform = origLayerTransform;
-      }
+      setGestureActive(false);
       if (activeDragCleanupRef.current === onCancel) activeDragCleanupRef.current = null;
       window.setTimeout(() => {
         suppressStageClickRef.current = false;
       }, 0);
     };
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      lastClientY = ev.clientY;
-      teardown(true);
-    };
-    const onCancel = () => teardown(false);
+
+    const session = createMonitorTransformSession<{ x: number; y: number }>({
+      pointerId,
+      startX,
+      startY,
+      origSelTransform,
+      origLayerTransform,
+      selBoxEl: selBoxRef.current,
+      layerEl: selectedLayerElRef.current,
+      computePreview: (clientX, clientY) => {
+        const nextX = Math.round(origX + (clientX - startX) * scaleFactor * 0.5);
+        const nextY = Math.round(origY + (clientY - startY) * scaleFactor * 0.5);
+        return {
+          selTransform: `translate3d(${nextX * 0.35}px, ${nextY * 0.35}px, 0) scale(${origSX}, ${origSY})`,
+          layerTransform: `translate3d(${nextX}px, ${nextY}px, 0) rotate(${origRot}deg) scale(${origSX}, ${origSY})`,
+          patch: { x: nextX, y: nextY },
+        };
+      },
+      onCommit: (patch) => onUpdateLayerTransform(targetLayerId, patch),
+      onCleanup: cleanupListeners,
+    });
+
+    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
+    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
+    const onCancel = () => session.onCancel();
     activeDragCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -484,6 +499,7 @@ export function MonitorViewport({
     e.preventDefault();
     activeDragCleanupRef.current?.();
     suppressStageClickRef.current = true;
+    setGestureActive(true);
     const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -497,69 +513,48 @@ export function MonitorViewport({
     const baseH = rect && rect.height > 0 ? rect.height * 0.72 : 240;
     const signX = corner.includes('e') ? 1 : -1;
     const signY = corner.includes('s') ? 1 : -1;
-    const origSelTransform = `translate(${origX * 0.35}px, ${origY * 0.35}px) scale(${origSX}, ${origSY})`;
+    const origSelTransform = `translate3d(${origX * 0.35}px, ${origY * 0.35}px, 0) scale(${origSX}, ${origSY})`;
     const origLayerTransform = selectedLayerElRef.current?.style.transform ?? '';
-    let latestSX = origSX;
-    let latestSY = origSY;
-    let moved = false;
-    let rafId: number | null = null;
-    let lastClientX = e.clientX;
-    let lastClientY = e.clientY;
+    const targetLayerId = selectedLayer.id;
 
-    const applyPreview = (clientX: number, clientY: number) => {
-      if (!moved && Math.abs(clientX - startX) < 1 && Math.abs(clientY - startY) < 1) return;
-      moved = true;
-      const dx = ((clientX - startX) * signX) / baseW;
-      const dy = ((clientY - startY) * signY) / baseH;
-      latestSX = Math.max(0.15, Math.min(3, Number((origSX + dx).toFixed(2))));
-      latestSY = Math.max(0.15, Math.min(3, Number((origSY + dy).toFixed(2))));
-      if (selBoxRef.current) {
-        selBoxRef.current.style.transform = `translate3d(${origX * 0.35}px, ${origY * 0.35}px, 0) scale(${latestSX}, ${latestSY})`;
-      }
-      if (selectedLayerElRef.current) {
-        selectedLayerElRef.current.style.transform = `translate3d(${origX}px, ${origY}px, 0) rotate(${origRot}deg) scale(${latestSX}, ${latestSY})`;
-      }
-    };
-
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      lastClientY = ev.clientY;
-      if (rafId === null) {
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-          applyPreview(lastClientX, lastClientY);
-        });
-      }
-    };
-    const teardown = (commit: boolean) => {
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      if (commit && moved) {
-        applyPreview(lastClientX, lastClientY);
-        onUpdateLayerTransform(selectedLayer.id, { scaleX: latestSX, scaleY: latestSY });
-      } else {
-        if (selBoxRef.current) selBoxRef.current.style.transform = origSelTransform;
-        if (selectedLayerElRef.current) selectedLayerElRef.current.style.transform = origLayerTransform;
-      }
+      setGestureActive(false);
       if (activeDragCleanupRef.current === onCancel) activeDragCleanupRef.current = null;
       window.setTimeout(() => {
         suppressStageClickRef.current = false;
       }, 0);
     };
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      lastClientY = ev.clientY;
-      teardown(true);
-    };
-    const onCancel = () => teardown(false);
+
+    const session = createMonitorTransformSession<{ scaleX: number; scaleY: number }>({
+      pointerId,
+      startX,
+      startY,
+      origSelTransform,
+      origLayerTransform,
+      selBoxEl: selBoxRef.current,
+      layerEl: selectedLayerElRef.current,
+      computePreview: (clientX, clientY) => {
+        const dx = ((clientX - startX) * signX) / baseW;
+        const dy = ((clientY - startY) * signY) / baseH;
+        const nextSX = Math.max(0.15, Math.min(3, Number((origSX + dx).toFixed(2))));
+        const nextSY = Math.max(0.15, Math.min(3, Number((origSY + dy).toFixed(2))));
+        return {
+          selTransform: `translate3d(${origX * 0.35}px, ${origY * 0.35}px, 0) scale(${nextSX}, ${nextSY})`,
+          layerTransform: `translate3d(${origX}px, ${origY}px, 0) rotate(${origRot}deg) scale(${nextSX}, ${nextSY})`,
+          patch: { scaleX: nextSX, scaleY: nextSY },
+        };
+      },
+      onCommit: (patch) => onUpdateLayerTransform(targetLayerId, patch),
+      onCleanup: cleanupListeners,
+    });
+
+    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
+    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
+    const onCancel = () => session.onCancel();
     activeDragCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -577,60 +572,44 @@ export function MonitorViewport({
     const cachedRect = jogRectRef.current;
     if (!cachedRect || cachedRect.width <= 0) return;
     const totalDuration = Math.max(0.1, doc.duration);
-    let pendingSec: number | null = null;
-    let scrubRafId: number | null = null;
+    const origT = t;
+    setGestureActive(true);
 
-    const previewRatio = (clientX: number) => {
-      const ratio = Math.max(0, Math.min(1, (clientX - cachedRect.left) / cachedRect.width));
+    const applyJogDom = (sec: number) => {
+      const progress = computeJogProgress(sec, totalDuration);
       if (jogFillRef.current) {
-        jogFillRef.current.style.transform = `scaleX(${ratio})`;
+        jogFillRef.current.style.transform = progress.fillTransform;
       }
       if (jogHeadRailRef.current) {
-        jogHeadRailRef.current.style.transform = `translate3d(${ratio * 100}%, 0, 0)`;
-      }
-      return ratio * totalDuration;
-    };
-
-    onSeek(previewRatio(e.clientX));
-
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      pendingSec = previewRatio(ev.clientX);
-      if (scrubRafId === null) {
-        scrubRafId = requestAnimationFrame(() => {
-          scrubRafId = null;
-          if (pendingSec !== null) {
-            const next = pendingSec;
-            pendingSec = null;
-            onSeek(next);
-          }
-        });
+        jogHeadRailRef.current.style.transform = progress.headRailTransform;
       }
     };
-    const teardown = (flush: boolean) => {
+
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
-      if (scrubRafId !== null) {
-        cancelAnimationFrame(scrubRafId);
-        scrubRafId = null;
-      }
-      if (flush && pendingSec !== null) {
-        const next = pendingSec;
-        pendingSec = null;
-        onSeek(next);
-      } else {
-        pendingSec = null;
-      }
+      setGestureActive(false);
       if (activeDragCleanupRef.current === onCancel) activeDragCleanupRef.current = null;
     };
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      pendingSec = previewRatio(ev.clientX);
-      teardown(true);
-    };
-    const onCancel = () => teardown(false);
+
+    const session = createScrubGestureSession({
+      pointerId,
+      origSec: origT,
+      initialClientX: e.clientX,
+      computeSec: (clientX) => {
+        const ratio = Math.max(0, Math.min(1, (clientX - cachedRect.left) / cachedRect.width));
+        return ratio * totalDuration;
+      },
+      onPreviewSec: applyJogDom,
+      onSeek,
+      onCleanup: cleanupListeners,
+    });
+
+    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
+    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
+    const onCancel = () => session.onCancel();
     activeDragCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -644,6 +623,7 @@ export function MonitorViewport({
     <>
       {/* 16:9 Pure Monitor Stage */}
       <div
+        ref={stageRef}
         className="vw-dir-stage"
         onClick={() => {
           if (suppressStageClickRef.current) {

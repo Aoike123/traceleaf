@@ -420,7 +420,6 @@
   color: var(--vw-text);
   font: var(--vw-fs-2) / var(--vw-lh-2) var(--vw-font);
   outline: none;
-  transition: border-color var(--vw-dur-fast) var(--vw-ease);
 }
 
 .vw-input::placeholder {
@@ -1040,10 +1039,34 @@
 /* Marquee, Snap Guides & Annotation Pins */
 .vw-marquee {
   position: absolute;
-  border: 1px solid var(--vw-sel);
-  background: rgba(229, 154, 56, 0.1);
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
   pointer-events: none;
   z-index: var(--vw-z-canvas-ui);
+  will-change: transform;
+}
+
+.vw-marquee-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  transform-origin: 0 0;
+  background: rgba(229, 154, 56, 0.1);
+}
+
+.vw-marquee-edge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  transform-origin: 0 0;
+  background: var(--vw-sel);
 }
 
 .vw-guide {
@@ -1125,6 +1148,11 @@
   position: fixed;
   z-index: 90;
   min-width: 168px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 4px;
   border-radius: var(--r-ctrl);
   border: 1px solid var(--line);
@@ -1292,8 +1320,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .vw-btn,
-  .vw-tree-chev,
-  .vw-input {
+  .vw-tree-chev {
     transition: none;
   }
   .vw-btn:active:not(:disabled),

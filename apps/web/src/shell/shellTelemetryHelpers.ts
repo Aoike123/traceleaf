@@ -21,9 +21,37 @@ export function getOrCreateDarkroomPortalRoot(doc?: Document | null): HTMLElemen
   return root;
 }
 
+export function resolveSelectOpenMode(input: {
+  detail?: number;
+  isKeyboardKey?: boolean;
+}): 'keyboard' | 'pointer' {
+  if (input.isKeyboardKey || input.detail === 0) return 'keyboard';
+  return 'pointer';
+}
+
 export interface ClampedMenuPosition {
   x: number;
   y: number;
+}
+
+export interface ContextMenuViewportBounds extends ClampedMenuPosition {
+  maxWidth: number;
+  maxHeight: number;
+}
+
+export function computeContextMenuMaxSize(
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { maxWidth: number; maxHeight: number } {
+  const vw = Number.isFinite(viewportWidth) ? Math.max(0, viewportWidth) : 0;
+  const vh = Number.isFinite(viewportHeight) ? Math.max(0, viewportHeight) : 0;
+  const effectiveMarginX = vw > 0 ? Math.min(margin, vw / 2) : 0;
+  const effectiveMarginY = vh > 0 ? Math.min(margin, vh / 2) : 0;
+  return {
+    maxWidth: Math.max(0, Math.round(vw - effectiveMarginX * 2)),
+    maxHeight: Math.max(0, Math.round(vh - effectiveMarginY * 2)),
+  };
 }
 
 export function clampContextMenuPosition(params: {
@@ -42,13 +70,35 @@ export function clampContextMenuPosition(params: {
   const mh = Number.isFinite(params.menuHeight) ? Math.max(0, params.menuHeight) : 0;
   const effectiveMarginX = vw > 0 ? Math.min(margin, vw / 2) : 0;
   const effectiveMarginY = vh > 0 ? Math.min(margin, vh / 2) : 0;
-  const maxX = Math.max(effectiveMarginX, vw - mw - effectiveMarginX);
-  const maxY = Math.max(effectiveMarginY, vh - mh - effectiveMarginY);
+  const { maxWidth, maxHeight } = computeContextMenuMaxSize(vw, vh, margin);
+  const clampedW = Math.min(mw, maxWidth);
+  const clampedH = Math.min(mh, maxHeight);
+  const maxX = Math.max(effectiveMarginX, vw - clampedW - effectiveMarginX);
+  const maxY = Math.max(effectiveMarginY, vh - clampedH - effectiveMarginY);
   const safeX = Number.isFinite(params.x) ? params.x : effectiveMarginX;
   const safeY = Number.isFinite(params.y) ? params.y : effectiveMarginY;
   return {
     x: Math.max(effectiveMarginX, Math.min(maxX, Math.round(safeX))),
     y: Math.max(effectiveMarginY, Math.min(maxY, Math.round(safeY))),
+  };
+}
+
+export function computeContextMenuViewportBounds(params: {
+  x: number;
+  y: number;
+  menuWidth: number;
+  menuHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+}): ContextMenuViewportBounds {
+  const pos = clampContextMenuPosition(params);
+  const size = computeContextMenuMaxSize(params.viewportWidth, params.viewportHeight, params.margin);
+  return {
+    x: pos.x,
+    y: pos.y,
+    maxWidth: size.maxWidth,
+    maxHeight: size.maxHeight,
   };
 }
 

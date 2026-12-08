@@ -42,6 +42,7 @@ import { PlusIcon } from '../../shell/Icons.tsx';
 import { restoreFocusIfScoped, syncInertState } from '../../shell/popoverFocus.ts';
 import {
   clampContextMenuPosition,
+  computeContextMenuMaxSize,
   getOrCreateDarkroomPortalRoot,
 } from '../../shell/shellTelemetryHelpers.ts';
 import { AddServiceDrawer } from './AddServiceDrawer.tsx';
@@ -107,6 +108,8 @@ export function EnginesStage({
     rawY: number;
     x: number;
     y: number;
+    maxWidth: number;
+    maxHeight: number;
     confirmDelete?: boolean;
   } | null>(null);
 
@@ -165,7 +168,7 @@ export function EnginesStage({
       setCtxMenu((prev) => {
         if (!prev) return null;
         const rect = ctxMenuRef.current?.getBoundingClientRect();
-        const next = clampContextMenuPosition({
+        const nextPos = clampContextMenuPosition({
           x: prev.rawX,
           y: prev.rawY,
           menuWidth: rect && rect.width > 0 ? rect.width : 200,
@@ -173,8 +176,22 @@ export function EnginesStage({
           viewportWidth: window.innerWidth,
           viewportHeight: window.innerHeight,
         });
-        if (next.x === prev.x && next.y === prev.y) return prev;
-        return { ...prev, x: next.x, y: next.y };
+        const nextBounds = computeContextMenuMaxSize(window.innerWidth, window.innerHeight);
+        if (
+          nextPos.x === prev.x &&
+          nextPos.y === prev.y &&
+          nextBounds.maxWidth === prev.maxWidth &&
+          nextBounds.maxHeight === prev.maxHeight
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          x: nextPos.x,
+          y: nextPos.y,
+          maxWidth: nextBounds.maxWidth,
+          maxHeight: nextBounds.maxHeight,
+        };
       });
     };
     window.addEventListener('click', close);
@@ -199,8 +216,24 @@ export function EnginesStage({
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
     });
-    if (clamped.x !== ctxMenu.x || clamped.y !== ctxMenu.y) {
-      setCtxMenu((prev) => (prev ? { ...prev, x: clamped.x, y: clamped.y } : null));
+    const bounds = computeContextMenuMaxSize(window.innerWidth, window.innerHeight);
+    if (
+      clamped.x !== ctxMenu.x ||
+      clamped.y !== ctxMenu.y ||
+      bounds.maxWidth !== ctxMenu.maxWidth ||
+      bounds.maxHeight !== ctxMenu.maxHeight
+    ) {
+      setCtxMenu((prev) =>
+        prev
+          ? {
+              ...prev,
+              x: clamped.x,
+              y: clamped.y,
+              maxWidth: bounds.maxWidth,
+              maxHeight: bounds.maxHeight,
+            }
+          : null,
+      );
     }
   }, [ctxMenu?.ep.id, ctxMenu?.rawX, ctxMenu?.rawY, ctxMenu?.confirmDelete]);
 
@@ -306,17 +339,31 @@ export function EnginesStage({
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : (event.currentTarget as HTMLElement);
+    const cardRect = event.currentTarget.getBoundingClientRect();
+    const rawX =
+      event.clientX === 0 && event.clientY === 0 ? Math.round(cardRect.left + 16) : event.clientX;
+    const rawY =
+      event.clientX === 0 && event.clientY === 0 ? Math.round(cardRect.top + 16) : event.clientY;
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
     const clamped = clampContextMenuPosition({
-      x: event.clientX,
-      y: event.clientY,
+      x: rawX,
+      y: rawY,
       menuWidth: 200,
       menuHeight: 220,
       viewportWidth: vw,
       viewportHeight: vh,
     });
-    setCtxMenu({ ep, rawX: event.clientX, rawY: event.clientY, x: clamped.x, y: clamped.y });
+    const bounds = computeContextMenuMaxSize(vw, vh);
+    setCtxMenu({
+      ep,
+      rawX,
+      rawY,
+      x: clamped.x,
+      y: clamped.y,
+      maxWidth: bounds.maxWidth,
+      maxHeight: bounds.maxHeight,
+    });
   };
 
   const portalRoot = ctxMenu ? getOrCreateDarkroomPortalRoot() : null;
@@ -550,7 +597,12 @@ export function EnginesStage({
               className="vw-context-menu"
               role="menu"
               aria-hidden={ctxMenuInert ? true : undefined}
-              style={{ left: ctxMenu.x, top: ctxMenu.y }}
+              style={{
+                left: ctxMenu.x,
+                top: ctxMenu.y,
+                maxWidth: ctxMenu.maxWidth,
+                maxHeight: ctxMenu.maxHeight,
+              }}
               onClick={(e) => e.stopPropagation()}
               onKeyDown={(e) => {
                 const items = Array.from(

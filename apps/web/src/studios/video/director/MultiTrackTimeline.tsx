@@ -25,6 +25,10 @@ import type {
 } from '../../../contracts/video-studio.ts';
 import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 import {
+  createScrubGestureSession,
+  createTimelineSplitSession,
+} from '../canvas/useCanvasGestures.ts';
+import {
   clampTimelineHeight,
   computeClipDragPreview,
   computeClipTrimPreview,
@@ -101,11 +105,11 @@ export function MultiTrackTimeline({
     track?: CompositionTrack;
   } | null>(null);
   const hasShellNav = Boolean(useOptionalShellNavigation());
-  const scrubRafRef = useRef<number | null>(null);
-  const pendingSeekRef = useRef<number | null>(null);
   const dragRafRef = useRef<number | null>(null);
   const pendingDragRef = useRef<(() => void) | null>(null);
   const clipRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const splitHandleRef = useRef<HTMLDivElement | null>(null);
+  const playheadRef = useRef<HTMLDivElement | null>(null);
   const activeGestureCleanupRef = useRef<(() => void) | null>(null);
   const timelineContainerRef = useRef<HTMLDivElement | null>(null);
   const suppressTrackClickRef = useRef(false);
@@ -149,7 +153,6 @@ export function MultiTrackTimeline({
   useEffect(() => {
     return () => {
       activeGestureCleanupRef.current?.();
-      if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
       if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
     };
   }, []);
@@ -192,57 +195,36 @@ export function MultiTrackTimeline({
   );
   const selectedSource = selectedLayer?.source ? doc.sources[selectedLayer.source] : undefined;
 
-  /* Split divider resize (150px - 640px) */
+  /* Split divider resize (150px - 640px): GPU transform preview, commit height once on pointerup */
   const handleSplitDown = (e: PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     activeGestureCleanupRef.current?.();
     const pointerId = e.pointerId;
-    const startY = e.clientY;
-    const origH = heightPx;
-    let cancelled = false;
     setGestureActive(true);
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      const next = clampTimelineHeight(origH - (ev.clientY - startY));
-      pendingDragRef.current = () => onResizeHeight(next);
-      if (dragRafRef.current === null) {
-        dragRafRef.current = requestAnimationFrame(() => {
-          dragRafRef.current = null;
-          if (!cancelled) {
-            pendingDragRef.current?.();
-          }
-          pendingDragRef.current = null;
-        });
-      }
-    };
-    const teardown = (flushPending: boolean) => {
+
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
-      if (dragRafRef.current !== null) {
-        cancelAnimationFrame(dragRafRef.current);
-        dragRafRef.current = null;
-      }
-      if (flushPending && !cancelled) {
-        pendingDragRef.current?.();
-      }
-      pendingDragRef.current = null;
       setGestureActive(false);
       if (activeGestureCleanupRef.current === onCancel) {
         activeGestureCleanupRef.current = null;
       }
     };
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      teardown(true);
-    };
-    const onCancel = () => {
-      if (cancelled) return;
-      cancelled = true;
-      teardown(false);
-      onResizeHeight(origH);
-    };
+
+    const session = createTimelineSplitSession({
+      pointerId,
+      startY: e.clientY,
+      origHeightPx: heightPx,
+      handleEl: splitHandleRef.current ?? e.currentTarget,
+      onCommitHeight: onResizeHeight,
+      onCleanup: cleanupListeners,
+    });
+
+    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
+    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
+    const onCancel = () => session.onCancel();
     activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -250,10 +232,12 @@ export function MultiTrackTimeline({
     window.addEventListener('blur', onCancel);
   };
 
-  /* Ruler click/drag scrub (rAF-batched) */
+  /* Ruler click/drag scrub (Tier 3 gesture lifecycle, rAF-batched, Esc restores starting playhead) */
   const handleRulerDown = (e: PointerEvent<HTMLDivElement>) => {
     activeGestureCleanupRef.current?.();
     const pointerId = e.pointerId;
+    const origT = t;
+    setGestureActive(true);
     const computeSec = (clientX: number) => {
       const el = tracksScrollRef.current;
       if (!el) return null;
@@ -261,48 +245,35 @@ export function MultiTrackTimeline({
       const x = clientX - rect.left + el.scrollLeft - RULER_LEAD_IN;
       return Math.max(0, Math.min(doc.duration, x / pxPerSec));
     };
-    const initialSec = computeSec(e.clientX);
-    if (initialSec !== null) onSeek(initialSec);
 
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      const nextSec = computeSec(ev.clientX);
-      if (nextSec === null) return;
-      pendingSeekRef.current = nextSec;
-      if (scrubRafRef.current === null) {
-        scrubRafRef.current = requestAnimationFrame(() => {
-          scrubRafRef.current = null;
-          const queued = pendingSeekRef.current;
-          pendingSeekRef.current = null;
-          if (queued !== null) onSeek(queued);
-        });
-      }
-    };
-    const teardown = (flushPending: boolean) => {
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
-      if (scrubRafRef.current !== null) {
-        cancelAnimationFrame(scrubRafRef.current);
-        scrubRafRef.current = null;
-      }
-      if (flushPending && pendingSeekRef.current !== null) {
-        const queued = pendingSeekRef.current;
-        pendingSeekRef.current = null;
-        onSeek(queued);
-      } else {
-        pendingSeekRef.current = null;
-      }
+      setGestureActive(false);
       if (activeGestureCleanupRef.current === onCancel) {
         activeGestureCleanupRef.current = null;
       }
     };
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
-      teardown(true);
-    };
-    const onCancel = () => teardown(false);
+
+    const session = createScrubGestureSession({
+      pointerId,
+      origSec: origT,
+      initialClientX: e.clientX,
+      computeSec,
+      onPreviewSec: (sec) => {
+        if (playheadRef.current) {
+          playheadRef.current.style.transform = computePlayheadTransform(sec, pxPerSec, RULER_LEAD_IN);
+        }
+      },
+      onSeek,
+      onCleanup: cleanupListeners,
+    });
+
+    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
+    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
+    const onCancel = () => session.onCancel();
     activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -565,6 +536,7 @@ export function MultiTrackTimeline({
     <>
       <div className="vw-dir-tlbar">
         <div
+          ref={splitHandleRef}
           className="vw-dir-tlresize"
           title="拖拽调整时间线区域高度"
           onPointerDown={handleSplitDown}
@@ -1033,6 +1005,7 @@ export function MultiTrackTimeline({
 
             {/* Signal Vermilion Playhead Needle */}
             <div
+              ref={playheadRef}
               className="vw-dir-ph"
               style={{ transform: computePlayheadTransform(t, pxPerSec, RULER_LEAD_IN) }}
             />

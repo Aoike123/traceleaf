@@ -16,10 +16,399 @@ import type {
   VideoCanvasViewport,
   VideoNodeKind,
 } from '../../../contracts/video-studio.ts';
+export interface LiveNodePreviewOffset {
+  dx: number;
+  dy: number;
+  dw?: number;
+  dh?: number;
+}
+
+export function applyNodePreviewOffset<T extends { x: number; y: number; w: number; h: number }>(
+  node: T,
+  offset?: LiveNodePreviewOffset | null,
+): T {
+  if (!offset) return node;
+  if (offset.dx === 0 && offset.dy === 0 && (offset.dw ?? 0) === 0 && (offset.dh ?? 0) === 0) {
+    return node;
+  }
+  return {
+    ...node,
+    x: node.x + offset.dx,
+    y: node.y + offset.dy,
+    w: Math.max(1, node.w + (offset.dw ?? 0)),
+    h: Math.max(1, node.h + (offset.dh ?? 0)),
+  };
+}
+
+export function computeEdgePathPoints(
+  from: { x: number; y: number; w: number; h: number },
+  to: { x: number; y: number; w: number; h: number },
+) {
+  const sx = from.x + from.w;
+  const sy = from.y + from.h / 2;
+  const tx = to.x;
+  const ty = to.y + to.h / 2;
+  const dx = Math.max(48, Math.abs(tx - sx) * 0.48);
+  const d = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+  const midX = (sx + tx) / 2;
+  const rawMidY = (sy + ty) / 2;
+  const closeToPort = Math.abs(midX - sx) < 120 && Math.abs(rawMidY - sy) < 34;
+  return {
+    d,
+    midX,
+    midY: closeToPort ? rawMidY - 34 : rawMidY,
+  };
+}
+
+export interface MonitorTransformSessionParams<TPatch> {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  origSelTransform: string;
+  origLayerTransform: string;
+  selBoxEl: HTMLElement | null;
+  layerEl: HTMLElement | null;
+  computePreview: (clientX: number, clientY: number) => {
+    selTransform: string;
+    layerTransform: string;
+    patch: TPatch;
+  };
+  onCommit: (patch: TPatch) => void;
+  onCleanup?: () => void;
+  raf?: (cb: () => void) => number;
+  cancelRaf?: (id: number) => void;
+}
+
+export function createMonitorTransformSession<TPatch>(
+  params: MonitorTransformSessionParams<TPatch>,
+) {
+  const {
+    pointerId,
+    startX,
+    startY,
+    origSelTransform,
+    origLayerTransform,
+    selBoxEl,
+    layerEl,
+    computePreview,
+    onCommit,
+    onCleanup,
+    raf = (cb) => requestAnimationFrame(cb),
+    cancelRaf = (id) => cancelAnimationFrame(id),
+  } = params;
+
+  let moved = false;
+  let cancelled = false;
+  let finished = false;
+  let rafId: number | null = null;
+  let lastClientX = startX;
+  let lastClientY = startY;
+  let latestPatch: TPatch | null = null;
+
+  const stopPendingRaf = () => {
+    if (rafId !== null) {
+      cancelRaf(rafId);
+      rafId = null;
+    }
+  };
+
+  const applyPreview = (clientX: number, clientY: number) => {
+    if (cancelled || finished) return;
+    if (!moved && Math.abs(clientX - startX) < 1 && Math.abs(clientY - startY) < 1) return;
+    moved = true;
+    const preview = computePreview(clientX, clientY);
+    latestPatch = preview.patch;
+    if (selBoxEl) selBoxEl.style.transform = preview.selTransform;
+    if (layerEl) layerEl.style.transform = preview.layerTransform;
+  };
+
+  return {
+    onMove(ev: { pointerId: number; clientX: number; clientY: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (rafId === null) {
+        rafId = raf(() => {
+          rafId = null;
+          applyPreview(lastClientX, lastClientY);
+        });
+      }
+    },
+    onCancel() {
+      if (cancelled || finished) return;
+      cancelled = true;
+      finished = true;
+      stopPendingRaf();
+      latestPatch = null;
+      if (selBoxEl) selBoxEl.style.transform = origSelTransform;
+      if (layerEl) layerEl.style.transform = origLayerTransform;
+      onCleanup?.();
+    },
+    onUp(ev: { pointerId: number; clientX: number; clientY: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      finished = true;
+      stopPendingRaf();
+      applyPreview(ev.clientX, ev.clientY);
+      const patch = moved ? latestPatch : null;
+      latestPatch = null;
+      onCleanup?.();
+      if (patch !== null) {
+        onCommit(patch);
+      }
+    },
+    isCancelled: () => cancelled,
+    hasMoved: () => moved,
+  };
+}
+
+export interface ScrubGestureSessionParams {
+  pointerId: number;
+  origSec: number;
+  initialClientX: number;
+  computeSec: (clientX: number) => number | null;
+  onPreviewSec?: (sec: number) => void;
+  onSeek: (sec: number) => void;
+  onRestore?: () => void;
+  onCleanup?: () => void;
+  raf?: (cb: () => void) => number;
+  cancelRaf?: (id: number) => void;
+}
+
+export function createScrubGestureSession(params: ScrubGestureSessionParams) {
+  const {
+    pointerId,
+    origSec,
+    initialClientX,
+    computeSec,
+    onPreviewSec,
+    onSeek,
+    onRestore,
+    onCleanup,
+    raf = (cb) => requestAnimationFrame(cb),
+    cancelRaf = (id) => cancelAnimationFrame(id),
+  } = params;
+
+  let cancelled = false;
+  let finished = false;
+  let rafId: number | null = null;
+  let lastClientX = initialClientX;
+  let hasMoved = false;
+
+  const stopPendingRaf = () => {
+    if (rafId !== null) {
+      cancelRaf(rafId);
+      rafId = null;
+    }
+  };
+
+  const applySec = (clientX: number) => {
+    if (cancelled || finished) return;
+    const sec = computeSec(clientX);
+    if (sec === null) return;
+    onPreviewSec?.(sec);
+    onSeek(sec);
+  };
+
+  applySec(initialClientX);
+
+  return {
+    onMove(ev: { pointerId: number; clientX: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      hasMoved = true;
+      lastClientX = ev.clientX;
+      if (rafId === null) {
+        rafId = raf(() => {
+          rafId = null;
+          applySec(lastClientX);
+        });
+      }
+    },
+    onCancel() {
+      if (cancelled || finished) return;
+      cancelled = true;
+      finished = true;
+      stopPendingRaf();
+      onRestore?.();
+      onPreviewSec?.(origSec);
+      onSeek(origSec);
+      onCleanup?.();
+    },
+    onUp(ev: { pointerId: number; clientX: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      finished = true;
+      const hadPending = rafId !== null || hasMoved;
+      stopPendingRaf();
+      if (hadPending) {
+        applySec(ev.clientX);
+      }
+      onCleanup?.();
+    },
+    isCancelled: () => cancelled,
+  };
+}
+
+export interface TimelineSplitSessionParams {
+  pointerId: number;
+  startY: number;
+  origHeightPx: number;
+  minHeightPx?: number;
+  maxHeightPx?: number;
+  handleEl: HTMLElement | null;
+  onCommitHeight: (nextPx: number) => void;
+  onCleanup?: () => void;
+  raf?: (cb: () => void) => number;
+  cancelRaf?: (id: number) => void;
+}
+
+export function createTimelineSplitSession(params: TimelineSplitSessionParams) {
+  const {
+    pointerId,
+    startY,
+    origHeightPx,
+    minHeightPx = 150,
+    maxHeightPx = 640,
+    handleEl,
+    onCommitHeight,
+    onCleanup,
+    raf = (cb) => requestAnimationFrame(cb),
+    cancelRaf = (id) => cancelAnimationFrame(id),
+  } = params;
+
+  let cancelled = false;
+  let finished = false;
+  let rafId: number | null = null;
+  let lastClientY = startY;
+  let latestHeight = origHeightPx;
+
+  const clampHeight = (h: number) =>
+    Math.max(minHeightPx, Math.min(maxHeightPx, Math.round(h)));
+
+  const stopPendingRaf = () => {
+    if (rafId !== null) {
+      cancelRaf(rafId);
+      rafId = null;
+    }
+  };
+
+  const clearPreview = () => {
+    if (handleEl) {
+      handleEl.style.transform = '';
+      handleEl.classList.remove('is-dragging');
+    }
+  };
+
+  const applyPreview = (clientY: number) => {
+    if (cancelled || finished) return;
+    latestHeight = clampHeight(origHeightPx - (clientY - startY));
+    const dy = origHeightPx - latestHeight;
+    if (handleEl) {
+      handleEl.style.transform = `translate3d(0, ${dy}px, 0)`;
+      handleEl.classList.add('is-dragging');
+    }
+  };
+
+  return {
+    onMove(ev: { pointerId: number; clientY: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      lastClientY = ev.clientY;
+      if (rafId === null) {
+        rafId = raf(() => {
+          rafId = null;
+          applyPreview(lastClientY);
+        });
+      }
+    },
+    onCancel() {
+      if (cancelled || finished) return;
+      cancelled = true;
+      finished = true;
+      stopPendingRaf();
+      latestHeight = origHeightPx;
+      clearPreview();
+      onCleanup?.();
+    },
+    onUp(ev: { pointerId: number; clientY: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      finished = true;
+      stopPendingRaf();
+      applyPreview(ev.clientY);
+      const committed = latestHeight;
+      clearPreview();
+      onCleanup?.();
+      if (committed !== origHeightPx) {
+        onCommitHeight(committed);
+      }
+    },
+    isCancelled: () => cancelled,
+  };
+}
+
 import type { DraftLinkLine } from './CanvasEdges.tsx';
 
 export type HandleDir = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w';
 export type CanvasToolMode = 'select' | 'pan';
+
+export interface MarqueeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface MarqueeTransformPlan {
+  containerTransform: string;
+  fillTransform: string;
+  topTransform: string;
+  bottomTransform: string;
+  leftTransform: string;
+  rightTransform: string;
+}
+
+export interface MarqueeDomRefs {
+  container: HTMLElement | null;
+  fill: HTMLElement | null;
+  top: HTMLElement | null;
+  bottom: HTMLElement | null;
+  left: HTMLElement | null;
+  right: HTMLElement | null;
+}
+
+export function computeMarqueeTransformPlan(rect: MarqueeRect): MarqueeTransformPlan {
+  const w = Math.max(1, Math.round(rect.w));
+  const h = Math.max(1, Math.round(rect.h));
+  const x = Math.round(rect.x);
+  const y = Math.round(rect.y);
+  return {
+    containerTransform: `translate3d(${x}px, ${y}px, 0)`,
+    fillTransform: `scale3d(${w}, ${h}, 1)`,
+    topTransform: `scale3d(${w}, 1, 1)`,
+    bottomTransform: `translate3d(0, ${Math.max(0, h - 1)}px, 0) scale3d(${w}, 1, 1)`,
+    leftTransform: `scale3d(1, ${h}, 1)`,
+    rightTransform: `translate3d(${Math.max(0, w - 1)}px, 0, 0) scale3d(1, ${h}, 1)`,
+  };
+}
+
+export function applyMarqueeDomTransforms(
+  refs: MarqueeDomRefs | null | undefined,
+  rect: MarqueeRect | null,
+): void {
+  if (!refs?.container) return;
+  if (!rect) {
+    refs.container.hidden = true;
+    refs.container.style.transform = '';
+    return;
+  }
+  const plan = computeMarqueeTransformPlan(rect);
+  refs.container.hidden = false;
+  refs.container.style.transform = plan.containerTransform;
+  if (refs.fill) refs.fill.style.transform = plan.fillTransform;
+  if (refs.top) refs.top.style.transform = plan.topTransform;
+  if (refs.bottom) refs.bottom.style.transform = plan.bottomTransform;
+  if (refs.left) refs.left.style.transform = plan.leftTransform;
+  if (refs.right) refs.right.style.transform = plan.rightTransform;
+}
+
+export const EMPTY_LIVE_NODE_OFFSETS: ReadonlyMap<string, LiveNodePreviewOffset> = new Map();
 
 export const MARQUEE_THRESHOLD_PX = 3;
 export const EDGE_PAN_MARGIN_PX = 44;
@@ -228,6 +617,173 @@ export function formatNodeDragTransform(dx: number, dy: number): string {
   return `translate3d(${dx}px, ${dy}px, 0)`;
 }
 
+export interface NodeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export function computeNodeResizeRect(
+  orig: NodeRect,
+  dir: HandleDir,
+  dx: number,
+  dy: number,
+): NodeRect {
+  let { x, y, w, h } = orig;
+  if (dir.includes('e')) w = Math.max(150, orig.w + dx);
+  if (dir.includes('s')) h = Math.max(76, orig.h + dy);
+  if (dir.includes('w')) {
+    const nextW = Math.max(150, orig.w - dx);
+    x = orig.x + (orig.w - nextW);
+    w = nextW;
+  }
+  if (dir.includes('n')) {
+    const nextH = Math.max(76, orig.h - dy);
+    y = orig.y + (orig.h - nextH);
+    h = nextH;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    w: Math.round(w),
+    h: Math.round(h),
+  };
+}
+
+export function formatNodeResizeTransform(orig: NodeRect, next: NodeRect): string {
+  const dx = next.x - orig.x;
+  const dy = next.y - orig.y;
+  const sx = next.w / Math.max(1, orig.w);
+  const sy = next.h / Math.max(1, orig.h);
+  return `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+}
+
+export interface CanvasResizeSessionParams {
+  nodeId: string;
+  orig: NodeRect;
+  dir: HandleDir;
+  pointerId: number;
+  startWorld: { x: number; y: number };
+  clientToWorld: (clientX: number, clientY: number) => { x: number; y: number };
+  nodeEl: HTMLElement | null;
+  onLiveNodeOffsets?: (offsets: ReadonlyMap<string, LiveNodePreviewOffset>) => void;
+  onCommit: (id: string, rect: NodeRect) => void;
+  onCleanup?: () => void;
+  raf?: (cb: () => void) => number;
+  cancelRaf?: (id: number) => void;
+}
+
+export function createCanvasResizeSession(params: CanvasResizeSessionParams) {
+  const {
+    nodeId,
+    orig,
+    dir,
+    pointerId,
+    startWorld,
+    clientToWorld,
+    nodeEl,
+    onLiveNodeOffsets,
+    onCommit,
+    onCleanup,
+    raf = (cb) => requestAnimationFrame(cb),
+    cancelRaf = (id) => cancelAnimationFrame(id),
+  } = params;
+
+  let resizeMoved = false;
+  let cancelled = false;
+  let finished = false;
+  let resizeRaf: number | null = null;
+  let latestRect: NodeRect | null = null;
+  let lastClientX = 0;
+  let lastClientY = 0;
+
+  const clearDomPreview = () => {
+    if (nodeEl) {
+      nodeEl.style.transform = '';
+      nodeEl.style.transformOrigin = '';
+      nodeEl.classList.remove('is-dragging');
+    }
+    onLiveNodeOffsets?.(EMPTY_LIVE_NODE_OFFSETS);
+  };
+
+  const applyPreview = (clientX: number, clientY: number) => {
+    if (cancelled || finished) return;
+    const cur = clientToWorld(clientX, clientY);
+    const dx = cur.x - startWorld.x;
+    const dy = cur.y - startWorld.y;
+    if (!resizeMoved && Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+    resizeMoved = true;
+    const nextRect = computeNodeResizeRect(orig, dir, dx, dy);
+    latestRect = nextRect;
+    if (nodeEl) {
+      nodeEl.style.transformOrigin = 'top left';
+      nodeEl.style.transform = formatNodeResizeTransform(orig, nextRect);
+      nodeEl.classList.add('is-dragging');
+    }
+    if (onLiveNodeOffsets) {
+      onLiveNodeOffsets(
+        new Map([
+          [
+            nodeId,
+            {
+              dx: nextRect.x - orig.x,
+              dy: nextRect.y - orig.y,
+              dw: nextRect.w - orig.w,
+              dh: nextRect.h - orig.h,
+            },
+          ],
+        ]),
+      );
+    }
+  };
+
+  const stopPendingRaf = () => {
+    if (resizeRaf !== null) {
+      cancelRaf(resizeRaf);
+      resizeRaf = null;
+    }
+  };
+
+  return {
+    onMove(ev: { pointerId: number; clientX: number; clientY: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (resizeRaf === null) {
+        resizeRaf = raf(() => {
+          resizeRaf = null;
+          applyPreview(lastClientX, lastClientY);
+        });
+      }
+    },
+    onCancel() {
+      if (cancelled || finished) return;
+      cancelled = true;
+      finished = true;
+      stopPendingRaf();
+      latestRect = null;
+      clearDomPreview();
+      onCleanup?.();
+    },
+    onUp(ev: { pointerId: number; clientX: number; clientY: number }) {
+      if (cancelled || finished || ev.pointerId !== pointerId) return;
+      finished = true;
+      stopPendingRaf();
+      applyPreview(ev.clientX, ev.clientY);
+      const committed = resizeMoved ? latestRect : null;
+      latestRect = null;
+      clearDomPreview();
+      onCleanup?.();
+      if (committed) {
+        onCommit(nodeId, committed);
+      }
+    },
+    isCancelled: () => cancelled,
+    hasMoved: () => resizeMoved,
+  };
+}
+
 export function computeNodeDragPreview(params: {
   origins: ReadonlyMap<string, { x: number; y: number }>;
   primaryId: string;
@@ -277,6 +833,8 @@ export function computeNodeDragPreview(params: {
 
 export interface UseCanvasGesturesParams {
   stageRef: RefObject<HTMLDivElement | null>;
+  camRef?: RefObject<HTMLDivElement | null>;
+  marqueeRefs?: RefObject<MarqueeDomRefs | null>;
   doc: VideoCanvasDocument;
   selectedNodeIds: string[];
   onSelectNodes: (ids: string[]) => void;
@@ -284,6 +842,7 @@ export interface UseCanvasGesturesParams {
   onViewportChange: (vp: VideoCanvasViewport) => void;
   onMoveNodes: (positions: Record<string, { x: number; y: number }>, recordUndo?: boolean) => void;
   onResizeNode: (id: string, rect: { x: number; y: number; w: number; h: number }, recordUndo?: boolean) => void;
+  onLiveNodeOffsets?: (offsets: ReadonlyMap<string, LiveNodePreviewOffset>) => void;
   onDropAsset: (asset: { asset: string; label: string; kind?: VideoNodeKind; x: number; y: number }) => void;
   onDeleteSelected: () => void;
   onAddEdge: (from: string, to: string, kind: EdgeKind) => void;
@@ -295,6 +854,8 @@ export interface UseCanvasGesturesParams {
 
 export function useCanvasGestures({
   stageRef,
+  camRef,
+  marqueeRefs,
   doc,
   selectedNodeIds,
   onSelectNodes,
@@ -302,6 +863,7 @@ export function useCanvasGestures({
   onViewportChange,
   onMoveNodes,
   onResizeNode,
+  onLiveNodeOffsets,
   onDropAsset,
   onDeleteSelected,
   onAddEdge,
@@ -314,7 +876,7 @@ export function useCanvasGestures({
   const [activeTool, setActiveTool] = useState<CanvasToolMode>('select');
   const [activeGesture, setActiveGesture] = useState<'pan' | 'marquee' | 'move' | 'resize' | 'link' | null>(null);
   const [dropActive, setDropActive] = useState(false);
-  const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [marqueeActive, setMarqueeActive] = useState(false);
   const [guides, setGuides] = useState<{ v: number[]; h: number[] }>({ v: [], h: [] });
   const [draftLink, setDraftLink] = useState<DraftLinkLine | null>(null);
 
@@ -376,10 +938,11 @@ export function useCanvasGestures({
   const cancelActiveGesture = useCallback(() => {
     activeGestureCleanupRef.current?.();
     setActiveGesture(null);
-    setMarquee(null);
+    setMarqueeActive(false);
+    applyMarqueeDomTransforms(marqueeRefs?.current, null);
     setDraftLink(null);
     setGuides({ v: [], h: [] });
-  }, []);
+  }, [marqueeRefs]);
 
   const resetTool = useCallback(() => {
     setSpaceDown(false);
@@ -501,7 +1064,11 @@ export function useCanvasGestures({
         k: start.k + (target.k - start.k) * eased,
       };
       latestVpRef.current = next;
-      onViewportChange(next);
+      if (camRef?.current) {
+        camRef.current.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${next.k})`;
+      } else {
+        onViewportChange(next);
+      }
       if (u < 1) {
         fitRafRef.current = requestAnimationFrame(step);
       } else {
@@ -510,7 +1077,7 @@ export function useCanvasGestures({
       }
     };
     fitRafRef.current = requestAnimationFrame(step);
-  }, [cancelFitAnimation, commitViewportImmediate, doc.nodes, onViewportChange, stageRef]);
+  }, [camRef, cancelFitAnimation, commitViewportImmediate, doc.nodes, onViewportChange, stageRef]);
 
   const handleStagePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     cancelFitAnimation();
@@ -527,28 +1094,70 @@ export function useCanvasGestures({
       const origX = latestVpRef.current.x;
       const origY = latestVpRef.current.y;
       const origK = latestVpRef.current.k;
+      let panRafId: number | null = null;
+      let pendingPanVp: VideoCanvasViewport | null = null;
+      let panCancelled = false;
+
+      const applyPanFrame = (nextVp: VideoCanvasViewport) => {
+        latestVpRef.current = nextVp;
+        if (camRef?.current) {
+          camRef.current.style.transform = `translate3d(${nextVp.x}px, ${nextVp.y}px, 0) scale(${nextVp.k})`;
+        } else {
+          onViewportChange(nextVp);
+        }
+      };
+
       const onMove = (ev: globalThis.PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
-        scheduleViewportUpdate({
+        if (panCancelled || ev.pointerId !== pointerId) return;
+        pendingPanVp = {
           k: origK,
           x: origX + (ev.clientX - startX),
           y: origY + (ev.clientY - startY),
-        });
+        };
+        if (panRafId === null) {
+          panRafId = requestAnimationFrame(() => {
+            panRafId = null;
+            if (!panCancelled && pendingPanVp) {
+              const queued = pendingPanVp;
+              pendingPanVp = null;
+              applyPanFrame(queued);
+            }
+          });
+        }
       };
-      const cleanup = () => {
+      const cleanup = (restoreOrig: boolean) => {
+        if (panRafId !== null) {
+          cancelAnimationFrame(panRafId);
+          panRafId = null;
+        }
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onCancel);
         window.removeEventListener('blur', onCancel);
+        if (restoreOrig) {
+          const origVp = { k: origK, x: origX, y: origY };
+          applyPanFrame(origVp);
+          commitViewportImmediate(origVp);
+        } else {
+          if (pendingPanVp) {
+            applyPanFrame(pendingPanVp);
+            pendingPanVp = null;
+          }
+          commitViewportImmediate(latestVpRef.current);
+        }
         setActiveGesture(null);
-        if (activeGestureCleanupRef.current === cleanup) activeGestureCleanupRef.current = null;
+        if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
       };
       const onUp = (ev: globalThis.PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
-        cleanup();
+        if (panCancelled || ev.pointerId !== pointerId) return;
+        cleanup(false);
       };
-      const onCancel = () => cleanup();
-      activeGestureCleanupRef.current = cleanup;
+      const onCancel = () => {
+        if (panCancelled) return;
+        panCancelled = true;
+        cleanup(true);
+      };
+      activeGestureCleanupRef.current = onCancel;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onCancel);
@@ -571,7 +1180,8 @@ export function useCanvasGestures({
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
     let hasPendingMove = false;
-    let marqueeActive = false;
+    let isMarqueeRunning = false;
+    let marqueeCancelled = false;
 
     const updateMarquee = (clientX: number, clientY: number) => {
       const stageRect = stageRef.current?.getBoundingClientRect() ?? rect;
@@ -582,10 +1192,13 @@ export function useCanvasGestures({
       const curStageY = clientY - stageRect.top;
       const width = Math.abs(curStageX - startStageX);
       const height = Math.abs(curStageY - startStageY);
-      if (marqueeActive || width >= MARQUEE_THRESHOLD_PX || height >= MARQUEE_THRESHOLD_PX) {
-        if (!marqueeActive) setActiveGesture('marquee');
-        marqueeActive = true;
-        setMarquee({
+      if (isMarqueeRunning || width >= MARQUEE_THRESHOLD_PX || height >= MARQUEE_THRESHOLD_PX) {
+        if (!isMarqueeRunning) {
+          setActiveGesture('marquee');
+          setMarqueeActive(true);
+        }
+        isMarqueeRunning = true;
+        applyMarqueeDomTransforms(marqueeRefs?.current, {
           x: Math.min(startStageX, curStageX),
           y: Math.min(startStageY, curStageY),
           w: width,
@@ -597,7 +1210,7 @@ export function useCanvasGestures({
     const rafLoop = createUnifiedRafLoop(() => {
       const stageRect = stageRef.current?.getBoundingClientRect();
       let autoPanning = false;
-      if (stageRect && marqueeActive) {
+      if (stageRect && isMarqueeRunning) {
         const { panX, panY } = computeEdgeAutoPan(lastClientX, lastClientY, stageRect);
         if (panX !== 0 || panY !== 0) {
           const curVp = latestVpRef.current;
@@ -610,7 +1223,7 @@ export function useCanvasGestures({
         hasPendingMove = false;
         updateMarquee(lastClientX, lastClientY);
       }
-      if (!autoPanning && stageRect && marqueeActive) {
+      if (!autoPanning && stageRect && isMarqueeRunning) {
         const { panX, panY } = computeEdgeAutoPan(lastClientX, lastClientY, stageRect);
         autoPanning = panX !== 0 || panY !== 0;
       }
@@ -618,7 +1231,7 @@ export function useCanvasGestures({
     });
 
     const onMove = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
+      if (marqueeCancelled || ev.pointerId !== pointerId) return;
       lastClientX = ev.clientX;
       lastClientY = ev.clientY;
       hasPendingMove = true;
@@ -631,23 +1244,27 @@ export function useCanvasGestures({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onCancel);
+      applyMarqueeDomTransforms(marqueeRefs?.current, null);
+      setMarqueeActive(false);
       setActiveGesture(null);
       if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
     };
 
     const onCancel = () => {
+      if (marqueeCancelled) return;
+      marqueeCancelled = true;
       teardown();
-      setMarquee(null);
     };
 
     const onUp = (ev: globalThis.PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
+      if (marqueeCancelled || ev.pointerId !== pointerId) return;
       if (hasPendingMove) {
         hasPendingMove = false;
         updateMarquee(ev.clientX, ev.clientY);
       }
+      const didMarquee = isMarqueeRunning;
       teardown();
-      if (marqueeActive) {
+      if (didMarquee) {
         const endWorld = clientToWorld(ev.clientX, ev.clientY);
         const w1 = { x: Math.min(startWorld.x, endWorld.x), y: Math.min(startWorld.y, endWorld.y) };
         const w2 = { x: Math.max(startWorld.x, endWorld.x), y: Math.max(startWorld.y, endWorld.y) };
@@ -660,7 +1277,6 @@ export function useCanvasGestures({
             : hitIds,
         );
       }
-      setMarquee(null);
     };
 
     activeGestureCleanupRef.current = onCancel;
@@ -739,6 +1355,13 @@ export function useCanvasGestures({
         el.classList.add('is-dragging');
         el.style.transform = transformValue;
       }
+      if (onLiveNodeOffsets) {
+        const liveOffsets = new Map<string, LiveNodePreviewOffset>();
+        for (const id of origins.keys()) {
+          liveOffsets.set(id, { dx: preview.dx, dy: preview.dy });
+        }
+        onLiveNodeOffsets(liveOffsets);
+      }
     };
 
     const rafLoop = createUnifiedRafLoop(() => {
@@ -783,6 +1406,7 @@ export function useCanvasGestures({
         el.style.transform = '';
         el.classList.remove('is-dragging');
       }
+      onLiveNodeOffsets?.(EMPTY_LIVE_NODE_OFFSETS);
       if (lastGuidesKey !== '|') {
         lastGuidesKey = '|';
         setGuides({ v: [], h: [] });
@@ -825,52 +1449,10 @@ export function useCanvasGestures({
     const pointerId = e.pointerId;
     const start = clientToWorld(e.clientX, e.clientY);
     const orig = { x: node.x, y: node.y, w: node.w, h: node.h };
-    let recorded = false;
-    let resizeMoved = false;
-    let cancelled = false;
-    let resizeRaf: number | null = null;
-    let lastClientX = e.clientX;
-    let lastClientY = e.clientY;
+    const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(node.id) : node.id;
+    const nodeEl = stageRef.current?.querySelector<HTMLElement>(`[data-node-id="${safeId}"]`) ?? null;
 
-    const applyResize = (clientX: number, clientY: number) => {
-      if (cancelled) return;
-      resizeMoved = true;
-      const cur = clientToWorld(clientX, clientY);
-      const dx = cur.x - start.x;
-      const dy = cur.y - start.y;
-      let { x, y, w, h } = orig;
-      if (dir.includes('e')) w = Math.max(150, orig.w + dx);
-      if (dir.includes('s')) h = Math.max(76, orig.h + dy);
-      if (dir.includes('w')) {
-        const nextW = Math.max(150, orig.w - dx);
-        x = orig.x + (orig.w - nextW);
-        w = nextW;
-      }
-      if (dir.includes('n')) {
-        const nextH = Math.max(76, orig.h - dy);
-        y = orig.y + (orig.h - nextH);
-        h = nextH;
-      }
-      onResizeNode(node.id, { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) }, !recorded);
-      recorded = true;
-    };
-
-    const onMove = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      lastClientY = ev.clientY;
-      if (resizeRaf === null) {
-        resizeRaf = requestAnimationFrame(() => {
-          resizeRaf = null;
-          applyResize(lastClientX, lastClientY);
-        });
-      }
-    };
-    const cleanup = () => {
-      if (resizeRaf !== null) {
-        cancelAnimationFrame(resizeRaf);
-        resizeRaf = null;
-      }
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
@@ -878,23 +1460,24 @@ export function useCanvasGestures({
       setActiveGesture(null);
       if (activeGestureCleanupRef.current === onCancel) activeGestureCleanupRef.current = null;
     };
-    const onCancel = () => {
-      if (cancelled) return;
-      cancelled = true;
-      cleanup();
-      if (resizeMoved) {
-        onResizeNode(node.id, orig, false);
-      }
-    };
-    const onUp = (ev: globalThis.PointerEvent) => {
-      if (cancelled || ev.pointerId !== pointerId) return;
-      if (resizeRaf !== null) {
-        cancelAnimationFrame(resizeRaf);
-        resizeRaf = null;
-        applyResize(ev.clientX, ev.clientY);
-      }
-      cleanup();
-    };
+
+    const session = createCanvasResizeSession({
+      nodeId: node.id,
+      orig,
+      dir,
+      pointerId,
+      startWorld: start,
+      clientToWorld,
+      nodeEl,
+      onLiveNodeOffsets,
+      onCommit: (id, nextRect) => onResizeNode(id, nextRect, true),
+      onCleanup: cleanupListeners,
+    });
+
+    const onMove = (ev: globalThis.PointerEvent) => session.onMove(ev);
+    const onCancel = () => session.onCancel();
+    const onUp = (ev: globalThis.PointerEvent) => session.onUp(ev);
+
     activeGestureCleanupRef.current = onCancel;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -1012,7 +1595,7 @@ export function useCanvasGestures({
     resetTool,
     dropActive,
     setDropActive,
-    marquee,
+    marqueeActive,
     guides,
     draftLink,
     clientToWorld,

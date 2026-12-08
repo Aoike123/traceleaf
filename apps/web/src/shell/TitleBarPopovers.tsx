@@ -221,15 +221,47 @@ export const OverviewTitleTrigger = memo(function OverviewTitleTrigger({
         }}
         title={isEn ? 'Workspace Activity' : '工作区活动'}
       >
-        {activeCount > 0 && <span className="ring-pulse" aria-hidden="true" />}
+        <span
+          aria-hidden="true"
+          style={{
+            width: 10,
+            height: 10,
+            flex: 'none',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          {activeCount > 0 ? <span className="ring-pulse" /> : <span className="sdot is-idle" />}
+        </span>
         <span>{isEn ? 'Workspace Activity' : '工作区活动'}</span>
-        {activity.reviewTotal > 0 && (
-          <span className="tb-overview-diff">
+        <span
+          className="tb-overview-status-slot num"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'flex-end',
+            gap: 4,
+            minWidth: '8.5ch',
+            flex: 'none',
+          }}
+        >
+          <span
+            className="tb-overview-diff"
+            aria-hidden={activity.reviewTotal === 0 ? true : undefined}
+            style={{
+              minWidth: '5.5ch',
+              justifyContent: 'flex-end',
+              visibility: activity.reviewTotal > 0 ? 'visible' : 'hidden',
+            }}
+          >
             <span className="add">+{activity.reviewAdditions}</span>{' '}
             <span className="del">-{activity.reviewDeletions}</span>
           </span>
-        )}
-        <span className="dim">· {activeCount}</span>
+          <span className="dim" style={{ minWidth: '2.6ch', textAlign: 'right' }}>
+            · {activeCount}
+          </span>
+        </span>
         <ChevronIcon size={10} />
       </button>
 
@@ -450,11 +482,11 @@ export const AgyLensTitleCapsule = memo(function AgyLensTitleCapsule() {
         title={isEn ? 'Open agy-lens compute & cost telemetry' : '打开 agy-lens 算力与费用监测'}
       >
         <TelemetryIcon size={12} />
-        <span>{tokSecLabel}</span>
+        <span style={{ minWidth: '7.5ch', textAlign: 'right' }}>{tokSecLabel}</span>
         <span className="dim">·</span>
-        <span>ctx {ctxPct}%</span>
+        <span style={{ minWidth: '6ch', textAlign: 'right' }}>ctx {ctxPct}%</span>
         <span className="dim">·</span>
-        <strong>${session.derived.liveCostUsd.toFixed(2)}</strong>
+        <strong style={{ minWidth: '5.2ch', textAlign: 'right' }}>${session.derived.liveCostUsd.toFixed(2)}</strong>
       </button>
 
       {presence.rendered && (

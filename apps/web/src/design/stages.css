@@ -144,8 +144,7 @@
   transform: translateY(0) scale(1);
   transition:
     opacity var(--dur-in) var(--ease),
-    transform var(--dur-in) var(--ease),
-    border-color var(--dur-in) var(--ease);
+    transform var(--dur-in) var(--ease);
 }
 @starting-style {
   .stream-browser-anchor {
@@ -191,7 +190,6 @@
   font-size: 11.5px;
   color: var(--fg);
   outline: none;
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .browser-url-input:hover:not(:focus):not(:disabled) {
   border-color: var(--border-control-hover);
@@ -730,7 +728,6 @@
   font-size: 12px;
   outline: none;
   min-width: 0;
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .inline-form input:hover:not(:focus):not(:disabled) {
   border-color: var(--border-control-hover);
@@ -957,9 +954,6 @@ button.attribution-pill {
   background: var(--surface-card);
   color: var(--fg);
   font-size: 12px;
-  transition:
-    border-color var(--dur-fast) var(--ease),
-    background-color var(--dur-fast) var(--ease);
 }
 .dk-select-btn:hover:not(:disabled) {
   border-color: var(--border-control-hover);
@@ -1005,8 +999,13 @@ button.attribution-pill {
     opacity var(--dur-fast) var(--ease),
     transform var(--dur-fast) var(--ease);
 }
+.dk-select-menu[data-open-mode='keyboard'],
+.composer .dk-select-menu[data-open-mode='keyboard'] {
+  transition: none;
+  transform: none;
+}
 @starting-style {
-  .dk-select-menu {
+  .dk-select-menu:not([data-open-mode='keyboard']) {
     opacity: 0;
     transform: translateY(-4px) scale(0.985);
   }
@@ -1015,7 +1014,7 @@ button.attribution-pill {
   transform-origin: bottom left;
 }
 @starting-style {
-  .composer .dk-select-menu {
+  .composer .dk-select-menu:not([data-open-mode='keyboard']) {
     opacity: 0;
     transform: translateY(4px) scale(0.985);
   }
@@ -1356,10 +1355,5 @@ button.attribution-pill {
   .composer .dk-select-menu {
     transition: opacity 80ms linear;
     transform: none;
-  }
-  .browser-url-input,
-  .inline-form input,
-  .dk-select-btn {
-    transition: none;
   }
 }

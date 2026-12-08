@@ -1127,18 +1127,18 @@
 }
 .cy-overview {
   transition:
-    opacity 220ms var(--ease-lens),
-    transform 260ms var(--ease-lens),
+    opacity 180ms var(--ease-lens),
+    transform 220ms var(--ease-lens),
     visibility 0s linear 0s;
 }
 .cy-stage.is-drill .cy-overview {
   opacity: 0;
-  transform: scaleX(1.06);
+  transform: translateX(-8px) scale(0.985);
   pointer-events: none;
   visibility: hidden;
   transition:
-    opacity 220ms var(--ease-lens),
-    transform 260ms var(--ease-lens),
+    opacity 180ms var(--ease-lens),
+    transform 220ms var(--ease-lens),
     visibility 0s linear 220ms;
 }
 .cy-drill {
@@ -1150,22 +1150,22 @@
   display: flex;
   flex-direction: column;
   opacity: 0;
-  transform: scaleX(0.18);
+  transform: translateX(12px) scale(0.97);
   pointer-events: none;
   visibility: hidden;
   transition:
-    opacity 240ms var(--ease-lens),
-    transform 280ms var(--ease-lens),
-    visibility 0s linear 240ms;
+    opacity 180ms var(--ease-lens),
+    transform 220ms var(--ease-lens),
+    visibility 0s linear 220ms;
 }
 .cy-stage.is-drill .cy-drill {
   opacity: 1;
-  transform: scaleX(1);
+  transform: translateX(0) scale(1);
   pointer-events: auto;
   visibility: visible;
   transition:
-    opacity 240ms var(--ease-lens),
-    transform 280ms var(--ease-lens),
+    opacity 180ms var(--ease-lens),
+    transform 220ms var(--ease-lens),
     visibility 0s linear 0s;
 }
 @media (prefers-reduced-motion: reduce) {

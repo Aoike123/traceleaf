@@ -131,17 +131,12 @@ export function PoolEndpointsList({
                     {endpointSummary(ep)}
                   </div>
                   <div className="endpoint-meta-line num ellipsis">
-                    支持模型：{modelsList.join(' · ')} · 延迟 {ep.avg_latency_ms ?? '—'} ms
+                    支持模型：{modelsList.join(' · ')} · 延迟{' '}
+                    <span style={{ display: 'inline-block', minWidth: '4ch', textAlign: 'right' }}>
+                      {ep.avg_latency_ms ?? '—'}
+                    </span>{' '}
+                    ms
                   </div>
-                  {probe && (
-                    <div
-                      role="status"
-                      className={`dim num ${probe.status === 'error' ? 'is-crit' : ''}`}
-                      style={{ fontSize: 11 }}
-                    >
-                      {probe.message}
-                    </div>
-                  )}
                   <div className="action-row">
                     <button
                       type="button"
@@ -149,11 +144,18 @@ export function PoolEndpointsList({
                       disabled={rowBusy}
                       onClick={() => onToggleEndpoint(ep.id)}
                     >
-                      {rowAction?.pending === 'toggle'
-                        ? '切换中…'
-                        : ep.enabled
-                          ? '停用'
-                          : '启用'}
+                      <span style={{ display: 'inline-grid' }}>
+                        <span style={{ gridArea: '1 / 1' }}>
+                          {rowAction?.pending === 'toggle'
+                            ? '切换中…'
+                            : ep.enabled
+                              ? '停用'
+                              : '启用'}
+                        </span>
+                        <span aria-hidden="true" style={{ gridArea: '1 / 1', visibility: 'hidden' }}>
+                          切换中…
+                        </span>
+                      </span>
                     </button>
                     {canEdit && (
                       <button
@@ -171,7 +173,14 @@ export function PoolEndpointsList({
                       disabled={rowBusy || probe?.status === 'testing'}
                       onClick={() => onProbeEndpoint(ep)}
                     >
-                      {probe?.status === 'testing' ? '测速中…' : '测速'}
+                      <span style={{ display: 'inline-grid' }}>
+                        <span style={{ gridArea: '1 / 1' }}>
+                          {probe?.status === 'testing' ? '测速中…' : '测速'}
+                        </span>
+                        <span aria-hidden="true" style={{ gridArea: '1 / 1', visibility: 'hidden' }}>
+                          测速中…
+                        </span>
+                      </span>
                     </button>
                     {onDeleteEndpoint && (
                       confirmDeleteId === ep.id ? (
@@ -206,6 +215,27 @@ export function PoolEndpointsList({
                           删除
                         </button>
                       )
+                    )}
+                  </div>
+                  <div
+                    className="endpoint-probe-slot"
+                    style={{
+                      minHeight: 20,
+                      height: 20,
+                      display: 'flex',
+                      alignItems: 'center',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    {probe && (
+                      <div
+                        role="status"
+                        title={probe.message}
+                        className={`dim num ellipsis ${probe.status === 'error' ? 'is-crit' : ''}`}
+                        style={{ fontSize: 11, width: '100%' }}
+                      >
+                        {probe.message}
+                      </div>
                     )}
                   </div>
                   {rowAction?.error && (

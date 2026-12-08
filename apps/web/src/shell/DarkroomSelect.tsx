@@ -14,6 +14,7 @@ import {
 } from './darkroomSelectHighlight.ts';
 import { ChevronIcon } from './Icons.tsx';
 import { restoreFocusIfScoped } from './popoverFocus.ts';
+import { resolveSelectOpenMode } from './shellTelemetryHelpers.ts';
 
 export { resolveHighlightedOptionIndex, type ResolveHighlightedOptionParams };
 
@@ -43,6 +44,7 @@ export function DarkroomSelect({
   className = '',
 }: DarkroomSelectProps) {
   const [open, setOpen] = useState(false);
+  const [openMode, setOpenMode] = useState<'pointer' | 'keyboard'>('pointer');
   const [focusIdx, setFocusIdx] = useState(0);
   const wasOpenRef = useRef(false);
   const focusIdxRef = useRef(0);
@@ -172,11 +174,15 @@ export function DarkroomSelect({
         aria-expanded={open}
         aria-controls={listId}
         disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
+        onClick={(e) => {
+          setOpenMode(resolveSelectOpenMode({ detail: e.detail }));
+          setOpen((v) => !v);
+        }}
         onKeyDown={(e) => {
           if (isImeComposingEvent(e, composingRef.current)) return;
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
             e.preventDefault();
+            setOpenMode('keyboard');
             setOpen(true);
           }
         }}
@@ -188,6 +194,7 @@ export function DarkroomSelect({
         <div
           ref={menuRef}
           className="dk-select-menu"
+          data-open-mode={openMode}
           id={listId}
           role="listbox"
           aria-label={ariaLabel}

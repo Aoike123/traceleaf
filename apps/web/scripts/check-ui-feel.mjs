@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
  * Automated UI Feel & Constitution Guardrail Checker (`apps/web/src` `.ts/.tsx/.css/.js`).
- * Uses a CSS tokenizer + AST parser for rules, shorthand transitions, and `@keyframes`
- * alongside TS/TSX inline style and boundary checks.
+ * Uses a CSS tokenizer + AST parser with a strict composited-property allowlist
+ * (expanding CSS custom properties & checking `@property` animated variables)
+ * alongside TypeScript Compiler API AST checks for inline styles, DOM writes, and WAAPI.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -88,6 +90,49 @@ export const FORBIDDEN_LAYOUT_PROPS = new Set([
   'border-block-start-width',
   'border-block-end-width',
 ]);
+
+export const ALLOWED_COMPOSITED_TRANSITION_PROPS = new Set([
+  'none',
+  'transform',
+  'opacity',
+  'clip-path',
+  'filter',
+  'backdrop-filter',
+  'visibility',
+  'scale',
+  'translate',
+  'rotate',
+  'border-color',
+]);
+
+export const ALLOWED_COMPOSITED_KEYFRAME_PROPS = new Set([
+  'transform',
+  'opacity',
+  'clip-path',
+  'filter',
+  'backdrop-filter',
+  'visibility',
+  'scale',
+  'translate',
+  'rotate',
+]);
+
+const WAAPI_METADATA_KEYS = new Set([
+  'offset',
+  'easing',
+  'composite',
+  'iteration-composite',
+]);
+
+export function isAllowedTransitionProp(propName) {
+  const lower = propName.trim().toLowerCase();
+  return ALLOWED_COMPOSITED_TRANSITION_PROPS.has(lower);
+}
+
+export function isAllowedKeyframeProp(propName) {
+  const lower = propName.trim().toLowerCase();
+  return ALLOWED_COMPOSITED_KEYFRAME_PROPS.has(lower);
+}
 
 export function isForbiddenLayoutProp(propName) {
   const lower = propName.trim().toLowerCase();
@@ -432,12 +477,151 @@ function isTransitionPropWord(item) {
   );
 }
 
-export function analyzeTransitionLayers(valueTokens, rawValueText) {
+function extractVarNameFromFn(fnItem) {
+  if (!fnItem || fnItem.kind !== 'fn' || fnItem.name !== 'var') return null;
+  const firstComma = fnItem.args.findIndex((t) => t.type === ',');
+  const nameTokens = firstComma >= 0 ? fnItem.args.slice(0, firstComma) : fnItem.args;
+  const fallbackTokens = firstComma >= 0 ? fnItem.args.slice(firstComma + 1) : [];
+  const varNameTok = nameTokens.find((t) => t.type === 'word' && t.value.startsWith('--'));
+  return {
+    name: varNameTok ? varNameTok.value.toLowerCase() : null,
+    fallbackTokens,
+  };
+}
+
+function collectCssCustomProperties(node, varMap = new Map(), registeredProps = new Set()) {
+  if (node.type === 'at-rule' && node.name === 'property') {
+    const match = node.prelude.match(/--[a-zA-Z0-9_-]+/);
+    if (match) registeredProps.add(match[0].toLowerCase());
+  }
+  for (const decl of node.declarations ?? []) {
+    if (decl.prop.startsWith('--')) {
+      const existing = varMap.get(decl.prop) ?? [];
+      existing.push(decl.valueTokens);
+      varMap.set(decl.prop, existing);
+    }
+  }
+  for (const child of node.rules ?? []) {
+    collectCssCustomProperties(child, varMap, registeredProps);
+  }
+  return { varMap, registeredProps };
+}
+
+function expandVarTokens(tokens, varMap, depth = 0, visited = new Set()) {
+  if (depth > 8) return { tokens, hasMultiLayer: false, cyclic: true };
+  const out = [];
+  let hasMultiLayer = false;
+  let cyclic = false;
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.type === 'word' && tok.value.toLowerCase() === 'var' && tokens[i + 1]?.type === '(') {
+      let d = 1;
+      let j = i + 2;
+      const args = [];
+      while (j < tokens.length && d > 0) {
+        if (tokens[j].type === '(') d += 1;
+        else if (tokens[j].type === ')') {
+          d -= 1;
+          if (d === 0) break;
+        }
+        args.push(tokens[j]);
+        j += 1;
+      }
+      const firstComma = args.findIndex((t) => t.type === ',');
+      const nameTok = (firstComma >= 0 ? args.slice(0, firstComma) : args).find(
+        (t) => t.type === 'word' && t.value.startsWith('--'),
+      );
+      const fallback = firstComma >= 0 ? args.slice(firstComma + 1) : [];
+      const varName = nameTok ? nameTok.value.toLowerCase() : null;
+      const defs = varName ? varMap?.get(varName) : undefined;
+      if (varName && defs && defs.length > 0) {
+        if (visited.has(varName)) {
+          cyclic = true;
+        } else {
+          const nextVisited = new Set(visited);
+          nextVisited.add(varName);
+          for (const defTokens of defs) {
+            const inner = expandVarTokens(defTokens, varMap, depth + 1, nextVisited);
+            if (inner.hasMultiLayer || splitTopLevelCommas(inner.tokens).length > 1) {
+              hasMultiLayer = true;
+            }
+            if (inner.cyclic) cyclic = true;
+            out.push(...inner.tokens);
+          }
+        }
+      } else if (fallback.length > 0) {
+        const inner = expandVarTokens(fallback, varMap, depth + 1, visited);
+        if (inner.hasMultiLayer || splitTopLevelCommas(inner.tokens).length > 1) {
+          hasMultiLayer = true;
+        }
+        if (inner.cyclic) cyclic = true;
+        out.push(...inner.tokens);
+      } else {
+        out.push(...tokens.slice(i, j + 1));
+      }
+      i = j + 1;
+      continue;
+    }
+    out.push(tok);
+    i += 1;
+  }
+  return { tokens: out, hasMultiLayer, cyclic };
+}
+
+function classifyDisallowedPropIssue(prop, rawValueText, kind = 'transition') {
+  if (isForbiddenLayoutProp(prop)) {
+    if (kind === 'transition-property') {
+      return `forbidden transition-property '${prop}' (${rawValueText})`;
+    }
+    if (kind === 'keyframes') {
+      return `forbidden layout property '${prop}' in @keyframes`;
+    }
+    return `forbidden layout transition '${prop}' (${rawValueText})`;
+  }
+  if (kind === 'transition-property') {
+    return `forbidden non-composited transition-property '${prop}' (${rawValueText})`;
+  }
+  if (kind === 'keyframes') {
+    return `forbidden non-composited property '${prop}' in @keyframes`;
+  }
+  return `forbidden non-composited transition '${prop}' (${rawValueText})`;
+}
+
+export function analyzeTransitionLayers(valueTokens, rawValueText, cssContext = null) {
   const issues = [];
-  const layers = splitTopLevelCommas(valueTokens);
-  for (const layer of layers) {
-    if (layer.length === 0) continue;
-    const items = parseTransitionLayerItems(layer);
+  const varMap = cssContext?.varMap ?? null;
+  const registeredProps = cssContext?.registeredProps ?? null;
+
+  const rawLayers = splitTopLevelCommas(valueTokens);
+  for (const rawLayer of rawLayers) {
+    if (rawLayer.length === 0) continue;
+
+    // Check if any var(--*) inside this layer expands to a multi-value list or disallowed property
+    if (varMap) {
+      const expanded = expandVarTokens(rawLayer, varMap);
+      if (expanded.hasMultiLayer) {
+        issues.push(
+          `transition uses multi-value CSS variable expansion (${rawValueText})`,
+        );
+      }
+      const expandedLayers = splitTopLevelCommas(expanded.tokens);
+      if (expandedLayers.length > 1) {
+        issues.push(
+          `transition uses multi-value CSS variable expansion (${rawValueText})`,
+        );
+      }
+      for (const expLayer of expandedLayers) {
+        const expItems = parseTransitionLayerItems(expLayer);
+        for (const it of expItems) {
+          if (isTransitionPropWord(it) && !isAllowedTransitionProp(it.value)) {
+            issues.push(classifyDisallowedPropIssue(it.value, rawValueText, 'transition'));
+          }
+        }
+      }
+    }
+
+    const items = parseTransitionLayerItems(rawLayer);
     if (items.length === 0) continue;
     if (
       items.length === 1 &&
@@ -450,6 +634,35 @@ export function analyzeTransitionLayers(valueTokens, rawValueText) {
     const propItems = items.filter(isTransitionPropWord);
     const firstPropIdx = items.findIndex(isTransitionPropWord);
     const hasVar = items.some(isVarTokenItem);
+
+    for (const it of items) {
+      if (it.kind === 'word' && it.value.startsWith('--')) {
+        if (registeredProps?.has(it.value)) {
+          issues.push(
+            `forbidden transition on registered @property variable '${it.value}' (${rawValueText})`,
+          );
+        } else {
+          issues.push(
+            `forbidden transition on CSS custom property '${it.value}' (${rawValueText})`,
+          );
+        }
+      } else if (it.kind === 'fn' && it.name === 'var') {
+        const info = extractVarNameFromFn(it);
+        if (info?.name && registeredProps?.has(info.name)) {
+          issues.push(
+            `transition references registered @property variable '${info.name}' (${rawValueText})`,
+          );
+        }
+        if (info?.fallbackTokens?.length) {
+          const fbItems = parseTransitionLayerItems(info.fallbackTokens);
+          for (const fb of fbItems) {
+            if (isTransitionPropWord(fb) && !isAllowedTransitionProp(fb.value)) {
+              issues.push(classifyDisallowedPropIssue(fb.value, rawValueText, 'transition'));
+            }
+          }
+        }
+      }
+    }
 
     if (propItems.length === 0) {
       if (hasVar) {
@@ -471,263 +684,437 @@ export function analyzeTransitionLayers(valueTokens, rawValueText) {
     for (const propItem of propItems) {
       const prop = propItem.value;
       if (prop === 'none') continue;
-      if (isForbiddenLayoutProp(prop)) {
-        issues.push(`forbidden layout transition '${prop}' (${rawValueText})`);
+      if (!isAllowedTransitionProp(prop)) {
+        issues.push(classifyDisallowedPropIssue(prop, rawValueText, 'transition'));
       }
     }
   }
-  return issues;
+  return Array.from(new Set(issues));
 }
 
-export function analyzeTransitionValueString(rawStr) {
+export function analyzeTransitionValueString(rawStr, cssContext = null) {
   const tokens = tokenizeCss(rawStr);
-  return analyzeTransitionLayers(tokens, rawStr.trim());
+  return analyzeTransitionLayers(tokens, rawStr.trim(), cssContext);
 }
 
-function collectExpressionStringLiterals(expr) {
-  const literals = [];
-  let i = 0;
-  const len = expr.length;
-  while (i < len) {
-    const ch = expr[i];
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      i += 1;
-      let val = '';
-      while (i < len) {
-        const c = expr[i];
-        if (c === '\\' && i + 1 < len) {
-          val += expr[i + 1];
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (c === quote) break;
-        val += c;
-      }
-      literals.push(val);
-      continue;
-    }
-    if (ch === '`') {
-      i += 1;
-      let val = '';
-      while (i < len) {
-        const c = expr[i];
-        if (c === '\\' && i + 1 < len) {
-          val += expr[i + 1];
-          i += 2;
-          continue;
-        }
-        if (c === '$' && expr[i + 1] === '{') {
-          i += 2;
-          let depth = 1;
-          while (i < len && depth > 0) {
-            if (expr[i] === '{') depth += 1;
-            else if (expr[i] === '}') depth -= 1;
-            i += 1;
-          }
-          val += '0ms';
-          continue;
-        }
-        i += 1;
-        if (c === '`') break;
-        val += c;
-      }
-      literals.push(val);
-      continue;
-    }
-    i += 1;
-  }
-  return literals;
+function normalizeCssPropKey(rawKey) {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('--')) return trimmed.toLowerCase();
+  return trimmed
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase();
 }
 
-function lintInlineTransitions(stripped, relPath, violations) {
-  let i = 0;
-  let line = 1;
-  const len = stripped.length;
-  const durationChecks = [];
-
-  const skipQuoted = (quote) => {
-    i += 1;
-    while (i < len) {
-      const c = stripped[i];
-      if (c === '\n') line += 1;
-      if (c === '\\' && i + 1 < len) {
-        if (stripped[i + 1] === '\n') line += 1;
-        i += 2;
-        continue;
-      }
-      if (quote === '`' && c === '$' && stripped[i + 1] === '{') {
-        i += 2;
-        let depth = 1;
-        while (i < len && depth > 0) {
-          const inner = stripped[i];
-          if (inner === '\n') line += 1;
-          if (inner === "'" || inner === '"' || inner === '`') {
-            skipQuoted(inner);
-            continue;
-          }
-          if (inner === '{') depth += 1;
-          else if (inner === '}') depth -= 1;
-          i += 1;
-        }
-        continue;
-      }
-      i += 1;
-      if (c === quote) break;
-    }
-  };
-
-  while (i < len) {
-    const ch = stripped[i];
-    if (ch === '\n') {
-      line += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      skipQuoted(ch);
-      continue;
-    }
-    if (/[a-zA-Z_$]/.test(ch)) {
-      const prevCh = i > 0 ? stripped[i - 1] : '';
-      const start = i;
-      const startLine = line;
-      while (i < len && /[a-zA-Z0-9_$]/.test(stripped[i])) {
-        i += 1;
-      }
-      const word = stripped.slice(start, i);
-      if (
-        word !== 'transition' &&
-        word !== 'transitionProperty' &&
-        word !== 'transitionDuration'
-      ) {
-        continue;
-      }
-
-      const isStyleDotProp =
-        prevCh === '.' && /\bstyle\.$/.test(stripped.slice(Math.max(0, start - 16), start));
-      if (prevCh === '.' && !isStyleDotProp) {
-        continue;
-      }
-
-      let j = i;
-      let jLine = line;
-      while (j < len && /\s/.test(stripped[j])) {
-        if (stripped[j] === '\n') jLine += 1;
-        j += 1;
-      }
-      const op = stripped[j];
-      const isObjectProp = !isStyleDotProp && op === ':' && stripped[j + 1] !== ':';
-      const isStyleAssign =
-        isStyleDotProp && op === '=' && stripped[j + 1] !== '=' && stripped[j + 1] !== '>';
-      if (!isObjectProp && !isStyleAssign) {
-        continue;
-      }
-
-      j += 1;
-      const exprStart = j;
-      let parenDepth = 0;
-      let bracketDepth = 0;
-      let braceDepth = 0;
-      while (j < len) {
-        const cur = stripped[j];
-        if (cur === '\n') jLine += 1;
-        if (cur === "'" || cur === '"' || cur === '`') {
-          const q = cur;
-          j += 1;
-          while (j < len) {
-            if (stripped[j] === '\n') jLine += 1;
-            if (stripped[j] === '\\' && j + 1 < len) {
-              if (stripped[j + 1] === '\n') jLine += 1;
-              j += 2;
-              continue;
-            }
-            if (q === '`' && stripped[j] === '$' && stripped[j + 1] === '{') {
-              j += 2;
-              let tDepth = 1;
-              while (j < len && tDepth > 0) {
-                if (stripped[j] === '\n') jLine += 1;
-                if (stripped[j] === '{') tDepth += 1;
-                else if (stripped[j] === '}') tDepth -= 1;
-                j += 1;
-              }
-              continue;
-            }
-            j += 1;
-            if (stripped[j - 1] === q) break;
-          }
-          continue;
-        }
-        if (cur === '(') parenDepth += 1;
-        else if (cur === ')' && parenDepth > 0) parenDepth -= 1;
-        else if (cur === '[') bracketDepth += 1;
-        else if (cur === ']' && bracketDepth > 0) bracketDepth -= 1;
-        else if (cur === '{') braceDepth += 1;
-        else if (cur === '}') {
-          if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) break;
-          if (braceDepth > 0) braceDepth -= 1;
-        } else if ((cur === ',' || cur === ';') && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-          break;
-        }
-        j += 1;
-      }
-      const expr = stripped.slice(exprStart, j);
-      const literals = collectExpressionStringLiterals(expr);
-
-      if (word === 'transitionDuration') {
-        durationChecks.push({ start, end: j, startLine, expr: expr.trim(), isStyleAssign });
-      } else if (literals.length === 0) {
-        const trimmedExpr = expr.trim();
-        if (isStyleAssign || (trimmedExpr && !/^(?:undefined|null|false)$/i.test(trimmedExpr))) {
-          violations.push(
-            `${relPath}:${startLine}: dynamic inline ${word} assignment (${trimmedExpr})`,
-          );
-        }
-      } else {
-        for (const lit of literals) {
-          if (word === 'transitionProperty') {
-            for (const p of lit.split(',').map((s) => s.trim().toLowerCase())) {
-              if (p.includes('var(') || p.startsWith('--')) {
-                violations.push(
-                  `${relPath}:${startLine}: forbidden dynamic var(--*) in inline transitionProperty (${lit})`,
-                );
-              } else if (isForbiddenLayoutProp(p)) {
-                violations.push(
-                  `${relPath}:${startLine}: forbidden inline transitionProperty (${p})`,
-                );
-              }
-            }
-          } else {
-            for (const issue of analyzeTransitionValueString(lit)) {
-              violations.push(`${relPath}:${startLine}: inline ${issue}`);
-            }
-          }
-        }
-      }
-      i = j;
-      line = jLine;
-      continue;
-    }
-    i += 1;
+function getPropertyNameText(propNode) {
+  if (!propNode) return null;
+  if (ts.isIdentifier(propNode) || ts.isStringLiteral(propNode) || ts.isNoSubstitutionTemplateLiteral(propNode)) {
+    return propNode.text;
   }
+  if (ts.isComputedPropertyName(propNode)) {
+    const expr = propNode.expression;
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+      return expr.text;
+    }
+  }
+  return null;
+}
 
-  for (const dc of durationChecks) {
-    const windowStart = Math.max(0, dc.start - 240);
-    const windowEnd = Math.min(stripped.length, dc.end + 240);
-    const nearby = stripped.slice(windowStart, windowEnd);
-    const hasExplicitProp = dc.isStyleAssign
-      ? /\bstyle\.transitionProperty\s*=/.test(nearby)
-      : /\btransitionProperty\s*:/.test(nearby);
-    if (!hasExplicitProp) {
+function unwrapTsExpression(expr) {
+  let cur = expr;
+  while (cur) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur)
+    ) {
+      cur = cur.expression;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function extractTsStringValues(expr, constMap, visited = new Set()) {
+  const node = unwrapTsExpression(expr);
+  if (!node) return { strings: [], hasDynamicNonNull: false };
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return { strings: [node.text], hasDynamicNonNull: false };
+  }
+  if (ts.isTemplateExpression(node)) {
+    let text = node.head.text;
+    for (const span of node.templateSpans) {
+      const inner = extractTsStringValues(span.expression, constMap, visited);
+      text += inner.strings.length === 1 ? inner.strings[0] : '0ms';
+      text += span.literal.text;
+    }
+    return { strings: [text], hasDynamicNonNull: false };
+  }
+  if (ts.isConditionalExpression(node)) {
+    const a = extractTsStringValues(node.whenTrue, constMap, visited);
+    const b = extractTsStringValues(node.whenFalse, constMap, visited);
+    return {
+      strings: [...a.strings, ...b.strings],
+      hasDynamicNonNull: a.hasDynamicNonNull || b.hasDynamicNonNull,
+    };
+  }
+  if (ts.isBinaryExpression(node)) {
+    if (node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = extractTsStringValues(node.left, constMap, visited);
+      const right = extractTsStringValues(node.right, constMap, visited);
+      if (left.strings.length > 0 && right.strings.length > 0) {
+        const combined = [];
+        for (const l of left.strings) {
+          for (const r of right.strings) combined.push(l + r);
+        }
+        return { strings: combined, hasDynamicNonNull: false };
+      }
+      return {
+        strings: [...left.strings, ...right.strings],
+        hasDynamicNonNull: left.hasDynamicNonNull || right.hasDynamicNonNull || left.strings.length === 0 || right.strings.length === 0,
+      };
+    }
+    const left = extractTsStringValues(node.left, constMap, visited);
+    const right = extractTsStringValues(node.right, constMap, visited);
+    return {
+      strings: [...left.strings, ...right.strings],
+      hasDynamicNonNull: left.hasDynamicNonNull || right.hasDynamicNonNull,
+    };
+  }
+  if (ts.isIdentifier(node)) {
+    const name = node.text;
+    if (name === 'undefined') return { strings: [], hasDynamicNonNull: false };
+    if (constMap.has(name) && !visited.has(name)) {
+      const nextVisited = new Set(visited);
+      nextVisited.add(name);
+      return extractTsStringValues(constMap.get(name), constMap, nextVisited);
+    }
+    return { strings: [], hasDynamicNonNull: true };
+  }
+  if (
+    node.kind === ts.SyntaxKind.NullKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword
+  ) {
+    return { strings: [], hasDynamicNonNull: false };
+  }
+  return { strings: [], hasDynamicNonNull: true };
+}
+
+function checkTransitionPropertyList(lit, relPath, startLine, violations) {
+  for (const rawPart of lit.split(',')) {
+    const p = rawPart.trim().toLowerCase();
+    if (!p) continue;
+    if (p.includes('var(') || p.startsWith('--')) {
       violations.push(
-        `${relPath}:${dc.startLine}: standalone inline transitionDuration without explicit transitionProperty defaults to 'all' (${dc.expr})`,
+        `${relPath}:${startLine}: forbidden dynamic var(--*) in inline transitionProperty (${lit})`,
+      );
+    } else if (!isAllowedTransitionProp(p)) {
+      violations.push(
+        `${relPath}:${startLine}: forbidden inline transitionProperty (${p})`,
       );
     }
   }
 }
 
-function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
+function checkWaapiKeyframesArg(argExpr, relPath, callLine, constMap, violations, visited = new Set()) {
+  const node = unwrapTsExpression(argExpr);
+  if (!node) return;
+  if (ts.isIdentifier(node) && constMap.has(node.text) && !visited.has(node.text)) {
+    const nextVisited = new Set(visited);
+    nextVisited.add(node.text);
+    checkWaapiKeyframesArg(constMap.get(node.text), relPath, callLine, constMap, violations, nextVisited);
+    return;
+  }
+  const inspectFrameObj = (objLit) => {
+    for (const prop of objLit.properties) {
+      if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
+      const rawKey = getPropertyNameText(prop.name);
+      if (!rawKey) continue;
+      const norm = normalizeCssPropKey(rawKey);
+      if (!norm || WAAPI_METADATA_KEYS.has(norm)) continue;
+      if (!isAllowedKeyframeProp(norm)) {
+        violations.push(
+          `${relPath}:${callLine}: forbidden non-composited WAAPI keyframe property '${norm}'`,
+        );
+      }
+    }
+  };
+  if (ts.isArrayLiteralExpression(node)) {
+    for (const elem of node.elements) {
+      const unwrapped = unwrapTsExpression(elem);
+      if (unwrapped && ts.isObjectLiteralExpression(unwrapped)) {
+        inspectFrameObj(unwrapped);
+      }
+    }
+  } else if (ts.isObjectLiteralExpression(node)) {
+    inspectFrameObj(node);
+  }
+}
+
+function isStyleAccessExpr(expr) {
+  const node = unwrapTsExpression(expr);
+  if (!node) return false;
+  if (ts.isPropertyAccessExpression(node) && node.name.text === 'style') return true;
+  if (ts.isElementAccessExpression(node)) {
+    const arg = unwrapTsExpression(node.argumentExpression);
+    if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) && arg.text === 'style') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getStyleMemberAccess(expr) {
+  const node = unwrapTsExpression(expr);
+  if (!node) return null;
+  if (ts.isPropertyAccessExpression(node) && isStyleAccessExpr(node.expression)) {
+    return node.name.text;
+  }
+  if (ts.isElementAccessExpression(node) && isStyleAccessExpr(node.expression)) {
+    const arg = unwrapTsExpression(node.argumentExpression);
+    if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+      return arg.text;
+    }
+  }
+  return null;
+}
+
+function lintTypeScriptAst(content, relPath, violations) {
+  const ext = path.extname(relPath);
+  const scriptKind =
+    ext === '.tsx' ? ts.ScriptKind.TSX : ext === '.js' ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+  const sourceFile = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, scriptKind);
+  const constMap = new Map();
+  const styleAssignDurationChecks = [];
+  const styleTransitionPropPositions = [];
+
+  const getLine = (node) =>
+    sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+
+  const collectConsts = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      constMap.set(node.name.text, node.initializer);
+    }
+    ts.forEachChild(node, collectConsts);
+  };
+  collectConsts(sourceFile);
+
+  const visit = (node) => {
+    // 1. Object literals (JSX style={{ ... }}, React CSSProperties, quoted keys)
+    if (ts.isObjectLiteralExpression(node)) {
+      let hasTransitionPropertySibling = false;
+      const pendingDurations = [];
+      let hasExplicitTransition = false;
+      const quotedLayoutKeys = [];
+
+      for (const prop of node.properties) {
+        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
+        const rawKey = getPropertyNameText(prop.name);
+        if (!rawKey) continue;
+        const norm = normalizeCssPropKey(rawKey);
+        if (norm === 'transition-property') {
+          hasTransitionPropertySibling = true;
+        } else if (norm === 'transition') {
+          hasExplicitTransition = true;
+        }
+        if (
+          ts.isStringLiteral(prop.name) &&
+          isForbiddenLayoutProp(norm) &&
+          norm !== 'all'
+        ) {
+          quotedLayoutKeys.push({ rawKey, norm, line: getLine(prop) });
+        }
+      }
+
+      for (const prop of node.properties) {
+        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
+        const rawKey = getPropertyNameText(prop.name);
+        if (!rawKey) continue;
+        const norm = normalizeCssPropKey(rawKey);
+        if (norm !== 'transition' && norm !== 'transition-property' && norm !== 'transition-duration') {
+          continue;
+        }
+        const propLine = getLine(prop);
+        const initExpr = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+        const { strings, hasDynamicNonNull } = extractTsStringValues(initExpr, constMap);
+
+        if (norm === 'transition-duration') {
+          pendingDurations.push({ line: propLine, expr: initExpr.getText(sourceFile) });
+          continue;
+        }
+
+        if (strings.length === 0) {
+          if (hasDynamicNonNull) {
+            violations.push(
+              `${relPath}:${propLine}: dynamic inline ${rawKey} assignment (${initExpr.getText(sourceFile)})`,
+            );
+          }
+          continue;
+        }
+
+        for (const lit of strings) {
+          if (norm === 'transition-property') {
+            checkTransitionPropertyList(lit, relPath, propLine, violations);
+          } else {
+            for (const issue of analyzeTransitionValueString(lit)) {
+              violations.push(`${relPath}:${propLine}: inline ${issue}`);
+            }
+          }
+        }
+      }
+
+      if (!hasTransitionPropertySibling) {
+        for (const dc of pendingDurations) {
+          violations.push(
+            `${relPath}:${dc.line}: standalone inline transitionDuration without explicit transitionProperty defaults to 'all' (${dc.expr})`,
+          );
+        }
+      }
+
+      // If quoted layout style key (e.g. 'width') appears inside a JSX style object alongside transition/animation
+      if (quotedLayoutKeys.length > 0 && (hasExplicitTransition || hasTransitionPropertySibling || pendingDurations.length > 0)) {
+        for (const qk of quotedLayoutKeys) {
+          violations.push(
+            `${relPath}:${qk.line}: quoted layout style key '${qk.rawKey}' combined with transition`,
+          );
+        }
+      }
+    }
+
+    // 2. DOM `el.style.transition = ...` / `el.style['transition'] = ...`
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const styleMember = getStyleMemberAccess(node.left);
+      if (styleMember) {
+        const norm = normalizeCssPropKey(styleMember);
+        const line = getLine(node);
+        if (norm === 'transition-property') {
+          styleTransitionPropPositions.push(node.getStart(sourceFile));
+          const { strings, hasDynamicNonNull } = extractTsStringValues(node.right, constMap);
+          if (strings.length === 0 && hasDynamicNonNull) {
+            violations.push(
+              `${relPath}:${line}: dynamic inline ${styleMember} assignment (${node.right.getText(sourceFile)})`,
+            );
+          } else {
+            for (const lit of strings) {
+              checkTransitionPropertyList(lit, relPath, line, violations);
+            }
+          }
+        } else if (norm === 'transition') {
+          const { strings, hasDynamicNonNull } = extractTsStringValues(node.right, constMap);
+          if (strings.length === 0 && hasDynamicNonNull) {
+            violations.push(
+              `${relPath}:${line}: dynamic inline ${styleMember} assignment (${node.right.getText(sourceFile)})`,
+            );
+          } else {
+            for (const lit of strings) {
+              for (const issue of analyzeTransitionValueString(lit)) {
+                violations.push(`${relPath}:${line}: inline ${issue}`);
+              }
+            }
+          }
+        } else if (norm === 'transition-duration') {
+          styleAssignDurationChecks.push({
+            pos: node.getStart(sourceFile),
+            line,
+            expr: node.right.getText(sourceFile),
+          });
+        }
+      }
+    }
+
+    // 3. `el.style.setProperty(prop, value)` & WAAPI `el.animate(keyframes, ...)`
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapTsExpression(node.expression);
+      if (callee && ts.isPropertyAccessExpression(callee)) {
+        if (callee.name.text === 'setProperty' && isStyleAccessExpr(callee.expression)) {
+          const line = getLine(node);
+          const propArg = node.arguments[0];
+          const valArg = node.arguments[1];
+          const propExtracted = extractTsStringValues(propArg, constMap);
+          if (propExtracted.strings.length === 0) {
+            violations.push(
+              `${relPath}:${line}: dynamic style.setProperty(${propArg?.getText(sourceFile) ?? ''})`,
+            );
+          } else {
+            for (const rawProp of propExtracted.strings) {
+              const norm = normalizeCssPropKey(rawProp);
+              if (norm === 'transition-property') {
+                styleTransitionPropPositions.push(node.getStart(sourceFile));
+                const valExt = extractTsStringValues(valArg, constMap);
+                if (valExt.strings.length === 0 && valExt.hasDynamicNonNull) {
+                  violations.push(`${relPath}:${line}: dynamic style.setProperty('transition-property', ...)`);
+                } else {
+                  for (const lit of valExt.strings) {
+                    checkTransitionPropertyList(lit, relPath, line, violations);
+                  }
+                }
+              } else if (norm === 'transition') {
+                const valExt = extractTsStringValues(valArg, constMap);
+                if (valExt.strings.length === 0 && valExt.hasDynamicNonNull) {
+                  violations.push(`${relPath}:${line}: dynamic style.setProperty('transition', ...)`);
+                } else {
+                  for (const lit of valExt.strings) {
+                    for (const issue of analyzeTransitionValueString(lit)) {
+                      violations.push(`${relPath}:${line}: inline ${issue}`);
+                    }
+                  }
+                }
+              } else if (norm === 'transition-duration') {
+                styleAssignDurationChecks.push({
+                  pos: node.getStart(sourceFile),
+                  line,
+                  expr: valArg?.getText(sourceFile) ?? '',
+                });
+              } else if (norm.startsWith('--')) {
+                violations.push(
+                  `${relPath}:${line}: forbidden style.setProperty('${norm}') custom property write (causes style recalc)`,
+                );
+              } else if (!isAllowedTransitionProp(norm)) {
+                violations.push(
+                  `${relPath}:${line}: forbidden non-composited style.setProperty('${norm}')`,
+                );
+              }
+            }
+          }
+        } else if (callee.name.text === 'animate' && node.arguments.length >= 1) {
+          checkWaapiKeyframesArg(node.arguments[0], relPath, getLine(node), constMap, violations);
+        }
+      }
+    }
+
+    // 4. `new KeyframeEffect(target, keyframes, options)`
+    if (
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'KeyframeEffect' &&
+      node.arguments &&
+      node.arguments.length >= 2
+    ) {
+      checkWaapiKeyframesArg(node.arguments[1], relPath, getLine(node), constMap, violations);
+    }
+
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+
+  for (const dc of styleAssignDurationChecks) {
+    const hasNearbyProp = styleTransitionPropPositions.some((p) => Math.abs(p - dc.pos) <= 240);
+    if (!hasNearbyProp) {
+      violations.push(
+        `${relPath}:${dc.line}: standalone inline transitionDuration without explicit transitionProperty defaults to 'all' (${dc.expr})`,
+      );
+    }
+  }
+}
+
+function checkCssAstNode(node, relPath, violations, insideKeyframes = false, cssContext = null) {
   const inKf =
     insideKeyframes ||
     (node.type === 'at-rule' && /keyframes$/i.test(node.name));
@@ -735,18 +1122,30 @@ function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
   const hasExplicitTransitionProperty = declarations.some(
     (d) => d.prop === 'transition-property',
   );
+  const selectorText = node.type === 'rule' ? node.selector : '';
+  const isDetailsContentRule = /::details-content\b/i.test(selectorText);
 
   for (const decl of declarations) {
     if (inKf) {
-      if (decl.prop !== 'all' && isForbiddenLayoutProp(decl.prop)) {
+      if (decl.prop.startsWith('--')) {
+        const isRegistered = cssContext?.registeredProps?.has(decl.prop);
         violations.push(
-          `${relPath}:${decl.line}: forbidden layout property '${decl.prop}' in @keyframes`,
+          isRegistered
+            ? `${relPath}:${decl.line}: forbidden animated @property variable '${decl.prop}' in @keyframes`
+            : `${relPath}:${decl.line}: forbidden animated custom property '${decl.prop}' in @keyframes`,
+        );
+      } else if (!isAllowedKeyframeProp(decl.prop)) {
+        violations.push(
+          `${relPath}:${decl.line}: ${classifyDisallowedPropIssue(decl.prop, decl.value, 'keyframes')}`,
         );
       }
     }
 
     if (decl.prop === 'transition') {
-      for (const issue of analyzeTransitionLayers(decl.valueTokens, decl.value)) {
+      const transitionTokens = isDetailsContentRule
+        ? decl.valueTokens
+        : decl.valueTokens;
+      for (const issue of analyzeTransitionLayers(transitionTokens, decl.value, cssContext)) {
         violations.push(`${relPath}:${decl.line}: ${issue}`);
       }
     } else if (decl.prop === 'transition-property') {
@@ -758,9 +1157,9 @@ function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
             violations.push(
               `${relPath}:${decl.line}: forbidden dynamic var(--*) in transition-property (${decl.value})`,
             );
-          } else if (li.kind === 'word' && isForbiddenLayoutProp(li.value)) {
+          } else if (li.kind === 'word' && !isAllowedTransitionProp(li.value)) {
             violations.push(
-              `${relPath}:${decl.line}: forbidden transition-property '${li.value}' (${decl.value})`,
+              `${relPath}:${decl.line}: ${classifyDisallowedPropIssue(li.value, decl.value, 'transition-property')}`,
             );
           }
         }
@@ -785,11 +1184,11 @@ function checkCssAstNode(node, relPath, violations, insideKeyframes = false) {
   }
 
   for (const child of node.rules ?? []) {
-    checkCssAstNode(child, relPath, violations, inKf);
+    checkCssAstNode(child, relPath, violations, inKf, cssContext);
   }
 }
 
-export function lintUiFeelContent({ relPath, content }) {
+export function lintUiFeelContent({ relPath, content, sharedCssContext = null }) {
   const normalizedRel = relPath.split(path.sep).join('/');
   const ext = path.extname(normalizedRel);
   const stripped = stripCommentsPreserveLines(content, ext);
@@ -798,9 +1197,21 @@ export function lintUiFeelContent({ relPath, content }) {
 
   if (ext === '.css') {
     const ast = parseCssAst(stripped);
-    checkCssAstNode(ast, normalizedRel, violations, false);
+    const localCtx = collectCssCustomProperties(ast);
+    const mergedVarMap = new Map(sharedCssContext?.varMap ?? []);
+    for (const [k, v] of localCtx.varMap.entries()) {
+      mergedVarMap.set(k, v);
+    }
+    const mergedRegistered = new Set([
+      ...(sharedCssContext?.registeredProps ?? []),
+      ...localCtx.registeredProps,
+    ]);
+    checkCssAstNode(ast, normalizedRel, violations, false, {
+      varMap: mergedVarMap,
+      registeredProps: mergedRegistered,
+    });
   } else {
-    lintInlineTransitions(stripped, normalizedRel, violations);
+    lintTypeScriptAst(content, normalizedRel, violations);
   }
 
   lines.forEach((line, idx) => {
@@ -903,10 +1314,29 @@ function walkFiles(dir) {
 
 export function runCheckUiFeel(srcRoot = SRC_ROOT) {
   const allViolations = [];
-  for (const absPath of walkFiles(srcRoot)) {
+  const files = walkFiles(srcRoot);
+  const sharedVarMap = new Map();
+  const sharedRegisteredProps = new Set();
+
+  for (const absPath of files) {
+    if (path.extname(absPath) !== '.css') continue;
+    const rawContent = fs.readFileSync(absPath, 'utf8');
+    const stripped = stripCommentsPreserveLines(rawContent, '.css');
+    const ast = parseCssAst(stripped);
+    collectCssCustomProperties(ast, sharedVarMap, sharedRegisteredProps);
+  }
+
+  const sharedCssContext = {
+    varMap: sharedVarMap,
+    registeredProps: sharedRegisteredProps,
+  };
+
+  for (const absPath of files) {
     const relPath = path.relative(srcRoot, absPath).split(path.sep).join('/');
     const rawContent = fs.readFileSync(absPath, 'utf8');
-    allViolations.push(...lintUiFeelContent({ relPath, content: rawContent }));
+    allViolations.push(
+      ...lintUiFeelContent({ relPath, content: rawContent, sharedCssContext }),
+    );
   }
   return allViolations;
 }
@@ -916,7 +1346,9 @@ const isCliEntry =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isCliEntry) {
-  const violations = runCheckUiFeel();
+  const targetArg = process.argv[2];
+  const targetRoot = targetArg ? path.resolve(targetArg) : SRC_ROOT;
+  const violations = runCheckUiFeel(targetRoot);
   if (violations.length > 0) {
     console.error(`\n[check:ui-feel] Failed with ${violations.length} violation(s):`);
     for (const v of violations) {

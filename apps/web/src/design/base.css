@@ -220,7 +220,6 @@ h3 {
   background: var(--surface-card);
   color: var(--fg);
   font-size: 12px;
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .dk-input:hover:not(:focus):not(:disabled),
 .dk-textarea:hover:not(:focus):not(:disabled) {
@@ -392,7 +391,6 @@ textarea.dk-input,
   background: var(--surface-card);
   color: var(--fg);
   font-size: 12.5px;
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .text-input:hover:not(:focus):not(:disabled) {
   border-color: var(--border-control-hover);
@@ -526,7 +524,6 @@ textarea.dk-input,
   border-radius: 999px;
   background: color-mix(in srgb, var(--dim) 45%, transparent);
   flex: none;
-  transition: background-color var(--dur-out) var(--ease);
 }
 .dk-switch-track::after {
   content: '';
@@ -557,9 +554,8 @@ details.worked-block::details-content {
   opacity: 0;
   transform: translateY(-4px);
   transition:
-    opacity 240ms var(--ease),
-    transform 240ms var(--ease),
-    content-visibility 240ms allow-discrete;
+    opacity 200ms var(--ease),
+    transform 200ms var(--ease);
 }
 details.worked-block[open]::details-content {
   opacity: 1;
@@ -589,10 +585,7 @@ details.worked-block[open]::details-content {
   .pill,
   .seg-btn,
   .icon-btn,
-  .hit-24,
-  .dk-input,
-  .dk-textarea,
-  .text-input {
+  .hit-24 {
     transition: none;
   }
   .btn-cta-final:active:not(:disabled),

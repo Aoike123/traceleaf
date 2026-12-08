@@ -3,7 +3,7 @@
  * Coordinates viewport camera, group frames, lineage edges, specimen cards,
  * annotation pins, and Canvas HUD popovers/context menus.
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
@@ -19,11 +19,11 @@ import type {
   VideoStudioPort,
 } from '../../../contracts/video-studio.ts';
 import { CanvasAnnotations } from './CanvasAnnotations.tsx';
-import { CanvasEdges } from './CanvasEdges.tsx';
+import { CanvasEdges, type LiveEdgeSyncFn, type LiveNodePreviewOffset } from './CanvasEdges.tsx';
 import { CanvasHudAndPopovers } from './CanvasHudAndPopovers.tsx';
 import { CanvasNodeCard } from './CanvasNodeCard.tsx';
 import { GroupFrame } from './GroupFrame.tsx';
-import { useCanvasGestures } from './useCanvasGestures.ts';
+import { useCanvasGestures, type MarqueeDomRefs } from './useCanvasGestures.ts';
 
 export interface InfiniteCanvasProps {
   doc: VideoCanvasDocument;
@@ -89,6 +89,19 @@ export function InfiniteCanvas({
   onRedo,
 }: InfiniteCanvasProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const camRef = useRef<HTMLDivElement | null>(null);
+  const marqueeRefs = useRef<MarqueeDomRefs>({
+    container: null,
+    fill: null,
+    top: null,
+    bottom: null,
+    left: null,
+    right: null,
+  });
+  const liveEdgeSyncRef = useRef<LiveEdgeSyncFn | null>(null);
+  const handleLiveNodeOffsets = useCallback((offsets: ReadonlyMap<string, LiveNodePreviewOffset>) => {
+    liveEdgeSyncRef.current?.(offsets);
+  }, []);
   const [gridMode, setGridMode] = useState<'full' | 'fade' | 'off'>('full');
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
@@ -205,6 +218,8 @@ export function InfiniteCanvas({
 
   const gestures = useCanvasGestures({
     stageRef,
+    camRef,
+    marqueeRefs,
     doc,
     selectedNodeIds,
     onSelectNodes,
@@ -212,6 +227,7 @@ export function InfiniteCanvas({
     onViewportChange,
     onMoveNodes,
     onResizeNode,
+    onLiveNodeOffsets: handleLiveNodeOffsets,
     onDropAsset,
     onDeleteSelected,
     onAddEdge,
@@ -228,7 +244,7 @@ export function InfiniteCanvas({
 
   useEscapeLayer(
     3,
-    Boolean(gestures.activeGesture || gestures.marquee || gestures.draftLink),
+    Boolean(gestures.activeGesture || gestures.marqueeActive || gestures.draftLink),
     () => {
       gestures.cancelActiveGesture();
       return true;
@@ -266,15 +282,13 @@ export function InfiniteCanvas({
     ? doc.nodes.find((n) => n.id === pendingLinkFromId) ?? null
     : null;
 
+  const invZoom = 1 / Math.max(0.25, vp.k);
+
   return (
     <div
       ref={stageRef}
       tabIndex={-1}
       className={`vw-figstage${gridClass}${lodClass}${gestures.spaceDown || gestures.activeTool === 'pan' ? ' is-panning' : ''}${gestures.draftLink || pendingLinkFromId ? ' is-linking' : ''}${gestures.dropActive ? ' is-drop' : ''}`}
-      style={{
-        '--k': vp.k,
-        '--inv-zoom': 1 / Math.max(0.25, vp.k),
-      } as CSSProperties}
       onKeyDown={gestures.handleStageKeyDown}
       onKeyUp={gestures.handleStageKeyUp}
       onBlur={gestures.handleStageBlur}
@@ -308,7 +322,15 @@ export function InfiniteCanvas({
         </span>
       </div>
 
-      <div className="vw-cam" style={{ transform: `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.k})` }}>
+      <div
+        ref={camRef}
+        className="vw-cam"
+        style={{
+          transform: `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.k})`,
+          '--k': vp.k,
+          '--inv-zoom': invZoom,
+        } as CSSProperties}
+      >
         {doc.groups.map((grp) => (
           <GroupFrame
             key={grp.id}
@@ -324,6 +346,8 @@ export function InfiniteCanvas({
           edges={doc.edges.filter((e) => !collapsedGroupHiddenIds.has(e.from) && !collapsedGroupHiddenIds.has(e.to))}
           selectedEdgeId={selectedEdgeId}
           draftLink={gestures.draftLink}
+          invZoom={invZoom}
+          liveEdgeSyncRef={liveEdgeSyncRef}
           onSelectEdge={(edge, anchor) => {
             onSelectEdge(edge.id);
             setEdgeMenu({ edge, anchor });
@@ -388,7 +412,7 @@ export function InfiniteCanvas({
           );
         })}
 
-        {singleSelectedNode && !suppressActionBar && gestures.activeGesture !== 'move' && (
+        {singleSelectedNode && !suppressActionBar && gestures.activeGesture !== 'move' && gestures.activeGesture !== 'resize' && (
           <div
             className="vw-actbar"
             style={{ left: singleSelectedNode.x + singleSelectedNode.w / 2, top: singleSelectedNode.y - 26 }}
@@ -441,9 +465,45 @@ export function InfiniteCanvas({
         />
       </div>
 
-      {gestures.marquee && (
-        <div className="vw-marquee" style={{ left: gestures.marquee.x, top: gestures.marquee.y, width: gestures.marquee.w, height: gestures.marquee.h }} />
-      )}
+      <div
+        ref={(el) => {
+          marqueeRefs.current.container = el;
+        }}
+        className="vw-marquee"
+        aria-hidden="true"
+        hidden={!gestures.marqueeActive}
+      >
+        <div
+          ref={(el) => {
+            marqueeRefs.current.fill = el;
+          }}
+          className="vw-marquee-fill"
+        />
+        <div
+          ref={(el) => {
+            marqueeRefs.current.top = el;
+          }}
+          className="vw-marquee-edge is-top"
+        />
+        <div
+          ref={(el) => {
+            marqueeRefs.current.bottom = el;
+          }}
+          className="vw-marquee-edge is-bottom"
+        />
+        <div
+          ref={(el) => {
+            marqueeRefs.current.left = el;
+          }}
+          className="vw-marquee-edge is-left"
+        />
+        <div
+          ref={(el) => {
+            marqueeRefs.current.right = el;
+          }}
+          className="vw-marquee-edge is-right"
+        />
+      </div>
 
       {linkSourceNode && (
         <div className="vw-toast" role="status" aria-live="polite">

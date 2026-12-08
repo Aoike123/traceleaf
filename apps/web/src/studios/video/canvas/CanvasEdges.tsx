@@ -1,8 +1,15 @@
 /**
  * SVG Cubic Bezier Lineage Edges (`derive`, `reference`, `depend`) + Draft Edge + Note Pills.
  */
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, type CSSProperties, type MutableRefObject } from 'react';
 import type { CanvasEdge, CanvasNode, EdgeKind } from '../../../contracts/video-studio.ts';
+import {
+  applyNodePreviewOffset,
+  computeEdgePathPoints,
+  type LiveNodePreviewOffset,
+} from './useCanvasGestures.ts';
+
+export { applyNodePreviewOffset, computeEdgePathPoints, type LiveNodePreviewOffset };
 
 export interface DraftLinkLine {
   fromNodeId: string;
@@ -10,29 +17,17 @@ export interface DraftLinkLine {
   toY: number;
 }
 
+export type LiveEdgeSyncFn = (offsets: ReadonlyMap<string, LiveNodePreviewOffset>) => void;
+
 export interface CanvasEdgesProps {
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   selectedEdgeId: string | null;
   draftLink: DraftLinkLine | null;
+  nodePreviewOffsets?: ReadonlyMap<string, LiveNodePreviewOffset>;
+  invZoom?: number;
+  liveEdgeSyncRef?: MutableRefObject<LiveEdgeSyncFn | null>;
   onSelectEdge: (edge: CanvasEdge, clientPos: { x: number; y: number }) => void;
-}
-
-function edgePathPoints(from: CanvasNode, to: CanvasNode) {
-  const sx = from.x + from.w;
-  const sy = from.y + from.h / 2;
-  const tx = to.x;
-  const ty = to.y + to.h / 2;
-  const dx = Math.max(48, Math.abs(tx - sx) * 0.48);
-  const d = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
-  const midX = (sx + tx) / 2;
-  const rawMidY = (sy + ty) / 2;
-  const closeToPort = Math.abs(midX - sx) < 120 && Math.abs(rawMidY - sy) < 34;
-  return {
-    d,
-    midX,
-    midY: closeToPort ? rawMidY - 34 : rawMidY,
-  };
 }
 
 export const EDGE_KIND_LABELS: Record<EdgeKind, string> = {
@@ -46,9 +41,63 @@ export function CanvasEdges({
   edges,
   selectedEdgeId,
   draftLink,
+  nodePreviewOffsets,
+  invZoom,
+  liveEdgeSyncRef,
   onSelectEdge,
 }: CanvasEdgesProps) {
-  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const pathRefs = useRef<Map<string, SVGPathElement>>(new Map());
+  const hitRefs = useRef<Map<string, SVGPathElement>>(new Map());
+  const noteRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  const baseNodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const nodeMap = useMemo(() => {
+    if (!nodePreviewOffsets || nodePreviewOffsets.size === 0) return baseNodeMap;
+    const next = new Map<string, CanvasNode>();
+    for (const n of nodes) {
+      next.set(n.id, applyNodePreviewOffset(n, nodePreviewOffsets.get(n.id)));
+    }
+    return next;
+  }, [baseNodeMap, nodePreviewOffsets, nodes]);
+
+  useEffect(() => {
+    if (!liveEdgeSyncRef) return;
+    liveEdgeSyncRef.current = (offsets) => {
+      for (const edge of edges) {
+        const baseFrom = baseNodeMap.get(edge.from);
+        const baseTo = baseNodeMap.get(edge.to);
+        if (!baseFrom || !baseTo) continue;
+        const basePts = computeEdgePathPoints(baseFrom, baseTo);
+        const nextFrom = applyNodePreviewOffset(baseFrom, offsets.get(edge.from));
+        const nextTo = applyNodePreviewOffset(baseTo, offsets.get(edge.to));
+        const nextPts =
+          nextFrom === baseFrom && nextTo === baseTo
+            ? basePts
+            : computeEdgePathPoints(nextFrom, nextTo);
+
+        const pathEl = pathRefs.current.get(edge.id);
+        if (pathEl && pathEl.getAttribute('d') !== nextPts.d) {
+          pathEl.setAttribute('d', nextPts.d);
+        }
+        const hitEl = hitRefs.current.get(edge.id);
+        if (hitEl && hitEl.getAttribute('d') !== nextPts.d) {
+          hitEl.setAttribute('d', nextPts.d);
+        }
+        const noteEl = noteRefs.current.get(edge.id);
+        if (noteEl) {
+          const dMidX = nextPts.midX - basePts.midX;
+          const dMidY = nextPts.midY - basePts.midY;
+          noteEl.style.transform =
+            dMidX === 0 && dMidY === 0
+              ? ''
+              : `translate(-50%, -50%) translate3d(${dMidX}px, ${dMidY}px, 0)`;
+        }
+      }
+    };
+    return () => {
+      liveEdgeSyncRef.current = null;
+    };
+  }, [baseNodeMap, edges, liveEdgeSyncRef]);
 
   const draftPath = useMemo(() => {
     if (!draftLink) return null;
@@ -103,17 +152,25 @@ export function CanvasEdges({
           const from = nodeMap.get(edge.from);
           const to = nodeMap.get(edge.to);
           if (!from || !to) return null;
-          const { d } = edgePathPoints(from, to);
+          const { d } = computeEdgePathPoints(from, to);
           const selected = edge.id === selectedEdgeId;
           return (
             <g key={edge.id}>
               <path
+                ref={(el) => {
+                  if (el) pathRefs.current.set(edge.id, el);
+                  else pathRefs.current.delete(edge.id);
+                }}
                 d={d}
                 className={`vw-edge${selected ? ' is-sel' : ''}`}
                 data-kind={edge.kind}
                 markerEnd={`url(#vw-arrow-${edge.kind})`}
               />
               <path
+                ref={(el) => {
+                  if (el) hitRefs.current.set(edge.id, el);
+                  else hitRefs.current.delete(edge.id);
+                }}
                 d={d}
                 className="vw-edge-hit"
                 onClick={(e) => {
@@ -134,16 +191,25 @@ export function CanvasEdges({
         const from = nodeMap.get(edge.from);
         const to = nodeMap.get(edge.to);
         if (!from || !to) return null;
-        const { midX, midY } = edgePathPoints(from, to);
+        const { midX, midY } = computeEdgePathPoints(from, to);
         const kindLabel = EDGE_KIND_LABELS[edge.kind];
         const edgeAriaLabel = `${kindLabel}${edge.note ? ` ${edge.note}` : ''} · 连线：${from.label} → ${to.label}`;
+        const noteStyle = (
+          invZoom !== undefined
+            ? { left: midX, top: midY, '--inv-zoom': invZoom }
+            : { left: midX, top: midY }
+        ) as CSSProperties;
         return (
           <button
             key={`${edge.id}-control`}
+            ref={(el) => {
+              if (el) noteRefs.current.set(edge.id, el);
+              else noteRefs.current.delete(edge.id);
+            }}
             type="button"
             className={`vw-edge-note${edge.note ? '' : ' is-unannotated'}${edge.id === selectedEdgeId ? ' is-sel' : ''}`}
             aria-label={edgeAriaLabel}
-            style={{ left: midX, top: midY }}
+            style={noteStyle}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();

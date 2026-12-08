@@ -3,7 +3,15 @@
  * with the kernel cycle ledger (`get_quota_cycle_drill`), and static context
  * injection budget. Owns its own local selection/drill UI state.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   useEscapeLayer,
   useOptionalShellNavigation,
@@ -13,6 +21,12 @@ import { humanizePoolId } from '../../lib/humanize.ts';
 import { allocateQuotaDots } from '../../lib/telemetry-math.ts';
 import type { CycleRangeId, QuotaTelemetryModel } from '../../lib/telemetry-models.ts';
 import { BackArrowIcon } from '../Icons.tsx';
+import {
+  derivePopoverPresenceState,
+  shouldCommitExitCleanup,
+  shouldRestoreFocusForInstance,
+  syncInertState,
+} from '../popoverFocus.ts';
 import { formatCompact, quotaRampColor } from './formatters.ts';
 
 export interface QuotaPaneProps {
@@ -77,13 +91,18 @@ export function QuotaPane({ data }: QuotaPaneProps) {
   const [autoWake, setAutoWake] = useState<Record<string, boolean>>({});
   const [cycleRange, setCycleRange] = useState<CycleRangeId>('month');
   const [drillColumnId, setDrillColumnId] = useState<string | null>(null);
+  const [renderedDrillId, setRenderedDrillId] = useState<string | null>(null);
   const [drillOriginX, setDrillOriginX] = useState('50%');
   const [selectedSegId, setSelectedSegId] = useState<string | null>(null);
   const [cycleDrill, setCycleDrill] = useState<CycleDrillView | null>(null);
   const [cycleDrillLoading, setCycleDrillLoading] = useState(false);
   const [cycleDrillError, setCycleDrillError] = useState<string | null>(null);
   const drillRequestRef = useRef(0);
+  const drillInstanceTokenRef = useRef(0);
+  const drillOpenRef = useRef(false);
+  const drillExitTimerRef = useRef<number | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const drillContainerRef = useRef<HTMLDivElement | null>(null);
   const cbarRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const originColIdRef = useRef<string | null>(null);
   const backBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -96,14 +115,100 @@ export function QuotaPane({ data }: QuotaPaneProps) {
   );
   const account = accountById.get(accountId) ?? data.accounts[0];
   const range = data.ranges[cycleRange];
-  const drill = drillColumnId ? range.drills[drillColumnId] ?? null : null;
-  const drillColumn = range.columns.find((column) => column.id === drillColumnId);
+  const activeDrillColumnId = drillColumnId;
+  const displayDrillColumnId = activeDrillColumnId ?? renderedDrillId;
+  const drill = displayDrillColumnId ? range.drills[displayDrillColumnId] ?? null : null;
+  const drillColumn = activeDrillColumnId
+    ? range.columns.find((column) => column.id === activeDrillColumnId)
+    : undefined;
+  const displayDrillColumn = displayDrillColumnId
+    ? range.columns.find((column) => column.id === displayDrillColumnId)
+    : undefined;
+
+  const isDrillOpen = Boolean(drillColumn);
+  if (isDrillOpen && !drillOpenRef.current) {
+    drillInstanceTokenRef.current += 1;
+    if (drillExitTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(drillExitTimerRef.current);
+      drillExitTimerRef.current = null;
+    }
+  }
+  drillOpenRef.current = isDrillOpen;
+
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const drillPresence = derivePopoverPresenceState({
+    open: isDrillOpen,
+    rendered: Boolean(displayDrillColumn),
+    reducedMotion,
+  });
+
+  const setDrillContainerNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      drillContainerRef.current = node;
+      if (node) {
+        syncInertState(node, !drillPresence.rendered || drillPresence.inert);
+      }
+    },
+    [drillPresence.inert, drillPresence.rendered],
+  );
+
+  useLayoutEffect(() => {
+    syncInertState(drillContainerRef.current, !drillPresence.rendered || drillPresence.inert);
+  }, [drillPresence.inert, drillPresence.rendered]);
+
+  useEffect(() => {
+    if (isDrillOpen && activeDrillColumnId) {
+      if (drillExitTimerRef.current !== null) {
+        window.clearTimeout(drillExitTimerRef.current);
+        drillExitTimerRef.current = null;
+      }
+      setRenderedDrillId(activeDrillColumnId);
+      return;
+    }
+    if (!renderedDrillId) return;
+    if (reducedMotion) {
+      setRenderedDrillId(null);
+      return;
+    }
+    const closingToken = drillInstanceTokenRef.current;
+    const timer = window.setTimeout(() => {
+      if (drillExitTimerRef.current === timer) {
+        drillExitTimerRef.current = null;
+      }
+      if (shouldCommitExitCleanup(drillInstanceTokenRef.current, closingToken, drillOpenRef.current)) {
+        setRenderedDrillId(null);
+      }
+    }, 220);
+    drillExitTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (drillExitTimerRef.current === timer) {
+        drillExitTimerRef.current = null;
+      }
+    };
+  }, [activeDrillColumnId, isDrillOpen, reducedMotion, renderedDrillId]);
 
   const closeDrillAndRestoreFocus = useCallback(() => {
     const targetColId = originColIdRef.current;
+    const closingToken = drillInstanceTokenRef.current;
     setDrillColumnId(null);
     requestAnimationFrame(() => {
-      if (targetColId) cbarRefs.current[targetColId]?.focus();
+      const opener = targetColId ? cbarRefs.current[targetColId] ?? null : null;
+      if (
+        opener &&
+        opener.isConnected &&
+        shouldRestoreFocusForInstance({
+          currentToken: drillInstanceTokenRef.current,
+          closingToken,
+          opener,
+          container: drillContainerRef.current,
+          activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+        })
+      ) {
+        opener.focus();
+      }
     });
   }, []);
 
@@ -119,8 +224,11 @@ export function QuotaPane({ data }: QuotaPaneProps) {
 
   useEffect(() => {
     if (!drillColumn) return;
+    const openToken = drillInstanceTokenRef.current;
     const raf = requestAnimationFrame(() => {
-      backBtnRef.current?.focus();
+      if (drillInstanceTokenRef.current === openToken && drillOpenRef.current) {
+        backBtnRef.current?.focus();
+      }
     });
     return () => cancelAnimationFrame(raf);
   }, [drillColumn?.id]);
@@ -128,7 +236,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
     ? { gridTemplateColumns: `repeat(${range.columns.length}, minmax(24px, 1fr))` }
     : undefined;
   const cycleDrillView =
-    cycleDrill && cycleDrill.cycle_id === drillColumnId ? cycleDrill : null;
+    cycleDrill && cycleDrill.cycle_id === displayDrillColumnId ? cycleDrill : null;
 
   useEffect(() => {
     if (cycleDrillView && cycleDrillView.segments.length > 0) {
@@ -418,8 +526,10 @@ export function QuotaPane({ data }: QuotaPaneProps) {
           </div>
 
           <div
+            ref={setDrillContainerNode}
             className="cy-drill"
-            aria-hidden={!drillColumn}
+            data-state={drillPresence.state}
+            aria-hidden={!drillPresence.rendered || drillPresence.inert}
             onKeyDown={(e) => {
               if (!hasShellNav && e.key === 'Escape' && drillColumn) {
                 e.preventDefault();
@@ -428,7 +538,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
               }
             }}
           >
-            {drillColumn && (
+            {drillPresence.rendered && displayDrillColumn && (
               <>
             <div className="cy-drill-head">
               <button
@@ -440,7 +550,7 @@ export function QuotaPane({ data }: QuotaPaneProps) {
               >
                 <BackArrowIcon />
                 <span>
-                  返回 · {cycleDrillView ? formatCycleSpan(cycleDrillView) : drill?.dateLabel ?? drillColumn.label}
+                  返回 · {cycleDrillView ? formatCycleSpan(cycleDrillView) : drill?.dateLabel ?? displayDrillColumn.label}
                 </span>
               </button>
               <span className="dim num">
