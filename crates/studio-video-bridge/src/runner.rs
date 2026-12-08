@@ -363,12 +363,15 @@ pub(crate) fn runner_script(worker_entry: &str) -> PathBuf {
     }
 }
 
-/// Removes the host-owned staging file when the job fails or is cancelled.
+/// Removes the host-owned staging file when the job fails or is cancelled,
+/// unless a durable publish journal marks an in-progress target replacement.
 struct StagingFile(Option<PathBuf>);
 
 impl Drop for StagingFile {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
+        if let Some(path) = &self.0
+            && !publish_journal_path(path).exists()
+        {
             let _ = fs::remove_file(path);
         }
     }
@@ -426,10 +429,24 @@ fn is_crosses_devices(err: &io::Error) -> bool {
     false
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct PublishJournal {
-    pub(crate) state: String,
-    pub(crate) target: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PublishState {
+    Staging,
+    Replacing,
+    Synced,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PublishIntent {
+    pub(crate) version: u32,
+    pub(crate) state: PublishState,
+    pub(crate) root_path: String,
+    pub(crate) output_rel_path: String,
+    pub(crate) staging_path: String,
+    pub(crate) temp_path: Option<String>,
+    pub(crate) target_path: String,
+    pub(crate) updated_at_ms: i64,
 }
 
 pub(crate) fn publish_journal_path(staging: &Path) -> PathBuf {
@@ -438,16 +455,38 @@ pub(crate) fn publish_journal_path(staging: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn persist_publish_journal(journal_path: &Path, target: &Path) -> io::Result<()> {
-    let payload = serde_json::to_vec(&PublishJournal {
-        state: "renamed_pending_dir_sync".to_owned(),
-        target: target.to_string_lossy().into_owned(),
-    })
-    .map_err(|err| io::Error::other(err.to_string()))?;
-    fs::write(journal_path, payload)
+pub(crate) fn write_publish_intent_durable(
+    journal_path: &Path,
+    intent: &PublishIntent,
+    sync_dir: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let payload = serde_json::to_vec(intent).map_err(|err| io::Error::other(err.to_string()))?;
+    let parent = journal_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "publish journal path has no parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let name = journal_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid journal file name"))?;
+    let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(&payload)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    atomic_rename_with_retry(&tmp, journal_path)?;
+    sync_dir(parent)
 }
 
-fn sync_parent_dir_best_effort(parent: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir_best_effort(parent: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(parent)?.sync_all()
@@ -480,7 +519,7 @@ fn create_exclusive_temp_file(parent: &Path, target_name: &str) -> io::Result<(P
     }
 }
 
-fn atomic_rename_with_retry(temp: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn atomic_rename_with_retry(temp: &Path, target: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         for delay in [10, 20, 40] {
@@ -495,7 +534,20 @@ fn atomic_rename_with_retry(temp: &Path, target: &Path) -> io::Result<()> {
     fs::rename(temp, target)
 }
 
-fn copy_verified_staging(staging: &Path, temp_file: &mut File) -> io::Result<()> {
+fn check_publish_cancelled(
+    cancel: Option<&CancellationToken>,
+    commit_gate: Option<&RenderCommitGate>,
+) -> bool {
+    cancel.is_some_and(CancellationToken::is_cancelled)
+        || commit_gate.is_some_and(|g| g.state() == RenderCommitOutcome::Cancelled)
+}
+
+pub(crate) fn copy_verified_staging_cancellable(
+    staging: &Path,
+    temp_file: &mut File,
+    cancel: Option<&CancellationToken>,
+    commit_gate: Option<&RenderCommitGate>,
+) -> io::Result<()> {
     let staging_parent = staging
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "staging path has no parent"))?;
@@ -519,9 +571,21 @@ fn copy_verified_staging(staging: &Path, temp_file: &mut File) -> io::Result<()>
     }
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if check_publish_cancelled(cancel, commit_gate) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "render cancelled",
+            ));
+        }
         let n = src.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        if check_publish_cancelled(cancel, commit_gate) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "render cancelled",
+            ));
         }
         temp_file.write_all(&buf[..n])?;
     }
@@ -553,7 +617,10 @@ pub(crate) fn publish_staging_with_hooks(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fault-injection seam for same-volume, cross-volume, and fsync hooks"
+)]
 pub(crate) fn publish_staging_with_all_hooks(
     root: &Path,
     staging: &Path,
@@ -563,7 +630,7 @@ pub(crate) fn publish_staging_with_all_hooks(
     force_cross_volume: bool,
     rename_fn: impl FnOnce(&Path, &Path) -> io::Result<()>,
     copy_fn: impl FnOnce(&Path, &mut File) -> io::Result<()>,
-    sync_fn: impl FnOnce(&Path) -> io::Result<()>,
+    mut sync_fn: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<String, String> {
     validate_staging(staging, rel)?;
     let fresh = resolve_safe_workspace_path(root, rel).map_err(|e| e.to_string())?;
@@ -577,13 +644,22 @@ pub(crate) fn publish_staging_with_all_hooks(
         .map_err(|e| format!("render output escaped workspace root: {e}"))?;
     let journal_path = publish_journal_path(staging);
 
-    let is_cancelled = || {
-        cancel.is_some_and(CancellationToken::is_cancelled)
-            || commit_gate.is_some_and(|g| g.state() == RenderCommitOutcome::Cancelled)
-    };
-    if is_cancelled() {
+    if check_publish_cancelled(cancel, commit_gate) {
         return Err("render cancelled".into());
     }
+
+    let mut intent = PublishIntent {
+        version: 1,
+        state: PublishState::Staging,
+        root_path: fresh.real_root.to_string_lossy().into_owned(),
+        output_rel_path: fresh.rel_path,
+        staging_path: staging.to_string_lossy().into_owned(),
+        temp_path: None,
+        target_path: target.to_string_lossy().into_owned(),
+        updated_at_ms: os_core::time::now_ms(),
+    };
+    write_publish_intent_durable(&journal_path, &intent, &mut sync_parent_dir_best_effort)
+        .map_err(|err| format!("cannot persist export publish staging intent: {err}"))?;
 
     if !force_cross_volume {
         enum SameVolumeAttempt {
@@ -592,14 +668,16 @@ pub(crate) fn publish_staging_with_all_hooks(
             Failed(String),
         }
 
+        intent.state = PublishState::Replacing;
+        intent.updated_at_ms = os_core::time::now_ms();
+        write_publish_intent_durable(&journal_path, &intent, &mut sync_parent_dir_best_effort)
+            .map_err(|err| format!("cannot persist export publish replacing intent: {err}"))?;
+
         let attempt = if let Some(gate) = commit_gate {
             let token = cancel.cloned().unwrap_or_default();
             let mut crosses_devices = false;
             let commit_res = gate.try_commit(&token, || match rename_fn(staging, &target) {
-                Ok(()) => {
-                    let _ = persist_publish_journal(&journal_path, &target);
-                    Ok::<(), io::Error>(())
-                }
+                Ok(()) => Ok::<(), io::Error>(()),
                 Err(err) if is_crosses_devices(&err) => {
                     crosses_devices = true;
                     Err(err)
@@ -613,10 +691,7 @@ pub(crate) fn publish_staging_with_all_hooks(
             }
         } else {
             match rename_fn(staging, &target) {
-                Ok(()) => {
-                    let _ = persist_publish_journal(&journal_path, &target);
-                    SameVolumeAttempt::Renamed
-                }
+                Ok(()) => SameVolumeAttempt::Renamed,
                 Err(err) if is_crosses_devices(&err) => SameVolumeAttempt::CrossesDevices,
                 Err(err) => SameVolumeAttempt::Failed(err.to_string()),
             }
@@ -624,27 +699,45 @@ pub(crate) fn publish_staging_with_all_hooks(
 
         match attempt {
             SameVolumeAttempt::Renamed => {
-                if sync_fn(parent).is_ok() {
-                    let _ = fs::remove_file(&journal_path);
-                }
+                sync_fn(parent)
+                    .map_err(|err| format!("cannot sync render output directory: {err}"))?;
+                intent.state = PublishState::Synced;
+                intent.updated_at_ms = os_core::time::now_ms();
+                write_publish_intent_durable(
+                    &journal_path,
+                    &intent,
+                    &mut sync_parent_dir_best_effort,
+                )
+                .map_err(|err| format!("cannot persist export publish synced intent: {err}"))?;
+                let _ = fs::remove_file(&journal_path);
                 return Ok(target.to_string_lossy().into_owned());
             }
             SameVolumeAttempt::Failed(msg) => {
-                if is_cancelled() {
+                let _ = fs::remove_file(&journal_path);
+                if check_publish_cancelled(cancel, commit_gate) {
                     return Err("render cancelled".into());
                 }
                 return Err(format!("cannot publish render output: {msg}"));
             }
             SameVolumeAttempt::CrossesDevices => {
-                if is_cancelled() {
+                if check_publish_cancelled(cancel, commit_gate) {
+                    let _ = fs::remove_file(&journal_path);
                     return Err("render cancelled".into());
                 }
+                intent.state = PublishState::Staging;
+                intent.updated_at_ms = os_core::time::now_ms();
+                write_publish_intent_durable(
+                    &journal_path,
+                    &intent,
+                    &mut sync_parent_dir_best_effort,
+                )
+                .map_err(|err| format!("cannot revert export publish intent to staging: {err}"))?;
             }
         }
     }
 
     // Cross-volume fallback: create exclusive temp file beside target, copy + sync_all,
-    // then atomically replace over target WITHOUT deleting the existing deliverable beforehand.
+    // persist durable `Replacing` intent, then atomically replace over target.
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -659,37 +752,49 @@ pub(crate) fn publish_staging_with_all_hooks(
     drop(temp_file);
     if let Err(error) = prepared {
         let _ = fs::remove_file(&temp);
-        return Err(format!("cannot publish render output: {error}"));
-    }
-
-    let replaced = if let Some(gate) = commit_gate {
-        let token = cancel.cloned().unwrap_or_default();
-        gate.try_commit(&token, || {
-            atomic_rename_with_retry(&temp, &target)?;
-            let _ = persist_publish_journal(&journal_path, &target);
-            Ok::<(), io::Error>(())
-        })
-    } else if is_cancelled() {
-        Err("render cancelled".into())
-    } else {
-        atomic_rename_with_retry(&temp, &target)
-            .map(|()| {
-                let _ = persist_publish_journal(&journal_path, &target);
-            })
-            .map_err(|e| e.to_string())
-    };
-
-    if let Err(error) = replaced {
-        let _ = fs::remove_file(&temp);
-        if is_cancelled() {
+        let _ = fs::remove_file(&journal_path);
+        if check_publish_cancelled(cancel, commit_gate) {
             return Err("render cancelled".into());
         }
         return Err(format!("cannot publish render output: {error}"));
     }
 
-    if sync_fn(parent).is_ok() {
-        let _ = fs::remove_file(&journal_path);
+    intent.state = PublishState::Replacing;
+    intent.temp_path = Some(temp.to_string_lossy().into_owned());
+    intent.updated_at_ms = os_core::time::now_ms();
+    if let Err(err) =
+        write_publish_intent_durable(&journal_path, &intent, &mut sync_parent_dir_best_effort)
+    {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "cannot persist export publish replacing intent: {err}"
+        ));
     }
+
+    let replaced = if let Some(gate) = commit_gate {
+        let token = cancel.cloned().unwrap_or_default();
+        gate.try_commit(&token, || atomic_rename_with_retry(&temp, &target))
+    } else if check_publish_cancelled(cancel, commit_gate) {
+        Err("render cancelled".into())
+    } else {
+        atomic_rename_with_retry(&temp, &target).map_err(|e| e.to_string())
+    };
+
+    if let Err(error) = replaced {
+        let _ = fs::remove_file(&temp);
+        let _ = fs::remove_file(&journal_path);
+        if check_publish_cancelled(cancel, commit_gate) {
+            return Err("render cancelled".into());
+        }
+        return Err(format!("cannot publish render output: {error}"));
+    }
+
+    sync_fn(parent).map_err(|err| format!("cannot sync render output directory: {err}"))?;
+    intent.state = PublishState::Synced;
+    intent.updated_at_ms = os_core::time::now_ms();
+    write_publish_intent_durable(&journal_path, &intent, &mut sync_parent_dir_best_effort)
+        .map_err(|err| format!("cannot persist export publish synced intent: {err}"))?;
+    let _ = fs::remove_file(&journal_path);
     let _ = fs::remove_file(staging);
     Ok(target.to_string_lossy().into_owned())
 }
@@ -708,7 +813,7 @@ fn publish_staging(
         Some(cancel),
         commit_gate,
         false,
-        copy_verified_staging,
+        |src, dst| copy_verified_staging_cancellable(src, dst, Some(cancel), commit_gate),
     )
 }
 
@@ -874,13 +979,22 @@ async fn run_process(
     }
 
     if spec.staging_output_path.is_some() {
-        let published = publish_staging(
-            Path::new(&spec.root_path),
-            render_path,
-            &spec.output_rel_path,
-            cancel,
-            commit_gate,
-        )?;
+        let root = PathBuf::from(&spec.root_path);
+        let staging_path = render_path.to_path_buf();
+        let rel = spec.output_rel_path.clone();
+        let cancel_cloned = cancel.clone();
+        let gate_cloned = commit_gate.cloned();
+        let published = tokio::task::spawn_blocking(move || {
+            publish_staging(
+                &root,
+                &staging_path,
+                &rel,
+                &cancel_cloned,
+                gate_cloned.as_ref(),
+            )
+        })
+        .await
+        .map_err(|err| format!("publish staging task failed: {err}"))??;
         drop(staging_guard);
         Ok(published)
     } else if !expected.is_file() {
@@ -964,7 +1078,7 @@ mod publish_tests {
             |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
             move |src, dst| {
                 copy_calls2_ref.fetch_add(1, Ordering::SeqCst);
-                copy_verified_staging(src, dst)
+                copy_verified_staging_cancellable(src, dst, None, None)
             },
             |_| Ok(()),
         )
@@ -973,15 +1087,14 @@ mod publish_tests {
         assert_eq!(fs::read(&ok_path).unwrap(), b"video-a");
         assert!(!publish_journal_path(&stage_a).exists());
 
-        // 3) If parent dir.sync_all() fails after fs::rename succeeds, commit gate stays
-        //    Committed, Ok(target) is returned, journal stays `renamed_pending_dir_sync`,
-        //    and cross-volume copy fallback runs 0 times.
+        // 3) If parent dir.sync_all() fails after fs::rename succeeds, publish MUST propagate
+        //    the fsync failure, leave intent in `replacing`, and run cross-volume fallback 0 times.
         let stage_c = stage_dir.join("c.tmp.mp4");
         fs::write(&stage_c, b"video-c").unwrap();
         let gate = RenderCommitGate::new();
         let copy_calls3 = Arc::new(AtomicUsize::new(0));
         let copy_calls3_ref = copy_calls3.clone();
-        let published_c = publish_staging_with_all_hooks(
+        let err_c = publish_staging_with_all_hooks(
             &root,
             &stage_c,
             "out/c.mp4",
@@ -995,13 +1108,41 @@ mod publish_tests {
             },
             |_| Err(io::Error::other("simulated parent dir sync failure")),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(err_c.contains("simulated parent dir sync failure"));
         assert_eq!(gate.state(), RenderCommitOutcome::Committed);
         assert_eq!(copy_calls3.load(Ordering::SeqCst), 0);
-        assert_eq!(fs::read(&published_c).unwrap(), b"video-c");
-        let journal: PublishJournal =
+        assert_eq!(fs::read(root.join("out/c.mp4")).unwrap(), b"video-c");
+        let intent: PublishIntent =
             serde_json::from_slice(&fs::read(publish_journal_path(&stage_c)).unwrap()).unwrap();
-        assert_eq!(journal.state, "renamed_pending_dir_sync");
+        assert_eq!(intent.state, PublishState::Replacing);
+        assert_eq!(intent.staging_path, stage_c.to_string_lossy());
+        assert_eq!(
+            PathBuf::from(&intent.target_path),
+            resolve_safe_workspace_path(&root, "out/c.mp4")
+                .unwrap()
+                .abs_path
+        );
+
+        // 4) Mid-transfer cancellation aborts chunked cross-volume staging copy cleanly.
+        let stage_d = stage_dir.join("d.tmp.mp4");
+        let payload_d = vec![b'x'; 256 * 1024];
+        fs::write(&stage_d, &payload_d).unwrap();
+        let cancel_d = CancellationToken::new();
+        cancel_d.cancel();
+        let err_d = publish_staging_with_hooks(
+            &root,
+            &stage_d,
+            "out/d.mp4",
+            Some(&cancel_d),
+            None,
+            true,
+            |src, dst| copy_verified_staging_cancellable(src, dst, Some(&cancel_d), None),
+        )
+        .unwrap_err();
+        assert!(err_d.contains("cancelled"), "unexpected error: {err_d}");
+        assert!(!root.join("out/d.mp4").exists());
+        assert!(!publish_journal_path(&stage_d).exists());
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&stage_dir);

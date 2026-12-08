@@ -278,3 +278,43 @@ fn capabilities_report_accurately_and_shutdown_closes_runner() {
     );
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+#[test]
+fn shutdown_with_timeout_retains_unreaped_session_until_retry_succeeds() {
+    let cwd = temp_cwd("retry-shutdown");
+    let (program, flags) = default_shell();
+    #[cfg(windows)]
+    let script = "ping -n 30 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let script = "sleep 30";
+
+    let mut args = flags;
+    args.push(script.to_string());
+    let spec = PtySpawnSpec::new(program, &cwd)
+        .with_args(args)
+        .with_timeout(Duration::from_secs(30));
+
+    let runner = CommandPtyRunner::new();
+    let (_session, rx) = runner.spawn(&spec).unwrap();
+    assert_eq!(runner.live_sessions(), 1);
+
+    // 1st shutdown with zero budget times out and MUST retain the un-reaped session entry & waiter.
+    let first_err = runner.shutdown_with_timeout(Duration::ZERO).unwrap_err();
+    assert_eq!(first_err.kind(), "process_failed");
+    assert!(first_err.to_string().contains("timed out"));
+    assert_eq!(
+        runner.live_sessions(),
+        1,
+        "un-reaped session must remain tracked for subsequent shutdown retries"
+    );
+
+    // 2nd shutdown with sufficient budget finishes reaping the retained session and drains it.
+    runner
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .expect("retry shutdown must reap retained session");
+    assert_eq!(runner.live_sessions(), 0);
+
+    let (_out, _err, _code, timed_out) = drain_events(&rx, Duration::from_secs(2));
+    assert!(!timed_out);
+    let _ = std::fs::remove_dir_all(&cwd);
+}

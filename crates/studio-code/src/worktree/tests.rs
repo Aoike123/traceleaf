@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::CodeError;
 
 #[test]
 fn slugify_is_deterministic_and_safe() {
@@ -384,5 +385,97 @@ fn isolated_merge_blocks_hidden_tree_supports_unchecked_target_and_enforces_work
     );
 
     let _ = sup1.release_all();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn crash_between_update_ref_and_read_tree_persists_ledger_and_reconciles_on_startup() {
+    let base = std::env::temp_dir().join(format!(
+        "meridian-wt-merge-ledger-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let repo_dir = base.join("repo");
+    let wt_root = base.join("wt-root");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&wt_root).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let git = crate::git::GitRunner::default();
+    git.run_ok(&repo_dir, ["init"]).unwrap();
+    git.run_ok(&repo_dir, ["config", "user.email", "t@example.invalid"])
+        .unwrap();
+    git.run_ok(&repo_dir, ["config", "user.name", "T"]).unwrap();
+    git.run_ok(&repo_dir, ["config", "commit.gpgsign", "false"])
+        .unwrap();
+    std::fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    git.run_ok(&repo_dir, ["add", "-A"]).unwrap();
+    git.run_ok(&repo_dir, ["commit", "-m", "init"]).unwrap();
+    git.run_ok(&repo_dir, ["branch", "-M", "main"]).unwrap();
+    let old_main = git.rev_parse_verify(&repo_dir, "refs/heads/main").unwrap();
+
+    let cfg = WorktreeConfig {
+        root: wt_root,
+        data_dir: Some(data_dir.clone()),
+        ..Default::default()
+    };
+    let sup = WorktreeSupervisor::new(git.clone(), cfg.clone());
+    let req = os_studio_sdk::PrepareWorkspaceReq {
+        workspace_id: "ws-ledger".into(),
+        root_path: repo_dir.clone(),
+        thread_id: "thr-ledger".into(),
+        role_id: "architect".into(),
+    };
+    let handle = sup.prepare(&req).unwrap();
+    std::fs::write(handle.effective_cwd.join("feat.txt"), "feature\n").unwrap();
+    git.run_ok(&handle.effective_cwd, ["add", "-A"]).unwrap();
+    git.run_ok(&handle.effective_cwd, ["commit", "-m", "feat"])
+        .unwrap();
+
+    // Simulate crash immediately after `update-ref` and before `read-tree` on checked-out `main`.
+    let err = sup
+        .merge_with_hooks(
+            &handle.handle_id,
+            "main",
+            |_| {},
+            |_| {
+                Err(CodeError::Process(
+                    "simulated crash after update-ref".into(),
+                ))
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated crash"));
+
+    // Branch ref moved ahead, while checked-out working tree still lacks `feat.txt`.
+    let moved_main = git.rev_parse_verify(&repo_dir, "refs/heads/main").unwrap();
+    assert_ne!(moved_main, old_main);
+    assert!(!repo_dir.join("feat.txt").exists());
+
+    // Durable ledger exists under host `data_dir` (never inside repo_dir).
+    let ledger_dir = data_dir.join("locks").join("merge-ledger");
+    assert!(ledger_dir.is_dir());
+    assert!(!repo_dir.join(".meridian").exists());
+
+    // Restarted supervisor reconciles the diverged state back to consistent `old_main`.
+    let restarted = WorktreeSupervisor::new(git.clone(), cfg);
+    let reconciled = restarted.reconcile_merge_ledgers().unwrap();
+    assert_eq!(reconciled, 1);
+    assert_eq!(
+        git.rev_parse_verify(&repo_dir, "refs/heads/main").unwrap(),
+        old_main
+    );
+    assert!(!repo_dir.join("feat.txt").exists());
+
+    // Subsequent clean merge succeeds once reconciled.
+    let report = sup.merge(&handle.handle_id, "main").unwrap();
+    assert_eq!(
+        git.rev_parse_verify(&repo_dir, "refs/heads/main").unwrap(),
+        report.merged_commit
+    );
+    assert!(repo_dir.join("feat.txt").is_file());
+
+    let _ = sup.release_all();
     let _ = std::fs::remove_dir_all(&base);
 }

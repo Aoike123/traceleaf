@@ -4,7 +4,7 @@ use os_studio_sdk::{PrepareWorkspaceReq, StudioSessionCtx, ToolCall, ToolResult}
 use serde_json::{Value, json};
 
 use crate::error::{CodeError, CodeResult};
-use crate::path_guard::{assert_within_root, resolve_real_root, to_posix};
+use crate::path_guard::{assert_within_root, to_posix};
 use crate::pty::{PtyCancellation, ensure_cwd};
 use crate::tools;
 use crate::worktree::WorktreeRecord;
@@ -28,10 +28,8 @@ impl CodeStudio {
             call.name.as_str(),
             "code_edit" | "code_write" | "code_revert" | "code_shell"
         ) {
-            let record = self
-                .record(ctx)
-                .ok_or_else(|| CodeError::InvalidArgument("workspace is not prepared".into()))?;
-            resolve_real_root(&record.worktree_path)?
+            self.supervisor
+                .verify_dispatch_worktree(&Self::handle_id(ctx))?
         } else {
             self.effective_cwd(ctx)
         };

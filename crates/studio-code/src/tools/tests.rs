@@ -351,3 +351,30 @@ fn read_enforces_streaming_max_bytes_limit_on_large_files() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn read_hard_caps_max_bytes_and_bounds_high_start_line_scan_budget() {
+    let root = temp_root("read-hard-caps");
+    let big_path = root.join("huge.txt");
+    // Write ~5 MiB (exceeding both HARD_MAX_READ_BYTES = 2 MiB and MAX_READ_SCAN_BYTES = 4 MiB).
+    let line = "0123456789abcdef0123456789abcdef\n";
+    {
+        let mut f = std::fs::File::create(&big_path).unwrap();
+        let block = line.repeat(1024); // ~33 KiB
+        for _ in 0..160 {
+            f.write_all(block.as_bytes()).unwrap();
+        }
+    }
+
+    // Requesting an enormous max_bytes is hard-capped at HARD_MAX_READ_BYTES.
+    let capped = read_file(&root, "huge.txt", None, None, Some(100_000_000)).unwrap();
+    assert!(capped.truncated);
+    assert!(capped.content.len() <= HARD_MAX_READ_BYTES);
+
+    // Scanning to start_line = 1_000_000 exceeds MAX_READ_SCAN_BYTES and fails boundedly.
+    let err = read_file(&root, "huge.txt", Some(1_000_000), Some(1_000_010), None).unwrap_err();
+    assert_eq!(err.kind(), "invalid_argument");
+    assert!(err.to_string().contains("scan budget"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

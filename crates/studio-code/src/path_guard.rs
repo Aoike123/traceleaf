@@ -255,17 +255,24 @@ impl FileParent {
                 .map(|c| (c, false));
             for (c, mkdir) in existing.chain(parent.components().map(|c| (c, create))) {
                 let part = name(c.as_os_str())?;
-                // The descriptor and NUL-terminated component live across each syscall.
-                if mkdir && unsafe { libc::mkdirat(dir.as_raw_fd(), part.as_ptr(), 0o777) } < 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.kind() != std::io::ErrorKind::AlreadyExists {
-                        return Err(e.into());
+                if mkdir {
+                    // SAFETY: `dir.as_raw_fd()` is an open directory descriptor (`O_DIRECTORY`)
+                    // and `part.as_ptr()` points to a valid NUL-terminated `CString` for this call.
+                    if unsafe { libc::mkdirat(dir.as_raw_fd(), part.as_ptr(), 0o777) } < 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(e.into());
+                        }
                     }
                 }
+                // SAFETY: `dir.as_raw_fd()` is a valid open directory fd, `part.as_ptr()` is
+                // NUL-terminated for the call, and `flags` contains `O_CLOEXEC | O_NOFOLLOW`.
                 let fd = unsafe { libc::openat(dir.as_raw_fd(), part.as_ptr(), flags) };
                 if fd < 0 {
                     return Err(std::io::Error::last_os_error().into());
                 }
+                // SAFETY: `fd >= 0` was just returned as a newly opened owned descriptor from
+                // `openat` above and ownership transfers exclusively to `fs::File`.
                 dir = unsafe { fs::File::from_raw_fd(fd) };
             }
             let leaf = rel
@@ -613,6 +620,7 @@ impl FileParent {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
+            // SAFETY: `self.dir` is a valid open directory fd and `self.leaf` is a NUL-terminated `CString`.
             if unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.leaf.as_ptr(), 0) } < 0 {
                 return Err(std::io::Error::last_os_error());
             }
