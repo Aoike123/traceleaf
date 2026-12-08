@@ -460,6 +460,31 @@ fn build_reqwest_client(
         .map_err(|_| DriverError::permanent(init_err_msg))
 }
 
+/// Builds an isolated direct-only, DNS-pinned client for untrusted CDN downloads.
+///
+/// Always calls `.no_proxy()` even when [`ProxyPolicy::System`] is configured so
+/// system HTTP(S) `CONNECT` proxies can never override local DNS IP validation.
+fn build_asset_download_client(
+    builder: reqwest::ClientBuilder,
+    config: &HttpConfig,
+    target: &ValidatedTarget,
+    expected_host: &str,
+    init_err_msg: &str,
+) -> Result<Client, DriverError> {
+    let addrs = target
+        .pin_addrs_for_host(expected_host)
+        .ok_or_else(|| DriverError::permanent("missing pinned DNS target for outbound host"))?;
+    builder
+        .no_proxy()
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .resolve_to_addrs(target.canonical_host(), addrs)
+        .build()
+        .map_err(|_| DriverError::permanent(init_err_msg))
+}
+
 fn content_type_mime(response: &reqwest::Response) -> Option<String> {
     response
         .headers()
@@ -1001,14 +1026,23 @@ impl HttpClient {
     /// Downloads an asset from a validated remote URL using SSRF protections and bounded size.
     ///
     /// Strictly enforces [`OutboundPolicy::AssetCdnDownload`] (denies loopback, RFC1918,
-    /// link-local, CG-NAT, ULA, and non-HTTPS schemes) and pins resolved DNS addresses
-    /// at the socket layer.
+    /// link-local, CG-NAT, ULA, and non-HTTPS schemes), pins resolved DNS addresses at the
+    /// socket layer, and forces direct `.no_proxy()` transport even when [`ProxyPolicy::System`]
+    /// is configured.
     ///
     /// # Errors
     /// Returns [`DriverError`] if `url` is unsafe, exceeds `max_response_bytes`, or fails transfer.
     pub async fn download_asset_url(
         url: &str,
         config: &HttpConfig,
+    ) -> Result<(Option<String>, Vec<u8>), DriverError> {
+        Self::download_asset_url_with_builder(url, config, Client::builder()).await
+    }
+
+    pub(crate) async fn download_asset_url_with_builder(
+        url: &str,
+        config: &HttpConfig,
+        builder: reqwest::ClientBuilder,
     ) -> Result<(Option<String>, Vec<u8>), DriverError> {
         validate_http_config(config)?;
         let (parsed, target, _loopback) = resolve_and_pin_target(
@@ -1021,10 +1055,11 @@ impl HttpClient {
         )
         .await?;
         let host_key = parsed.host_str().unwrap_or("");
-        let client = build_reqwest_client(
-            Client::builder(),
+        let client = build_asset_download_client(
+            builder,
             config,
-            Some((&target, host_key)),
+            &target,
+            host_key,
             "could not initialize download HTTP client",
         )?;
         Self::download_with_client(&client, parsed, config).await
@@ -1169,7 +1204,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canonical_trailing_dot_host_matches_pin_and_origin() {
+    async fn canonical_trailing_dot_and_idn_hosts_match_pin_and_origin() {
         let base_a = HttpClient::new(
             "https://API.Example.COM.",
             Credentials::bearer(Zeroizing::new("secret".into())),
@@ -1181,6 +1216,165 @@ mod tests {
         assert_eq!(base_a.base_url().host_str(), Some("api.example.com"));
         assert!(base_a.same_origin(&url_b));
         assert!(base_a.same_origin(&url_dot));
+
+        // Unicode IDN and Punycode variants canonicalize identically for origin, DNS pin, and SNI.
+        for (unicode_url, punycode_host, alt_url) in [
+            (
+                "https://例え.jp./v1",
+                "xn--r8jz45g.jp",
+                "https://XN--R8JZ45G.JP/v1/jobs",
+            ),
+            (
+                "https://München.de/v1",
+                "xn--mnchen-3ya.de",
+                "https://xn--mnchen-3ya.de./v1/jobs",
+            ),
+        ] {
+            let client = HttpClient::new(
+                unicode_url,
+                Credentials::bearer(Zeroizing::new("secret".into())),
+                HttpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(client.base_url().host_str(), Some(punycode_host));
+            assert!(client.same_origin(&Url::parse(alt_url).unwrap()));
+
+            let (checked_url, parsed, _, _) = check_url_syntax_and_scheme(
+                unicode_url,
+                false,
+                OutboundPolicy::TrustedProviderApi {
+                    allow_local_test_endpoint: false,
+                },
+                false,
+                "invalid",
+                "insecure",
+            )
+            .unwrap();
+            assert_eq!(checked_url.host_str(), Some(punycode_host));
+            assert_eq!(parsed.host, punycode_host);
+
+            let target = ValidatedTarget {
+                host: parsed.host.clone(),
+                port: parsed.port,
+                addrs: vec![std::net::SocketAddr::from(([93, 184, 216, 34], 443))],
+            };
+            let pinned_client = build_reqwest_client(
+                Client::builder(),
+                &HttpConfig::default(),
+                Some((&target, checked_url.host_str().unwrap())),
+                "init err",
+            );
+            assert!(
+                pinned_client.is_ok(),
+                "DNS pin lookup must match canonicalized IDN host `{punycode_host}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cdn_download_isolates_direct_dns_pin_and_bypasses_system_connect_proxy() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Local HTTP CONNECT proxy mock that accepts CONNECT tunnels and forwards to a loopback
+        // canary server (simulating an unpinned proxy redirecting CDN requests to private IPs).
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let connect_hits = Arc::new(AtomicUsize::new(0));
+        let connect_hits_srv = connect_hits.clone();
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                let hits = connect_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    if req_head.starts_with("CONNECT ") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let sys_proxy_cfg = HttpConfig {
+            proxy_policy: ProxyPolicy::System,
+            connect_timeout: Duration::from_millis(200),
+            request_timeout: Duration::from_millis(500),
+            ..HttpConfig::default()
+        };
+
+        // Control: a non-isolated client with ProxyPolicy::System + proxy configured WILL send
+        // `CONNECT cdn.example:443` to the proxy even when `resolve_to_addrs` pins another IP.
+        let control_target = ValidatedTarget {
+            host: "cdn.example".into(),
+            port: 443,
+            addrs: vec![std::net::SocketAddr::from(([192, 0, 2, 1], 443))],
+        };
+        let control_client = build_reqwest_client(
+            Client::builder().proxy(reqwest::Proxy::all(&proxy_url).unwrap()),
+            &sys_proxy_cfg,
+            Some((&control_target, "cdn.example")),
+            "control init failed",
+        )
+        .unwrap();
+        let _ = control_client
+            .get("https://cdn.example/asset.png")
+            .send()
+            .await;
+        assert_eq!(
+            connect_hits.load(Ordering::SeqCst),
+            1,
+            "unisolated ProxyPolicy::System client must hit CONNECT proxy"
+        );
+
+        // Reset counter and verify our isolated CDN download transport NEVER uses the CONNECT proxy,
+        // even when ProxyPolicy::System is set and a proxy is attached to the builder.
+        connect_hits.store(0, Ordering::SeqCst);
+        let isolated_client = build_asset_download_client(
+            Client::builder().proxy(reqwest::Proxy::all(&proxy_url).unwrap()),
+            &sys_proxy_cfg,
+            &control_target,
+            "cdn.example",
+            "isolated init failed",
+        )
+        .unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(350),
+            isolated_client.get("https://cdn.example/asset.png").send(),
+        )
+        .await;
+        assert_eq!(
+            connect_hits.load(Ordering::SeqCst),
+            0,
+            "isolated AssetCdnDownload transport must bypass CONNECT proxy even under ProxyPolicy::System"
+        );
+
+        // Full download_asset_url_with_builder path with ProxyPolicy::System also rejects private/loopback
+        // targets pre-connect and never touches the CONNECT proxy.
+        for blocked_url in [
+            "https://127.0.0.1:443/ssrf.png",
+            "https://10.0.0.1/ssrf.png",
+            "https://localhost/ssrf.png",
+        ] {
+            let err = HttpClient::download_asset_url_with_builder(
+                blocked_url,
+                &sys_proxy_cfg,
+                Client::builder().proxy(reqwest::Proxy::all(&proxy_url).unwrap()),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, DriverError::Permanent { .. }), "{err:?}");
+        }
+        assert_eq!(connect_hits.load(Ordering::SeqCst), 0);
+
+        proxy_server.abort();
     }
 
     #[tokio::test]

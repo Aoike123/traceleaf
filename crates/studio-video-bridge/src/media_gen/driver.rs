@@ -31,6 +31,8 @@ pub(crate) struct MediaGenContext {
     pub voice_resolver: Option<Arc<dyn VoiceAssetResolver>>,
     pub http_config: HttpConfig,
     #[cfg(test)]
+    pub submit_lease_ttl_override_ms: Option<i64>,
+    #[cfg(test)]
     pub asset_downloader: Option<Arc<dyn AssetDownloader>>,
 }
 
@@ -42,6 +44,8 @@ impl Default for MediaGenContext {
             telemetry: None,
             voice_resolver: None,
             http_config: HttpConfig::default(),
+            #[cfg(test)]
+            submit_lease_ttl_override_ms: None,
             #[cfg(test)]
             asset_downloader: None,
         }

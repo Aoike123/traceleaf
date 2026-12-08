@@ -12,11 +12,44 @@ use studio_video::tools::{
     audio::commit_voice_synthesis_versioned_bytes, ensure_distinct_voice_audio_paths,
     hash::sha256_hex, read_voice_sentence_snapshot, validate_voice,
 };
-use studio_video_drivers::{DriverDescriptor, VoiceTimbreCapability, base64_util};
+use studio_video_drivers::{
+    DriverDescriptor, MediaDriver, MediaDriverRequest, VoiceTimbreCapability, base64_util,
+    resolve_effective_audio_format,
+};
 
 use crate::tools::{arg_str, arg_str_opt};
 
 use super::request::MediaTargets;
+
+/// Locally supported voice audio formats persisted by `.voice.json` commit pipeline.
+pub(super) const SUPPORTED_VOICE_AUDIO_FORMATS: &[&str] = &["wav", "mp3"];
+
+/// Returns `true` when `fmt` is supported by the local voice pipeline (`wav` or `mp3`).
+#[must_use]
+pub(super) fn is_supported_voice_audio_format(fmt: &str) -> bool {
+    let normalized = fmt.trim();
+    SUPPORTED_VOICE_AUDIO_FORMATS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(normalized))
+}
+
+/// Validates the effective TTS output audio format (including `providerOptions` overrides)
+/// before issuing any billable upstream HTTP request.
+pub(super) fn validate_effective_speech_format(
+    request: &MediaDriverRequest,
+    driver: &dyn MediaDriver,
+) -> Result<(), StudioError> {
+    if let Some(effective) = resolve_effective_audio_format(request, driver)
+        && !is_supported_voice_audio_format(&effective)
+    {
+        return Err(StudioError::Validation(format!(
+            "speech audio format `{effective}` for driver `{}` is not supported by local voice pipeline (supported: {})",
+            driver.descriptor().id,
+            SUPPORTED_VOICE_AUDIO_FORMATS.join(", ")
+        )));
+    }
+    Ok(())
+}
 
 /// Resolved voice timbre audio sample supplied by the host vault/asset store.
 #[derive(Clone, Debug)]
@@ -220,6 +253,12 @@ pub(super) async fn build_speech_driver_args(
                 "driver `{}` does not support audio format `{fmt}` (supported: {})",
                 descriptor.id,
                 descriptor.supported_audio_formats().join(", ")
+            )));
+        }
+        if !is_supported_voice_audio_format(fmt) {
+            return Err(StudioError::Validation(format!(
+                "speech audio format `{fmt}` is not supported by local voice pipeline (supported: {})",
+                SUPPORTED_VOICE_AUDIO_FORMATS.join(", ")
             )));
         }
         driver_args.insert("format".to_string(), json!(fmt));

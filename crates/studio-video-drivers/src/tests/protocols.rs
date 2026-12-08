@@ -752,3 +752,201 @@ async fn custom_driver_locks_origin_private_net_and_credentials_to_host_config()
     assert_eq!(seen[0].headers["x-gateway"], "local");
     assert!(!seen[0].headers.contains_key("authorization"));
 }
+
+#[tokio::test]
+async fn custom_driver_freezes_host_headers_and_transforms_across_post_and_get() {
+    use crate::drivers::custom::CustomDriverConfig;
+    use crate::transform::Transform;
+    use std::collections::BTreeMap;
+
+    let mut host_headers = serde_json::Map::new();
+    host_headers.insert("x-tenant-id".into(), json!("host-tenant-a"));
+    host_headers.insert("x-gateway-auth".into(), json!("host-secret-token"));
+
+    let mut resp_fields = BTreeMap::new();
+    resp_fields.insert("job_id".into(), Transform::Pointer("/customId".into()));
+    resp_fields.insert("state".into(), Transform::Pointer("/customPhase".into()));
+    resp_fields.insert("artifacts".into(), Transform::Pointer("/outputs".into()));
+
+    let mut req_fields = BTreeMap::new();
+    req_fields.insert("text_prompt".into(), Transform::Pointer("/prompt".into()));
+
+    let custom = CustomDriver::from_config(CustomDriverConfig {
+        custom_headers: host_headers,
+        request_transform: Some(Transform::Fields(req_fields)),
+        response_transform: Some(Transform::Fields(resp_fields)),
+        ..Default::default()
+    });
+    assert_ne!(custom.protocol_transform_version(), "custom:v1:default");
+
+    let mock = Mock::start(vec![
+        Reply::Json(json!({
+            "customId": "gw-job-1",
+            "customPhase": "queued",
+            "outputs": []
+        })),
+        Reply::Json(json!({
+            "customId": "gw-job-1",
+            "customPhase": "succeeded",
+            "outputs": [{
+                "kind": "image",
+                "mime_type": "image/png",
+                "url": "https://cdn.example.invalid/out.png"
+            }]
+        })),
+    ])
+    .await;
+    let http = mock.client();
+
+    // 1. Request-level attempts to override host auth/tenant headers or transforms are rejected
+    //    with zero HTTP calls.
+    for bad_opts in [
+        json!({ "customHeaders": { "X-Tenant-Id": "attacker-tenant" } }),
+        json!({ "customHeaders": { "x-gateway-auth": "attacker-secret" } }),
+        json!({ "requestTransform": { "pointer": "/prompt" } }),
+        json!({ "request_transform": { "pointer": "/prompt" } }),
+        json!({ "responseTransform": { "fields": { "state": { "literal": "succeeded" } } } }),
+        json!({ "response_transform": { "pointer": "/other" } }),
+    ] {
+        let err = custom
+            .submit(
+                &http,
+                &req(
+                    Operation::Image,
+                    None,
+                    json!({
+                        "prompt": "frozen config",
+                        "options": bad_opts
+                    }),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DriverError::Permanent { .. }), "{err:?}");
+    }
+
+    // 2. Async POST + GET poll both apply the frozen host headers and frozen responseTransform.
+    let submitted = custom
+        .submit(
+            &http,
+            &req(Operation::Image, None, json!({ "prompt": "frozen config" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.state, JobState::Queued);
+    let remote = submitted.remote_job(Operation::Image).unwrap();
+    assert_eq!(remote.id, "gw-job-1");
+
+    let polled = custom.poll(&http, &remote).await.unwrap();
+    assert_eq!(polled.state, JobState::Succeeded);
+    assert_eq!(polled.assets.len(), 1);
+    assert_eq!(
+        polled.assets[0].url.as_deref(),
+        Some("https://cdn.example.invalid/out.png")
+    );
+
+    let seen = mock.received().await;
+    assert_eq!(seen.len(), 2);
+    for r in &seen {
+        assert_eq!(r.headers["x-tenant-id"], "host-tenant-a");
+        assert_eq!(r.headers["x-gateway-auth"], "host-secret-token");
+    }
+    assert_eq!(
+        seen[0].json()["arguments"],
+        json!({ "text_prompt": "frozen config" })
+    );
+}
+
+#[test]
+fn resolve_effective_audio_format_covers_direct_provider_options_and_defaults() {
+    let openai = driver("openai-compatible");
+    let minimax = driver("minimax");
+    let ark = driver("ark");
+
+    // Non-speech operation returns None.
+    assert_eq!(
+        crate::resolve_effective_audio_format(
+            &req(Operation::Image, None, json!({"prompt": "hi"})),
+            openai,
+        ),
+        None
+    );
+
+    // Defaults to mp3 when omitted.
+    assert_eq!(
+        crate::resolve_effective_audio_format(
+            &req(Operation::Speech, None, json!({"text": "hello"})),
+            openai,
+        )
+        .as_deref(),
+        Some("mp3")
+    );
+
+    // Direct format wins when specified.
+    assert_eq!(
+        crate::resolve_effective_audio_format(
+            &req(
+                Operation::Speech,
+                None,
+                json!({"text": "hello", "format": "FLAC"})
+            ),
+            openai,
+        )
+        .as_deref(),
+        Some("flac")
+    );
+
+    // Provider-specific overrides are detected (openai response_format, minimax audio_setting.format, ark audio_params.format).
+    assert_eq!(
+        crate::resolve_effective_audio_format(
+            &req(
+                Operation::Speech,
+                None,
+                json!({
+                    "text": "hello",
+                    "providerOptions": {
+                        "openai-compatible": { "response_format": "flac" }
+                    }
+                })
+            ),
+            openai,
+        )
+        .as_deref(),
+        Some("flac")
+    );
+    assert_eq!(
+        crate::resolve_effective_audio_format(
+            &req(
+                Operation::Speech,
+                None,
+                json!({
+                    "text": "hello",
+                    "format": "wav",
+                    "providerOptions": {
+                        "minimax": { "audio_setting": { "format": "flac" } }
+                    }
+                })
+            ),
+            minimax,
+        )
+        .as_deref(),
+        Some("flac")
+    );
+    assert_eq!(
+        crate::resolve_effective_audio_format(
+            &req(
+                Operation::Speech,
+                None,
+                json!({
+                    "text": "hello",
+                    "providerOptions": {
+                        "ark": { "audio_params": { "format": "pcm" } }
+                    }
+                })
+            ),
+            ark,
+        )
+        .as_deref(),
+        Some("pcm")
+    );
+}

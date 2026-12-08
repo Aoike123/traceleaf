@@ -18,7 +18,7 @@ use super::voice::{VoiceAssetResolver, build_speech_driver_args, validate_voice_
 /// to prevent oversized local files from exhausting bridge memory before upload.
 const MAX_I2V_FRAME_BYTES: u64 = 32 * 1024 * 1024;
 
-const FORBIDDEN_PROVIDER_OPTION_KEYS: [&str; 9] = [
+const FORBIDDEN_PROVIDER_OPTION_KEYS: [&str; 13] = [
     "base",
     "baseUrl",
     "base_url",
@@ -28,6 +28,10 @@ const FORBIDDEN_PROVIDER_OPTION_KEYS: [&str; 9] = [
     "allow_local_test_endpoint",
     "allowNoKey",
     "allow_no_key",
+    "requestTransform",
+    "request_transform",
+    "responseTransform",
+    "response_transform",
 ];
 
 fn is_sensitive_custom_header(name: &str) -> bool {
@@ -101,6 +105,7 @@ pub(super) fn validate_provider_options(args: &Value) -> Result<(), StudioError>
     check_provider_options_tree(opts)
 }
 
+#[derive(Clone)]
 pub(super) struct MediaTargets {
     pub prompt_or_text: String,
     pub target_rel: String,

@@ -53,6 +53,8 @@ pub const ENDPOINT_GENERATION_SQL: &str =
 pub const CONFIG_VERSION_AND_OVERRIDES_SQL: &str =
     include_str!("../migrations/0011_config_version_and_overrides.sql");
 pub const LEASE_GENERATION_SQL: &str = include_str!("../migrations/0012_lease_generation.sql");
+pub const MEDIA_DISPATCH_IDEMPOTENCY_SQL: &str =
+    include_str!("../migrations/0013_media_dispatch_idempotency.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -99,6 +101,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         CONFIG_VERSION_AND_OVERRIDES_SQL,
     ),
     (12, "0012_lease_generation.sql", LEASE_GENERATION_SQL),
+    (
+        13,
+        "0013_media_dispatch_idempotency.sql",
+        MEDIA_DISPATCH_IDEMPOTENCY_SQL,
+    ),
 ];
 
 #[non_exhaustive]

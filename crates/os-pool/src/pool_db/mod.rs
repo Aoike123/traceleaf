@@ -22,11 +22,13 @@ pub(crate) use ambiguities::{
     initialize_ambiguities, open_ambiguities, resolution_times, resolve_ambiguities, save_ambiguity,
 };
 pub(crate) use dispatch::{
-    expire_submitting_dispatch_lease, is_job_latched_in_ledger, lookup_dispatch_by_job_id,
-    lookup_dispatch_by_request_key, lookup_dispatches_by_base_key,
+    DbClaimResult, claim_dispatch_slot_and_intent, claim_resume_poll_lease,
+    expire_submitting_dispatch_lease, is_job_latched_in_ledger, logical_base_request_key,
+    lookup_dispatch_by_job_id, lookup_dispatch_by_request_key, lookup_dispatches_by_base_key,
     mark_dispatch_ambiguous_with_lease, mark_dispatch_failed_if_submitting_with_lease,
-    record_dispatch_accepted_with_lease, record_dispatch_completed_with_lease,
-    record_dispatch_intent_with_options,
+    parse_slot_index, preserve_late_dispatch_confirmation,
+    record_dispatch_accepted_with_poll_lease, record_dispatch_completed_with_lease,
+    record_dispatch_intent_with_options, renew_dispatch_lease, verify_dispatch_lease_owner,
 };
 pub use endpoints::PoolEndpointStore;
 pub(crate) use endpoints::{
