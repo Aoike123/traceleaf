@@ -249,7 +249,7 @@ impl CliOrchestrator {
                 }
                 Err(err) => return Err(DriverFailure::Terminal(RuntimeError::Pool(err))),
             };
-            let ep = &lease.endpoint;
+            let ep = lease.endpoint();
             turn.last_endpoint_id = Some(ep.id.clone());
             if excluded.contains(&ep.id) {
                 return Err(DriverFailure::Terminal(error(
@@ -278,7 +278,7 @@ impl CliOrchestrator {
             turn.drain_steers(history);
             let token = secret()?;
             turn.redactor.add(&token);
-            if let Some(s) = &lease.secret {
+            if let Some(s) = lease.secret() {
                 turn.redactor.add(s);
             }
             for msg in &mut history.messages {
@@ -340,7 +340,7 @@ impl CliOrchestrator {
                 model: model.map(str::to_owned),
                 gate_url: server.url.clone(),
                 session_token: token,
-                api_secret: lease.secret.clone(),
+                api_secret: lease.secret().cloned(),
                 resume_session_id: None,
                 guardrails,
             };
@@ -444,7 +444,7 @@ impl CliOrchestrator {
         cleanup_ok: bool,
         adaptive_single_pool: bool,
     ) -> Option<CliFailureAction> {
-        let endpoint_id = lease.endpoint.id.as_str();
+        let endpoint_id = lease.endpoint_id();
         let outcome_to_report = if e.quota_exhausted {
             Some(EndpointOutcome::QuotaExhausted {
                 resets_at_ms: e.resets_at_ms,

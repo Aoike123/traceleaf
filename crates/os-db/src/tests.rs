@@ -139,7 +139,7 @@ fn migration_preserves_data_and_relink_preserves_identity() -> Result<(), DbErro
             |r| r.get(0),
         )?)
     })?;
-    assert_eq!(table_count, 39);
+    assert_eq!(table_count, 43);
     Ok(())
 }
 
@@ -157,7 +157,7 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     let config = DbConfig::file(temp.0.join("db.sqlite"));
     let db = OsDb::open(&config)?;
     let applied = migrations(&db)?;
-    assert_eq!(applied.len(), 9);
+    assert_eq!(applied.len(), 12);
     assert_eq!(
         (applied[0].0, applied[0].1.as_str()),
         (1, "0001_schema.sql")
@@ -193,6 +193,18 @@ fn migration_versions_and_defaults_are_applied_once_across_reopens() -> Result<(
     assert_eq!(
         (applied[8].0, applied[8].1.as_str()),
         (9, "0009_cleanup_quarantine_and_quota_keys.sql")
+    );
+    assert_eq!(
+        (applied[9].0, applied[9].1.as_str()),
+        (10, "0010_endpoint_generation.sql")
+    );
+    assert_eq!(
+        (applied[10].0, applied[10].1.as_str()),
+        (11, "0011_config_version_and_overrides.sql")
+    );
+    assert_eq!(
+        (applied[11].0, applied[11].1.as_str()),
+        (12, "0012_lease_generation.sql")
     );
     assert!(applied.iter().all(|(_, _, time)| *time > 0));
     let fk_violations: Vec<(String, i64, String, i64)> = db.with_conn(|conn| {

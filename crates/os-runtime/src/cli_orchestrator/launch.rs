@@ -657,6 +657,19 @@ priority = 999
                 }
                 cmd.arg("-");
             }
+            CliProtocol::Custom(ref custom_proto) => {
+                let has_sandbox_args = driver.sandbox_args.iter().any(|a| !a.trim().is_empty());
+                if home.is_none() && !has_sandbox_args {
+                    return Err(error(format!(
+                        "custom CLI protocol `{custom_proto}` requires non-empty sandbox_args or isolated auth_mode"
+                    )));
+                }
+                cmd.args(&driver.args).args(&driver.sandbox_args);
+                if let Some(dir) = &home {
+                    env.insert("MERIDIAN_ACP_ISOLATED_HOME".into(), dir.into());
+                    env.insert("MERIDIAN_CLI_ISOLATED_HOME".into(), dir.into());
+                }
+            }
         }
 
         cmd.env_clear()

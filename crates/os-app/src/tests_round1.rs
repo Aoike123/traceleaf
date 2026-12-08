@@ -1062,6 +1062,16 @@ async fn third_studio_plugin_registers_persists_employee_across_reopen_creates_m
                     std::collections::HashSet::from(["research_note".into()]),
                 )]),
                 extra_media_drivers: vec![make_custom_driver()],
+                extra_llm_protocols: vec![(
+                    "research_wire_v1".into(),
+                    os_runtime::wire::WireFamily::OpenaiCompletions,
+                )],
+                extra_cli_protocol_descriptors: vec![os_pool::CliProtocolDescriptor {
+                    id: "research_cli_v1".into(),
+                    display_name: "Research CLI".into(),
+                    transport: "stdio_jsonrpc".into(),
+                    is_builtin: false,
+                }],
                 ..Default::default()
             },
         )
@@ -1085,6 +1095,30 @@ async fn third_studio_plugin_registers_persists_employee_across_reopen_creates_m
                 .any(|d| d.id == "custom_ninth")
         );
         assert!(!boot.cli_presets.is_empty());
+        for builtin_llm in os_pool::builtin_llm_protocol_descriptors() {
+            assert!(
+                boot.llm_protocol_descriptors.contains(&builtin_llm),
+                "BootstrapState missing builtin LLM protocol `{}`",
+                builtin_llm.id
+            );
+        }
+        assert!(
+            boot.llm_protocol_descriptors
+                .iter()
+                .any(|d| d.id == "research_wire_v1" && !d.is_builtin)
+        );
+        for builtin_cli in os_pool::builtin_cli_protocol_descriptors() {
+            assert!(
+                boot.cli_protocol_descriptors.contains(&builtin_cli),
+                "BootstrapState missing builtin CLI protocol `{}`",
+                builtin_cli.id
+            );
+        }
+        assert!(
+            boot.cli_protocol_descriptors
+                .iter()
+                .any(|d| d.id == "research_cli_v1" && !d.is_builtin)
+        );
 
         let ws = app
             .register_workspace("research", &ws_root.to_string_lossy(), None)
@@ -1822,7 +1856,20 @@ async fn unknown_protocol_corrupt_json_and_unknown_cost_telemetry_surface_errors
         })
         .await
         .unwrap();
-    assert!(app.list_pool_endpoints().await.is_err());
+    let listed_unk = app.list_pool_endpoints().await.unwrap();
+    let bad_ep = listed_unk
+        .iter()
+        .find(|v| v.endpoint.id == "ep_bad")
+        .expect("unknown-protocol endpoint must remain inspectable in catalog");
+    assert!(matches!(
+        bad_ep.endpoint.endpoint_kind,
+        EndpointKind::LlmApi {
+            protocol: LlmProtocol::Unknown(ref raw),
+            ..
+        } if raw == "not_a_real_protocol"
+    ));
+    let probe_unk_err = app.probe_pool_endpoint("ep_bad").await.unwrap_err();
+    assert!(matches!(probe_unk_err, AppError::InvalidArgument(_)));
 
     app.db()
         .write_async(|tx| {

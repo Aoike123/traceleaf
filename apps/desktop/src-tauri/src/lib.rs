@@ -66,8 +66,9 @@ impl BackgroundForwarders {
     }
 
     async fn shutdown_with_timeout(&self, timeout: std::time::Duration) {
+        use std::future::Future;
         let _ = self.stop_tx.send(true);
-        let mut handles = self
+        let handles = self
             .handles
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
@@ -75,21 +76,38 @@ impl BackgroundForwarders {
         if handles.is_empty() {
             return;
         }
-        let drain = async {
-            while let Some(handle) = handles.pop() {
-                let _ = handle.await;
-            }
+        let mut active: Vec<Option<tauri::async_runtime::JoinHandle<()>>> =
+            handles.into_iter().map(Some).collect();
+        let timed_out = if timeout.is_zero() {
+            true
+        } else {
+            tokio::time::timeout(
+                timeout,
+                std::future::poll_fn(|cx| {
+                    let mut any_pending = false;
+                    for slot in &mut active {
+                        if let Some(handle) = slot.as_mut() {
+                            match std::pin::Pin::new(handle).poll(cx) {
+                                std::task::Poll::Ready(_) => *slot = None,
+                                std::task::Poll::Pending => any_pending = true,
+                            }
+                        }
+                    }
+                    if any_pending {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(())
+                    }
+                }),
+            )
+            .await
+            .is_err()
         };
-        if timeout.is_zero() || tokio::time::timeout(timeout, drain).await.is_err() {
-            for handle in handles {
+        if timed_out {
+            for handle in active.into_iter().flatten() {
                 handle.abort();
             }
         }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    async fn shutdown(&self) {
-        self.shutdown_with_timeout(FORWARDER_SHUTDOWN_TIMEOUT).await;
     }
 }
 
@@ -111,10 +129,43 @@ fn forward_events<R: tauri::Runtime>(
             let notified = wakeup.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match app_core.take_attention_updates().await {
-                Ok(items) => {
-                    for item in items {
-                        let _ = handle.emit(EVENT_ATTENTION_UPDATED, item);
+            match app_core.peek_attention_updates().await {
+                Ok(entries) => {
+                    let mut ack_seqs = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        match entry.item {
+                            Ok(item) => match handle.emit(EVENT_ATTENTION_UPDATED, item) {
+                                Ok(()) => ack_seqs.push(entry.seq),
+                                Err(e) => app_core.record_background_error(
+                                    "attention_updates_emit",
+                                    e.to_string(),
+                                ),
+                            },
+                            Err(err_msg) => {
+                                app_core.record_background_error(
+                                    "attention_outbox_decode",
+                                    err_msg.clone(),
+                                );
+                                if let Err(e) = app_core
+                                    .quarantine_attention_update(
+                                        entry.seq,
+                                        &entry.attention_id,
+                                        &err_msg,
+                                    )
+                                    .await
+                                {
+                                    app_core.record_background_error(
+                                        "attention_outbox_quarantine",
+                                        e.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !ack_seqs.is_empty()
+                        && let Err(e) = app_core.ack_attention_updates(&ack_seqs).await
+                    {
+                        app_core.record_background_error("attention_outbox_ack", e.to_string());
                     }
                 }
                 Err(e) => app_core.record_background_error("attention_updates", e.to_string()),
@@ -275,20 +326,23 @@ async fn shutdown_desktop_resources(
     state: Option<&AppState>,
     total_timeout: std::time::Duration,
 ) {
-    let deadline = tokio::time::Instant::now() + total_timeout;
-    if let Some(forwarders) = forwarders {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        forwarders.shutdown_with_timeout(remaining).await;
-    }
-    if let Some(state) = state {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let errors = state.app.shutdown_with_timeout(remaining).await;
-        for (studio_id, err) in errors {
-            state
-                .app
-                .record_background_error(&format!("studio_shutdown:{studio_id}"), err.to_string());
+    let forwarder_fut = async {
+        if let Some(forwarders) = forwarders {
+            forwarders.shutdown_with_timeout(total_timeout).await;
         }
-    }
+    };
+    let app_fut = async {
+        if let Some(state) = state {
+            let errors = state.app.shutdown_with_timeout(total_timeout).await;
+            for (studio_id, err) in errors {
+                state.app.record_background_error(
+                    &format!("studio_shutdown:{studio_id}"),
+                    err.to_string(),
+                );
+            }
+        }
+    };
+    tokio::join!(forwarder_fut, app_fut);
 }
 
 /// Builds and runs the Meridian Tauri desktop shell with default options, returning any startup error.
@@ -312,10 +366,10 @@ pub fn try_run_with_options(options: os_app::AppOptions) -> tauri::Result<()> {
                 .ok()
                 .and_then(|mut slot| slot.take())
                 .unwrap_or_default();
-            let _ = &options;
             let fallback = app.path().app_data_dir().ok();
-            let app_state = AppState::open_default(fallback, &app.path().resource_dir()?)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let app_state =
+                AppState::open_default_with_options(fallback, &app.path().resource_dir()?, options)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
             let (forwarders, stop_rx) = BackgroundForwarders::new();
             app.manage(app_state);
             forward_events(app.handle(), &app.state::<AppState>(), &forwarders, stop_rx);
@@ -936,7 +990,7 @@ mod tests {
         assert!(
             app.background_errors()
                 .iter()
-                .any(|e| e.source == "studio_shutdown"),
+                .any(|e| e.source() == "studio_shutdown"),
             "hung studio timeout should be recorded in background errors"
         );
     }

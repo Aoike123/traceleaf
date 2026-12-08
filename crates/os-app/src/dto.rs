@@ -214,6 +214,10 @@ pub struct BootstrapState {
     pub media_driver_descriptors: Vec<DriverDescriptor>,
     #[serde(default)]
     pub cli_presets: Vec<CliDriverPresetView>,
+    #[serde(default)]
+    pub llm_protocol_descriptors: Vec<os_pool::LlmProtocolDescriptor>,
+    #[serde(default)]
+    pub cli_protocol_descriptors: Vec<os_pool::CliProtocolDescriptor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

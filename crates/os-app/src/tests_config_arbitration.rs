@@ -1453,7 +1453,7 @@ async fn create_thread_atomically_rejects_concurrent_employee_or_hub_mutation_be
     ctrl_role.release();
     let role_err = create_handle.await.unwrap().unwrap_err();
     assert!(
-        matches!(role_err, AppError::Conflict(_)),
+        role_err.is_conflict(),
         "expected Conflict when employee role changed before INSERT, got: {role_err:?}"
     );
 
@@ -1490,7 +1490,7 @@ async fn create_thread_atomically_rejects_concurrent_employee_or_hub_mutation_be
     ctrl_hub.release();
     let hub_err = create_hub_handle.await.unwrap().unwrap_err();
     assert!(
-        matches!(hub_err, AppError::Conflict(_)),
+        hub_err.is_conflict(),
         "expected Conflict when combo_hub was deleted before INSERT, got: {hub_err:?}"
     );
 

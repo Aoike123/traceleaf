@@ -190,6 +190,8 @@ impl MeridianApp {
             studio_descriptors: self.studios.descriptors(),
             media_driver_descriptors: self.media_drivers.descriptors(),
             cli_presets: self.list_cli_driver_presets(),
+            llm_protocol_descriptors: self.llm_protocol_registry.descriptors().to_vec(),
+            cli_protocol_descriptors: self.cli_protocol_registry.descriptors().to_vec(),
         })
     }
 

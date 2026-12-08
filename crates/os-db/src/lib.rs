@@ -7,6 +7,7 @@ mod records;
 mod catalog;
 mod governance;
 mod json;
+pub mod lease_generation;
 mod ledger;
 mod mcn;
 mod org;
@@ -47,6 +48,11 @@ pub const DISPATCH_LEASE_AND_CLEANUP_JOBS_SQL: &str =
     include_str!("../migrations/0008_dispatch_lease_and_cleanup_jobs.sql");
 pub const CLEANUP_QUARANTINE_AND_QUOTA_KEYS_SQL: &str =
     include_str!("../migrations/0009_cleanup_quarantine_and_quota_keys.sql");
+pub const ENDPOINT_GENERATION_SQL: &str =
+    include_str!("../migrations/0010_endpoint_generation.sql");
+pub const CONFIG_VERSION_AND_OVERRIDES_SQL: &str =
+    include_str!("../migrations/0011_config_version_and_overrides.sql");
+pub const LEASE_GENERATION_SQL: &str = include_str!("../migrations/0012_lease_generation.sql");
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_schema.sql", SCHEMA_SQL),
@@ -86,6 +92,13 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0009_cleanup_quarantine_and_quota_keys.sql",
         CLEANUP_QUARANTINE_AND_QUOTA_KEYS_SQL,
     ),
+    (10, "0010_endpoint_generation.sql", ENDPOINT_GENERATION_SQL),
+    (
+        11,
+        "0011_config_version_and_overrides.sql",
+        CONFIG_VERSION_AND_OVERRIDES_SQL,
+    ),
+    (12, "0012_lease_generation.sql", LEASE_GENERATION_SQL),
 ];
 
 #[non_exhaustive]

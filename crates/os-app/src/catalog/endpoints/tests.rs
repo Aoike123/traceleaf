@@ -5,10 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use os_core::CredentialVault;
-use os_pool::{
-    CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol, PoolEndpoint,
-    PoolEndpointStore,
-};
+use os_pool::{CliAuthMode, CliBackend, CliProtocol, EndpointKind, LlmProtocol, PoolEndpointStore};
 use os_runtime::AgentRuntime;
 use studio_video_bridge::VideoWorkerConfig;
 use zeroize::Zeroizing;

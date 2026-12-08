@@ -276,12 +276,12 @@ impl NativeLoopDriver {
                     }
                     Err(err) => return Err(DriverFailure::Terminal(error(err))),
                 };
-                let ep = &lease.endpoint;
+                let ep = lease.endpoint();
                 if let Some(snap) = &pinned_snapshot
                     && (ep.id != snap.endpoint_id
-                        || lease.generation != snap.generation
-                        || lease.credential_digest != snap.credential_digest
-                        || lease.origin != snap.origin)
+                        || lease.generation() != snap.generation
+                        || lease.credential_digest() != snap.credential_digest
+                        || lease.origin() != snap.origin.as_deref())
                 {
                     return Err(DriverFailure::Terminal(error(
                         "endpoint binding mutated after studio write",
@@ -299,9 +299,9 @@ impl NativeLoopDriver {
                 };
                 let current_snapshot = PinnedEndpointSnapshot {
                     endpoint_id: ep.id.clone(),
-                    generation: lease.generation,
-                    credential_digest: lease.credential_digest.clone(),
-                    origin: lease.origin.clone(),
+                    generation: lease.generation(),
+                    credential_digest: lease.credential_digest().to_owned(),
+                    origin: lease.origin().map(str::to_owned),
                 };
                 if failed.is_some()
                     || step_endpoint_id
@@ -319,8 +319,8 @@ impl NativeLoopDriver {
                 if let Some((from, reason)) = failed.take() {
                     turn.failover(from, ep.id.clone(), reason);
                 }
-                if let Some(secret) = &lease.secret {
-                    turn.redactor.add(secret.as_str());
+                if let Some(secret) = lease.secret_str() {
+                    turn.redactor.add(secret);
                     for message in &mut history.messages {
                         turn.redactor.message(message);
                     }
@@ -339,7 +339,7 @@ impl NativeLoopDriver {
                     wire_protocols,
                     protocol,
                     base_url,
-                    lease.secret.as_ref().map(|s| s.as_str()),
+                    lease.secret_str(),
                     &effective_model,
                     effort,
                     &system,

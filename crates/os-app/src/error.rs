@@ -108,6 +108,21 @@ impl AppError {
         matches!(self.category(), ErrorCategory::TransientDatabase)
     }
 
+    /// Returns `true` when the failure is any database error (transient or permanent).
+    #[must_use]
+    pub fn is_database(&self) -> bool {
+        matches!(
+            self.category(),
+            ErrorCategory::TransientDatabase | ErrorCategory::PermanentDatabase
+        )
+    }
+
+    /// Returns `true` when the failure represents a concurrency or state conflict.
+    #[must_use]
+    pub fn is_conflict(&self) -> bool {
+        matches!(self.category(), ErrorCategory::Conflict)
+    }
+
     /// Rebuilds the error with a contextual message while preserving its category.
     #[must_use]
     pub fn with_detail(&self, detail: String) -> Self {

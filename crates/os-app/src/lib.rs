@@ -188,8 +188,12 @@ pub struct AppOptions {
     pub extra_media_drivers: Vec<Arc<dyn studio_video_drivers::MediaDriver>>,
     /// Additional custom LLM wire protocol adapters registered alongside built-ins.
     pub extra_llm_protocols: Vec<(String, WireFamily)>,
+    /// Additional custom LLM protocol descriptors exposed in `BootstrapState`.
+    pub extra_llm_protocol_descriptors: Vec<os_pool::LlmProtocolDescriptor>,
     /// Additional custom CLI frame drivers registered by `driver_id`.
     pub extra_cli_protocols: Vec<(String, Arc<CliFrameDriver>)>,
+    /// Additional custom CLI protocol descriptors exposed in `BootstrapState`.
+    pub extra_cli_protocol_descriptors: Vec<os_pool::CliProtocolDescriptor>,
 }
 
 pub(crate) fn default_role_tools() -> HashMap<(String, String), HashSet<String>> {
@@ -321,6 +325,8 @@ pub struct MeridianApp {
     pub(crate) studios: Arc<StudioRegistry>,
     pub(crate) role_tools: HashMap<(String, String), HashSet<String>>,
     pub(crate) media_drivers: Arc<studio_video_drivers::MediaDriverRegistry>,
+    pub(crate) llm_protocol_registry: os_pool::LlmProtocolRegistry,
+    pub(crate) cli_protocol_registry: os_pool::CliProtocolRegistry,
     pub(crate) thread_config_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) video_studio: Arc<VideoStudioBridge>,
     pub(crate) code_studio: Arc<CodeStudio>,
@@ -411,6 +417,7 @@ impl MeridianApp {
                 "worktree_root cannot use unexpanded `~`".into(),
             ));
         }
+        Self::validate_startup_paths(&db_path, &data_dir, &worktree_root)?;
 
         // Read-only preflight on preexisting DBs before OsDb::open creates dirs/WAL or migrates.
         if let Some(ro_conn) = OsDb::open_read_only_existing(&db_path)? {
@@ -731,12 +738,42 @@ impl MeridianApp {
             role_tools.entry(key).or_default().extend(tools);
         }
         let mut wire_protocols = WireProtocolRegistry::new();
+        let mut llm_protocol_registry = os_pool::LlmProtocolRegistry::with_builtins();
+        for desc in options.extra_llm_protocol_descriptors {
+            llm_protocol_registry
+                .try_register(desc)
+                .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
+        }
         for (name, family) in options.extra_llm_protocols {
-            wire_protocols.register(name, family);
+            wire_protocols.register(name.clone(), family);
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !llm_protocol_registry.contains(trimmed) {
+                let wire_family = match family {
+                    WireFamily::OpenaiCompletions => "openai_completions",
+                    WireFamily::OpenaiResponses => "openai_responses",
+                    WireFamily::AnthropicMessages => "anthropic_messages",
+                    WireFamily::GoogleGenerativeAi => "google_generative_ai",
+                };
+                llm_protocol_registry
+                    .try_register(os_pool::LlmProtocolDescriptor {
+                        id: trimmed.to_owned(),
+                        display_name: trimmed.to_owned(),
+                        wire_family: wire_family.to_owned(),
+                        supports_responses: family == WireFamily::OpenaiResponses,
+                        is_builtin: false,
+                    })
+                    .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
+            }
         }
         let mut cli_drivers = CliDriverRegistry::default();
         for (driver_id, frame_driver) in options.extra_cli_protocols {
             cli_drivers.register_for_driver_id(driver_id, frame_driver);
+        }
+        let mut cli_protocol_registry = os_pool::CliProtocolRegistry::with_builtins();
+        for desc in options.extra_cli_protocol_descriptors {
+            cli_protocol_registry
+                .try_register(desc)
+                .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
         }
         let config = RuntimeConfig {
             studios: studios.as_map().clone(),
@@ -773,6 +810,8 @@ impl MeridianApp {
             studios,
             role_tools,
             media_drivers,
+            llm_protocol_registry,
+            cli_protocol_registry,
             thread_config_locks,
             video_studio,
             code_studio,
@@ -903,18 +942,19 @@ impl MeridianApp {
         let studios = self.studios.clone();
         let mut studio_task =
             tokio::spawn(async move { studios.shutdown_all_with_timeout(rem_studios).await });
-        let errors = match tokio::time::timeout(rem_studios, &mut studio_task).await {
+        let outer_grace = rem_studios.saturating_add(Duration::from_millis(250));
+        let errors = match tokio::time::timeout(outer_grace, &mut studio_task).await {
             Ok(Ok(report)) => {
                 for (plugin_id, err) in &report.errors {
                     self.record_background_error("studio_shutdown", format!("{plugin_id}: {err}"));
                 }
+                let mut errors = report.errors;
                 for plugin_id in &report.timed_out_plugins {
-                    self.record_background_error(
-                        "studio_shutdown",
-                        format!("studio `{plugin_id}` shutdown timed out"),
-                    );
+                    let msg = format!("studio `{plugin_id}` shutdown timed out");
+                    self.record_background_error("studio_shutdown", msg.clone());
+                    errors.push((plugin_id.clone(), os_studio_sdk::StudioError::Message(msg)));
                 }
-                report.errors
+                errors
             }
             Ok(Err(join_err)) => {
                 self.record_background_error("studio_shutdown", format!("join failed: {join_err}"));

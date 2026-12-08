@@ -254,39 +254,15 @@ fn generation_to_i64(gen_id: u64) -> i64 {
 pub(crate) fn ensure_lease_generation_schema(
     conn: &os_db::rusqlite::Connection,
 ) -> Result<(), os_db::DbError> {
-    let has_col: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('resource_leases') WHERE name = 'lease_generation')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_col {
-        conn.execute_batch(
-            "ALTER TABLE resource_leases ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 1;",
-        )?;
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS resource_lease_seq (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            next_generation INTEGER NOT NULL
-        );
-        INSERT OR IGNORE INTO resource_lease_seq (id, next_generation) VALUES (1, 1);",
-    )?;
-    Ok(())
+    os_db::lease_generation::ensure_lease_generation_schema(conn)
 }
 
 fn allocate_lease_generation_tx(
     tx: &os_db::rusqlite::Transaction<'_>,
+    lease_key: &str,
 ) -> Result<u64, os_db::DbError> {
     ensure_lease_generation_schema(tx)?;
-    let seq: i64 = tx.query_row(
-        "SELECT next_generation FROM resource_lease_seq WHERE id = 1",
-        [],
-        |r| r.get(0),
-    )?;
-    tx.execute(
-        "UPDATE resource_lease_seq SET next_generation = next_generation + 1 WHERE id = 1",
-        [],
-    )?;
+    let seq = os_db::lease_generation::allocate_next_lease_generation(tx, lease_key)?;
     Ok(u64::try_from(seq.max(1)).unwrap_or(1))
 }
 
@@ -314,11 +290,6 @@ impl StudioLeases {
     #[cfg(test)]
     pub(crate) fn set_acquire_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
         *lock_state(&self.acquire_hook) = Some(Arc::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_post_first_delete_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *lock_state(&self.post_first_delete_hook) = Some(Arc::new(hook));
     }
 
     #[cfg(test)]
@@ -689,7 +660,7 @@ fn claim_single_lease_sync(
                 "LEASE_CONFLICT: {scoped_owned} is already in use by {holder_owned}"
             ))));
         }
-        let generation = allocate_lease_generation_tx(tx)?;
+        let generation = allocate_lease_generation_tx(tx, &attempt.lease_key)?;
         if tx.try_acquire_conn(&attempt, generation)? {
             Ok(Ok((attempt, generation)))
         } else {
@@ -1262,7 +1233,7 @@ impl StudioLeases {
                                 "LEASE_CONFLICT: {scoped_key} is already in use by {holder_for_tx}"
                             )));
                         }
-                        let generation = allocate_lease_generation_tx(tx)?;
+                        let generation = allocate_lease_generation_tx(tx, &scoped_key)?;
                         let lease = os_db::ResourceLease {
                             lease_key: scoped_key.clone(),
                             holder_thread: holder_for_tx.clone(),

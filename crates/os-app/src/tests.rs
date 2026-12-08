@@ -2508,7 +2508,7 @@ async fn cleanup_evicts_runtime_cache_sticky_routes_worktree_and_captures() {
         .await
         .unwrap();
     app.pool_router()
-        .report(&lease.endpoint.id, EndpointOutcome::Ok { latency_ms: 10 });
+        .report(lease.endpoint_id(), EndpointOutcome::Ok { latency_ms: 10 });
     drop(lease);
     assert!(app.pool_router().has_sticky_for_thread(&tid));
 
@@ -3118,9 +3118,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let list_err = app.list_pool_endpoints().await.unwrap_err();
     assert!(
-        matches!(app.list_pool_endpoints().await, Err(AppError::Database(_))),
-        "corrupt pool_endpoints.config_json must return AppError::Database"
+        list_err.is_database(),
+        "corrupt pool_endpoints.config_json must return database error, got {list_err:?}"
     );
     app.db()
         .write_async(|tx| {
@@ -3142,9 +3143,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let rr_err1 = app.list_role_routes().await.unwrap_err();
     assert!(
-        matches!(app.list_role_routes().await, Err(AppError::Database(_))),
-        "corrupt role_routes.primary_track_json must return AppError::Database"
+        rr_err1.is_database(),
+        "corrupt role_routes.primary_track_json must return database error, got {rr_err1:?}"
     );
     app.db()
         .write_async(|tx| {
@@ -3157,9 +3159,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let rr_err2 = app.list_role_routes().await.unwrap_err();
     assert!(
-        matches!(app.list_role_routes().await, Err(AppError::Database(_))),
-        "corrupt role_routes.fallback_chain_json must return AppError::Database"
+        rr_err2.is_database(),
+        "corrupt role_routes.fallback_chain_json must return database error, got {rr_err2:?}"
     );
 
     // 3. global_assets.tags_json & metadata_json
@@ -3175,12 +3178,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let ga_err1 = app.list_global_assets(None).await.unwrap_err();
     assert!(
-        matches!(
-            app.list_global_assets(None).await,
-            Err(AppError::Database(_))
-        ),
-        "corrupt global_assets.tags_json must return AppError::Database"
+        ga_err1.is_database(),
+        "corrupt global_assets.tags_json must return database error, got {ga_err1:?}"
     );
     app.db()
         .write_async(|tx| {
@@ -3192,12 +3193,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let ga_err2 = app.list_global_assets(None).await.unwrap_err();
     assert!(
-        matches!(
-            app.list_global_assets(None).await,
-            Err(AppError::Database(_))
-        ),
-        "corrupt global_assets.metadata_json must return AppError::Database"
+        ga_err2.is_database(),
+        "corrupt global_assets.metadata_json must return database error, got {ga_err2:?}"
     );
 
     // 4. browser_sessions cursor_json & pending_approval_json
@@ -3214,12 +3213,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let bs_err1 = app.get_browser_session(&thr.thread_id).await.unwrap_err();
     assert!(
-        matches!(
-            app.get_browser_session(&thr.thread_id).await,
-            Err(AppError::Database(_))
-        ),
-        "corrupt browser_sessions.cursor_json must return AppError::Database"
+        bs_err1.is_database(),
+        "corrupt browser_sessions.cursor_json must return database error, got {bs_err1:?}"
     );
     let tid = thr.thread_id.clone();
     app.db()
@@ -3232,12 +3229,10 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let bs_err2 = app.get_browser_session(&thr.thread_id).await.unwrap_err();
     assert!(
-        matches!(
-            app.get_browser_session(&thr.thread_id).await,
-            Err(AppError::Database(_))
-        ),
-        "corrupt browser_sessions.pending_approval_json must return AppError::Database"
+        bs_err2.is_database(),
+        "corrupt browser_sessions.pending_approval_json must return database error, got {bs_err2:?}"
     );
 
     // 5. attention_queue.payload_json & outbox
@@ -3258,19 +3253,15 @@ async fn corrupt_json_in_catalog_assets_browser_and_attention_surfaces_database_
         })
         .await
         .unwrap();
+    let aq_err = app.list_attention_queue(None).await.unwrap_err();
     assert!(
-        matches!(
-            app.list_attention_queue(None).await,
-            Err(AppError::Database(_))
-        ),
-        "corrupt attention_queue.payload_json must return AppError::Database"
+        aq_err.is_database(),
+        "corrupt attention_queue.payload_json must return database error, got {aq_err:?}"
     );
+    let ao_err = app.take_attention_updates().await.unwrap_err();
     assert!(
-        matches!(
-            app.take_attention_updates().await,
-            Err(AppError::Database(_))
-        ),
-        "corrupt attention_outbox payload_json must return AppError::Database"
+        ao_err.is_database(),
+        "corrupt attention_outbox payload_json must return database error, got {ao_err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -3412,13 +3403,10 @@ async fn playbooks_seed_run_propagates_non_conflict_database_errors() {
         .set_run_tier(&thr.thread_id, "pb_test_role", Some("budget".into()))
         .await
         .expect_err("non-conflict DB failure during calendar run seeding must propagate");
-    match err {
-        AppError::Database(msg) => assert!(
-            msg.contains("injected playbook insert failure"),
-            "unexpected database message: {msg}"
-        ),
-        other => panic!("expected AppError::Database, got {other:?}"),
-    }
+    assert!(
+        err.is_database() && err.to_string().contains("injected playbook insert failure"),
+        "expected database error with injected message, got {err:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

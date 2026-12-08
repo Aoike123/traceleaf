@@ -684,6 +684,14 @@ async fn held_writes_release_async_cancelled_mid_batch_cleans_remaining_leases()
     };
     assert!(db.try_acquire_lease(&l1).unwrap());
     assert!(db.try_acquire_lease(&l2).unwrap());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE resource_leases SET lease_generation = 2 WHERE lease_key = ?1",
+            [&l2.lease_key],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     increment_active_call_lease(
         &leases.active_call_leases,
         ("thr_hc".into(), l1.lease_key.clone()),
@@ -769,6 +777,14 @@ async fn held_writes_release_async_cancelled_mid_batch_cleans_remaining_leases()
         expires_at_ms: now + 30_000,
     };
     assert!(db.try_acquire_lease(&l3).unwrap());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE resource_leases SET lease_generation = 3 WHERE lease_key = ?1",
+            [&l3.lease_key],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     increment_active_call_lease(
         &leases.active_call_leases,
         ("thr_hc".into(), l3.lease_key.clone()),
@@ -925,7 +941,7 @@ async fn call_write_timeout_keeps_writer_lease_held_until_barrier_exits() {
     let started_wait = started.notified();
     tokio::pin!(started_wait);
     started_wait.as_mut().enable();
-    let caller_fut = leases1.call_write(
+    let mut caller_fut = Box::pin(leases1.call_write(
         plugin1,
         &ctx1,
         ToolCall {
@@ -933,8 +949,7 @@ async fn call_write_timeout_keeps_writer_lease_held_until_barrier_exits() {
             name: "write".into(),
             arguments: json!({}),
         },
-    );
-    tokio::pin!(caller_fut);
+    ));
     tokio::select! {
         _ = &mut caller_fut => panic!("writer_1 should block on barrier"),
         () = &mut started_wait => {}
@@ -987,7 +1002,10 @@ async fn call_write_timeout_keeps_writer_lease_held_until_barrier_exits() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let res = acquired_after
-        .expect("writer_1 should release lease after unblocking")
+        .unwrap_or_else(|| {
+            let active = lock_state(&leases.active_call_leases()).clone();
+            panic!("writer_1 should release lease after unblocking; active={active:?}");
+        })
         .unwrap();
     assert!(res.ok);
 
