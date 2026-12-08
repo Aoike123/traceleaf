@@ -1,6 +1,6 @@
 # Meridian 项目宪法（Constitution）
 
-> 状态：AMENDED（Phase 0 架构锁定修正 · Constitutional Lock v2.1.0）
+> 状态：AMENDED（Phase 0 架构锁定修正 · Module & Test Cohesive Sizing 修正案 · Constitutional Lock v2.2.0）
 > 适用范围：Meridian 全仓（`crates/os-*` 内核层 + `crates/os-app` 组合根 + `crates/studio-*` 工作室 + `apps/desktop` Tauri 壳层 + `apps/web` 前端 + `workers/video-node` + 测试与门禁脚本）
 > 规范镜像：本文与 [`.specify/memory/constitution.md`](../../.specify/memory/constitution.md) 为同一宪法的双路径同步文本，二者红线与治理条款必须保持 100% 一致；与历史草案或局部设计文档冲突时，以本宪法及 `docs/specs/` 规范为准。
 
@@ -94,7 +94,7 @@
 1. **创作者白话纪律**：用户可见界面严禁出现内部工具名（`vw_*`、`mcp__*`）、字段名（`role_id`、`productKind`、`active_leaf_id`、`view_kind`）、原始 JSON、系统绝对路径、感叹号或客套语。
 2. **3A 静态重设计解耦与 `docs/specs/FEEL_SPEC.md` 物理动效保护（Red Line 2）**：
    - **Phase 3A 静态重设计范围**：经本宪法修正案授权，Phase 3A 可按三栏「左栏纵向插件列 + 部门员工树 | 动态 `code`/`video` 中央视窗 | 联动右栏 | 顶栏悬浮 `agy-lens`」结构重塑静态视觉层级、卡片表面纵深、排版呼吸感、图标精致度、信息密度与组件美学（对标 **Claude Code Desktop / Figma / DaVinci Resolve / Grok Bot**），并同步收敛 `docs/specs/IA_AND_UI_DESIGN.md` 与测试断言，然后独立提交。
-   - **Phase 3B 物理动效与交互手感硬约束（持续保护）**：`docs/specs/FEEL_SPEC.md` 中的核心物理动效与微交互手感受保护，未经 §4.2 正式修订程序严禁私自弱化：`cubic-bezier(0.16, 1, 0.3, 1)`（`130ms / 150ms / 220ms`）、`cubic-bezier(0.22, 1, 0.36, 1)`（`150ms / 220–280ms`）、`240ms` `::details-content`、布局过渡禁令（仅 GPU 合成属性）、`scrollbar-gutter: stable`、`>= 65%` 视频主舞台空间占比、`Shift+\` 记忆收放与 5 级 `Esc` 退栈顺序、无限画布可打断缩放/漫游/吸附/非模态编辑浮窗、`cy-drill` 原地展开零跳动（`<= 1px`）及 `@media (prefers-reduced-motion: reduce)` 降级。
+   - **Phase 3B 物理动效与交互手感硬约束（持续保护）**：`docs/specs/FEEL_SPEC.md` 中的核心物理动效与微交互手感受保护，未经 §4.3 正式修订程序严禁私自弱化：`cubic-bezier(0.16, 1, 0.3, 1)`（`130ms / 150ms / 220ms`）、`cubic-bezier(0.22, 1, 0.36, 1)`（`150ms / 220–280ms`）、`240ms` `::details-content`、布局过渡禁令（仅 GPU 合成属性）、`scrollbar-gutter: stable`、`>= 65%` 视频主舞台空间占比、`Shift+\` 记忆收放与 5 级 `Esc` 退栈顺序、无限画布可打断缩放/漫游/吸附/非模态编辑浮窗、`cy-drill` 原地展开零跳动（`<= 1px`）及 `@media (prefers-reduced-motion: reduce)` 降级。
    - 静态检查 `npm --workspace=apps/web run check:ui-feel`、结构卫生测试 `apps/web/tests/workbench-structure.test.ts` 与 Playwright 护栏 `npm --workspace=apps/web run test:feel`（含 WCAG 2.2 AA 与 `>= 24×24px` 命中区）必须 100% 通过。
 3. **运行时账本与防重熔断底线**：
    - 所有 LLM 遥测必须严格分列 `output_tokens` 与 `reasoning_tokens`，并按 `dedupe_key` 在数据库层唯一去重落账。
@@ -105,12 +105,22 @@
 
 ## 4. 宪法治理、变更流程与合规门禁（Governance & Enforcement）
 
-### 4.1 最高效力与规划约束
+### 4.1 模块与测试统一内聚体量标准（Module & Test Cohesive Sizing Standard · v2.2.0 新增工程护栏）
+
+> 生产模块与测试/E2E 套件**同标准适用**，不存在纯测试豁免（`os-app/src/tests.rs`、`ipc_tests.rs`、`cli_sessions.rs` 等纯测试文件不再豁免体量盘点）：
+
+1. **统一体量阈值**：单一源码文件（生产模块、内联测试、外置测试与 E2E 套件一视同仁）目标体量 `300–600` 行；超过 `800` 行必须主动拆分；`1,000` 行为硬性上限。超过 `600` 行即视为拆分预警，禁止继续增长。
+2. **内聚拆分边界**：拆分必须沿真实内聚边界进行——按业务域、状态机或契约（IPC/DTO/协议）边界切分，产出语义完整子模块；严禁按行数机械均分或按任务轮次命名。
+3. **禁止轮次式命名与尾部无限追加**：严禁 `tests_round1.rs`、`step-c1-*.ts` 等按开发轮次/步骤命名的文件；严禁向既有单体 `tests.rs` 无限尾部追加用例——新增行为域必须新建按域命名的测试文件或迁移至既有同域套件。
+4. **辅助代码复用与去重**：优先复用同 Crate/测试套件本地的 helper（fixture 构造器、mock 驱动、临时目录工具），合并冗余 setup/teardown；去重合并严禁丢失任何行为断言——每一条既有断言（含错误路径、边界值与 fail-closed 语义）在重组后必须原样保留并通过。
+5. **台账对齐**：本标准与 `docs/design/architecture-overview.md` §3「模块拆分明细与次级大文件边界台账」及 §3.3 统一体量标准保持一致；架构台账盘点不再排除纯测试文件。
+
+### 4.2 最高效力与规划约束
 
 - 本宪法（`docs/specs/CONSTITUTION.md` 与 `.specify/memory/constitution.md`）具有最高治理效力，优先于任何局部设计草案、旧仓库迁移惯例或代码便捷实现。
-- 任何后续规格编写（`/speckit-specify`）、技术规划（`/speckit-plan`）、任务拆解（`/speckit-tasks`）、一致性审查（`/speckit-analyze`）及代码评审，必须逐条核验 4 条核心红线与第 2–3 节冻结约束。
+- 任何后续规格编写（`/speckit-specify`）、技术规划（`/speckit-plan`）、任务拆解（`/speckit-tasks`）、一致性审查（`/speckit-analyze`）及代码评审，必须逐条核验 4 条核心红线、第 2–3 节冻结约束与 §4.1 模块/测试统一体量标准。
 
-### 4.2 正式规范变更流程（Amendment Procedure）
+### 4.3 正式规范变更流程（Amendment Procedure）
 
 任何拟修订本宪法、`docs/specs/FEEL_SPEC.md` 硬参数、`docs/specs/IPC_CONTRACT.md` 冻结契约或 `docs/specs/IA_AND_UI_DESIGN.md` 空间架构的变更，必须严格履行以下 4 步：
 
@@ -122,13 +132,13 @@
    - `MINOR`：新增红线/治理章节，或实质性收紧可验证执行边界；
    - `PATCH`：无语义变化的措辞澄清、排版修正或文件路径同步。
 
-### 4.3 红线自动化门禁矩阵与已知缺口清单
+### 4.4 红线自动化门禁矩阵与已知缺口清单
 
 | 红线 | 当前自动化门禁 | 当前人工/待补门禁缺口 |
 | :--- | :--- | :--- |
 | **Red Line 1**（净室融合 / 零软链 / 零 shim / 零 `@deepseek-ai/*`） | `apps/web`: `check:ui-feel` + `workbench-structure.test.ts`；`workers/video-node`: `worker.test.ts`（`Exit Gate #1`）；全仓 DAG / reparse point 静态门禁已落地 | 持续在每次发布前执行全仓静态 hygiene 扫描 |
 | **Red Line 2**（D65 单一暗房 / 零散值 Hex / 3B 物理动效保护） | `npm --workspace=apps/web run check:ui-feel`（含 `tokens.css` 外 Hex 零容忍、布局过渡禁令、原生控件禁令）、`workbench-structure.test.ts`、`npm --workspace=apps/web run test:feel`（含 `feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA） | Phase 3A/3B 重设计后同步更新 `test:feel` 断言以覆盖三栏动态视窗、左栏纵向插件列、联动右栏与悬浮 `agy-lens`，同时保持 3B 物理动效硬约束零漂移 |
 | **Red Line 3**（工作区零 `.meridian/` / `.vw/` + 互不包含） | `os-core::path_guard`、`studio-code` worktree/path_guard 测试、`studio-video` trash/path_guard 测试、`studio-video-bridge` `zero_node`/`one_shot` 测试、`workers/video-node` `remotion-runner.test.ts` / `worker.test.ts`；`state.rs` 已移除 `.meridian-data` CWD 回退、`crates/os-app/src/catalog/workspace.rs` 已强制互不包含 | 持续验证 `MERIDIAN_DATA_DIR` 与工作区目录隔离测试 |
-| **Red Line 4**（`IPC_CONTRACT.md` 三方同构 + 单向 Crate DAG） | `IPC_CONTRACT.md` 全量 69 命令 / 4 事件 / 8 迁移 / 14 Crate / 8 内置媒体驱动对齐；`crates/os-runtime/Cargo.toml` 零 `studio-*` 依赖；`apps/web/src/lib/bridge/` 唯一 `invokeKernel`/`__TAURI_INTERNALS__` 出口；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | 新增命令（#54–#69）与 `0005`–`0008` 迁移经 §4.2 三方同步注册与测试覆盖 |
+| **Red Line 4**（`IPC_CONTRACT.md` 三方同构 + 单向 Crate DAG） | `IPC_CONTRACT.md` 全量 69 命令 / 4 事件 / 13 迁移（`0001`–`0013`）/ 14 Crate / 8 内置媒体驱动对齐；`crates/os-runtime/Cargo.toml` 零 `studio-*` 依赖；`apps/web/src/lib/bridge/` 唯一 `invokeKernel`/`__TAURI_INTERNALS__` 出口；`apps/desktop`：`cargo test` (`ipc_tests`)；`apps/web`：`bridge-ipc.test.ts`、`workbench-structure.test.ts` | 新增命令（#54–#69）与 `0005`–`0013` 迁移经 §4.3 三方同步注册与测试覆盖 |
 
-**Version**: 2.1.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 2.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-08

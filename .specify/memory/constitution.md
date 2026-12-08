@@ -1,6 +1,6 @@
 # Meridian Constitution
 
-> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v2.1.0 — Phase 0 Final Architecture Amendment). Both documents MUST remain 100% synchronized on every red line, visual charter rule, scope boundary, and governance rule.
+> Canonical Sync Mirror of [`docs/specs/CONSTITUTION.md`](../../docs/specs/CONSTITUTION.md) (Constitutional Lock v2.2.0 — Phase 0 Final Architecture Amendment + Module & Test Cohesive Sizing Amendment). Both documents MUST remain 100% synchronized on every red line, visual charter rule, scope boundary, and governance rule.
 
 ## Core Principles
 
@@ -15,7 +15,7 @@
 
 ### II. Contract-First IPC & Unidirectional Crate DAG (Red Line 4)
 
-- **`docs/specs/IPC_CONTRACT.md` as Sole IPC Authority (Three-Way Parity)**: All frontend-to-backend capabilities MUST strictly conform to the Rust DTOs, all registered Tauri Commands declared in `docs/specs/IPC_CONTRACT.md` (53 baseline commands + 16 Phase 2/R1/R3/org/ComboHub commands = **69 commands** including `switch_track`, `switch_thread_combo_hub`, `probe_pool_endpoint`, `delete_pool_endpoint`, `list_recent_media_jobs`, dynamic `departments`/`employees` CRUD, and N:M `combo_hubs` CRUD), **4** `os://*` event channels (`os://attention-updated`, `os://telemetry-updated`, `os://runtime-event`, `os://runtime-lagged`), and **12** SQLite migrations (`0001`–`0012`) (`apps/desktop/src-tauri/src/{lib.rs,commands.rs}` & `crates/os-app/src/dto.rs` ↔ `apps/web/src/lib/bridge/`).
+- **`docs/specs/IPC_CONTRACT.md` as Sole IPC Authority (Three-Way Parity)**: All frontend-to-backend capabilities MUST strictly conform to the Rust DTOs, all registered Tauri Commands declared in `docs/specs/IPC_CONTRACT.md` (53 baseline commands + 16 Phase 2/R1/R3/org/ComboHub commands = **69 commands** including `switch_track`, `switch_thread_combo_hub`, `probe_pool_endpoint`, `delete_pool_endpoint`, `list_recent_media_jobs`, dynamic `departments`/`employees` CRUD, and N:M `combo_hubs` CRUD), **4** `os://*` event channels (`os://attention-updated`, `os://telemetry-updated`, `os://runtime-event`, `os://runtime-lagged`), **13** SQLite migrations (`0001`–`0013`) (`apps/desktop/src-tauri/src/{lib.rs,commands.rs}` & `crates/os-app/src/dto.rs` ↔ `apps/web/src/lib/bridge/`).
 - **14 Workspace Crates & 8 Built-In Media Drivers**: The root Cargo workspace maintains **14 crates** under strict unidirectional DAG (`crates/os-*` never reverse-depend on `studio-*` or `os-app`; `studio-video-bridge` never reverse-depends on `os-app` or `os-runtime`), and `studio-video-drivers` registers **8 built-in media/voice drivers** (`ark`, `custom`, `dashscope`, `fal`, `minimax`, `openai_compat`, `openrouter`, `replicate`).
 - UI components, contexts, overlays, action helpers, and studio ports (`apps/web/src/{app,shell,stages,studios}`, `lib/thread-actions.ts`, `studios/*/ports/*`) MUST NOT access `window.__TAURI_INTERNALS__` or call `invokeKernel` directly outside `apps/web/src/lib/bridge/`. `fork_thread`, `studio_call_tool`, `switch_track`, `switch_thread_combo_hub`, `probe_pool_endpoint`, `delete_pool_endpoint`, `departments`/`employees`/`combo_hubs` CRUD, and `convertFileSrc` MUST be wrapped exclusively inside `apps/web/src/lib/bridge/`, and undocumented IPC commands or out-of-band HTTP/WebSocket backdoors MUST NOT exist.
 - **Three-Way Parity Mandate**: `docs/specs/IPC_CONTRACT.md`, Tauri/DTO bindings, and `apps/web/src/lib/bridge/` MUST stay 100% synchronized across all registered command signatures, payload/return structs (including `browser_capture_to_thread -> BrowserCaptureResult`), and migration indices.
@@ -96,16 +96,26 @@
 
 ## Engineering & Verification Guardrails
 
+### Module & Test Cohesive Sizing Standard (v2.2.0 New Engineering Guardrail)
+
+> Production modules AND test/E2E suites are governed by the SAME cohesive sizing standard; pure-test files are no longer exempt from sizing ledger inventory (`os-app/src/tests.rs`, `ipc_tests.rs`, `cli_sessions.rs`, etc.):
+
+1. **Unified Sizing Thresholds**: Every single source file (production module, inline test, external test suite, and E2E spec alike) targets `300–600` lines; exceeding `800` lines mandates proactive splitting; `1,000` lines is a hard cap. Crossing `600` lines raises a split warning and further growth is forbidden.
+2. **Cohesive Split Boundaries**: Splits MUST follow real cohesive boundaries — business domain, state machine, or contract (IPC/DTO/protocol) edges — producing semantically complete submodules; mechanical line-count-even partitioning or task-round naming is forbidden.
+3. **Round/Step Naming & Endless Tail-Appending Ban**: Files named after development rounds/steps (e.g., `tests_round1.rs`, `step-c1-*.ts`) MUST NOT exist; endlessly tail-appending cases to an existing monolithic `tests.rs` is forbidden — new behavior domains MUST get a new domain-named test file or migrate into the existing same-domain suite.
+4. **Helper Reuse & Deduplication Without Assertion Loss**: Reuse crate/suite-local helpers (fixture builders, mock drivers, temp-directory tools) first and merge redundant setup/teardown; deduplication MUST NOT drop any behavioral assertion — every existing assertion (error paths, boundary values, and fail-closed semantics included) MUST be preserved verbatim and pass after reorganization.
+5. **Ledger Alignment**: This standard MUST stay aligned with `docs/design/architecture-overview.md` §3 (Secondary Module Ledger) and §3.3 (unified sizing standard); the architecture ledger no longer excludes pure-test files.
+
 | Red Line | Active Automated Gates | Tracked Verification & Enforcement Gaps |
 | :--- | :--- | :--- |
 | **Red Line 1** (Clean-Room / Zero Symlinks & Shims & `@deepseek-ai/*`) | `apps/web`: `check:ui-feel`, `workbench-structure.test.ts`; `workers/video-node`: `worker.test.ts` (`Exit Gate #1`); workspace DAG & reparse-point hygiene gates active | Re-run full-repo static hygiene scan prior to each release |
 | **Red Line 2** (D65 Darkroom, Zero Stray Hexes & 3B Motion Protection) | `npm --workspace=apps/web run check:ui-feel` (0 hex outside `tokens.css` + telemetry allowlist, layout transition ban, native control ban), `workbench-structure.test.ts`, `npm --workspace=apps/web run test:feel` (`feel-guardrails` + `a11y-keyboard` WCAG 2.2 AA) | Update `test:feel` assertions for dynamic 3-column employee viewports, vertical left plugins, context-coupled right panel, and floating `agy-lens` capsule while keeping 3B motion physics zero-drift |
 | **Red Line 3** (Zero `.meridian/` / `.vw/` & Mutual Non-Containment) | `os-core::path_guard`, `studio-code` worktree/path_guard tests, `studio-video` trash/path_guard tests, `studio-video-bridge` `zero_node`/`one_shot` tests, `workers/video-node` `remotion-runner.test.ts` & `worker.test.ts`; `.meridian-data` CWD fallback removed in `state.rs` & mutual non-containment enforced in `crates/os-app/src/catalog/workspace.rs` | Maintain containment tests covering `MERIDIAN_DATA_DIR`, `worktree_root`, and `isolated_home` |
-| **Red Line 4** (`IPC_CONTRACT.md` Parity & Unidirectional DAG) | `IPC_CONTRACT.md` reconciled (69 commands, 4 events, 8 migrations, 14 crates, 8 built-in media drivers); `os-runtime` zero `studio-*` dependency; `lib/bridge/` sole `invokeKernel`/`__TAURI_INTERNALS__` boundary; `cargo test` (`ipc_tests`); `bridge-ipc.test.ts` | Enforce §4.2 three-way registration for `0001`–`0008` migrations and commands #1–#69 |
+| **Red Line 4** (`IPC_CONTRACT.md` Parity & Unidirectional DAG) | `IPC_CONTRACT.md` reconciled (69 commands, 4 events, 13 migrations `0001`–`0013`, 14 crates, 8 built-in media drivers); `os-runtime` zero `studio-*` dependency; `lib/bridge/` sole `invokeKernel`/`__TAURI_INTERNALS__` boundary; `cargo test` (`ipc_tests`); `bridge-ipc.test.ts` | Enforce §4.3 three-way registration for migrations `0001`–`0013` and commands #1–#69 |
 
 ## Governance
 
-- **Supremacy**: This Constitution (synchronized identically between `.specify/memory/constitution.md` and `docs/specs/CONSTITUTION.md`) supersedes all prior repo drafts, local workarounds, and conflicting auxiliary documentation. Every Spec Kit workflow (`/speckit-specify`, `/speckit-plan`, `/speckit-tasks`, `/speckit-analyze`, `/speckit-checklist`, `/speckit-implement`) and PR review MUST verify compliance with Principles I–VI and the Visual Charter.
+- **Supremacy**: This Constitution (synchronized identically between `.specify/memory/constitution.md` and `docs/specs/CONSTITUTION.md`) supersedes all prior repo drafts, local workarounds, and conflicting auxiliary documentation. Every Spec Kit workflow (`/speckit-specify`, `/speckit-plan`, `/speckit-tasks`, `/speckit-analyze`, `/speckit-checklist`, `/speckit-implement`) and PR review MUST verify compliance with Principles I–VI, the Visual Charter, and the Module & Test Cohesive Sizing Standard guardrail.
 - **Amendment Procedure**:
   1. Submit a written amendment proposal specifying target clauses, empirical/architectural rationale, compatibility impact, and updated verification gates. Any change to `docs/specs/FEEL_SPEC.md` hard parameters, `docs/specs/IPC_CONTRACT.md` contracts, or `docs/specs/IA_AND_UI_DESIGN.md` spatial contracts MUST follow this exact procedure.
   2. Obtain explicit approval from the project owner/user before editing any frozen spec file.
@@ -116,4 +126,4 @@
   - `PATCH`: Non-semantic clarifications, typo fixes, or pointer/reference alignment.
 - **Compliance Review**: No feature implementation or refactor is complete until relevant red-line gates pass without skipping or weakening assertions.
 
-**Version**: 2.1.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 2.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-08
