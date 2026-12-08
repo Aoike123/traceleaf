@@ -1,6 +1,10 @@
 @import './telemetry-panes.css';
 @import './telemetry-history.css';
 
+:root {
+  --t-agent: #4c8df6;
+}
+
 /* ---------- Wave 3B · Track 3: telemetry right rail polish ---------- */
 
 /* 4-item subview bar must fit 352–360px without wrapping or horizontal overflow,
@@ -202,22 +206,15 @@
   grid-area: 1 / 1;
   min-width: 0;
   transform-origin: var(--ox, 50%) center;
-}
-.cy-overview {
   transition:
     opacity 180ms var(--ease-lens),
-    transform 220ms var(--ease-lens),
-    visibility 0s linear 0s;
+    transform 220ms var(--ease-lens);
 }
+
 .cy-stage.is-drill .cy-overview {
   opacity: 0;
   transform: translateX(-8px) scale(0.985);
   pointer-events: none;
-  visibility: hidden;
-  transition:
-    opacity 180ms var(--ease-lens),
-    transform 220ms var(--ease-lens),
-    visibility 0s linear 220ms;
 }
 .cy-drill {
   position: absolute;
@@ -230,21 +227,11 @@
   opacity: 0;
   transform: translateX(12px) scale(0.97);
   pointer-events: none;
-  visibility: hidden;
-  transition:
-    opacity 180ms var(--ease-lens),
-    transform 220ms var(--ease-lens),
-    visibility 0s linear 220ms;
 }
 .cy-stage.is-drill .cy-drill {
   opacity: 1;
   transform: translateX(0) scale(1);
   pointer-events: auto;
-  visibility: visible;
-  transition:
-    opacity 180ms var(--ease-lens),
-    transform 220ms var(--ease-lens),
-    visibility 0s linear 0s;
 }
 @media (prefers-reduced-motion: reduce) {
   .cy-overview,

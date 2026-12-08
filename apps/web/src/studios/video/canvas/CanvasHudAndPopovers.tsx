@@ -17,7 +17,7 @@ export interface CanvasHudAndPopoversProps {
   onUndo: () => void;
   onRedo: () => void;
   onZoomChange: (zoom: number) => void;
-  onFitToScreen: () => void;
+  onFitToScreen: (instant: boolean) => void;
   onCycleGridMode: () => void;
   onCreateGroup: () => void;
   onCloseEdgeMenu: () => void;
@@ -114,7 +114,7 @@ export function CanvasHudAndPopovers({
         >
           <ZoomInIcon size={13} />
         </button>
-        <button type="button" className="vw-btn vw-btn-ghost" style={{ height: 24, fontSize: 11 }} onClick={onFitToScreen}>
+        <button type="button" className="vw-btn vw-btn-ghost" style={{ height: 24, fontSize: 11 }} onClick={(event) => onFitToScreen(event.detail === 0)}>
           全览适应
         </button>
         <button type="button" className="vw-btn vw-btn-ghost" style={{ height: 24, fontSize: 11 }} onClick={onCycleGridMode}>
@@ -264,9 +264,9 @@ export function CanvasHudAndPopovers({
                 type="button"
                 role="menuitem"
                 className="vw-context-menu-item"
-                onClick={() => {
+                onClick={(event) => {
                   onCloseContextMenu();
-                  onFitToScreen();
+                  onFitToScreen(event.detail === 0);
                 }}
               >
                 全览适应画布

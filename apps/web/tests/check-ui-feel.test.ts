@@ -21,6 +21,34 @@ interface NegativeFixture {
 
 const NEGATIVE_BYPASS_FIXTURES: NegativeFixture[] = [
   {
+    name: 'telemetry blue outside the telemetry sheet',
+    relPath: 'design/tokens.css',
+    content: ':root { --misplaced: #4c8df6; }',
+    expectMatch: /hardcoded hex.*outside design\/telemetry.css/,
+  },
+  {
+    name: 'non-composited border color',
+    relPath: 'design/border.css',
+    content: '.card { transition: border-color 100ms ease; }',
+    expectMatch: /non-composited transition 'border-color'/,
+  },
+  {
+    name: 'layout write in a named animation frame helper',
+    relPath: 'stage/resize.ts',
+    content: "function resize() { el.style['width'] = '40px'; } window.requestAnimationFrame(() => resize());",
+    expectMatch: /animation frame layout write \(width\)/,
+  },
+  {
+    name: 'animation frame React state feeds JSX dimensions',
+    relPath: 'stage/panel.tsx',
+    content: `function Panel() {
+      const [frame, update] = useState(null);
+      requestAnimationFrame(() => update(pending.current));
+      return <section style={{ height: frame?.height, width: frame?.width }} />;
+    }`,
+    expectMatch: /animation frame layout write/,
+  },
+  {
     name: 'removed stack mentioned in a source comment',
     relPath: 'app/comment.ts',
     content: '// external-seeds',

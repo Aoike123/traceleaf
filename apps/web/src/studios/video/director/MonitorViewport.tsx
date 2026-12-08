@@ -29,7 +29,7 @@ import { formatTimecode } from '../components/OpticalCueStrip.tsx';
 import {
   createMonitorTransformSession,
   createScrubGestureSession,
-} from '../canvas/useCanvasGestures.ts';
+} from './directorGestureSessions.ts';
 import { clampLayerScale, computeJogProgress, mediaTimeAt } from './timelinePreview.ts';
 
 import { CompositeLayerStack } from './MonitorLayers.tsx';

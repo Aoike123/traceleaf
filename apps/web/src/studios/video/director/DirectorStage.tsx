@@ -21,6 +21,7 @@ import { DirectorAudioMixer } from './audioMixer.ts';
 import { MonitorViewport } from './MonitorViewport.tsx';
 import { MultiTrackTimeline } from './MultiTrackTimeline.tsx';
 import {
+  updateClipTime,
   clampTimelineHeight,
   computeDynamicMaxTimelineHeight,
   MONITOR_MIN_STAGE_HEIGHT_PX,
@@ -582,13 +583,7 @@ export function DirectorStage({
         onSeek={onPlayheadChange}
         onSelectLayer={(layer) => onSelectLayer(layer, activeDoc, activeEntry.path)}
         onUpdateLayerTime={(layerId, time) => {
-          mutateActiveDoc((doc) => {
-            const layer = doc.layers.find(item => item.id === layerId);
-            if (!layer || (layer.time.start === time.start && layer.time.duration === time.duration &&
-              (layer.time.in ?? 0) === (time.in ?? 0))) return doc;
-            return { ...doc, layers: doc.layers.map(item => item === layer
-              ? { ...layer, time: { ...layer.time, ...time } } : item) };
-          });
+          mutateActiveDoc(doc => updateClipTime(doc, layerId, time));
         }}
         onSplitLayer={handleSplitLayer}
         onDeleteLayer={handleDeleteLayer}

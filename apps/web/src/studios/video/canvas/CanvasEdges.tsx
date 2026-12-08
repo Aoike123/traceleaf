@@ -1,13 +1,14 @@
 /**
  * SVG Cubic Bezier Lineage Edges (`derive`, `reference`, `depend`) + Draft Edge + Note Pills.
  */
-import { useEffect, useMemo, useRef, type CSSProperties, type MutableRefObject } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, type CSSProperties, type MutableRefObject } from 'react';
 import type { CanvasEdge, CanvasNode, EdgeKind } from '../../../contracts/video-studio.ts';
 import {
   applyNodePreviewOffset,
   computeEdgePathPoints,
+  EMPTY_LIVE_NODE_OFFSETS,
   type LiveNodePreviewOffset,
-} from './useCanvasGestures.ts';
+} from './canvasGestureGeometry.ts';
 
 export { applyNodePreviewOffset, computeEdgePathPoints, type LiveNodePreviewOffset };
 
@@ -36,7 +37,7 @@ export const EDGE_KIND_LABELS: Record<EdgeKind, string> = {
   depend: '依赖',
 };
 
-export function CanvasEdges({
+export const CanvasEdges = memo(function CanvasEdges({
   nodes,
   edges,
   selectedEdgeId,
@@ -46,8 +47,8 @@ export function CanvasEdges({
   liveEdgeSyncRef,
   onSelectEdge,
 }: CanvasEdgesProps) {
-  const pathRefs = useRef<Map<string, SVGPathElement>>(new Map());
-  const hitRefs = useRef<Map<string, SVGPathElement>>(new Map());
+  const lastOffsets = useRef(EMPTY_LIVE_NODE_OFFSETS);
+  const edgeRefs = useRef(new Map<string, SVGGElement>());
   const noteRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   const baseNodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
@@ -60,41 +61,66 @@ export function CanvasEdges({
     return next;
   }, [baseNodeMap, nodePreviewOffsets, nodes]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!liveEdgeSyncRef) return;
-    liveEdgeSyncRef.current = (offsets) => {
-      for (const edge of edges) {
-        const baseFrom = baseNodeMap.get(edge.from);
-        const baseTo = baseNodeMap.get(edge.to);
-        if (!baseFrom || !baseTo) continue;
-        const basePts = computeEdgePathPoints(baseFrom, baseTo);
-        const nextFrom = applyNodePreviewOffset(baseFrom, offsets.get(edge.from));
-        const nextTo = applyNodePreviewOffset(baseTo, offsets.get(edge.to));
-        const nextPts =
-          nextFrom === baseFrom && nextTo === baseTo
-            ? basePts
-            : computeEdgePathPoints(nextFrom, nextTo);
-
-        const pathEl = pathRefs.current.get(edge.id);
-        if (pathEl && pathEl.getAttribute('d') !== nextPts.d) {
-          pathEl.setAttribute('d', nextPts.d);
+    const byNode = new Map<string, CanvasEdge[]>();
+    for (const edge of edges) {
+      for (const id of new Set([edge.from, edge.to])) {
+        const adjacent = byNode.get(id);
+        if (adjacent) adjacent.push(edge);
+        else byNode.set(id, [edge]);
+      }
+    }
+    let previous = new Set<CanvasEdge>();
+    const sync: LiveEdgeSyncFn = offsets => {
+      const active = new Set<CanvasEdge>();
+      for (const id of offsets.keys()) {
+        for (const edge of byNode.get(id) ?? []) active.add(edge);
+      }
+      for (const edge of new Set([...previous, ...active])) {
+        const group = edgeRefs.current.get(edge.id);
+        const from = baseNodeMap.get(edge.from);
+        const to = baseNodeMap.get(edge.to);
+        if (!group || !from || !to) continue;
+        const note = noteRefs.current.get(edge.id);
+        const curve = group.firstElementChild as SVGGElement;
+        const line = group.lastElementChild as SVGLineElement;
+        const src = offsets.get(edge.from);
+        const dst = offsets.get(edge.to);
+        const sx = (src?.dx ?? 0) + (src?.dw ?? 0);
+        const sy = (src?.dy ?? 0) + (src?.dh ?? 0) / 2;
+        const tx = dst?.dx ?? 0;
+        const ty = (dst?.dy ?? 0) + (dst?.dh ?? 0) / 2;
+        // A shared translation preserves the original Bezier. When endpoints move
+        // independently, stretch a unit line between the ports until the model commits.
+        const rigid = sx === tx && sy === ty;
+        curve.style.opacity = rigid ? '' : '0';
+        curve.style.transform = rigid && (sx || sy) ? `translate3d(${sx}px, ${sy}px, 0)` : '';
+        line.style.opacity = rigid ? '' : '1';
+        if (!rigid) {
+          const x = from.x + from.w + sx;
+          const y = from.y + from.h / 2 + sy;
+          const dx = to.x + tx - x;
+          const dy = to.y + to.h / 2 + ty - y;
+          line.style.transform = `matrix(${dx}, ${dy}, ${-dy}, ${dx}, ${sx}, ${sy})`;
+        } else {
+          line.style.transform = '';
         }
-        const hitEl = hitRefs.current.get(edge.id);
-        if (hitEl && hitEl.getAttribute('d') !== nextPts.d) {
-          hitEl.setAttribute('d', nextPts.d);
-        }
-        const noteEl = noteRefs.current.get(edge.id);
-        if (noteEl) {
-          const dMidX = nextPts.midX - basePts.midX;
-          const dMidY = nextPts.midY - basePts.midY;
-          noteEl.style.transform =
-            dMidX === 0 && dMidY === 0
-              ? ''
-              : `translate(-50%, -50%) translate3d(${dMidX}px, ${dMidY}px, 0)`;
+        if (note) {
+          note.style.transform = active.has(edge)
+            ? `translate(-50%, -50%) translate3d(${(sx + tx) / 2}px, ${(sy + ty) / 2}px, 0)`
+            : '';
         }
       }
+      previous = active;
+    };
+    sync(lastOffsets.current);
+    liveEdgeSyncRef.current = offsets => {
+      lastOffsets.current = offsets;
+      sync(offsets);
     };
     return () => {
+      sync(EMPTY_LIVE_NODE_OFFSETS);
       liveEdgeSyncRef.current = null;
     };
   }, [baseNodeMap, edges, liveEdgeSyncRef]);
@@ -153,30 +179,36 @@ export function CanvasEdges({
           const to = nodeMap.get(edge.to);
           if (!from || !to) return null;
           const { d } = computeEdgePathPoints(from, to);
+          const portX = from.x + from.w;
+          const portY = from.y + from.h / 2;
           const selected = edge.id === selectedEdgeId;
           return (
-            <g key={edge.id}>
-              <path
-                ref={(el) => {
-                  if (el) pathRefs.current.set(edge.id, el);
-                  else pathRefs.current.delete(edge.id);
-                }}
-                d={d}
-                className={`vw-edge${selected ? ' is-sel' : ''}`}
+            <g key={edge.id} ref={(el) => {
+              if (el) edgeRefs.current.set(edge.id, el);
+              else edgeRefs.current.delete(edge.id);
+            }}>
+              <g>
+                <path
+                  d={d}
+                  className={`vw-edge${selected ? ' is-sel' : ''}`}
+                  data-kind={edge.kind}
+                  markerEnd={`url(#vw-arrow-${edge.kind})`}
+                />
+                <path
+                  d={d}
+                  className="vw-edge-hit"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectEdge(edge, { x: e.clientX, y: e.clientY });
+                  }}
+                />
+              </g>
+              <line
+                x1={portX} y1={portY} x2={portX + 1} y2={portY}
+                style={{ transformOrigin: `${portX}px ${portY}px` }}
+                opacity="0" vectorEffect="non-scaling-stroke" pointerEvents="none"
+                className={`vw-edge-preview${selected ? ' is-sel' : ''}`}
                 data-kind={edge.kind}
-                markerEnd={`url(#vw-arrow-${edge.kind})`}
-              />
-              <path
-                ref={(el) => {
-                  if (el) hitRefs.current.set(edge.id, el);
-                  else hitRefs.current.delete(edge.id);
-                }}
-                d={d}
-                className="vw-edge-hit"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectEdge(edge, { x: e.clientX, y: e.clientY });
-                }}
               />
             </g>
           );
@@ -308,4 +340,4 @@ export function CanvasEdges({
       })()}
     </>
   );
-}
+});

@@ -15,6 +15,68 @@ import {
   SNAP_SCREEN_PX,
 } from '../src/studios/video/canvas/useCanvasGestures.ts';
 
+import { presentedViewport, screenToWorld } from '../src/studios/video/canvas/useCanvasCamera.ts';
+import { beginNodeDrag } from '../src/studios/video/canvas/canvasNodeDrag.ts';
+import { createEmptyCanvas } from '../src/studios/video/ports/videoPortShared.ts';
+import type { CanvasNode } from '../src/contracts/video-studio.ts';
+
+test('settled visual origin and hit coordinates use the same device-pixel translation', () => {
+  const vp = { x: 14.6, y: -8.2, k: 0.25 };
+  for (const dpr of [1.25, 1.5]) {
+    const display = presentedViewport(vp, false, dpr);
+    const x = Math.round(vp.x * dpr) / dpr;
+    const y = Math.round(vp.y * dpr) / dpr;
+    assert.equal(cameraPresentation(vp, false, dpr).transform, `translate(${x}px, ${y}px) scale(0.25)`);
+    assert.deepEqual(screenToWorld(x, y, display), { x: 0, y: 0 });
+    assert.deepEqual(screenToWorld(x - 5, y + 10, display), { x: -20, y: 40 });
+    assert.equal(presentedViewport(vp, true, dpr), vp);
+  }
+});
+
+test('pointerdown installs cancellation before the first node drag preview or pointerup commit', t => {
+  const events = new EventTarget();
+  const frames = new Map<number, FrameRequestCallback>();
+  for (const [name, value] of Object.entries({
+    window: events,
+    requestAnimationFrame: (callback: FrameRequestCallback) => { frames.set(1, callback); return 1; },
+    cancelAnimationFrame: (id: number) => frames.delete(id),
+  })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  }
+  const doc = createEmptyCanvas('test', 'Test');
+  const node: CanvasNode = { id: 'a', x: 10, y: 20, w: 200, h: 100, kind: 'image',
+    asset: 'a.png', label: 'A', role: 'source', editable: false };
+  doc.nodes = [node];
+  const active = { current: null as (() => void) | null };
+  let selection = ['b'];
+  const down = { pointerId: 1, clientX: 5, clientY: 5, stopPropagation() {} };
+  beginNodeDrag(down as Parameters<typeof beginNodeDrag>[0], node, {
+    doc, stageRef: { current: null }, selectedNodeIds: selection, selectedEdgeId: null,
+    onSelectNodes: ids => { selection = ids; }, onSelectEdge: () => {},
+    activeGestureCleanupRef: active, latestVpRef: { current: doc.viewport },
+    clientToWorld: (x, y) => ({ x, y }), commitViewportImmediate: () => assert.fail('unexpected pan'),
+    onMoveNodes: () => assert.fail('unexpected history entry'), setActiveGesture: () => {}, setGuides: () => {},
+  });
+  const dispatch = (type: string) => events.dispatchEvent(Object.assign(new Event(type), {
+    pointerId: 1, clientX: 85, clientY: 30, altKey: false,
+  }));
+  assert.deepEqual(selection, ['a']);
+  dispatch('pointermove');
+  assert.equal(frames.size, 1);
+  assert.ok(active.current);
+  active.current();
+  dispatch('pointerup');
+  assert.equal(active.current, null);
+  assert.equal(frames.size, 0);
+  assert.deepEqual(selection, ['b']);
+  assert.deepEqual([node.x, node.y], [10, 20]);
+});
+
 test('camera releases its composited layer 120ms after the last zoom frame', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const vp = { x: 14.6, y: -8.2, k: 1.75 };

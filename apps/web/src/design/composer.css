@@ -56,7 +56,6 @@
   border: 1px solid var(--border-control);
   border-radius: var(--r-composer);
   box-shadow: var(--rim-top);
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .composer:focus-within {
   border-color: var(--border-control-hover);
@@ -98,7 +97,6 @@
   background: var(--surface-panel);
   font-size: 12px;
   color: var(--fg);
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .composer-queue-add input:focus:not(:focus-visible) {
   outline: none;
@@ -235,7 +233,6 @@
   font-size: 11px;
   color: var(--dim);
   flex: none;
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .composer-revert-btn:hover:not(:disabled) {
   background: var(--raise);

@@ -12,7 +12,7 @@
 | 唯一缓动曲线（空间/暗房） | `cubic-bezier(0.16, 1, 0.3, 1)`（`--ease`） | 干脆利落的机械快门感，快出慢停 |
 | 动效三档时长 | 常规反馈 `130ms`（`--dur-fast`，含 `scale(0.985)` 按压触感）· 收起退场 `150ms`（`--dur-out`）· 展开入场 `220ms`（`--dur-in`） | 防止拖泥带水，保持专业创作工具确定性；退场快于入场 |
 | 遥测/悬浮微曲线（来自 `agy-lens`） | `cubic-bezier(0.22, 1, 0.36, 1)`（`--ease-lens`）· 悬停/退场 `150ms` · 展开入场 `220ms` · 图表 bloom `220–280ms` | 顶栏 `Overview` / `agy-lens` 浮层与仪器点阵安静微反馈 |
-| 布局过渡禁令 | **禁止**对 `width` / `height` / `left` / `top` / `grid-template-*` / `all` 加 CSS `transition`；仅允许 GPU 合成属性（`transform` / `opacity` / `scale`）及 `color` / `border-color` / `background-color`；悬停动效门控于 `@media (hover: hover) and (pointer: fine)` | 消除侧栏开合时 `ResizeObserver` 逐帧重排抖动；触控设备不产生幽灵 hover |
+| 布局过渡禁令 | **禁止**对 `width` / `height` / `left` / `top` / `grid-template-*` / `all` 加 CSS `transition`；仅允许 GPU 合成属性（`opacity` / `transform` / `translate` / `rotate` / `scale`）；颜色与边框色即时切换；悬停动效门控于 `@media (hover: hover) and (pointer: fine)` | 消除侧栏开合时 `ResizeObserver` 逐帧重排抖动；触控设备不产生幽灵 hover |
 | 滚动条防抖动 | 侧栏、覆盖面板、浮层滚动区（`.tb-lens-body` / `.tb-overview-list` / `.cy-drill` / `.asset-detail-drawer`）与滚动流固定 `overflow-y: auto` + `scrollbar-gutter: stable`（6px 哑炭细条） | 切换部门/员工、切换 `agy-lens` 标签或展开折叠时，避免出现横向跳动 |
 | 顶栏与配光条高度 | 全局单一顶栏 `40px`；视频创作面次级配光条 `26px` | 与 4px 栅格和左右栏头 `40px` 像素级齐平 |
 | 视频主舞台空间预算 | `1440px` 下主舞台（画布/检视器+时间线）占宽 **>= 65%**；进入 `video` 视窗时外层左主栏支持自动收敛为 `48px` 极简图标轨 | 画面、画布与时间线是第一主角，绝不让两层侧栏挤扁创作区 |

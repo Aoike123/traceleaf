@@ -1,3 +1,5 @@
+import type { CompositionDocument } from '../../../contracts/video-studio.ts';
+
 export const RULER_LEAD_IN = 16;
 export const TIMELINE_MIN_HEIGHT_PX = 150;
 export const TIMELINE_MIN_HEIGHT_COMPACT_PX = 112;
@@ -80,6 +82,19 @@ export function normalizeLayerTimePatch(
     duration: nextDuration,
     in: nextIn,
   };
+}
+
+export function clipTimeChanged(current: ClipTimeValues, patch: Partial<ClipTimeValues>): boolean {
+  const initial = normalizeLayerTimePatch(current, {});
+  const next = normalizeLayerTimePatch(current, patch);
+  return initial.start !== next.start || initial.duration !== next.duration || initial.in !== next.in;
+}
+
+export function updateClipTime(doc: CompositionDocument, layerId: string, patch: ClipTimeValues): CompositionDocument {
+  const layer = doc.layers.find(item => item.id === layerId);
+  if (!layer || !clipTimeChanged(layer.time, patch)) return doc;
+  const time = { ...layer.time, ...patch };
+  return { ...doc, layers: doc.layers.map(item => item === layer ? { ...layer, time } : item) };
 }
 
 export function clampLayerScale(scale: number): number {

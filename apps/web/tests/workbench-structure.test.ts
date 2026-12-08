@@ -297,19 +297,13 @@ test('extensible StudioDescriptorRegistry: 3rd studio (research) registers dynam
 });
 
 test('tracked source modules fit the constitutional 1,000-line ceiling', () => {
-  // Temporary exceptions for the remaining C4-2/C4-3 splits. Remove in C4-3.
   const repo = path.resolve(WEB_ROOT, '../..');
-  const pending = new Set([
-    'apps/web/src/studios/video/canvas/useCanvasGestures.ts',
-    'apps/web/scripts/check-ui-feel.mjs',
-    'apps/web/src/design/video-canvas.css',
-  ]);
   const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
     { cwd: repo, encoding: 'utf8' }).split('\0');
   const violations = [];
   for (const file of files) {
     // Generated dependency lockfiles and binary assets are not source modules.
-    if (!file || file === 'Cargo.lock' || file === 'package-lock.json' || pending.has(file)) continue;
+    if (!file || file === 'Cargo.lock' || file === 'package-lock.json') continue;
     const data = fs.readFileSync(path.join(repo, file));
     if (data.includes(0)) continue;
     const contents = data.toString('utf8');

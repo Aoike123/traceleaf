@@ -120,9 +120,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition:
-    transform var(--vw-dur-fast) var(--vw-ease),
-    border-color var(--vw-dur-fast) var(--vw-ease);
+  transition: transform var(--vw-dur-fast) var(--vw-ease);
 }
 .vw-dir-tp-primary:active:not(:disabled) {
   transform: scale(0.985);
@@ -403,7 +401,6 @@
   padding: 0;
   cursor: grab;
   user-select: none;
-  transition: border-color var(--vw-dur-fast) var(--vw-ease);
 }
 .vw-dir-clip-inner {
   position: relative;

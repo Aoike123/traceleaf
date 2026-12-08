@@ -247,6 +247,7 @@ export function InfiniteCanvas({
     marqueeRefs,
     doc,
     selectedNodeIds,
+    selectedEdgeId,
     onSelectNodes,
     onSelectEdge,
     onViewportChange,
@@ -270,11 +271,8 @@ export function InfiniteCanvas({
 
   useEscapeLayer(
     3,
-    Boolean(gestures.activeGesture || gestures.marqueeActive || gestures.draftLink),
-    () => {
-      gestures.cancelActiveGesture();
-      return true;
-    },
+    true,
+    gestures.cancelActiveGesture,
     'canvas-gesture',
     stageRef,
   );
@@ -297,6 +295,16 @@ export function InfiniteCanvas({
     }
     return hidden;
   }, [doc.groups]);
+
+  const selectEdgeAt = useCallback((edge: CanvasEdge, anchor: { x: number; y: number }) => {
+    onSelectEdge(edge.id);
+    setEdgeMenu({ edge, anchor });
+  }, [onSelectEdge]);
+  const visibleNodes = useMemo(() => doc.nodes.filter(node => !collapsedGroupHiddenIds.has(node.id)),
+    [doc.nodes, collapsedGroupHiddenIds]);
+  const visibleEdges = useMemo(() => doc.edges.filter(edge =>
+    !collapsedGroupHiddenIds.has(edge.from) && !collapsedGroupHiddenIds.has(edge.to)),
+    [doc.edges, collapsedGroupHiddenIds]);
 
   const singleSelectedNode =
     selectedNodeIds.length === 1 ? doc.nodes.find((n) => n.id === selectedNodeIds[0]) ?? null : null;
@@ -412,16 +420,13 @@ export function InfiniteCanvas({
         ))}
 
         <CanvasEdges
-          nodes={doc.nodes.filter((n) => !collapsedGroupHiddenIds.has(n.id))}
-          edges={doc.edges.filter((e) => !collapsedGroupHiddenIds.has(e.from) && !collapsedGroupHiddenIds.has(e.to))}
+          nodes={visibleNodes}
+          edges={visibleEdges}
           selectedEdgeId={selectedEdgeId}
           draftLink={gestures.draftLink}
           invZoom={invZoom}
           liveEdgeSyncRef={liveEdgeSyncRef}
-          onSelectEdge={(edge, anchor) => {
-            onSelectEdge(edge.id);
-            setEdgeMenu({ edge, anchor });
-          }}
+          onSelectEdge={selectEdgeAt}
         />
 
         {gestures.guides.v.map((x, idx) => <div key={`vg-${idx}`} className="vw-guide is-v" style={{ left: x }} />)}

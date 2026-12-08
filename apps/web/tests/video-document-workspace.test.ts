@@ -12,6 +12,7 @@ import {
   undoCompositionHistory,
   type CompositionHistoryMap,
 } from '../src/studios/video/director/timelineHistory.ts';
+import { computeClipDragPreview, updateClipTime } from '../src/studios/video/director/timelinePreview.ts';
 import { reloadSingleConflictedSlot } from '../src/studios/video/state/useVideoWorkspace.ts';
 import { compositionSaveSlot, type WorkspaceSaves } from '../src/studios/video/state/workspaceSaveQueue.ts';
 import {
@@ -272,4 +273,21 @@ test('Asset Hub locked batch empty-trash snapshots ids/count and retains only fa
   assert.equal(outcome.remainingSnapshot?.count, 1);
   assert.deepEqual(outcome.remainingSnapshot?.ids, ['asset_2']);
   assert.match(outcome.summaryMessage, /Shot 2/);
+});
+
+test('clamped clip move retains both history stacks and the original layer precision', () => {
+  const doc = createEmptyComposition('scene');
+  doc.layers = [{ id: 'clip', name: 'Clip', trackId: 'video', source: 'clip.mp4',
+    time: { start: 0, duration: 3.3333, rate: 1.25 } }];
+  const moved = updateClipTime(doc, 'clip', { start: 2, duration: 3.3333 });
+  const history = pushCompositionHistory({}, 'scene', doc, moved);
+  const undone = undoCompositionHistory(history, 'scene', moved);
+  const current = undone.nextDoc!;
+  const drag = computeClipDragPreview({ origStart: 0, duration: 3.3333, deltaX: -40,
+    pxPerSec: 26, snapTargets: [0] });
+  const next = updateClipTime(current, 'clip', drag.committedTime);
+  assert.equal(next, current);
+  assert.equal(updateClipTime(current, 'clip', { start: 0.001, duration: 3.33, in: 0 }), current);
+  assert.equal(pushCompositionHistory(undone.map, 'scene', current, next), undone.map);
+  assert.deepEqual(redoCompositionHistory(undone.map, 'scene', current).nextDoc, moved);
 });

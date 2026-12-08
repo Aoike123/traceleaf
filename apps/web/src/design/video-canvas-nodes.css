@@ -1,0 +1,391 @@
+/* ---------- 5. Infinite Spatial Canvas, Nodes (All 9 Kinds), Edges, Groups & Pins ---------- */
+.vw-canvas-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.vw-figstage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  background-color: var(--vw-stage);
+  background-image:
+    radial-gradient(circle, rgba(255, 255, 255, 0.1) 1.1px, transparent 1.1px),
+    radial-gradient(circle, rgba(255, 255, 255, 0.055) 0.9px, transparent 0.9px);
+  background-size: 120px 120px, 24px 24px;
+}
+
+.vw-figstage.is-grid-fade {
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.085) 1.1px, transparent 1.1px);
+  background-size: 120px 120px;
+}
+
+.vw-figstage.is-grid-off {
+  background-image: none;
+}
+
+.vw-figstage.is-panning {
+  cursor: grab;
+}
+
+.vw-figstage.is-linking,
+.vw-figstage.is-drawing {
+  cursor: crosshair;
+}
+
+.vw-figstage.is-drop {
+  outline: 2px solid rgba(229, 154, 56, 0.55);
+  outline-offset: -3px;
+}
+
+.vw-cam {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+}
+.vw-cam.is-camera-moving {
+  will-change: transform;
+}
+
+/* Group Frames */
+.vw-groupframe {
+  position: absolute;
+  z-index: var(--vw-z-base);
+  border-radius: var(--vw-r-lg);
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.02);
+  pointer-events: none;
+}
+
+.vw-groupframe.is-running {
+  border-style: solid;
+  border-color: var(--vw-sel);
+}
+
+.vw-glabel {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--vw-r);
+  background: var(--vw-panel);
+  border: 1px solid var(--vw-line);
+  color: var(--vw-text);
+  font-size: var(--vw-fs-3);
+  font-weight: var(--vw-fw-bold);
+  white-space: nowrap;
+  cursor: pointer;
+  z-index: 5;
+  transform-origin: 0 100%;
+  scale: max(1, var(--inv-zoom, 1));
+}
+
+.vw-glabel:hover {
+  background: var(--vw-raise);
+  border-color: var(--vw-sel);
+}
+
+.vw-glabel-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--vw-sel);
+  flex: none;
+}
+
+/* SVG Lineage Edges */
+.vw-edges {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.vw-edge,
+.vw-edge-preview {
+  fill: none;
+  stroke: var(--vw-text-3);
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+
+.vw-edge[data-kind='derive'],
+.vw-edge-preview[data-kind='derive'] {
+  stroke: var(--vw-sel);
+}
+
+.vw-edge[data-kind='reference'],
+.vw-edge-preview[data-kind='reference'] {
+  stroke: var(--vw-ok);
+  stroke-dasharray: 6 4;
+}
+
+.vw-edge[data-kind='depend'],
+.vw-edge-preview[data-kind='depend'] {
+  stroke: var(--vw-text-3);
+  stroke-dasharray: 2 3;
+}
+
+.vw-edge.is-sel,
+.vw-edge-preview.is-sel,
+.vw-edge.is-draft {
+  stroke: var(--vw-sel-2);
+  stroke-width: 2.25;
+}
+
+.vw-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.vw-edge-note {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  min-width: max(26px, calc(26px * var(--inv-zoom, 1)));
+  min-height: max(26px, calc(26px * var(--inv-zoom, 1)));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: var(--vw-r-sm);
+  border: 1px solid var(--vw-line);
+  background: var(--vw-panel);
+  color: var(--vw-text-2);
+  font-size: var(--vw-fs-4);
+  white-space: nowrap;
+  z-index: 7;
+  cursor: pointer;
+}
+.vw-edge-note > span {
+  display: inline-block;
+}
+.vw-edge-note.is-unannotated {
+  padding: 2px 6px;
+}
+.vw-edge-note.is-sel {
+  border-color: var(--vw-sel);
+  color: var(--vw-sel-2);
+}
+
+/* Canvas Specimen Cards (Flat-by-default, closed 1px hairline, 1.5px concentric tungsten reticle) */
+.vw-node {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+  border-radius: var(--vw-r-lg);
+  border: 1px solid var(--vw-line);
+  background: var(--vw-card);
+  color: var(--vw-text);
+  box-shadow: none;
+  cursor: grab;
+}
+
+.vw-node.is-dragging {
+  cursor: grabbing;
+  will-change: transform;
+  transition: none;
+  z-index: 13;
+}
+
+.vw-node:hover {
+  border-color: rgba(255, 255, 255, 0.24);
+  z-index: 4;
+}
+
+.vw-node.is-sel {
+  border: calc(1.5px / var(--k, 1)) solid var(--vw-sel);
+  z-index: 12;
+}
+
+.vw-node.is-reading {
+  border: calc(1.5px / var(--k, 1)) solid var(--vw-ok);
+}
+
+.vw-node.is-stale {
+  border: calc(1.5px / var(--k, 1)) dashed var(--vw-warn);
+}
+
+.vw-figstage.is-lod-hidden .vw-node-outer-title {
+  display: none;
+}
+
+.vw-figstage.is-lod-compact .vw-node-foot,
+.vw-figstage.is-lod-hidden .vw-node-foot {
+  display: none;
+}
+
+.vw-node-outer-title {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 5px);
+  max-width: 100%;
+  padding: 1px 4px;
+  border-radius: var(--vw-r-sm);
+  background: var(--vw-stage);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--vw-fs-4);
+  line-height: var(--vw-lh-4);
+  font-weight: var(--vw-fw-strong);
+  color: var(--vw-text-2);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.vw-node.is-sel .vw-node-outer-title {
+  color: var(--vw-sel-2);
+}
+
+.vw-node-media-box {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--vw-monitor);
+  border-radius: calc(var(--vw-r-lg) - 1px) calc(var(--vw-r-lg) - 1px) 0 0;
+  overflow: hidden;
+}
+
+.vw-node-media-box img,
+.vw-node-media-box video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+}
+
+.vw-node-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
+  font-size: var(--vw-fs-3);
+  line-height: var(--vw-lh-3);
+  color: var(--vw-text-2);
+}
+
+.vw-node-foot {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: rgba(10, 11, 14, 0.86);
+  border-top: 1px solid var(--vw-line-1);
+  border-radius: 0 0 calc(var(--vw-r-lg) - 1px) calc(var(--vw-r-lg) - 1px);
+  font-size: var(--vw-fs-4);
+  color: var(--vw-text-3);
+}
+
+/* 8-Way Resize Handles & External Link Ports */
+.vw-handle {
+  position: absolute;
+  width: 25px;
+  height: 25px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  transform: translate(-50%, -50%) scale(var(--inv-zoom, 1));
+  z-index: 8;
+}
+.vw-handle::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--vw-panel);
+  border: 1.5px solid var(--vw-sel);
+  pointer-events: none;
+}
+
+.vw-handle.is-nw,
+.vw-handle.is-se {
+  cursor: nwse-resize;
+}
+.vw-handle.is-ne,
+.vw-handle.is-sw {
+  cursor: nesw-resize;
+}
+.vw-handle.is-n,
+.vw-handle.is-s {
+  cursor: ns-resize;
+}
+.vw-handle.is-e,
+.vw-handle.is-w {
+  cursor: ew-resize;
+}
+
+.vw-port {
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  margin: 0;
+  padding: 0;
+  transform: translate(-50%, -50%) scale(var(--inv-zoom, 1));
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--vw-text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--vw-fs-4);
+  line-height: 1;
+  cursor: crosshair;
+  z-index: 9;
+  isolation: isolate;
+}
+.vw-port::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--vw-panel);
+  border: 1.5px solid var(--vw-line);
+  z-index: -1;
+}
+
+.vw-port:hover,
+.vw-port.is-active {
+  color: var(--vw-sel-fg);
+}
+.vw-port:hover::after,
+.vw-port.is-active::after {
+  background: var(--vw-sel);
+  border-color: var(--vw-sel);
+}

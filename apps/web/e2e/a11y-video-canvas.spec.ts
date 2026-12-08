@@ -1,13 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { Page } from '@playwright/test';
-import { expect, test } from './tauri-fixture';
+import { expect, test } from './tauri-fixture.ts';
 import {
   assertMin24HitTarget,
   assertSpaceA11yAndGeometry,
   createErrorCollector,
   dispatchImeComposingEnter,
-} from './a11y-helpers';
+} from './a11y-helpers.ts';
 
 function videoWorkspacePath(relativePath: string): string {
   const root = process.env.MERIDIAN_E2E_VIDEO_WS?.trim();
@@ -34,6 +34,64 @@ async function assertActionBarClearance(page: Page) {
 }
 
 test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
+  test('Escape before the first drag frame preserves selection, position and both history stacks', async ({ page }) => {
+    await page.locator('.left-rail').getByRole('button', { name: /部门\/员工切换/ }).click();
+    await page.locator('.org-emp-card button.org-emp-main', { hasText: '视频导演' }).first().click();
+    const stage = page.locator('.vw-figstage');
+    // Keyboard fit must arrive at its settled transform in the activation task.
+    await page.getByRole('button', { name: '缩小画布' }).click();
+    const fit = page.locator('.vw-canvas-hud-bottom button', { hasText: '全览适应' });
+    const cam = stage.locator('.vw-cam');
+    const beforeFit = await cam.evaluate(el => el.style.transform);
+    await fit.evaluate(button => {
+      document.addEventListener('click', () => {
+        button.dataset.fitAtClick = document.querySelector<HTMLElement>('.vw-cam')!.style.transform;
+      }, { once: true });
+    });
+    await fit.press('Enter');
+    const atClick = await fit.getAttribute('data-fit-at-click');
+    expect(atClick).toMatch(/^translate\(/);
+    expect(atClick).not.toBe(beforeFit);
+    await cam.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    expect(await cam.evaluate(el => el.style.transform)).toBe(atClick);
+
+    const node = stage.locator('.vw-node').first();
+    await node.focus();
+    await page.keyboard.press('Space');
+    await expect(node).toHaveClass(/is-sel/);
+    const position = () => node.evaluate(el => [Number.parseFloat(el.style.left), Number.parseFloat(el.style.top)]);
+    const [x, y] = await position();
+    await stage.press('ArrowRight');
+    await stage.press('ArrowDown');
+    await stage.press('Control+z');
+    await expect.poll(position).toEqual([x + 1, y]);
+
+    // All four dispatches share one JS task. No animation frame or passive React
+    // effect can intervene between pointerdown, queued movement and Escape.
+    const consumed = await node.evaluate(el => {
+      const { left, top } = el.getBoundingClientRect();
+      const pointer = (type: string, dx: number) => new PointerEvent(type, {
+        bubbles: true, cancelable: true, isPrimary: true, pointerId: 41, button: 0,
+        buttons: type === 'pointerup' ? 0 : 1, clientX: left + 10 + dx, clientY: top + 10,
+      });
+      el.dispatchEvent(pointer('pointerdown', 0));
+      el.dispatchEvent(pointer('pointermove', 80));
+      const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      el.dispatchEvent(escape);
+      el.dispatchEvent(pointer('pointerup', 80));
+      return escape.defaultPrevented;
+    });
+    expect(consumed).toBe(true);
+    await expect(node).toHaveClass(/is-sel/);
+    expect(await position()).toEqual([x + 1, y]);
+    await stage.press('Control+Shift+z');
+    await expect.poll(position).toEqual([x + 1, y + 1]);
+    await stage.press('Control+z');
+    await expect.poll(position).toEqual([x + 1, y]);
+    await stage.press('Control+z');
+    await expect.poll(position).toEqual([x, y]);
+  });
+
   test('Video Canvas foreground-exclusive Esc, 0.25x zoom >= 24px targets, keyboard edges/stale badge, 320px FloatingEditor zero-clipping, IME replies, and resize Esc->pointerup rollback', async ({
     page,
   }, testInfo) => {
@@ -313,6 +371,36 @@ test.describe('WCAG 2.2 AA & Keyboard Ergonomics — video canvas', () => {
     const floatingEditor = page.locator('.vw-floating-editor[role="dialog"]');
     await expect(floatingEditor).toBeVisible();
     await assertSpaceA11yAndGeometry(page, testInfo, 'node-doc-media');
+
+    const grip = floatingEditor.locator('.vw-floating-editor-resize');
+    const frameSize = () => floatingEditor.evaluate(el => [el.style.width, el.style.height]);
+    const initialSize = await frameSize();
+    const panelBox = (await floatingEditor.boundingBox())!;
+    const gripBox = (await grip.boundingBox())!;
+    const gripX = gripBox.x + gripBox.width / 2;
+    const gripY = gripBox.y + gripBox.height / 2;
+    await grip.evaluate(el => {
+      el.addEventListener('pointerdown', event => {
+        el.dataset.capturedId = String((event as PointerEvent).pointerId);
+      }, { once: true });
+    });
+    await page.mouse.move(gripX, gripY);
+    await page.mouse.down();
+    await page.mouse.move(gripX, gripY - 40);
+    await expect.poll(async () => (await floatingEditor.boundingBox())!.height).toBeCloseTo(panelBox.height - 40, 0);
+    expect(await frameSize()).toEqual(initialSize);
+    await grip.evaluate(el => el.dispatchEvent(new PointerEvent('pointercancel', {
+      pointerId: Number(el.dataset.capturedId), bubbles: true,
+    })));
+    await page.mouse.up();
+    expect(await frameSize()).toEqual(initialSize);
+    expect((await floatingEditor.boundingBox())!.height).toBeCloseTo(panelBox.height, 0);
+    await page.mouse.move(gripX, gripY);
+    await page.mouse.down();
+    await page.mouse.move(gripX, gripY - 40);
+    await page.mouse.up();
+    await expect.poll(async () => Number.parseFloat((await frameSize())[1]!))
+      .toBeCloseTo(Number.parseFloat(initialSize[1]!) - 40, 0);
     await page.keyboard.press('Escape');
     await expect(floatingEditor).toHaveCount(0);
 

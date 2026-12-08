@@ -312,7 +312,6 @@
   box-shadow: var(--rim-top);
   text-align: left;
   margin-bottom: 4px;
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .left-emp-card:hover {
   background: var(--surface-raise);
@@ -331,7 +330,6 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  transition: border-color var(--dur-fast) var(--ease);
 }
 .left-compact-tree-btn:hover {
   background: var(--surface-raise);

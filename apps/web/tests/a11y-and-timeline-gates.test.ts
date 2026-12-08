@@ -104,13 +104,12 @@ test('check-ui-feel AST catches CSS transition shorthand, gap, grid-template-*, 
   }
 });
 
-test('check-ui-feel AST allows GPU-composited opacity/transform/border-color transitions and transform/opacity @keyframes', () => {
+test('check-ui-feel AST allows GPU-composited opacity/transform transitions and transform/opacity @keyframes', () => {
   const cleanCss = `
     .card {
       transition:
         opacity var(--dur-out) var(--ease),
-        transform var(--dur-in) var(--ease),
-        border-color 130ms ease;
+        transform var(--dur-in) var(--ease);
     }
     .reset {
       transition: none;

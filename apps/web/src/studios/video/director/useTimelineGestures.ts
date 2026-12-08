@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { useEscapeLayer, useOptionalShellNavigation } from '../../../app/contexts/ShellNavigationContext.tsx';
 import type { CompositionLayer, CompositionTrack } from '../../../contracts/video-studio.ts';
 import type { MultiTrackTimelineProps } from './MultiTrackTimeline.tsx';
-import { createScrubGestureSession, createTimelineSplitSession } from '../canvas/useCanvasGestures.ts';
-import { computeClipDragPreview, computeClipTrimPreview, computePlayheadTransform,
+import { createScrubGestureSession, createTimelineSplitSession } from './directorGestureSessions.ts';
+import { clipTimeChanged, computeClipDragPreview, computeClipTrimPreview, computePlayheadTransform,
   formatClipPreviewTransform, RULER_LEAD_IN, type ClipTransformPreview } from './timelinePreview.ts';
 
 type GestureProps = Pick<MultiTrackTimelineProps, 'doc' | 't' | 'onSelectLayer' | 'onUpdateLayerTime' | 'onSeek' | 'onResizeHeight'>
@@ -285,7 +285,7 @@ export function useTimelineGestures({ doc, t, onSelectLayer, onUpdateLayerTime, 
           }, 0);
         }
       }
-      if (shouldCommit && hasMoved && latestPreview) {
+      if (shouldCommit && hasMoved && latestPreview && clipTimeChanged(layer.time, latestPreview.committedTime)) {
         onUpdateLayerTime(layer.id, latestPreview.committedTime);
       }
       latestPreview = null;
@@ -416,7 +416,7 @@ export function useTimelineGestures({ doc, t, onSelectLayer, onUpdateLayerTime, 
           }, 0);
         }
       }
-      if (shouldCommit && hasMoved && latestPreview) {
+      if (shouldCommit && hasMoved && latestPreview && clipTimeChanged(layer.time, latestPreview.committedTime)) {
         onUpdateLayerTime(layer.id, latestPreview.committedTime);
       }
       latestPreview = null;

@@ -1,0 +1,680 @@
+﻿/* Meridian · D65 Optical Darkroom Design System — Canvas & Nodes (Dark-Only)
+ * Calibrated neutral obsidian surfaces × strictly rationed Tungsten Amber
+ * × Film Cyan × Signal Vermilion
+ * Single dark polarity only, zero native <dialog>/<select> assumptions.
+ */
+
+/* ---------- 1. D65 Optical Darkroom Tokens & Stacking Constitution ---------- */
+.vw-root,
+.vw-overlay-root {
+  color-scheme: dark;
+
+  /* Typography */
+  --vw-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI',
+    'Microsoft YaHei', sans-serif;
+  --vw-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  --vw-fs-0: 20px;
+  --vw-lh-0: 28px;
+  --vw-fs-1: 16px;
+  --vw-lh-1: 24px;
+  --vw-fs: 14px;
+  --vw-lh: 22px;
+  --vw-fs-2: 13px;
+  --vw-lh-2: 20px;
+  --vw-fs-3: 12px;
+  --vw-lh-3: 18px;
+  --vw-fs-4: 11px;
+  --vw-lh-4: 14px;
+  --vw-fw: 400;
+  --vw-fw-strong: 500;
+  --vw-fw-bold: 600;
+
+  /* D65 Obsidian Neutral Surface Ladder — aliased to unified root tokens */
+  --vw-monitor: var(--surface-monitor);
+  --vw-stage: var(--surface);
+  --vw-panel: var(--surface-panel);
+  --vw-strip: var(--surface-strip);
+  --vw-card: var(--surface-card);
+  --vw-card-top: var(--surface-card-top);
+  --vw-card-bot: var(--surface-card-bot);
+  --vw-card-grad: linear-gradient(180deg, var(--vw-card-top) 0%, var(--vw-card-bot) 100%);
+  --vw-raise: var(--surface-raise);
+
+  /* Ink & Rules */
+  --vw-text: var(--fg);
+  --vw-text-2: var(--dim);
+  --vw-text-3: var(--muted);
+  --vw-disabled: var(--disabled);
+
+  --vw-line: var(--line);
+  --vw-line-1: var(--line-subtle, var(--line-soft));
+  --vw-control-bd: var(--border-control);
+  --vw-control-bd-hover: var(--border-control-hover);
+  --bg-monitor: var(--surface-monitor);
+  --bg-stage: var(--surface);
+  --bg-panel: var(--surface-panel);
+  --bg-strip: var(--surface-strip);
+  --bg-card: var(--surface-card);
+  --bg-raise: var(--surface-raise);
+  --text-primary: var(--fg);
+  --text-secondary: var(--dim);
+  --text-muted: var(--muted);
+  --z-base: 1;
+  --z-canvas-ui: 20;
+  --z-floating-window: 40;
+  --z-popover-menu: 60;
+  --z-sheet-drawer: 80;
+  --z-modal-dialog: 100;
+  --vw-hover: var(--raise);
+  --vw-hover-2: var(--raise-strong);
+
+  /* Signal & 3-Tier CTA Hierarchy */
+  --vw-sel: var(--accent);
+  --vw-sel-2: var(--accent-bright);
+  --vw-sel-fg: var(--accent-fg);
+  --vw-sel-weak: var(--accent-weak);
+  --vw-selection: rgba(229, 154, 56, 0.24);
+
+  --vw-cta-final-bg: var(--cta-final-bg);
+  --vw-cta-final-bg-h: var(--cta-final-bg-h);
+  --vw-cta-final-fg: var(--cta-final-fg);
+  --vw-cta-final-bd: rgba(255, 255, 255, 0.28);
+
+  --vw-ink-bg: var(--ink-bg);
+  --vw-ink-hover: var(--ink-hover);
+  --vw-ink-fg: var(--ink-fg);
+  --vw-ink-bd: var(--ink-bd);
+  --vw-ink-bd-h: rgba(255, 255, 255, 0.28);
+
+  --vw-ok: var(--ok);
+  --vw-ok-soft: var(--ok-soft);
+  --vw-ok-weak: var(--ok-weak);
+  --vw-warn: var(--warn);
+  --vw-warn-weak: var(--warn-weak);
+  --vw-err: var(--crit-soft);
+  --vw-err-weak: var(--crit-weak);
+  --vw-guide: var(--crit);
+
+  /* Focus, Rim & Floating Elevation */
+  --vw-focus-outline: 1.5px solid var(--vw-sel);
+  --vw-focus-ring: 0 0 0 2px rgba(229, 154, 56, 0.72);
+  --vw-focus-inset: inset 0 0 0 1.5px var(--vw-sel);
+  --vw-rim-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --vw-rim-float: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --vw-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+  --vw-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.4), var(--vw-rim-float);
+  --vw-modal-scrim: rgba(6, 8, 11, 0.76);
+
+  /* Concentric Radius Scale */
+  --vw-r-hair: 2px;
+  --vw-r-sm: 4px;
+  --vw-r-seg: 6px;
+  --vw-r: 8px;
+  --vw-r-lg: 12px;
+  --vw-r-xl: 16px;
+  --vw-r-panel: 28px;
+
+  /* Scrollbar */
+  --vw-sb: rgba(158, 167, 181, 0.34);
+  --vw-sb-h: rgba(158, 167, 181, 0.54);
+
+  /* Motion */
+  --vw-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --vw-dur-fast: 130ms;
+  --vw-dur-out: 150ms;
+  --vw-dur-in: 220ms;
+
+  /* 6-Layer Stacking Constitution */
+  --vw-z-base: 1;
+  --vw-z-canvas-ui: 20;
+  --vw-z-floating-window: 40;
+  --vw-z-popover-menu: 60;
+  --vw-z-sheet-drawer: 80;
+  --vw-z-modal-dialog: 100;
+}
+
+/* ---------- 2. Base Studio Frame & Topbar (40px) & Cue Strip (26px) ---------- */
+.vw-root {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--vw-stage);
+  color: var(--vw-text);
+  font: var(--vw-fs-2) / var(--vw-lh-2) var(--vw-font);
+  accent-color: var(--vw-sel);
+  caret-color: var(--vw-sel);
+}
+
+.vw-root *,
+.vw-overlay-root * {
+  box-sizing: border-box;
+}
+
+.vw-root ::selection,
+.vw-overlay-root ::selection {
+  background: var(--vw-selection);
+  color: var(--vw-text);
+}
+
+.vw-mono,
+.vw-tc {
+  font-family: var(--vw-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+.vw-tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.vw-budget-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--vw-r-sm);
+  border: 1px solid var(--vw-line);
+  background: var(--vw-stage);
+  font-family: var(--vw-mono);
+  font-size: var(--vw-fs-4);
+  font-variant-numeric: tabular-nums;
+  color: var(--vw-text-2);
+  white-space: nowrap;
+}
+
+.vw-budget-pill strong {
+  color: var(--vw-text);
+  font-weight: var(--vw-fw-bold);
+}
+
+/* 26px Optical Cue Strip */
+.vw-cue-strip {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  min-height: 28px;
+  padding: 4px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  background: var(--vw-strip);
+  border-bottom: 1px solid var(--vw-line-1);
+  font-size: var(--vw-fs-4);
+  line-height: var(--vw-lh-4);
+  color: var(--vw-text-3);
+}
+
+.vw-cue-strip button {
+  min-height: 24px;
+}
+
+.vw-cue-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.vw-cue-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+}
+
+.vw-cue-tc {
+  font-family: var(--vw-mono);
+  font-size: var(--vw-fs-4);
+  color: var(--vw-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.vw-cue-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 0 2px 0 8px;
+  border-radius: var(--vw-r-sm);
+  background: var(--vw-sel-weak);
+  border: 1px solid rgba(229, 154, 56, 0.34);
+  color: var(--vw-sel-2);
+  font-size: var(--vw-fs-4);
+  font-weight: var(--vw-fw-strong);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vw-cue-lock-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--vw-r-sm);
+  color: inherit;
+  cursor: pointer;
+}
+
+.vw-cue-lock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--vw-sel);
+  flex: none;
+}
+
+.vw-cue-lock.is-idle {
+  background: transparent;
+  border-color: var(--vw-line);
+  color: var(--vw-text-3);
+}
+
+.vw-cue-lock.is-idle .vw-cue-lock-dot {
+  background: var(--vw-text-3);
+}
+
+/* ---------- 3. Shared Buttons, Badges & Inputs (3-Tier CTA Hierarchy) ---------- */
+.vw-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--vw-r);
+  border: 1px solid var(--vw-line);
+  background: var(--vw-card);
+  color: var(--vw-text);
+  font-size: var(--vw-fs-3);
+  font-weight: var(--vw-fw-strong);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform var(--vw-dur-fast) var(--vw-ease);
+}
+
+.vw-btn:hover:not(:disabled) {
+  background: var(--vw-hover-2);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.vw-btn:active:not(:disabled),
+.vw-iconbtn:active:not(:disabled),
+.vw-glabel:active {
+  transform: scale(0.985);
+}
+
+.vw-btn:disabled {
+  color: var(--vw-disabled);
+  background: var(--vw-hover);
+  border-color: var(--vw-line-1);
+  cursor: default;
+  opacity: 0.72;
+}
+
+.vw-btn:focus-visible {
+  outline: var(--vw-focus-outline);
+  outline-offset: 1px;
+}
+
+/* Tier 1: Final Export CTA */
+.vw-btn-final {
+  border-color: var(--vw-cta-final-bd);
+  background: var(--vw-cta-final-bg);
+  color: var(--vw-cta-final-fg);
+  font-weight: var(--vw-fw-bold);
+  box-shadow: var(--vw-rim-top);
+}
+
+.vw-btn-final:hover:not(:disabled) {
+  background: var(--vw-cta-final-bg-h);
+  border-color: rgba(255, 255, 255, 0.36);
+}
+
+/* Tier 2: Panel Primary Confirm */
+.vw-btn-primary {
+  border-color: var(--vw-ink-bd);
+  background: var(--vw-ink-bg);
+  color: var(--vw-ink-fg);
+  box-shadow: var(--vw-rim-top);
+}
+
+.vw-btn-primary:hover:not(:disabled) {
+  background: var(--vw-ink-hover);
+  border-color: var(--vw-ink-bd-h);
+}
+
+/* Tier 3: Ghost */
+.vw-btn-ghost {
+  height: 24px;
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--vw-text-2);
+  border-radius: var(--vw-r-sm);
+}
+
+.vw-btn-ghost:hover:not(:disabled) {
+  background: var(--vw-hover-2);
+  border-color: transparent;
+  color: var(--vw-text);
+}
+
+.vw-btn-danger {
+  color: var(--vw-text-2);
+  border-color: var(--vw-line);
+  background: transparent;
+}
+
+.vw-btn-danger:hover:not(:disabled) {
+  background: var(--vw-err-weak);
+  border-color: rgba(242, 125, 117, 0.48);
+  color: var(--vw-err);
+}
+
+.vw-iconbtn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--vw-r);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--vw-text-2);
+  background: transparent;
+  border: 1px solid transparent;
+  flex: none;
+}
+
+.vw-iconbtn:hover:not(:disabled) {
+  background: var(--vw-hover-2);
+  color: var(--vw-text);
+}
+
+.vw-iconbtn.is-on {
+  background: var(--vw-sel-weak);
+  border-color: rgba(229, 154, 56, 0.38);
+  color: var(--vw-sel-2);
+}
+
+.vw-input {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--vw-r);
+  border: 1px solid var(--vw-control-bd);
+  background: var(--vw-card);
+  color: var(--vw-text);
+  font: var(--vw-fs-2) / var(--vw-lh-2) var(--vw-font);
+  outline: none;
+}
+
+.vw-input::placeholder {
+  color: var(--vw-text-3);
+  opacity: 1;
+}
+
+.vw-input:hover:not(:focus):not(:disabled),
+.vw-textarea:hover:not(:focus):not(:disabled) {
+  border-color: var(--vw-control-bd-hover);
+}
+
+.vw-input:focus {
+  border-color: var(--vw-sel);
+  box-shadow: var(--vw-focus-ring);
+}
+
+.vw-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--vw-r);
+  border: 1px solid var(--vw-control-bd);
+  background: var(--vw-card);
+  color: var(--vw-text);
+  font: var(--vw-fs-2) / var(--vw-lh-2) var(--vw-font);
+  resize: vertical;
+  outline: none;
+}
+
+.vw-textarea:focus {
+  border-color: var(--vw-sel);
+  box-shadow: var(--vw-focus-ring);
+}
+
+.vw-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--vw-r-sm);
+  border: 1px solid var(--vw-line);
+  background: var(--vw-strip);
+  color: var(--vw-text-2);
+  font-size: var(--vw-fs-4);
+  font-weight: var(--vw-fw-strong);
+  white-space: nowrap;
+}
+
+.vw-badge.is-ok {
+  background: var(--vw-ok-weak);
+  border-color: rgba(56, 163, 157, 0.36);
+  color: var(--vw-ok-soft);
+}
+
+.vw-badge.is-warn {
+  background: var(--vw-warn-weak);
+  border-color: rgba(229, 154, 56, 0.38);
+  color: var(--vw-sel-2);
+}
+
+.vw-badge.is-err {
+  background: var(--vw-err-weak);
+  border-color: rgba(242, 125, 117, 0.38);
+  color: var(--vw-err);
+}
+
+/* ---------- 4. Studio Body & Left Workspace File Tree Drawer ---------- */
+.vw-work {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  z-index: 1;
+  overflow: hidden;
+}
+.vw-work[aria-hidden='true'] {
+  visibility: hidden;
+}
+
+.vw-drawer-left {
+  flex: none;
+  width: 232px;
+  min-width: 204px;
+  max-width: 248px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--vw-panel);
+  border-right: 1px solid var(--vw-line);
+  z-index: var(--vw-z-base);
+}
+.left-slot-scroll .vw-drawer-left {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  border-right: 0;
+  background: var(--surface-left);
+}
+
+.vw-drawer-left.is-collapsed {
+  width: 36px;
+  min-width: 36px;
+  align-items: center;
+  padding-top: 6px;
+}
+
+.vw-panel-head {
+  flex: none;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border-bottom: 1px solid var(--vw-line-1);
+}
+
+.vw-panel-title {
+  font-size: var(--vw-fs-3);
+  font-weight: var(--vw-fw-bold);
+  color: var(--vw-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vw-search-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 10px 6px;
+  padding: 0 8px;
+  height: 28px;
+  border-radius: var(--vw-r);
+  border: 1px solid var(--vw-control-bd);
+  background: var(--vw-card);
+  color: var(--vw-text-3);
+}
+
+.vw-search-bar:focus-within {
+  border-color: var(--vw-sel);
+}
+
+.vw-search-bar input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--vw-text);
+  font-size: var(--vw-fs-3);
+  outline: none;
+}
+
+.vw-tree-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 4px 6px 12px;
+}
+
+.vw-tree-chev {
+  display: inline-flex;
+  transition: transform var(--vw-dur-fast) var(--vw-ease);
+}
+
+.vw-tree-chev.is-open {
+  transform: rotate(90deg);
+}
+
+.vw-tree-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 3px;
+  font-size: var(--vw-fs-4);
+  font-weight: var(--vw-fw-strong);
+  color: var(--vw-text-3);
+}
+
+.vw-tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--vw-r-seg);
+  font-size: var(--vw-fs-3);
+  color: var(--vw-text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.vw-tree-row:hover {
+  background: var(--vw-hover);
+  color: var(--vw-text);
+}
+
+.vw-tree-row.is-selected {
+  background: var(--vw-sel-weak);
+  color: var(--vw-sel-2);
+  box-shadow: inset 0 0 0 1px rgba(229, 154, 56, 0.32);
+}
+
+.vw-tree-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vw-tree-used-count {
+  flex: none;
+  font-family: var(--vw-mono);
+  font-size: var(--vw-fs-4);
+  color: var(--vw-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.vw-tree-acts {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.vw-tree-acts button {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+.vw-tree-row:hover .vw-tree-acts,
+.vw-tree-row:focus-within .vw-tree-acts {
+  display: inline-flex;
+}
+
+.vw-tree-row:hover .vw-tree-used-count {
+  display: none;
+}
+
+.vw-tree-foot {
+  flex: none;
+  padding: 8px 10px;
+  border-top: 1px solid var(--vw-line-1);
+  background: var(--vw-panel);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  font-size: var(--vw-fs-4);
+  color: var(--vw-text-3);
+}

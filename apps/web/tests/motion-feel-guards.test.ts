@@ -289,7 +289,7 @@ test('GPU transform helpers and reduced-motion specificity guards stay intact', 
     /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.cy-stage\.is-drill\s+\.cy-overview,\s*\.cy-stage\.is-drill\s+\.cy-drill[^}]*transition:\s*none;\s*animation:\s*none;\s*transform:\s*none;/s,
   );
 
-  const videoCanvasCss = readSrc('design/video-canvas.css');
+  const videoCanvasCss = readSrc('design/video-canvas-nodes.css');
   assert.doesNotMatch(videoCanvasCss, /\.vw-node\s*\{[^}]*transition:\s*border-color/s);
   assert.match(videoCanvasCss, /\.vw-node\.is-dragging\s*\{[^}]*transition:\s*none;/s);
 });
