@@ -23,6 +23,7 @@ import { CanvasEdges, type LiveEdgeSyncFn, type LiveNodePreviewOffset } from './
 import { CanvasHudAndPopovers } from './CanvasHudAndPopovers.tsx';
 import { CanvasNodeCard } from './CanvasNodeCard.tsx';
 import { GroupFrame } from './GroupFrame.tsx';
+import { computeActionBarPlacement } from './actionBarPlacement.ts';
 import { computeFitViewport, useCanvasGestures, type MarqueeDomRefs } from './useCanvasGestures.ts';
 
 export interface InfiniteCanvasProps {
@@ -322,26 +323,20 @@ export function InfiniteCanvas({
       const rect = stage.getBoundingClientRect();
       const width = bar.offsetWidth;
       const height = bar.offsetHeight;
-      const center = vp.x + (singleSelectedNode.x + singleSelectedNode.w / 2) * vp.k;
-      const left = Math.max(gap, Math.min(rect.width - width - gap, center - width / 2));
-      const bounds = Array.from(wrap.querySelectorAll('.vw-node-outer-title, .vw-glabel, .vw-canvas-hud-bottom, .vw-edge-legend'))
-        .map(label => label.getBoundingClientRect())
-        .filter(label => label.height && label.right > rect.left + left - gap
-          && label.left < rect.left + left + width + gap);
-      const availableHeight = wrap.clientHeight;
-      const preferred = Math.min(availableHeight - height - gap,
-        vp.y + singleSelectedNode.y * vp.k - height - gap);
-      const candidates = [
-        preferred,
-        ...bounds.map(label => label.top - rect.top - height - gap).sort((a, b) => b - a).filter(y => y < preferred),
-        Math.max(gap, vp.y + (singleSelectedNode.y + singleSelectedNode.h) * vp.k + gap),
+      const obstacles = Array.from(
+        wrap.querySelectorAll('.vw-node-outer-title, .vw-glabel, .vw-canvas-hud-bottom, .vw-edge-legend'),
+      ).map((label) => label.getBoundingClientRect());
+      const { left, top, docked } = computeActionBarPlacement({
+        stageRect: rect,
+        barWidth: width,
+        barHeight: height,
+        viewport: vp,
+        node: singleSelectedNode,
+        obstacles,
         gap,
-        ...bounds.map(label => label.bottom - rect.top + gap).sort((a, b) => a - b),
-      ];
-      const top = candidates.find(y => y >= gap && y + height <= availableHeight - gap
-        && bounds.every(label => y + height <= label.top - rect.top - gap || y >= label.bottom - rect.top + gap));
-      // If every vertical slot is occupied, reserve a row outside the stage.
-      bar.toggleAttribute('data-docked', top === undefined);
+      });
+      // If every vertical slot inside the stage is occupied, reserve a row outside the stage.
+      bar.toggleAttribute('data-docked', docked);
       bar.style.left = `${left}px`;
       bar.style.top = `${top ?? 0}px`;
     };

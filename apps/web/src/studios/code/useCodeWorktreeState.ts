@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CodeDiffFile,
   CodeShellResult,
@@ -81,8 +81,10 @@ export function useCodeWorktreeState({
   const [worktreeBusy, setWorktreeBusy] = useState(false);
   const [worktreeListCount, setWorktreeListCount] = useState<number | null>(null);
   const [collapsedDiffs, setCollapsedDiffs] = useState<Record<string, boolean>>({});
+  const requestIdRef = useRef(0);
 
   const loadWorktreeState = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     setDiffLoading(true);
     setDiffError('');
     try {
@@ -90,12 +92,16 @@ export function useCodeWorktreeState({
         codePort.getWorktreeStatus(sessionCtx).catch(() => null),
         codePort.getDiff(sessionCtx),
       ]);
+      if (requestId !== requestIdRef.current) return;
       if (status) setWorktreeStatus(status);
       setDiffs(liveDiffs);
     } catch (err) {
+      if (requestId !== requestIdRef.current) return;
       setDiffError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDiffLoading(false);
+      if (requestId === requestIdRef.current) {
+        setDiffLoading(false);
+      }
     }
   }, [codePort, sessionCtx]);
 
@@ -109,10 +115,15 @@ export function useCodeWorktreeState({
     if (sessionCtx.thread_id) {
       void loadWorktreeState();
     } else {
+      requestIdRef.current += 1;
       setWorktreeStatus(null);
       setDiffs([]);
       setDiffError('');
+      setDiffLoading(false);
     }
+    return () => {
+      requestIdRef.current += 1;
+    };
   }, [loadWorktreeState, sessionCtx.thread_id, worktree]);
 
   const handlePrepareWorktree = async () => {

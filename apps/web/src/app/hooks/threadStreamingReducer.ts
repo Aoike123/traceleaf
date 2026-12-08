@@ -505,24 +505,41 @@ export function resolveAtomicJumpBinding(params: {
       ? videoProjects.find((p) => p.workspaceId === resolvedWorkspaceId || p.id === resolvedWorkspaceId) ?? null
       : null);
 
-  const resolvedWorktreeId =
+  const explicitIsolationRef =
     target.studioId === 'code'
-      ? target.worktreeId ??
-        explicitThread?.isolation_ref ??
-        codeProjects.find((g) => !resolvedWorkspaceId || g.workspaceId === resolvedWorkspaceId)?.worktrees[0]?.id ??
-        null
+      ? target.worktreeId ?? explicitThread?.isolation_ref ?? null
       : null;
 
   const scopedThread = selectScopedThread(threads, {
     studioId: target.studioId,
     workspaceId: resolvedWorkspaceId ?? undefined,
     preferredThreadId: target.threadId,
-    isolationRef: resolvedWorktreeId,
+    isolationRef: explicitIsolationRef,
     employeeId: resolvedEmployee?.id ?? null,
     roleId: resolvedEmployee?.role_id ?? null,
     strictWorkspace: target.studioId === 'code',
     employees,
   });
+
+  const targetCodeGroup =
+    target.studioId === 'code'
+      ? codeProjects.find((g) => !resolvedWorkspaceId || g.workspaceId === resolvedWorkspaceId)
+      : undefined;
+
+  const scopedWorktreeId =
+    target.studioId === 'code' && scopedThread
+      ? (scopedThread.isolation_ref ??
+          targetCodeGroup?.worktrees.find((wt) => wt.id === scopedThread.id)?.id ??
+          null)
+      : null;
+
+  const resolvedWorktreeId =
+    target.studioId === 'code'
+      ? explicitIsolationRef ??
+        scopedWorktreeId ??
+        targetCodeGroup?.worktrees[0]?.id ??
+        null
+      : null;
 
   const resolvedThreadId =
     explicitThread &&
